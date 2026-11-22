@@ -1,0 +1,21 @@
+<!-- 声明 HTML5 文档类型，触发浏览器标准渲染模式 -->
+<!doctype html>
+<!-- 指定页面主语言为简体中文，辅助屏幕阅读器发音与浏览器识别 -->
+<html lang="zh-CN">
+  <head>
+    <!-- 设置文档字符集为 UTF-8，确保中文标题与界面文字不乱码 -->
+    <meta charset="UTF-8" />
+    <!-- 设置视口基准宽度与初始缩放比例为 1.0 -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- 提供页面摘要说明，便于浏览器书签与索引识别项目用途 -->
+    <meta name="description" content="ChargeLink · 许昌市魏都区新能源汽车充电设施空间规划学习项目" />
+    <!-- 浏览器标签页标题（保留用户当前设置） -->
+    <title>ChargeLink </title>
+  </head>
+  <body>
+    <!-- Vue 根挂载容器：main.js 中的 mount('#app') 会把 App.vue 渲染到这个空 div 内 -->
+    <div id="app"></div>
+    <!-- 以原生 ES 模块方式加载前端入口脚本；Vite 会自动解析其中的 .vue 与 .css 导入 -->
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

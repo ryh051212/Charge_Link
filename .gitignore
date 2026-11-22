@@ -1,0 +1,60 @@
+# 本机配置与密钥；保留协作所需的无密钥模板
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Node 与前端构建产物
+node_modules/
+/frontend/node_modules/
+dist/
+/frontend/dist/
+dist-ssr/
+*.local
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# 编辑器与系统临时文件
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
+~$*
+*.tmp
+*.temp
+*.bak
+*.part
+*.crdownload
+
+# Python 虚拟环境与缓存
+.venv/
+.venv-*/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# AI 工具配置、检查产物、学习记录与临时工作文件（实际产物外置到 ../ChargeLink_AI/）
+.code-quality/
+.codex/
+.claude/
+.gemini/
+.agent/
+.cursor/
+.planner-qa.local/
+/.tmp/
+/tmp/
+docs/learning/
+*.ai.md

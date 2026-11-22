@@ -1,0 +1,86 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import test from 'node:test'
+import {
+  clampHexSideLength,
+  extractGridFeatureSummary,
+  findHexGridSummaryAtLngLat,
+  generateWeiduHexGrid,
+  HEX_SIDE_DEFAULT_M,
+  HEX_SIDE_MAX_M,
+  HEX_SIDE_MIN_M,
+  hexAreaKm2,
+} from '../../frontend/src/features/map/models/hexGrid.js'
+
+test('clampHexSideLength constrains values inside 500-800m bounds', () => {
+  assert.equal(HEX_SIDE_MIN_M, 500)
+  assert.equal(HEX_SIDE_MAX_M, 800)
+  assert.equal(clampHexSideLength(50), 500)
+  assert.equal(clampHexSideLength(499), 500)
+  assert.equal(clampHexSideLength(801), 800)
+  assert.equal(clampHexSideLength(5000), 800)
+  assert.equal(clampHexSideLength('invalid'), HEX_SIDE_DEFAULT_M)
+  assert.equal(clampHexSideLength(650.4), 650)
+})
+
+test('generateWeiduHexGrid clamps side length and scales cell count inversely', () => {
+  const boundaryPath = 'D:/jstrae/项目学习/Cl资产整理/02_研究区基础数据/boundary/weidu_boundary.geojson'
+  const boundary = JSON.parse(fs.readFileSync(boundaryPath, 'utf8'))
+
+  const grid500 = generateWeiduHexGrid(boundary, 500)
+  const grid650 = generateWeiduHexGrid(boundary, 650)
+  const grid800 = generateWeiduHexGrid(boundary, 800)
+  const clampedLow = generateWeiduHexGrid(boundary, 200)
+  const clampedHigh = generateWeiduHexGrid(boundary, 1500)
+
+  assert.equal(clampedLow.metadata.sideLengthM, 500)
+  assert.equal(clampedHigh.metadata.sideLengthM, 800)
+  assert.equal(clampedLow.features.length, grid500.features.length)
+  assert.equal(clampedHigh.features.length, grid800.features.length)
+  assert.ok(grid500.features.length > grid650.features.length, '500m yields more cells than 650m')
+  assert.ok(grid650.features.length > grid800.features.length, '650m yields more cells than 800m')
+
+  const first = grid500.features[0]
+  assert.equal(first.geometry.type, 'Polygon')
+  assert.equal(first.geometry.coordinates[0].length, 7)
+  assert.deepEqual(first.geometry.coordinates[0][0], first.geometry.coordinates[0][6])
+  assert.equal(first.properties.gridId, 'H001')
+  assert.equal(first.properties.sideLengthM, 500)
+  assert.ok(Math.abs(hexAreaKm2(500) - 0.6495) < 0.001)
+})
+
+test('extractGridFeatureSummary parses valid properties and preserves unknown nulls', () => {
+  assert.equal(extractGridFeatureSummary(null), null)
+  assert.equal(extractGridFeatureSummary({ properties: {} }), null)
+
+  const summary = extractGridFeatureSummary({
+    properties: {
+      gridId: ' H083 ',
+      sideLengthM: '500',
+      areaKm2: 0.6495,
+      centerLng: undefined,
+      centerLat: '',
+    },
+  })
+  assert.deepEqual(summary, {
+    gridId: 'H083',
+    sideLengthM: 500,
+    areaKm2: 0.6495,
+    centerLng: null,
+    centerLat: null,
+  })
+})
+
+test('findHexGridSummaryAtLngLat locates containing hex cell and returns null outside study area', () => {
+  const boundaryPath = 'D:/jstrae/项目学习/Cl资产整理/02_研究区基础数据/boundary/weidu_boundary.geojson'
+  const boundary = JSON.parse(fs.readFileSync(boundaryPath, 'utf8'))
+  const grid500 = generateWeiduHexGrid(boundary, 500)
+
+  const matched = findHexGridSummaryAtLngLat(grid500, [113.852, 34.035])
+  assert.ok(matched && matched.gridId === 'H150')
+  assert.equal(matched.sideLengthM, 500)
+
+  assert.equal(findHexGridSummaryAtLngLat(grid500, [116.4, 39.9]), null)
+  assert.equal(findHexGridSummaryAtLngLat(grid500, null), null)
+  assert.equal(findHexGridSummaryAtLngLat(null, [113.852, 34.035]), null)
+})

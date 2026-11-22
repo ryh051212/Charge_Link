@@ -1,0 +1,109 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  AMAP_BASEMAP_OPTIONS,
+  DEFAULT_BASEMAP_STYLE,
+  getHexDemandFillStyle,
+  resolveAmapDisplayConfig,
+} from '../../frontend/src/features/map/config/basemaps.js'
+
+test('resolveAmapDisplayConfig switches Amap JS API 2.0 styles, features, road-net and 3D building modes cleanly', () => {
+  assert.equal(AMAP_BASEMAP_OPTIONS.length, 4)
+
+  const default2D = resolveAmapDisplayConfig(DEFAULT_BASEMAP_STYLE, {
+    basemapVisible: true,
+    roadNetVisible: true,
+    is3DMode: false,
+  })
+  assert.equal(default2D.mapStyle, 'amap://styles/whitesmoke')
+  assert.deepEqual(default2D.features, ['bg', 'road', 'point'])
+  assert.equal(default2D.showSatellite, false)
+  assert.equal(default2D.showRoadNetTile, false)
+  assert.equal(default2D.show3DBuildings, false)
+  assert.equal(default2D.isDarkBasemap, false)
+
+  const light3D = resolveAmapDisplayConfig('light', {
+    basemapVisible: true,
+    roadNetVisible: false,
+    is3DMode: true,
+  })
+  assert.deepEqual(light3D.features, ['bg', 'road', 'point'])
+  assert.equal(light3D.show3DBuildings, true)
+
+  const standard3D = resolveAmapDisplayConfig('standard', {
+    basemapVisible: true,
+    roadNetVisible: false,
+    is3DMode: true,
+  })
+  assert.equal(standard3D.mapStyle, 'amap://styles/normal')
+  assert.deepEqual(standard3D.features, ['bg', 'road', 'point'])
+  assert.equal(standard3D.show3DBuildings, true)
+
+  const satWithRoad3D = resolveAmapDisplayConfig('satellite', {
+    basemapVisible: true,
+    roadNetVisible: true,
+    is3DMode: true,
+  })
+  assert.equal(satWithRoad3D.showSatellite, true)
+  assert.equal(satWithRoad3D.showRoadNetTile, true)
+  assert.equal(satWithRoad3D.show3DBuildings, true)
+  assert.equal(satWithRoad3D.isDarkBasemap, true)
+
+  const satPure2D = resolveAmapDisplayConfig('satellite', {
+    basemapVisible: true,
+    roadNetVisible: false,
+    is3DMode: false,
+  })
+  assert.equal(satPure2D.showSatellite, true)
+  assert.equal(satPure2D.showRoadNetTile, false)
+  assert.equal(satPure2D.show3DBuildings, false)
+
+  const cleanNoLabels = resolveAmapDisplayConfig('clean', {
+    basemapVisible: true,
+    roadNetVisible: false,
+    is3DMode: false,
+  })
+  assert.deepEqual(cleanNoLabels.features, ['bg', 'road'])
+
+  const cleanWithLabels3D = resolveAmapDisplayConfig('clean', {
+    basemapVisible: true,
+    roadNetVisible: true,
+    is3DMode: true,
+  })
+  assert.deepEqual(cleanWithLabels3D.features, ['bg', 'road', 'point'])
+  assert.equal(cleanWithLabels3D.show3DBuildings, true)
+
+  const hiddenBasemap = resolveAmapDisplayConfig('satellite', {
+    basemapVisible: false,
+    roadNetVisible: true,
+    is3DMode: true,
+  })
+  assert.deepEqual(hiddenBasemap.features, [])
+  assert.equal(hiddenBasemap.showSatellite, false)
+  assert.equal(hiddenBasemap.showRoadNetTile, false)
+  assert.equal(hiddenBasemap.show3DBuildings, true)
+  assert.equal(hiddenBasemap.isDarkBasemap, false)
+
+  const fallback = resolveAmapDisplayConfig('unknown-style', {
+    basemapVisible: true,
+    roadNetVisible: true,
+    is3DMode: false,
+  })
+  assert.equal(fallback.option.id, DEFAULT_BASEMAP_STYLE)
+})
+
+test('getHexDemandFillStyle distinguishes missing null from known zero and interpolates heat ramp', () => {
+  const missing = getHexDemandFillStyle(null)
+  const missingUndefined = getHexDemandFillStyle(undefined)
+  const zero = getHexDemandFillStyle(0)
+  const low = getHexDemandFillStyle(10)
+  const high = getHexDemandFillStyle(88)
+
+  assert.deepEqual(missing, { fillColor: '#0f766e', fillOpacity: 0.08 })
+  assert.deepEqual(missingUndefined, missing)
+  assert.deepEqual(zero, { fillColor: '#cbd5e1', fillOpacity: 0.12 })
+  assert.notEqual(missing.fillColor, zero.fillColor)
+  assert.match(low.fillColor, /^#[0-9a-f]{6}$/)
+  assert.equal(high.fillColor, '#f97316')
+  assert.ok(high.fillOpacity > low.fillOpacity)
+})
