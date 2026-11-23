@@ -13,6 +13,7 @@ import {
   DEFAULT_3D_ROTATION,
   DEFAULT_BASEMAP_STYLE,
   DEFAULT_MAP_ZOOM,
+  fromMapCoordinate,
   getHexDemandFillStyle,
   resolveAmapDisplayConfig,
   toMapCoordinate,
@@ -54,6 +55,14 @@ import MapSearchBox from './MapSearchBox.vue'
 import MapLegendControl from './MapLegendControl.vue'
 // 导入仿高德右下角底图图层切换器子组件
 import MapBasemapSwitcher from './MapBasemapSwitcher.vue'
+// 导入服务监控站点条件详情浮窗与纯数据模型（与需求分析共享同一个高德地图实例）
+import ServiceStationPopover from '../../service/components/ServiceStationPopover.vue'
+import {
+  classifyServiceStation,
+  SERVICE_MAP_MODES,
+  SERVICE_STATION_STATUS,
+  summarizeServiceStations,
+} from '../../service/models/serviceMap.js'
 
 const props = defineProps({
   activeTab: {
@@ -73,6 +82,15 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  // 服务监控专用：顶栏研究车程阈值（分钟）与刷新序号
+  travelTimeMinutes: {
+    type: Number,
+    default: 10,
+  },
+  refreshTrigger: {
+    type: Number,
+    default: 0,
+  },
 })
 
 const emit = defineEmits([
@@ -80,12 +98,18 @@ const emit = defineEmits([
   'select-grid',
   // 将网格需求快照、格内站点、加载状态等同步给左侧网格信息面板
   'panel-context-change',
+  // 服务监控模式：将站点供给分类计数与当前选中站点同步给父组件
+  'service-map-context',
 ])
 
 const MAP_MODES = [
   { key: 'demand', label: '需求强度' },
   { key: 'supply_demand', label: '供需分析' },
 ]
+
+const isMonitoringTab = computed(() => props.activeTab === 'monitoring')
+const serviceActiveMode = ref('partition')
+const selectedServiceStationId = ref('')
 
 // 魏都区核心商圈默认 3D 观察点（未选中网格且当前视野过远时推进到这里展示高德全城 3D 建筑）
 const DEFAULT_3D_FOCUS_WGS84 = [113.852, 34.035]
@@ -156,6 +180,9 @@ let boundaryPolygons = []
 let hexPolygonsById = new Map()
 let hexSummariesById = new Map()
 let stationOverlayGroup = null
+let stationMarkerItems = []
+let selectedServiceHaloMarker = null
+let savedDemandHexVisible = true
 let poiOverlayGroupsByCategory = new Map()
 let poiGcj02FeaturesByCategory = new Map()
 let resizeObserver = null
@@ -354,6 +381,40 @@ watch(
   { immediate: true },
 )
 
+// 【服务监控模式计算流水线】共享同一份 rawStationsWgs84，不重复请求或新建地图实例
+const serviceStationSummary = computed(() => (
+  summarizeServiceStations(rawStationsWgs84.value, props.timePeriod)
+))
+
+const selectedServiceStation = computed(() => (
+  serviceStationSummary.value.stations.find(item => item.id === selectedServiceStationId.value) || null
+))
+
+const serviceModeNote = computed(() => {
+  if (!isMonitoringTab.value) return ''
+  if (serviceActiveMode.value === 'travel_time') {
+    return `当前为「道路耗时」预览模式（研究阈值 ${props.travelTimeMinutes} 分钟）：S2 有向路网最短时间将在下一步接入，暂不绘制虚假等时圈。`
+  }
+  if (serviceActiveMode.value === 'trend') {
+    return '当前为「运行趋势」情景视图：点击地图任意充电站可查看该时段情景电价与可用率。'
+  }
+  return ''
+})
+
+watch(
+  [serviceStationSummary, selectedServiceStation, mapLoaded, boundaryLoading, stationsLoading, boundaryError, stationsError, mapError],
+  () => {
+    emit('service-map-context', {
+      mapLoaded: mapLoaded.value,
+      loading: boundaryLoading.value || stationsLoading.value,
+      error: boundaryError.value || stationsError.value || mapError.value,
+      counts: serviceStationSummary.value.counts,
+      selectedStation: selectedServiceStation.value,
+    })
+  },
+  { immediate: true },
+)
+
 // 计算单个六边形在当前需求快照 + 悬停态 + 选中态 + 底图明暗下的样式
 function computeHexPolygonOptions(gridId) {
   const snapshot = demandSnapshot.value
@@ -545,9 +606,13 @@ function clearHexGridOverlays() {
   hoverGridId = ''
 }
 
+let lastHexClickTimestamp = 0
+
 function handleHexPolygonClick(gridId) {
+  if (isMonitoringTab.value) return
   const summary = hexSummariesById.get(gridId)
   if (!summary) return
+  lastHexClickTimestamp = typeof performance !== 'undefined' ? performance.now() : Date.now()
   userHasManuallyChangedGrid = true
   if (props.selectedGrid?.gridId === summary.gridId) {
     if (!calloutOpen.value) {
@@ -561,6 +626,21 @@ function handleHexPolygonClick(gridId) {
   }
   calloutOpen.value = true
   emit('select-grid', summary)
+}
+
+// 地图底板点击兜底：当用户点在充电站圆点、POI 圆点或边界轮廓线上时，事件冒泡到 map 后仍能按坐标精准切换对应六边形
+function handleMapClick(event) {
+  if (!hexGridVisible.value || !rawHexGridWgs84.value || !event?.lnglat) return
+  const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
+  if (now - lastHexClickTimestamp < 80) return
+  const lng = typeof event.lnglat.getLng === 'function' ? event.lnglat.getLng() : event.lnglat.lng
+  const lat = typeof event.lnglat.getLat === 'function' ? event.lnglat.getLat() : event.lnglat.lat
+  if (!Number.isFinite(lng) || !Number.isFinite(lat)) return
+  const wgs84Point = fromMapCoordinate([lng, lat], 'street')
+  const hit = findHexGridSummaryAtLngLat(rawHexGridWgs84.value, wgs84Point)
+  if (hit?.gridId) {
+    handleHexPolygonClick(hit.gridId)
+  }
 }
 
 // 根据研究区边界与安全边长生成 WGS84 六边形网格，转为 GCJ-02 并用高德 Polygon 渲染
@@ -588,6 +668,7 @@ function rebuildHexGrid() {
     const polygon = new AMapRef.Polygon({
       path: ring,
       cursor: 'pointer',
+      bubble: false,
       visible: hexGridVisible.value,
       ...computeHexPolygonOptions(summary.gridId),
     })
@@ -695,17 +776,36 @@ async function loadWeiduBoundary() {
     }
 
     const polygonPaths = extractPolygonPaths(displayGcj02GeoJSON)
-    boundaryPolygons = polygonPaths.map(path => new AMapRef.Polygon({
-      path,
-      fillColor: '#0f766e',
-      fillOpacity: 0.04,
-      strokeColor: isDarkBasemapActive ? '#2dd4bf' : '#0f766e',
-      strokeWeight: 2.5,
-      strokeOpacity: 0.95,
-      zIndex: 40,
-      bubble: true,
-      visible: boundaryVisible.value,
-    }))
+    const boundaryStrokeColor = isDarkBasemapActive ? '#2dd4bf' : '#0f766e'
+    // 将行政边界拆分为「底层浅填充 Polygon（zIndex=10，低于六边形避免拦截点击/悬停）」
+    // +「顶层纯描边 Polyline（zIndex=40，无内部填充不遮挡六边形交互）」，兼顾边界清晰度与六边形可点击性
+    boundaryPolygons = []
+    for (const polyRings of polygonPaths) {
+      boundaryPolygons.push(new AMapRef.Polygon({
+        path: polyRings,
+        fillColor: '#0f766e',
+        fillOpacity: 0.04,
+        strokeColor: boundaryStrokeColor,
+        strokeWeight: 0,
+        strokeOpacity: 0,
+        zIndex: 10,
+        bubble: true,
+        visible: boundaryVisible.value,
+      }))
+      for (const ring of polyRings) {
+        if (!Array.isArray(ring) || ring.length < 2) continue
+        boundaryPolygons.push(new AMapRef.Polyline({
+          path: ring,
+          strokeColor: boundaryStrokeColor,
+          strokeWeight: 2.5,
+          strokeOpacity: 0.95,
+          lineJoin: 'round',
+          zIndex: 40,
+          bubble: true,
+          visible: boundaryVisible.value,
+        }))
+      }
+    }
 
     if (boundaryPolygons.length > 0) {
       map.add(boundaryPolygons)
@@ -848,11 +948,126 @@ async function loadWeiduPois() {
   }
 }
 
+function syncSelectedServiceHalo(station) {
+  if (!map || !AMapRef) return
+  if (selectedServiceHaloMarker) {
+    map.remove(selectedServiceHaloMarker)
+    selectedServiceHaloMarker = null
+  }
+  if (!isMonitoringTab.value || !station) return
+  const gcj02 = toMapCoordinate([station.lng, station.lat], 'street')
+  selectedServiceHaloMarker = new AMapRef.CircleMarker({
+    center: gcj02,
+    radius: 12,
+    fillColor: station.statusColor,
+    fillOpacity: 0.22,
+    strokeColor: station.statusColor,
+    strokeWeight: 2,
+    strokeOpacity: 0.95,
+    zIndex: 65,
+    visible: stationsVisible.value,
+    bubble: true,
+  })
+  map.add(selectedServiceHaloMarker)
+}
+
+function syncStationMarkerStyles() {
+  const monitoring = isMonitoringTab.value
+  for (const item of stationMarkerItems) {
+    if (monitoring) {
+      const status = classifyServiceStation(item.feature)
+      item.marker.setOptions({
+        radius: status.key === 'available' ? 6 : 5.5,
+        fillColor: status.color,
+        fillOpacity: 0.92,
+        strokeColor: '#ffffff',
+        strokeWeight: 1.8,
+        zIndex: status.key === 'unavailable' ? 62 : 60,
+        cursor: 'pointer',
+        bubble: false,
+      })
+    } else {
+      item.marker.setOptions({
+        radius: 5.5,
+        fillColor: '#0284c7',
+        fillOpacity: 0.95,
+        strokeColor: '#ffffff',
+        strokeWeight: 1.8,
+        zIndex: 60,
+        cursor: 'default',
+        bubble: true,
+      })
+    }
+  }
+  if (!monitoring) {
+    syncSelectedServiceHalo(null)
+  } else if (selectedServiceStation.value) {
+    syncSelectedServiceHalo(selectedServiceStation.value)
+  }
+}
+
+function handleStationMarkerClick(stationId) {
+  if (!isMonitoringTab.value || !stationId) return
+  selectedServiceStationId.value = stationId
+  const matched = serviceStationSummary.value.stations.find(item => item.id === stationId) || null
+  syncSelectedServiceHalo(matched)
+}
+
+function clearSelectedServiceStation() {
+  selectedServiceStationId.value = ''
+  syncSelectedServiceHalo(null)
+}
+
+function focusServiceStation(station) {
+  if (!station) return
+  selectedServiceStationId.value = station.id
+  syncSelectedServiceHalo(station)
+  focusStation(station)
+}
+
+watch(isMonitoringTab, nextMonitoring => {
+  if (nextMonitoring) {
+    savedDemandHexVisible = hexGridVisible.value
+    hexGridVisible.value = false
+    for (const polygon of hexPolygonsById.values()) {
+      polygon.hide()
+    }
+    calloutOpen.value = false
+    if (!stationsVisible.value) {
+      stationsVisible.value = true
+      stationOverlayGroup?.show()
+    }
+  } else {
+    hexGridVisible.value = savedDemandHexVisible
+    for (const polygon of hexPolygonsById.values()) {
+      if (savedDemandHexVisible) polygon.show()
+      else polygon.hide()
+    }
+    selectedServiceStationId.value = ''
+  }
+  syncStationMarkerStyles()
+})
+
+watch(
+  () => props.refreshTrigger,
+  nextVal => {
+    if (isMonitoringTab.value && nextVal > 0 && mapLoaded.value) {
+      void loadWeiduBoundary()
+      void loadWeiduStations()
+    }
+  },
+)
+
 function toggleStationsVisibility() {
   stationsVisible.value = !stationsVisible.value
   if (!stationOverlayGroup) return
-  if (stationsVisible.value) stationOverlayGroup.show()
-  else stationOverlayGroup.hide()
+  if (stationsVisible.value) {
+    stationOverlayGroup.show()
+    selectedServiceHaloMarker?.show()
+  } else {
+    stationOverlayGroup.hide()
+    selectedServiceHaloMarker?.hide()
+  }
 }
 
 async function loadWeiduStations() {
@@ -876,13 +1091,20 @@ async function loadWeiduStations() {
       map.remove(stationOverlayGroup)
       stationOverlayGroup = null
     }
+    stationMarkerItems = []
 
     const displayGcj02Stations = toMapGeoJSON(rawWgs84Stations, 'street')
     const markers = []
-    for (const feature of displayGcj02Stations.features) {
-      const coords = feature?.geometry?.coordinates
+    for (let i = 0; i < displayGcj02Stations.features.length; i += 1) {
+      const displayFeature = displayGcj02Stations.features[i]
+      const rawFeature = rawWgs84Stations.features[i] || displayFeature
+      const coords = displayFeature?.geometry?.coordinates
       if (!Array.isArray(coords) || coords.length < 2) continue
-      markers.push(new AMapRef.CircleMarker({
+
+      const stationId = String(
+        rawFeature?.properties?.id || rawFeature?.properties?.source_id || `station-${i}`,
+      )
+      const marker = new AMapRef.CircleMarker({
         center: [coords[0], coords[1]],
         radius: 5.5,
         fillColor: '#0284c7',
@@ -891,11 +1113,19 @@ async function loadWeiduStations() {
         strokeWeight: 1.8,
         zIndex: 60,
         bubble: true,
-      }))
+      })
+
+      marker.on('click', () => {
+        handleStationMarkerClick(stationId)
+      })
+
+      stationMarkerItems.push({ marker, stationId, feature: rawFeature })
+      markers.push(marker)
     }
 
     stationOverlayGroup = new AMapRef.OverlayGroup(markers)
     map.add(stationOverlayGroup)
+    syncStationMarkerStyles()
     if (!stationsVisible.value) {
       stationOverlayGroup.hide()
     }
@@ -984,6 +1214,21 @@ function closeCalloutPopup() {
 
 function handleSelectSearchSuggestion(item) {
   if (!item || !map) return
+  if (isMonitoringTab.value) {
+    if (item.kind === 'station') {
+      const matched = serviceStationSummary.value.stations.find(
+        st => st.name === item.title
+          || (Math.abs(st.lng - item.lng) < 1e-5 && Math.abs(st.lat - item.lat) < 1e-5),
+      )
+      if (matched) {
+        selectedServiceStationId.value = matched.id
+        syncSelectedServiceHalo(matched)
+      }
+    }
+    const targetZoom = Math.max(map.getZoom(), is3DMode.value ? DEFAULT_3D_MIN_ZOOM : 15)
+    map.setZoomAndCenter(targetZoom, toMapCoordinate([item.lng, item.lat], 'street'), false, 600)
+    return
+  }
   userHasManuallyChangedGrid = true
   if (item.gridSummary) {
     calloutOpen.value = true
@@ -1022,6 +1267,7 @@ function focusGrid(gridSummary) {
 defineExpose({
   focusGrid,
   focusStation,
+  clearServiceStation: clearSelectedServiceStation,
   retryPois: loadWeiduPois,
   retryStations: loadWeiduStations,
 })
@@ -1099,6 +1345,7 @@ onMounted(async () => {
     map.on('rotatechange', scheduleSelectedGridProjection)
     map.on('pitchchange', scheduleSelectedGridProjection)
     map.on('moveend', syncViewState)
+    map.on('click', handleMapClick)
 
     // 打开页面并发启动：定位当前位置 + 边界与网格 + POI + 充电站
     locateUser({ isInitial: true })
@@ -1154,8 +1401,14 @@ onBeforeUnmount(() => {
     map.off('rotatechange', scheduleSelectedGridProjection)
     map.off('pitchchange', scheduleSelectedGridProjection)
     map.off('moveend', syncViewState)
+    map.off('click', handleMapClick)
     clearHexGridOverlays()
     clearPoiOverlays()
+    if (selectedServiceHaloMarker) {
+      map.remove(selectedServiceHaloMarker)
+      selectedServiceHaloMarker = null
+    }
+    stationMarkerItems = []
     if (stationOverlayGroup) {
       map.remove(stationOverlayGroup)
       stationOverlayGroup = null
@@ -1175,11 +1428,35 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="demand-map-card" aria-label="需求地图">
+  <section class="demand-map-card" :aria-label="isMonitoringTab ? '服务与监控地图' : '需求地图'">
     <header class="card-toolbar">
       <div class="toolbar-left">
-        <h2 class="card-title">需求地图</h2>
-        <div class="mode-switch" role="tablist" aria-label="地图展示模式">
+        <h2 class="card-title">{{ isMonitoringTab ? '服务与监控地图' : '需求地图' }}</h2>
+        <div
+          v-if="isMonitoringTab"
+          class="mode-switch"
+          role="tablist"
+          aria-label="服务地图视角"
+        >
+          <button
+            v-for="mode in SERVICE_MAP_MODES"
+            :key="mode.key"
+            type="button"
+            role="tab"
+            class="mode-btn"
+            :class="{ 'is-active': serviceActiveMode === mode.key }"
+            :aria-selected="serviceActiveMode === mode.key"
+            @click="serviceActiveMode = mode.key"
+          >
+            {{ mode.label }}
+          </button>
+        </div>
+        <div
+          v-else
+          class="mode-switch"
+          role="tablist"
+          aria-label="地图展示模式"
+        >
           <button
             v-for="mode in MAP_MODES"
             :key="mode.key"
@@ -1196,8 +1473,15 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="toolbar-right">
-        <!-- 六边形边长调节控件组：支持滑块拖动与精确数值输入，并严格受限于安全范围内 -->
-        <label class="hex-size-control" title="调整正六边形网格边长">
+        <!-- 服务监控模式显示研究车程阈值徽标；需求分析模式显示六边形边长调节控件组 -->
+        <span
+          v-if="isMonitoringTab"
+          class="threshold-badge"
+          title="联动顶栏研究车程阈值情景"
+        >
+          {{ props.travelTimeMinutes }} 分钟车程
+        </span>
+        <label v-else class="hex-size-control" title="调整正六边形网格边长">
           <span class="control-label">网格边长</span>
           <input
             type="range"
@@ -1271,9 +1555,11 @@ onBeforeUnmount(() => {
       <div ref="mapContainerEl" class="map-canvas"></div>
 
       <HexGridCalloutPopup
-        v-if="props.selectedGrid && calloutOpen"
+        v-if="!isMonitoringTab && props.selectedGrid && calloutOpen"
         :selected-grid="props.selectedGrid"
         :grid-detail="selectedGridDetail"
+        :district-owner-total="demandSnapshot?.districtOwnerScale?.totalVehicles ?? null"
+        :global-peak="demandSnapshot?.globalPeak ?? null"
         :pois-loading="poiLoading"
         :pois-error="poiError"
         :stations-loading="stationsLoading"
@@ -1286,6 +1572,20 @@ onBeforeUnmount(() => {
         @retry-stations="loadWeiduStations"
       />
 
+      <!-- 服务监控模式：右侧按需弹出选中站点的真实条件详情卡 -->
+      <ServiceStationPopover
+        v-if="isMonitoringTab && selectedServiceStation"
+        :station="selectedServiceStation"
+        :time-period="props.timePeriod"
+        @close="clearSelectedServiceStation"
+        @focus-station="focusServiceStation"
+      />
+
+      <!-- 服务监控模式：道路耗时/运行趋势口径提示 -->
+      <div v-if="serviceModeNote" class="mode-notice-pill" role="status">
+        {{ serviceModeNote }}
+      </div>
+
       <!-- 左上角地图搜索联想框 -->
       <MapSearchBox
         :hex-grid-wgs84="rawHexGridWgs84"
@@ -1295,8 +1595,28 @@ onBeforeUnmount(() => {
         @select-suggestion="handleSelectSearchSuggestion"
       />
 
-      <!-- 左下角动态图例：默认折叠，展开后随画布显隐图层与选中六边形实时联动 -->
+      <!-- 左下角图例：服务监控展示站点供给分类图例，需求分析展示动态折叠图例 -->
+      <div
+        v-if="isMonitoringTab"
+        class="service-legend-bar"
+        aria-label="服务监控地图图例"
+      >
+        <span class="service-legend-title">图例</span>
+        <span class="service-legend-entry">
+          <span class="service-legend-dot" :style="{ backgroundColor: SERVICE_STATION_STATUS.available.color }"></span>
+          <span>可用（{{ serviceStationSummary.counts.available }}）</span>
+        </span>
+        <span class="service-legend-entry">
+          <span class="service-legend-dot" :style="{ backgroundColor: SERVICE_STATION_STATUS.unavailable.color }"></span>
+          <span>非公开/暂停（{{ serviceStationSummary.counts.unavailable }}）</span>
+        </span>
+        <span class="service-legend-entry">
+          <span class="service-legend-dot" :style="{ backgroundColor: SERVICE_STATION_STATUS.review.color }"></span>
+          <span>区外/待核（{{ serviceStationSummary.counts.review }}）</span>
+        </span>
+      </div>
       <MapLegendControl
+        v-else
         :mounted-ready="mapMounted"
         :boundary-visible="boundaryVisible"
         :hex-grid-visible="hexGridVisible"
@@ -1831,5 +2151,72 @@ onBeforeUnmount(() => {
 :global(.amap-scalecontrol) {
   left: 12px !important;
   bottom: 32px !important;
+}
+
+.threshold-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid #a7f3d0;
+  border-radius: 6px;
+  background: #ecfdf5;
+  font-size: 12px;
+  font-weight: 600;
+  color: #047857;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.mode-notice-pill {
+  position: absolute;
+  top: 12px;
+  left: 296px;
+  right: 64px;
+  max-width: 460px;
+  z-index: 9;
+  padding: 6px 12px;
+  border: 1px solid #bae6fd;
+  border-radius: 8px;
+  background: rgba(240, 249, 255, 0.94);
+  font-size: 11.5px;
+  color: #0369a1;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08);
+}
+
+.service-legend-bar {
+  position: absolute;
+  left: 12px;
+  bottom: 66px;
+  z-index: 8;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 11px;
+  border: 1px solid #cbd5e1;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.94);
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08);
+  font-size: 11.5px;
+  color: #334155;
+}
+
+.service-legend-title {
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.service-legend-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.service-legend-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
 }
 </style>

@@ -11,10 +11,25 @@ import TopNavBar from './shared/layout/TopNavBar.vue'
 import GridInfoPanel from './features/map/components/GridInfoPanel.vue'
 // 导入中间「需求地图」卡片组件，负责初始化 MapLibre 并加载高德标准底图
 import DemandMapCard from './features/map/components/DemandMapCard.vue'
-// 导入地图下方「24 小时需求曲线」面板（联动日型与四时段）
+// 导入地图下方「24 小时需求曲线」面板（占满底部全宽，联动日型、四时段与选中六边形）
 import HourlyDemandCurveCard from './features/map/components/HourlyDemandCurveCard.vue'
-// 导入地图下方右侧「时段功能区需求」雷达图卡片（与 24 小时需求曲线并排组成紧凑分析带）
-import DistrictDemandRadarCard from './features/map/components/DistrictDemandRadarCard.vue'
+// 导入服务监控顶栏情景参数模型（车程阈值、分时路网情景、数据口径常量）
+import {
+  DEFAULT_TRAVEL_TIME_MIN,
+  normalizeTravelTimeMinutes,
+  resolveRoadTrafficScenario,
+  SERVICE_DATA_SCOPE,
+  TRAVEL_TIME_OPTIONS,
+} from './features/service/models/serviceNav.js'
+// 导入服务监控底部通栏「24 小时服务监控」曲线卡（已将 +1h 预测集成到曲线，不设独立右下角预测卡）
+import ServiceHourlyCurveCard from './features/service/components/ServiceHourlyCurveCard.vue'
+// 导入服务监控左上角「情景实况」卡片（当前负荷、+1h 预测与 24 小时开闭时段方格条）
+import ServiceLiveStatusCard from './features/service/components/ServiceLiveStatusCard.vue'
+// 导入服务监控小时与四时段双向映射工具
+import {
+  getTimePeriodHourRange,
+  hourToTimePeriod,
+} from './features/service/models/serviceHourlyCurve.js'
 
 // 主导航模块字典：集中定义唯一键 key、显示文案 label、以及对应的地址栏 hash 路由
 const NAV_TABS = [
@@ -45,6 +60,7 @@ const DEFAULT_STATE = {
   tab: 'demand',
   dayType: 'weekday',
   timePeriod: 'morning',
+  travelTimeMinutes: DEFAULT_TRAVEL_TIME_MIN,
 }
 
 // 当前激活的导航模块 key（由 App.vue 统一持有，遵循单向数据流，后续供地图/图表共同读取）
@@ -53,6 +69,15 @@ const activeTab = ref(DEFAULT_STATE.tab)
 const dayType = ref(DEFAULT_STATE.dayType)
 // 当前选中的时段（默认上午）
 const timePeriod = ref(DEFAULT_STATE.timePeriod)
+// 服务监控专用：当前选中的研究车程阈值（5 / 10 / 15 分钟，默认 10 分钟）
+const travelTimeMinutes = ref(DEFAULT_STATE.travelTimeMinutes)
+// 服务监控专用：当前聚焦小时（0~23），在左上角开闭时段方格、底部 24h 曲线与顶栏时段之间双向同步
+const serviceActiveHour = ref(getTimePeriodHourRange(DEFAULT_STATE.timePeriod).defaultHour)
+// 服务监控专用：点击「刷新」按钮递增的序号，供后续 S1–S4 面板监听重算或重载数据
+const serviceRefreshCount = ref(0)
+// 服务监控专用：「刷新」按钮的短暂视觉反馈状态与对应定时器句柄
+const serviceRefreshing = ref(false)
+let serviceRefreshTimer = null
 // 右侧「分析设置」按钮的开关状态（true 表示已开启，false 表示关闭）
 const settingsOpen = ref(false)
 // 【① 跨组件核心状态】当前在地图（点击/自动定位）、搜索框或 Top 5 榜单中选中的六边形网格摘要（未选中时为 null），由 App.vue 统一持有
@@ -61,6 +86,14 @@ const selectedGrid = ref(null)
 const demandMapRef = ref(null)
 // 【③ 左侧面板实时上下文】接收 DemandMapCard 算好后上抛的快照、选中格详情、Top 5 榜单及加载/错误状态，再下发给 GridInfoPanel
 const gridPanelContext = ref({})
+// 服务监控地图上报的站点统计与当前选中站点上下文
+const serviceMapContext = ref({
+  mapLoaded: false,
+  loading: false,
+  error: '',
+  counts: { total: 0, available: 0, unavailable: 0, review: 0, insideBoundary: 0, outsideBoundary: 0 },
+  selectedStation: null,
+})
 
 // 计算属性：根据 activeTab 动态查找对应的 hash 字符串（如 '#/planning/overview'）
 const currentRouteHash = computed(() => {
@@ -69,6 +102,19 @@ const currentRouteHash = computed(() => {
   // 若找到则取其 hash；若意外未命中则回退到第一项默认 hash，防止界面出现 undefined
   return matched ? matched.hash : NAV_TABS[0].hash
 })
+
+// 服务监控派生情景：根据当前日型与时段自动计算路网情景标签（如「路网早高峰」）
+const currentRoadScenario = computed(() => (
+  resolveRoadTrafficScenario(dayType.value, timePeriod.value)
+))
+
+const currentDayTypeLabel = computed(() => (
+  DAY_TYPE_OPTIONS.find(option => option.value === dayType.value)?.label || '工作日'
+))
+
+const currentTimePeriodLabel = computed(() => (
+  TIME_OPTIONS.find(option => option.value === timePeriod.value)?.label || '上午'
+))
 
 // 从浏览器地址栏同步激活页签（用于初次打开带 hash 的链接，或用户点浏览器前进/后退）
 function syncHashFromUrl() {
@@ -105,6 +151,49 @@ function changeDayType(nextDayType) {
 // 更新时段筛选状态（响应子组件 change-time-period 事件）
 function changeTimePeriod(nextPeriod) {
   timePeriod.value = nextPeriod
+  if (hourToTimePeriod(serviceActiveHour.value) !== nextPeriod) {
+    serviceActiveHour.value = getTimePeriodHourRange(nextPeriod).defaultHour
+  }
+}
+
+// 同步服务监控精确小时（响应左上角开闭时段方格点击或底部 24h 曲线游标）
+function changeServiceHour(nextHour) {
+  const safeHour = Math.max(0, Math.min(23, Math.floor(Number(nextHour) || 0)))
+  serviceActiveHour.value = safeHour
+  const nextPeriod = hourToTimePeriod(safeHour)
+  if (nextPeriod !== timePeriod.value) {
+    timePeriod.value = nextPeriod
+  }
+}
+
+// 清除服务监控地图当前选中的站点（切回全区情景汇总）
+function clearServiceStation() {
+  demandMapRef.value?.clearServiceStation?.()
+}
+
+// 更新服务监控车程阈值（响应子组件 change-travel-time 事件，仅允许 5 / 10 / 15 分钟）
+function changeTravelTime(nextMinutes) {
+  travelTimeMinutes.value = normalizeTravelTimeMinutes(nextMinutes)
+}
+
+// 触发服务监控刷新：递增刷新计数供后续 S1–S4 面板监听重载，并附带短暂视觉反馈与安全定时器清理
+function refreshServiceView() {
+  serviceRefreshCount.value += 1
+  serviceRefreshing.value = true
+  if (serviceRefreshTimer !== null) {
+    window.clearTimeout(serviceRefreshTimer)
+  }
+  serviceRefreshTimer = window.setTimeout(() => {
+    serviceRefreshing.value = false
+    serviceRefreshTimer = null
+  }, 450)
+}
+
+// 接收服务监控地图上报的站点供给统计与选中站点详情
+function handleServiceMapContext(nextContext) {
+  if (nextContext) {
+    serviceMapContext.value = nextContext
+  }
 }
 
 // 切换「分析设置」开关状态（响应子组件 toggle-settings 事件）
@@ -161,8 +250,11 @@ function resetFilters() {
   selectTab(DEFAULT_STATE.tab)
   // 恢复默认日型
   dayType.value = DEFAULT_STATE.dayType
-  // 恢复默认时段
+  // 恢复默认时段与服务监控聚焦小时
   timePeriod.value = DEFAULT_STATE.timePeriod
+  serviceActiveHour.value = getTimePeriodHourRange(DEFAULT_STATE.timePeriod).defaultHour
+  // 恢复默认研究车程阈值（10 分钟）
+  travelTimeMinutes.value = DEFAULT_STATE.travelTimeMinutes
   // 关闭设置按钮的激活态
   settingsOpen.value = false
   // 同步清空地图选中的网格高亮
@@ -185,11 +277,16 @@ onMounted(() => {
 onBeforeUnmount(() => {
   // 移除挂载时注册的全局事件监听，防止内存泄漏或卸载后误触发回调
   window.removeEventListener('hashchange', syncHashFromUrl)
+  // 清理服务监控刷新按钮可能尚未触发的定时器，避免组件卸载后悬空回调
+  if (serviceRefreshTimer !== null) {
+    window.clearTimeout(serviceRefreshTimer)
+    serviceRefreshTimer = null
+  }
 })
 </script>
 
 <template>
-  <!-- 顶部全局导航栏 -->
+  <!-- 顶部全局导航栏：在需求分析与服务监控之间按模块切换专属情景控件 -->
   <TopNavBar
     :active-tab="activeTab"
     :route-hash="currentRouteHash"
@@ -199,51 +296,120 @@ onBeforeUnmount(() => {
     :nav-tabs="NAV_TABS"
     :day-type-options="DAY_TYPE_OPTIONS"
     :time-period-options="TIME_OPTIONS"
+    :travel-time-minutes="travelTimeMinutes"
+    :travel-time-options="TRAVEL_TIME_OPTIONS"
+    :road-scenario="currentRoadScenario"
+    :data-scope-label="SERVICE_DATA_SCOPE.label"
+    :data-scope-note="SERVICE_DATA_SCOPE.note"
+    :refreshing="serviceRefreshing"
     @select-tab="selectTab"
     @change-day-type="changeDayType"
     @change-time-period="changeTimePeriod"
+    @change-travel-time="changeTravelTime"
+    @refresh-service="refreshServiceView"
     @toggle-settings="toggleSettings"
     @export-analysis="exportAnalysis"
     @reset-filters="resetFilters"
   />
 
-  <!-- 主工作区容器：干净桌面两栏（左侧四卡网格信息栏 + 右侧阔屏需求地图与下方时间/时段分析带） -->
+  <!-- 主工作区容器：左右两栏共享同一个 DemandMapCard 高德地图实例；切换需求分析/服务监控时仅按页签切换左栏、地图图层模式与底部曲线 -->
   <main class="workspace-shell">
     <div class="workspace-layout">
+      <aside
+        v-if="activeTab === 'monitoring'"
+        class="service-sidebar-column"
+        aria-label="服务监控左侧面板栏"
+      >
+        <ServiceLiveStatusCard
+          :day-type="dayType"
+          :active-hour="serviceActiveHour"
+          :selected-station="serviceMapContext.selectedStation"
+          @change-hour="changeServiceHour"
+          @clear-station="clearServiceStation"
+        />
+
+        <section class="service-stage-card">
+          <header class="service-preview-header">
+            <div>
+              <h2 class="service-preview-title">服务监控 · 情景参数同步</h2>
+              <p class="service-preview-subtitle">
+                后续将按 S1–S4 陆续接入「站点监控总览」「时段服务效能」与「监控告警」。
+              </p>
+            </div>
+            <span class="service-preview-route">{{ currentRouteHash }}</span>
+          </header>
+
+          <dl class="service-state-list">
+            <div class="service-state-row">
+              <dt>日型与时段</dt>
+              <dd>{{ currentDayTypeLabel }} · {{ currentTimePeriodLabel }}</dd>
+            </div>
+            <div class="service-state-row">
+              <dt>路网情景标签</dt>
+              <dd>{{ currentRoadScenario.label }}</dd>
+            </div>
+            <div class="service-state-row">
+              <dt>研究车程阈值</dt>
+              <dd>{{ travelTimeMinutes }} 分钟（可调）</dd>
+            </div>
+            <div class="service-state-row">
+              <dt>站点图层统计</dt>
+              <dd>
+                共 {{ serviceMapContext.counts.total }} 处（可用 {{ serviceMapContext.counts.available }} · 非公开 {{ serviceMapContext.counts.unavailable }}）
+              </dd>
+            </div>
+          </dl>
+
+          <p class="service-preview-note">
+            {{ SERVICE_DATA_SCOPE.note }}
+          </p>
+        </section>
+      </aside>
+
       <GridInfoPanel
+        v-else
         :day-type="dayType"
         :time-period="timePeriod"
         :selected-grid="selectedGrid"
         :panel-context="gridPanelContext"
-        @clear-grid="selectGrid(null)"
+        @change-time-period="changeTimePeriod"
         @focus-grid="handleFocusGrid"
         @focus-station="handleFocusStation"
         @retry-pois="handleRetryPois"
         @retry-stations="handleRetryStations"
       />
 
-      <section class="center-map-column" aria-label="需求地图与时间分析带区域">
+      <section class="center-map-column" aria-label="主地图与时间分析带区域">
         <DemandMapCard
           ref="demandMapRef"
           class="center-map-card"
           :active-tab="activeTab"
           :day-type="dayType"
           :time-period="timePeriod"
+          :travel-time-minutes="travelTimeMinutes"
+          :refresh-trigger="serviceRefreshCount"
           :selected-grid="selectedGrid"
           @select-grid="selectGrid"
           @panel-context-change="handlePanelContextChange"
+          @service-map-context="handleServiceMapContext"
         />
 
-        <div class="bottom-analysis-band" aria-label="24 小时需求曲线与时段功能区雷达分析带">
+        <!-- 通栏底部时间曲线：服务监控使用集成 +1h 推演的服务曲线，需求分析使用全宽 24 小时需求曲线 -->
+        <ServiceHourlyCurveCard
+          v-if="activeTab === 'monitoring'"
+          :day-type="dayType"
+          :time-period="timePeriod"
+          :active-hour="serviceActiveHour"
+          @change-hour="changeServiceHour"
+          @change-time-period="changeTimePeriod"
+        />
+
+        <div v-else class="bottom-analysis-band" aria-label="24 小时需求曲线全宽分析带">
           <HourlyDemandCurveCard
             :day-type="dayType"
             :time-period="timePeriod"
-            @change-time-period="changeTimePeriod"
-          />
-
-          <DistrictDemandRadarCard
-            :day-type="dayType"
-            :time-period="timePeriod"
+            :selected-grid="selectedGrid"
+            :grid-detail="gridPanelContext.gridDetail || null"
             @change-time-period="changeTimePeriod"
           />
         </div>
@@ -304,32 +470,116 @@ onBeforeUnmount(() => {
   height: auto !important;
 }
 
-/* 地图下方紧凑时间分析带：左「24 小时需求曲线」 + 右「时段功能区需求雷达图」 */
+/* 地图下方全宽 24 小时需求曲线分析带 */
 .bottom-analysis-band {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 468px;
-  gap: 12px;
+  grid-template-columns: minmax(0, 1fr);
   align-items: stretch;
   flex-shrink: 0;
-}
-
-@media (max-width: 1440px) {
-  .bottom-analysis-band {
-    grid-template-columns: minmax(0, 1fr) 396px;
-    gap: 10px;
-  }
-}
-
-@media (max-width: 1120px) {
-  .bottom-analysis-band {
-    grid-template-columns: minmax(0, 1fr) 336px;
-    gap: 8px;
-  }
 }
 
 @media (max-height: 860px) {
   .center-map-column {
     gap: 8px;
   }
+}
+
+/* 服务监控左侧待接入状态栏与地图占位：底部已由通栏 ServiceHourlyCurveCard 承接（无右下角独立 1h 预测卡） */
+.service-sidebar-column {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.service-stage-card {
+  flex: 1;
+  min-height: 0;
+  padding: 16px 18px;
+  border: 1px solid #dbe4ee;
+  border-radius: 14px;
+  background: #ffffff;
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.05);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.service-preview-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.service-preview-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.service-preview-subtitle {
+  margin: 5px 0 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #64748b;
+}
+
+.service-preview-route {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: #475569;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.service-state-list {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.service-state-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #f8fafc;
+}
+
+.service-state-row dt {
+  font-size: 12px;
+  color: #64748b;
+}
+
+.service-state-row dd {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: #0f172a;
+  text-align: right;
+  max-width: 210px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.service-preview-note {
+  margin: auto 0 0;
+  padding-top: 10px;
+  border-top: 1px solid #f1f5f9;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #64748b;
 }
 </style>

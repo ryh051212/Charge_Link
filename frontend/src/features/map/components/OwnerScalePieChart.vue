@@ -3,7 +3,7 @@ import { computed, ref, watch } from 'vue'
 
 // 选中地区数据背景卡片（原功能区时段车主模块）：
 // - 默认以当前选中六边形为焦点展示五类功能区数据分布（选中网格展示格内数据，未选展示全区背景）；
-// - 保留全局参数（全区时段规模、全区共同峰值与等权活动权重，并支持切到「全局参数」明细）与充电站数量展示。
+// - 保留全局参数（S04 2026 全区时段规模、全区共同峰值，并支持切到「全局参数」明细）与充电站数量展示。
 
 const props = defineProps({
   hasSelectedGrid: {
@@ -97,7 +97,7 @@ watch(
 // 【③ 当前是否处于格内口径】仅当用户选了「格内数据」且确实存在选中网格时为 true
 const isGridMode = computed(() => chartScope.value === 'grid' && props.hasSelectedGrid)
 
-// 【④ 数据就绪判断】全区模式只要有 S02 参数即可渲染；格内模式需等待 POI 加载完成且无报错
+// 【④ 数据就绪判断】全区模式只要有 S04 参数即可渲染；格内模式需等待 POI 加载完成且无报错
 const dataReady = computed(() => {
   if (!isGridMode.value) return Boolean(props.districtScale?.items?.length)
   return props.poisLoaded && !props.poisLoading && !props.poisError
@@ -397,7 +397,7 @@ const globalParamSummary = computed(() => {
 <style scoped>
 .pie-section {
   position: relative;
-  padding: 12px 14px;
+  padding: 9px 12px;
   border: 1px solid rgba(15, 23, 42, 0.07);
   border-radius: 14px;
   background: #ffffff;
@@ -410,8 +410,8 @@ const globalParamSummary = computed(() => {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 6px 8px;
-  margin-bottom: 8px;
+  gap: 4px 8px;
+  margin-bottom: 5px;
 }
 
 .section-title-wrap {
@@ -484,15 +484,15 @@ const globalParamSummary = computed(() => {
 
 .pie-body {
   display: grid;
-  grid-template-columns: 98px minmax(0, 1fr);
+  grid-template-columns: 88px minmax(0, 1fr);
   gap: 10px;
   align-items: center;
 }
 
 .pie-svg-wrap {
   position: relative;
-  width: 98px;
-  height: 98px;
+  width: 88px;
+  height: 88px;
   margin: 0 auto;
 }
 
@@ -579,7 +579,7 @@ const globalParamSummary = computed(() => {
 .pie-legend-item {
   position: relative;
   overflow: hidden;
-  padding: 2.5px 6px;
+  padding: 1.5px 6px;
   border-radius: 6px;
   cursor: pointer;
   transition: background-color 0.15s ease;

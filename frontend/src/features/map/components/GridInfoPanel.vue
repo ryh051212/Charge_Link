@@ -1,10 +1,11 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { DAY_TYPE_LABELS, TIME_PERIOD_LABELS } from '../models/gridDemand.js'
+import DistrictDemandRadarCard from './DistrictDemandRadarCard.vue'
 import OwnerScalePieChart from './OwnerScalePieChart.vue'
 
 // 左侧网格信息栏（独立悬浮四卡架构，无外层冗余包框与滚动条）：
-// 1. 网格概览与核心参数卡（未选展示全区概览，选中展示 KPI 与浮层权重明细）；
+// 1. 时段功能区需求雷达卡（DistrictDemandRadarCard：随选中六边形自动切换格内/全区，点击时段可反向联动全局）；
 // 2. 地区数据背景饼图卡（OwnerScalePieChart：在「格内数据」与「全区参数」间自动联动切换）；
 // 3. 格内充电站信息卡（固定 3 槽静止态 + 第 3 张下方叠放折叠其余电站，鼠标移入向下展开全部卡片）；
 // 4. 左下角高需求网格定位卡（固定展示前 5 名高需求网格，点击通过 App.vue 联动地图选中并按需弹出浮窗）。
@@ -33,8 +34,8 @@ const props = defineProps({
 })
 
 const emit = defineEmits([
-  // 点击卡片 1 右上角 × 取消选中当前网格
-  'clear-grid',
+  // 点击雷达图四时段标签/多边形时通知 App.vue 切换全局时段
+  'change-time-period',
   // 点击卡片 4 Top 5 某行，通知 App.vue 联动地图选中并飞往该网格
   'focus-grid',
   // 点击卡片 3 某电站「定位」按钮，通知 App.vue 飞往该站点
@@ -49,8 +50,6 @@ const emit = defineEmits([
 const sidebarEl = ref(null)
 // deckSlotEl：卡片 3 叠放槽位容器，用来计算向下展开的最大可用高度
 const deckSlotEl = ref(null)
-// paramsExpanded：卡片 1「权重明细」浮层是否展开
-const paramsExpanded = ref(false)
 // deckExpanded：卡片 3 电站卡片栈是否处于鼠标移入/聚焦展开态
 const deckExpanded = ref(false)
 // activeStationIndex：展开列表中当前鼠标悬停/聚焦的高亮电站下标（只展开该卡全量属性）
@@ -90,12 +89,11 @@ onBeforeUnmount(() => {
 })
 
 // 【步骤 2：切换选中网格时的状态复位】
-// 1. 先收起上一个网格的浮层与展开态，把活动电站复位到第 1 座；
+// 1. 先收起上一个网格的电站展开态，把活动电站复位到第 1 座；
 // 2. await nextTick() 等新网格卡片完成 DOM 渲染排布后，再重测可用高度
 watch(
   () => props.selectedGrid?.gridId,
   async () => {
-    paramsExpanded.value = false
     deckExpanded.value = false
     activeStationIndex.value = 0
     await nextTick()
@@ -112,8 +110,6 @@ const gridDetail = computed(() => props.panelContext?.gridDetail || null)
 const demandSnapshot = computed(() => props.panelContext?.demandSnapshot || null)
 // topDemandGrids：强制收敛为最多前 5 名高需求网格
 const topDemandGrids = computed(() => (props.panelContext?.topDemandGrids ?? []).slice(0, 5))
-// hexGridStats：当前网格边长、总格数与单格面积
-const hexGridStats = computed(() => props.panelContext?.hexGridStats || null)
 
 // POI 与充电站加载三态（已加载 / 加载中 / 错误消息）
 const poiLoaded = computed(() => Boolean(props.panelContext?.poiLoaded))
@@ -124,9 +120,8 @@ const stationsLoaded = computed(() => Boolean(props.panelContext?.stationsLoaded
 const stationsLoading = computed(() => Boolean(props.panelContext?.stationsLoading))
 const stationsError = computed(() => props.panelContext?.stationsError || '')
 
-// stationList：当前网格内充电站数组；categoryBreakdown：5 类活动对需求指数的贡献拆解；hasStations：是否可展开电站卡栈
+// stationList：当前网格内充电站数组；hasStations：是否可展开电站卡栈
 const stationList = computed(() => gridDetail.value?.stations ?? [])
-const categoryBreakdown = computed(() => gridDetail.value?.categoryBreakdown ?? [])
 const hasStations = computed(() => Boolean(props.selectedGrid) && stationsLoaded.value && stationList.value.length > 0)
 
 // 【步骤 4：构造卡片 3 静止态 3 槽结构】固定展示 3 个站位卡槽：前 3 处正常显示，从第 3 张下方起叠放折叠余下站点；不足 3 处以空置卡槽补齐等高
@@ -149,72 +144,12 @@ const foldedBackLayerIndexes = computed(() => {
   return Array.from({ length: layerCount }, (_, i) => i + 1)
 })
 
-// 【步骤 5：格式化核心 KPI 与位置文本】区分「加载中 / 待计算 / 真实数值」
-const demandNumeric = computed(() => {
-  if (poisLoading.value || poiError.value || !gridDetail.value?.poisLoaded) return null
-  const val = gridDetail.value.demandIndex
-  return typeof val === 'number' && Number.isFinite(val) ? val : null
-})
-
-const demandText = computed(() => {
-  if (poisLoading.value) return '加载中'
-  if (poiError.value || !gridDetail.value?.poisLoaded) return '待计算'
-  return demandNumeric.value != null ? demandNumeric.value.toFixed(1) : '—'
-})
-
-// 需求等级徽标（基于 0~100 相对指数分档，保持浅色面板统一语义色）
-const demandLevelInfo = computed(() => {
-  const val = demandNumeric.value
-  if (val == null) return null
-  if (val >= 65) return { label: '高需求', tone: 'is-high' }
-  if (val >= 35) return { label: '中高需求', tone: 'is-mid' }
-  if (val > 0) return { label: '平稳', tone: 'is-calm' }
-  return { label: '零需求', tone: 'is-zero' }
-})
-
-// 全区排位与均值对照摘要（在浅色卡 1 内突出结论，不依赖展开浮窗）
-const rankCompareSummary = computed(() => {
-  const detail = gridDetail.value
-  if (!detail?.poisLoaded || detail.demandRank == null || !detail.totalGridCount) return null
-  const mean = detail.districtMeanIndex
-  const val = detail.demandIndex
-  const delta = typeof mean === 'number' && typeof val === 'number'
-    ? Number((val - mean).toFixed(1))
-    : null
-  return {
-    rank: detail.demandRank,
-    total: detail.totalGridCount,
-    delta,
-  }
-})
-
 // 电站左竖条状态色（快充青绿 / 普充天蓝 / 待核验柔蓝灰）
 function getStationAccentClass(station) {
   if (station?.chargeType === 'fast') return 'is-accent-fast'
   if (station?.chargeType === 'regular') return 'is-accent-regular'
   return 'is-accent-unknown'
 }
-
-const gridOwnerTotalText = computed(() => {
-  if (poisLoading.value) return '加载中'
-  if (poiError.value || !gridDetail.value?.poisLoaded) return '待计算'
-  const val = gridDetail.value.estimatedOwnerScale
-  return typeof val === 'number' && Number.isFinite(val) ? `${val.toFixed(1)}` : '—'
-})
-
-const gridCoordText = computed(() => {
-  const lng = props.selectedGrid?.centerLng
-  const lat = props.selectedGrid?.centerLat
-  if (typeof lng !== 'number' || typeof lat !== 'number') return '坐标待读取'
-  return `${lng.toFixed(3)}°E, ${lat.toFixed(3)}°N`
-})
-
-const gridIndexText = computed(() => {
-  const col = gridDetail.value?.col
-  const row = gridDetail.value?.row
-  if (typeof col !== 'number' || typeof row !== 'number') return '索引待读取'
-  return `${col}, ${row}`
-})
 
 // 【步骤 6：电站卡片栈展开/收起交互】移入或聚焦时先更新安全高度再展开，焦点完全移出卡槽时收起
 function openDeck() {
@@ -233,260 +168,62 @@ function handleDeckFocusOut(event) {
   }
 }
 
-// 站点属性字段格式化辅助函数（保留未知态提示，不把缺失值猜成「快充」或「0 枪」）
-function formatChargeType(chargeType) {
-  if (chargeType === 'fast') return '快充'
-  if (chargeType === 'regular') return '普通充电'
+// 站点属性字段格式化辅助函数（优先展示 S04 交直流类型与开放状态，保留未知态提示，不把缺失值猜成 0）
+function formatChargeType(station) {
+  if (station?.acDcType) return station.acDcType
+  if (station?.chargeType === 'fast') return '快充'
+  if (station?.chargeType === 'regular') return '普通充电'
   return '类型待核验'
 }
 
 function formatGunOrUnit(station) {
+  if (station.gunCount != null) {
+    if (station.effectiveGuns != null) {
+      return `${station.gunCount} 枪（有效 ${station.effectiveGuns.toFixed(1)}）`
+    }
+    return `${station.gunCount} 枪`
+  }
+  if (station.chargerUnitCount != null) return `${station.chargerUnitCount} 桩`
+  return '数量待核验'
+}
+
+function formatGunCompact(station) {
   if (station.gunCount != null) return `${station.gunCount} 枪`
   if (station.chargerUnitCount != null) return `${station.chargerUnitCount} 桩`
   return '数量待核验'
 }
 
 function formatOpenStatus(station) {
+  if (station.accessPolicy) return station.accessPolicy
   if (station.publicAccess === true) return '对外开放'
   if (station.publicAccess === false) return '非对外开放'
-  if (station.accessPolicy) return station.accessPolicy
   return '开放状态待核验'
+}
+
+function formatCurrentPeriodPrice(station) {
+  const price = station?.totalPriceByPeriod?.[props.timePeriod]
+  if (typeof price === 'number' && Number.isFinite(price)) {
+    return `${price.toFixed(2)} 元/度`
+  }
+  return '电价待核验'
 }
 
 function formatStationCompactLine(station) {
   const power = station.maxGunPowerKw != null ? `${station.maxGunPowerKw} kW` : '功率待核验'
-  return `${formatChargeType(station.chargeType)} · ${formatGunOrUnit(station)} · ${power} · ${formatOpenStatus(station)}`
+  return `${formatChargeType(station)} · ${formatGunCompact(station)} · ${power} · ${formatOpenStatus(station)}`
 }
 </script>
 
 <template>
   <aside ref="sidebarEl" class="grid-info-sidebar" aria-label="左侧网格信息栏">
-    <!-- 卡片 1：网格概览与核心参数（未选展示全区概览，选中展示无框 KPI 排布与浮层权重明细） -->
-    <section v-if="!props.selectedGrid" class="floating-card hero-card" aria-label="网格选择引导与研究区概览">
-      <div class="card-head">
-        <div class="card-head-left">
-          <h2 class="card-heading">网格概览</h2>
-          <span class="soft-pill">{{ dayTypeLabel }} · {{ timePeriodLabel }}</span>
-        </div>
-      </div>
-
-      <p class="guide-text">
-        点击右侧地图六边形，或点击左下角高需求网格，即可联动查看需求指标、车主分布与格内电站。
-      </p>
-
-      <div class="hero-overview-row">
-        <div class="hero-stat-item">
-          <span class="hero-stat-label">研究区网格</span>
-          <strong class="hero-stat-val">{{ hexGridStats ? `${hexGridStats.cellCount} 格` : '生成中' }}</strong>
-          <span class="hero-stat-sub">{{ hexGridStats ? `边长 ${hexGridStats.sideLengthM} m` : '等待边界' }}</span>
-        </div>
-        <span class="hero-divider" aria-hidden="true"></span>
-        <div class="hero-stat-item">
-          <span class="hero-stat-label">充电地点</span>
-          <strong class="hero-stat-val">
-            <template v-if="stationsLoading">加载中</template>
-            <template v-else-if="stationsError">失败</template>
-            <template v-else-if="stationsLoaded">{{ props.panelContext.stationTotalCount }} 处</template>
-            <template v-else>待加载</template>
-          </strong>
-          <span class="hero-stat-sub">
-            {{
-              demandSnapshot?.totalStationsInGrids != null
-                ? `格内 ${demandSnapshot.totalStationsInGrids} 处`
-                : '高德底表'
-            }}
-          </span>
-        </div>
-        <span class="hero-divider" aria-hidden="true"></span>
-        <div class="hero-stat-item">
-          <span class="hero-stat-label">活动 POI</span>
-          <strong class="hero-stat-val">
-            <template v-if="poisLoading">加载中</template>
-            <template v-else-if="poiError">失败</template>
-            <template v-else-if="poiLoaded">{{ props.panelContext.poiTotalCount }}</template>
-            <template v-else>待加载</template>
-          </strong>
-          <span class="hero-stat-sub">五类功能</span>
-        </div>
-      </div>
-    </section>
-
-    <section v-else class="floating-card hero-card is-selected" aria-label="已选网格核心属性与参数">
-      <div class="card-head">
-        <div class="card-head-left">
-          <h2 class="card-heading">网格 {{ props.selectedGrid.gridId }}</h2>
-          <span
-            v-if="gridDetail?.dominantZone"
-            class="zone-pill"
-            :style="{
-              color: gridDetail.dominantZone.color,
-              backgroundColor: `${gridDetail.dominantZone.color}14`,
-            }"
-            :title="gridDetail.dominantZone.description"
-          >
-            {{ gridDetail.dominantZone.label }}
-          </span>
-        </div>
-
-        <div class="card-head-right">
-          <button
-            type="button"
-            class="subtle-action-btn"
-            :class="{ 'is-active': paramsExpanded }"
-            :aria-expanded="paramsExpanded"
-            @click="paramsExpanded = !paramsExpanded"
-          >
-            {{ paramsExpanded ? '收起明细' : '权重明细' }}
-          </button>
-          <button
-            type="button"
-            class="icon-close-btn"
-            title="取消选中当前网格"
-            aria-label="取消选中当前网格"
-            @click="emit('clear-grid')"
-          >
-            ×
-          </button>
-        </div>
-      </div>
-
-      <!-- 双列核心数字（统一浅色卡片体系，补充等级徽标、热力进度条与全区排位条增强辨识度） -->
-      <div class="kpi-split-row">
-        <div class="kpi-col">
-          <div class="kpi-label-row">
-            <span class="kpi-label">相对需求指数</span>
-            <span
-              v-if="demandLevelInfo"
-              class="demand-level-pill"
-              :class="demandLevelInfo.tone"
-            >
-              {{ demandLevelInfo.label }}
-            </span>
-          </div>
-          <div class="kpi-num-line">
-            <strong class="kpi-num is-primary">{{ demandText }}</strong>
-            <span class="kpi-unit">/ 100</span>
-          </div>
-          <div class="kpi-gauge-track" aria-hidden="true">
-            <span
-              class="kpi-gauge-fill"
-              :style="{ width: `${demandNumeric != null ? Math.min(100, Math.max(0, demandNumeric)) : 0}%` }"
-            ></span>
-          </div>
-        </div>
-        <span class="kpi-vertical-line" aria-hidden="true"></span>
-        <div class="kpi-col">
-          <span class="kpi-label">格内估算充电车主</span>
-          <div class="kpi-num-line">
-            <strong class="kpi-num">{{ gridOwnerTotalText }}</strong>
-            <span class="kpi-unit">辆</span>
-          </div>
-          <span class="kpi-sub-hint">
-            <template v-if="stationsLoaded">{{ stationList.length }} 站</template>
-            <template v-else-if="stationsLoading">加载中</template>
-            <template v-else>—</template>
-            ·
-            <template v-if="poiLoaded && gridDetail?.poiCount != null">{{ gridDetail.poiCount }} POI</template>
-            <template v-else-if="poisLoading">加载中</template>
-            <template v-else>—</template>
-          </span>
-        </div>
-      </div>
-
-      <!-- 浅色柔底排位对照与基础信息条 -->
-      <div v-if="rankCompareSummary" class="rank-inline-strip">
-        <span>
-          全区排位 <strong class="rank-inline-val">第 {{ rankCompareSummary.rank }} / {{ rankCompareSummary.total }}</strong> 格
-        </span>
-        <span
-          v-if="rankCompareSummary.delta != null"
-          class="rank-inline-delta"
-          :class="rankCompareSummary.delta >= 0 ? 'is-above' : 'is-below'"
-        >
-          {{ rankCompareSummary.delta >= 0 ? `高于均值 +${rankCompareSummary.delta.toFixed(1)}` : `低于均值 ${rankCompareSummary.delta.toFixed(1)}` }}
-        </span>
-      </div>
-
-      <div class="meta-inline-bar">
-        <span>
-          {{ props.selectedGrid.sideLengthM != null ? `${props.selectedGrid.sideLengthM} m` : '—' }}
-          ·
-          {{ props.selectedGrid.areaKm2 != null ? `${props.selectedGrid.areaKm2.toFixed(2)} km²` : '—' }}
-        </span>
-        <span class="is-mono" :title="`中心坐标 ${gridCoordText} · 行列 (${gridIndexText})`">
-          {{ gridCoordText }}
-        </span>
-      </div>
-
-      <!-- 浮层展开其余模型参数明细 -->
-      <Transition name="deck-fade">
-        <div
-          v-if="paramsExpanded"
-          class="params-floating-card"
-          role="dialog"
-          aria-label="其余模型参数与五类权重明细"
-        >
-          <div class="floating-card-head">
-            <span>五类功能区模型参数（网格 {{ props.selectedGrid.gridId }} · 行列 {{ gridIndexText }}）</span>
-            <button
-              type="button"
-              class="floating-close-btn"
-              aria-label="关闭模型参数明细"
-              @click="paramsExpanded = false"
-            >
-              ×
-            </button>
-          </div>
-
-          <div v-if="poiError" class="inline-error">
-            <span>{{ poiError }}</span>
-            <button type="button" class="inline-retry-btn" @click="emit('retry-pois')">重试</button>
-          </div>
-          <p v-else-if="poisLoading" class="inline-empty">正在读取五类 POI 与需求参数…</p>
-          <p v-else-if="!gridDetail?.poisLoaded" class="inline-empty">POI 数据尚未就绪</p>
-          <template v-else>
-            <table class="params-table">
-              <thead>
-                <tr>
-                  <th>功能区</th>
-                  <th>POI</th>
-                  <th>P95基准</th>
-                  <th>系数Q</th>
-                  <th>时段%</th>
-                  <th>+指数</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="item in categoryBreakdown" :key="item.id">
-                  <td>
-                    <span class="table-cat">
-                      <i class="cat-dot" :style="{ backgroundColor: item.color }" aria-hidden="true"></i>
-                      {{ item.label }}
-                    </span>
-                  </td>
-                  <td>{{ item.count }}</td>
-                  <td>{{ item.benchmarkP95 != null ? item.benchmarkP95.toFixed(1) : '—' }}</td>
-                  <td>{{ item.qFactor != null ? item.qFactor.toFixed(1) : '—' }}</td>
-                  <td>{{ item.startPercent != null ? item.startPercent.toFixed(2) : '—' }}</td>
-                  <td class="is-strong">+{{ item.indexContribution.toFixed(1) }}</td>
-                </tr>
-              </tbody>
-            </table>
-
-            <div class="global-params-note">
-              <span>
-                全区共同峰值：{{
-                  typeof demandSnapshot?.globalPeak === 'number'
-                    ? demandSnapshot.globalPeak.toFixed(4)
-                    : '—'
-                }}（=100）
-              </span>
-              <span>等权活动权重：0.20 · 非实测订单</span>
-            </div>
-          </template>
-        </div>
-      </Transition>
-    </section>
+    <!-- 卡片 1：时段功能区需求雷达图（迁移自底栏，适配左侧边栏尺寸，随选中六边形实时联动） -->
+    <DistrictDemandRadarCard
+      :day-type="props.dayType"
+      :time-period="props.timePeriod"
+      :selected-grid="props.selectedGrid"
+      :grid-detail="gridDetail"
+      @change-time-period="emit('change-time-period', $event)"
+    />
 
     <!-- 卡片 2：选中地区数据背景（默认展示当前选中六边形数据，保留全局参数与充电站数量） -->
     <OwnerScalePieChart
@@ -695,24 +432,24 @@ function formatStationCompactLine(station) {
                 <div class="station-address">{{ station.address || '地址信息待补充' }}</div>
                 <dl class="station-attrs">
                   <div>
-                    <dt>运营商</dt>
-                    <dd>{{ station.operator || '待核验' }}</dd>
-                  </div>
-                  <div>
                     <dt>类型</dt>
-                    <dd>{{ formatChargeType(station.chargeType) }}</dd>
+                    <dd>{{ formatChargeType(station) }}</dd>
                   </div>
                   <div>
-                    <dt>枪/桩数</dt>
+                    <dt>枪数(有效)</dt>
                     <dd>{{ formatGunOrUnit(station) }}</dd>
                   </div>
                   <div>
-                    <dt>最大功率</dt>
+                    <dt>单枪额定</dt>
                     <dd>{{ station.maxGunPowerKw != null ? `${station.maxGunPowerKw} kW` : '功率待核验' }}</dd>
                   </div>
                   <div>
-                    <dt>开放时间</dt>
-                    <dd>{{ station.openingHours || '时段待核验' }}</dd>
+                    <dt>配电上限</dt>
+                    <dd>{{ station.siteCapacityLimitKw != null ? `${station.siteCapacityLimitKw} kW` : '待核验' }}</dd>
+                  </div>
+                  <div>
+                    <dt>{{ timePeriodLabel }}电价</dt>
+                    <dd>{{ formatCurrentPeriodPrice(station) }}</dd>
                   </div>
                   <div>
                     <dt>开放状态</dt>
@@ -782,7 +519,7 @@ function formatStationCompactLine(station) {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 7px;
   height: 100%;
   min-height: 0;
 }
@@ -1238,7 +975,7 @@ function formatStationCompactLine(station) {
 .station-deck-slot {
   position: relative;
   flex-shrink: 0;
-  height: 232px;
+  height: 184px;
   display: flex;
   flex-direction: column;
 }
@@ -1250,7 +987,7 @@ function formatStationCompactLine(station) {
   min-width: 0;
   height: 100%;
   min-height: 0;
-  padding: 10px 14px;
+  padding: 8px 12px;
   background: linear-gradient(180deg, #ffffff 0%, #f6fbf9 100%);
   overflow: hidden;
 }
@@ -1306,12 +1043,12 @@ function formatStationCompactLine(station) {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: repeat(3, minmax(0, 1fr));
-  gap: 6px;
-  padding-bottom: 2px;
+  gap: 4px;
+  padding-bottom: 1px;
 }
 
 .station-deck-slot.has-folded .deck-three-slots {
-  padding-bottom: 9px;
+  padding-bottom: 7px;
 }
 
 .deck-slot-wrap {
@@ -1341,9 +1078,9 @@ function formatStationCompactLine(station) {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  padding: 4px 10px 4px 13px;
+  padding: 2px 9px 2px 12px;
   border: 1px solid #d5e0ec;
-  border-radius: 10px;
+  border-radius: 9px;
   background: #ffffff;
   box-shadow: 0 2px 6px rgba(15, 23, 42, 0.05);
   overflow: hidden;
@@ -1536,8 +1273,8 @@ function formatStationCompactLine(station) {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  width: 24px;
-  height: 22px;
+  width: 22px;
+  height: 19px;
   padding: 0;
   border: 1px solid #cbd5e1;
   border-radius: 6px;
@@ -1566,9 +1303,9 @@ function formatStationCompactLine(station) {
 }
 
 .station-compact-meta {
-  margin-top: 1px;
-  font-size: 10.5px;
-  line-height: 1.3;
+  margin-top: 0;
+  font-size: 10px;
+  line-height: 1.2;
   color: #64748b;
   white-space: nowrap;
   overflow: hidden;
@@ -1641,13 +1378,13 @@ function formatStationCompactLine(station) {
   cursor: pointer;
 }
 
-/* 卡片 4：高需求网格定位（放大每行高度，按 5 行等高均分填满剩余高度，与右侧底边齐平） */
+/* 卡片 4：高需求网格定位（5 行自适应等高填满剩余空间，避免在 900px 桌面高度下裁切第 3~5 名） */
 .high-demand-section {
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  padding: 11px 14px 12px;
+  padding: 9px 12px 9px;
 }
 
 .high-demand-body {
@@ -1665,8 +1402,8 @@ function formatStationCompactLine(station) {
   margin: 0;
   padding: 0;
   display: grid;
-  grid-template-rows: repeat(5, minmax(36px, 1fr));
-  gap: 7px;
+  grid-template-rows: repeat(5, minmax(0, 1fr));
+  gap: 4px;
 }
 
 .high-demand-list li {
@@ -1679,14 +1416,14 @@ function formatStationCompactLine(station) {
   width: 100%;
   height: 100%;
   display: grid;
-  grid-template-columns: 24px auto minmax(0, 1fr) auto;
+  grid-template-columns: 20px auto minmax(0, 1fr) auto;
   align-items: center;
-  gap: 8px;
-  padding: 0 12px;
+  gap: 6px;
+  padding: 0 9px;
   border: 1px solid #e6edf5;
-  border-radius: 10px;
+  border-radius: 8px;
   background: #f8fafc;
-  font-size: 13px;
+  font-size: 12px;
   color: #0f172a;
   text-align: left;
   cursor: pointer;
@@ -1733,12 +1470,12 @@ function formatStationCompactLine(station) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
+  width: 19px;
+  height: 19px;
+  border-radius: 5px;
   background: #e9eff6;
   color: #64748b;
-  font-size: 11.5px;
+  font-size: 10.5px;
   font-weight: 700;
 }
 
@@ -1759,7 +1496,7 @@ function formatStationCompactLine(station) {
 
 .hd-grid-id {
   position: relative;
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 800;
   color: #0f172a;
   font-variant-numeric: tabular-nums;
@@ -1767,7 +1504,7 @@ function formatStationCompactLine(station) {
 
 .hd-meta {
   position: relative;
-  font-size: 11.5px;
+  font-size: 11px;
   color: #64748b;
   white-space: nowrap;
   overflow: hidden;
@@ -1776,9 +1513,9 @@ function formatStationCompactLine(station) {
 
 .hd-score {
   position: relative;
-  min-width: 34px;
+  min-width: 30px;
   text-align: right;
-  font-size: 14.5px;
+  font-size: 13px;
   font-weight: 800;
   color: #0f766e;
   font-variant-numeric: tabular-nums;

@@ -6,6 +6,8 @@ import vue from '@vitejs/plugin-vue'
 import { defineConfig } from 'vite'
 // 导入受控资产路径映射函数，避免把大数据直接散落复制进前端源码目录
 import { ASSET_FILES, resolveAssetFile } from '../scripts/lib/source-paths.mjs'
+// 导入 S04 充电站 CSV → GeoJSON 转换器，使 /api/stations 直接输出 276 座情景站点
+import { loadS04StationsGeoJSON } from '../scripts/lib/s04-stations.mjs'
 
 // 根据当前配置文件所在位置计算 frontend 目录的绝对路径
 const configDir = fileURLToPath(new URL('.', import.meta.url))
@@ -40,7 +42,10 @@ function attachControlledAssetApi(middlewares) {
     }
 
     try {
-      const content = fs.readFileSync(filePath, 'utf8')
+      // S04 充电站资产为 CSV 表格，按需实时转换为标准 GeoJSON 响应；其余资产直接透传 GeoJSON 文本
+      const content = assetKey === 'stations' && filePath.toLowerCase().endsWith('.csv')
+        ? JSON.stringify(loadS04StationsGeoJSON(filePath))
+        : fs.readFileSync(filePath, 'utf8')
       res.statusCode = 200
       res.setHeader('Content-Type', 'application/geo+json; charset=utf-8')
       res.end(content)

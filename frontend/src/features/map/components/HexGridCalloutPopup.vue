@@ -8,7 +8,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 // - 使用 SVG 虚线电线从弹窗朝向六边形的一侧边缘连向被点击六边形的屏幕中心。
 
 const BASE_ZOOM = 12.2
-const DEFAULT_BASE_WIDTH = 228
+const DEFAULT_BASE_WIDTH = 276
 const INITIAL_POSITION = { x: 12, y: 56 }
 const STAGE_MARGIN = 12
 
@@ -19,6 +19,16 @@ const props = defineProps({
   },
   gridDetail: {
     type: Object,
+    default: null,
+  },
+  // 全区当前时段估算车主总量（用于计算当前网格占全区充电车主占比%）
+  districtOwnerTotal: {
+    type: Number,
+    default: null,
+  },
+  // 跨时段全区共同峰值（供权重明细面板展示归一化基准）
+  globalPeak: {
+    type: Number,
     default: null,
   },
   poisLoading: {
@@ -69,6 +79,15 @@ const baseHeight = ref(null)
 const measuredCardSize = ref({ width: DEFAULT_BASE_WIDTH, height: 140 })
 const isDragging = ref(false)
 const isResizing = ref(false)
+// 继承原左侧顶卡的「权重明细」展开状态（切换网格时自动收起，保持弹窗紧凑）
+const paramsExpanded = ref(false)
+
+watch(
+  () => props.selectedGrid?.gridId,
+  () => {
+    paramsExpanded.value = false
+  },
+)
 
 let resizeObserver = null
 let activePointerCleanup = null
@@ -320,16 +339,26 @@ onBeforeUnmount(() => {
   resizeObserver = null
 })
 
-// 聚焦空间比较指标（不展示 POI 数量、时段或重复站点列表）
-const rankParts = computed(() => {
-  if (props.poisLoading) return { main: '加载中', total: '' }
-  if (props.poisError || !props.gridDetail?.poisLoaded) return { main: '待计算', total: '' }
-  const rank = props.gridDetail.demandRank
-  const total = props.gridDetail.totalGridCount
-  if (typeof rank !== 'number' || typeof total !== 'number' || total <= 0) {
-    return { main: '—', total: '' }
-  }
-  return { main: `第 ${rank}`, total: ` / ${total} 格` }
+// 继承原 hero-card 的核心展示：相对需求指数 + 充电车主占比（并标注具体辆数）+ 格内站/POI 摘要与权重明细（不展示全区排名）
+const demandNumeric = computed(() => {
+  if (props.poisLoading || props.poisError || !props.gridDetail?.poisLoaded) return null
+  const val = props.gridDetail.demandIndex
+  return typeof val === 'number' && Number.isFinite(val) ? val : null
+})
+
+const demandText = computed(() => {
+  if (props.poisLoading) return '加载中'
+  if (props.poisError || !props.gridDetail?.poisLoaded) return '待计算'
+  return demandNumeric.value != null ? demandNumeric.value.toFixed(1) : '—'
+})
+
+const demandLevelInfo = computed(() => {
+  const val = demandNumeric.value
+  if (val == null) return null
+  if (val >= 65) return { label: '高需求', tone: 'is-high' }
+  if (val >= 35) return { label: '中高需求', tone: 'is-mid' }
+  if (val > 0) return { label: '平稳', tone: 'is-calm' }
+  return { label: '零需求', tone: 'is-zero' }
 })
 
 const stationLoaded = computed(() => Boolean(props.gridDetail?.stationsLoaded) && !props.stationsError)
@@ -337,38 +366,50 @@ const stationCount = computed(() => (
   Array.isArray(props.gridDetail?.stations) ? props.gridDetail.stations.length : null
 ))
 
-const supplyLoadSummary = computed(() => {
-  if (props.stationsLoading) {
-    return { value: '读取中', unit: '', sub: '正在统计站点', isAlert: false, canRetry: false }
+// 充电车主占全区比例 + 具体估算数量标注
+const ownerShareSummary = computed(() => {
+  if (props.poisLoading) {
+    return { shareText: '加载中', countText: '估算车主计算中' }
   }
-  if (props.stationsError) {
-    return { value: '读取失败', unit: '', sub: '点击重试站点', isAlert: true, canRetry: true }
-  }
-  if (!stationLoaded.value || stationCount.value == null) {
-    return { value: '待读取', unit: '', sub: '站点尚未就绪', isAlert: false, canRetry: false }
+  if (props.poisError || !props.gridDetail?.poisLoaded) {
+    return { shareText: '待计算', countText: '等待 POI 数据' }
   }
   const ownerScale = props.gridDetail?.estimatedOwnerScale
-  const ownersReady = props.gridDetail?.poisLoaded && typeof ownerScale === 'number' && Number.isFinite(ownerScale)
-  if (stationCount.value === 0) {
-    return {
-      value: '暂无既设站',
-      unit: '',
-      sub: ownersReady ? `空白格 · 约 ${ownerScale.toFixed(1)} 辆` : '空白格待覆盖',
-      isAlert: true,
-      canRetry: false,
-    }
+  const districtTotal = props.districtOwnerTotal
+  if (typeof ownerScale !== 'number' || !Number.isFinite(ownerScale)) {
+    return { shareText: '—', countText: '暂无估算数据' }
   }
-  if (!ownersReady) {
-    return { value: `${stationCount.value}`, unit: '站', sub: '车主估算待就绪', isAlert: false, canRetry: false }
-  }
+  const pct = typeof districtTotal === 'number' && districtTotal > 0
+    ? (ownerScale / districtTotal) * 100
+    : null
+  const shareText = pct != null ? `${pct < 10 ? pct.toFixed(2) : pct.toFixed(1)}%` : '—'
   return {
-    value: `${(ownerScale / stationCount.value).toFixed(1)}`,
-    unit: '辆/站',
-    sub: `共 ${stationCount.value} 站分担`,
-    isAlert: false,
-    canRetry: false,
+    shareText,
+    countText: `约 ${ownerScale.toFixed(1)} 辆`,
   }
 })
+
+const gridMetaCountText = computed(() => {
+  const parts = []
+  if (stationLoaded.value && stationCount.value != null) {
+    parts.push(`${stationCount.value} 站`)
+  } else if (props.stationsLoading) {
+    parts.push('站点读取中')
+  }
+  if (props.gridDetail?.poisLoaded && typeof props.gridDetail.poiCount === 'number') {
+    parts.push(`${props.gridDetail.poiCount} POI`)
+  }
+  return parts.join(' · ')
+})
+
+const gridCoordText = computed(() => {
+  const lng = props.selectedGrid?.centerLng
+  const lat = props.selectedGrid?.centerLat
+  if (typeof lng !== 'number' || typeof lat !== 'number') return '坐标待读取'
+  return `${lng.toFixed(3)}°E, ${lat.toFixed(3)}°N`
+})
+
+const categoryBreakdown = computed(() => props.gridDetail?.categoryBreakdown ?? [])
 
 const benchmarkSummary = computed(() => {
   if (props.poisLoading) {
@@ -455,24 +496,44 @@ const benchmarkSummary = computed(() => {
             {{ props.gridDetail.dominantZone.label }}
           </span>
         </div>
-        <button
-          type="button"
-          class="popup-close-btn"
-          title="关闭弹窗并取消选中"
-          aria-label="关闭网格弹窗"
-          @click="emit('close')"
-        >
-          ×
-        </button>
+        <div class="popup-header-actions">
+          <button
+            type="button"
+            class="popup-detail-btn"
+            :class="{ 'is-active': paramsExpanded }"
+            :aria-expanded="paramsExpanded"
+            @click="paramsExpanded = !paramsExpanded"
+          >
+            {{ paramsExpanded ? '收起' : '权重明细' }}
+          </button>
+          <button
+            type="button"
+            class="popup-close-btn"
+            title="关闭弹窗"
+            aria-label="关闭网格弹窗"
+            @click="emit('close')"
+          >
+            ×
+          </button>
+        </div>
       </header>
 
-      <!-- 核心空间对比：全区排位 & 站均情景负荷 -->
+      <!-- 核心双列 KPI（继承原 hero-card）：相对需求指数 + 充电车主占比（标注具体辆数），不展示全区排名 -->
       <div class="diag-kpi-grid">
         <div class="diag-kpi-cell">
-          <span class="diag-kpi-label">全区需求排位</span>
+          <div class="diag-label-row">
+            <span class="diag-kpi-label">相对需求</span>
+            <span
+              v-if="demandLevelInfo"
+              class="demand-level-pill"
+              :class="demandLevelInfo.tone"
+            >
+              {{ demandLevelInfo.label }}
+            </span>
+          </div>
           <div class="diag-val-row">
-            <strong class="diag-kpi-val is-rank">{{ rankParts.main }}</strong>
-            <span v-if="rankParts.total" class="diag-kpi-unit">{{ rankParts.total }}</span>
+            <strong class="diag-kpi-val is-demand">{{ demandText }}</strong>
+            <span class="diag-kpi-unit">/ 100</span>
           </div>
           <span class="diag-kpi-sub">{{ benchmarkSummary.ready ? benchmarkSummary.meanText : '研究区同尺度' }}</span>
         </div>
@@ -480,22 +541,11 @@ const benchmarkSummary = computed(() => {
         <span class="diag-kpi-sep" aria-hidden="true"></span>
 
         <div class="diag-kpi-cell">
-          <span class="diag-kpi-label">站均负荷(情景)</span>
+          <span class="diag-kpi-label">充电车主占比</span>
           <div class="diag-val-row">
-            <strong class="diag-kpi-val" :class="{ 'is-alert': supplyLoadSummary.isAlert }">
-              {{ supplyLoadSummary.value }}
-            </strong>
-            <span v-if="supplyLoadSummary.unit" class="diag-kpi-unit">{{ supplyLoadSummary.unit }}</span>
+            <strong class="diag-kpi-val is-owner">{{ ownerShareSummary.shareText }}</strong>
           </div>
-          <button
-            v-if="supplyLoadSummary.canRetry"
-            type="button"
-            class="diag-retry-link"
-            @click="emit('retry-stations')"
-          >
-            {{ supplyLoadSummary.sub }}
-          </button>
-          <span v-else class="diag-kpi-sub">{{ supplyLoadSummary.sub }}</span>
+          <span class="diag-kpi-sub is-count">{{ ownerShareSummary.countText }}</span>
         </div>
       </div>
 
@@ -528,6 +578,51 @@ const benchmarkSummary = computed(() => {
           </div>
         </template>
         <p v-else class="benchmark-pending">{{ benchmarkSummary.text }}</p>
+      </div>
+
+      <!-- 继承原 hero-card 的网格几何、站点数/POI 数与中心坐标条 -->
+      <div class="popup-meta-bar">
+        <span>
+          {{ props.selectedGrid.sideLengthM != null ? `${props.selectedGrid.sideLengthM} m` : '—' }}<template v-if="gridMetaCountText"> · {{ gridMetaCountText }}</template>
+        </span>
+        <span class="is-mono">{{ gridCoordText }}</span>
+      </div>
+
+      <!-- 展开式 S04 五类功能区动态权重明细（完整继承原 hero-card 参数抽屉能力） -->
+      <div v-if="paramsExpanded" class="popup-params-panel">
+        <p v-if="props.poisLoading" class="benchmark-pending">正在读取五类 POI 与需求参数…</p>
+        <p v-else-if="!props.gridDetail?.poisLoaded" class="benchmark-pending">POI 数据尚未就绪</p>
+        <template v-else>
+          <table class="popup-params-table">
+            <thead>
+              <tr>
+                <th>功能区</th>
+                <th>POI</th>
+                <th>动态权重</th>
+                <th>倾向Q</th>
+                <th>+指数</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="item in categoryBreakdown" :key="item.id">
+                <td>
+                  <span class="table-cat">
+                    <i class="cat-dot" :style="{ backgroundColor: item.color }" aria-hidden="true"></i>
+                    {{ item.label }}
+                  </span>
+                </td>
+                <td>{{ item.count }}</td>
+                <td>{{ item.dynamicWeight != null ? `${(item.dynamicWeight * 100).toFixed(1)}%` : '—' }}</td>
+                <td>{{ item.qFactor != null ? item.qFactor.toFixed(2) : '—' }}</td>
+                <td class="is-strong">+{{ item.indexContribution.toFixed(1) }}</td>
+              </tr>
+            </tbody>
+          </table>
+          <div class="popup-params-foot">
+            <span>峰值 {{ typeof props.globalPeak === 'number' ? props.globalPeak.toFixed(4) : '—' }}（=100）</span>
+            <span>S04 动态权重</span>
+          </div>
+        </template>
       </div>
 
       <!-- 右下角尺寸调节手柄 -->
@@ -653,6 +748,33 @@ const benchmarkSummary = computed(() => {
   text-overflow: ellipsis;
 }
 
+.popup-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.popup-detail-btn {
+  padding: 2px 7px;
+  border: 1px solid #d5e2ee;
+  border-radius: 6px;
+  background: #f8fafc;
+  color: #475569;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.popup-detail-btn:hover,
+.popup-detail-btn.is-active {
+  background: #f0fdfa;
+  border-color: #99f6e4;
+  color: #0f766e;
+}
+
 .popup-close-btn {
   display: inline-flex;
   align-items: center;
@@ -734,13 +856,133 @@ const benchmarkSummary = computed(() => {
   white-space: nowrap;
 }
 
-.diag-kpi-val.is-rank {
+.diag-label-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.demand-level-pill {
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.demand-level-pill.is-high {
+  background: #fef3c7;
+  color: #b45309;
+}
+
+.demand-level-pill.is-mid {
+  background: #e0f2fe;
   color: #0369a1;
 }
 
-.diag-kpi-val.is-alert {
-  color: #b45309;
-  font-size: calc(12.5px * var(--popup-scale));
+.demand-level-pill.is-calm {
+  background: #ecfdf5;
+  color: #0f766e;
+}
+
+.demand-level-pill.is-zero {
+  background: #f1f5f9;
+  color: #64748b;
+}
+
+.diag-kpi-val.is-demand {
+  color: #0f766e;
+  font-size: calc(17px * var(--popup-scale));
+}
+
+.diag-kpi-val.is-owner {
+  color: #0369a1;
+  font-size: calc(17px * var(--popup-scale));
+}
+
+.diag-kpi-sub.is-count {
+  color: #334155;
+  font-weight: 600;
+}
+
+.popup-meta-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: calc(7px * var(--popup-scale));
+  padding-top: calc(6px * var(--popup-scale));
+  border-top: 1px solid #eef2f6;
+  font-size: calc(10px * var(--popup-scale));
+  color: #64748b;
+  white-space: nowrap;
+}
+
+.popup-meta-bar .is-mono {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+.popup-params-panel {
+  margin-top: 7px;
+  padding-top: 6px;
+  border-top: 1px dashed #cbd5e1;
+}
+
+.popup-params-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.popup-params-table th {
+  padding: 2px 3px 4px;
+  font-weight: 600;
+  color: #64748b;
+  text-align: right;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.popup-params-table th:first-child,
+.popup-params-table td:first-child {
+  text-align: left;
+}
+
+.popup-params-table td {
+  padding: 3px 3px;
+  text-align: right;
+  color: #334155;
+  border-bottom: 1px solid #f1f5f9;
+}
+
+.popup-params-table td.is-strong {
+  font-weight: 700;
+  color: #0f766e;
+}
+
+.table-cat {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.cat-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.popup-params-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 9.5px;
+  color: #64748b;
 }
 
 .diag-kpi-unit {

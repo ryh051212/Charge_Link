@@ -2,12 +2,13 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   getDistrictHourlyDemandCurve,
+  getGridHourlyDemandCurve,
   getTimePeriodHourRange,
   hourToTimePeriod,
 } from '../models/gridDemand.js'
 
 // 地图下方「24 小时需求曲线」面板：
-// 1. 复现 S02 24 小时五大功能区叠加分布 + 总需求折线（单位：百辆/时，与右侧雷达图口径完全守恒）；
+// 1. 复现 S04 2026 情景 24 小时五大功能区叠加分布 + 总需求折线（支持随选中六边形实时切换为格内曲线，也可一键切回全区对照）；
 // 2. 自动高亮与联动顶部导航栏的「工作日 / 周末」与四时段区段（凌晨 00–06 / 上午 06–12 / 下午 12–18 / 夜间 18–24）；
 // 3. 支持鼠标悬停细读任意整点分项、点击或拖动时刻游标同步切换全局时段，以及平滑播放四时段变化（卸载时清理定时器与观察器）。
 
@@ -20,9 +21,30 @@ const props = defineProps({
     type: String,
     default: 'morning',
   },
+  selectedGrid: {
+    type: Object,
+    default: null,
+  },
+  gridDetail: {
+    type: Object,
+    default: null,
+  },
 })
 
 const emit = defineEmits(['change-time-period'])
+
+// chartScope：当前统计口径（'grid' 当前选中六边形 / 'district' 全区）；点击地图新六边形时自动切至格内实时联动
+const chartScope = ref(props.selectedGrid ? 'grid' : 'district')
+
+watch(
+  () => props.selectedGrid?.gridId || '',
+  nextGridId => {
+    chartScope.value = nextGridId ? 'grid' : 'district'
+  },
+)
+
+const hasGridCurveData = computed(() => Boolean(props.selectedGrid && props.gridDetail?.poisLoaded))
+const isGridMode = computed(() => chartScope.value === 'grid' && hasGridCurveData.value)
 
 // 【DOM 引用与局部状态】
 // stageRef：图表外层舞台容器（ResizeObserver 监听它来保持 SVG 1:1 像素比例）
@@ -56,8 +78,12 @@ watch(
   },
 )
 
-// 【② 获取 24 小时模型数据】根据 dayType（工作日/周末）算出 00:00~23:00 的堆叠数据与总需求曲线
-const curveData = computed(() => getDistrictHourlyDemandCurve(props.dayType))
+// 【② 获取 24 小时模型数据】选中六边形且处于格内口径时按该格 POI 占比实时拆分（单位：辆/时），否则展示全区（百辆/时）
+const curveData = computed(() => (
+  isGridMode.value
+    ? getGridHourlyDemandCurve(props.gridDetail, props.dayType)
+    : getDistrictHourlyDemandCurve(props.dayType)
+))
 
 // 【③ 当前读数时刻】优先展示悬停预览时刻，未悬停时展示锁定时刻
 const activeHour = computed(() => (
@@ -70,7 +96,7 @@ const activeHourData = computed(() => (
 ))
 
 // 按真实像素 1:1 绘制 viewBox，避免宽窄视口下圆形游标点与刻度文字发生横向拉伸变形
-const PAD_LEFT = 26
+const PAD_LEFT = 30
 const PAD_RIGHT = 12
 const PAD_TOP = 16
 const PAD_BOTTOM = 18
@@ -386,10 +412,40 @@ onBeforeUnmount(() => {
     <header class="curve-head">
       <div class="curve-head-left">
         <h3 class="curve-title">24 小时需求曲线</h3>
+        <span class="scope-badge" :class="{ 'is-grid': isGridMode }">
+          {{ isGridMode ? props.selectedGrid.gridId : '全区' }}
+        </span>
         <span class="soft-pill">{{ curveData.dayTypeLabel }}</span>
         <span class="cursor-pill" :title="`${activeHourData.periodLabel} · ${activeBreakdownInline}`">
           {{ activeHourData.label }} · {{ activeHourData.totalHundreds.toFixed(2) }}<span class="cursor-pill-unit"> {{ curveData.unitLabel }}</span>
         </span>
+        <div
+          v-if="hasGridCurveData"
+          class="scope-switch"
+          role="tablist"
+          aria-label="24 小时曲线口径切换"
+        >
+          <button
+            type="button"
+            role="tab"
+            class="scope-btn"
+            :class="{ 'is-active': chartScope === 'grid' }"
+            :aria-selected="chartScope === 'grid'"
+            @click="chartScope = 'grid'"
+          >
+            格内
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="scope-btn"
+            :class="{ 'is-active': chartScope === 'district' }"
+            :aria-selected="chartScope === 'district'"
+            @click="chartScope = 'district'"
+          >
+            全区
+          </button>
+        </div>
       </div>
 
       <div class="curve-head-right">
@@ -677,6 +733,49 @@ onBeforeUnmount(() => {
   color: #475569;
 }
 
+.scope-badge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  background: #f1f5f9;
+  color: #475569;
+  font-variant-numeric: tabular-nums;
+}
+
+.scope-badge.is-grid {
+  background: #ecfdf5;
+  color: #0f766e;
+}
+
+.scope-switch {
+  display: inline-flex;
+  flex-shrink: 0;
+  padding: 2px;
+  border-radius: 7px;
+  background: #f1f5f9;
+}
+
+.scope-btn {
+  padding: 1px 6px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  font-size: 10px;
+  font-weight: 600;
+  color: #64748b;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.scope-btn.is-active {
+  background: #ffffff;
+  color: #0f766e;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
 .cursor-pill {
   background: #f0fdfa;
   color: #0f766e;
@@ -961,6 +1060,14 @@ onBeforeUnmount(() => {
 
 .breakdown-compact {
   display: none;
+}
+
+@media (max-width: 1120px) {
+  /* 窄屏桌面下隐藏标题栏冗余的日型与时刻胶囊，避免与「格内/全区」及图例重叠 */
+  .soft-pill,
+  .cursor-pill {
+    display: none;
+  }
 }
 
 @media (max-width: 1440px) {

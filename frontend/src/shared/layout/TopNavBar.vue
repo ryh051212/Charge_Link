@@ -1,5 +1,6 @@
 <script setup>
 import { computed } from 'vue'
+import { formatServiceTimeLabel } from '../../features/service/models/serviceNav.js'
 
 // 顶部导航栏展示组件（纯展示层）：
 // 只负责接收父组件传入的 props 并渲染界面，用户点击或切换选项时通过 emit 通知父组件，
@@ -7,12 +8,12 @@ import { computed } from 'vue'
 
 // defineProps 声明父组件必须或可选传递进来的所有数据属性及类型校验
 const props = defineProps({
-  // 当前激活模块的 key（如 'demand'）
+  // 当前激活模块的 key（如 'demand' / 'monitoring' / 'sites'）
   activeTab: {
     type: String,
     required: true,
   },
-  // 显示在品牌名下方的路由路径文本（如 '#/planning/overview'）
+  // 显示在品牌名链接上的路由路径文本（如 '#/planning/overview'）
   routeHash: {
     type: String,
     required: true,
@@ -37,15 +38,45 @@ const props = defineProps({
     type: Array,
     required: true,
   },
-  // 日型下拉选项数组
+  // 日型选项数组
   dayTypeOptions: {
     type: Array,
     required: true,
   },
-  // 时段下拉选项数组
+  // 时段选项数组
   timePeriodOptions: {
     type: Array,
     required: true,
+  },
+  // 服务监控专用：当前研究车程阈值（分钟，默认 10）
+  travelTimeMinutes: {
+    type: Number,
+    default: 10,
+  },
+  // 服务监控专用：车程阈值选项数组（如 5 / 10 / 15 分钟）
+  travelTimeOptions: {
+    type: Array,
+    default: () => [],
+  },
+  // 服务监控专用：按日型与时段派生的路网情景标签（{ label, tone, note }）
+  roadScenario: {
+    type: Object,
+    default: null,
+  },
+  // 服务监控专用：右上角数据口径徽标文案（默认标明为「情景数据」，避免误读为实时监测）
+  dataScopeLabel: {
+    type: String,
+    default: '情景数据',
+  },
+  // 服务监控专用：数据口径悬停说明
+  dataScopeNote: {
+    type: String,
+    default: '',
+  },
+  // 服务监控专用：「刷新」按钮的短暂视觉反馈状态
+  refreshing: {
+    type: Boolean,
+    default: false,
   },
 })
 
@@ -53,9 +84,9 @@ const props = defineProps({
 const emit = defineEmits([
   // 点击某个导航页签或品牌区时触发，携带目标 tab 的 key
   'select-tab',
-  // 修改日型下拉框时触发，携带选中的 value
+  // 切换日型胶囊时触发，携带选中的 value
   'change-day-type',
-  // 修改时段下拉框时触发，携带选中的 value
+  // 切换时段滑动条或节点时触发，携带选中的 value
   'change-time-period',
   // 点击「分析设置」按钮时触发
   'toggle-settings',
@@ -63,7 +94,14 @@ const emit = defineEmits([
   'export-analysis',
   // 点击「重置」按钮时触发
   'reset-filters',
+  // 服务监控专用：切换 5 / 10 / 15 分钟车程阈值时触发
+  'change-travel-time',
+  // 服务监控专用：点击「刷新」按钮时触发
+  'refresh-service',
 ])
+
+// 当前是否处于「服务监控」模块，用于按模块切换顶栏情景控件而不影响需求分析原布局
+const isMonitoringTab = computed(() => props.activeTab === 'monitoring')
 
 // 当前选中时段在选项数组中的索引（0~3），用于同步横向时间滑动条位置与节点高亮
 const activeTimeIndex = computed(() => {
@@ -98,6 +136,19 @@ function selectTimePeriod(value) {
   if (value !== props.timePeriod) {
     emit('change-time-period', value)
   }
+}
+
+// 切换服务监控车程阈值（5 / 10 / 15 分钟）
+function selectTravelTime(minutes) {
+  if (minutes !== props.travelTimeMinutes) {
+    emit('change-travel-time', minutes)
+  }
+}
+
+// 生成时间节点展示文本：需求分析保持简洁时段名，服务监控在激活节点前加代表时刻（如「09:00 · 上午」）
+function getTimeNodeLabel(option) {
+  if (!isMonitoringTab.value) return option.label
+  return formatServiceTimeLabel(option.value, option.label, props.timePeriod === option.value)
 }
 </script>
 
@@ -155,8 +206,13 @@ function selectTimePeriod(value) {
           </button>
         </div>
 
-        <!-- 一天时间横向滑动条：4 个时间节点均配有对应 SVG 符号，支持滑块拖动与节点直点 -->
-        <div class="time-slider-control" role="group" aria-label="一天时段滑动条">
+        <!-- 一天时间横向滑动条：需求分析配 4 枚 SVG 图标；服务监控在激活节点加代表钟点前缀（如 09:00 · 上午） -->
+        <div
+          class="time-slider-control"
+          :class="{ 'is-monitoring': isMonitoringTab }"
+          role="group"
+          aria-label="一天时段滑动条"
+        >
           <div class="time-track-box">
             <div class="time-track-rail" aria-hidden="true">
               <div
@@ -203,93 +259,171 @@ function selectTimePeriod(value) {
               :title="`切换到${option.label}`"
               @click="selectTimePeriod(option.value)"
             >
-              <!-- 凌晨：弯月与微星 -->
-              <svg
-                v-if="option.value === 'early_morning'"
-                class="time-node-icon"
-                viewBox="0 0 16 16"
-                fill="none"
-                aria-hidden="true"
-              >
-                <path
-                  d="M10.4 2.6a5.4 5.4 0 1 0 3.2 9.4A4.5 4.5 0 0 1 10.4 2.6Z"
-                  stroke="currentColor"
-                  stroke-width="1.35"
-                  stroke-linejoin="round"
-                />
-                <circle cx="12.6" cy="4.2" r="0.9" fill="currentColor" />
-              </svg>
+              <!-- 需求分析模式保留 4 枚时段图标；服务监控模式参考目标稿省略图标，为「09:00 · 上午」留出清晰宽度 -->
+              <template v-if="!isMonitoringTab">
+                <!-- 凌晨：弯月与微星 -->
+                <svg
+                  v-if="option.value === 'early_morning'"
+                  class="time-node-icon"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M10.4 2.6a5.4 5.4 0 1 0 3.2 9.4A4.5 4.5 0 0 1 10.4 2.6Z"
+                    stroke="currentColor"
+                    stroke-width="1.35"
+                    stroke-linejoin="round"
+                  />
+                  <circle cx="12.6" cy="4.2" r="0.9" fill="currentColor" />
+                </svg>
 
-              <!-- 上午：地平线日出 -->
-              <svg
-                v-else-if="option.value === 'morning'"
-                class="time-node-icon"
-                viewBox="0 0 16 16"
-                fill="none"
-                aria-hidden="true"
-              >
-                <path
-                  d="M2.2 11.8h11.6M4.4 11.8a3.6 3.6 0 0 1 7.2 0"
-                  stroke="currentColor"
-                  stroke-width="1.35"
-                  stroke-linecap="round"
-                />
-                <path
-                  d="M8 3.2v2M4.3 5.2l1.3 1.3M11.7 5.2l-1.3 1.3"
-                  stroke="currentColor"
-                  stroke-width="1.3"
-                  stroke-linecap="round"
-                />
-              </svg>
+                <!-- 上午：地平线日出 -->
+                <svg
+                  v-else-if="option.value === 'morning'"
+                  class="time-node-icon"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M2.2 11.8h11.6M4.4 11.8a3.6 3.6 0 0 1 7.2 0"
+                    stroke="currentColor"
+                    stroke-width="1.35"
+                    stroke-linecap="round"
+                  />
+                  <path
+                    d="M8 3.2v2M4.3 5.2l1.3 1.3M11.7 5.2l-1.3 1.3"
+                    stroke="currentColor"
+                    stroke-width="1.3"
+                    stroke-linecap="round"
+                  />
+                </svg>
 
-              <!-- 下午：烈日全阳 -->
-              <svg
-                v-else-if="option.value === 'afternoon'"
-                class="time-node-icon"
-                viewBox="0 0 16 16"
-                fill="none"
-                aria-hidden="true"
-              >
-                <circle cx="8" cy="8" r="2.9" stroke="currentColor" stroke-width="1.35" />
-                <path
-                  d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M3.6 12.4l1.1-1.1M11.3 4.7l1.1-1.1"
-                  stroke="currentColor"
-                  stroke-width="1.25"
-                  stroke-linecap="round"
-                />
-              </svg>
+                <!-- 下午：烈日全阳 -->
+                <svg
+                  v-else-if="option.value === 'afternoon'"
+                  class="time-node-icon"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <circle cx="8" cy="8" r="2.9" stroke="currentColor" stroke-width="1.35" />
+                  <path
+                    d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M3.6 12.4l1.1-1.1M11.3 4.7l1.1-1.1"
+                    stroke="currentColor"
+                    stroke-width="1.25"
+                    stroke-linecap="round"
+                  />
+                </svg>
 
-              <!-- 夜间：夜月双星 -->
-              <svg
-                v-else
-                class="time-node-icon"
-                viewBox="0 0 16 16"
-                fill="none"
-                aria-hidden="true"
-              >
-                <path
-                  d="M9.6 2.5a5.1 5.1 0 1 0 3.9 8.4 4.2 4.2 0 0 1-3.9-8.4Z"
-                  stroke="currentColor"
-                  stroke-width="1.35"
-                  stroke-linejoin="round"
-                />
-                <path
-                  d="M12.4 3.2v2.2M11.3 4.3h2.2"
-                  stroke="currentColor"
-                  stroke-width="1.2"
-                  stroke-linecap="round"
-                />
-              </svg>
+                <!-- 夜间：夜月双星 -->
+                <svg
+                  v-else
+                  class="time-node-icon"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M9.6 2.5a5.1 5.1 0 1 0 3.9 8.4 4.2 4.2 0 0 1-3.9-8.4Z"
+                    stroke="currentColor"
+                    stroke-width="1.35"
+                    stroke-linejoin="round"
+                  />
+                  <path
+                    d="M12.4 3.2v2.2M11.3 4.3h2.2"
+                    stroke="currentColor"
+                    stroke-width="1.2"
+                    stroke-linecap="round"
+                  />
+                </svg>
+              </template>
 
-              <span class="time-node-label">{{ option.label }}</span>
+              <span class="time-node-label">{{ getTimeNodeLabel(option) }}</span>
             </button>
           </div>
         </div>
+
+        <!-- 服务监控专用：分时路网情景状态胶囊（如「● 路网早高峰」），随日型与时段实时联动 -->
+        <span
+          v-if="isMonitoringTab && props.roadScenario"
+          class="road-scenario-pill"
+          :class="`is-${props.roadScenario.tone}`"
+          :title="props.roadScenario.note"
+        >
+          <span class="road-scenario-dot" aria-hidden="true"></span>
+          <span>{{ props.roadScenario.label }}</span>
+        </span>
       </div>
     </div>
 
-    <!-- 右侧操作按钮组 -->
-    <div class="nav-actions">
+    <!-- 右侧操作按钮组：按模块切换服务监控专属控件，保持需求分析原有按钮不变 -->
+    <div v-if="isMonitoringTab" class="nav-actions is-monitoring">
+      <!-- 车程阈值分段选择器（5 / 10 / 15 分钟可修改研究阈值） -->
+      <div class="travel-time-group">
+        <span class="travel-time-label">车程</span>
+        <div
+          class="travel-time-segmented"
+          role="radiogroup"
+          aria-label="车程阈值选择"
+        >
+          <button
+            v-for="option in props.travelTimeOptions"
+            :key="option.value"
+            type="button"
+            role="radio"
+            class="travel-time-option"
+            :class="props.travelTimeMinutes === option.value ? 'is-raised' : 'is-sunken'"
+            :aria-checked="props.travelTimeMinutes === option.value"
+            @click="selectTravelTime(option.value)"
+          >
+            {{ option.label }}
+          </button>
+        </div>
+      </div>
+
+      <!-- 刷新按钮：用于触发服务监控数据与情景视图重载 -->
+      <button
+        type="button"
+        class="nav-action-btn is-refresh-btn"
+        :disabled="props.refreshing"
+        @click="emit('refresh-service')"
+      >
+        <svg
+          class="btn-icon refresh-icon"
+          :class="{ 'is-spinning': props.refreshing }"
+          viewBox="0 0 16 16"
+          fill="none"
+          aria-hidden="true"
+        >
+          <path
+            d="M13.2 8a5.2 5.2 0 1 1-1.4-3.5"
+            stroke="currentColor"
+            stroke-width="1.4"
+            stroke-linecap="round"
+          />
+          <path
+            d="M13.4 2.8v2.6h-2.6"
+            stroke="currentColor"
+            stroke-width="1.4"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+        <span>刷新</span>
+      </button>
+
+      <!-- 数据口径标识胶囊：显式注明情景参数性质，避免与实时运营监测混淆 -->
+      <span
+        class="data-scope-pill"
+        :title="props.dataScopeNote || props.dataScopeLabel"
+      >
+        {{ props.dataScopeLabel }}
+      </span>
+    </div>
+
+    <div v-else class="nav-actions">
       <!-- 分析设置按钮：点击触发 toggle-settings，通过 is-active 类与 aria-pressed 表示开关状态 -->
       <button
         type="button"
@@ -705,10 +839,67 @@ function selectTimePeriod(value) {
   line-height: 1;
 }
 
+/* 服务监控模式的时间滑动条：微扩宽度容纳「09:00 · 上午」激活标签 */
+.time-slider-control.is-monitoring {
+  width: clamp(232px, 20.5vw, 272px);
+}
+
+.time-slider-control.is-monitoring .time-node-btn.is-active {
+  padding: 0 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 服务监控：分时路网情景状态胶囊（如「● 路网早高峰」） */
+.road-scenario-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid #fed7aa;
+  background: #fff7ed;
+  font-size: 12px;
+  font-weight: 600;
+  color: #b45309;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: help;
+}
+
+.road-scenario-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #f59e0b;
+  flex-shrink: 0;
+}
+
+.road-scenario-pill.is-steady {
+  border-color: #bae6fd;
+  background: #f0f9ff;
+  color: #0369a1;
+}
+
+.road-scenario-pill.is-steady .road-scenario-dot {
+  background: #0ea5e9;
+}
+
+.road-scenario-pill.is-clear {
+  border-color: #a7f3d0;
+  background: #ecfdf5;
+  color: #047857;
+}
+
+.road-scenario-pill.is-clear .road-scenario-dot {
+  background: #10b981;
+}
+
 /* 键盘 Tab 聚焦时显示清晰的蓝色外轮廓，便于无障碍操作与聚焦调试 */
 .day-capsule-half:focus-visible,
 .time-node-btn:focus-visible,
 .time-range-input:focus-visible,
+.travel-time-option:focus-visible,
 .nav-tab:focus-visible,
 .nav-action-btn:focus-visible {
   outline: 2px solid #0284c7;
@@ -727,7 +918,70 @@ function selectTimePeriod(value) {
   flex-shrink: 0;
 }
 
-/* 右侧按钮通用样式（分析设置 / 导出分析 / 重置） */
+/* 服务监控：车程阈值分组（标签 + 5/10/15 分钟三段胶囊） */
+.travel-time-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.travel-time-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: #64748b;
+  white-space: nowrap;
+}
+
+.travel-time-segmented {
+  display: inline-grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: center;
+  height: 34px;
+  padding: 3px;
+  border: 1px solid #cbd5e1;
+  border-radius: 999px;
+  background: #e2e8f0;
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.12);
+}
+
+.travel-time-option {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 999px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 0.18s ease,
+    color 0.18s ease,
+    box-shadow 0.18s ease;
+}
+
+.travel-time-option.is-raised {
+  background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
+  font-weight: 600;
+  color: #0f3548;
+  box-shadow:
+    0 1px 4px rgba(15, 23, 42, 0.14),
+    0 0 0 1px rgba(2, 132, 199, 0.22);
+}
+
+.travel-time-option.is-sunken {
+  background: transparent;
+  font-weight: 500;
+  color: #64748b;
+}
+
+.travel-time-option.is-sunken:hover {
+  color: #334155;
+}
+
+/* 右侧按钮通用样式（分析设置 / 导出分析 / 重置 / 刷新） */
 .nav-action-btn {
   /* 行内弹性布局，便于图标与文字水平居中对齐 */
   display: inline-flex;
@@ -766,11 +1020,32 @@ function selectTimePeriod(value) {
   color: #0f172a;
 }
 
+.nav-action-btn:disabled {
+  cursor: wait;
+  opacity: 0.78;
+}
+
 /* 「分析设置」按钮处于打开状态时的浅蓝高亮样式 */
 .nav-action-btn.is-active {
   background: #f0f9ff;
   border-color: #0284c7;
   color: #0369a1;
+}
+
+/* 服务监控最右侧数据口径徽标（显式标明情景数据，不伪装成实时监测） */
+.data-scope-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 999px;
+  background: #f8fafc;
+  font-size: 12px;
+  font-weight: 500;
+  color: #475569;
+  white-space: nowrap;
+  cursor: help;
 }
 
 /* 按钮内的 SVG 图标固定宽高 14px */
@@ -781,15 +1056,74 @@ function selectTimePeriod(value) {
   flex-shrink: 0;
 }
 
+.refresh-icon.is-spinning {
+  animation: spin-refresh 0.45s linear infinite;
+}
+
+@keyframes spin-refresh {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .refresh-icon.is-spinning {
+    animation: none;
+  }
+}
+
+/* 较宽桌面断点（1121~1480px，覆盖 1280×800 与 1440×900）：提前收敛服务监控顶栏内部间距，确保「● 午后路网平峰」与右侧「车程」保留安全留白 */
+@media (max-width: 1480px) {
+  .top-navbar {
+    gap: 12px;
+  }
+
+  .nav-left {
+    gap: 12px;
+  }
+
+  .nav-tabs {
+    gap: 12px;
+  }
+
+  .nav-filters {
+    gap: 8px;
+  }
+
+  .day-capsule {
+    width: 108px;
+  }
+
+  .day-capsule-half {
+    padding: 0 6px;
+  }
+
+  .time-slider-control.is-monitoring {
+    width: 236px;
+  }
+
+  .road-scenario-pill {
+    padding: 0 8px;
+    font-size: 11.5px;
+  }
+
+  .travel-time-option {
+    padding: 0 8px;
+  }
+}
+
 /* 桌面窗口缩窄（920~1120px）时紧凑收敛间距，避免顶栏按钮重叠或撑出横向滚动条 */
 @media (max-width: 1120px) {
   .top-navbar {
-    gap: 10px;
+    gap: 8px;
     padding: 0 14px;
   }
 
   .nav-left {
-    gap: 10px;
+    gap: 8px;
   }
 
   .brand-name {
@@ -797,7 +1131,7 @@ function selectTimePeriod(value) {
   }
 
   .nav-tabs {
-    gap: 10px;
+    gap: 8px;
   }
 
   .nav-tab {
@@ -809,20 +1143,24 @@ function selectTimePeriod(value) {
   }
 
   .nav-filters {
-    gap: 8px;
+    gap: 6px;
   }
 
   .day-capsule {
-    width: 104px;
+    width: 98px;
   }
 
   .day-capsule-half {
-    padding: 0 6px;
-    font-size: 11.5px;
+    padding: 0 5px;
+    font-size: 11px;
   }
 
   .time-slider-control {
-    width: 192px;
+    width: 186px;
+  }
+
+  .time-slider-control.is-monitoring {
+    width: 212px;
   }
 
   .time-node-btn {
@@ -830,13 +1168,32 @@ function selectTimePeriod(value) {
     gap: 2px;
   }
 
+  .road-scenario-pill {
+    padding: 0 7px;
+    font-size: 11px;
+  }
+
   .nav-actions {
     gap: 6px;
   }
 
+  .travel-time-group {
+    gap: 5px;
+  }
+
+  .travel-time-option {
+    padding: 0 6px;
+    font-size: 11px;
+  }
+
   .nav-action-btn {
-    padding: 0 9px;
+    padding: 0 8px;
     font-size: 12px;
+  }
+
+  .data-scope-pill {
+    padding: 0 8px;
+    font-size: 11px;
   }
 }
 </style>

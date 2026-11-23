@@ -2,18 +2,24 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import test from 'node:test'
 import { generateWeiduHexGrid } from '../../frontend/src/features/map/models/hexGrid.js'
+import { resolveAssetFile } from '../../scripts/lib/source-paths.mjs'
 import {
   buildGridDemandSnapshot,
   buildSearchSuggestions,
   buildTopDemandGrids,
+  computeGridDynamicWeights,
   getDistrictChargingDemandRadarData,
   getDistrictHourlyDemandCurve,
   getDistrictOwnerScaleBreakdown,
+  getGridChargingDemandRadarData,
   getGridDemandDetail,
+  getGridHourlyDemandCurve,
   HOURLY_CHARGING_SHARE,
   hourToTimePeriod,
   PERIOD_CHARGING_DEMAND_VEHICLES,
   PERIOD_EV_OWNER_SCALE,
+  PUBLIC_CHARGING_FACTOR,
+  SCENARIO_VERSION,
   spatialIndexPointsToHexGrid,
 } from '../../frontend/src/features/map/models/gridDemand.js'
 
@@ -106,10 +112,15 @@ test('buildGridDemandSnapshot distinguishes known zero from missing and keeps fi
   assert.equal(emptyMorning.stations.length, 0)
 })
 
-test('gridDemand computes valid 0-100 demand indices and station matches on real Weidu data', () => {
-  const boundary = JSON.parse(fs.readFileSync('D:/jstrae/项目学习/Cl资产整理/02_研究区基础数据/boundary/weidu_boundary.geojson', 'utf8'))
-  const pois = JSON.parse(fs.readFileSync('D:/jstrae/项目学习/Cl资产整理/02_研究区基础数据/pois/pois.geojson', 'utf8'))
-  const stations = JSON.parse(fs.readFileSync('D:/jstrae/项目学习/Cl资产整理/02_研究区基础数据/charging/charging_stations.geojson', 'utf8'))
+test('gridDemand computes valid 0-100 demand indices and S04-enriched 247 station matches on real Weidu data', () => {
+  const boundary = JSON.parse(fs.readFileSync(resolveAssetFile('boundary'), 'utf8'))
+  const pois = JSON.parse(fs.readFileSync(resolveAssetFile('pois'), 'utf8'))
+  const stations = JSON.parse(fs.readFileSync(resolveAssetFile('stations'), 'utf8'))
+
+  assert.equal(SCENARIO_VERSION, 'S04_20261122')
+  assert.equal(stations.features.length, 247)
+  assert.equal(PUBLIC_CHARGING_FACTOR.residential, 0.42)
+  assert.equal(PUBLIC_CHARGING_FACTOR.commercial, 0.88)
 
   const hexGrid = generateWeiduHexGrid(boundary, 500)
   const index = spatialIndexPointsToHexGrid(hexGrid, pois, stations)
@@ -123,17 +134,38 @@ test('gridDemand computes valid 0-100 demand indices and station matches on real
   let matchedStationTotal = 0
   let maxDemand = -Infinity
   let minDemand = Infinity
+  let sampleStation = null
 
   for (const detail of snapshot.detailsByGridId.values()) {
     matchedPoiTotal += detail.poiCount
     matchedStationTotal += detail.stations.length
+    if (!sampleStation && detail.stations.length) sampleStation = detail.stations[0]
     if (detail.demandIndex > maxDemand) maxDemand = detail.demandIndex
     if (detail.demandIndex < minDemand) minDemand = detail.demandIndex
   }
 
   assert.ok(matchedPoiTotal > 1800 && matchedPoiTotal <= pois.features.length)
-  assert.ok(matchedStationTotal >= 190 && matchedStationTotal <= stations.features.length)
+  assert.ok(matchedStationTotal >= 195 && matchedStationTotal <= stations.features.length)
   assert.ok(minDemand >= 0 && maxDemand <= 100 && maxDemand > 0)
+  assert.ok(sampleStation && typeof sampleStation.gunCount === 'number' && sampleStation.gunCount > 0)
+  assert.ok(typeof sampleStation.maxGunPowerKw === 'number' && sampleStation.maxGunPowerKw > 0)
+  assert.ok(typeof sampleStation.totalPriceByPeriod?.morning === 'number')
+  assert.equal(sampleStation.simulationVersion, 'S04_20261122')
+
+  // 验证 Top 5 高需求网格均落在高密度核心区且包含站点（无单类低密度边缘格反超现象）
+  const topFive = buildTopDemandGrids(hexGrid, snapshot, { limit: 5 })
+  assert.equal(topFive.length, 5)
+  assert.ok(topFive[0].poiCount >= 40, `Top 1 grid should be dense core (${topFive[0].gridId}, pois=${topFive[0].poiCount})`)
+  assert.ok(topFive[0].stationCount >= 1, `Top 1 grid should contain stations (${topFive[0].gridId})`)
+
+  // 验证 S04 六边形内部动态权重在非空网格上严格守恒为 1，并随早晚时段变化
+  const mixedCounts = { residential: 5, work: 5, commercial: 2, leisure: 1, public_service: 1 }
+  const wMorning = computeGridDynamicWeights(mixedCounts, 'weekday', 'morning')
+  const wNight = computeGridDynamicWeights(mixedCounts, 'weekday', 'night')
+  const sumMorning = Object.values(wMorning).reduce((s, v) => s + v, 0)
+  assert.ok(Math.abs(sumMorning - 1) < 1e-6)
+  assert.ok(wNight.residential > wMorning.residential)
+  assert.ok(wMorning.work > wNight.work)
 })
 
 test('buildSearchSuggestions returns top-demand grids when empty and matches grids/stations/POIs by query', () => {
@@ -210,7 +242,10 @@ test('getDistrictOwnerScaleBreakdown and grid owner scale allocation preserve to
   const unindexed = spatialIndexPointsToHexGrid(SYNTHETIC_HEX_GRID, null, null)
   const unloadedSnap = buildGridDemandSnapshot(unindexed, 'weekday', 'morning')
   assert.equal(getGridDemandDetail(unloadedSnap, 'G_WORK').estimatedOwnerScale, null)
-  assert.ok(unloadedSnap.districtOwnerScale.totalVehicles > 13000)
+  assert.ok(
+    unloadedSnap.districtOwnerScale.totalVehicles > 12900
+    && unloadedSnap.districtOwnerScale.totalVehicles < 12910,
+  )
 
   const breakdown = getDistrictOwnerScaleBreakdown('weekday', 'morning')
   const workEntry = breakdown.items.find(item => item.id === 'work')
@@ -256,9 +291,9 @@ test('getDistrictOwnerScaleBreakdown and grid owner scale allocation preserve to
   const homeNight = getGridDemandDetail(nightSnap, 'G_HOME')
   assert.ok(homeNight.estimatedOwnerScale > homeMorning.estimatedOwnerScale, 'residential grid owner scale increases at night')
 
-  const boundary = JSON.parse(fs.readFileSync('D:/jstrae/项目学习/Cl资产整理/02_研究区基础数据/boundary/weidu_boundary.geojson', 'utf8'))
-  const realPois = JSON.parse(fs.readFileSync('D:/jstrae/项目学习/Cl资产整理/02_研究区基础数据/pois/pois.geojson', 'utf8'))
-  const realStations = JSON.parse(fs.readFileSync('D:/jstrae/项目学习/Cl资产整理/02_研究区基础数据/charging/charging_stations.geojson', 'utf8'))
+  const boundary = JSON.parse(fs.readFileSync(resolveAssetFile('boundary'), 'utf8'))
+  const realPois = JSON.parse(fs.readFileSync(resolveAssetFile('pois'), 'utf8'))
+  const realStations = JSON.parse(fs.readFileSync(resolveAssetFile('stations'), 'utf8'))
   const realIndex = spatialIndexPointsToHexGrid(generateWeiduHexGrid(boundary, 500), realPois, realStations)
   const realSnap = buildGridDemandSnapshot(realIndex, 'weekday', 'afternoon')
 
@@ -284,7 +319,7 @@ test('getDistrictChargingDemandRadarData returns 4 periods across 5 functional a
 
   assert.equal(weekday.unitLabel, '百辆')
   assert.equal(weekday.unitScale, 100)
-  assert.equal(weekday.maxValueHundreds, 12)
+  assert.equal(weekday.maxValueHundreds, 6)
   assert.equal(weekday.axes.length, 5)
   assert.equal(weekday.series.length, 4)
 
@@ -297,11 +332,11 @@ test('getDistrictChargingDemandRadarData returns 4 periods across 5 functional a
 
   const weekendAfternoon = weekend.series.find(s => s.id === 'afternoon')
   const resWeekendPt = weekendAfternoon.points.find(p => p.categoryId === 'residential')
-  assert.equal(resWeekendPt.valueHundreds, 10.49)
+  assert.equal(resWeekendPt.valueHundreds, 4.51)
   assert.ok(resWeekendPt.valueHundreds <= weekend.maxValueHundreds)
 })
 
-test('getDistrictHourlyDemandCurve produces 24h S02-consistent curves and hour-to-period mapping', () => {
+test('getDistrictHourlyDemandCurve produces 24h S04-consistent curves and hour-to-period mapping', () => {
   assert.equal(hourToTimePeriod(0), 'early_morning')
   assert.equal(hourToTimePeriod(5), 'early_morning')
   assert.equal(hourToTimePeriod(6), 'morning')
@@ -348,4 +383,41 @@ test('getDistrictHourlyDemandCurve produces 24h S02-consistent curves and hour-t
   const weCurve = getDistrictHourlyDemandCurve('weekend')
   assert.equal(wdCurve.peakHour.hour, 18)
   assert.equal(weCurve.peakHour.hour, 15)
+})
+
+test('getGridChargingDemandRadarData and getGridHourlyDemandCurve respond per hexagon and conserve district totals', () => {
+  const boundary = JSON.parse(fs.readFileSync(resolveAssetFile('boundary'), 'utf8'))
+  const pois = JSON.parse(fs.readFileSync(resolveAssetFile('pois'), 'utf8'))
+  const stations = JSON.parse(fs.readFileSync(resolveAssetFile('stations'), 'utf8'))
+  const hexGrid = generateWeiduHexGrid(boundary, 500)
+  const index = spatialIndexPointsToHexGrid(hexGrid, pois, stations)
+  const snapshot = buildGridDemandSnapshot(index, 'weekday', 'morning')
+
+  const topTwo = buildTopDemandGrids(hexGrid, snapshot, { limit: 2 })
+  const detailA = getGridDemandDetail(snapshot, topTwo[0].gridId)
+  const detailB = getGridDemandDetail(snapshot, topTwo[1].gridId)
+
+  const radarA = getGridChargingDemandRadarData(detailA, 'weekday')
+  const radarB = getGridChargingDemandRadarData(detailB, 'weekday')
+  const curveA = getGridHourlyDemandCurve(detailA, 'weekday')
+  const curveB = getGridHourlyDemandCurve(detailB, 'weekday')
+
+  assert.equal(radarA.unitLabel, '辆')
+  assert.equal(curveA.unitLabel, '辆/时')
+  assert.notEqual(radarA.gridId, radarB.gridId)
+  assert.notEqual(curveA.peakHour.totalHundreds, curveB.peakHour.totalHundreds)
+  assert.ok(curveA.peakHour.totalHundreds <= curveA.yMaxHundreds)
+
+  // 单网格 6 小时分段累加与同网格雷达图各时段总量严格一致
+  const sliceRanges = [
+    ['early_morning', 0, 6],
+    ['morning', 6, 12],
+    ['afternoon', 12, 18],
+    ['night', 18, 24],
+  ]
+  for (const [periodId, start, end] of sliceRanges) {
+    const hourSum = curveA.hours.slice(start, end).reduce((s, h) => s + h.totalHundreds, 0)
+    const radarTotal = radarA.series.find(s => s.id === periodId).totalHundreds
+    assert.ok(Math.abs(hourSum - radarTotal) < 0.08, `grid ${periodId} curve (${hourSum}) vs radar (${radarTotal})`)
+  }
 })

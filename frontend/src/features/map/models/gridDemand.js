@@ -22,7 +22,34 @@ export const DAY_TYPE_LABELS = {
 const DAY_TYPES = ['weekday', 'weekend']
 const TIME_PERIODS = ['early_morning', 'morning', 'afternoon', 'night']
 const CATEGORY_IDS = POI_CATEGORIES.map(cat => cat.id)
-const EQUAL_ACTIVITY_WEIGHT = 0.2
+
+// 当前需求与供给情景版本号（对应 Cl资产整理/99_新数据待整理/魏都区缺失数据情景模拟_S04_20261122）
+export const SCENARIO_VERSION = 'S04_20261122'
+
+// S04 五类功能 × 工作日/周末 × 四时段活动强度权重 A(k, d, t)
+// 来源：01b_四时段活动强度权重表.csv（用于各六边形内部动态分配权重 w(i,k,d,t)，取代旧版等权 0.20）
+export const ACTIVITY_INTENSITY_WEIGHT = {
+  residential: {
+    weekday: { early_morning: 1.0000, morning: 0.4167, afternoon: 0.3000, night: 0.8833 },
+    weekend: { early_morning: 1.0000, morning: 0.6250, afternoon: 0.5500, night: 0.9250 },
+  },
+  work: {
+    weekday: { early_morning: 0.1500, morning: 0.5750, afternoon: 1.0000, night: 0.1500 },
+    weekend: { early_morning: 0.0675, morning: 0.2587, afternoon: 0.4500, night: 0.0675 },
+  },
+  commercial: {
+    weekday: { early_morning: 0.1000, morning: 0.4000, afternoon: 1.0000, night: 0.5500 },
+    weekend: { early_morning: 0.1000, morning: 0.4000, afternoon: 1.0000, night: 0.5500 },
+  },
+  leisure: {
+    weekday: { early_morning: 0.2000, morning: 0.6000, afternoon: 1.0000, night: 0.6000 },
+    weekend: { early_morning: 0.2000, morning: 0.6000, afternoon: 1.0000, night: 0.6000 },
+  },
+  public_service: {
+    weekday: { early_morning: 0.2500, morning: 0.6167, afternoon: 0.8000, night: 0.2500 },
+    weekend: { early_morning: 0.2500, morning: 0.6167, afternoon: 0.8000, night: 0.2500 },
+  },
+}
 
 // 各时段平均充电开始占比（%，基于原 24 小时情景按 00–05 / 06–11 / 12–17 / 18–23 四段均值汇总）
 // 注：属于教学与规划情景参数，不代表本地实测充电订单。
@@ -49,64 +76,65 @@ export const PERIOD_CHARGING_START_PERCENT = {
   },
 }
 
-// 中等情景下的公共充电倾向系数（相对系数，非概率）
+// S04 单一基准公共充电倾向（来源：01_情景参数与模拟方法总表.csv / 01b_四时段活动强度权重表.csv）
+// 居住受私桩替代最低（0.42），购物/休闲公共倾向最高（0.88 / 0.85），全区加权约 0.62
 export const PUBLIC_CHARGING_FACTOR = {
-  residential: 0.8,
-  work: 0.9,
-  commercial: 1.1,
-  leisure: 0.9,
-  public_service: 1.0,
+  residential: 0.42,
+  work: 0.62,
+  commercial: 0.88,
+  leisure: 0.85,
+  public_service: 0.78,
 }
 
-// 不同功能区的时段新能源车主规模参数（单位：辆）
-// 来源：Cl资产整理/99_新数据待整理/魏都区四时段充电需求_S02_20261113/功能区四时段汇总.csv（class_nev 列）
-// 口径：2024 年魏都区 59.7 万常住人口 × 全国人均新能源车率推算全区约 13,311.1 辆，按各功能区时段活动占比分配；
-// 属于规划教学估算情景参数，不代表公安车辆登记实测数。
+// 不同功能区的时段 2026 私人纯电动车规模参数（单位：辆）
+// 来源：魏都区缺失数据情景模拟_S04_20261122/02_功能地块缺失属性与2026四时段需求_1260地块.csv（bev2026_wd_nev_* 汇总）
+// 口径：2024 基期私人纯电 7,678.83 辆 × 公安部 2024→2026 年化累计倍数 1.680851 ≈ 12,906.96 辆，按各功能区时段活动占比守恒分配。
 export const PERIOD_EV_OWNER_SCALE = {
   residential: {
-    weekday: { early_morning: 8334.54, morning: 3238.32, afternoon: 1050.78, night: 6072.10 },
-    weekend: { early_morning: 9096.52, morning: 4895.46, afternoon: 2317.92, night: 6766.95 },
+    weekday: { early_morning: 8081.48, morning: 3139.99, afternoon: 1018.87, night: 5887.73 },
+    weekend: { early_morning: 8820.32, morning: 4746.82, afternoon: 2247.54, night: 6561.48 },
   },
   work: {
-    weekday: { early_morning: 2027.30, morning: 4425.85, afternoon: 5679.81, night: 1657.25 },
-    weekend: { early_morning: 995.69, morning: 2264.57, afternoon: 3075.34, night: 790.11 },
+    weekday: { early_morning: 1965.75, morning: 4291.46, afternoon: 5507.36, night: 1606.93 },
+    weekend: { early_morning: 965.46, morning: 2195.81, afternoon: 2981.96, night: 766.12 },
   },
   commercial: {
-    weekday: { early_morning: 627.75, morning: 1360.34, afternoon: 2638.13, night: 2306.78 },
-    weekend: { early_morning: 685.15, morning: 1529.26, afternoon: 3174.27, night: 2353.66 },
+    weekday: { early_morning: 608.69, morning: 1319.04, afternoon: 2558.03, night: 2236.74 },
+    weekend: { early_morning: 664.34, morning: 1482.83, afternoon: 3077.89, night: 2282.19 },
   },
   leisure: {
-    weekday: { early_morning: 1084.56, morning: 1960.41, afternoon: 2278.92, night: 2263.82 },
-    weekend: { early_morning: 1183.71, morning: 2193.56, afternoon: 2742.06, night: 2329.11 },
+    weekday: { early_morning: 1051.63, morning: 1900.89, afternoon: 2209.73, night: 2195.09 },
+    weekend: { early_morning: 1147.77, morning: 2126.96, afternoon: 2658.80, night: 2258.39 },
   },
   public_service: {
-    weekday: { early_morning: 1236.98, morning: 2326.21, afternoon: 1663.48, night: 1011.18 },
-    weekend: { early_morning: 1350.06, morning: 2428.27, afternoon: 2001.54, night: 1071.31 },
+    weekday: { early_morning: 1199.42, morning: 2255.58, afternoon: 1612.97, night: 980.48 },
+    weekend: { early_morning: 1309.07, morning: 2354.54, afternoon: 1940.77, night: 1038.78 },
   },
 }
 
-// 不同功能区的时段充电车辆需求参数（单位：辆）
-// 来源：Cl资产整理/99_新数据待整理/魏都区四时段充电需求_S02_20261113/功能区四时段汇总.csv（class_charge_all 列）
+// 不同功能区的 2026 四时段公共充电车辆需求参数（单位：辆/次）
+// 来源：魏都区缺失数据情景模拟_S04_20261122/02_功能地块缺失属性与2026四时段需求_1260地块.csv（bev2026_wd_pub_ev_* / bev2026_we_pub_ev_* 汇总）
+// 合计：工作日全天 3,740.18 次，周末全天 3,995.24 次（与 校验结果.json 一致）。
 export const PERIOD_CHARGING_DEMAND_VEHICLES = {
   residential: {
-    weekday: { early_morning: 106.53, morning: 399.80, afternoon: 804.36, night: 870.48 },
-    weekend: { early_morning: 163.52, morning: 515.89, afternoon: 1048.67, night: 964.22 },
+    weekday: { early_morning: 42.42, morning: 159.18, afternoon: 320.25, night: 346.58 },
+    weekend: { early_morning: 70.31, morning: 221.83, afternoon: 450.93, night: 414.62 },
   },
   work: {
-    weekday: { early_morning: 103.95, morning: 385.53, afternoon: 684.21, night: 435.16 },
-    weekend: { early_morning: 64.73, morning: 187.24, afternoon: 342.75, night: 236.61 },
+    weekday: { early_morning: 61.10, morning: 226.59, afternoon: 402.14, night: 255.76 },
+    weekend: { early_morning: 41.08, morning: 118.85, afternoon: 217.57, night: 150.19 },
   },
   commercial: {
-    weekday: { early_morning: 63.07, morning: 156.25, afternoon: 315.60, night: 273.94 },
-    weekend: { early_morning: 71.36, morning: 166.74, afternoon: 350.12, night: 315.04 },
+    weekday: { early_morning: 52.61, morning: 130.34, afternoon: 263.28, night: 228.52 },
+    weekend: { early_morning: 64.30, morning: 150.23, afternoon: 315.44, night: 283.84 },
   },
   leisure: {
-    weekday: { early_morning: 78.37, morning: 183.51, afternoon: 331.50, night: 291.85 },
-    weekend: { early_morning: 88.33, morning: 197.79, afternoon: 375.38, night: 324.16 },
+    weekday: { early_morning: 63.15, morning: 147.87, afternoon: 267.11, night: 235.17 },
+    weekend: { early_morning: 76.87, morning: 172.12, afternoon: 326.67, night: 282.09 },
   },
   public_service: {
-    weekday: { early_morning: 50.15, morning: 166.74, afternoon: 275.34, night: 235.52 },
-    weekend: { early_morning: 64.16, morning: 163.98, afternoon: 308.12, night: 263.05 },
+    weekday: { early_morning: 37.08, morning: 123.29, afternoon: 203.59, night: 174.15 },
+    weekend: { early_morning: 51.23, morning: 130.95, afternoon: 246.06, night: 210.06 },
   },
 }
 
@@ -117,12 +145,105 @@ const RADAR_PERIOD_COLORS = {
   night: '#e11d48',
 }
 
-// 组装右上角雷达图所需的四时段 × 五类功能区充电车辆需求数据（统一换算为「百辆」单位）
+// 将任意正数向上取整为适合 4 等分刻度的整洁上限（如 0.4 / 0.8 / 1.2 / 2 / 4 / 8 / 12 / 16 / 20 ...）
+function computeNiceFourStepMax(rawMax, minFloor = 0.4) {
+  const safe = Number.isFinite(rawMax) && rawMax > 0 ? rawMax : 0
+  if (safe <= 0) return minFloor
+  // 留出约 15% 顶部余量，避免曲线峰值或雷达顶点紧贴外框
+  const target = safe * 1.15
+  const rawStep = target / 4
+  const magnitude = 10 ** Math.floor(Math.log10(rawStep))
+  const normalized = rawStep / magnitude
+  let niceUnit = 1
+  if (normalized <= 1) niceUnit = 1
+  else if (normalized <= 1.5) niceUnit = 1.5
+  else if (normalized <= 2) niceUnit = 2
+  else if (normalized <= 2.5) niceUnit = 2.5
+  else if (normalized <= 3) niceUnit = 3
+  else if (normalized <= 4) niceUnit = 4
+  else if (normalized <= 5) niceUnit = 5
+  else niceUnit = 10
+  const step = niceUnit * magnitude
+  return Number((step * 4).toFixed(4))
+}
+
+function buildFourStepTicks(maxVal, includeZero = false) {
+  const step = maxVal / 4
+  const ticks = [1, 2, 3, 4].map(i => Number((step * i).toFixed(2)))
+  return includeZero ? [0, ...ticks] : ticks
+}
+
+// 从单网格详情提取各功能区在全区同类 POI 中的守恒占比（与车主规模分配口径完全一致）
+function extractGridCategoryShares(gridDetail) {
+  const shares = {}
+  const breakdown = Array.isArray(gridDetail?.ownerScaleBreakdown) ? gridDetail.ownerScaleBreakdown : []
+  for (const cat of POI_CATEGORIES) {
+    const item = breakdown.find(entry => entry.id === cat.id)
+    const poiCount = item?.poiCount ?? 0
+    const totalPois = item?.totalCategoryPois ?? 0
+    shares[cat.id] = totalPois > 0 ? poiCount / totalPois : 0
+  }
+  return shares
+}
+
+// 组装单网格「时段功能区需求」雷达图数据（单位：辆，按格内五类 POI 守恒比例从 S04 全区需求拆分）
+export function getGridChargingDemandRadarData(gridDetail, dayType = 'weekday') {
+  const safeDay = DAY_TYPES.includes(dayType) ? dayType : 'weekday'
+  const shares = extractGridCategoryShares(gridDetail)
+  const axes = POI_CATEGORIES.map(category => ({
+    id: category.id,
+    label: category.label,
+    color: category.color,
+  }))
+
+  let maxAxisVal = 0
+  const series = TIME_PERIODS.map(periodId => {
+    const points = axes.map(axis => {
+      const districtVehicles = PERIOD_CHARGING_DEMAND_VEHICLES[axis.id]?.[safeDay]?.[periodId] ?? 0
+      const vehicles = Number((districtVehicles * (shares[axis.id] ?? 0)).toFixed(2))
+      if (vehicles > maxAxisVal) maxAxisVal = vehicles
+      return {
+        categoryId: axis.id,
+        categoryLabel: axis.label,
+        vehicles: Number(vehicles.toFixed(1)),
+        valueHundreds: vehicles,
+      }
+    })
+    const totalHundreds = Number(
+      points.reduce((sum, pt) => sum + pt.valueHundreds, 0).toFixed(2),
+    )
+    return {
+      id: periodId,
+      label: TIME_PERIOD_LABELS[periodId] || periodId,
+      color: RADAR_PERIOD_COLORS[periodId] || '#0f766e',
+      points,
+      totalHundreds,
+    }
+  })
+
+  const maxValueHundreds = computeNiceFourStepMax(maxAxisVal, 4)
+  const ringTicks = buildFourStepTicks(maxValueHundreds, false)
+
+  return {
+    scope: 'grid',
+    gridId: gridDetail?.gridId || '',
+    dayType: safeDay,
+    dayTypeLabel: DAY_TYPE_LABELS[safeDay] || '工作日',
+    unitLabel: '辆',
+    unitScale: 1,
+    maxValueHundreds,
+    ringTicks,
+    axes,
+    series,
+  }
+}
+
+// 组装地图下方右侧雷达图所需的 S04 四时段 × 五类功能区公共充电车辆需求数据（统一换算为「百辆」单位）
 export function getDistrictChargingDemandRadarData(dayType = 'weekday') {
   const safeDay = DAY_TYPES.includes(dayType) ? dayType : 'weekday'
   const unitScale = 100
-  const maxValueHundreds = 12
-  const ringTicks = [3, 6, 9, 12]
+  const maxValueHundreds = 6
+  const ringTicks = [1.5, 3, 4.5, 6]
 
   const axes = POI_CATEGORIES.map(category => ({
     id: category.id,
@@ -210,12 +331,79 @@ export function getTimePeriodHourRange(timePeriod = 'morning') {
   return PERIOD_HOUR_RANGES[timePeriod] || PERIOD_HOUR_RANGES.morning
 }
 
-// 组装地图下方「24 小时需求曲线」所需的分小时堆叠面积与总需求折线数据（单位：百辆/时）
+// 组装单网格「24 小时需求曲线」分小时堆叠面积与总需求折线数据（单位：辆/时，与单网格雷达图严格守恒）
+export function getGridHourlyDemandCurve(gridDetail, dayType = 'weekday') {
+  const safeDay = DAY_TYPES.includes(dayType) ? dayType : 'weekday'
+  const shares = extractGridCategoryShares(gridDetail)
+
+  const dailyVehiclesByCat = {}
+  for (const cat of POI_CATEGORIES) {
+    const periodValues = PERIOD_CHARGING_DEMAND_VEHICLES[cat.id]?.[safeDay] || {}
+    const districtDaily = TIME_PERIODS.reduce((sum, p) => sum + (periodValues[p] ?? 0), 0)
+    dailyVehiclesByCat[cat.id] = districtDaily * (shares[cat.id] ?? 0)
+  }
+
+  let peakTotal = 0
+  const hours = Array.from({ length: 24 }, (_, hour) => {
+    let runningVal = 0
+    const layers = POI_CATEGORIES.map(cat => {
+      const share = HOURLY_CHARGING_SHARE[cat.id]?.[safeDay]?.[hour] ?? 0
+      const vehicles = (dailyVehiclesByCat[cat.id] ?? 0) * share
+      const y0 = runningVal
+      runningVal += vehicles
+      return {
+        categoryId: cat.id,
+        categoryLabel: cat.label,
+        color: cat.color,
+        vehicles: Number(vehicles.toFixed(2)),
+        valueHundreds: Number(vehicles.toFixed(3)),
+        y0: Number(y0.toFixed(4)),
+        y1: Number(runningVal.toFixed(4)),
+      }
+    })
+
+    const totalVal = Number(runningVal.toFixed(3))
+    if (totalVal > peakTotal) peakTotal = totalVal
+    const periodId = hourToTimePeriod(hour)
+    return {
+      hour,
+      label: `${String(hour).padStart(2, '0')}:00`,
+      periodId,
+      periodLabel: TIME_PERIOD_LABELS[periodId] || periodId,
+      totalVehicles: Number(totalVal.toFixed(2)),
+      totalHundreds: totalVal,
+      layers,
+    }
+  })
+
+  const sortedByTotal = [...hours].sort((a, b) => b.totalHundreds - a.totalHundreds || a.hour - b.hour)
+  const peakHour = sortedByTotal[0] || hours[0]
+  const offPeakHour = sortedByTotal[sortedByTotal.length - 1] || hours[0]
+  const yMaxHundreds = computeNiceFourStepMax(peakTotal, 2)
+  const yTicks = buildFourStepTicks(yMaxHundreds, true)
+
+  return {
+    scope: 'grid',
+    gridId: gridDetail?.gridId || '',
+    dayType: safeDay,
+    dayTypeLabel: DAY_TYPE_LABELS[safeDay] || '工作日',
+    unitLabel: '辆/时',
+    unitScale: 1,
+    yMaxHundreds,
+    yTicks,
+    categories: POI_CATEGORIES.map(cat => ({ id: cat.id, label: cat.label, color: cat.color })),
+    hours,
+    peakHour,
+    offPeakHour,
+  }
+}
+
+// 组装地图下方「24 小时需求曲线」所需的 S04 分小时堆叠面积与总需求折线数据（单位：百辆/时）
 export function getDistrictHourlyDemandCurve(dayType = 'weekday') {
   const safeDay = DAY_TYPES.includes(dayType) ? dayType : 'weekday'
   const unitScale = 100
-  const yMaxHundreds = 6
-  const yTicks = [0, 2, 4, 6]
+  const yMaxHundreds = 4
+  const yTicks = [0, 1, 2, 3, 4]
 
   const dailyVehiclesByCat = {}
   for (const cat of POI_CATEGORIES) {
@@ -274,7 +462,7 @@ export function getDistrictHourlyDemandCurve(dayType = 'weekday') {
   }
 }
 
-// 获取指定日型与时段下，全区五类功能区的默认充电车主规模明细（固定读取 S02 基准参数）
+// 获取指定日型与时段下，全区五类功能区的 2026 私人纯电车主规模明细（固定读取 S04 基准参数）
 export function getDistrictOwnerScaleBreakdown(
   dayType = 'weekday',
   timePeriod = 'morning',
@@ -374,11 +562,14 @@ function createEmptyCategoryCounts() {
   return Object.fromEntries(CATEGORY_IDS.map(id => [id, 0]))
 }
 
-// 提取站点展示摘要，保留原始 null（如枪数、功率、开放状态），不将缺失字段填成 0
+// 提取站点展示摘要，保留原始 null（如枪数、功率、开放状态），并透传 S04 情景供给与分时电价字段
 function extractStationSummary(feature, coords = null) {
   const props = feature?.properties || {}
   const lng = Array.isArray(coords) && Number.isFinite(coords[0]) ? coords[0] : null
   const lat = Array.isArray(coords) && Number.isFinite(coords[1]) ? coords[1] : null
+  const totalPriceByPeriod = props.total_price_by_period && typeof props.total_price_by_period === 'object'
+    ? props.total_price_by_period
+    : null
   return {
     id: props.id || props.source_id || props.name || 'unknown-station',
     name: props.name || '未命名充电地点',
@@ -387,11 +578,26 @@ function extractStationSummary(feature, coords = null) {
     publicAccess: props.public_access ?? null,
     accessPolicy: props.access_policy || null,
     chargeType: typeof props.charge_type === 'string' ? props.charge_type : null,
+    acDcType: typeof props.ac_dc_type === 'string' ? props.ac_dc_type : null,
     gunCount: typeof props.gun_count === 'number' ? props.gun_count : null,
+    dcGuns: typeof props.dc_guns === 'number' ? props.dc_guns : null,
+    acGuns: typeof props.ac_guns === 'number' ? props.ac_guns : null,
+    effectiveGuns: typeof props.effective_guns === 'number' ? props.effective_guns : null,
     chargerUnitCount: typeof props.charger_unit_count === 'number' ? props.charger_unit_count : null,
     maxGunPowerKw: typeof props.max_gun_power_kw === 'number' ? props.max_gun_power_kw : null,
     installedPowerKw: typeof props.installed_power_kw === 'number' ? props.installed_power_kw : null,
+    siteCapacityLimitKw: typeof props.site_capacity_limit_kw === 'number' ? props.site_capacity_limit_kw : null,
+    transformerKva: typeof props.transformer_kva === 'number' ? props.transformer_kva : null,
     openingHours: props.opening_hours || null,
+    dailyOpenHours: typeof props.daily_open_hours === 'number' ? props.daily_open_hours : null,
+    availabilityRate: typeof props.availability_rate === 'number' ? props.availability_rate : null,
+    serviceFeeCnyKwh: typeof props.service_fee_cny_kwh === 'number' ? props.service_fee_cny_kwh : null,
+    totalPriceByPeriod,
+    parkingFeeCnyPerHour: typeof props.parking_fee_cny_per_hour === 'number' ? props.parking_fee_cny_per_hour : null,
+    freeParkingMinutes: typeof props.free_parking_minutes === 'number' ? props.free_parking_minutes : null,
+    parkingDailyCapCny: typeof props.parking_daily_cap_cny === 'number' ? props.parking_daily_cap_cny : null,
+    s04MatchBasis: typeof props.s04_match_basis === 'string' ? props.s04_match_basis : null,
+    simulationVersion: typeof props.simulation_version === 'string' ? props.simulation_version : null,
     insideBoundary: props.inside_boundary ?? null,
     lng,
     lat,
@@ -512,27 +718,55 @@ export function spatialIndexPointsToHexGrid(hexGridWgs84, poiGeoJSON = null, sta
   }
 }
 
-// 计算单网格在指定日型与时段下的原始需求贡献与总分
-function computeGridRawPeriodScore(intensityByCategory, dayType, timePeriod) {
+// 按 S04 公式计算单个六边形在指定日型与时段下的五类动态分配权重：
+// w(i, k, d, t) = [X(i, k) × A(k, d, t)] / Σ_m [X(i, m) × A(m, d, t)]
+export function computeGridDynamicWeights(countsByCategory, dayType = 'weekday', timePeriod = 'morning') {
   const safeDay = DAY_TYPES.includes(dayType) ? dayType : 'weekday'
   const safePeriod = TIME_PERIODS.includes(timePeriod) ? timePeriod : 'morning'
+  const numerators = {}
+  let denominator = 0
+
+  for (const catId of CATEGORY_IDS) {
+    const x = countsByCategory?.[catId] ?? 0
+    const a = ACTIVITY_INTENSITY_WEIGHT[catId]?.[safeDay]?.[safePeriod] ?? 0
+    const prod = x > 0 && a > 0 ? x * a : 0
+    numerators[catId] = prod
+    denominator += prod
+  }
+
+  const weights = {}
+  for (const catId of CATEGORY_IDS) {
+    weights[catId] = denominator > 0 ? numerators[catId] / denominator : 0
+  }
+  return weights
+}
+
+// 计算单网格在指定日型与时段下的原始需求贡献与总分：
+// - 单类需求贡献采用单调可加的 S04 活动强度权重 A(k, d, t)/5 × 标准化 POI 强度 × 公共充电倾向 Q × 时段启动占比，
+//   保证增加任意类功能 POI 不会稀释格内总需求，同时保持核心高密度区在全区热力中正确凸显；
+// - 同步计算 S04 六边形内部动态分配权重 w(i, k, d, t) 供权重明细表与结构剖析展示。
+function computeGridRawPeriodScore(intensityByCategory, countsByCategory, dayType, timePeriod) {
+  const safeDay = DAY_TYPES.includes(dayType) ? dayType : 'weekday'
+  const safePeriod = TIME_PERIODS.includes(timePeriod) ? timePeriod : 'morning'
+  const dynamicWeights = computeGridDynamicWeights(countsByCategory, safeDay, safePeriod)
   const contributions = {}
   let total = 0
 
   for (const catId of CATEGORY_IDS) {
     const intensity = intensityByCategory[catId]
+    const activityWeight = ACTIVITY_INTENSITY_WEIGHT[catId]?.[safeDay]?.[safePeriod]
     const factor = PUBLIC_CHARGING_FACTOR[catId]
     const startPercent = PERIOD_CHARGING_START_PERCENT[catId]?.[safeDay]?.[safePeriod]
-    if (intensity == null || factor == null || startPercent == null) {
+    if (intensity == null || activityWeight == null || factor == null || startPercent == null) {
       contributions[catId] = null
       continue
     }
-    const contribution = EQUAL_ACTIVITY_WEIGHT * intensity * factor * (startPercent / 100)
+    const contribution = (activityWeight / CATEGORY_IDS.length) * intensity * factor * (startPercent / 100)
     contributions[catId] = contribution
     total += contribution
   }
 
-  return { contributions, total }
+  return { contributions, dynamicWeights, total }
 }
 
 // 判定单个网格的功能区空间特征标签（基于格内五类 POI 计数占比，不把无 POI 格猜成某类功能区）
@@ -572,13 +806,13 @@ function summarizeGridFunctionalFeature(counts, totalPoiCount) {
 }
 
 // 【核心函数 2：计算全区需求与车主规模快照】
-// 执行顺序：① 取全区 S02 车主基准 → ② 若 POI 未加载则提前返回空指标占位 → ③ 算 5 类 P95 基准与强度(0~1) → ④ 取跨全时段共同峰值 globalPeak → ⑤ 算各格 0~100 需求指数与格内车主守恒分配 → ⑥ 计算全区均值与需求排位
+// 执行顺序：① 取全区 S04 车主基准 → ② 若 POI 未加载则提前返回空指标占位 → ③ 算 5 类 P95 基准与强度(0~1) → ④ 取跨全时段共同峰值 globalPeak → ⑤ 用 S04 动态权重算各格 0~100 需求指数与格内车主守恒分配 → ⑥ 计算全区均值与需求排位
 export function buildGridDemandSnapshot(
   spatialIndex,
   dayType = 'weekday',
   timePeriod = 'morning',
 ) {
-  // safeDay / safePeriod：兜底合法的日型与时段键；districtOwnerScale：当前时段 S02 全区五类车主规模参数
+  // safeDay / safePeriod：兜底合法的日型与时段键；districtOwnerScale：当前时段 S04 全区五类车主规模参数
   const safeDay = DAY_TYPES.includes(dayType) ? dayType : 'weekday'
   const safePeriod = TIME_PERIODS.includes(timePeriod) ? timePeriod : 'morning'
   const districtOwnerScale = getDistrictOwnerScaleBreakdown(safeDay, safePeriod)
@@ -665,20 +899,26 @@ export function buildGridDemandSnapshot(
   let globalPeak = 0
   for (const gridId of spatialIndex.gridIds) {
     const intensity = intensityByGridId.get(gridId)
+    const counts = spatialIndex.gridMap.get(gridId).counts
     for (const d of DAY_TYPES) {
       for (const t of TIME_PERIODS) {
-        const { total } = computeGridRawPeriodScore(intensity, d, t)
+        const { total } = computeGridRawPeriodScore(intensity, counts, d, t)
         if (total > globalPeak) globalPeak = total
       }
     }
   }
 
-  // 4. 组装当前选中日型与时段下每个网格的相对需求指数、五类贡献分解与按功能区时段车主规模参数分配的格内规模
+  // 4. 组装当前选中日型与时段下每个网格的相对需求指数、五类动态权重贡献分解与格内 2026 车主规模
   const detailsByGridId = new Map()
   for (const gridId of spatialIndex.gridIds) {
     const bucket = spatialIndex.gridMap.get(gridId)
     const intensity = intensityByGridId.get(gridId)
-    const { contributions, total } = computeGridRawPeriodScore(intensity, safeDay, safePeriod)
+    const { contributions, dynamicWeights, total } = computeGridRawPeriodScore(
+      intensity,
+      bucket.counts,
+      safeDay,
+      safePeriod,
+    )
     const demandIndex = globalPeak > 0
       ? Number(((total / globalPeak) * 100).toFixed(1))
       : 0
@@ -696,6 +936,8 @@ export function buildGridDemandSnapshot(
         color: category.color,
         count,
         intensity: Number((intensity[category.id] ?? 0).toFixed(3)),
+        activityWeight: ACTIVITY_INTENSITY_WEIGHT[category.id]?.[safeDay]?.[safePeriod] ?? null,
+        dynamicWeight: Number((dynamicWeights[category.id] ?? 0).toFixed(4)),
         benchmarkP95: benchmarks[category.id] ?? null,
         qFactor: PUBLIC_CHARGING_FACTOR[category.id] ?? null,
         startPercent: PERIOD_CHARGING_START_PERCENT[category.id]?.[safeDay]?.[safePeriod] ?? null,
