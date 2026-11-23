@@ -1473,11 +1473,11 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="toolbar-right">
-        <!-- 服务监控模式显示研究车程阈值徽标；需求分析模式显示六边形边长调节控件组 -->
+        <!-- 服务监控模式显示固定研究车程阈值徽标；需求分析模式显示六边形边长调节控件组 -->
         <span
           v-if="isMonitoringTab"
           class="threshold-badge"
-          title="联动顶栏研究车程阈值情景"
+          title="固定研究车程阈值"
         >
           {{ props.travelTimeMinutes }} 分钟车程
         </span>

@@ -48,16 +48,6 @@ const props = defineProps({
     type: Array,
     required: true,
   },
-  // 服务监控专用：当前研究车程阈值（分钟，默认 10）
-  travelTimeMinutes: {
-    type: Number,
-    default: 10,
-  },
-  // 服务监控专用：车程阈值选项数组（如 5 / 10 / 15 分钟）
-  travelTimeOptions: {
-    type: Array,
-    default: () => [],
-  },
   // 服务监控专用：按日型与时段派生的路网情景标签（{ label, tone, note }）
   roadScenario: {
     type: Object,
@@ -94,8 +84,6 @@ const emit = defineEmits([
   'export-analysis',
   // 点击「重置」按钮时触发
   'reset-filters',
-  // 服务监控专用：切换 5 / 10 / 15 分钟车程阈值时触发
-  'change-travel-time',
   // 服务监控专用：点击「刷新」按钮时触发
   'refresh-service',
 ])
@@ -135,13 +123,6 @@ function handleTimeSliderInput(event) {
 function selectTimePeriod(value) {
   if (value !== props.timePeriod) {
     emit('change-time-period', value)
-  }
-}
-
-// 切换服务监控车程阈值（5 / 10 / 15 分钟）
-function selectTravelTime(minutes) {
-  if (minutes !== props.travelTimeMinutes) {
-    emit('change-travel-time', minutes)
   }
 }
 
@@ -360,29 +341,6 @@ function getTimeNodeLabel(option) {
 
     <!-- 右侧操作按钮组：按模块切换服务监控专属控件，保持需求分析原有按钮不变 -->
     <div v-if="isMonitoringTab" class="nav-actions is-monitoring">
-      <!-- 车程阈值分段选择器（5 / 10 / 15 分钟可修改研究阈值） -->
-      <div class="travel-time-group">
-        <span class="travel-time-label">车程</span>
-        <div
-          class="travel-time-segmented"
-          role="radiogroup"
-          aria-label="车程阈值选择"
-        >
-          <button
-            v-for="option in props.travelTimeOptions"
-            :key="option.value"
-            type="button"
-            role="radio"
-            class="travel-time-option"
-            :class="props.travelTimeMinutes === option.value ? 'is-raised' : 'is-sunken'"
-            :aria-checked="props.travelTimeMinutes === option.value"
-            @click="selectTravelTime(option.value)"
-          >
-            {{ option.label }}
-          </button>
-        </div>
-      </div>
-
       <!-- 刷新按钮：用于触发服务监控数据与情景视图重载 -->
       <button
         type="button"
@@ -899,7 +857,6 @@ function getTimeNodeLabel(option) {
 .day-capsule-half:focus-visible,
 .time-node-btn:focus-visible,
 .time-range-input:focus-visible,
-.travel-time-option:focus-visible,
 .nav-tab:focus-visible,
 .nav-action-btn:focus-visible {
   outline: 2px solid #0284c7;
@@ -916,69 +873,6 @@ function getTimeNodeLabel(option) {
   gap: 8px;
   /* 禁止右侧按钮组在窗口变窄时被压缩 */
   flex-shrink: 0;
-}
-
-/* 服务监控：车程阈值分组（标签 + 5/10/15 分钟三段胶囊） */
-.travel-time-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.travel-time-label {
-  font-size: 12px;
-  font-weight: 500;
-  color: #64748b;
-  white-space: nowrap;
-}
-
-.travel-time-segmented {
-  display: inline-grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  align-items: center;
-  height: 34px;
-  padding: 3px;
-  border: 1px solid #cbd5e1;
-  border-radius: 999px;
-  background: #e2e8f0;
-  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.12);
-}
-
-.travel-time-option {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 26px;
-  padding: 0 10px;
-  border: none;
-  border-radius: 999px;
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  cursor: pointer;
-  transition:
-    background-color 0.18s ease,
-    color 0.18s ease,
-    box-shadow 0.18s ease;
-}
-
-.travel-time-option.is-raised {
-  background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
-  font-weight: 600;
-  color: #0f3548;
-  box-shadow:
-    0 1px 4px rgba(15, 23, 42, 0.14),
-    0 0 0 1px rgba(2, 132, 199, 0.22);
-}
-
-.travel-time-option.is-sunken {
-  background: transparent;
-  font-weight: 500;
-  color: #64748b;
-}
-
-.travel-time-option.is-sunken:hover {
-  color: #334155;
 }
 
 /* 右侧按钮通用样式（分析设置 / 导出分析 / 重置 / 刷新） */
@@ -1109,10 +1003,6 @@ function getTimeNodeLabel(option) {
     padding: 0 8px;
     font-size: 11.5px;
   }
-
-  .travel-time-option {
-    padding: 0 8px;
-  }
 }
 
 /* 桌面窗口缩窄（920~1120px）时紧凑收敛间距，避免顶栏按钮重叠或撑出横向滚动条 */
@@ -1175,15 +1065,6 @@ function getTimeNodeLabel(option) {
 
   .nav-actions {
     gap: 6px;
-  }
-
-  .travel-time-group {
-    gap: 5px;
-  }
-
-  .travel-time-option {
-    padding: 0 6px;
-    font-size: 11px;
   }
 
   .nav-action-btn {

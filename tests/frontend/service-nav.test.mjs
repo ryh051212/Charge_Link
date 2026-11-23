@@ -3,26 +3,12 @@ import test from 'node:test'
 import {
   DEFAULT_TRAVEL_TIME_MIN,
   formatServiceTimeLabel,
-  normalizeTravelTimeMinutes,
   resolveRoadTrafficScenario,
   SERVICE_DATA_SCOPE,
-  TRAVEL_TIME_OPTIONS,
 } from '../../frontend/src/features/service/models/serviceNav.js'
 
-test('TRAVEL_TIME_OPTIONS exposes 5/10/15 minute thresholds and normalizeTravelTimeMinutes guards invalid inputs', () => {
-  assert.deepEqual(
-    TRAVEL_TIME_OPTIONS.map(option => option.value),
-    [5, 10, 15],
-  )
+test('DEFAULT_TRAVEL_TIME_MIN stays fixed at 10 minutes', () => {
   assert.equal(DEFAULT_TRAVEL_TIME_MIN, 10)
-  assert.equal(normalizeTravelTimeMinutes(5), 5)
-  assert.equal(normalizeTravelTimeMinutes('15'), 15)
-  assert.equal(normalizeTravelTimeMinutes(10), 10)
-  assert.equal(normalizeTravelTimeMinutes(20), DEFAULT_TRAVEL_TIME_MIN)
-  assert.equal(normalizeTravelTimeMinutes(0), DEFAULT_TRAVEL_TIME_MIN)
-  assert.equal(normalizeTravelTimeMinutes(null), DEFAULT_TRAVEL_TIME_MIN)
-  assert.equal(normalizeTravelTimeMinutes(undefined), DEFAULT_TRAVEL_TIME_MIN)
-  assert.equal(normalizeTravelTimeMinutes('abc'), DEFAULT_TRAVEL_TIME_MIN)
 })
 
 test('formatServiceTimeLabel prefixes representative clock time only for active monitoring nodes', () => {

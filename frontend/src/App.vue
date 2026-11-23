@@ -13,13 +13,11 @@ import GridInfoPanel from './features/map/components/GridInfoPanel.vue'
 import DemandMapCard from './features/map/components/DemandMapCard.vue'
 // 导入地图下方「24 小时需求曲线」面板（占满底部全宽，联动日型、四时段与选中六边形）
 import HourlyDemandCurveCard from './features/map/components/HourlyDemandCurveCard.vue'
-// 导入服务监控顶栏情景参数模型（车程阈值、分时路网情景、数据口径常量）
+// 导入服务监控顶栏情景参数模型（固定 10 分钟车程基线、分时路网情景、数据口径常量）
 import {
   DEFAULT_TRAVEL_TIME_MIN,
-  normalizeTravelTimeMinutes,
   resolveRoadTrafficScenario,
   SERVICE_DATA_SCOPE,
-  TRAVEL_TIME_OPTIONS,
 } from './features/service/models/serviceNav.js'
 // 导入服务监控底部通栏「24 小时服务监控」曲线卡（已将 +1h 预测集成到曲线，不设独立右下角预测卡）
 import ServiceHourlyCurveCard from './features/service/components/ServiceHourlyCurveCard.vue'
@@ -60,7 +58,6 @@ const DEFAULT_STATE = {
   tab: 'demand',
   dayType: 'weekday',
   timePeriod: 'morning',
-  travelTimeMinutes: DEFAULT_TRAVEL_TIME_MIN,
 }
 
 // 当前激活的导航模块 key（由 App.vue 统一持有，遵循单向数据流，后续供地图/图表共同读取）
@@ -69,8 +66,6 @@ const activeTab = ref(DEFAULT_STATE.tab)
 const dayType = ref(DEFAULT_STATE.dayType)
 // 当前选中的时段（默认上午）
 const timePeriod = ref(DEFAULT_STATE.timePeriod)
-// 服务监控专用：当前选中的研究车程阈值（5 / 10 / 15 分钟，默认 10 分钟）
-const travelTimeMinutes = ref(DEFAULT_STATE.travelTimeMinutes)
 // 服务监控专用：当前聚焦小时（0~23），在左上角开闭时段方格、底部 24h 曲线与顶栏时段之间双向同步
 const serviceActiveHour = ref(getTimePeriodHourRange(DEFAULT_STATE.timePeriod).defaultHour)
 // 服务监控专用：点击「刷新」按钮递增的序号，供后续 S1–S4 面板监听重算或重载数据
@@ -171,11 +166,6 @@ function clearServiceStation() {
   demandMapRef.value?.clearServiceStation?.()
 }
 
-// 更新服务监控车程阈值（响应子组件 change-travel-time 事件，仅允许 5 / 10 / 15 分钟）
-function changeTravelTime(nextMinutes) {
-  travelTimeMinutes.value = normalizeTravelTimeMinutes(nextMinutes)
-}
-
 // 触发服务监控刷新：递增刷新计数供后续 S1–S4 面板监听重载，并附带短暂视觉反馈与安全定时器清理
 function refreshServiceView() {
   serviceRefreshCount.value += 1
@@ -253,8 +243,6 @@ function resetFilters() {
   // 恢复默认时段与服务监控聚焦小时
   timePeriod.value = DEFAULT_STATE.timePeriod
   serviceActiveHour.value = getTimePeriodHourRange(DEFAULT_STATE.timePeriod).defaultHour
-  // 恢复默认研究车程阈值（10 分钟）
-  travelTimeMinutes.value = DEFAULT_STATE.travelTimeMinutes
   // 关闭设置按钮的激活态
   settingsOpen.value = false
   // 同步清空地图选中的网格高亮
@@ -296,8 +284,6 @@ onBeforeUnmount(() => {
     :nav-tabs="NAV_TABS"
     :day-type-options="DAY_TYPE_OPTIONS"
     :time-period-options="TIME_OPTIONS"
-    :travel-time-minutes="travelTimeMinutes"
-    :travel-time-options="TRAVEL_TIME_OPTIONS"
     :road-scenario="currentRoadScenario"
     :data-scope-label="SERVICE_DATA_SCOPE.label"
     :data-scope-note="SERVICE_DATA_SCOPE.note"
@@ -305,7 +291,6 @@ onBeforeUnmount(() => {
     @select-tab="selectTab"
     @change-day-type="changeDayType"
     @change-time-period="changeTimePeriod"
-    @change-travel-time="changeTravelTime"
     @refresh-service="refreshServiceView"
     @toggle-settings="toggleSettings"
     @export-analysis="exportAnalysis"
@@ -350,7 +335,7 @@ onBeforeUnmount(() => {
             </div>
             <div class="service-state-row">
               <dt>研究车程阈值</dt>
-              <dd>{{ travelTimeMinutes }} 分钟（可调）</dd>
+              <dd>{{ DEFAULT_TRAVEL_TIME_MIN }} 分钟（固定）</dd>
             </div>
             <div class="service-state-row">
               <dt>站点图层统计</dt>
@@ -386,7 +371,7 @@ onBeforeUnmount(() => {
           :active-tab="activeTab"
           :day-type="dayType"
           :time-period="timePeriod"
-          :travel-time-minutes="travelTimeMinutes"
+          :travel-time-minutes="DEFAULT_TRAVEL_TIME_MIN"
           :refresh-trigger="serviceRefreshCount"
           :selected-grid="selectedGrid"
           @select-grid="selectGrid"
