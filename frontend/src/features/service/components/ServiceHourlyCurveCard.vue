@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useResizableCard } from '../composables/useResizableCard.js'
 import {
   buildNextHourForecast,
   buildServiceHourlySeries,
@@ -30,10 +31,25 @@ const props = defineProps({
 const emit = defineEmits(['change-time-period', 'change-hour'])
 
 // DOM 引用与绘图舞台像素尺寸（由 ResizeObserver 同步，保证 SVG 1:1 渲染不拉伸变形）
+const cardRef = ref(null)
 const stageRef = ref(null)
 const svgRef = ref(null)
 const stageWidth = ref(860)
 const stageHeight = ref(126)
+
+const {
+  isResizing,
+  resizableStyle,
+  startResize,
+  resetSize,
+} = useResizableCard({
+  cardRef,
+  baseWidth: 960,
+  baseHeight: 204,
+  minHeight: 152,
+  maxHeight: 360,
+  invertY: true,
+})
 
 // 当前锁定小时（0~23）、悬停预览小时、拖动与轮播状态
 const selectedHour = ref(
@@ -362,7 +378,13 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="service-curve-card" aria-label="24 小时服务监控与未来 1 小时集成曲线">
+  <section
+    ref="cardRef"
+    class="service-curve-card"
+    :class="{ 'is-resizing': isResizing }"
+    :style="resizableStyle"
+    aria-label="24 小时服务监控与未来 1 小时集成曲线"
+  >
     <header class="curve-header">
       <div class="header-left">
         <h2 class="curve-title">24 小时服务监控</h2>
@@ -417,7 +439,35 @@ onBeforeUnmount(() => {
           :class="{ 'is-playing': playing }"
           @click="togglePlayback"
         >
-          <span>{{ playing ? '⏸ 暂停' : '▶ 播放' }}</span>
+          <svg
+            v-if="playing"
+            class="play-icon"
+            viewBox="0 0 12 12"
+            width="11"
+            height="11"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.5"
+            stroke-linecap="round"
+            aria-hidden="true"
+          >
+            <path d="M4 2.5v7M8 2.5v7" />
+          </svg>
+          <svg
+            v-else
+            class="play-icon"
+            viewBox="0 0 12 12"
+            width="11"
+            height="11"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.5"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M3.2 2.2 9.5 6l-6.3 3.8V2.2Z" />
+          </svg>
+          <span>{{ playing ? '暂停' : '播放' }}</span>
         </button>
       </div>
     </header>
@@ -636,20 +686,42 @@ onBeforeUnmount(() => {
         浅色柱为情景参考 · 负荷率按 S02 基准估算，非实时遥测
       </span>
     </footer>
+
+    <div
+      class="card-resize-handle"
+      role="separator"
+      aria-label="拖拽调节 24 小时服务监控曲线高度"
+      title="上下拖拽调节曲线卡片高度（双击恢复默认）"
+      @pointerdown="startResize"
+      @dblclick="resetSize"
+    >
+      <svg viewBox="0 0 12 12" class="resize-icon" aria-hidden="true">
+        <path d="M10.5 2.5 2.5 10.5M10.5 6.5 6.5 10.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+      </svg>
+    </div>
   </section>
 </template>
 
 <style scoped>
 .service-curve-card {
+  --card-scale: 1;
+  position: relative;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 11px 16px 10px;
-  border: 1px solid #dbe4ee;
-  border-radius: 14px;
-  background: #ffffff;
-  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.05);
+  gap: 8px;
+  padding: 12px 16px 10px;
+  border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
+  border-radius: var(--radius-card, 12px);
+  background: var(--surface-card, #ffffff);
+  box-shadow: var(--shadow-card, 0 1px 2px rgba(15, 23, 42, 0.04));
   min-width: 0;
+  transition: border-color 0.16s var(--ease-out, ease), box-shadow 0.16s var(--ease-out, ease);
+}
+
+.service-curve-card.is-resizing {
+  user-select: none;
+  border-color: var(--accent, #0f766e);
+  box-shadow: 0 8px 24px rgba(15, 118, 110, 0.12);
 }
 
 .curve-header {
@@ -671,9 +743,10 @@ onBeforeUnmount(() => {
 
 .curve-title {
   margin: 0;
-  font-size: 14px;
-  font-weight: 700;
-  color: #0f172a;
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-primary, #111827);
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -681,52 +754,68 @@ onBeforeUnmount(() => {
 .day-badge {
   display: inline-flex;
   align-items: center;
-  height: 22px;
+  height: 20px;
   padding: 0 8px;
-  border-radius: 6px;
-  border: 1px solid #e2e8f0;
-  background: #f8fafc;
-  font-size: 11.5px;
-  font-weight: 600;
-  color: #475569;
+  border-radius: 4px;
+  border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
+  background: var(--surface-subtle, #f8fafc);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary, #4b5565);
   white-space: nowrap;
   flex-shrink: 0;
 }
 
+/* 签名式推演状态读数：6px 微圆点 + 等宽时标，替代 999px 彩色胶囊 */
 .inline-forecast-chip {
-  display: inline-block;
-  height: 22px;
-  line-height: 20px;
-  padding: 0 9px;
-  border-radius: 999px;
-  border: 1px solid #bfdbfe;
-  background: #eff6ff;
-  font-size: 11.5px;
-  font-weight: 600;
-  color: #1d4ed8;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
+  background: var(--surface-subtle, #f8fafc);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary, #4b5565);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 
+.inline-forecast-chip::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent, #0f766e);
+  flex-shrink: 0;
+}
+
 .inline-forecast-chip.is-exceed {
-  border-color: #fecaca;
-  background: #fef2f2;
   color: #b91c1c;
 }
 
+.inline-forecast-chip.is-exceed::before {
+  background: #dc2626;
+}
+
 .inline-forecast-chip.is-caution {
-  border-color: #fed7aa;
-  background: #fff7ed;
   color: #b45309;
+}
+
+.inline-forecast-chip.is-caution::before {
+  background: #d97706;
 }
 
 .header-right {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   flex-shrink: 0;
 }
 
@@ -734,8 +823,8 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 10px;
-  font-size: 11.5px;
-  color: #64748b;
+  font-size: 11px;
+  color: var(--text-muted, #6b7487);
   white-space: nowrap;
 }
 
@@ -754,14 +843,14 @@ onBeforeUnmount(() => {
   width: 8px;
   height: 8px;
   border-radius: 2px;
-  background: #e88c28;
+  background: #d97706;
 }
 
 .legend-swatch.is-line {
   width: 12px;
   height: 2px;
   border-radius: 1px;
-  background: #0f766e;
+  background: var(--accent, #0f766e);
 }
 
 .legend-swatch.is-threshold {
@@ -773,82 +862,118 @@ onBeforeUnmount(() => {
 .legend-swatch.is-forecast {
   width: 12px;
   height: 0;
-  border-top: 2px dashed #3b82f6;
+  border-top: 2px dashed var(--accent, #0f766e);
 }
 
 .scope-switch {
   display: inline-flex;
   align-items: center;
   padding: 2px;
-  border: 1px solid #cbd5e1;
-  border-radius: 8px;
-  background: #f1f5f9;
+  border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
+  border-radius: var(--radius-tag, 6px);
+  background: var(--surface-raised, #f1f5f9);
 }
 
 .scope-btn {
   height: 22px;
   padding: 0 8px;
   border: none;
-  border-radius: 6px;
+  border-radius: 4px;
   background: transparent;
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 500;
-  color: #64748b;
+  color: var(--text-muted, #6b7487);
   cursor: pointer;
 }
 
 .scope-btn:disabled {
-  opacity: 0.55;
+  opacity: 0.5;
   cursor: not-allowed;
 }
 
 .scope-btn.is-active {
-  background: #ffffff;
+  background: var(--surface-card, #ffffff);
   font-weight: 600;
-  color: #0f172a;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.1);
+  color: var(--text-primary, #111827);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
 }
 
 .play-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 5px;
   height: 26px;
   padding: 0 10px;
-  border: 1px solid #cbd5e1;
-  border-radius: 8px;
-  background: #ffffff;
+  border: 1px solid var(--border-strong, rgba(15, 23, 42, 0.14));
+  border-radius: var(--radius-tag, 6px);
+  background: var(--surface-card, #ffffff);
   font-size: 11.5px;
-  font-weight: 600;
-  color: #334155;
+  font-weight: 500;
+  color: var(--text-secondary, #4b5565);
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  transition:
+    background-color 0.15s var(--ease-out, ease),
+    border-color 0.15s var(--ease-out, ease),
+    color 0.15s var(--ease-out, ease);
 }
 
 .play-btn:hover {
-  background: #f8fafc;
-  border-color: #94a3b8;
-  color: #0f172a;
+  background: var(--surface-subtle, #f8fafc);
+  border-color: rgba(15, 23, 42, 0.24);
+  color: var(--text-primary, #111827);
 }
 
 .play-btn.is-playing {
-  background: #eff6ff;
-  border-color: #3b82f6;
-  color: #1d4ed8;
+  background: var(--accent-soft, rgba(15, 118, 110, 0.08));
+  border-color: var(--accent, #0f766e);
+  color: var(--accent, #0f766e);
+}
+
+.play-icon {
+  flex-shrink: 0;
 }
 
 .chart-stage {
   width: 100%;
   height: 132px;
+  min-height: 88px;
+  flex: 1 1 auto;
   position: relative;
   user-select: none;
   touch-action: none;
   outline: none;
 }
 
+.card-resize-handle {
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  width: 15px;
+  height: 15px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #94a3b8;
+  cursor: ns-resize;
+  border-radius: 4px;
+  opacity: 0.65;
+  transition: opacity 0.15s var(--ease-out, ease), color 0.15s var(--ease-out, ease);
+}
+
+.card-resize-handle:hover {
+  opacity: 1;
+  color: var(--accent, #0f766e);
+}
+
+.resize-icon {
+  width: 11px;
+  height: 11px;
+}
+
 .chart-stage:focus-visible {
-  outline: 2px solid #0284c7;
+  outline: 2px solid var(--accent, #0f766e);
   outline-offset: 2px;
   border-radius: 8px;
 }
@@ -873,23 +998,23 @@ onBeforeUnmount(() => {
 }
 
 .forecast-window-band {
-  fill: rgba(219, 234, 254, 0.56);
-  stroke: rgba(96, 165, 250, 0.45);
+  fill: rgba(15, 118, 110, 0.08);
+  stroke: rgba(15, 118, 110, 0.24);
   stroke-width: 1;
 }
 
 .hour-bar.is-past {
-  fill: #f0b16a;
+  fill: #e8a85c;
 }
 
 .hour-bar.is-current {
-  fill: #e68620;
+  fill: #d97706;
   stroke: #b45309;
   stroke-width: 1;
 }
 
 .hour-bar.is-future {
-  fill: #f6e4cd;
+  fill: #f3e8d8;
 }
 
 .threshold-line {
@@ -913,53 +1038,53 @@ onBeforeUnmount(() => {
 }
 
 .forecast-dashed-line {
-  stroke: #2563eb;
-  stroke-width: 2;
+  stroke: #0f766e;
+  stroke-width: 1.85;
   stroke-dasharray: 4 3;
   stroke-linecap: round;
 }
 
 .forecast-micro-dot {
   fill: #ffffff;
-  stroke: #3b82f6;
+  stroke: #0f766e;
   stroke-width: 1.5;
 }
 
 .current-point-dot {
   fill: #ffffff;
-  stroke: #0f766e;
+  stroke: #d97706;
   stroke-width: 2.2;
 }
 
 .forecast-end-dot {
-  fill: #2563eb;
+  fill: #0f766e;
   stroke: #ffffff;
   stroke-width: 1.8;
 }
 
 .pill-bg-current {
-  fill: #fff7ed;
-  stroke: #fdba74;
+  fill: #fffbeb;
+  stroke: rgba(217, 119, 6, 0.36);
   stroke-width: 1;
 }
 
 .pill-text-current {
   font-size: 10.5px;
-  font-weight: 700;
+  font-weight: 600;
   fill: #b45309;
   font-family: var(--font-mono);
 }
 
 .pill-bg-forecast {
-  fill: #eff6ff;
-  stroke: #93c5fd;
+  fill: #f0fdfa;
+  stroke: rgba(15, 118, 110, 0.32);
   stroke-width: 1;
 }
 
 .pill-text-forecast {
   font-size: 10.5px;
-  font-weight: 700;
-  fill: #1d4ed8;
+  font-weight: 600;
+  fill: #0f766e;
   font-family: var(--font-mono);
 }
 
@@ -967,53 +1092,63 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding-top: 4px;
-  border-top: 1px solid #f1f5f9;
+  gap: 12px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
 }
 
 .footer-metrics {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 12px;
   min-width: 0;
   flex-wrap: nowrap;
   overflow: hidden;
 }
 
+/* 底栏指标读数：去掉两个彩色框对撞，改为带 6px 状态圆点的等宽仪表读数 */
 .metric-pill {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 24px;
-  padding: 0 9px;
-  border-radius: 6px;
+  gap: 5px;
+  height: 22px;
   font-size: 11.5px;
+  color: var(--text-secondary, #4b5565);
   white-space: nowrap;
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 
-.metric-pill.is-current {
-  background: #fff7ed;
-  border: 1px solid #fed7aa;
-  color: #9a3412;
+.metric-pill strong {
+  font-weight: 600;
+  color: var(--text-primary, #111827);
 }
 
-.metric-pill.is-forecast {
-  background: #eff6ff;
-  border: 1px solid #bfdbfe;
-  color: #1e40af;
+.metric-pill::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.metric-pill.is-current::before {
+  background: #d97706;
+}
+
+.metric-pill.is-forecast::before {
+  background: var(--accent, #0f766e);
 }
 
 .metric-sub {
   font-style: normal;
   font-size: 11px;
-  opacity: 0.85;
+  color: var(--text-muted, #6b7487);
 }
 
 .metric-delta {
   font-style: normal;
-  font-weight: 700;
+  font-weight: 600;
   margin-left: 2px;
 }
 
@@ -1022,16 +1157,16 @@ onBeforeUnmount(() => {
 }
 
 .metric-delta.is-down {
-  color: #059669;
+  color: #0f766e;
 }
 
 .metric-delta.is-flat {
-  color: #475569;
+  color: var(--text-secondary, #4b5565);
 }
 
 .step-summary {
   font-size: 11px;
-  color: #64748b;
+  color: var(--text-muted, #6b7487);
   font-family: var(--font-mono);
   white-space: nowrap;
   overflow: hidden;
@@ -1041,9 +1176,10 @@ onBeforeUnmount(() => {
 .status-tag {
   display: inline-flex;
   align-items: center;
-  height: 22px;
+  height: 20px;
   padding: 0 8px;
-  border-radius: 999px;
+  border-radius: var(--radius-tag, 6px);
+  border: 1px solid transparent;
   font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
@@ -1051,23 +1187,26 @@ onBeforeUnmount(() => {
 }
 
 .status-tag.is-normal {
-  background: #ecfdf5;
-  color: #047857;
+  background: #f0fdfa;
+  border-color: rgba(15, 118, 110, 0.22);
+  color: #0f766e;
 }
 
 .status-tag.is-caution {
-  background: #fff7ed;
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.24);
   color: #b45309;
 }
 
 .status-tag.is-exceed {
   background: #fef2f2;
+  border-color: rgba(220, 38, 38, 0.24);
   color: #b91c1c;
 }
 
 .footer-footnote {
   font-size: 11px;
-  color: #94a3b8;
+  color: var(--text-muted, #6b7487);
   white-space: nowrap;
   flex-shrink: 0;
 }

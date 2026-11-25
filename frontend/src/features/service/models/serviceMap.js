@@ -1,6 +1,9 @@
 // 服务监控地图纯数据模型（无 DOM 与 AMap 副作用）：
 // 1. 依据 /api/stations（S04 情景补全集）的真实字段对站点进行供给可用性分类，不编造假负荷或假排队时长；
-// 2. 严格区分缺失值 null 与已知零值 0，并保留「区外备选」「待核」「暂停/非公开」边界。
+// 2. 结合 /api/station-service-annotations 为站点挂载分时路网速度、10 分钟可达范围与服务能力标注；
+// 3. 严格区分缺失值 null 与已知零值 0，并保留「区外备选」「待核」「暂停/非公开」边界。
+
+import { resolveStationRoadAnnotation } from './serviceRoadNetwork.js'
 
 // 服务监控地图展示模式（对齐参考图顶栏切换结构；S2/S3 路网耗时等时圈在后续步骤接入）
 export const SERVICE_MAP_MODES = [
@@ -84,7 +87,7 @@ export function classifyServiceStation(feature) {
 }
 
 // 提取单座充电站用于服务监控地图标记与详情浮窗的结构化信息（缺失保持 null）
-export function extractServiceStationDetail(feature, timePeriod = 'morning') {
+export function extractServiceStationDetail(feature, timePeriod = 'morning', options = {}) {
   const coords = feature?.geometry?.coordinates
   if (!Array.isArray(coords) || coords.length < 2) return null
   const lng = toFiniteOrNull(coords[0])
@@ -93,13 +96,21 @@ export function extractServiceStationDetail(feature, timePeriod = 'morning') {
 
   const props = feature?.properties || {}
   const status = classifyServiceStation(feature)
+  const reviewFlags = Array.isArray(props.scope_review_flags) ? props.scope_review_flags.filter(Boolean) : []
   const priceMap = props.total_price_by_period && typeof props.total_price_by_period === 'object'
     ? props.total_price_by_period
     : null
   const currentPeriodPrice = priceMap ? toFiniteOrNull(priceMap[timePeriod]) : null
+  const stationId = String(props.id || props.source_id || `${lng.toFixed(5)},${lat.toFixed(5)}`)
+  const roadAnnotation = resolveStationRoadAnnotation(
+    stationId,
+    options?.stationRoadAnnotations || null,
+    options?.dayType || 'weekday',
+    timePeriod,
+  )
 
   return {
-    id: String(props.id || props.source_id || `${lng.toFixed(5)},${lat.toFixed(5)}`),
+    id: stationId,
     name: props.name || '未命名充电站',
     address: props.address || null,
     lng,
@@ -107,6 +118,7 @@ export function extractServiceStationDetail(feature, timePeriod = 'morning') {
     insideBoundary: props.inside_boundary !== false,
     publicAccess: typeof props.public_access === 'boolean' ? props.public_access : null,
     accessPolicy: props.access_policy || null,
+    scopeReviewFlags: reviewFlags,
     statusKey: status.key,
     statusLabel: status.label,
     statusColor: status.color,
@@ -120,6 +132,8 @@ export function extractServiceStationDetail(feature, timePeriod = 'morning') {
     dcGuns: toFiniteOrNull(props.dc_guns),
     acGuns: toFiniteOrNull(props.ac_guns),
     effectiveGuns: toFiniteOrNull(props.effective_guns),
+    dcGunRatedKw: toFiniteOrNull(props.dc_gun_rated_kw),
+    acGunRatedKw: toFiniteOrNull(props.ac_gun_rated_kw),
     maxGunPowerKw: toFiniteOrNull(props.max_gun_power_kw),
     installedPowerKw: toFiniteOrNull(props.installed_power_kw),
     siteCapacityLimitKw: toFiniteOrNull(props.site_capacity_limit_kw),
@@ -132,11 +146,12 @@ export function extractServiceStationDetail(feature, timePeriod = 'morning') {
     freeParkingMinutes: toFiniteOrNull(props.free_parking_minutes),
     isSimulated: Boolean(props.is_simulated),
     dataNature: props.data_nature || null,
+    roadAnnotation,
   }
 }
 
 // 汇总整份充电站 GeoJSON 的服务供给分布与结构化列表
-export function summarizeServiceStations(geojson, timePeriod = 'morning') {
+export function summarizeServiceStations(geojson, timePeriod = 'morning', options = {}) {
   const features = Array.isArray(geojson?.features) ? geojson.features : []
   const stations = []
   const counts = {
@@ -149,7 +164,7 @@ export function summarizeServiceStations(geojson, timePeriod = 'morning') {
   }
 
   for (const feature of features) {
-    const detail = extractServiceStationDetail(feature, timePeriod)
+    const detail = extractServiceStationDetail(feature, timePeriod, options)
     if (!detail) continue
     stations.push(detail)
     counts.total += 1
@@ -194,4 +209,82 @@ export function extractGeoJSONPolygonPaths(geojson) {
     }
   }
   return paths
+}
+
+function clampValue(value, min, max) {
+  if (max < min) return min
+  return Math.min(max, Math.max(min, value))
+}
+
+// 计算「站点条件」浮窗四边到地图选中站点像素坐标的贝塞尔虚线电话线（电线）路径：
+// - 若目标点缺失、超出画布可视范围或刚好被浮窗本体遮住，返回 { visible: false }；
+// - 否则按浮窗中心指向站点像素点的方向自动选择最近侧边引出平滑三次贝塞尔曲线。
+export function computePopoverWireLayout({
+  cardRect,
+  targetPoint,
+  stageSize,
+} = {}) {
+  const tx = targetPoint?.x
+  const ty = targetPoint?.y
+  if (!Number.isFinite(tx) || !Number.isFinite(ty)) {
+    return { visible: false }
+  }
+
+  const stageW = Math.max(320, Number(stageSize?.width) || 800)
+  const stageH = Math.max(240, Number(stageSize?.height) || 540)
+  if (tx < -24 || tx > stageW + 24 || ty < -24 || ty > stageH + 24) {
+    return { visible: false }
+  }
+
+  const left = Number(cardRect?.x) || 0
+  const top = Number(cardRect?.y) || 0
+  const width = Math.max(120, Number(cardRect?.width) || 272)
+  const height = Math.max(80, Number(cardRect?.height) || 190)
+
+  // 站点位于浮窗矩形内部时不画穿心线
+  if (tx >= left && tx <= left + width && ty >= top && ty <= top + height) {
+    return { visible: false }
+  }
+
+  const cx = left + width / 2
+  const cy = top + height / 2
+  const dx = tx - cx
+  const dy = ty - cy
+  const halfW = Math.max(1, width / 2)
+  const halfH = Math.max(1, height / 2)
+  const cornerInset = Math.min(22, halfW * 0.38, halfH * 0.38)
+
+  let anchorX
+  let anchorY
+  let isHorizontalExit
+
+  if (Math.abs(dx) / halfW >= Math.abs(dy) / halfH) {
+    isHorizontalExit = true
+    anchorX = dx >= 0 ? left + width : left
+    const ratio = Math.abs(dx) > 1e-3 ? halfW / Math.abs(dx) : 0
+    anchorY = clampValue(cy + dy * ratio, top + cornerInset, top + height - cornerInset)
+  } else {
+    isHorizontalExit = false
+    anchorY = dy >= 0 ? top + height : top
+    const ratio = Math.abs(dy) > 1e-3 ? halfH / Math.abs(dy) : 0
+    anchorX = clampValue(cx + dx * ratio, left + cornerInset, left + width - cornerInset)
+  }
+
+  let wirePath
+  if (isHorizontalExit) {
+    const ctrlDx = (tx - anchorX) * 0.48
+    wirePath = `M ${anchorX.toFixed(1)} ${anchorY.toFixed(1)} C ${(anchorX + ctrlDx).toFixed(1)} ${anchorY.toFixed(1)}, ${(tx - ctrlDx).toFixed(1)} ${ty.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`
+  } else {
+    const ctrlDy = (ty - anchorY) * 0.48
+    wirePath = `M ${anchorX.toFixed(1)} ${anchorY.toFixed(1)} C ${anchorX.toFixed(1)} ${(anchorY + ctrlDy).toFixed(1)}, ${tx.toFixed(1)} ${(ty - ctrlDy).toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`
+  }
+
+  return {
+    visible: true,
+    anchorX,
+    anchorY,
+    tx,
+    ty,
+    wirePath,
+  }
 }

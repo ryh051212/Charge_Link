@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   buildServiceLiveStatusSnapshot,
+  estimateStationLoadPct,
   formatStationShortTitle,
   parseOpeningHoursMask,
 } from '../../frontend/src/features/service/models/serviceLiveStatus.js'
@@ -44,6 +45,10 @@ test('buildServiceLiveStatusSnapshot switches cleanly between district summary, 
   assert.equal(district.nextLabel, '10:00')
   assert.ok(district.currentLoadPct > 0 && district.nextLoadPct > 0)
   assert.equal(district.openingMask.hours.every(v => v === true), true)
+  assert.equal(district.dcRow.slots.length, 6)
+  assert.equal(district.acRow.slots.length, 4)
+  assert.equal(district.warningThresholdPct, 85)
+  assert.equal(district.chargingSummary.streamTag, '待接实时流')
 
   const openStation = buildServiceLiveStatusSnapshot({
     dayType: 'weekday',
@@ -51,10 +56,16 @@ test('buildServiceLiveStatusSnapshot switches cleanly between district summary, 
     selectedStation: {
       id: 'st-1',
       name: '京能汽车充电站(得瑞充电站)',
+      address: '文峰北路12号',
       statusKey: 'available',
       statusLabel: '公开可用（情景）',
       statusReason: '模拟公开可用',
       publicAccess: true,
+      dcGuns: 12,
+      acGuns: 4,
+      dcGunRatedKw: 120,
+      acGunRatedKw: 7,
+      currentPeriodPrice: 1.01,
       openingHours: '08:30-18:30',
       dailyOpenHours: 10,
       availabilityRate: 0.9,
@@ -62,10 +73,38 @@ test('buildServiceLiveStatusSnapshot switches cleanly between district summary, 
   })
   // 07:00 尚未开门 → 当前负荷为 null（显示闭站），08:00 (+1h) 已开门 → nextLoadPct 有数值
   assert.equal(openStation.scope, 'station')
-  assert.equal(openStation.title, '得瑞充电站 · 情景实况')
+  assert.equal(openStation.title, '得瑞充电站 · 实时实况')
   assert.equal(openStation.currentLoadPct, null)
-  assert.equal(openStation.badge.label, '非营业时段')
+  assert.equal(openStation.badge.label, '闭站 · 非营业')
+  assert.equal(openStation.dcRow.specLabel, '12枪·120kW')
+  assert.equal(openStation.acRow.specLabel, '4枪·7kW')
+  assert.equal(openStation.dcRow.slots.every(s => s.state === 'closed'), true)
+  assert.match(openStation.entryText, /文峰北路12号 · 1\.01 元\/度/)
   assert.ok(openStation.nextLoadPct > 0)
+
+  // 15:00 营业中：交直流枪位按负荷比例点亮 charging 与 idle
+  const activeStation = buildServiceLiveStatusSnapshot({
+    dayType: 'weekday',
+    activeHour: 15,
+    selectedStation: {
+      id: 'st-1',
+      name: '京能汽车充电站(得瑞充电站)',
+      statusKey: 'available',
+      statusLabel: '公开可用（情景）',
+      statusReason: '模拟公开可用',
+      publicAccess: true,
+      dcGuns: 12,
+      acGuns: 0,
+      dcGunRatedKw: 120,
+      openingHours: '08:30-18:30',
+      dailyOpenHours: 10,
+      availabilityRate: 0.9,
+    },
+  })
+  assert.equal(activeStation.badge.label, '在服 · 高负荷')
+  assert.ok(activeStation.dcRow.chargingGuns > 0)
+  assert.equal(activeStation.acRow.specLabel, '0枪·无配置')
+  assert.equal(activeStation.acRow.slots.every(s => s.state === 'empty'), true)
 
   const pausedStation = buildServiceLiveStatusSnapshot({
     dayType: 'weekday',
@@ -85,6 +124,9 @@ test('buildServiceLiveStatusSnapshot switches cleanly between district summary, 
   })
   assert.equal(pausedStation.currentLoadPct, null)
   assert.equal(pausedStation.nextLoadPct, null)
-  assert.equal(pausedStation.badge.label, '暂停开放')
+  assert.equal(pausedStation.badge.label, '闭站 · 暂停开放')
   assert.equal(formatStationShortTitle('  '), '未命名充电站')
+  assert.equal(estimateStationLoadPct(null, 0.9), null)
+  assert.equal(estimateStationLoadPct(80, 0.92), 80)
+  assert.ok(estimateStationLoadPct(80, 0.86) > 80)
 })

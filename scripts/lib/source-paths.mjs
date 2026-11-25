@@ -31,6 +31,19 @@ export const ASSET_FILES = {
   s04ParcelDemand: '99_新数据待整理/魏都区缺失数据情景模拟_S04_20261122/02_功能地块缺失属性与2026四时段需求_1260地块.csv',
   s04HexDemand: '99_新数据待整理/魏都区缺失数据情景模拟_S04_20261122/03_六边形网格缺失属性与2026四时段需求_168网格.csv',
   s04Validation: '99_新数据待整理/魏都区缺失数据情景模拟_S04_20261122/校验结果.json',
+  // S06 多源融合路网速度规划与拥堵情景 GeoJSON + 247 座充电站路网服务能力标注（只读访问）
+  roadSpeeds: '99_新数据待整理/魏都区路网速度与拥堵情景_S06_20261124/weidu_roads_speed_scenarios.geojson',
+  stationRoadAnnotations: '99_新数据待整理/魏都区路网速度与拥堵情景_S06_20261124/station_service_road_annotations.json',
+  // S07 纯道路耗时（不计排队）10 分钟路网时间泰森分区与可重叠影响范围（8 情景白名单）
+  serviceVoronoiIndex: '99_新数据待整理/魏都区路网泰森分区与10分钟范围_S07_20261124/index.json',
+  serviceVoronoi_weekday_early_morning: '99_新数据待整理/魏都区路网泰森分区与10分钟范围_S07_20261124/service_voronoi_10min_weekday_early_morning.json',
+  serviceVoronoi_weekday_morning: '99_新数据待整理/魏都区路网泰森分区与10分钟范围_S07_20261124/service_voronoi_10min_weekday_morning.json',
+  serviceVoronoi_weekday_afternoon: '99_新数据待整理/魏都区路网泰森分区与10分钟范围_S07_20261124/service_voronoi_10min_weekday_afternoon.json',
+  serviceVoronoi_weekday_night: '99_新数据待整理/魏都区路网泰森分区与10分钟范围_S07_20261124/service_voronoi_10min_weekday_night.json',
+  serviceVoronoi_weekend_early_morning: '99_新数据待整理/魏都区路网泰森分区与10分钟范围_S07_20261124/service_voronoi_10min_weekend_early_morning.json',
+  serviceVoronoi_weekend_morning: '99_新数据待整理/魏都区路网泰森分区与10分钟范围_S07_20261124/service_voronoi_10min_weekend_morning.json',
+  serviceVoronoi_weekend_afternoon: '99_新数据待整理/魏都区路网泰森分区与10分钟范围_S07_20261124/service_voronoi_10min_weekend_afternoon.json',
+  serviceVoronoi_weekend_night: '99_新数据待整理/魏都区路网泰森分区与10分钟范围_S07_20261124/service_voronoi_10min_weekend_night.json',
 }
 
 // 根据白名单键名解析对应的绝对文件路径；未登记的键名直接返回 null

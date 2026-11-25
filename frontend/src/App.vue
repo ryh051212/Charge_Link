@@ -23,6 +23,10 @@ import {
 import ServiceHourlyCurveCard from './features/service/components/ServiceHourlyCurveCard.vue'
 // 导入服务监控左上角「情景实况」卡片（当前负荷、+1h 预测与 24 小时开闭时段方格条）
 import ServiceLiveStatusCard from './features/service/components/ServiceLiveStatusCard.vue'
+// 导入服务监控左侧栏三张 S04 监控卡：站点监控总览、时段服务效能与监控告警
+import ServiceOverviewCard from './features/service/components/ServiceOverviewCard.vue'
+import ServiceEfficiencyCard from './features/service/components/ServiceEfficiencyCard.vue'
+import ServiceAlertsCard from './features/service/components/ServiceAlertsCard.vue'
 // 导入服务监控小时与四时段双向映射工具
 import {
   getTimePeriodHourRange,
@@ -73,6 +77,8 @@ const serviceRefreshCount = ref(0)
 // 服务监控专用：「刷新」按钮的短暂视觉反馈状态与对应定时器句柄
 const serviceRefreshing = ref(false)
 let serviceRefreshTimer = null
+// 服务监控专用：用户拖拽左栏卡片手柄调节的自定义左栏宽度（null 时使用默认响应式列宽）
+const serviceSidebarWidth = ref(null)
 // 右侧「分析设置」按钮的开关状态（true 表示已开启，false 表示关闭）
 const settingsOpen = ref(false)
 // 【① 跨组件核心状态】当前在地图（点击/自动定位）、搜索框或 Top 5 榜单中选中的六边形网格摘要（未选中时为 null），由 App.vue 统一持有
@@ -81,13 +87,15 @@ const selectedGrid = ref(null)
 const demandMapRef = ref(null)
 // 【③ 左侧面板实时上下文】接收 DemandMapCard 算好后上抛的快照、选中格详情、Top 5 榜单及加载/错误状态，再下发给 GridInfoPanel
 const gridPanelContext = ref({})
-// 服务监控地图上报的站点统计与当前选中站点上下文
+// 服务监控地图上报的站点统计、全量站点列表、路网服务标注与当前选中站点上下文
 const serviceMapContext = ref({
   mapLoaded: false,
   loading: false,
   error: '',
   counts: { total: 0, available: 0, unavailable: 0, review: 0, insideBoundary: 0, outsideBoundary: 0 },
+  stations: [],
   selectedStation: null,
+  stationRoadAnnotations: null,
 })
 
 // 计算属性：根据 activeTab 动态查找对应的 hash 字符串（如 '#/planning/overview'）
@@ -101,14 +109,6 @@ const currentRouteHash = computed(() => {
 // 服务监控派生情景：根据当前日型与时段自动计算路网情景标签（如「路网早高峰」）
 const currentRoadScenario = computed(() => (
   resolveRoadTrafficScenario(dayType.value, timePeriod.value)
-))
-
-const currentDayTypeLabel = computed(() => (
-  DAY_TYPE_OPTIONS.find(option => option.value === dayType.value)?.label || '工作日'
-))
-
-const currentTimePeriodLabel = computed(() => (
-  TIME_OPTIONS.find(option => option.value === timePeriod.value)?.label || '上午'
 ))
 
 // 从浏览器地址栏同步激活页签（用于初次打开带 hash 的链接，或用户点浏览器前进/后退）
@@ -165,6 +165,40 @@ function changeServiceHour(nextHour) {
 function clearServiceStation() {
   demandMapRef.value?.clearServiceStation?.()
 }
+
+// 点击「监控告警」中的站点项：在服务监控地图中选中高亮并飞至该站点，同时同步左上角「情景实况」
+function handleFocusServiceStation(station) {
+  demandMapRef.value?.focusServiceStation?.(station)
+}
+
+// 点击「10 分钟路网覆盖」或「路网盲区」：切至地图「道路耗时」视图展示 TTI 拥堵分级路网
+function handleOpenServiceTravelMode() {
+  demandMapRef.value?.setServiceMapMode?.('travel_time')
+}
+
+// 点击「监控告警」中的拥堵路段项：切至「道路耗时」视图并飞往对应瓶颈路段
+function handleFocusServiceRoad(roadSummary) {
+  demandMapRef.value?.setServiceMapMode?.('travel_time')
+  demandMapRef.value?.focusRoad?.(roadSummary)
+}
+
+// 响应服务监控左侧任意卡片横向拖拉调节宽度（传入 null 时恢复默认列宽）
+function handleResizeServiceSidebarWidth(nextWidth) {
+  if (nextWidth == null || !Number.isFinite(nextWidth)) {
+    serviceSidebarWidth.value = null
+    return
+  }
+  serviceSidebarWidth.value = Math.max(280, Math.min(540, Math.round(nextWidth)))
+}
+
+const workspaceLayoutStyle = computed(() => {
+  if (activeTab.value === 'monitoring' && serviceSidebarWidth.value != null) {
+    return {
+      gridTemplateColumns: `${serviceSidebarWidth.value}px minmax(0, 1fr)`,
+    }
+  }
+  return undefined
+})
 
 // 触发服务监控刷新：递增刷新计数供后续 S1–S4 面板监听重载，并附带短暂视觉反馈与安全定时器清理
 function refreshServiceView() {
@@ -299,7 +333,7 @@ onBeforeUnmount(() => {
 
   <!-- 主工作区容器：左右两栏共享同一个 DemandMapCard 高德地图实例；切换需求分析/服务监控时仅按页签切换左栏、地图图层模式与底部曲线 -->
   <main class="workspace-shell">
-    <div class="workspace-layout">
+    <div class="workspace-layout" :style="workspaceLayoutStyle">
       <aside
         v-if="activeTab === 'monitoring'"
         class="service-sidebar-column"
@@ -309,46 +343,42 @@ onBeforeUnmount(() => {
           :day-type="dayType"
           :active-hour="serviceActiveHour"
           :selected-station="serviceMapContext.selectedStation"
+          :stations="serviceMapContext.stations"
           @change-hour="changeServiceHour"
           @clear-station="clearServiceStation"
+          @resize-width="handleResizeServiceSidebarWidth"
         />
 
-        <section class="service-stage-card">
-          <header class="service-preview-header">
-            <div>
-              <h2 class="service-preview-title">服务监控 · 情景参数同步</h2>
-              <p class="service-preview-subtitle">
-                后续将按 S1–S4 陆续接入「站点监控总览」「时段服务效能」与「监控告警」。
-              </p>
-            </div>
-            <span class="service-preview-route">{{ currentRouteHash }}</span>
-          </header>
+        <ServiceOverviewCard
+          :stations="serviceMapContext.stations"
+          :active-hour="serviceActiveHour"
+          :loading="serviceMapContext.loading"
+          :error="serviceMapContext.error"
+          @retry="handleRetryStations"
+          @resize-width="handleResizeServiceSidebarWidth"
+        />
 
-          <dl class="service-state-list">
-            <div class="service-state-row">
-              <dt>日型与时段</dt>
-              <dd>{{ currentDayTypeLabel }} · {{ currentTimePeriodLabel }}</dd>
-            </div>
-            <div class="service-state-row">
-              <dt>路网情景标签</dt>
-              <dd>{{ currentRoadScenario.label }}</dd>
-            </div>
-            <div class="service-state-row">
-              <dt>研究车程阈值</dt>
-              <dd>{{ DEFAULT_TRAVEL_TIME_MIN }} 分钟（固定）</dd>
-            </div>
-            <div class="service-state-row">
-              <dt>站点图层统计</dt>
-              <dd>
-                共 {{ serviceMapContext.counts.total }} 处（可用 {{ serviceMapContext.counts.available }} · 非公开 {{ serviceMapContext.counts.unavailable }}）
-              </dd>
-            </div>
-          </dl>
+        <ServiceEfficiencyCard
+          :stations="serviceMapContext.stations"
+          :day-type="dayType"
+          :active-hour="serviceActiveHour"
+          :travel-time-minutes="DEFAULT_TRAVEL_TIME_MIN"
+          :station-road-annotations="serviceMapContext.stationRoadAnnotations"
+          @open-travel-mode="handleOpenServiceTravelMode"
+          @resize-width="handleResizeServiceSidebarWidth"
+        />
 
-          <p class="service-preview-note">
-            {{ SERVICE_DATA_SCOPE.note }}
-          </p>
-        </section>
+        <ServiceAlertsCard
+          :stations="serviceMapContext.stations"
+          :day-type="dayType"
+          :active-hour="serviceActiveHour"
+          :travel-time-minutes="DEFAULT_TRAVEL_TIME_MIN"
+          :station-road-annotations="serviceMapContext.stationRoadAnnotations"
+          @focus-station="handleFocusServiceStation"
+          @focus-road="handleFocusServiceRoad"
+          @open-travel-mode="handleOpenServiceTravelMode"
+          @resize-width="handleResizeServiceSidebarWidth"
+        />
       </aside>
 
       <GridInfoPanel
@@ -469,102 +499,27 @@ onBeforeUnmount(() => {
   }
 }
 
-/* 服务监控左侧待接入状态栏与地图占位：底部已由通栏 ServiceHourlyCurveCard 承接（无右下角独立 1h 预测卡） */
+/* 服务监控左侧四卡悬浮栏（情景实况 / 站点监控总览 / 时段服务效能 / 监控告警）：高度与右侧地图+24h曲线严格齐平，手动拉高卡片超出视口时允许平滑纵向滚动 */
 .service-sidebar-column {
   height: 100%;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 12px;
-}
-
-.service-stage-card {
-  flex: 1;
-  min-height: 0;
-  padding: 16px 18px;
-  border: 1px solid #dbe4ee;
-  border-radius: 14px;
-  background: #ffffff;
-  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.05);
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.service-preview-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
   gap: 10px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
 }
 
-.service-preview-title {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 700;
-  color: #0f172a;
+@media (max-height: 940px) {
+  .service-sidebar-column {
+    gap: 8px;
+  }
 }
 
-.service-preview-subtitle {
-  margin: 5px 0 0;
-  font-size: 12.5px;
-  line-height: 1.5;
-  color: #64748b;
-}
-
-.service-preview-route {
-  padding: 2px 8px;
-  border-radius: 999px;
-  border: 1px solid #cbd5e1;
-  background: #f8fafc;
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: #475569;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.service-state-list {
-  margin: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.service-state-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 9px 12px;
-  border: 1px solid #e2e8f0;
-  border-radius: 10px;
-  background: #f8fafc;
-}
-
-.service-state-row dt {
-  font-size: 12px;
-  color: #64748b;
-}
-
-.service-state-row dd {
-  margin: 0;
-  font-size: 13px;
-  font-weight: 600;
-  color: #0f172a;
-  text-align: right;
-  max-width: 210px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.service-preview-note {
-  margin: auto 0 0;
-  padding-top: 10px;
-  border-top: 1px solid #f1f5f9;
-  font-size: 11.5px;
-  line-height: 1.5;
-  color: #64748b;
+@media (max-height: 830px) {
+  .service-sidebar-column {
+    gap: 6px;
+  }
 }
 </style>

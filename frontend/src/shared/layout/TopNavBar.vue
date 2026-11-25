@@ -429,162 +429,117 @@ function getTimeNodeLabel(option) {
 
 <!-- scoped 让下方样式只对当前组件生效，编译时会自动加上类似 data-v-xxx 的属性选择器 -->
 <style scoped>
-/* 顶部导航栏整体容器样式 */
+/* 顶部导航栏整体容器样式：56px 紧凑仪器顶栏，1px 细线分隔，不与地图争抢视觉权重 */
 .top-navbar {
-  /* 启用弹性布局，让内部左右区块水平排列 */
   display: flex;
-  /* 垂直方向居中对齐 */
   align-items: center;
-  /* 左右两大块分居两端（左侧导航区靠左，右侧操作区靠右） */
   justify-content: space-between;
-  /* 左右两大块之间至少保留 20px 间距 */
-  gap: 20px;
-  /* 导航栏最小高度 58px */
-  min-height: 58px;
-  /* 左右内边距 24px，上下 0 */
+  gap: 16px;
+  min-height: 56px;
   padding: 0 24px;
-  /* 纯白背景，与页面底色区分 */
-  background: #ffffff;
-  /* 相对定位以保证顶部导航阴影压在下方工作区之上 */
+  background: var(--surface-card, #ffffff);
   position: relative;
   z-index: 20;
-  /* 底部 1px 柔和分割线 */
-  border-bottom: 1px solid #dfe6ef;
-  /* 轻柔底部投影，自然区隔顶栏与下方工作区 */
-  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.05);
+  border-bottom: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
 }
 
 /* 左侧容器：品牌 + 分割线 + 页签 + 筛选框 */
 .nav-left {
-  /* 内部元素横向排列 */
   display: flex;
-  /* 垂直居中 */
   align-items: center;
-  /* 相邻子项间距 18px */
-  gap: 18px;
-  /* 允许 flex 子项在极限宽度下收缩而不撑出父容器 */
+  gap: 16px;
   min-width: 0;
 }
 
-/* 品牌文本块：主标题和下方路由垂直堆叠 */
+/* 品牌文本块 */
 .brand-block {
-  /* 启用 flex 垂直排列 */
   display: flex;
-  /* 主轴方向设为纵向，使 ChargeLink 在上、hash 在下 */
   flex-direction: column;
-  /* 去掉 <a> 标签默认的下划线 */
   text-decoration: none;
-  /* 禁止被弹性布局压缩宽度 */
   flex-shrink: 0;
 }
 
-/* ChargeLink 品牌标题文字 */
+/* ChargeLink 品牌标题文字：克制 600 字重，靠紧字距体现精度 */
 .brand-name {
-  /* 18px 稍大字号突出品牌 */
-  font-size: 18px;
-  /* 700 粗体 */
-  font-weight: 700;
-  /* 紧凑行高，减少上下留白 */
-  line-height: 1.15;
-  /* 微收字距让英文品牌更紧凑 */
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.2;
   letter-spacing: -0.02em;
-  /* 深色高对比文字 */
-  color: #0f172a;
-}
-
-/* 品牌下方的路由路径副标题 */
-.brand-route {
-  /* 与上方品牌名称保留 2px 间距 */
-  margin-top: 2px;
-  /* 11px 小字号 */
-  font-size: 11px;
-  /* 紧凑行高 */
-  line-height: 1.1;
-  /* 柔和的灰蓝色辅助文字 */
-  color: #64748b;
-  /* 使用 GitHub 等宽字体变量展示路径 */
-  font-family: var(--font-mono);
+  color: var(--text-primary, #111827);
 }
 
 /* 品牌与模块导航之间的竖直分割线 */
 .brand-divider {
-  /* 线宽 1px */
   width: 1px;
-  /* 线高 26px */
-  height: 26px;
-  /* 浅灰分割线颜色 */
-  background: #e2e8f0;
-  /* 禁止宽度被挤压到小于 1px */
+  height: 20px;
+  background: var(--border-hairline, rgba(15, 23, 42, 0.08));
   flex-shrink: 0;
 }
 
 /* 模块页签容器 */
 .nav-tabs {
-  /* 横向排列各个模块按钮 */
   display: flex;
-  /* 按文字基线对齐，使放大后的激活页签与旁边小字号页签底部对齐更协调 */
-  align-items: baseline;
-  /* 按钮之间保留 16px 间距 */
-  gap: 16px;
+  align-items: center;
+  gap: 4px;
 }
 
-/* 单个模块页签按钮默认样式 */
+/* 单个模块页签按钮：字号统一 13.5px，避免切换时字号跳变引起布局抖动 */
 .nav-tab {
-  /* 上下 6px、左右 2px 内边距，扩大可点击热区 */
-  padding: 6px 2px;
-  /* 去掉按钮默认边框 */
+  position: relative;
+  height: 36px;
+  padding: 0 10px;
   border: none;
-  /* 去掉按钮默认灰底，呈纯文本按钮感 */
+  border-radius: var(--radius-tag, 6px);
   background: transparent;
-  /* 未激活页签使用 13px 较轻字号 */
-  font-size: 13px;
-  /* 中等字重 */
+  font-size: 13.5px;
   font-weight: 500;
-  /* 未激活页签使用中性灰 */
-  color: #64748b;
-  /* 鼠标悬停显示小手指针 */
+  color: var(--text-muted, #6b7487);
   cursor: pointer;
-  /* 禁止标签文字折行 */
   white-space: nowrap;
-  /* 文字颜色变化时增加 0.15 秒平滑过渡 */
-  transition: color 0.15s ease;
+  transition: color 0.16s var(--ease-out, ease), background-color 0.16s var(--ease-out, ease);
 }
 
-/* 鼠标悬停在未激活页签上时加深文字颜色 */
 .nav-tab:hover {
-  color: #0f172a;
+  color: var(--text-primary, #111827);
+  background: var(--surface-subtle, #f8fafc);
 }
 
-/* 当前激活页签的高亮样式 */
+/* 当前激活页签：深墨色 600 字重 + 底部 2px 深青指示条 */
 .nav-tab.is-active {
-  /* 放大字号到 17px，形成参考图里的主标题视觉层级 */
-  font-size: 17px;
-  /* 加粗字重到 600 */
   font-weight: 600;
-  /* 深色高对比文本 */
-  color: #0f172a;
+  color: var(--text-primary, #111827);
 }
 
-/* 日型胶囊与时间滑动条包裹容器 */
+.nav-tab.is-active::after {
+  content: '';
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 2px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--accent, #0f766e);
+}
+
+/* 日型分段控件与时间滑动条包裹容器 */
 .nav-filters {
   display: flex;
   align-items: center;
   gap: 12px;
-  margin-left: 2px;
+  margin-left: 4px;
 }
 
-/* 工作日 / 周末横向胶囊容器：凹陷轨道底槽，左右各占一半，与时间滑动条等高 38px */
+/* 工作日 / 周末横向分段控件：去掉拟物凹槽与缩放变形，改为平整 8px 分段器 */
 .day-capsule {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   align-items: center;
-  width: 118px;
-  height: 38px;
-  padding: 3px;
-  border: 1px solid #cbd5e1;
-  border-radius: 999px;
-  background: #e2e8f0;
-  box-shadow: inset 0 1px 3px rgba(15, 23, 42, 0.14);
+  width: 112px;
+  height: 36px;
+  padding: 2px;
+  border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
+  border-radius: var(--radius-control, 8px);
+  background: var(--surface-raised, #f1f5f9);
   flex-shrink: 0;
 }
 
@@ -595,64 +550,53 @@ function getTimeNodeLabel(option) {
   height: 30px;
   padding: 0 8px;
   border: none;
-  border-radius: 999px;
+  border-radius: var(--radius-tag, 6px);
   font-size: 12px;
   white-space: nowrap;
   cursor: pointer;
   transition:
-    background-color 0.18s ease,
-    color 0.18s ease,
-    opacity 0.18s ease,
-    transform 0.18s ease,
-    box-shadow 0.18s ease;
+    background-color 0.16s var(--ease-out, ease),
+    color 0.16s var(--ease-out, ease),
+    box-shadow 0.16s var(--ease-out, ease);
 }
 
-/* 选中一侧：明亮白底凸起，立体阴影 */
 .day-capsule-half.is-raised {
-  background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
+  background: var(--surface-card, #ffffff);
   font-weight: 600;
-  color: #0f3548;
-  opacity: 1;
-  transform: translateY(-0.5px);
-  box-shadow:
-    0 2px 5px rgba(15, 23, 42, 0.16),
-    0 0 0 1px rgba(2, 132, 199, 0.22);
+  color: var(--text-primary, #111827);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
 }
 
-/* 未选中另一侧：暗淡微缩下沉 */
 .day-capsule-half.is-sunken {
   background: transparent;
   font-weight: 500;
-  color: #64748b;
-  opacity: 0.72;
-  transform: scale(0.95);
+  color: var(--text-muted, #6b7487);
   box-shadow: none;
 }
 
 .day-capsule-half.is-sunken:hover {
-  opacity: 0.95;
-  color: #334155;
+  color: var(--text-secondary, #4b5565);
 }
 
-/* 一天四时段横向滑动条容器：上方滑轨 + 下方 4 个居中对齐的 SVG 节点，与日型胶囊等高 38px */
+/* 一天四时段横向滑动条容器：与日型分段器等高 36px，共用 8px 圆角 */
 .time-slider-control {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 1px;
-  width: clamp(206px, 20vw, 244px);
-  height: 38px;
+  gap: 2px;
+  width: clamp(204px, 20vw, 240px);
+  height: 36px;
   padding: 2px 4px;
-  border: 1px solid #e2e8f0;
-  border-radius: 10px;
-  background: #f8fafc;
+  border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
+  border-radius: var(--radius-control, 8px);
+  background: var(--surface-subtle, #f8fafc);
   flex-shrink: 0;
 }
 
-/* 轨道内缩左右各 12.5%（即 1/8 宽），使 4 个刻度点精确对齐下方 4 列节点正中心 */
+/* 轨道内缩左右各 12.5%，使 4 个刻度点精确对齐下方 4 列节点正中心 */
 .time-track-box {
   position: relative;
-  height: 12px;
+  height: 10px;
   margin: 0 12.5%;
   display: flex;
   align-items: center;
@@ -663,21 +607,22 @@ function getTimeNodeLabel(option) {
   left: 0;
   right: 0;
   top: 50%;
-  height: 4px;
-  border-radius: 999px;
-  background: #cbd5e1;
+  height: 2px;
+  border-radius: 1px;
+  background: rgba(15, 23, 42, 0.14);
   transform: translateY(-50%);
   pointer-events: none;
 }
 
+/* 去掉彩虹三色渐变，统一使用单主色深青色表示时间轴推进 */
 .time-track-fill {
   position: absolute;
   left: 0;
   top: 0;
   height: 100%;
-  border-radius: 999px;
-  background: linear-gradient(90deg, #6366f1 0%, #0ea5e9 55%, #f59e0b 100%);
-  transition: width 0.18s ease;
+  border-radius: 1px;
+  background: var(--accent, #0f766e);
+  transition: width 0.18s var(--ease-out, ease);
 }
 
 .time-track-tick {
@@ -689,25 +634,25 @@ function getTimeNodeLabel(option) {
   background: #ffffff;
   border: 1.5px solid #94a3b8;
   transform: translate(-50%, -50%);
-  transition: transform 0.15s ease, border-color 0.15s ease;
+  transition: transform 0.15s var(--ease-out, ease), border-color 0.15s var(--ease-out, ease);
 }
 
 .time-track-tick.is-passed {
-  border-color: #0284c7;
+  border-color: var(--accent, #0f766e);
 }
 
 .time-track-tick.is-active {
   width: 8px;
   height: 8px;
-  border-color: #0284c7;
-  box-shadow: 0 0 0 2px rgba(2, 132, 199, 0.2);
+  border-color: var(--accent, #0f766e);
+  box-shadow: 0 0 0 2px rgba(15, 118, 110, 0.16);
 }
 
 .time-range-input {
   position: relative;
   z-index: 2;
   width: 100%;
-  height: 12px;
+  height: 10px;
   margin: 0;
   appearance: none;
   -webkit-appearance: none;
@@ -717,22 +662,22 @@ function getTimeNodeLabel(option) {
 
 .time-range-input::-webkit-slider-thumb {
   -webkit-appearance: none;
-  width: 12px;
-  height: 12px;
+  width: 10px;
+  height: 10px;
   border-radius: 50%;
-  background: #0284c7;
-  border: 2px solid #ffffff;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.3);
+  background: var(--accent, #0f766e);
+  border: 1.5px solid #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.24);
   cursor: grab;
 }
 
 .time-range-input::-moz-range-thumb {
-  width: 12px;
-  height: 12px;
+  width: 10px;
+  height: 10px;
   border-radius: 50%;
-  background: #0284c7;
-  border: 2px solid #ffffff;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.3);
+  background: var(--accent, #0f766e);
+  border: 1.5px solid #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.24);
   cursor: grab;
 }
 
@@ -747,44 +692,29 @@ function getTimeNodeLabel(option) {
   align-items: center;
   justify-content: center;
   gap: 3px;
-  height: 19px;
+  height: 18px;
   padding: 0 2px;
   border: none;
-  border-radius: 6px;
+  border-radius: 4px;
   background: transparent;
   font-size: 11px;
   font-weight: 500;
-  color: #64748b;
+  color: var(--text-muted, #6b7487);
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 0.15s ease, color 0.15s ease, transform 0.15s ease;
+  transition: background-color 0.15s var(--ease-out, ease), color 0.15s var(--ease-out, ease);
 }
 
 .time-node-btn:hover {
-  background: rgba(226, 232, 240, 0.7);
-  color: #0f172a;
+  background: rgba(15, 23, 42, 0.05);
+  color: var(--text-primary, #111827);
 }
 
 .time-node-btn.is-active {
-  background: #ffffff;
+  background: var(--surface-card, #ffffff);
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.1);
-}
-
-.time-node-btn.is-early_morning.is-active {
-  color: #4f46e5;
-}
-
-.time-node-btn.is-morning.is-active {
-  color: #d97706;
-}
-
-.time-node-btn.is-afternoon.is-active {
-  color: #ea580c;
-}
-
-.time-node-btn.is-night.is-active {
-  color: #0369a1;
+  color: var(--accent, #0f766e);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
 }
 
 .time-node-icon {
@@ -804,22 +734,23 @@ function getTimeNodeLabel(option) {
 
 .time-slider-control.is-monitoring .time-node-btn.is-active {
   padding: 0 4px;
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 
-/* 服务监控：分时路网情景状态胶囊（如「● 路网早高峰」） */
+/* 服务监控：分时路网情景状态读数（去掉花哨彩色胶囊底，改用中性底 + 6px 语义圆点） */
 .road-scenario-pill {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   height: 28px;
   padding: 0 10px;
-  border-radius: 999px;
-  border: 1px solid #fed7aa;
-  background: #fff7ed;
+  border-radius: var(--radius-tag, 6px);
+  border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
+  background: var(--surface-subtle, #f8fafc);
   font-size: 12px;
-  font-weight: 600;
-  color: #b45309;
+  font-weight: 500;
+  color: var(--text-secondary, #4b5565);
   white-space: nowrap;
   flex-shrink: 0;
   cursor: help;
@@ -829,124 +760,93 @@ function getTimeNodeLabel(option) {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: #f59e0b;
+  background: var(--status-warn, #d97706);
   flex-shrink: 0;
 }
 
-.road-scenario-pill.is-steady {
-  border-color: #bae6fd;
-  background: #f0f9ff;
-  color: #0369a1;
-}
-
 .road-scenario-pill.is-steady .road-scenario-dot {
-  background: #0ea5e9;
-}
-
-.road-scenario-pill.is-clear {
-  border-color: #a7f3d0;
-  background: #ecfdf5;
-  color: #047857;
+  background: var(--accent, #0f766e);
 }
 
 .road-scenario-pill.is-clear .road-scenario-dot {
   background: #10b981;
 }
 
-/* 键盘 Tab 聚焦时显示清晰的蓝色外轮廓，便于无障碍操作与聚焦调试 */
+/* 键盘 Tab 聚焦轮廓 */
 .day-capsule-half:focus-visible,
 .time-node-btn:focus-visible,
 .time-range-input:focus-visible,
 .nav-tab:focus-visible,
 .nav-action-btn:focus-visible {
-  outline: 2px solid #0284c7;
+  outline: 2px solid var(--accent, #0f766e);
   outline-offset: 2px;
 }
 
 /* 右侧操作按钮组容器 */
 .nav-actions {
-  /* 按钮横向排列 */
   display: flex;
-  /* 垂直居中 */
   align-items: center;
-  /* 按钮间隔 8px */
   gap: 8px;
-  /* 禁止右侧按钮组在窗口变窄时被压缩 */
   flex-shrink: 0;
 }
 
 /* 右侧按钮通用样式（分析设置 / 导出分析 / 重置 / 刷新） */
 .nav-action-btn {
-  /* 行内弹性布局，便于图标与文字水平居中对齐 */
   display: inline-flex;
-  /* 图标与文字垂直居中 */
   align-items: center;
-  /* 图标与文字间距 6px */
   gap: 6px;
-  /* 固定按钮高度 32px */
   height: 32px;
-  /* 左右内边距 12px */
   padding: 0 12px;
-  /* 1px 浅灰边框 */
-  border: 1px solid #cbd5e1;
-  /* 6px 圆角 */
-  border-radius: 6px;
-  /* 白色背景 */
-  background: #ffffff;
-  /* 13px 字号 */
-  font-size: 13px;
-  /* 500 字重 */
+  border: 1px solid var(--border-strong, rgba(15, 23, 42, 0.14));
+  border-radius: var(--radius-tag, 6px);
+  background: var(--surface-card, #ffffff);
+  font-size: 12.5px;
   font-weight: 500;
-  /* 深灰文字 */
-  color: #334155;
-  /* 鼠标手型 */
+  color: var(--text-secondary, #4b5565);
   cursor: pointer;
-  /* 按钮文字不折行 */
   white-space: nowrap;
-  /* 背景、边框与文字颜色增加 0.15 秒平滑过渡 */
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  transition:
+    background-color 0.15s var(--ease-out, ease),
+    border-color 0.15s var(--ease-out, ease),
+    color 0.15s var(--ease-out, ease);
 }
 
-/* 鼠标悬停操作按钮时轻微灰底加深 */
 .nav-action-btn:hover {
-  background: #f8fafc;
-  border-color: #94a3b8;
-  color: #0f172a;
+  background: var(--surface-subtle, #f8fafc);
+  border-color: rgba(15, 23, 42, 0.24);
+  color: var(--text-primary, #111827);
 }
 
 .nav-action-btn:disabled {
   cursor: wait;
-  opacity: 0.78;
+  opacity: 0.72;
 }
 
-/* 「分析设置」按钮处于打开状态时的浅蓝高亮样式 */
 .nav-action-btn.is-active {
-  background: #f0f9ff;
-  border-color: #0284c7;
-  color: #0369a1;
+  background: var(--accent-soft, rgba(15, 118, 110, 0.08));
+  border-color: var(--accent, #0f766e);
+  color: var(--accent, #0f766e);
 }
 
-/* 服务监控最右侧数据口径徽标（显式标明情景数据，不伪装成实时监测） */
+/* 服务监控最右侧数据口径标签：改为安静的 6px 细框元信息读数 */
 .data-scope-pill {
   display: inline-flex;
   align-items: center;
-  height: 30px;
-  padding: 0 10px;
-  border: 1px solid #cbd5e1;
-  border-radius: 999px;
-  background: #f8fafc;
-  font-size: 12px;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
+  border-radius: var(--radius-tag, 6px);
+  background: var(--surface-subtle, #f8fafc);
+  font-size: 11.5px;
   font-weight: 500;
-  color: #475569;
+  color: var(--text-muted, #6b7487);
   white-space: nowrap;
   cursor: help;
 }
 
-/* 按钮内的 SVG 图标固定宽高 14px */
 .btn-icon {
   width: 14px;
   height: 14px;
-  /* 防止图标被挤压变形 */
   flex-shrink: 0;
 }
 
@@ -969,7 +869,7 @@ function getTimeNodeLabel(option) {
   }
 }
 
-/* 较宽桌面断点（1121~1480px，覆盖 1280×800 与 1440×900）：提前收敛服务监控顶栏内部间距，确保「● 午后路网平峰」与右侧「车程」保留安全留白 */
+/* 较宽桌面断点（1121~1480px，覆盖 1280×800 与 1440×900） */
 @media (max-width: 1480px) {
   .top-navbar {
     gap: 12px;
@@ -980,7 +880,7 @@ function getTimeNodeLabel(option) {
   }
 
   .nav-tabs {
-    gap: 12px;
+    gap: 2px;
   }
 
   .nav-filters {
@@ -988,7 +888,7 @@ function getTimeNodeLabel(option) {
   }
 
   .day-capsule {
-    width: 108px;
+    width: 104px;
   }
 
   .day-capsule-half {
@@ -1005,11 +905,11 @@ function getTimeNodeLabel(option) {
   }
 }
 
-/* 桌面窗口缩窄（920~1120px）时紧凑收敛间距，避免顶栏按钮重叠或撑出横向滚动条 */
+/* 桌面窗口缩窄（920~1120px）时紧凑收敛间距 */
 @media (max-width: 1120px) {
   .top-navbar {
     gap: 8px;
-    padding: 0 14px;
+    padding: 0 16px;
   }
 
   .nav-left {
@@ -1017,19 +917,12 @@ function getTimeNodeLabel(option) {
   }
 
   .brand-name {
-    font-size: 16px;
-  }
-
-  .nav-tabs {
-    gap: 8px;
+    font-size: 15px;
   }
 
   .nav-tab {
-    font-size: 12px;
-  }
-
-  .nav-tab.is-active {
-    font-size: 15px;
+    padding: 0 8px;
+    font-size: 12.5px;
   }
 
   .nav-filters {
@@ -1037,16 +930,16 @@ function getTimeNodeLabel(option) {
   }
 
   .day-capsule {
-    width: 98px;
+    width: 96px;
   }
 
   .day-capsule-half {
-    padding: 0 5px;
+    padding: 0 4px;
     font-size: 11px;
   }
 
   .time-slider-control {
-    width: 186px;
+    width: 184px;
   }
 
   .time-slider-control.is-monitoring {
@@ -1059,7 +952,7 @@ function getTimeNodeLabel(option) {
   }
 
   .road-scenario-pill {
-    padding: 0 7px;
+    padding: 0 6px;
     font-size: 11px;
   }
 
@@ -1073,7 +966,7 @@ function getTimeNodeLabel(option) {
   }
 
   .data-scope-pill {
-    padding: 0 8px;
+    padding: 0 6px;
     font-size: 11px;
   }
 }

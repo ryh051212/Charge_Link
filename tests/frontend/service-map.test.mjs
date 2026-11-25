@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   classifyServiceStation,
+  computePopoverWireLayout,
   extractGeoJSONPolygonPaths,
   extractServiceStationDetail,
   searchServiceStations,
@@ -100,6 +101,7 @@ test('classifyServiceStation and summarizeServiceStations distinguish available,
   // 缺失与零值必须区分：第一座站 acGuns 为 0（不是 null），第二座站 dcGuns 为 0，第四座站功率为 null
   assert.equal(summary.stations[0].acGuns, 0)
   assert.equal(summary.stations[0].currentPeriodPrice, 1.11)
+  assert.deepEqual(summary.stations[2].scopeReviewFlags, ['重卡'])
   assert.equal(summary.stations[3].installedPowerKw, null)
   assert.equal(summary.stations[3].currentPeriodPrice, null)
 })
@@ -142,4 +144,42 @@ test('extractGeoJSONPolygonPaths extracts Polygon and MultiPolygon ring lists cl
   }
   const paths = extractGeoJSONPolygonPaths(fc)
   assert.equal(paths.length, 2)
+})
+
+test('computePopoverWireLayout computes cubic bezier wire from nearest card edge and hides when occluded or out of bounds', () => {
+  const cardRect = { x: 640, y: 12, width: 272, height: 190 }
+  const stageSize = { width: 960, height: 600 }
+
+  // 站点位于浮窗左下方：应从浮窗左边缘 (x = 640) 引出平滑贝塞尔曲线
+  const leftWire = computePopoverWireLayout({
+    cardRect,
+    targetPoint: { x: 320, y: 240 },
+    stageSize,
+  })
+  assert.equal(leftWire.visible, true)
+  assert.equal(leftWire.anchorX, 640)
+  assert.equal(leftWire.tx, 320)
+  assert.equal(leftWire.ty, 240)
+  assert.match(leftWire.wirePath, /^M 640\.0 /)
+
+  // 站点位于浮窗正下方：应从浮窗下边缘 (y = 202) 引出曲线
+  const bottomWire = computePopoverWireLayout({
+    cardRect,
+    targetPoint: { x: 760, y: 420 },
+    stageSize,
+  })
+  assert.equal(bottomWire.visible, true)
+  assert.equal(bottomWire.anchorY, 202)
+
+  // 站点刚好被拖拽后的浮窗本体遮住：隐藏电话线避免穿心
+  const occluded = computePopoverWireLayout({
+    cardRect,
+    targetPoint: { x: 700, y: 100 },
+    stageSize,
+  })
+  assert.equal(occluded.visible, false)
+
+  // 缺失坐标或超出舞台范围：隐藏电话线
+  assert.equal(computePopoverWireLayout({ cardRect, targetPoint: null, stageSize }).visible, false)
+  assert.equal(computePopoverWireLayout({ cardRect, targetPoint: { x: -100, y: 200 }, stageSize }).visible, false)
 })
