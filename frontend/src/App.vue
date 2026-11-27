@@ -7,11 +7,10 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 // 导入顶部导航栏子组件，负责渲染唯一的顶栏 div
 import TopNavBar from './shared/layout/TopNavBar.vue'
-// 导入左侧网格信息面板子组件，展示格内站点、参数属性与地区数据背景饼图
-import GridInfoPanel from './features/map/components/GridInfoPanel.vue'
-// 导入中间「需求地图」卡片组件，负责初始化 MapLibre 并加载高德标准底图
+// 导入需求分析 Atlas 左侧悬浮岛、右侧按需网格详情抽屉与底部双形态 24h 悬浮时间轴
+import DemandLeftIsland from './features/map/components/DemandLeftIsland.vue'
+import DemandGridDrawer from './features/map/components/DemandGridDrawer.vue'
 import DemandMapCard from './features/map/components/DemandMapCard.vue'
-// 导入地图下方「24 小时需求曲线」面板（占满底部全宽，联动日型、四时段与选中六边形）
 import HourlyDemandCurveCard from './features/map/components/HourlyDemandCurveCard.vue'
 // 导入服务监控顶栏情景参数模型（固定 10 分钟车程基线、分时路网情景、数据口径常量）
 import {
@@ -19,14 +18,11 @@ import {
   resolveRoadTrafficScenario,
   SERVICE_DATA_SCOPE,
 } from './features/service/models/serviceNav.js'
-// 导入服务监控底部通栏「24 小时服务监控」曲线卡（已将 +1h 预测集成到曲线，不设独立右下角预测卡）
+// 导入服务监控双形态 24 小时悬浮时间轴与决策分析面板
 import ServiceHourlyCurveCard from './features/service/components/ServiceHourlyCurveCard.vue'
-// 导入服务监控左上角「情景实况」卡片（当前负荷、+1h 预测与 24 小时开闭时段方格条）
-import ServiceLiveStatusCard from './features/service/components/ServiceLiveStatusCard.vue'
-// 导入服务监控左侧栏三张 S04 监控卡：站点监控总览、时段服务效能与监控告警
-import ServiceOverviewCard from './features/service/components/ServiceOverviewCard.vue'
-import ServiceEfficiencyCard from './features/service/components/ServiceEfficiencyCard.vue'
-import ServiceAlertsCard from './features/service/components/ServiceAlertsCard.vue'
+// 导入服务监控 Atlas × Felt 左侧悬浮岛（站点清单 / 全区总览 / 图层视图）与右侧按需单站详情抽屉
+import ServiceLeftIsland from './features/service/components/ServiceLeftIsland.vue'
+import ServiceStationDrawer from './features/service/components/ServiceStationDrawer.vue'
 // 导入服务监控小时与四时段双向映射工具
 import {
   getTimePeriodHourRange,
@@ -77,17 +73,17 @@ const serviceRefreshCount = ref(0)
 // 服务监控专用：「刷新」按钮的短暂视觉反馈状态与对应定时器句柄
 const serviceRefreshing = ref(false)
 let serviceRefreshTimer = null
-// 服务监控专用：用户拖拽左栏卡片手柄调节的自定义左栏宽度（null 时使用默认响应式列宽）
-const serviceSidebarWidth = ref(null)
 // 右侧「分析设置」按钮的开关状态（true 表示已开启，false 表示关闭）
 const settingsOpen = ref(false)
 // 【① 跨组件核心状态】当前在地图（点击/自动定位）、搜索框或 Top 5 榜单中选中的六边形网格摘要（未选中时为 null），由 App.vue 统一持有
 const selectedGrid = ref(null)
-// 【② 子组件实例引用】持有 DemandMapCard 组件实例，用于通过 defineExpose 调用其 focusGrid / focusStation / retry* 方法
+// 【② 子组件实例引用】持有 DemandMapCard 与 24 小时分析面板实例
 const demandMapRef = ref(null)
+const demandCurveRef = ref(null)
+const serviceCurveRef = ref(null)
 // 【③ 左侧面板实时上下文】接收 DemandMapCard 算好后上抛的快照、选中格详情、Top 5 榜单及加载/错误状态，再下发给 GridInfoPanel
 const gridPanelContext = ref({})
-// 服务监控地图上报的站点统计、全量站点列表、路网服务标注与当前选中站点上下文
+// 服务监控地图上报的站点统计、全量站点列表、路网服务标注、图层模式与当前选中站点上下文
 const serviceMapContext = ref({
   mapLoaded: false,
   loading: false,
@@ -95,7 +91,14 @@ const serviceMapContext = ref({
   counts: { total: 0, available: 0, unavailable: 0, review: 0, insideBoundary: 0, outsideBoundary: 0 },
   stations: [],
   selectedStation: null,
+  stationVoronoiAnalysis: null,
   stationRoadAnnotations: null,
+  serviceMapMode: 'partition',
+  voronoiMode: 'single',
+  voronoiMeta: null,
+  visibleServiceStatusKeys: ['available', 'unavailable', 'review'],
+  basemapStyle: 'whitesmoke',
+  is3DMode: false,
 })
 
 // 计算属性：根据 activeTab 动态查找对应的 hash 字符串（如 '#/planning/overview'）
@@ -182,23 +185,68 @@ function handleFocusServiceRoad(roadSummary) {
   demandMapRef.value?.focusRoad?.(roadSummary)
 }
 
-// 响应服务监控左侧任意卡片横向拖拉调节宽度（传入 null 时恢复默认列宽）
-function handleResizeServiceSidebarWidth(nextWidth) {
-  if (nextWidth == null || !Number.isFinite(nextWidth)) {
-    serviceSidebarWidth.value = null
-    return
-  }
-  serviceSidebarWidth.value = Math.max(280, Math.min(540, Math.round(nextWidth)))
+// 左侧悬浮岛「图层视图」联动控制地图模式、泰森分区、站点显隐、底图与 3D 建筑
+function handleChangeServiceMapMode(modeKey) {
+  demandMapRef.value?.setServiceMapMode?.(modeKey)
 }
 
-const workspaceLayoutStyle = computed(() => {
-  if (activeTab.value === 'monitoring' && serviceSidebarWidth.value != null) {
-    return {
-      gridTemplateColumns: `${serviceSidebarWidth.value}px minmax(0, 1fr)`,
-    }
-  }
-  return undefined
-})
+function handleChangeVoronoiMode(modeKey) {
+  demandMapRef.value?.setVoronoiMode?.(modeKey)
+}
+
+function handleToggleServiceStatusVisibility(statusKey) {
+  demandMapRef.value?.toggleServiceStatusVisibility?.(statusKey)
+}
+
+function handleSelectServiceBasemap(styleId) {
+  demandMapRef.value?.selectBasemapStyle?.(styleId)
+}
+
+function handleToggleService3D() {
+  demandMapRef.value?.toggle3DMode?.()
+}
+
+// 需求分析 Atlas 左侧悬浮岛与右侧网格抽屉事件回调
+function handleSelectSearchSuggestion(item) {
+  demandMapRef.value?.handleSelectSearchSuggestion?.(item)
+}
+
+function handleChangeHexSide(nextSide) {
+  demandMapRef.value?.setHexSideLength?.(nextSide)
+}
+
+function handleToggleBoundary() {
+  demandMapRef.value?.toggleBoundaryVisibility?.()
+}
+
+function handleToggleHexGrid() {
+  demandMapRef.value?.toggleHexGridVisibility?.()
+}
+
+function handleToggleStations() {
+  demandMapRef.value?.toggleStationsVisibility?.()
+}
+
+function handleTogglePoiAll() {
+  demandMapRef.value?.togglePoiVisibility?.()
+}
+
+function handleTogglePoiCategory(categoryId) {
+  demandMapRef.value?.togglePoiCategory?.(categoryId)
+}
+
+function handleCloseDemandDrawer() {
+  selectedGrid.value = null
+}
+
+function handleOpenFull24hGridView() {
+  demandCurveRef.value?.openExpandedGridView?.()
+}
+
+// 右侧单站详情抽屉点击「展开完整分析 ↗」：弹出底部 24h 单站对比面板
+function handleOpenFull24hStationView() {
+  serviceCurveRef.value?.openExpandedStationView?.()
+}
 
 // 触发服务监控刷新：递增刷新计数供后续 S1–S4 面板监听重载，并附带短暂视觉反馈与安全定时器清理
 function refreshServiceView() {
@@ -331,195 +379,150 @@ onBeforeUnmount(() => {
     @reset-filters="resetFilters"
   />
 
-  <!-- 主工作区容器：左右两栏共享同一个 DemandMapCard 高德地图实例；切换需求分析/服务监控时仅按页签切换左栏、地图图层模式与底部曲线 -->
+  <!-- 全应用 Atlas 全屏地图画布工作区：需求分析与服务监控共享同一个 DemandMapCard 实例零重载，左右悬浮岛与底部时间轴随页签无缝切换 -->
   <main class="workspace-shell">
-    <div class="workspace-layout" :style="workspaceLayoutStyle">
-      <aside
-        v-if="activeTab === 'monitoring'"
-        class="service-sidebar-column"
-        aria-label="服务监控左侧面板栏"
-      >
-        <ServiceLiveStatusCard
-          :day-type="dayType"
-          :active-hour="serviceActiveHour"
-          :selected-station="serviceMapContext.selectedStation"
-          :stations="serviceMapContext.stations"
-          @change-hour="changeServiceHour"
-          @clear-station="clearServiceStation"
-          @resize-width="handleResizeServiceSidebarWidth"
-        />
+    <section class="center-map-column" aria-label="全屏地理空间分析画布">
+      <DemandMapCard
+        ref="demandMapRef"
+        class="center-map-card"
+        :active-tab="activeTab"
+        :day-type="dayType"
+        :time-period="timePeriod"
+        :active-hour="serviceActiveHour"
+        :travel-time-minutes="DEFAULT_TRAVEL_TIME_MIN"
+        :refresh-trigger="serviceRefreshCount"
+        :selected-grid="selectedGrid"
+        @select-grid="selectGrid"
+        @panel-context-change="handlePanelContextChange"
+        @service-map-context="handleServiceMapContext"
+      />
 
-        <ServiceOverviewCard
+      <!-- 服务监控全屏悬浮层：Atlas 左侧悬浮岛 + 按需滑出右侧单站抽屉 + 底部可展开 24h 时间轴 -->
+      <template v-if="activeTab === 'monitoring'">
+        <ServiceLeftIsland
           :stations="serviceMapContext.stations"
+          :selected-station-id="serviceMapContext.selectedStation?.id || ''"
+          :day-type="dayType"
+          :time-period="timePeriod"
           :active-hour="serviceActiveHour"
           :loading="serviceMapContext.loading"
           :error="serviceMapContext.error"
-          @retry="handleRetryStations"
-          @resize-width="handleResizeServiceSidebarWidth"
-        />
-
-        <ServiceEfficiencyCard
-          :stations="serviceMapContext.stations"
-          :day-type="dayType"
-          :active-hour="serviceActiveHour"
-          :travel-time-minutes="DEFAULT_TRAVEL_TIME_MIN"
           :station-road-annotations="serviceMapContext.stationRoadAnnotations"
-          @open-travel-mode="handleOpenServiceTravelMode"
-          @resize-width="handleResizeServiceSidebarWidth"
-        />
-
-        <ServiceAlertsCard
-          :stations="serviceMapContext.stations"
-          :day-type="dayType"
-          :active-hour="serviceActiveHour"
-          :travel-time-minutes="DEFAULT_TRAVEL_TIME_MIN"
-          :station-road-annotations="serviceMapContext.stationRoadAnnotations"
-          @focus-station="handleFocusServiceStation"
+          :service-map-mode="serviceMapContext.serviceMapMode"
+          :voronoi-mode="serviceMapContext.voronoiMode"
+          :voronoi-meta="serviceMapContext.voronoiMeta"
+          :visible-status-keys="serviceMapContext.visibleServiceStatusKeys"
+          :basemap-style="serviceMapContext.basemapStyle"
+          :is3d-mode="serviceMapContext.is3DMode"
+          @select-station="handleFocusServiceStation"
           @focus-road="handleFocusServiceRoad"
-          @open-travel-mode="handleOpenServiceTravelMode"
-          @resize-width="handleResizeServiceSidebarWidth"
-        />
-      </aside>
-
-      <GridInfoPanel
-        v-else
-        :day-type="dayType"
-        :time-period="timePeriod"
-        :selected-grid="selectedGrid"
-        :panel-context="gridPanelContext"
-        @change-time-period="changeTimePeriod"
-        @focus-grid="handleFocusGrid"
-        @focus-station="handleFocusStation"
-        @retry-pois="handleRetryPois"
-        @retry-stations="handleRetryStations"
-      />
-
-      <section class="center-map-column" aria-label="主地图与时间分析带区域">
-        <DemandMapCard
-          ref="demandMapRef"
-          class="center-map-card"
-          :active-tab="activeTab"
-          :day-type="dayType"
-          :time-period="timePeriod"
-          :travel-time-minutes="DEFAULT_TRAVEL_TIME_MIN"
-          :refresh-trigger="serviceRefreshCount"
-          :selected-grid="selectedGrid"
-          @select-grid="selectGrid"
-          @panel-context-change="handlePanelContextChange"
-          @service-map-context="handleServiceMapContext"
+          @retry="handleRetryStations"
+          @change-map-mode="handleChangeServiceMapMode"
+          @change-voronoi-mode="handleChangeVoronoiMode"
+          @toggle-status-visibility="handleToggleServiceStatusVisibility"
+          @select-basemap="handleSelectServiceBasemap"
+          @toggle-3d="handleToggleService3D"
         />
 
-        <!-- 通栏底部时间曲线：服务监控使用集成 +1h 推演的服务曲线，需求分析使用全宽 24 小时需求曲线 -->
-        <ServiceHourlyCurveCard
-          v-if="activeTab === 'monitoring'"
+        <ServiceStationDrawer
+          v-if="serviceMapContext.selectedStation"
+          :station="serviceMapContext.selectedStation"
+          :stations="serviceMapContext.stations"
           :day-type="dayType"
           :time-period="timePeriod"
           :active-hour="serviceActiveHour"
+          :voronoi-analysis="serviceMapContext.stationVoronoiAnalysis"
+          :station-road-annotations="serviceMapContext.stationRoadAnnotations"
+          @close="clearServiceStation"
+          @change-hour="changeServiceHour"
+          @open-full-24h="handleOpenFull24hStationView"
+        />
+
+        <ServiceHourlyCurveCard
+          ref="serviceCurveRef"
+          :day-type="dayType"
+          :time-period="timePeriod"
+          :active-hour="serviceActiveHour"
+          :selected-station="serviceMapContext.selectedStation"
+          :stations="serviceMapContext.stations"
+          :station-road-annotations="serviceMapContext.stationRoadAnnotations"
+          :has-right-drawer="Boolean(serviceMapContext.selectedStation)"
           @change-hour="changeServiceHour"
           @change-time-period="changeTimePeriod"
+          @change-day-type="changeDayType"
+        />
+      </template>
+
+      <!-- 需求分析全屏悬浮层：Atlas 左侧悬浮岛 + 按需滑出右侧六边形网格抽屉 + 底部可展开 24h 需求时间轴 -->
+      <template v-else>
+        <DemandLeftIsland
+          :day-type="dayType"
+          :time-period="timePeriod"
+          :selected-grid="selectedGrid"
+          :panel-context="gridPanelContext"
+          @change-time-period="changeTimePeriod"
+          @focus-grid="handleFocusGrid"
+          @select-search-suggestion="handleSelectSearchSuggestion"
+          @change-hex-side="handleChangeHexSide"
+          @toggle-boundary="handleToggleBoundary"
+          @toggle-hex-grid="handleToggleHexGrid"
+          @toggle-stations="handleToggleStations"
+          @toggle-poi-all="handleTogglePoiAll"
+          @toggle-poi-category="handleTogglePoiCategory"
+          @select-basemap="handleSelectServiceBasemap"
+          @toggle-3d="handleToggleService3D"
+          @retry-pois="handleRetryPois"
+          @retry-stations="handleRetryStations"
         />
 
-        <div v-else class="bottom-analysis-band" aria-label="24 小时需求曲线全宽分析带">
-          <HourlyDemandCurveCard
-            :day-type="dayType"
-            :time-period="timePeriod"
-            :selected-grid="selectedGrid"
-            :grid-detail="gridPanelContext.gridDetail || null"
-            @change-time-period="changeTimePeriod"
-          />
-        </div>
-      </section>
-    </div>
+        <DemandGridDrawer
+          v-if="selectedGrid"
+          :selected-grid="selectedGrid"
+          :grid-detail="gridPanelContext.gridDetail || null"
+          :demand-snapshot="gridPanelContext.demandSnapshot || null"
+          :day-type="dayType"
+          :time-period="timePeriod"
+          @close="handleCloseDemandDrawer"
+          @focus-station="handleFocusStation"
+          @open-full-24h="handleOpenFull24hGridView"
+        />
+
+        <HourlyDemandCurveCard
+          ref="demandCurveRef"
+          :day-type="dayType"
+          :time-period="timePeriod"
+          :selected-grid="selectedGrid"
+          :grid-detail="gridPanelContext.gridDetail || null"
+          :has-right-drawer="Boolean(selectedGrid)"
+          @change-time-period="changeTimePeriod"
+          @change-day-type="changeDayType"
+        />
+      </template>
+    </section>
   </main>
 </template>
 
 <style scoped>
-/* 满宽桌面容器：左右边距与 TopNavBar 严格一致，高度占满浏览器剩余可视区域，对齐四边边缘 */
+/* 全应用 Atlas 全屏工作区：100% 地图画布打底，悬浮岛由绝对定位叠于画布上方 */
 .workspace-shell {
   width: 100%;
   flex: 1;
   min-height: 0;
-  padding: 12px 24px 16px;
-}
-
-.workspace-layout {
-  height: 100%;
-  min-height: 0;
-  display: grid;
-  grid-template-columns: 376px minmax(0, 1fr);
-  gap: 16px;
-  align-items: stretch;
-}
-
-/* 中等桌面宽度（如 1280×800 / 1366×768）按比例收敛左栏宽度，保证地图与底部时间带齐平宽阔 */
-@media (max-width: 1440px) {
-  .workspace-layout {
-    grid-template-columns: 348px minmax(0, 1fr);
-    gap: 12px;
-  }
-}
-
-/* 桌面窄屏（920~1120px）下同步收敛左右边距与左栏宽度，保持与 TopNavBar 边缘对齐 */
-@media (max-width: 1120px) {
-  .workspace-shell {
-    padding: 10px 14px 14px;
-  }
-
-  .workspace-layout {
-    grid-template-columns: 304px minmax(0, 1fr);
-    gap: 10px;
-  }
+  padding: 0;
 }
 
 .center-map-column {
+  position: relative;
+  width: 100%;
   height: 100%;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 12px;
 }
 
 .center-map-card {
   flex: 1;
   min-height: 0;
   height: auto !important;
-}
-
-/* 地图下方全宽 24 小时需求曲线分析带 */
-.bottom-analysis-band {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  align-items: stretch;
-  flex-shrink: 0;
-}
-
-@media (max-height: 860px) {
-  .center-map-column {
-    gap: 8px;
-  }
-}
-
-/* 服务监控左侧四卡悬浮栏（情景实况 / 站点监控总览 / 时段服务效能 / 监控告警）：高度与右侧地图+24h曲线严格齐平，手动拉高卡片超出视口时允许平滑纵向滚动 */
-.service-sidebar-column {
-  height: 100%;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  overflow-y: auto;
-  overflow-x: hidden;
-  scrollbar-width: thin;
-}
-
-@media (max-height: 940px) {
-  .service-sidebar-column {
-    gap: 8px;
-  }
-}
-
-@media (max-height: 830px) {
-  .service-sidebar-column {
-    gap: 6px;
-  }
 }
 </style>

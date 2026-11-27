@@ -451,8 +451,8 @@ const globalParamSummary = computed(() => {
 }
 
 .region-badge.is-selected {
-  background: #ecfdf5;
-  color: #0f766e;
+  background: #eff6ff;
+  color: #2563eb;
 }
 
 .scope-switch {
@@ -477,7 +477,7 @@ const globalParamSummary = computed(() => {
 
 .scope-btn.is-active {
   background: #ffffff;
-  color: #0f766e;
+  color: #2563eb;
   font-weight: 600;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
 }
@@ -698,7 +698,7 @@ const globalParamSummary = computed(() => {
 
 .bg-meta-item.is-stations {
   font-weight: 600;
-  color: #0f766e;
+  color: #2563eb;
 }
 
 .bg-meta-sep {

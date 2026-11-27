@@ -3,10 +3,10 @@ import { computed, ref } from 'vue'
 import { useResizableCard } from '../composables/useResizableCard.js'
 import { buildStationOverviewSummary } from '../models/serviceMonitoringSummary.js'
 
-// 左侧栏卡片 2「站点监控总览」（参照监控设计图，支持拖拉大小与内容等比缩放）：
+// 左侧栏卡片 2「站点监控总览」：
 // 1. 基于真实 S04 247 座站点结构化数据与当前聚焦时刻，渲染「在服 / 闭站 / 非公开 / 待核」四分类环形图；
 // 2. 不伪造 S04 缺失的实时设备「维护」遥测，改以真实「非公开（内部/不对外）」呈现并附悬停口径说明；
-// 3. 支持悬停圆弧或图例行即时查看单类数量与占比，并支持拖拽右下角手柄调节卡片宽高、驱动圆环与文字自适应缩放。
+// 3. 支持悬停圆弧或图例行即时查看单类数量与占比。
 
 const props = defineProps({
   stations: {
@@ -37,9 +37,11 @@ const {
   resetSize,
 } = useResizableCard({
   cardRef,
-  baseWidth: 348,
-  baseHeight: 205,
-  minHeight: 148,
+  baseWidth: 388,
+  baseHeight: 190,
+  minWidth: 300,
+  maxWidth: 560,
+  minHeight: 152,
   maxHeight: 380,
   onResizeWidth: width => emit('resize-width', width),
 })
@@ -195,13 +197,13 @@ const shareText = computed(() => {
     <div
       class="card-resize-handle"
       role="separator"
-      aria-label="拖拽调节站点监控总览卡片大小"
-      title="拖拽调节卡片宽高（双击恢复默认）"
+      aria-label="拖拉调整站点监控总览卡片大小，双击恢复默认"
+      title="拖拉调整卡片大小（双击恢复默认）"
       @pointerdown="startResize"
-      @dblclick="resetSize(), emit('resize-width', null)"
+      @dblclick="resetSize"
     >
-      <svg viewBox="0 0 12 12" class="resize-icon" aria-hidden="true">
-        <path d="M10.5 2.5 2.5 10.5M10.5 6.5 6.5 10.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+      <svg class="resize-icon" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+        <path d="M4.5 10.5 10.5 4.5M8 10.5 10.5 8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
       </svg>
     </div>
   </section>
@@ -226,7 +228,6 @@ const shareText = computed(() => {
   transition: border-color 0.16s var(--ease-out, ease), box-shadow 0.16s var(--ease-out, ease);
 }
 
-
 .overview-card.is-resizing {
   user-select: none;
   border-color: var(--accent, #0f766e);
@@ -242,21 +243,20 @@ const shareText = computed(() => {
 
 .card-title {
   margin: 0;
-  font-size: calc(13.5px * var(--card-scale));
+  font-size: calc(12.5px * var(--card-scale));
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--text-primary, #111827);
   white-space: nowrap;
 }
 
-/* 签名式仪表时标读数：6px 深青微圆点 + 等宽时刻，替代花哨满圆角胶囊 */
+/* 签名式仪表时标读数：6px 深青微圆点 + 统一无衬线等宽数字 */
 .scope-pill {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: calc(11px * var(--card-scale));
+  font-size: calc(10px * var(--card-scale));
   font-weight: 500;
-  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   color: var(--text-muted, #6b7487);
   white-space: nowrap;
@@ -313,18 +313,17 @@ const shareText = computed(() => {
 }
 
 .donut-total {
-  font-size: calc(20px * var(--card-scale));
+  font-size: calc(18px * var(--card-scale));
   font-weight: 600;
   letter-spacing: -0.02em;
   line-height: 1.1;
   color: var(--text-primary, #111827);
-  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 
 .donut-sub {
   margin-top: 2px;
-  font-size: calc(10px * var(--card-scale));
+  font-size: calc(9.5px * var(--card-scale));
   color: var(--text-muted, #6b7487);
   white-space: nowrap;
 }
@@ -373,7 +372,7 @@ const shareText = computed(() => {
 }
 
 .legend-label {
-  font-size: calc(11.5px * var(--card-scale));
+  font-size: calc(11px * var(--card-scale));
   color: var(--text-secondary, #4b5565);
   white-space: nowrap;
 }
@@ -386,20 +385,18 @@ const shareText = computed(() => {
 }
 
 .legend-count {
-  font-size: calc(12px * var(--card-scale));
+  font-size: calc(11px * var(--card-scale));
   font-weight: 600;
   color: var(--text-primary, #111827);
-  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 
 .legend-share {
   min-width: 34px;
   text-align: right;
-  font-size: calc(10.5px * var(--card-scale));
+  font-size: calc(10px * var(--card-scale));
   font-weight: 500;
   color: var(--text-muted, #6b7487);
-  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 
@@ -410,15 +407,14 @@ const shareText = computed(() => {
   gap: 8px;
   padding-top: calc(6px * var(--card-scale));
   border-top: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
-  font-size: calc(11.5px * var(--card-scale));
+  font-size: calc(10.5px * var(--card-scale));
   color: var(--text-muted, #6b7487);
 }
 
 .footer-ratio {
-  font-size: calc(12px * var(--card-scale));
+  font-size: calc(11px * var(--card-scale));
   font-weight: 600;
   color: var(--accent, #0f766e);
-  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 
@@ -426,15 +422,15 @@ const shareText = computed(() => {
   position: absolute;
   right: 2px;
   bottom: 2px;
-  width: 15px;
-  height: 15px;
+  width: 16px;
+  height: 16px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   color: #94a3b8;
   cursor: nwse-resize;
   border-radius: 4px;
-  opacity: 0.65;
+  opacity: 0.72;
   transition:
     opacity 0.15s var(--ease-out, ease),
     color 0.15s var(--ease-out, ease),

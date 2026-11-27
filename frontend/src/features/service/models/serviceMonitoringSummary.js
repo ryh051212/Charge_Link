@@ -20,9 +20,9 @@ import { buildDistrictRoadCapabilitySummary } from './serviceRoadNetwork.js'
 
 // 站点监控总览 4 分类视觉字典（对齐参考图色板并如实采用 S04 语义）
 export const OVERVIEW_SEGMENT_META = [
-  { key: 'in_service', label: '在服', color: '#0f967f' },
-  { key: 'closed', label: '闭站', color: '#d65a6e' },
-  { key: 'private', label: '非公开', color: '#e59a3a' },
+  { key: 'in_service', label: '在服', color: '#2563eb' },
+  { key: 'closed', label: '闭站', color: '#dc2626' },
+  { key: 'private', label: '非公开', color: '#d97706' },
   { key: 'review', label: '待核', color: '#94a3b8' },
 ]
 

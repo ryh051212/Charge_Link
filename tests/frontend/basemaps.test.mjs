@@ -99,7 +99,7 @@ test('getHexDemandFillStyle distinguishes missing null from known zero and inter
   const low = getHexDemandFillStyle(10)
   const high = getHexDemandFillStyle(88)
 
-  assert.deepEqual(missing, { fillColor: '#0f766e', fillOpacity: 0.08 })
+  assert.deepEqual(missing, { fillColor: '#94a3b8', fillOpacity: 0.08 })
   assert.deepEqual(missingUndefined, missing)
   assert.deepEqual(zero, { fillColor: '#cbd5e1', fillOpacity: 0.12 })
   assert.notEqual(missing.fillColor, zero.fillColor)

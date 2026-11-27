@@ -3,11 +3,10 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useResizableCard } from '../composables/useResizableCard.js'
 import { buildServiceLiveStatusSnapshot } from '../models/serviceLiveStatus.js'
 
-// 左上角「实时实况 / 情景实况」卡片（按参考图设计，支持拖拉大小与内容等比缩放）：
+// 左上角「实时实况 / 情景实况」卡片（默认放大舒展版式，支持右下角手柄自由拖拽调节宽高、双击复位）：
 // 1. 顶部纯白细线标题栏：站名 · 实时实况 + 复合状态徽标（在服 · 高负荷 / 平稳 / 闭站）+ 单站关闭 ×；
 // 2. 枪位状态与车辆充电情况：快充 DC（6 槽闪电格）与慢充 AC（4 槽同心圆格）按当前负荷比例点亮在充枪位，并展示 [N]枪·[kW] 与「待接实时流」；
-// 3. 紧凑单行「开闭」24 小时可点击方格条 + 底部「入口：[道路] · [元/度]」与「点击查看入口」导视图弹窗按钮；
-// 4. 右下角拖拽手柄可调节卡片宽高，内部字体、枪位格与内边距随 --card-scale 自适应缩放。
+// 3. 紧凑单行「开闭」24 小时可点击方格条 + 底部「入口：[道路] · [元/度]」与「点击查看入口」导视图弹窗按钮。
 
 const props = defineProps({
   dayType: {
@@ -38,10 +37,13 @@ const {
   resetSize,
 } = useResizableCard({
   cardRef,
-  baseWidth: 348,
-  baseHeight: 170,
-  minHeight: 128,
-  maxHeight: 340,
+  baseWidth: 388,
+  baseHeight: 204,
+  baseScale: 1,
+  minWidth: 300,
+  maxWidth: 560,
+  minHeight: 164,
+  maxHeight: 420,
   onResizeWidth: width => emit('resize-width', width),
 })
 
@@ -263,13 +265,13 @@ function getGunSlotTitle(typeLabel, row, slot) {
     <div
       class="card-resize-handle"
       role="separator"
-      aria-label="拖拽调节实况卡片大小"
-      title="拖拽调节卡片宽高（双击恢复默认）"
+      aria-label="拖拉调整实时实况卡片大小，双击恢复默认"
+      title="拖拉调整卡片大小（双击恢复默认）"
       @pointerdown="startResize"
-      @dblclick="resetSize(), emit('resize-width', null)"
+      @dblclick="resetSize"
     >
-      <svg viewBox="0 0 12 12" class="resize-icon" aria-hidden="true">
-        <path d="M10.5 2.5 2.5 10.5M10.5 6.5 6.5 10.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+      <svg class="resize-icon" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+        <path d="M4.5 10.5 10.5 4.5M8 10.5 10.5 8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
       </svg>
     </div>
 
@@ -439,6 +441,7 @@ function getGunSlotTitle(typeLabel, row, slot) {
 .live-status-card {
   --card-scale: 1;
   position: relative;
+  min-height: 196px;
   border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
   border-radius: var(--radius-card, 12px);
   background: var(--surface-card, #ffffff);
@@ -461,7 +464,7 @@ function getGunSlotTitle(typeLabel, row, slot) {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: calc(8px * var(--card-scale)) calc(12px * var(--card-scale));
+  padding: calc(9px * var(--card-scale)) calc(12px * var(--card-scale));
   background: var(--surface-card, #ffffff);
   border-bottom: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
   flex-shrink: 0;
@@ -469,7 +472,7 @@ function getGunSlotTitle(typeLabel, row, slot) {
 
 .card-title {
   margin: 0;
-  font-size: calc(13.5px * var(--card-scale));
+  font-size: calc(12.5px * var(--card-scale));
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--text-primary, #111827);
@@ -489,11 +492,11 @@ function getGunSlotTitle(typeLabel, row, slot) {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: calc(20px * var(--card-scale));
-  padding: 0 calc(8px * var(--card-scale));
+  height: calc(19px * var(--card-scale));
+  padding: 0 calc(7px * var(--card-scale));
   border-radius: var(--radius-tag, 6px);
   border: 1px solid transparent;
-  font-size: calc(11px * var(--card-scale));
+  font-size: calc(10px * var(--card-scale));
   font-weight: 600;
   white-space: nowrap;
 }
@@ -584,28 +587,26 @@ function getGunSlotTitle(typeLabel, row, slot) {
 }
 
 .gun-section-title {
-  font-size: calc(11.5px * var(--card-scale));
+  font-size: calc(11px * var(--card-scale));
   font-weight: 600;
   color: var(--text-secondary, #4b5565);
   white-space: nowrap;
 }
 
 .charging-vehicle-summary {
-  font-size: calc(11px * var(--card-scale));
+  font-size: calc(10.5px * var(--card-scale));
   font-weight: 600;
   color: var(--accent, #0f766e);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 
-/* 去掉胶囊边框，作为安静的等宽元信息提示 */
+/* 去掉胶囊边框，统一无衬线字体与等宽数字 */
 .stream-badge {
-  font-size: calc(10.5px * var(--card-scale));
+  font-size: calc(10px * var(--card-scale));
   font-weight: 500;
-  font-family: var(--font-mono);
   color: var(--text-muted, #6b7487);
   white-space: nowrap;
   flex-shrink: 0;
@@ -613,7 +614,7 @@ function getGunSlotTitle(typeLabel, row, slot) {
 
 .gun-row {
   display: grid;
-  grid-template-columns: calc(56px * var(--card-scale)) minmax(0, 1fr) auto;
+  grid-template-columns: calc(54px * var(--card-scale)) minmax(0, 1fr) auto;
   align-items: center;
   gap: calc(8px * var(--card-scale));
 }
@@ -623,9 +624,8 @@ function getGunSlotTitle(typeLabel, row, slot) {
   border-radius: 4px;
   border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
   background: var(--surface-subtle, #f8fafc);
-  font-size: calc(10.5px * var(--card-scale));
+  font-size: calc(10px * var(--card-scale));
   font-weight: 600;
-  font-family: var(--font-mono);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -694,9 +694,8 @@ function getGunSlotTitle(typeLabel, row, slot) {
 }
 
 .gun-spec {
-  font-size: calc(11px * var(--card-scale));
+  font-size: calc(10.5px * var(--card-scale));
   font-weight: 600;
-  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -717,7 +716,7 @@ function getGunSlotTitle(typeLabel, row, slot) {
 }
 
 .hours-inline-label {
-  font-size: calc(11px * var(--card-scale));
+  font-size: calc(10.5px * var(--card-scale));
   font-weight: 500;
   color: var(--text-muted, #6b7487);
   white-space: nowrap;
@@ -763,8 +762,7 @@ function getGunSlotTitle(typeLabel, row, slot) {
 }
 
 .hours-inline-clock {
-  font-size: calc(10.5px * var(--card-scale));
-  font-family: var(--font-mono);
+  font-size: calc(10px * var(--card-scale));
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   color: var(--text-secondary, #4b5565);
@@ -776,7 +774,7 @@ function getGunSlotTitle(typeLabel, row, slot) {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: calc(11px * var(--card-scale));
+  font-size: calc(10.5px * var(--card-scale));
   color: var(--text-secondary, #4b5565);
   min-width: 0;
 }
@@ -810,13 +808,13 @@ function getGunSlotTitle(typeLabel, row, slot) {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: calc(22px * var(--card-scale));
-  padding: 0 calc(8px * var(--card-scale));
+  height: calc(21px * var(--card-scale));
+  padding: 0 calc(7px * var(--card-scale));
   border-radius: var(--radius-tag, 6px);
   border: 1px solid rgba(15, 118, 110, 0.26);
   background: rgba(15, 118, 110, 0.06);
   color: var(--accent, #0f766e);
-  font-size: calc(10.5px * var(--card-scale));
+  font-size: calc(10px * var(--card-scale));
   font-weight: 600;
   white-space: nowrap;
   flex-shrink: 0;
@@ -1009,15 +1007,15 @@ function getGunSlotTitle(typeLabel, row, slot) {
   position: absolute;
   right: 2px;
   bottom: 2px;
-  width: 15px;
-  height: 15px;
+  width: 16px;
+  height: 16px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   color: #94a3b8;
   cursor: nwse-resize;
   border-radius: 4px;
-  opacity: 0.65;
+  opacity: 0.72;
   transition:
     opacity 0.15s var(--ease-out, ease),
     color 0.15s var(--ease-out, ease),

@@ -140,7 +140,7 @@ export const PERIOD_CHARGING_DEMAND_VEHICLES = {
 
 const RADAR_PERIOD_COLORS = {
   early_morning: '#6366f1',
-  morning: '#0f766e',
+  morning: '#2563eb',
   afternoon: '#d97706',
   night: '#e11d48',
 }
@@ -1116,7 +1116,7 @@ export function buildSearchSuggestions(
       kind: 'grid',
       iconKey: 'grid',
       badgeLabel: '网格',
-      badgeColor: '#0f766e',
+      badgeColor: '#2563eb',
       title: `网格 ${gridSummary.gridId}`,
       subtitle: parts.length ? parts.join(' · ') : '点击定位到网格中心',
       lng: gridSummary.centerLng,

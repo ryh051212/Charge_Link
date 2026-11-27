@@ -144,10 +144,7 @@ function getTimeNodeLabel(option) {
         :href="props.routeHash"
         @click.prevent="emit('select-tab', 'demand')"
       >
-        <!-- 主品牌名称 -->
-        <span class="brand-name">ChargeLink</span>
-        
-        
+        <span class="brand-name"><i class="brand-dot" aria-hidden="true"></i>ChargeLink</span>
       </a>
 
       <!-- 视觉分隔竖线：纯粹用于装饰分隔品牌区与导航页签，aria-hidden="true" 让读屏软件跳过 -->
@@ -461,11 +458,23 @@ function getTimeNodeLabel(option) {
 
 /* ChargeLink 品牌标题文字：克制 600 字重，靠紧字距体现精度 */
 .brand-name {
-  font-size: 16px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 15.5px;
   font-weight: 600;
   line-height: 1.2;
   letter-spacing: -0.02em;
   color: var(--text-primary, #111827);
+}
+
+.brand-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent, #2563eb);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+  flex-shrink: 0;
 }
 
 /* 品牌与模块导航之间的竖直分割线 */
@@ -644,8 +653,8 @@ function getTimeNodeLabel(option) {
 .time-track-tick.is-active {
   width: 8px;
   height: 8px;
-  border-color: var(--accent, #0f766e);
-  box-shadow: 0 0 0 2px rgba(15, 118, 110, 0.16);
+  border-color: var(--accent, #2563eb);
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.18);
 }
 
 .time-range-input {
@@ -734,7 +743,6 @@ function getTimeNodeLabel(option) {
 
 .time-slider-control.is-monitoring .time-node-btn.is-active {
   padding: 0 4px;
-  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }
 

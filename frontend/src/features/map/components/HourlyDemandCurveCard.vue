@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useResizableCard } from '../../service/composables/useResizableCard.js'
 import {
   getDistrictHourlyDemandCurve,
   getGridHourlyDemandCurve,
@@ -7,10 +8,10 @@ import {
   hourToTimePeriod,
 } from '../models/gridDemand.js'
 
-// 地图下方「24 小时需求曲线」面板：
-// 1. 复现 S04 2026 情景 24 小时五大功能区叠加分布 + 总需求折线（支持随选中六边形实时切换为格内曲线，也可一键切回全区对照）；
-// 2. 自动高亮与联动顶部导航栏的「工作日 / 周末」与四时段区段（凌晨 00–06 / 上午 06–12 / 下午 12–18 / 夜间 18–24）；
-// 3. 支持鼠标悬停细读任意整点分项、点击或拖动时刻游标同步切换全局时段，以及平滑播放四时段变化（卸载时清理定时器与观察器）。
+// Atlas × Felt 风格「需求分析」底部双形态 24 小时悬浮时间轴与曲线面板：
+// 1. 默认收起为 52px 居中悬浮时间轴胶囊（播放 + 工作日/周末 + 24h 需求微柱 + 读数 + 展开按钮），释放全屏地图视野；
+// 2. 点击「24h 需求」或右侧网格抽屉「展开完整分析 ↗」升起 238px 悬浮分析面板（自动避让左悬浮岛、右网格抽屉与右下角图例）；
+// 3. 完整保留 S04 五类功能区平滑堆叠面积、总需求折线、格内/全区口径切换、游标拖拽、键盘步进与轮播，并在卸载时清理定时器与观察器。
 
 const props = defineProps({
   dayType: {
@@ -29,12 +30,44 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  hasRightDrawer: {
+    type: Boolean,
+    default: false,
+  },
 })
 
-const emit = defineEmits(['change-time-period'])
+const emit = defineEmits(['change-time-period', 'change-day-type'])
 
-// chartScope：当前统计口径（'grid' 当前选中六边形 / 'district' 全区）；点击地图新六边形时自动切至格内实时联动
+const cardRef = ref(null)
+const stageRef = ref(null)
+const svgRef = ref(null)
+const stageWidth = ref(680)
+const stageHeight = ref(116)
+
+const expanded = ref(false)
 const chartScope = ref(props.selectedGrid ? 'grid' : 'district')
+const selectedHour = ref(getTimePeriodHourRange(props.timePeriod).defaultHour)
+const hoveredHour = ref(null)
+const hoveredCategoryId = ref('')
+const dragging = ref(false)
+const playing = ref(false)
+
+let playTimer = null
+let resizeObserver = null
+
+const {
+  isResizing,
+  resizableStyle,
+  startResize,
+  resetSize,
+} = useResizableCard({
+  cardRef,
+  baseWidth: 760,
+  baseHeight: 238,
+  minHeight: 196,
+  maxHeight: 360,
+  invertY: true,
+})
 
 watch(
   () => props.selectedGrid?.gridId || '',
@@ -46,29 +79,6 @@ watch(
 const hasGridCurveData = computed(() => Boolean(props.selectedGrid && props.gridDetail?.poisLoaded))
 const isGridMode = computed(() => chartScope.value === 'grid' && hasGridCurveData.value)
 
-// 【DOM 引用与局部状态】
-// stageRef：图表外层舞台容器（ResizeObserver 监听它来保持 SVG 1:1 像素比例）
-const stageRef = ref(null)
-// svgRef：SVG 画布本身（用于把鼠标 clientX 换算成 0~23 小时）
-const svgRef = ref(null)
-// stageWidth / stageHeight：当前绘图区真实像素尺寸
-const stageWidth = ref(720)
-const stageHeight = ref(104)
-// selectedHour：当前锁定的整点时刻（0~23），初始取顶栏时段的默认代表时刻
-const selectedHour = ref(getTimePeriodHourRange(props.timePeriod).defaultHour)
-// hoveredHour：鼠标悬停预览的小时（null 时读 selectedHour）
-const hoveredHour = ref(null)
-// hoveredCategoryId：鼠标移入图例某类时高亮对应堆叠面积，其余类淡化
-const hoveredCategoryId = ref('')
-// dragging / playing：是否正在拖动时间游标 / 是否正在自动轮播
-const dragging = ref(false)
-const playing = ref(false)
-
-// playTimer：24 小时轮播定时器句柄；resizeObserver：舞台尺寸监听器（卸载时必须清理）
-let playTimer = null
-let resizeObserver = null
-
-// 【① 接收顶栏时段变化】当顶栏点击四时段节点或点「重置」改变 timePeriod，且当前游标不在该时段区间内时，跳到该时段代表时刻
 watch(
   () => props.timePeriod,
   nextPeriod => {
@@ -78,31 +88,39 @@ watch(
   },
 )
 
-// 【② 获取 24 小时模型数据】选中六边形且处于格内口径时按该格 POI 占比实时拆分（单位：辆/时），否则展示全区（百辆/时）
 const curveData = computed(() => (
   isGridMode.value
     ? getGridHourlyDemandCurve(props.gridDetail, props.dayType)
     : getDistrictHourlyDemandCurve(props.dayType)
 ))
 
-// 【③ 当前读数时刻】优先展示悬停预览时刻，未悬停时展示锁定时刻
 const activeHour = computed(() => (
   hoveredHour.value != null ? hoveredHour.value : selectedHour.value
 ))
 
-// activeHourData：取出当前读数时刻对应的总需求与 5 类分项数据对象
 const activeHourData = computed(() => (
   curveData.value.hours[activeHour.value] || curveData.value.hours[0]
 ))
 
-// 按真实像素 1:1 绘制 viewBox，避免宽窄视口下圆形游标点与刻度文字发生横向拉伸变形
-const PAD_LEFT = 30
+// 底部悬浮时间轴 24h 微柱归一化高度
+const dockBars = computed(() => {
+  const hours = curveData.value.hours || []
+  const maxVal = Math.max(0.01, ...hours.map(h => h.totalHundreds || 0))
+  const peakHour = curveData.value.peakHour?.hour
+  return hours.map(h => ({
+    ...h,
+    heightPct: Math.max(14, Math.round(((h.totalHundreds || 0) / maxVal) * 100)),
+    isPeak: h.hour === peakHour,
+  }))
+})
+
+const PAD_LEFT = 32
 const PAD_RIGHT = 12
-const PAD_TOP = 16
+const PAD_TOP = 18
 const PAD_BOTTOM = 18
 
-const plotWidth = computed(() => Math.max(120, stageWidth.value - PAD_LEFT - PAD_RIGHT))
-const plotHeight = computed(() => Math.max(44, stageHeight.value - PAD_TOP - PAD_BOTTOM))
+const plotWidth = computed(() => Math.max(160, stageWidth.value - PAD_LEFT - PAD_RIGHT))
+const plotHeight = computed(() => Math.max(52, stageHeight.value - PAD_TOP - PAD_BOTTOM))
 
 function xAtHour(hour) {
   return PAD_LEFT + (hour / 23) * plotWidth.value
@@ -113,7 +131,6 @@ function yAtHundreds(val) {
   return PAD_TOP + (1 - clamped / curveData.value.yMaxHundreds) * plotHeight.value
 }
 
-// Catmull-Rom 转平滑三次贝塞尔路径，并将控制点纵向夹在绘图基线范围内防过冲穿底
 function buildSmoothLinePath(points, minY, maxY) {
   if (!points.length) return ''
   if (points.length === 1) return `M ${points[0].x.toFixed(1)},${points[0].y.toFixed(1)}`
@@ -160,13 +177,11 @@ const xTicks = computed(() => [
   { hour: 23, label: '23:00', anchor: 'end', x: xAtHour(23) },
 ])
 
-// 四时段分界虚线（06:00 / 12:00 / 18:00）
 const periodDividers = computed(() => [6, 12, 18].map(hour => ({
   hour,
   x: xAtHour(hour),
 })))
 
-// 当前激活时段的浅青绿高亮区带
 const activePeriodBand = computed(() => {
   const { startHour, endHour } = getTimePeriodHourRange(props.timePeriod)
   const xStart = startHour === 0 ? PAD_LEFT : xAtHour(startHour - 0.5)
@@ -177,7 +192,6 @@ const activePeriodBand = computed(() => {
   }
 })
 
-// 五类功能区平滑堆叠面积路径
 const stackedAreaPaths = computed(() => {
   const hours = curveData.value.hours
   const minY = PAD_TOP
@@ -213,13 +227,11 @@ const cursorGeometry = computed(() => {
   const item = activeHourData.value
   const x = xAtHour(hour)
   const y = yAtHundreds(item?.totalHundreds ?? 0)
-  // 防止时间气泡越出左右边界
   const pillWidth = 42
   const pillX = Math.max(PAD_LEFT, Math.min(PAD_LEFT + plotWidth.value - pillWidth, x - pillWidth / 2))
   return { x, y, pillX, pillWidth }
 })
 
-// 全天峰值标注几何位置（按真实像素边界避让当前时间游标气泡，防止窄宽桌面下两枚顶部胶囊重叠）
 const peakGeometry = computed(() => {
   const peak = curveData.value.peakHour
   if (!peak) return null
@@ -268,31 +280,6 @@ const SHORT_LEGEND_LABELS = {
   public_service: '公服',
 }
 
-const ULTRA_SHORT_LEGEND_LABELS = {
-  residential: '居',
-  work: '工',
-  commercial: '购',
-  leisure: '休',
-  public_service: '公',
-}
-
-const activeBreakdownInline = computed(() => {
-  const item = activeHourData.value
-  if (!item) return ''
-  return item.layers
-    .map(layer => `${SHORT_LEGEND_LABELS[layer.categoryId] || layer.categoryLabel} ${layer.valueHundreds.toFixed(2)}`)
-    .join(' · ')
-})
-
-const activeBreakdownCompact = computed(() => {
-  const item = activeHourData.value
-  if (!item) return ''
-  return item.layers
-    .map(layer => `${ULTRA_SHORT_LEGEND_LABELS[layer.categoryId] || layer.categoryLabel.slice(0, 1)} ${layer.valueHundreds.toFixed(2)}`)
-    .join(' · ')
-})
-
-// 【交互 1：坐标换算】把鼠标指针横向像素位置反算成最接近的整点小时（0~23）
 function resolveHourFromPointerEvent(event) {
   const svgEl = svgRef.value
   if (!svgEl) return null
@@ -304,7 +291,6 @@ function resolveHourFromPointerEvent(event) {
   return Math.round(clamped * 23)
 }
 
-// 【交互 2：提交时刻并反向联动顶栏】更新 selectedHour；若跨入了新的四时段区间，通知 App.vue 切换全局 timePeriod
 function commitHourSelection(nextHour) {
   const safeHour = Math.max(0, Math.min(23, Math.round(nextHour)))
   selectedHour.value = safeHour
@@ -314,7 +300,6 @@ function commitHourSelection(nextHour) {
   }
 }
 
-// 【交互 3：停止轮播】重置 playing 状态并清除 setInterval 定时器
 function stopPlayback() {
   playing.value = false
   if (playTimer != null) {
@@ -323,7 +308,6 @@ function stopPlayback() {
   }
 }
 
-// 【交互 4：鼠标/指针拖动曲线游标】按下停播并锁定指针 → 移动实时预览并拖动更新 → 松开释放指针捕获
 function handlePointerDown(event) {
   stopPlayback()
   dragging.value = true
@@ -357,17 +341,14 @@ function handlePointerLeave() {
   }
 }
 
-// 【交互 5：键盘左右方向键微调时刻】支持无障碍按小时步进并联动全局时段
 function handleKeyDown(event) {
   if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
   event.preventDefault()
   stopPlayback()
   const delta = event.key === 'ArrowRight' ? 1 : -1
-  const next = (selectedHour.value + delta + 24) % 24
-  commitHourSelection(next)
+  commitHourSelection((selectedHour.value + delta + 24) % 24)
 }
 
-// 【交互 6：24 小时轮播开关】每 550ms 前进 1 小时并同步联动地图/雷达图/左侧栏
 function togglePlay() {
   if (playing.value) {
     stopPlayback()
@@ -375,49 +356,160 @@ function togglePlay() {
   }
   playing.value = true
   playTimer = window.setInterval(() => {
-    const nextHour = (selectedHour.value + 1) % 24
-    commitHourSelection(nextHour)
-  }, 550)
+    commitHourSelection((selectedHour.value + 1) % 24)
+  }, 650)
 }
 
-// syncStageSize：把 DOM 容器实际宽高同步给 SVG viewBox，避免图标或字体变形
 function syncStageSize() {
   const el = stageRef.value
   if (!el) return
-  if (el.clientWidth > 0) stageWidth.value = el.clientWidth
-  if (el.clientHeight > 0) stageHeight.value = el.clientHeight
+  const rect = el.getBoundingClientRect()
+  if (rect.width > 120 && rect.height > 48) {
+    stageWidth.value = Math.round(rect.width)
+    stageHeight.value = Math.round(rect.height)
+  }
 }
 
-// 【生命周期 1：挂载】初始量测宽高并挂 ResizeObserver
-onMounted(() => {
-  syncStageSize()
-  if (typeof ResizeObserver !== 'undefined' && stageRef.value) {
-    resizeObserver = new ResizeObserver(syncStageSize)
-    resizeObserver.observe(stageRef.value)
+watch(expanded, isExp => {
+  if (isExp) {
+    requestAnimationFrame(() => {
+      syncStageSize()
+      if (stageRef.value && resizeObserver) {
+        resizeObserver.disconnect()
+        resizeObserver.observe(stageRef.value)
+      }
+    })
   }
 })
 
-// 【生命周期 2：卸载清理】停掉轮播定时器并断开 ResizeObserver
+// 暴露给右侧网格抽屉「展开完整分析 ↗」
+function openExpandedGridView() {
+  if (props.selectedGrid) {
+    chartScope.value = 'grid'
+  }
+  expanded.value = true
+}
+
+defineExpose({
+  openExpandedGridView,
+})
+
+onMounted(() => {
+  if (typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver(syncStageSize)
+    if (stageRef.value) resizeObserver.observe(stageRef.value)
+  }
+})
+
 onBeforeUnmount(() => {
   stopPlayback()
-  if (resizeObserver) {
-    resizeObserver.disconnect()
-    resizeObserver = null
-  }
+  resizeObserver?.disconnect()
+  resizeObserver = null
 })
 </script>
 
 <template>
-  <section class="hourly-curve-card" aria-label="24小时需求变化曲线">
+  <!-- 形态 A（默认）：Atlas 居中悬浮时间轴胶囊（高 52px，不压迫地图画布） -->
+  <section
+    v-if="!expanded"
+    class="floating-time-dock"
+    aria-label="24 小时充电需求悬浮时间轴"
+  >
+    <button
+      type="button"
+      class="dock-play-btn"
+      :class="{ 'is-playing': playing }"
+      :title="playing ? '暂停 24 小时需求轮播' : '播放 24 小时需求演进'"
+      :aria-label="playing ? '暂停轮播' : '开始播放'"
+      @click="togglePlay"
+    >
+      <svg v-if="playing" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+        <path d="M4 2.5v7M8 2.5v7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+      </svg>
+      <svg v-else viewBox="0 0 12 12" fill="none" aria-hidden="true">
+        <path d="M3.5 2.2 9.8 6l-6.3 3.8V2.2Z" fill="currentColor" />
+      </svg>
+    </button>
+
+    <div class="dock-day-switch" role="group" aria-label="日型切换">
+      <button
+        type="button"
+        class="dock-day-btn"
+        :class="{ 'is-active': props.dayType === 'weekday' }"
+        @click="emit('change-day-type', 'weekday')"
+      >
+        工作日
+      </button>
+      <button
+        type="button"
+        class="dock-day-btn"
+        :class="{ 'is-active': props.dayType === 'weekend' }"
+        @click="emit('change-day-type', 'weekend')"
+      >
+        周末
+      </button>
+    </div>
+
+    <div class="dock-mini-bars" role="group" aria-label="24 小时需求快速滑轨">
+      <button
+        v-for="item in dockBars"
+        :key="`dock-${item.hour}`"
+        type="button"
+        class="dock-bar-btn"
+        :class="{ 'is-active': item.hour === activeHour, 'is-peak': item.isPeak }"
+        :title="`${item.label} · ${item.totalHundreds.toFixed(2)} ${curveData.unitLabel}`"
+        @click="commitHourSelection(item.hour)"
+      >
+        <span class="dock-bar-fill" :style="{ height: `${item.heightPct}%` }"></span>
+      </button>
+    </div>
+
+    <div class="dock-readout">
+      <strong class="dock-clock">{{ activeHourData?.label || '09:00' }}</strong>
+      <span class="dock-val">
+        {{ activeHourData?.totalHundreds?.toFixed(2) ?? '—' }}
+        <small>{{ curveData.unitLabel }}</small>
+      </span>
+    </div>
+
+    <button
+      type="button"
+      class="dock-expand-btn"
+      @click="expanded = true"
+    >
+      <span>24h 需求</span>
+      <svg viewBox="0 0 12 12" fill="none" aria-hidden="true">
+        <path d="M2.5 7.5 6 4l3.5 3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+    </button>
+  </section>
+
+  <!-- 形态 B（展开）：Atlas 悬浮 24 小时五类功能区堆叠需求分析面板 -->
+  <section
+    v-else
+    ref="cardRef"
+    class="demand-curve-card"
+    :class="{ 'is-resizing': isResizing, 'has-right-drawer': props.hasRightDrawer }"
+    :style="resizableStyle"
+    aria-label="24 小时需求变化曲线面板"
+  >
+    <div
+      class="top-resize-strip"
+      role="separator"
+      aria-orientation="horizontal"
+      aria-label="拖动调整 24 小时需求曲线高度，双击恢复默认"
+      title="拖动调整面板高度（双击恢复默认）"
+      @pointerdown="startResize"
+      @dblclick="resetSize"
+    >
+      <span class="top-resize-pill"></span>
+    </div>
+
     <header class="curve-head">
       <div class="curve-head-left">
         <h3 class="curve-title">24 小时需求曲线</h3>
         <span class="scope-badge" :class="{ 'is-grid': isGridMode }">
           {{ isGridMode ? props.selectedGrid.gridId : '全区' }}
-        </span>
-        <span class="soft-pill">{{ curveData.dayTypeLabel }}</span>
-        <span class="cursor-pill" :title="`${activeHourData.periodLabel} · ${activeBreakdownInline}`">
-          {{ activeHourData.label }} · {{ activeHourData.totalHundreds.toFixed(2) }}<span class="cursor-pill-unit"> {{ curveData.unitLabel }}</span>
         </span>
         <div
           v-if="hasGridCurveData"
@@ -446,6 +538,9 @@ onBeforeUnmount(() => {
             全区
           </button>
         </div>
+        <span class="cursor-pill">
+          {{ activeHourData.label }} · {{ activeHourData.totalHundreds.toFixed(2) }} {{ curveData.unitLabel }}
+        </span>
       </div>
 
       <div class="curve-head-right">
@@ -459,13 +554,7 @@ onBeforeUnmount(() => {
             @mouseleave="hoveredCategoryId = ''"
           >
             <i class="legend-dot" :style="{ backgroundColor: cat.color }" aria-hidden="true"></i>
-            <span class="legend-text-full">{{ cat.label }}</span>
-            <span class="legend-text-short">{{ ULTRA_SHORT_LEGEND_LABELS[cat.id] || cat.label }}</span>
-          </span>
-          <span class="legend-item legend-total">
-            <i class="legend-line" aria-hidden="true"></i>
-            <span class="legend-text-full">总需求</span>
-            <span class="legend-text-short">总计</span>
+            <span>{{ SHORT_LEGEND_LABELS[cat.id] || cat.label }}</span>
           </span>
         </div>
 
@@ -473,12 +562,28 @@ onBeforeUnmount(() => {
           type="button"
           class="play-btn"
           :class="{ 'is-playing': playing }"
-          :title="playing ? '暂停 24 小时轮播' : '按小时播放需求变化'"
-          :aria-label="playing ? '暂停轮播' : '播放 24 小时需求曲线'"
           @click="togglePlay"
         >
-          <span class="play-glyph" aria-hidden="true">{{ playing ? '⏸' : '▶' }}</span>
-          <span>{{ playing ? '暂停' : '轮播' }}</span>
+          <svg v-if="playing" class="ctrl-sym" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <path d="M4 2.5v7M8 2.5v7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          </svg>
+          <svg v-else class="ctrl-sym" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <path d="M3.4 2.2 9.5 6l-6.1 3.8V2.2Z" fill="currentColor" />
+          </svg>
+          <span>{{ playing ? '暂停' : '播放' }}</span>
+        </button>
+
+        <button
+          type="button"
+          class="collapse-dock-btn"
+          title="收起为底部悬浮时间轴"
+          aria-label="收起 24 小时需求曲线"
+          @click="expanded = false"
+        >
+          <span>收起</span>
+          <svg viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
         </button>
       </div>
     </header>
@@ -490,11 +595,10 @@ onBeforeUnmount(() => {
         :viewBox="`0 0 ${stageWidth} ${stageHeight}`"
         role="slider"
         tabindex="0"
-        aria-label="拖动或点击选择一天中的小时并联动全页时段"
+        aria-label="拖动或点击选择小时并联动全页时段"
         :aria-valuemin="0"
         :aria-valuemax="23"
         :aria-valuenow="selectedHour"
-        :aria-valuetext="`${activeHourData.label}，${activeHourData.totalHundreds.toFixed(2)} ${curveData.unitLabel}`"
         @pointerdown="handlePointerDown"
         @pointermove="handlePointerMove"
         @pointerup="handlePointerUp"
@@ -502,7 +606,6 @@ onBeforeUnmount(() => {
         @pointerleave="handlePointerLeave"
         @keydown="handleKeyDown"
       >
-        <!-- 当前选中时段背景高亮区带 -->
         <rect
           :x="activePeriodBand.x"
           :y="PAD_TOP"
@@ -518,7 +621,6 @@ onBeforeUnmount(() => {
           class="period-band-cap"
         />
 
-        <!-- 水平网格线与左侧 Y 轴刻度 -->
         <g v-for="grid in yGridLines" :key="`yg-${grid.tick}`">
           <line
             :x1="PAD_LEFT"
@@ -538,7 +640,6 @@ onBeforeUnmount(() => {
           </text>
         </g>
 
-        <!-- 四时段分隔细虚线（06:00 / 12:00 / 18:00） -->
         <line
           v-for="div in periodDividers"
           :key="`div-${div.hour}`"
@@ -549,7 +650,6 @@ onBeforeUnmount(() => {
           class="period-divider-line"
         />
 
-        <!-- 五类功能区纵向柔和渐变定义 -->
         <defs>
           <linearGradient
             v-for="cat in curveData.categories"
@@ -560,12 +660,11 @@ onBeforeUnmount(() => {
             x2="0"
             y2="1"
           >
-            <stop offset="0%" :stop-color="cat.color" stop-opacity="0.88" />
-            <stop offset="100%" :stop-color="cat.color" stop-opacity="0.34" />
+            <stop offset="0%" :stop-color="cat.color" stop-opacity="0.82" />
+            <stop offset="100%" :stop-color="cat.color" stop-opacity="0.28" />
           </linearGradient>
         </defs>
 
-        <!-- 五类功能区堆叠面积（渐变填充） -->
         <g class="stacked-areas">
           <path
             v-for="area in stackedAreaPaths"
@@ -580,13 +679,11 @@ onBeforeUnmount(() => {
           />
         </g>
 
-        <!-- 顶层总需求曲线 -->
         <path :d="totalLinePath" class="total-demand-line" />
 
-        <!-- 全天峰值醒目圆点与浮动气泡（当游标逼近时自动隐藏文字气泡防碰撞） -->
         <g v-if="peakGeometry" class="peak-marker-layer">
-          <circle :cx="peakGeometry.x" :cy="peakGeometry.y" r="6" class="peak-halo-dot" />
-          <circle :cx="peakGeometry.x" :cy="peakGeometry.y" r="3.4" class="peak-core-dot" />
+          <circle :cx="peakGeometry.x" :cy="peakGeometry.y" r="5.5" class="peak-halo-dot" />
+          <circle :cx="peakGeometry.x" :cy="peakGeometry.y" r="3.2" class="peak-core-dot" />
           <template v-if="peakGeometry.showPill">
             <rect
               :x="peakGeometry.pillX"
@@ -607,7 +704,6 @@ onBeforeUnmount(() => {
           </template>
         </g>
 
-        <!-- 可拖动/悬停时间游标线、顶时刻胶囊与总需求高亮点 -->
         <g class="scrubber-layer">
           <line
             :x1="cursorGeometry.x"
@@ -632,21 +728,10 @@ onBeforeUnmount(() => {
           >
             {{ activeHourData.label }}
           </text>
-          <circle
-            :cx="cursorGeometry.x"
-            :cy="cursorGeometry.y"
-            r="3.5"
-            class="scrubber-curve-dot"
-          />
-          <circle
-            :cx="cursorGeometry.x"
-            :cy="PAD_TOP + plotHeight"
-            r="3.5"
-            class="scrubber-handle-dot"
-          />
+          <circle :cx="cursorGeometry.x" :cy="cursorGeometry.y" r="3.5" class="scrubber-curve-dot" />
+          <circle :cx="cursorGeometry.x" :cy="PAD_TOP + plotHeight" r="3.5" class="scrubber-handle-dot" />
         </g>
 
-        <!-- X 轴关键时间刻度 -->
         <text
           v-for="tick in xTicks"
           :key="`xt-${tick.hour}`"
@@ -661,38 +746,242 @@ onBeforeUnmount(() => {
     </div>
 
     <footer class="curve-foot">
-      <div class="curve-breakdown-text">
-        <div class="breakdown-full micro-pill-row">
-          <span
-            v-for="layer in activeHourData.layers"
-            :key="`mp-${layer.categoryId}`"
-            class="micro-pill"
-          >
-            <i class="micro-dot" :style="{ backgroundColor: layer.color }" aria-hidden="true"></i>
-            <span>{{ SHORT_LEGEND_LABELS[layer.categoryId] || layer.categoryLabel }} {{ layer.valueHundreds.toFixed(2) }}</span>
-          </span>
-        </div>
-        <span class="breakdown-compact">{{ activeHourData.periodLabel }} · {{ activeBreakdownCompact }}（{{ curveData.unitLabel }}）</span>
+      <div class="micro-pill-row">
+        <span
+          v-for="layer in activeHourData.layers"
+          :key="`mp-${layer.categoryId}`"
+          class="micro-pill"
+        >
+          <i class="micro-dot" :style="{ backgroundColor: layer.color }" aria-hidden="true"></i>
+          <span>{{ SHORT_LEGEND_LABELS[layer.categoryId] || layer.categoryLabel }} {{ layer.valueHundreds.toFixed(2) }}</span>
+        </span>
       </div>
       <span class="curve-peak-note">
-        <span class="peak-prefix">全天</span>峰值 {{ curveData.peakHour.label }} · {{ curveData.peakHour.totalHundreds.toFixed(2) }} {{ curveData.unitLabel }}
+        峰值 {{ curveData.peakHour.label }} · {{ curveData.peakHour.totalHundreds.toFixed(2) }} {{ curveData.unitLabel }}
       </span>
     </footer>
   </section>
 </template>
 
 <style scoped>
-.hourly-curve-card {
-  height: 100%;
-  min-height: 0;
-  padding: 10px 14px 8px;
-  background: #ffffff;
-  border: 1px solid rgba(15, 23, 42, 0.08);
+/* ===== 形态 A：底部悬浮时间轴胶囊 ===== */
+.floating-time-dock {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 22;
+  height: 52px;
+  max-width: min(720px, calc(100% - 420px));
+  min-width: 480px;
+  padding: 6px 10px;
   border-radius: 14px;
-  box-shadow: 0 4px 18px -4px rgba(15, 23, 42, 0.07), 0 1px 3px rgba(15, 23, 42, 0.04);
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 10px 28px rgba(15, 23, 42, 0.11);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.dock-play-btn {
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  border: none;
+  border-radius: 9px;
+  background: #2563eb;
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+
+.dock-play-btn:hover {
+  background: #1d4ed8;
+}
+
+.dock-play-btn.is-playing {
+  background: #d97706;
+}
+
+.dock-play-btn svg {
+  width: 12px;
+  height: 12px;
+}
+
+.dock-day-switch {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 8px;
+  background: #f1f5f9;
+  flex-shrink: 0;
+}
+
+.dock-day-btn {
+  height: 24px;
+  padding: 0 7px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-secondary, #4b5565);
+  cursor: pointer;
+}
+
+.dock-day-btn.is-active {
+  background: #ffffff;
+  color: var(--text-primary, #111827);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.dock-mini-bars {
+  flex: 1;
+  min-width: 150px;
+  height: 30px;
+  display: grid;
+  grid-template-columns: repeat(24, minmax(0, 1fr));
+  gap: 2px;
+  align-items: end;
+}
+
+.dock-bar-btn {
+  height: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  display: flex;
+  align-items: flex-end;
+  cursor: pointer;
+}
+
+.dock-bar-fill {
+  width: 100%;
+  border-radius: 2px 2px 1px 1px;
+  background: #cbd5e1;
+  transition: background-color 0.12s ease, height 0.2s ease;
+}
+
+.dock-bar-btn:hover .dock-bar-fill {
+  background: #60a5fa;
+}
+
+.dock-bar-btn.is-peak .dock-bar-fill {
+  background: #93c5fd;
+}
+
+.dock-bar-btn.is-active .dock-bar-fill {
+  background: #2563eb;
+}
+
+.dock-readout {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.dock-clock {
+  font-weight: 700;
+  color: var(--text-primary, #111827);
+}
+
+.dock-val {
+  font-weight: 600;
+  color: #2563eb;
+}
+
+.dock-val small {
+  margin-left: 2px;
+  font-size: 9.5px;
+  font-weight: 500;
+  color: var(--text-muted, #6b7487);
+}
+
+.dock-expand-btn {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(37, 99, 235, 0.22);
+  background: #eff6ff;
+  color: #2563eb;
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.dock-expand-btn:hover {
+  background: #dbeafe;
+}
+
+.dock-expand-btn svg {
+  width: 11px;
+  height: 11px;
+}
+
+/* ===== 形态 B：展开的 24 小时需求曲线悬浮面板（严格避让左右面板与右下角图例） ===== */
+.demand-curve-card {
+  position: absolute;
+  left: 344px;
+  right: 204px;
+  bottom: 14px;
+  height: 238px;
+  z-index: 23;
+  border-radius: 14px;
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  background: rgba(255, 255, 255, 0.97);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06), 0 14px 36px rgba(15, 23, 42, 0.13);
+  padding: 6px 14px 9px;
   display: flex;
   flex-direction: column;
   gap: 5px;
+  overflow: hidden;
+  transition: right 0.16s ease;
+}
+
+.demand-curve-card.has-right-drawer {
+  right: 408px;
+}
+
+.demand-curve-card.is-resizing {
+  user-select: none;
+  border-color: rgba(37, 99, 235, 0.4);
+}
+
+.top-resize-strip {
+  height: 8px;
+  margin-top: -2px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: ns-resize;
+  flex-shrink: 0;
+}
+
+.top-resize-pill {
+  width: 34px;
+  height: 3px;
+  border-radius: 999px;
+  background: #cbd5e1;
+  transition: background-color 0.14s ease;
+}
+
+.top-resize-strip:hover .top-resize-pill {
+  background: #2563eb;
 }
 
 .curve-head {
@@ -701,178 +990,139 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 8px;
   min-width: 0;
+  flex-shrink: 0;
 }
 
-.curve-head-left {
+.curve-head-left,
+.curve-head-right {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   min-width: 0;
 }
 
 .curve-title {
   margin: 0;
-  font-size: 13.5px;
-  font-weight: 700;
-  color: #0f172a;
-  white-space: nowrap;
-}
-
-.soft-pill,
-.cursor-pill {
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-size: 10.5px;
+  font-size: 12.5px;
   font-weight: 600;
+  color: var(--text-primary, #111827);
   white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
-
-.soft-pill {
-  background: #f1f5f9;
-  color: #475569;
 }
 
 .scope-badge {
   padding: 1px 7px;
   border-radius: 999px;
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 700;
-  white-space: nowrap;
   background: #f1f5f9;
   color: #475569;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .scope-badge.is-grid {
-  background: #ecfdf5;
-  color: #0f766e;
+  background: #eff6ff;
+  color: #2563eb;
 }
 
 .scope-switch {
   display: inline-flex;
-  flex-shrink: 0;
   padding: 2px;
   border-radius: 7px;
   background: #f1f5f9;
+  flex-shrink: 0;
 }
 
 .scope-btn {
-  padding: 1px 6px;
+  height: 20px;
+  padding: 0 7px;
   border: none;
   border-radius: 5px;
   background: transparent;
   font-size: 10px;
-  font-weight: 600;
+  font-weight: 500;
   color: #64748b;
   cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 0.14s ease, color 0.14s ease;
 }
 
 .scope-btn.is-active {
   background: #ffffff;
-  color: #0f766e;
+  color: #2563eb;
+  font-weight: 600;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
 }
 
 .cursor-pill {
-  background: #f0fdfa;
-  color: #0f766e;
-  border: 1px solid rgba(15, 118, 110, 0.22);
-}
-
-.curve-head-right {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #eff6ff;
+  border: 1px solid rgba(37, 99, 235, 0.22);
+  color: #1d4ed8;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .curve-legend {
   display: inline-flex;
   align-items: center;
-  gap: 9px;
-  min-width: 0;
+  gap: 8px;
 }
 
 .legend-item {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 11px;
-  color: #475569;
+  font-size: 10px;
+  color: var(--text-secondary, #4b5565);
+  cursor: pointer;
   white-space: nowrap;
-  cursor: default;
-  transition: opacity 0.14s ease;
 }
 
 .legend-item.is-dimmed {
-  opacity: 0.4;
+  opacity: 0.38;
 }
 
 .legend-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
-  flex-shrink: 0;
 }
 
-.legend-text-short {
-  display: none;
-}
-
-.legend-line {
-  width: 11px;
-  height: 2px;
-  border-radius: 999px;
-  background: #0f172a;
-  flex-shrink: 0;
-}
-
-.legend-total {
-  font-weight: 600;
-  color: #0f172a;
-}
-
-.play-btn {
+.play-btn,
+.collapse-dock-btn {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  background: #ffffff;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-secondary, #4b5565);
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 24px;
-  padding: 0 9px;
-  border: 1px solid #cbd5e1;
-  border-radius: 7px;
-  background: #ffffff;
-  font-size: 11px;
-  font-weight: 600;
-  color: #334155;
-  cursor: pointer;
   white-space: nowrap;
-  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
-}
-
-.play-btn:hover {
-  background: #f8fafc;
-  border-color: #94a3b8;
+  cursor: pointer;
 }
 
 .play-btn.is-playing {
-  background: #f0fdfa;
-  border-color: #0f766e;
-  color: #0f766e;
+  background: #fffbeb;
+  border-color: rgba(217, 119, 6, 0.35);
+  color: #b45309;
 }
 
-.play-glyph {
-  font-size: 9.5px;
-  line-height: 1;
+.ctrl-sym,
+.collapse-dock-btn svg {
+  width: 11px;
+  height: 11px;
 }
 
 .curve-stage {
   flex: 1;
-  width: 100%;
-  min-height: 82px;
-  min-width: 0;
+  min-height: 92px;
+  position: relative;
 }
 
 .curve-svg {
@@ -880,28 +1130,20 @@ onBeforeUnmount(() => {
   height: 100%;
   display: block;
   cursor: ew-resize;
-  user-select: none;
-  touch-action: none;
   outline: none;
 }
 
-.curve-svg:focus-visible {
-  border-radius: 6px;
-  box-shadow: 0 0 0 2px rgba(15, 118, 110, 0.25);
-}
-
 .period-band-bg {
-  fill: rgba(15, 118, 110, 0.065);
+  fill: rgba(37, 99, 235, 0.07);
 }
 
 .period-band-cap {
-  stroke: #0f766e;
-  stroke-width: 1.8;
-  stroke-opacity: 0.7;
+  stroke: rgba(37, 99, 235, 0.45);
+  stroke-width: 2;
 }
 
 .y-grid-line {
-  stroke: #eef2f6;
+  stroke: #e2e8f0;
   stroke-width: 1;
 }
 
@@ -912,45 +1154,33 @@ onBeforeUnmount(() => {
 .period-divider-line {
   stroke: #cbd5e1;
   stroke-width: 1;
-  stroke-dasharray: 2.5 3;
+  stroke-dasharray: 3 3;
 }
 
 .axis-tick-text {
   font-size: 10px;
   fill: #64748b;
   font-variant-numeric: tabular-nums;
-  pointer-events: none;
 }
 
 .area-layer {
-  opacity: 0.92;
-  transition: opacity 0.14s ease;
+  transition: opacity 0.15s ease;
 }
 
 .area-layer.is-dimmed {
-  opacity: 0.25;
-}
-
-.area-layer.is-highlighted {
-  opacity: 1;
+  opacity: 0.22;
 }
 
 .total-demand-line {
   fill: none;
-  stroke: #0f172a;
-  stroke-width: 1.95;
+  stroke: #2563eb;
+  stroke-width: 2;
   stroke-linecap: round;
   stroke-linejoin: round;
-  pointer-events: none;
-}
-
-.peak-marker-layer {
-  pointer-events: none;
 }
 
 .peak-halo-dot {
-  fill: #f59e0b;
-  fill-opacity: 0.26;
+  fill: rgba(217, 119, 6, 0.22);
 }
 
 .peak-core-dot {
@@ -960,49 +1190,44 @@ onBeforeUnmount(() => {
 }
 
 .peak-badge-bg {
-  fill: #d97706;
+  fill: #fffbeb;
+  stroke: rgba(217, 119, 6, 0.35);
 }
 
 .peak-badge-text {
-  font-size: 9px;
-  font-weight: 700;
-  fill: #ffffff;
+  font-size: 9.5px;
+  font-weight: 600;
+  fill: #b45309;
   font-variant-numeric: tabular-nums;
 }
 
 .scrubber-line {
-  stroke: #0f766e;
-  stroke-width: 1.4;
-  pointer-events: none;
+  stroke: rgba(37, 99, 235, 0.55);
+  stroke-width: 1.3;
+  stroke-dasharray: 2 2;
 }
 
 .scrubber-time-pill {
-  fill: #f0fdfa;
-  stroke: #0f766e;
-  stroke-width: 0.8;
-  pointer-events: none;
+  fill: #2563eb;
 }
 
 .scrubber-time-text {
   font-size: 9.5px;
-  font-weight: 700;
-  fill: #0f766e;
+  font-weight: 600;
+  fill: #ffffff;
   font-variant-numeric: tabular-nums;
-  pointer-events: none;
 }
 
 .scrubber-curve-dot {
-  fill: #ffffff;
-  stroke: #0f172a;
-  stroke-width: 1.8;
-  pointer-events: none;
+  fill: #2563eb;
+  stroke: #ffffff;
+  stroke-width: 1.5;
 }
 
 .scrubber-handle-dot {
-  fill: #0f766e;
-  stroke: #ffffff;
-  stroke-width: 1.4;
-  pointer-events: none;
+  fill: #ffffff;
+  stroke: #2563eb;
+  stroke-width: 1.6;
 }
 
 .curve-foot {
@@ -1010,146 +1235,45 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 10.5px;
-  color: #64748b;
-  font-variant-numeric: tabular-nums;
-}
-
-.curve-breakdown-text,
-.curve-peak-note {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  padding-top: 5px;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
+  flex-shrink: 0;
 }
 
 .micro-pill-row {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .micro-pill {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 1px 7px;
-  border-radius: 999px;
+  padding: 1px 6px;
+  border-radius: 5px;
   background: #f8fafc;
-  border: 1px solid #e6edf5;
-  font-size: 10.5px;
-  font-weight: 600;
-  color: #334155;
+  border: 1px solid rgba(15, 23, 42, 0.06);
+  font-size: 10px;
+  color: var(--text-secondary, #4b5565);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .micro-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  flex-shrink: 0;
 }
 
 .curve-peak-note {
+  font-size: 10px;
+  font-weight: 600;
+  color: #2563eb;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   flex-shrink: 0;
-  padding: 1px 8px;
-  border-radius: 999px;
-  background: #fffbeb;
-  border: 1px solid #fde68a;
-  color: #b45309;
-  font-weight: 700;
-}
-
-.breakdown-compact {
-  display: none;
-}
-
-@media (max-width: 1120px) {
-  /* 窄屏桌面下隐藏标题栏冗余的日型与时刻胶囊，避免与「格内/全区」及图例重叠 */
-  .soft-pill,
-  .cursor-pill {
-    display: none;
-  }
-}
-
-@media (max-width: 1440px) {
-  .hourly-curve-card {
-    padding: 8px 11px 6px;
-  }
-
-  .curve-head {
-    gap: 5px;
-  }
-
-  .curve-head-left,
-  .curve-head-right {
-    gap: 5px;
-  }
-
-  .curve-title {
-    font-size: 12.5px;
-  }
-
-  .soft-pill,
-  .cursor-pill {
-    font-size: 10px;
-    padding: 1px 6px;
-  }
-
-  .cursor-pill-unit,
-  .peak-prefix,
-  .breakdown-full {
-    display: none;
-  }
-
-  .breakdown-compact {
-    display: inline;
-  }
-
-  .curve-legend {
-    gap: 4px;
-  }
-
-  .legend-item {
-    font-size: 10px;
-    gap: 2.5px;
-  }
-
-  .legend-text-full {
-    display: none;
-  }
-
-  .legend-text-short {
-    display: inline;
-  }
-
-  .play-btn {
-    height: 21px;
-    padding: 0 6px;
-    font-size: 10px;
-  }
-}
-
-@media (max-height: 860px) {
-  .hourly-curve-card {
-    padding: 8px 11px 6px;
-    gap: 3px;
-  }
-
-  .curve-title {
-    font-size: 12.5px;
-  }
-
-  .soft-pill,
-  .cursor-pill {
-    font-size: 10px;
-    padding: 1px 6px;
-  }
-
-  .curve-stage {
-    min-height: 78px;
-  }
-
-  .curve-foot {
-    font-size: 10px;
-  }
 }
 </style>

@@ -421,8 +421,8 @@ const maxPeriodTotal = computed(() => (
 }
 
 .radar-scope-badge.is-grid {
-  background: #ecfdf5;
-  color: #0f766e;
+  background: #eff6ff;
+  color: #2563eb;
 }
 
 .radar-scope-switch {
@@ -448,7 +448,7 @@ const maxPeriodTotal = computed(() => (
 
 .radar-scope-btn.is-active {
   background: #ffffff;
-  color: #0f766e;
+  color: #2563eb;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
 }
 
@@ -475,8 +475,8 @@ const maxPeriodTotal = computed(() => (
 }
 
 .radar-unit-pill {
-  background: #ecfdf5;
-  color: #0f766e;
+  background: #eff6ff;
+  color: #2563eb;
 }
 
 /* 适配左侧边栏宽度（304~376px）：放大左侧雷达主体，收紧右侧四时段快捷列 */
@@ -611,7 +611,7 @@ const maxPeriodTotal = computed(() => (
 
 .radar-legend-chip.is-active {
   background: #ffffff;
-  border-color: #0f766e;
+  border-color: #2563eb;
   color: #0f172a;
   font-weight: 600;
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
@@ -632,7 +632,7 @@ const maxPeriodTotal = computed(() => (
 }
 
 .radar-legend-chip.is-active .legend-chip-val {
-  color: #0f766e;
+  color: #2563eb;
 }
 
 .legend-dot {

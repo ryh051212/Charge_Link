@@ -15,8 +15,9 @@ export function useResizableCard({
   cardRef,
   baseWidth = 348,
   baseHeight = 190,
+  baseScale = 1,
   minWidth = 260,
-  maxWidth = 540,
+  maxWidth = 560,
   minHeight = 108,
   maxHeight = 460,
   allowWidthResize = false,
@@ -44,14 +45,15 @@ export function useResizableCard({
 
   const cardScale = computed(() => {
     if (customWidth.value == null && customHeight.value == null) {
-      return 1
+      return baseScale
     }
-    return computeCardResponsiveScale({
+    const deltaScale = computeCardResponsiveScale({
       width: customWidth.value ?? baselineSize.value.width,
       height: customHeight.value ?? baselineSize.value.height,
       baseWidth: baselineSize.value.width || baseWidth,
       baseHeight: baselineSize.value.height || baseHeight,
     })
+    return Number(clamp(baseScale * deltaScale, 0.78, 1.48).toFixed(3))
   })
 
   const resizableStyle = computed(() => {
@@ -118,6 +120,9 @@ export function useResizableCard({
   function resetSize() {
     customHeight.value = null
     customWidth.value = null
+    if (typeof onResizeWidth === 'function') {
+      onResizeWidth(null)
+    }
     requestAnimationFrame(captureBaselineIfDefault)
   }
 

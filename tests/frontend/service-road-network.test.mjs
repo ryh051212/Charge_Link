@@ -20,6 +20,7 @@ import { summarizeServiceStations } from '../../frontend/src/features/service/mo
 import {
   buildDistrictRoadCapabilitySummary,
   buildRoadScenarioKey,
+  buildStationVoronoiAnalysis,
   extractRoadFeatureScenarioView,
   extractStationVoronoiMetrics,
   indexPoisByVoronoiStation,
@@ -267,4 +268,38 @@ test('smooth Voronoi shared-arc builder, Marching Squares isochrone, and S07 dat
     }),
     false,
   )
+
+  // 6. 验证单站泰森多边形完整分析（面积、占比、功能区构成与代表地标，以及暂停站无服务区边界）
+  const analysis = buildStationVoronoiAnalysis({
+    voronoiPayload,
+    poisGeoJSON: poisGeo,
+    station: {
+      id: defaultSingleId,
+      name: '默认单站泰森样本站',
+      statusKey: 'available',
+      statusLabel: '公开可用（情景）',
+    },
+  })
+  assert.equal(analysis.scope, 'voronoi')
+  assert.ok(analysis.voronoiAreaKm2 > 0)
+  assert.ok(analysis.serviceAreaKm2 >= analysis.voronoiAreaKm2)
+  assert.ok(analysis.voronoiSharePct > 0)
+  assert.ok(analysis.poiTotalCount > 0)
+  assert.ok(analysis.functionalZones.length > 0)
+  assert.ok(analysis.samplePlaces.length > 0 && analysis.samplePlaces.length <= 5)
+
+  const noAreaAnalysis = buildStationVoronoiAnalysis({
+    voronoiPayload,
+    poisGeoJSON: poisGeo,
+    station: {
+      id: 'non-existent-paused-station',
+      name: '某暂停站点',
+      statusKey: 'unavailable',
+      statusLabel: '暂停 / 非公开',
+      statusReason: '暂停开放',
+    },
+  })
+  assert.equal(noAreaAnalysis.scope, 'none')
+  assert.equal(noAreaAnalysis.voronoiAreaKm2, null)
+  assert.equal(noAreaAnalysis.samplePlaces.length, 0)
 })

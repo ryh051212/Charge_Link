@@ -3,6 +3,8 @@
 // 2. 按日型 × 时段映射每条道路的高德 TTI 拥堵分级样式、行驶速度与致堵/绿波依据；
 // 3. 结合 /api/station-service-annotations，为 247 座充电站提供 10 分钟有向路网可达与服务能力标注。
 
+import { POI_CATEGORIES } from '../../map/models/poiLayers.js'
+
 export const ROAD_CONGESTION_STATUS = {
   smooth: {
     key: 'smooth',
@@ -42,11 +44,10 @@ export const ROAD_CONGESTION_STATUS = {
   },
 }
 
-// 服务分区子图层模式：不计排队时间、支持单站泰森多边形 / 全区泰森分区 / 可重叠影响范围切换
+// 服务分区子图层模式：不计排队时间、仅保留单站泰森与全区泰森切换
 export const SERVICE_VORONOI_MODES = [
   { key: 'single', label: '单站泰森' },
   { key: 'voronoi', label: '全区泰森' },
-  { key: 'overlap', label: '可重叠范围' },
 ]
 
 // 10 分钟可重叠覆盖深度图例（按同时可达可用站数分层，与光滑重叠面一致）
@@ -218,6 +219,168 @@ export function indexPoisByVoronoiStation(voronoiPayload, poisGeoJSON) {
   }
 
   return index
+}
+
+// 过滤并精炼单个 POI 名称作为泰森区内「代表区域/地标」展示（去除过长括号尾缀并优先挑选社区/商圈/公服地标）
+const LANDMARK_PRIORITY_PATTERN = /(小区|花园|家园|社区|广场|大厦|中心|医院|学校|小学|中学|学院|公园|商场|市场|万达|政府|局|站)/
+
+function normalizePlaceLabel(rawName) {
+  const safe = String(rawName || '').trim()
+  if (!safe) return ''
+  // 去掉括号里的门牌/分店冗余尾缀，保留核心地标名
+  const stripped = safe.replace(/\([^()]{1,20}\)$/, '').replace(/（[^（）]{1,20}）$/, '').trim()
+  const label = stripped.length >= 2 ? stripped : safe
+  return label.length > 12 ? `${label.slice(0, 12)}…` : label
+}
+
+// 计算单座充电站的 10 分钟泰森多边形完整信息分析：
+// 1. 泰森主区面积、占研究区比例、10 分钟总覆盖面积、平均/最远车程（均取真实 S07 字段，缺失保持 null）；
+// 2. 统计真实落入该泰森多边形内的五类功能区域（住宅/商业/办公/休闲/公服）数量与占比，并提取代表性地标区域名称。
+export function buildStationVoronoiAnalysis({
+  voronoiPayload,
+  poisGeoJSON,
+  station,
+} = {}) {
+  if (!station) return null
+  const sid = String(station.id || '')
+  if (!sid) return null
+
+  const totalBoundaryAreaKm2 = Number(voronoiPayload?.metadata?.totalBoundaryAreaKm2) || 90.08
+  const vorFeat = voronoiPayload?.voronoi?.features?.find(
+    f => String(f?.properties?.stationId) === sid,
+  ) || null
+  const areaFeat = voronoiPayload?.stationServiceAreas?.features?.find(
+    f => String(f?.properties?.stationId) === sid,
+  ) || null
+
+  const hasVoronoiRegion = Boolean(vorFeat?.geometry)
+  const hasServiceArea = Boolean(areaFeat?.geometry)
+
+  if (!hasVoronoiRegion && !hasServiceArea) {
+    return {
+      stationId: sid,
+      stationName: station.name || '未命名充电站',
+      statusKey: station.statusKey || 'review',
+      statusLabel: station.statusLabel || '待核查',
+      statusReason: station.statusReason || '暂未划定 10 分钟泰森服务区',
+      scope: 'none',
+      hasVoronoiRegion: false,
+      hasServiceArea: false,
+      voronoiAreaKm2: null,
+      voronoiSharePct: null,
+      serviceAreaKm2: null,
+      serviceCoveragePct: null,
+      avgTravelMin: null,
+      maxTravelMin: null,
+      poiTotalCount: 0,
+      dominantZoneLabel: null,
+      functionalZones: [],
+      samplePlaces: [],
+    }
+  }
+
+  const targetFeat = vorFeat || areaFeat
+  const scope = hasVoronoiRegion ? 'voronoi' : 'serviceArea'
+  const voronoiAreaKm2 = hasVoronoiRegion ? (vorFeat.properties?.areaKm2 ?? null) : null
+  const voronoiSharePct = voronoiAreaKm2 != null && totalBoundaryAreaKm2 > 0
+    ? Number(((voronoiAreaKm2 / totalBoundaryAreaKm2) * 100).toFixed(1))
+    : null
+  const serviceAreaKm2 = hasServiceArea ? (areaFeat.properties?.areaKm2 ?? null) : null
+  const serviceCoveragePct = hasServiceArea ? (areaFeat.properties?.coverageSharePct ?? null) : null
+  const avgTravelMin = hasVoronoiRegion
+    ? (vorFeat.properties?.avgTravelMin ?? null)
+    : (areaFeat.properties?.avgTravelMin ?? null)
+  const maxTravelMin = hasVoronoiRegion
+    ? (vorFeat.properties?.maxTravelMin ?? null)
+    : (areaFeat.properties?.maxTravelMin ?? null)
+
+  // 统计真实落入该泰森区（或回退 10 分钟服务面）的五类功能 POI 与代表地点
+  const countsByCategory = Object.fromEntries(POI_CATEGORIES.map(cat => [cat.id, 0]))
+  const placesByCategory = Object.fromEntries(POI_CATEGORIES.map(cat => [cat.id, []]))
+  const pois = Array.isArray(poisGeoJSON?.features) ? poisGeoJSON.features : []
+  const bbox = computeGeometryBBox(targetFeat.geometry)
+
+  let poiTotalCount = 0
+  for (let i = 0; i < pois.length; i += 1) {
+    const poi = pois[i]
+    const coords = poi?.geometry?.coordinates
+    if (!Array.isArray(coords) || coords.length < 2) continue
+    if (!pointInGeoJSONGeometry(coords[0], coords[1], targetFeat.geometry, bbox)) continue
+    poiTotalCount += 1
+    const catId = typeof poi?.properties?.category === 'string' ? poi.properties.category : ''
+    if (Object.hasOwn(countsByCategory, catId)) {
+      countsByCategory[catId] += 1
+      const name = String(poi?.properties?.name || '').trim()
+      if (name) placesByCategory[catId].push(name)
+    }
+  }
+
+  const functionalZones = POI_CATEGORIES
+    .map(cat => {
+      const count = countsByCategory[cat.id] ?? 0
+      const sharePct = poiTotalCount > 0 ? Number(((count / poiTotalCount) * 100).toFixed(1)) : 0
+      return {
+        id: cat.id,
+        label: cat.label,
+        color: cat.color,
+        count,
+        sharePct,
+      }
+    })
+    .filter(item => item.count > 0)
+    .sort((a, b) => b.count - a.count)
+
+  // 按功能区占比均衡挑选最多 5 个不重复的代表区域/地标名，优先包含小区/商圈/医院/学校等地标
+  const samplePlaces = []
+  const seenLabels = new Set()
+  for (const zone of functionalZones) {
+    const rawList = placesByCategory[zone.id] || []
+    const prioritized = [...rawList].sort((a, b) => {
+      const scoreA = LANDMARK_PRIORITY_PATTERN.test(a) ? 1 : 0
+      const scoreB = LANDMARK_PRIORITY_PATTERN.test(b) ? 1 : 0
+      if (scoreB !== scoreA) return scoreB - scoreA
+      return a.length - b.length
+    })
+    for (const rawName of prioritized) {
+      const label = normalizePlaceLabel(rawName)
+      if (!label || seenLabels.has(label)) continue
+      seenLabels.add(label)
+      samplePlaces.push({
+        name: label,
+        fullName: rawName,
+        categoryId: zone.id,
+        categoryLabel: zone.label,
+        color: zone.color,
+      })
+      if (samplePlaces.length >= 5) break
+    }
+    if (samplePlaces.length >= 5) break
+  }
+
+  const dominantZoneLabel = functionalZones.length > 0
+    ? `${functionalZones[0].label}主导`
+    : '无功能 POI'
+
+  return {
+    stationId: sid,
+    stationName: station.name || '未命名充电站',
+    statusKey: station.statusKey || 'available',
+    statusLabel: station.statusLabel || '公开可用（情景）',
+    statusReason: station.statusReason || '',
+    scope,
+    hasVoronoiRegion,
+    hasServiceArea,
+    voronoiAreaKm2,
+    voronoiSharePct,
+    serviceAreaKm2,
+    serviceCoveragePct,
+    avgTravelMin,
+    maxTravelMin,
+    poiTotalCount,
+    dominantZoneLabel,
+    functionalZones,
+    samplePlaces,
+  }
 }
 
 // 判定服务监控模式下某座充电站自身点位是否可见（同时支持状态分组显隐与单站单独显隐）

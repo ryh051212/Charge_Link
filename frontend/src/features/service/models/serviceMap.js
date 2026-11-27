@@ -17,10 +17,10 @@ export const SERVICE_STATION_STATUS = {
   available: {
     key: 'available',
     label: '公开可用（情景）',
-    color: '#0f766e',
-    badgeBg: '#ecfdf5',
-    badgeBorder: '#a7f3d0',
-    badgeText: '#047857',
+    color: '#2563eb',
+    badgeBg: '#eff6ff',
+    badgeBorder: '#bfdbfe',
+    badgeText: '#1d4ed8',
   },
   unavailable: {
     key: 'unavailable',

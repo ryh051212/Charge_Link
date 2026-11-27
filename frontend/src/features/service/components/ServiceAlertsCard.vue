@@ -4,11 +4,9 @@ import { useResizableCard } from '../composables/useResizableCard.js'
 import { buildMonitoringAlerts } from '../models/serviceMonitoringSummary.js'
 import { DEFAULT_TRAVEL_TIME_MIN } from '../models/serviceNav.js'
 
-// 左侧栏卡片 4「监控告警」（参照监控设计图，支持拖拉大小与内容等比缩放）：
+// 左侧栏卡片 4「监控告警」：
 // 1. 按当前时刻输出 3 项确定性监测条目：负荷监测（与「情景实况」同公式）、闭站冲突/退出、路网盲区；
-// 2. 点击站点类条目直接联动地图定位、弹出「站点条件」并同步左上角「情景实况」；
-// 3. 路网盲区在 S2 有向路网接入前如实标注「待接 S2 路网」，不计入告警数且不编造假盲区网格；
-// 4. 支持拖拽右下角手柄调节卡片宽高，内部条目高度与字号随 --card-scale 自适应缩放。
+// 2. 点击站点类条目直接联动地图定位、弹出站点排队浮窗并同步左上角「情景实况」。
 
 const props = defineProps({
   stations: {
@@ -43,10 +41,12 @@ const {
   resetSize,
 } = useResizableCard({
   cardRef,
-  baseWidth: 348,
-  baseHeight: 165,
-  minHeight: 112,
-  maxHeight: 340,
+  baseWidth: 388,
+  baseHeight: 196,
+  minWidth: 300,
+  maxWidth: 560,
+  minHeight: 120,
+  maxHeight: 360,
   onResizeWidth: width => emit('resize-width', width),
 })
 
@@ -141,13 +141,13 @@ function handleRowClick(item) {
     <div
       class="card-resize-handle"
       role="separator"
-      aria-label="拖拽调节监控告警卡片大小"
-      title="拖拽调节卡片宽高（双击恢复默认）"
+      aria-label="拖拉调整监控告警卡片大小，双击恢复默认"
+      title="拖拉调整卡片大小（双击恢复默认）"
       @pointerdown="startResize"
-      @dblclick="resetSize(), emit('resize-width', null)"
+      @dblclick="resetSize"
     >
-      <svg viewBox="0 0 12 12" class="resize-icon" aria-hidden="true">
-        <path d="M10.5 2.5 2.5 10.5M10.5 6.5 6.5 10.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+      <svg class="resize-icon" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+        <path d="M4.5 10.5 10.5 4.5M8 10.5 10.5 8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
       </svg>
     </div>
   </section>
@@ -187,27 +187,26 @@ function handleRowClick(item) {
 
 .card-title {
   margin: 0;
-  font-size: calc(13.5px * var(--card-scale));
+  font-size: calc(12.5px * var(--card-scale));
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--text-primary, #111827);
   white-space: nowrap;
 }
 
-/* 签名式状态微圆点 + 等宽计数，去掉满圆角胶囊 */
+/* 签名式状态微圆点 + 统一无衬线等宽数字 */
 .count-pill {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: calc(20px * var(--card-scale));
-  padding: 0 calc(8px * var(--card-scale));
+  height: calc(19px * var(--card-scale));
+  padding: 0 calc(7px * var(--card-scale));
   border-radius: var(--radius-tag, 6px);
   border: 1px solid rgba(217, 119, 6, 0.24);
   background: #fffbeb;
   color: #b45309;
-  font-size: calc(11px * var(--card-scale));
+  font-size: calc(10px * var(--card-scale));
   font-weight: 600;
-  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -343,7 +342,7 @@ function handleRowClick(item) {
 }
 
 .alert-title {
-  font-size: calc(12px * var(--card-scale));
+  font-size: calc(11px * var(--card-scale));
   font-weight: 600;
   color: var(--text-primary, #111827);
   white-space: nowrap;
@@ -359,15 +358,14 @@ function handleRowClick(item) {
 }
 
 .alert-status {
-  font-size: calc(11px * var(--card-scale));
+  font-size: calc(10px * var(--card-scale));
   font-weight: 500;
-  font-family: var(--font-mono);
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
 
 .alert-chevron {
-  font-size: calc(13px * var(--card-scale));
+  font-size: calc(12px * var(--card-scale));
   line-height: 1;
 }
 
@@ -383,15 +381,15 @@ function handleRowClick(item) {
   position: absolute;
   right: 2px;
   bottom: 2px;
-  width: 15px;
-  height: 15px;
+  width: 16px;
+  height: 16px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   color: #94a3b8;
   cursor: nwse-resize;
   border-radius: 4px;
-  opacity: 0.65;
+  opacity: 0.72;
   transition:
     opacity 0.15s var(--ease-out, ease),
     color 0.15s var(--ease-out, ease),

@@ -134,8 +134,8 @@ onBeforeUnmount(() => {
               <path d="M0 15h76M0 36h76M22 0v54M52 0v54" stroke="#ffffff" stroke-width="3.2" />
               <path d="M-4 45 78 10" stroke="#cbd5e1" stroke-width="2.2" />
               <rect x="6" y="4" width="12" height="8" rx="1.5" fill="#e2e8f0" />
-              <rect x="56" y="20" width="14" height="12" rx="1.5" fill="#d9ece8" />
-              <polygon points="37,16 44,20 44,28 37,32 30,28 30,20" fill="#5eead4" fill-opacity="0.55" stroke="#0f766e" stroke-width="0.9" />
+              <rect x="56" y="20" width="14" height="12" rx="1.5" fill="#dbeafe" />
+              <polygon points="37,16 44,20 44,28 37,32 30,28 30,20" fill="#93c5fd" fill-opacity="0.55" stroke="#2563eb" stroke-width="0.9" />
             </svg>
 
             <!-- 高德原色标准地图微缩预览 -->
@@ -265,7 +265,7 @@ onBeforeUnmount(() => {
           <rect width="38" height="38" fill="#eef2f6" />
           <path d="M0 14h38M14 0v38" stroke="#ffffff" stroke-width="2.8" />
           <path d="M-2 30 40 8" stroke="#cbd5e1" stroke-width="1.8" />
-          <polygon points="22,12 27,15 27,21 22,24 17,21 17,15" fill="#5eead4" fill-opacity="0.6" stroke="#0f766e" stroke-width="0.9" />
+          <polygon points="22,12 27,15 27,21 22,24 17,21 17,15" fill="#93c5fd" fill-opacity="0.6" stroke="#2563eb" stroke-width="0.9" />
         </svg>
       </span>
       <span class="trigger-badge">{{ triggerShortLabel }}</span>
@@ -299,16 +299,16 @@ onBeforeUnmount(() => {
 
 .switcher-trigger:hover {
   transform: translateY(-1px);
-  border-color: #0f766e;
+  border-color: #2563eb;
   box-shadow:
     0 6px 14px rgba(15, 23, 42, 0.2),
-    0 0 0 1px rgba(15, 118, 110, 0.35);
+    0 0 0 1px rgba(37, 99, 235, 0.35);
 }
 
 .switcher-trigger.is-open {
-  border-color: #0f766e;
+  border-color: #2563eb;
   box-shadow:
-    0 0 0 2px rgba(15, 118, 110, 0.22),
+    0 0 0 2px rgba(37, 99, 235, 0.22),
     0 6px 16px rgba(15, 23, 42, 0.2);
 }
 
@@ -340,7 +340,7 @@ onBeforeUnmount(() => {
 }
 
 .switcher-trigger.is-open .trigger-badge {
-  background: rgba(15, 118, 110, 0.9);
+  background: rgba(37, 99, 235, 0.9);
 }
 
 /* 向左展开的高德风格抽屉面板 */
@@ -380,11 +380,11 @@ onBeforeUnmount(() => {
 .drawer-active-badge {
   padding: 1px 6px;
   border-radius: 999px;
-  background: #f0fdfa;
-  border: 1px solid #99f6e4;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
   font-size: 10.5px;
   font-weight: 600;
-  color: #0f766e;
+  color: #2563eb;
 }
 
 .drawer-close-btn {
@@ -430,8 +430,8 @@ onBeforeUnmount(() => {
 }
 
 .style-card.is-active {
-  border-color: #0f766e;
-  box-shadow: 0 0 0 2px rgba(15, 118, 110, 0.16);
+  border-color: #2563eb;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.16);
 }
 
 .thumb-canvas {
@@ -458,7 +458,7 @@ onBeforeUnmount(() => {
   width: 15px;
   height: 15px;
   border-radius: 50%;
-  background: #0f766e;
+  background: #2563eb;
   color: #ffffff;
   font-size: 10px;
   font-weight: 700;
@@ -478,7 +478,7 @@ onBeforeUnmount(() => {
 }
 
 .style-card.is-active .style-card-label {
-  background: #0f766e;
+  background: #2563eb;
   color: #ffffff;
 }
 
@@ -506,7 +506,7 @@ onBeforeUnmount(() => {
 
 .drawer-checkbox input {
   margin: 0;
-  accent-color: #0f766e;
+  accent-color: #2563eb;
   cursor: pointer;
 }
 

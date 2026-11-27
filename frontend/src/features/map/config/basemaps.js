@@ -112,13 +112,13 @@ export function resolveAmapDisplayConfig(
   }
 }
 
-// 需求热力分段插值节点（与图例色带及旧版热力口径完全一致）
+// 需求热力分段插值节点（多色暖意梯度：柔薄荷绿 → 清新草青 → 明快暖金 → 活力琥珀 → 珊瑚橙红，彻底避开充电站主蓝 #2563eb，保证点面高分离度）
 const DEMAND_HEAT_STOPS = [
-  { value: 0.1, rgb: [204, 251, 241], opacity: 0.16 }, // #ccfbf1
-  { value: 15, rgb: [94, 234, 212], opacity: 0.25 },   // #5eead4
-  { value: 35, rgb: [45, 212, 191], opacity: 0.34 },   // #2dd4bf
-  { value: 60, rgb: [251, 191, 36], opacity: 0.42 },   // #fbbf24
-  { value: 85, rgb: [249, 115, 22], opacity: 0.50 },   // #f97316
+  { value: 0.1, rgb: [167, 243, 208], opacity: 0.24 }, // #a7f3d0 极低：柔薄荷绿
+  { value: 15, rgb: [110, 231, 183], opacity: 0.30 },  // #6ee7b7 偏低：清新草青
+  { value: 35, rgb: [253, 224, 71], opacity: 0.38 },   // #fde047 中等：明快暖金
+  { value: 60, rgb: [251, 146, 60], opacity: 0.48 },   // #fb923c 偏高：活力琥珀
+  { value: 85, rgb: [249, 115, 22], opacity: 0.56 },   // #f97316 极高：珊瑚橙红
 ]
 
 function rgbToHex(r, g, b) {
@@ -129,7 +129,7 @@ function rgbToHex(r, g, b) {
 // 根据单格相对需求指数（0~100 或 null）计算六边形填充色与透明度；严格区分 null 缺失与 0 已知零值
 export function getHexDemandFillStyle(demandIndex) {
   if (typeof demandIndex !== 'number' || !Number.isFinite(demandIndex)) {
-    return { fillColor: '#0f766e', fillOpacity: 0.08 }
+    return { fillColor: '#94a3b8', fillOpacity: 0.08 }
   }
   if (demandIndex <= 0) {
     return { fillColor: '#cbd5e1', fillOpacity: 0.12 }
@@ -158,7 +158,7 @@ export function getHexDemandFillStyle(demandIndex) {
     }
   }
 
-  return { fillColor: '#0f766e', fillOpacity: 0.08 }
+  return { fillColor: '#94a3b8', fillOpacity: 0.08 }
 }
 
 // 把单个分析基准坐标（WGS84）转换为当前底图使用的展示坐标（GCJ-02）

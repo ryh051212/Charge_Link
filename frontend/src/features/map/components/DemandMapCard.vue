@@ -52,18 +52,10 @@ import {
 } from '../models/gridDemand.js'
 // 导入浏览器定位与标记管理组合式函数
 import { useMapLocation } from '../composables/useMapLocation.js'
-// 导入图层组织下拉面板子组件
-import MapLayerControl from './MapLayerControl.vue'
-// 导入六边形空间诊断浮窗与电线标注子组件
-import HexGridCalloutPopup from './HexGridCalloutPopup.vue'
-// 导入地图左上角搜索联想框子组件
-import MapSearchBox from './MapSearchBox.vue'
-// 导入地图左下角动态图例卡片子组件
-import MapLegendControl from './MapLegendControl.vue'
 // 导入仿高德右下角底图图层切换器子组件
 import MapBasemapSwitcher from './MapBasemapSwitcher.vue'
-// 导入服务监控站点条件详情浮窗与纯数据模型（与需求分析共享同一个高德地图实例）
-import ServiceStationPopover from '../../service/components/ServiceStationPopover.vue'
+// 导入服务监控纯数据模型（单站详情已升级为右侧 Atlas 悬浮抽屉，与需求分析共享同一个高德地图实例）
+import { formatStationShortTitle } from '../../service/models/serviceLiveStatus.js'
 import {
   classifyServiceStation,
   extractGeoJSONPolygonPaths,
@@ -73,13 +65,11 @@ import {
 } from '../../service/models/serviceMap.js'
 import {
   buildRoadScenarioKey,
+  buildStationVoronoiAnalysis,
   extractRoadFeatureScenarioView,
   extractStationVoronoiMetrics,
-  indexPoisByVoronoiStation,
   isServiceStationMarkerVisible,
-  OVERLAP_DEPTH_LEGEND,
   pickDefaultSingleVoronoiStationId,
-  pickPinnedOverlapColor,
   ROAD_CONGESTION_STATUS,
   SERVICE_VORONOI_MODES,
 } from '../../service/models/serviceRoadNetwork.js'
@@ -102,7 +92,11 @@ const props = defineProps({
     type: Object,
     default: null,
   },
-  // 服务监控专用：顶栏研究车程阈值（分钟）与刷新序号
+  // 服务监控专用：当前聚焦小时（0~23）、顶栏研究车程阈值（分钟）与刷新序号
+  activeHour: {
+    type: Number,
+    default: 9,
+  },
   travelTimeMinutes: {
     type: Number,
     default: 10,
@@ -133,7 +127,6 @@ const selectedServiceStationId = ref('')
 
 // 魏都区核心商圈默认 3D 观察点（未选中网格且当前视野过远时推进到这里展示高德全城 3D 建筑）
 const DEFAULT_3D_FOCUS_WGS84 = [113.852, 34.035]
-const POI_COLOR_BY_CATEGORY = Object.fromEntries(POI_CATEGORIES.map(item => [item.id, item.color]))
 
 // 【状态区 1：DOM 引用与弹窗投影坐标】
 const mapStageEl = ref(null)
@@ -194,14 +187,9 @@ const stationRoadAnnotations = shallowRef(null)
 const serviceVoronoiPayload = shallowRef(null)
 const voronoiMode = ref('single')
 const activeSingleVoronoiId = ref('')
-const pinnedSingleVoronoiIds = ref([])
-const pinnedOverlapStationIds = ref([])
-const visibleStationPoiIds = ref([])
 const visibleServiceStatusKeys = ref(['available', 'unavailable', 'review'])
-const hiddenServiceStationIds = ref([])
-const stationControlPanelOpen = ref(false)
-const stationControlQuery = ref('')
 const selectedRoadOsmId = ref('')
+const serviceLegendCollapsed = ref(false)
 
 // 【状态区 8：非响应式高德地图实例、图层引用与并发控制】
 let AMapRef = null
@@ -220,10 +208,6 @@ let roadOverlayGroup = null
 let roadPolylineItems = []
 let voronoiOverlayGroup = null
 let singleVoronoiOverlayGroup = null
-let overlapBandOverlayGroup = null
-let allOverlapAreaOverlayGroup = null
-let highlightOverlapOverlayGroup = null
-let stationPoiOverlayGroup = null
 const voronoiCacheByScenario = new Map()
 let savedDemandHexVisible = true
 let poiOverlayGroupsByCategory = new Map()
@@ -397,17 +381,28 @@ const selectedGridDetail = computed(() => (
   getGridDemandDetail(demandSnapshot.value, props.selectedGrid?.gridId)
 ))
 
-// 【计算流水线 ④：高需求 Top 5 榜单】
+// 【计算流水线 ④：高需求 Top 20 榜单】
 const topDemandGrids = computed(() => (
-  buildTopDemandGrids(rawHexGridWgs84.value, demandSnapshot.value, { limit: 5 })
+  buildTopDemandGrids(rawHexGridWgs84.value, demandSnapshot.value, { limit: 20 })
 ))
 
-// 【计算流水线 ⑤：打包推送左侧栏上下文】
+// 【计算流水线 ⑤：打包推送左侧 Atlas 悬浮岛上下文】
 const panelContext = computed(() => ({
   gridDetail: selectedGridDetail.value,
   demandSnapshot: demandSnapshot.value,
   topDemandGrids: topDemandGrids.value,
   hexGridStats: hexGridStats.value,
+  activeMode: activeMode.value,
+  hexSideLengthM: hexSideLengthM.value,
+  boundaryVisible: boundaryVisible.value,
+  hexGridVisible: hexGridVisible.value,
+  stationsVisible: stationsVisible.value,
+  poiVisible: poiVisible.value,
+  poiCategories: poiCategoryItems.value,
+  basemapStyle: basemapStyle.value,
+  is3DMode: is3DMode.value,
+  rawHexGridWgs84: rawHexGridWgs84.value,
+  spatialGridIndex: spatialGridIndex.value,
   poiLoaded: poiLoaded.value,
   poisLoading: poiLoading.value,
   poiError: poiError.value,
@@ -438,50 +433,26 @@ const selectedServiceStation = computed(() => (
   serviceStationSummary.value.stations.find(item => item.id === selectedServiceStationId.value) || null
 ))
 
-const selectedStationVoronoiMetrics = computed(() => (
-  extractStationVoronoiMetrics(serviceVoronoiPayload.value, selectedServiceStationId.value)
+const activeSingleVoronoiStationId = computed(() => (
+  selectedServiceStationId.value || activeSingleVoronoiId.value || ''
 ))
 
-const isSelectedStationOverlapPinned = computed(() => (
-  Boolean(selectedServiceStationId.value) && pinnedOverlapStationIds.value.includes(selectedServiceStationId.value)
-))
-
-// 按充电站建立「本站泰森区/10分钟范围 → 内部 5 类 POI」空间索引
-const stationPoiIndex = computed(() => (
-  indexPoisByVoronoiStation(serviceVoronoiPayload.value, rawPoisWgs84.value)
-))
-
-const displayedSingleVoronoiIds = computed(() => {
-  const ids = [...pinnedSingleVoronoiIds.value]
-  if (ids.length === 0 && activeSingleVoronoiId.value) {
-    ids.push(activeSingleVoronoiId.value)
-  } else if (selectedServiceStationId.value && !ids.includes(selectedServiceStationId.value)) {
-    ids.push(selectedServiceStationId.value)
-  }
-  return ids
+// 单站泰森多边形详细分析（覆盖面积、平均车程、包含的五类功能区域与代表性地标）
+const activeStationVoronoiAnalysis = computed(() => {
+  const sid = activeSingleVoronoiStationId.value
+  if (!sid) return null
+  const targetStation = serviceStationSummary.value.stations.find(item => item.id === sid) || null
+  if (!targetStation) return null
+  return buildStationVoronoiAnalysis({
+    voronoiPayload: serviceVoronoiPayload.value,
+    poisGeoJSON: rawPoisWgs84.value,
+    station: targetStation,
+  })
 })
 
-const isSelectedStationSingleVoronoi = computed(() => (
-  Boolean(selectedServiceStationId.value)
-  && voronoiMode.value === 'single'
-  && displayedSingleVoronoiIds.value.includes(selectedServiceStationId.value)
-))
-
-const isSelectedStationPoiVisible = computed(() => (
-  Boolean(selectedServiceStationId.value) && visibleStationPoiIds.value.includes(selectedServiceStationId.value)
-))
-
-const selectedStationPoiCount = computed(() => (
-  stationPoiIndex.value.get(selectedServiceStationId.value)?.count ?? 0
-))
-
 const activeSingleVoronoiSummary = computed(() => {
-  const ids = displayedSingleVoronoiIds.value
-  if (ids.length === 0) return null
-  if (ids.length > 1) {
-    return { multi: true, count: ids.length }
-  }
-  const sid = ids[0]
+  const sid = activeSingleVoronoiStationId.value
+  if (!sid) return null
   const metrics = extractStationVoronoiMetrics(serviceVoronoiPayload.value, sid)
   const st = serviceStationSummary.value.stations.find(item => item.id === sid)
   const vorFeat = serviceVoronoiPayload.value?.voronoi?.features?.find(
@@ -489,75 +460,10 @@ const activeSingleVoronoiSummary = computed(() => {
   )
   const name = st?.name || vorFeat?.properties?.stationName || '选中站点'
   return {
-    multi: false,
     stationId: sid,
     name,
-    hasVoronoiRegion: Boolean(metrics?.hasVoronoiRegion),
     areaKm2: metrics?.hasVoronoiRegion ? metrics.voronoiAreaKm2 : (metrics?.serviceAreaKm2 ?? null),
-    poiCount: stationPoiIndex.value.get(sid)?.count ?? 0,
   }
-})
-
-const activeStationPoiTotalCount = computed(() => {
-  let total = 0
-  for (const sid of visibleStationPoiIds.value) {
-    total += stationPoiIndex.value.get(sid)?.count ?? 0
-  }
-  return total
-})
-
-// 供「站点与POI控制」抽屉按站名搜索并逐站独立控制站标 / 单站泰森 / 本站 POI
-const stationControlItems = computed(() => {
-  const query = stationControlQuery.value.trim().toLowerCase()
-  const voronoiMap = new Map()
-  for (const feat of serviceVoronoiPayload.value?.voronoi?.features || []) {
-    const sid = String(feat?.properties?.stationId || '')
-    if (sid) voronoiMap.set(sid, feat.properties)
-  }
-  const areaMap = new Map()
-  for (const feat of serviceVoronoiPayload.value?.stationServiceAreas?.features || []) {
-    const sid = String(feat?.properties?.stationId || '')
-    if (sid) areaMap.set(sid, feat.properties)
-  }
-
-  const list = []
-  for (const st of serviceStationSummary.value.stations) {
-    if (query && !st.name.toLowerCase().includes(query) && !String(st.address || '').toLowerCase().includes(query)) {
-      continue
-    }
-    const vorProps = voronoiMap.get(st.id) || null
-    const areaProps = areaMap.get(st.id) || null
-    const poiEntry = stationPoiIndex.value.get(st.id)
-    const hasVoronoiOrArea = Boolean(vorProps || areaProps)
-    const markerVisible = isServiceStationMarkerVisible(st.id, st.statusKey, {
-      visibleStatusKeys: visibleServiceStatusKeys.value,
-      hiddenStationIds: hiddenServiceStationIds.value,
-    })
-    const singleVoronoiOn = voronoiMode.value === 'single' && displayedSingleVoronoiIds.value.includes(st.id)
-    const poiOn = visibleStationPoiIds.value.includes(st.id)
-    list.push({
-      id: st.id,
-      name: st.name,
-      statusKey: st.statusKey,
-      statusColor: st.statusColor,
-      hasVoronoiRegion: Boolean(vorProps),
-      hasVoronoiOrArea,
-      areaKm2: vorProps?.areaKm2 ?? areaProps?.areaKm2 ?? null,
-      poiCount: poiEntry?.count ?? 0,
-      markerVisible,
-      singleVoronoiOn,
-      poiOn,
-      isSelected: st.id === selectedServiceStationId.value,
-    })
-  }
-
-  list.sort((a, b) => {
-    const scoreA = (a.isSelected ? 8 : 0) + (a.singleVoronoiOn ? 4 : 0) + (a.poiOn ? 2 : 0) + (a.statusKey === 'available' ? 1 : 0)
-    const scoreB = (b.isSelected ? 8 : 0) + (b.singleVoronoiOn ? 4 : 0) + (b.poiOn ? 2 : 0) + (b.statusKey === 'available' ? 1 : 0)
-    if (scoreA !== scoreB) return scoreB - scoreA
-    return (b.poiCount || 0) - (a.poiCount || 0)
-  })
-  return list
 })
 
 const voronoiMeta = computed(() => serviceVoronoiPayload.value?.metadata || null)
@@ -582,7 +488,22 @@ const serviceModeNote = computed(() => {
 })
 
 watch(
-  [serviceStationSummary, selectedServiceStation, stationRoadAnnotations, mapLoaded, boundaryLoading, stationsLoading, stationsError],
+  [
+    serviceStationSummary,
+    selectedServiceStation,
+    activeStationVoronoiAnalysis,
+    stationRoadAnnotations,
+    serviceActiveMode,
+    voronoiMode,
+    voronoiMeta,
+    visibleServiceStatusKeys,
+    basemapStyle,
+    is3DMode,
+    mapLoaded,
+    boundaryLoading,
+    stationsLoading,
+    stationsError,
+  ],
   () => {
     emit('service-map-context', {
       mapLoaded: mapLoaded.value,
@@ -591,7 +512,14 @@ watch(
       counts: serviceStationSummary.value.counts,
       stations: serviceStationSummary.value.stations,
       selectedStation: selectedServiceStation.value,
+      stationVoronoiAnalysis: activeStationVoronoiAnalysis.value,
       stationRoadAnnotations: stationRoadAnnotations.value,
+      serviceMapMode: serviceActiveMode.value,
+      voronoiMode: voronoiMode.value,
+      voronoiMeta: voronoiMeta.value,
+      visibleServiceStatusKeys: visibleServiceStatusKeys.value,
+      basemapStyle: basemapStyle.value,
+      is3DMode: is3DMode.value,
     })
   },
   { immediate: true },
@@ -612,22 +540,22 @@ function computeHexPolygonOptions(gridId) {
 
   if (isSelected) {
     return {
-      fillColor: '#f59e0b',
-      fillOpacity: is3DMode.value ? 0.22 : Math.max(baseFill.fillOpacity, 0.34),
-      strokeColor: '#d97706',
+      fillColor: baseFill.fillColor,
+      fillOpacity: is3DMode.value ? 0.26 : Math.max(baseFill.fillOpacity, 0.46),
+      strokeColor: '#4f46e5',
       strokeWeight: 2.8,
-      strokeOpacity: 0.96,
+      strokeOpacity: 0.98,
       zIndex: 35,
     }
   }
 
   if (isHovered) {
     return {
-      fillColor: '#0f766e',
-      fillOpacity: Math.max(baseFill.fillOpacity, 0.28),
-      strokeColor: isDarkBasemapActive ? '#5eead4' : '#0f766e',
-      strokeWeight: 1.6,
-      strokeOpacity: 0.9,
+      fillColor: baseFill.fillColor,
+      fillOpacity: Math.max(baseFill.fillOpacity, 0.36),
+      strokeColor: isDarkBasemapActive ? '#a5b4fc' : '#4f46e5',
+      strokeWeight: 1.8,
+      strokeOpacity: 0.92,
       zIndex: 30,
     }
   }
@@ -635,9 +563,9 @@ function computeHexPolygonOptions(gridId) {
   return {
     fillColor: baseFill.fillColor,
     fillOpacity: baseFill.fillOpacity,
-    strokeColor: isDarkBasemapActive ? '#5eead4' : '#0f766e',
+    strokeColor: isDarkBasemapActive ? '#cbd5e1' : '#64748b',
     strokeWeight: 1,
-    strokeOpacity: isDarkBasemapActive ? 0.62 : 0.45,
+    strokeOpacity: isDarkBasemapActive ? 0.45 : 0.28,
     zIndex: 20,
   }
 }
@@ -696,8 +624,8 @@ function syncAmapDisplayLayers() {
     else buildings3DLayer.hide()
   }
 
-  // 卫星深底图下自动提亮魏都区外边界与六边形轮廓线
-  const boundaryStrokeColor = cfg.isDarkBasemap ? '#2dd4bf' : '#0f766e'
+  // 魏都区外边界使用中性石墨灰（深底图提亮为浅石板灰），避免与蓝色站点、暖色热力六边形或彩色泰森分区抢色
+  const boundaryStrokeColor = cfg.isDarkBasemap ? '#cbd5e1' : '#334155'
   for (const polygon of boundaryPolygons) {
     polygon.setOptions({ strokeColor: boundaryStrokeColor })
   }
@@ -797,11 +725,6 @@ function handleHexPolygonClick(gridId) {
   lastHexClickTimestamp = typeof performance !== 'undefined' ? performance.now() : Date.now()
   userHasManuallyChangedGrid = true
   if (props.selectedGrid?.gridId === summary.gridId) {
-    if (!calloutOpen.value) {
-      calloutOpen.value = true
-      scheduleSelectedGridProjection()
-      return
-    }
     calloutOpen.value = false
     emit('select-grid', null)
     return
@@ -896,21 +819,19 @@ function rebuildHexGrid() {
     emit('select-grid', null)
   }
 
-  if (!autoSelectionMode && !userHasManuallyChangedGrid && !props.selectedGrid) {
-    const locatedGrid = userLocationWgs84.value
-      ? findHexGridSummaryAtLngLat(hexGridWgs84, userLocationWgs84.value)
-      : null
+  if (!autoSelectionMode && !userHasManuallyChangedGrid && !props.selectedGrid && userLocationWgs84.value) {
+    const locatedGrid = findHexGridSummaryAtLngLat(hexGridWgs84, userLocationWgs84.value)
     if (locatedGrid) {
       autoSelectionMode = 'location'
       emit('select-grid', locatedGrid)
-    } else {
-      const fallbackGrid = findHexGridSummaryAtLngLat(hexGridWgs84, WEIDU_CENTER_WGS84)
-      if (fallbackGrid) {
-        autoSelectionMode = 'fallback'
-        emit('select-grid', fallbackGrid)
-      }
     }
   }
+}
+
+function setHexSideLength(nextSide) {
+  const clamped = clampHexSideLength(nextSide)
+  hexSideLengthM.value = clamped
+  rebuildHexGrid()
 }
 
 function handleHexSideInput(event) {
@@ -963,15 +884,15 @@ async function loadWeiduBoundary() {
     }
 
     const polygonPaths = extractPolygonPaths(displayGcj02GeoJSON)
-    const boundaryStrokeColor = isDarkBasemapActive ? '#2dd4bf' : '#0f766e'
+    const boundaryStrokeColor = isDarkBasemapActive ? '#cbd5e1' : '#334155'
     // 将行政边界拆分为「底层浅填充 Polygon（zIndex=10，低于六边形避免拦截点击/悬停）」
     // +「顶层纯描边 Polyline（zIndex=40，无内部填充不遮挡六边形交互）」，兼顾边界清晰度与六边形可点击性
     boundaryPolygons = []
     for (const polyRings of polygonPaths) {
       boundaryPolygons.push(new AMapRef.Polygon({
         path: polyRings,
-        fillColor: '#0f766e',
-        fillOpacity: 0.04,
+        fillColor: '#64748b',
+        fillOpacity: 0.025,
         strokeColor: boundaryStrokeColor,
         strokeWeight: 0,
         strokeOpacity: 0,
@@ -1161,13 +1082,12 @@ function syncSelectedServiceHalo(station) {
 function syncStationMarkerStyles() {
   const monitoring = isMonitoringTab.value
   const visibleStatusKeys = visibleServiceStatusKeys.value
-  const hiddenIds = hiddenServiceStationIds.value
   for (const item of stationMarkerItems) {
     if (monitoring) {
       const status = classifyServiceStation(item.feature)
       const isHighlightedSingle = serviceActiveMode.value === 'partition'
         && voronoiMode.value === 'single'
-        && displayedSingleVoronoiIds.value.includes(item.stationId)
+        && activeSingleVoronoiStationId.value === item.stationId
       item.marker.setOptions({
         radius: isHighlightedSingle ? 7.5 : (status.key === 'available' ? 6 : 5.5),
         fillColor: status.color,
@@ -1180,14 +1100,14 @@ function syncStationMarkerStyles() {
       })
       const shouldShow = stationsVisible.value && isServiceStationMarkerVisible(item.stationId, status.key, {
         visibleStatusKeys,
-        hiddenStationIds: hiddenIds,
+        hiddenStationIds: [],
       })
       if (shouldShow) item.marker.show()
       else item.marker.hide()
     } else {
       item.marker.setOptions({
         radius: 5.5,
-        fillColor: '#0284c7',
+        fillColor: '#2563eb',
         fillOpacity: 0.95,
         strokeColor: '#ffffff',
         strokeWeight: 1.8,
@@ -1267,32 +1187,12 @@ function clearSingleVoronoiOverlays() {
   singleVoronoiOverlayGroup = null
 }
 
-function clearStationPoiOverlays() {
-  if (map && stationPoiOverlayGroup) {
-    map.remove(stationPoiOverlayGroup)
-  }
-  stationPoiOverlayGroup = null
-}
-
-function clearHighlightOverlapOverlays() {
-  if (map && highlightOverlapOverlayGroup) {
-    map.remove(highlightOverlapOverlayGroup)
-  }
-  highlightOverlapOverlayGroup = null
-}
-
 function clearVoronoiOverlays() {
-  if (map) {
-    if (voronoiOverlayGroup) map.remove(voronoiOverlayGroup)
-    if (overlapBandOverlayGroup) map.remove(overlapBandOverlayGroup)
-    if (allOverlapAreaOverlayGroup) map.remove(allOverlapAreaOverlayGroup)
+  if (map && voronoiOverlayGroup) {
+    map.remove(voronoiOverlayGroup)
   }
   voronoiOverlayGroup = null
-  overlapBandOverlayGroup = null
-  allOverlapAreaOverlayGroup = null
   clearSingleVoronoiOverlays()
-  clearHighlightOverlapOverlays()
-  clearStationPoiOverlays()
 }
 
 function buildAmapPolygonsFromFeature(feature, options, onClick) {
@@ -1312,143 +1212,64 @@ function buildAmapPolygonsFromFeature(feature, options, onClick) {
   return list
 }
 
-// 单独绘制选中或指定充电站的 10 分钟泰森多边形（若紧邻主路站共享泰森格则自动回退绘出其 10 分钟独立服务面）
+// 全区泰森多边形制图级柔和多色板（彻底避开充电站主蓝 #2563eb，保证相邻服务区与蓝色点位清晰分层）
+const VORONOI_PASTEL_PALETTE = [
+  '#ddd6fe', // 柔紫罗兰
+  '#a7f3d0', // 柔薄荷绿
+  '#fde68a', // 柔暖杏黄
+  '#fbcfe8', // 柔樱花粉
+  '#bbf7d0', // 柔鼠尾草
+  '#fed7aa', // 柔蜜桃橙
+  '#e9d5ff', // 柔丁香紫
+  '#d9f99d', // 柔青柠绿
+]
+
+function pickVoronoiPastelFill(stationId, index) {
+  let hash = index * 7 + 3
+  const text = String(stationId || '')
+  for (let i = 0; i < text.length; i += 1) {
+    hash = (hash * 31 + text.charCodeAt(i)) >>> 0
+  }
+  return VORONOI_PASTEL_PALETTE[hash % VORONOI_PASTEL_PALETTE.length]
+}
+
+// 单独绘制当前选中充电站的 10 分钟泰森多边形（采用柔和紫罗兰服务面 + 靛紫描边，与中心蓝色站点形成高分离度）
 function syncSingleVoronoiPolygons() {
   clearSingleVoronoiOverlays()
   if (!map || !AMapRef || !isMonitoringTab.value || serviceActiveMode.value !== 'partition') return
   if (voronoiMode.value !== 'single') return
   const payload = serviceVoronoiPayload.value
-  if (!payload) return
+  const sid = activeSingleVoronoiStationId.value
+  if (!payload || !sid) return
 
-  const targetIds = displayedSingleVoronoiIds.value
-  if (targetIds.length === 0) return
+  const vorFeat = payload.voronoi?.features?.find(f => String(f?.properties?.stationId) === sid) || null
+  const areaFeat = payload.stationServiceAreas?.features?.find(f => String(f?.properties?.stationId) === sid) || null
+  const targetFeat = vorFeat || areaFeat
+  if (!targetFeat) return
 
-  const overlays = []
-  targetIds.forEach((sid, idx) => {
-    const vorFeat = payload.voronoi?.features?.find(f => String(f?.properties?.stationId) === sid) || null
-    const areaFeat = payload.stationServiceAreas?.features?.find(f => String(f?.properties?.stationId) === sid) || null
-    const targetFeat = vorFeat || areaFeat
-    if (!targetFeat) return
-
-    const isFocused = sid === selectedServiceStationId.value || targetIds.length === 1
-    const accentColor = targetIds.length === 1 ? '#0f766e' : pickPinnedOverlapColor(idx)
-    const fillColor = targetIds.length === 1 ? '#dbeafe' : accentColor
-    const polys = buildAmapPolygonsFromFeature(
-      targetFeat,
-      {
-        fillColor,
-        fillOpacity: targetIds.length === 1 ? 0.48 : 0.24,
-        strokeColor: isFocused ? '#1e293b' : accentColor,
-        strokeWeight: isFocused ? 2.1 : 1.7,
-        strokeOpacity: 0.92,
-        strokeStyle: vorFeat ? 'solid' : 'dashed',
-        lineJoin: 'round',
-        zIndex: isFocused ? 24 : 21,
-        cursor: 'pointer',
-        bubble: false,
-      },
-      () => {
-        if (!isMonitoringTab.value || !sid) return
-        handleStationMarkerClick(sid)
-      },
-    )
-    overlays.push(...polys)
-  })
+  const overlays = buildAmapPolygonsFromFeature(
+    targetFeat,
+    {
+      fillColor: '#ddd6fe',
+      fillOpacity: 0.46,
+      strokeColor: '#7c3aed',
+      strokeWeight: 2.2,
+      strokeOpacity: 0.94,
+      strokeStyle: vorFeat ? 'solid' : 'dashed',
+      lineJoin: 'round',
+      zIndex: 24,
+      cursor: 'pointer',
+      bubble: false,
+    },
+    () => {
+      if (!isMonitoringTab.value || !sid) return
+      handleStationMarkerClick(sid)
+    },
+  )
 
   if (overlays.length > 0) {
     singleVoronoiOverlayGroup = new AMapRef.OverlayGroup(overlays)
     map.add(singleVoronoiOverlayGroup)
-  }
-}
-
-// 按用户逐站开关独立渲染各充电站泰森多边形内的 5 类需求 POI 点位
-function syncStationPoiOverlays() {
-  clearStationPoiOverlays()
-  if (!map || !AMapRef || !isMonitoringTab.value) return
-  const activeIds = visibleStationPoiIds.value
-  if (activeIds.length === 0) return
-
-  const index = stationPoiIndex.value
-  const markers = []
-  const seenPoiKeys = new Set()
-
-  for (const sid of activeIds) {
-    const entry = index.get(sid)
-    if (!entry || !entry.poiFeatures.length) continue
-    for (const poiFeat of entry.poiFeatures) {
-      const coords = poiFeat?.geometry?.coordinates
-      if (!Array.isArray(coords) || coords.length < 2) continue
-      const key = String(poiFeat?.properties?.id || `${coords[0]},${coords[1]}`)
-      if (seenPoiKeys.has(key)) continue
-      seenPoiKeys.add(key)
-
-      const category = poiFeat?.properties?.category || 'public'
-      const color = POI_COLOR_BY_CATEGORY[category] || '#0284c7'
-      const gcj = toMapCoordinate(coords, 'street')
-      markers.push(new AMapRef.CircleMarker({
-        center: gcj,
-        radius: 4.4,
-        fillColor: color,
-        fillOpacity: 0.92,
-        strokeColor: '#ffffff',
-        strokeWeight: 1.2,
-        zIndex: 55,
-        bubble: true,
-      }))
-    }
-  }
-
-  if (markers.length > 0) {
-    stationPoiOverlayGroup = new AMapRef.OverlayGroup(markers)
-    map.add(stationPoiOverlayGroup)
-  }
-}
-
-function syncHighlightOverlapPolygons() {
-  clearHighlightOverlapOverlays()
-  if (!map || !AMapRef || !isMonitoringTab.value || serviceActiveMode.value !== 'partition') return
-  const payload = serviceVoronoiPayload.value
-  const areas = payload?.stationServiceAreas?.features
-  if (!Array.isArray(areas) || areas.length === 0) return
-
-  const pinnedIds = pinnedOverlapStationIds.value
-  const selectedId = selectedServiceStationId.value
-  const targetIds = []
-  for (const pid of pinnedIds) {
-    if (!targetIds.includes(pid)) targetIds.push(pid)
-  }
-  // 在「全区泰森 / 可重叠范围」下点击站点自动叠加其完整 10 分钟虚线范围；
-  // 在「单站泰森」下仅在用户显式固定「叠图对比」时叠加外圈，避免遮挡单站泰森多边形本身
-  if (selectedId && voronoiMode.value !== 'single' && !targetIds.includes(selectedId)) {
-    targetIds.push(selectedId)
-  }
-  if (targetIds.length === 0) return
-
-  const overlays = []
-  targetIds.forEach((sid, idx) => {
-    const feat = areas.find(f => String(f?.properties?.stationId) === sid)
-    if (!feat) return
-    const isCurrentSelected = sid === selectedId
-    const color = isCurrentSelected && !pinnedIds.includes(sid)
-      ? '#0f766e'
-      : pickPinnedOverlapColor(idx)
-    const polys = buildAmapPolygonsFromFeature(feat, {
-      fillColor: color,
-      fillOpacity: isCurrentSelected ? 0.22 : 0.16,
-      strokeColor: color,
-      strokeWeight: isCurrentSelected ? 2.3 : 1.9,
-      strokeOpacity: 0.96,
-      strokeStyle: isCurrentSelected ? 'dashed' : 'solid',
-      lineJoin: 'round',
-      zIndex: isCurrentSelected ? 42 : 40,
-      bubble: true,
-    })
-    overlays.push(...polys)
-  })
-
-  if (overlays.length > 0) {
-    highlightOverlapOverlayGroup = new AMapRef.OverlayGroup(overlays)
-    map.add(highlightOverlapOverlayGroup)
   }
 }
 
@@ -1458,17 +1279,7 @@ function syncVoronoiVisibility() {
     if (showPartition && voronoiMode.value === 'voronoi') voronoiOverlayGroup.show()
     else voronoiOverlayGroup.hide()
   }
-  if (overlapBandOverlayGroup) {
-    if (showPartition && voronoiMode.value === 'overlap') overlapBandOverlayGroup.show()
-    else overlapBandOverlayGroup.hide()
-  }
-  if (allOverlapAreaOverlayGroup) {
-    if (showPartition && voronoiMode.value === 'overlap') allOverlapAreaOverlayGroup.show()
-    else allOverlapAreaOverlayGroup.hide()
-  }
   syncSingleVoronoiPolygons()
-  syncHighlightOverlapPolygons()
-  syncStationPoiOverlays()
   syncStationMarkerStyles()
 }
 
@@ -1477,19 +1288,21 @@ function rebuildVoronoiPolygonsIfReady() {
   clearVoronoiOverlays()
   const payload = serviceVoronoiPayload.value
 
-  // 1. 10 分钟平滑路网泰森分区（浅蓝/淡青半透明素雅面 + 干脆深色细边界，零像素锯齿）
+  // 10 分钟平滑路网泰森分区（8 色制图粉彩多色半透明面 + 干脆石板灰细边界，与蓝色充电站点位清晰分层）
   const voronoiPolys = []
-  for (const feat of payload.voronoi?.features || []) {
+  const voronoiFeatures = payload.voronoi?.features || []
+  for (let idx = 0; idx < voronoiFeatures.length; idx += 1) {
+    const feat = voronoiFeatures[idx]
     const sid = String(feat?.properties?.stationId || '')
-    const fillColor = feat?.properties?.fillColor || '#dbeafe'
+    const fillColor = pickVoronoiPastelFill(sid, idx)
     const polys = buildAmapPolygonsFromFeature(
       feat,
       {
         fillColor,
-        fillOpacity: 0.44,
-        strokeColor: '#1e293b',
-        strokeWeight: 1.35,
-        strokeOpacity: 0.82,
+        fillOpacity: 0.48,
+        strokeColor: '#475569',
+        strokeWeight: 1.25,
+        strokeOpacity: 0.78,
         lineJoin: 'round',
         zIndex: 18,
         cursor: 'pointer',
@@ -1502,53 +1315,16 @@ function rebuildVoronoiPolygonsIfReady() {
     )
     for (const poly of polys) {
       poly.on('mouseover', () => {
-        poly.setOptions({ fillOpacity: 0.62, strokeWeight: 1.85, strokeColor: '#0f172a' })
+        poly.setOptions({ fillOpacity: 0.68, strokeWeight: 1.9, strokeColor: '#0f172a' })
       })
       poly.on('mouseout', () => {
-        poly.setOptions({ fillOpacity: 0.44, strokeWeight: 1.35, strokeColor: '#1e293b' })
+        poly.setOptions({ fillOpacity: 0.48, strokeWeight: 1.25, strokeColor: '#475569' })
       })
     }
     voronoiPolys.push(...polys)
   }
   voronoiOverlayGroup = new AMapRef.OverlayGroup(voronoiPolys)
   map.add(voronoiOverlayGroup)
-
-  // 2. 光滑 5 档重叠覆盖深度面（1–5 站至 71+ 站，无栅格方块锯齿）
-  const bandPolys = []
-  for (const feat of payload.overlapBands?.features || []) {
-    const color = feat?.properties?.color || '#38bdf8'
-    const polys = buildAmapPolygonsFromFeature(feat, {
-      fillColor: color,
-      fillOpacity: 0.42,
-      strokeColor: '#ffffff',
-      strokeWeight: 1.0,
-      strokeOpacity: 0.7,
-      lineJoin: 'round',
-      zIndex: 16,
-      bubble: true,
-    })
-    bandPolys.push(...polys)
-  }
-  overlapBandOverlayGroup = new AMapRef.OverlayGroup(bandPolys)
-  map.add(overlapBandOverlayGroup)
-
-  // 3. 全部可用站光滑 10 分钟等时圈极淡背景包络（保持画面通透，避免 168 站线条堆叠成一团；点选与叠图对比时清晰高亮）
-  const allAreaPolys = []
-  for (const feat of payload.stationServiceAreas?.features || []) {
-    const polys = buildAmapPolygonsFromFeature(feat, {
-      fillColor: '#0284c7',
-      fillOpacity: 0,
-      strokeColor: '#0f766e',
-      strokeWeight: 0.65,
-      strokeOpacity: 0.08,
-      lineJoin: 'round',
-      zIndex: 19,
-      bubble: true,
-    })
-    allAreaPolys.push(...polys)
-  }
-  allOverlapAreaOverlayGroup = new AMapRef.OverlayGroup(allAreaPolys)
-  map.add(allOverlapAreaOverlayGroup)
 
   if (!activeSingleVoronoiId.value) {
     activeSingleVoronoiId.value = pickDefaultSingleVoronoiStationId(payload)
@@ -1586,53 +1362,6 @@ async function loadServiceVoronoiData({ force = false } = {}) {
   }
 }
 
-function toggleSingleVoronoiStation(stationId) {
-  const sid = String(stationId || '')
-  if (!sid) return
-  if (voronoiMode.value !== 'single') {
-    voronoiMode.value = 'single'
-    activeSingleVoronoiId.value = sid
-    if (!pinnedSingleVoronoiIds.value.includes(sid)) {
-      pinnedSingleVoronoiIds.value = [sid]
-    }
-    syncVoronoiVisibility()
-    return
-  }
-  if (pinnedSingleVoronoiIds.value.includes(sid)) {
-    pinnedSingleVoronoiIds.value = pinnedSingleVoronoiIds.value.filter(id => id !== sid)
-    if (activeSingleVoronoiId.value === sid) {
-      activeSingleVoronoiId.value = pinnedSingleVoronoiIds.value[0] || ''
-    }
-  } else {
-    pinnedSingleVoronoiIds.value = [...pinnedSingleVoronoiIds.value, sid]
-    activeSingleVoronoiId.value = sid
-  }
-  syncVoronoiVisibility()
-}
-
-function clearPinnedSingleVoronoi() {
-  pinnedSingleVoronoiIds.value = []
-  activeSingleVoronoiId.value = selectedServiceStationId.value
-    || pickDefaultSingleVoronoiStationId(serviceVoronoiPayload.value)
-  syncVoronoiVisibility()
-}
-
-function toggleStationPoiVisibility(stationId) {
-  const sid = String(stationId || '')
-  if (!sid) return
-  if (visibleStationPoiIds.value.includes(sid)) {
-    visibleStationPoiIds.value = visibleStationPoiIds.value.filter(id => id !== sid)
-  } else {
-    visibleStationPoiIds.value = [...visibleStationPoiIds.value, sid]
-  }
-  syncStationPoiOverlays()
-}
-
-function clearVisibleStationPois() {
-  visibleStationPoiIds.value = []
-  syncStationPoiOverlays()
-}
-
 function toggleServiceStatusVisibility(statusKey) {
   if (!statusKey) return
   if (visibleServiceStatusKeys.value.includes(statusKey)) {
@@ -1641,39 +1370,6 @@ function toggleServiceStatusVisibility(statusKey) {
     visibleServiceStatusKeys.value = [...visibleServiceStatusKeys.value, statusKey]
   }
   syncStationMarkerStyles()
-}
-
-function toggleSingleStationMarkerVisibility(stationId) {
-  const sid = String(stationId || '')
-  if (!sid) return
-  if (hiddenServiceStationIds.value.includes(sid)) {
-    hiddenServiceStationIds.value = hiddenServiceStationIds.value.filter(id => id !== sid)
-  } else {
-    hiddenServiceStationIds.value = [...hiddenServiceStationIds.value, sid]
-  }
-  syncStationMarkerStyles()
-}
-
-function showAllServiceStationMarkers() {
-  visibleServiceStatusKeys.value = ['available', 'unavailable', 'review']
-  hiddenServiceStationIds.value = []
-  syncStationMarkerStyles()
-}
-
-function togglePinOverlapStation(stationId) {
-  const sid = String(stationId || '')
-  if (!sid) return
-  if (pinnedOverlapStationIds.value.includes(sid)) {
-    pinnedOverlapStationIds.value = pinnedOverlapStationIds.value.filter(id => id !== sid)
-  } else {
-    pinnedOverlapStationIds.value = [...pinnedOverlapStationIds.value, sid]
-  }
-  syncHighlightOverlapPolygons()
-}
-
-function clearPinnedOverlapStations() {
-  pinnedOverlapStationIds.value = []
-  syncHighlightOverlapPolygons()
 }
 
 function rebuildRoadPolylinesIfReady() {
@@ -1784,17 +1480,13 @@ watch(
 )
 
 watch(
-  [voronoiMode, selectedServiceStationId, activeSingleVoronoiId, pinnedSingleVoronoiIds],
+  [voronoiMode, selectedServiceStationId, activeSingleVoronoiId],
   () => {
     syncVoronoiVisibility()
   },
 )
 
-watch([stationPoiIndex, visibleStationPoiIds], () => {
-  syncStationPoiOverlays()
-})
-
-watch([visibleServiceStatusKeys, hiddenServiceStationIds], () => {
+watch(visibleServiceStatusKeys, () => {
   syncStationMarkerStyles()
 })
 
@@ -1820,10 +1512,6 @@ watch(isMonitoringTab, nextMonitoring => {
     }
     selectedServiceStationId.value = ''
     selectedRoadOsmId.value = ''
-    pinnedOverlapStationIds.value = []
-    pinnedSingleVoronoiIds.value = []
-    visibleStationPoiIds.value = []
-    stationControlPanelOpen.value = false
   }
   syncStationMarkerStyles()
   syncRoadNetworkStyles()
@@ -1893,7 +1581,7 @@ async function loadWeiduStations() {
         const marker = new AMapRef.CircleMarker({
           center: [coords[0], coords[1]],
           radius: 5.5,
-          fillColor: '#0284c7',
+          fillColor: '#2563eb',
           fillOpacity: 0.95,
           strokeColor: '#ffffff',
           strokeWeight: 1.8,
@@ -2086,12 +1774,31 @@ function setServiceMapMode(modeKey) {
   serviceActiveMode.value = modeKey
 }
 
+function setVoronoiMode(modeKey) {
+  if (!SERVICE_VORONOI_MODES.some(mode => mode.key === modeKey)) return
+  serviceActiveMode.value = 'partition'
+  voronoiMode.value = modeKey
+}
+
 defineExpose({
   focusGrid,
   focusStation,
   focusServiceStation,
   focusRoad,
+  selectMapMode,
+  setHexSideLength,
+  toggleBoundaryVisibility,
+  toggleHexGridVisibility,
+  toggleStationsVisibility,
+  togglePoiVisibility,
+  togglePoiCategory,
+  handleSelectSearchSuggestion,
   setServiceMapMode,
+  setVoronoiMode,
+  toggleServiceStatusVisibility,
+  selectBasemapStyle,
+  toggle3DMode,
+  resetDistrictView,
   clearServiceStation: clearSelectedServiceStation,
   retryPois: loadWeiduPois,
   retryStations: loadWeiduStations,
@@ -2105,6 +1812,20 @@ onMounted(async () => {
     mapStageSize.value = {
       width: mapStageEl.value.clientWidth || 800,
       height: mapStageEl.value.clientHeight || 540,
+    }
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(() => {
+        if (mapStageEl.value) {
+          mapStageSize.value = {
+            width: mapStageEl.value.clientWidth || 800,
+            height: mapStageEl.value.clientHeight || 540,
+          }
+        }
+        map?.resize?.()
+        updateSelectedGridProjection()
+        updateSelectedServiceStationProjection()
+      })
+      resizeObserver.observe(mapStageEl.value)
     }
   }
 
@@ -2183,21 +1904,6 @@ onMounted(async () => {
     }
     rebuildRoadPolylinesIfReady()
     rebuildVoronoiPolygonsIfReady()
-
-    if (typeof ResizeObserver !== 'undefined') {
-      resizeObserver = new ResizeObserver(() => {
-        if (mapStageEl.value) {
-          mapStageSize.value = {
-            width: mapStageEl.value.clientWidth || 800,
-            height: mapStageEl.value.clientHeight || 540,
-          }
-        }
-        map?.resize?.()
-        updateSelectedGridProjection()
-        updateSelectedServiceStationProjection()
-      })
-      resizeObserver.observe(mapContainerEl.value)
-    }
   } catch (error) {
     if (!isUnmounted) {
       mapError.value = error?.message || '高德地图 JS API 2.0 初始化失败，请检查密钥与网络连接'
@@ -2275,359 +1981,108 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="demand-map-card" :aria-label="isMonitoringTab ? '服务与监控地图' : '需求地图'">
-    <header class="card-toolbar">
-      <div class="toolbar-left">
-        <h2 class="card-title">{{ isMonitoringTab ? '服务与监控地图' : '需求地图' }}</h2>
-        <div
-          v-if="isMonitoringTab"
-          class="mode-switch"
-          role="tablist"
-          aria-label="服务地图视角"
-        >
+  <section
+    class="demand-map-card is-atlas-fullbleed"
+    :aria-label="isMonitoringTab ? '服务与监控地图' : '需求地图'"
+  >
+    <div ref="mapStageEl" class="map-stage">
+      <div ref="mapContainerEl" class="map-canvas"></div>
+
+      <!-- 全应用 Atlas 顶部居中悬浮视图切换胶囊 -->
+      <div
+        v-if="isMonitoringTab"
+        class="atlas-top-pill"
+        role="region"
+        aria-label="服务监控图层视图快捷切换"
+      >
+        <div class="voronoi-seg-group" role="tablist" aria-label="视图模式">
           <button
-            v-for="mode in SERVICE_MAP_MODES"
-            :key="mode.key"
             type="button"
             role="tab"
-            class="mode-btn"
-            :class="{ 'is-active': serviceActiveMode === mode.key }"
-            :aria-selected="serviceActiveMode === mode.key"
-            @click="serviceActiveMode = mode.key"
+            class="voronoi-seg-btn"
+            :class="{ 'is-active': serviceActiveMode === 'partition' && voronoiMode === 'single' }"
+            :aria-selected="serviceActiveMode === 'partition' && voronoiMode === 'single'"
+            @click="setVoronoiMode('single')"
           >
-            {{ mode.label }}
+            <svg class="pill-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+              <path d="M7 1.8 11.8 4.6v4.8L7 12.2 2.2 9.4V4.6L7 1.8Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
+              <circle cx="7" cy="7" r="1.4" fill="currentColor" />
+            </svg>
+            <span>单站泰森</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="voronoi-seg-btn"
+            :class="{ 'is-active': serviceActiveMode === 'partition' && voronoiMode === 'voronoi' }"
+            :aria-selected="serviceActiveMode === 'partition' && voronoiMode === 'voronoi'"
+            @click="setVoronoiMode('voronoi')"
+          >
+            <svg class="pill-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+              <path d="M2 2.8h10v8.4H2V2.8ZM7 2.8l-1.2 4.2 3.4 4.2M2 7.8l3.8-.8 6.2-.6" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" />
+            </svg>
+            <span>全区泰森</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="voronoi-seg-btn"
+            :class="{ 'is-active': serviceActiveMode === 'travel_time' }"
+            :aria-selected="serviceActiveMode === 'travel_time'"
+            @click="setServiceMapMode('travel_time')"
+          >
+            <svg class="pill-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+              <path d="M4.5 2 2.8 12M9.5 2l1.7 10M7 3v2M7 6.8v2M7 10.6V12" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
+            </svg>
+            <span>道路耗时</span>
           </button>
         </div>
-        <div
-          v-else
-          class="mode-switch"
-          role="tablist"
-          aria-label="地图展示模式"
+
+        <span
+          v-if="serviceActiveMode === 'partition' && voronoiMode === 'single' && activeSingleVoronoiSummary"
+          class="voronoi-meta-stat"
         >
+          {{ formatStationShortTitle(activeSingleVoronoiSummary.name) }} ·
+          {{ activeSingleVoronoiSummary.areaKm2 != null ? `${activeSingleVoronoiSummary.areaKm2} km²` : '10分可达' }}
+        </span>
+        <span v-else-if="serviceActiveMode === 'partition' && voronoiMeta" class="voronoi-meta-stat">
+          {{ voronoiMeta.availableStationCount }}站 · 覆盖{{ voronoiMeta.coveredAreaPct }}%
+        </span>
+        <span v-else-if="serviceActiveMode === 'travel_time'" class="voronoi-meta-stat">
+          10分钟路网 TTI · 点击路段查详情
+        </span>
+      </div>
+
+      <div
+        v-else
+        class="atlas-top-pill"
+        role="region"
+        aria-label="需求分析视图模式快捷切换"
+      >
+        <div class="voronoi-seg-group" role="tablist" aria-label="需求地图模式">
           <button
             v-for="mode in MAP_MODES"
             :key="mode.key"
             type="button"
             role="tab"
-            class="mode-btn"
+            class="voronoi-seg-btn"
             :class="{ 'is-active': activeMode === mode.key }"
             :aria-selected="activeMode === mode.key"
             @click="selectMapMode(mode.key)"
           >
-            {{ mode.label }}
-          </button>
-        </div>
-      </div>
-
-      <div class="toolbar-right">
-        <!-- 服务监控模式显示固定研究车程阈值徽标；需求分析模式显示六边形边长调节控件组 -->
-        <span
-          v-if="isMonitoringTab"
-          class="threshold-badge"
-          title="固定研究车程阈值"
-        >
-          {{ props.travelTimeMinutes }} 分钟车程
-        </span>
-        <label v-else class="hex-size-control" title="调整正六边形网格边长">
-          <span class="control-label">网格边长</span>
-          <input
-            type="range"
-            class="hex-range"
-            aria-label="网格边长滑块"
-            :min="HEX_SIDE_MIN_M"
-            :max="HEX_SIDE_MAX_M"
-            :step="HEX_SIDE_STEP_M"
-            :value="hexSideLengthM"
-            @input="handleHexSideInput"
-          />
-          <input
-            type="number"
-            class="hex-number"
-            aria-label="网格边长数值"
-            :min="HEX_SIDE_MIN_M"
-            :max="HEX_SIDE_MAX_M"
-            :step="HEX_SIDE_STEP_M"
-            :value="hexSideLengthM"
-            @change="handleHexSideInput"
-          />
-          <span class="control-unit">m</span>
-        </label>
-
-        <MapLayerControl
-          :basemap-visible="basemapVisible"
-          :basemap-label="activeBasemapLabel"
-          :boundary-visible="boundaryVisible"
-          :hex-grid-visible="hexGridVisible"
-          :stations-visible="stationsVisible"
-          :stations-loading="stationsLoading"
-          :stations-error="stationsError"
-          :total-station-count="stationTotalCount"
-          :poi-visible="poiVisible"
-          :poi-loading="poiLoading"
-          :poi-error="poiError"
-          :poi-categories="poiCategoryItems"
-          :total-poi-count="poiTotalCount"
-          @toggle-basemap="toggleBasemapVisibility"
-          @toggle-boundary="toggleBoundaryVisibility"
-          @toggle-hex-grid="toggleHexGridVisibility"
-          @toggle-stations="toggleStationsVisibility"
-          @retry-stations="loadWeiduStations"
-          @toggle-poi-all="togglePoiVisibility"
-          @toggle-poi-category="togglePoiCategory"
-          @retry-pois="loadWeiduPois"
-        />
-
-        <button
-          type="button"
-          class="toolbar-btn toolbar-icon-btn"
-          title="复位魏都区"
-          aria-label="复位魏都区"
-          @click="resetDistrictView"
-        >
-          <svg class="globe-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.35" />
-            <ellipse cx="8" cy="8" rx="2.9" ry="6" stroke="currentColor" stroke-width="1.2" />
-            <path
-              d="M2.4 6h11.2M2.4 10h11.2"
-              stroke="currentColor"
-              stroke-width="1.15"
-              stroke-linecap="round"
-            />
-          </svg>
-        </button>
-      </div>
-    </header>
-
-    <div ref="mapStageEl" class="map-stage">
-      <div ref="mapContainerEl" class="map-canvas"></div>
-
-      <HexGridCalloutPopup
-        v-if="!isMonitoringTab && props.selectedGrid && calloutOpen"
-        :selected-grid="props.selectedGrid"
-        :grid-detail="selectedGridDetail"
-        :district-owner-total="demandSnapshot?.districtOwnerScale?.totalVehicles ?? null"
-        :global-peak="demandSnapshot?.globalPeak ?? null"
-        :pois-loading="poiLoading"
-        :pois-error="poiError"
-        :stations-loading="stationsLoading"
-        :stations-error="stationsError"
-        :zoom="currentZoom"
-        :target-point="selectedGridPixelPoint"
-        :stage-size="mapStageSize"
-        @close="closeCalloutPopup"
-        @retry-pois="loadWeiduPois"
-        @retry-stations="loadWeiduStations"
-      />
-
-      <!-- 服务监控模式：右侧按需弹出选中站点的真实条件详情卡（支持自由拖拽、电话线连接、单站泰森、本站POI与叠图对比） -->
-      <ServiceStationPopover
-        v-if="isMonitoringTab && selectedServiceStation"
-        :station="selectedServiceStation"
-        :time-period="props.timePeriod"
-        :target-point="selectedServiceStationPixelPoint"
-        :stage-size="mapStageSize"
-        :voronoi-metrics="selectedStationVoronoiMetrics"
-        :is-overlap-pinned="isSelectedStationOverlapPinned"
-        :is-single-voronoi-active="isSelectedStationSingleVoronoi"
-        :is-station-poi-visible="isSelectedStationPoiVisible"
-        :station-poi-count="selectedStationPoiCount"
-        @close="clearSelectedServiceStation"
-        @focus-station="focusServiceStation"
-        @toggle-pin-overlap="togglePinOverlapStation"
-        @toggle-single-voronoi="toggleSingleVoronoiStation"
-        @toggle-station-poi="toggleStationPoiVisibility"
-      />
-
-      <!-- 服务分区模式：10 分钟纯道路耗时（不计排队）单站泰森 / 全区泰森 / 可重叠范围 + 分站POI控制 -->
-      <div
-        v-if="isMonitoringTab && serviceActiveMode === 'partition'"
-        class="voronoi-control-bar"
-        role="region"
-        aria-label="10 分钟服务分区与分站POI控制"
-      >
-        <div class="voronoi-seg-group" role="tablist" aria-label="覆盖范围视图">
-          <button
-            v-for="item in SERVICE_VORONOI_MODES"
-            :key="item.key"
-            type="button"
-            role="tab"
-            class="voronoi-seg-btn"
-            :class="{ 'is-active': voronoiMode === item.key }"
-            :aria-selected="voronoiMode === item.key"
-            @click="voronoiMode = item.key"
-          >
-            {{ item.label }}
+            <svg v-if="mode.key === 'demand'" class="pill-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+              <path d="M7 1.8 11.8 4.6v4.8L7 12.2 2.2 9.4V4.6L7 1.8Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
+            </svg>
+            <svg v-else class="pill-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+              <path d="M2.2 10.6V6.8M5.4 10.6V3.4M8.6 10.6V5.2M11.8 10.6V2.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+            </svg>
+            <span>{{ mode.label }}</span>
           </button>
         </div>
 
-        <button
-          type="button"
-          class="voronoi-panel-trigger"
-          :class="{ 'is-open': stationControlPanelOpen || visibleStationPoiIds.length > 0 || hiddenServiceStationIds.length > 0 }"
-          aria-label="按充电站单独控制泰森多边形与POI点位"
-          @click="stationControlPanelOpen = !stationControlPanelOpen"
-        >
-          <span>站点与POI</span>
-          <span v-if="visibleStationPoiIds.length > 0" class="voronoi-trigger-badge">
-            {{ visibleStationPoiIds.length }}
-          </span>
-          <span aria-hidden="true">{{ stationControlPanelOpen ? '▴' : '▾' }}</span>
-        </button>
-
-        <span v-if="voronoiMode === 'single' && activeSingleVoronoiSummary" class="voronoi-meta-stat">
-          <template v-if="activeSingleVoronoiSummary.multi">
-            已绘 {{ activeSingleVoronoiSummary.count }} 座单站泰森（无排队）
-          </template>
-          <template v-else>
-            {{ activeSingleVoronoiSummary.name.slice(0, 12) }} ·
-            {{ activeSingleVoronoiSummary.areaKm2 != null ? `${activeSingleVoronoiSummary.areaKm2} km²` : '10分可达' }}
-            · {{ activeSingleVoronoiSummary.poiCount }} POI
-          </template>
+        <span class="voronoi-meta-stat">
+          {{ hexGridStats?.sideLengthM ?? hexSideLengthM }}m 六边形 · {{ hexGridStats?.cellCount ?? '—' }}格 · {{ stationTotalCount }}站
         </span>
-        <span v-else-if="voronoiMeta" class="voronoi-meta-stat">
-          {{ voronoiMeta.availableStationCount }}站 · 覆盖{{ voronoiMeta.coveredAreaPct }}%（无排队）
-        </span>
-
-        <button
-          v-if="pinnedSingleVoronoiIds.length > 1"
-          type="button"
-          class="voronoi-clear-pin-btn"
-          title="恢复仅绘制当前单个站点的泰森多边形"
-          @click="clearPinnedSingleVoronoi"
-        >
-          单站 {{ pinnedSingleVoronoiIds.length }} ×
-        </button>
-        <button
-          v-if="visibleStationPoiIds.length > 0"
-          type="button"
-          class="voronoi-clear-pin-btn is-poi"
-          title="清空所有已单独开启的充电站POI点位"
-          @click="clearVisibleStationPois"
-        >
-          已显POI {{ visibleStationPoiIds.length }} 站 ×
-        </button>
-        <button
-          v-if="pinnedOverlapStationIds.length > 0"
-          type="button"
-          class="voronoi-clear-pin-btn"
-          title="清除所有已固定叠图对比的站点范围"
-          @click="clearPinnedOverlapStations"
-        >
-          已叠图 {{ pinnedOverlapStationIds.length }} 站 ×
-        </button>
-
-        <!-- 折叠抽屉：逐站独立控制不同充电站的站标点位、单站泰森多边形与本站5类POI点位显示 -->
-        <aside
-          v-if="stationControlPanelOpen"
-          class="station-control-popover"
-          aria-label="分站泰森与POI点位独立控制面板"
-        >
-          <div class="scp-head">
-            <strong class="scp-title">分站泰森与 POI 独立控制</strong>
-            <button
-              type="button"
-              class="scp-close"
-              aria-label="关闭分站控制面板"
-              @click="stationControlPanelOpen = false"
-            >
-              ×
-            </button>
-          </div>
-          <div class="scp-search-row">
-            <input
-              v-model="stationControlQuery"
-              type="search"
-              class="scp-search-input"
-              placeholder="搜索充电站名称或地址…"
-              aria-label="按名称筛选充电站"
-            />
-          </div>
-          <div class="scp-quick-row">
-            <button
-              type="button"
-              class="scp-quick-btn"
-              @click="showAllServiceStationMarkers"
-            >
-              全显站标
-            </button>
-            <button
-              type="button"
-              class="scp-quick-btn"
-              @click="clearPinnedSingleVoronoi"
-            >
-              重置单站
-            </button>
-            <button
-              type="button"
-              class="scp-quick-btn"
-              :disabled="visibleStationPoiIds.length === 0"
-              @click="clearVisibleStationPois"
-            >
-              清空POI
-            </button>
-          </div>
-          <div class="scp-list" role="list">
-            <div
-              v-for="item in stationControlItems"
-              :key="item.id"
-              class="scp-item"
-              :class="{ 'is-selected': item.isSelected }"
-              role="listitem"
-            >
-              <button
-                type="button"
-                class="scp-station-btn"
-                :title="item.name"
-                @click="handleStationMarkerClick(item.id)"
-              >
-                <span class="scp-dot" :style="{ backgroundColor: item.statusColor }"></span>
-                <span class="scp-name">{{ item.name }}</span>
-                <span class="scp-sub">
-                  {{ item.areaKm2 != null ? `${item.areaKm2}km²` : '非可用' }} · {{ item.poiCount }}POI
-                </span>
-              </button>
-              <div class="scp-toggles">
-                <button
-                  type="button"
-                  class="scp-chip"
-                  :class="{ 'is-on': item.markerVisible }"
-                  title="单独控制该充电站自身点位显示/隐藏"
-                  @click="toggleSingleStationMarkerVisibility(item.id)"
-                >
-                  站标
-                </button>
-                <button
-                  type="button"
-                  class="scp-chip is-voronoi"
-                  :class="{ 'is-on': item.singleVoronoiOn }"
-                  :disabled="!item.hasVoronoiOrArea"
-                  title="单独绘制/取消该站的 10 分钟泰森多边形"
-                  @click="toggleSingleVoronoiStation(item.id)"
-                >
-                  泰森
-                </button>
-                <button
-                  type="button"
-                  class="scp-chip is-poi"
-                  :class="{ 'is-on': item.poiOn }"
-                  :disabled="item.poiCount === 0"
-                  title="单独显示/隐藏该站泰森范围内的 5 类需求 POI 点位"
-                  @click="toggleStationPoiVisibility(item.id)"
-                >
-                  POI
-                </button>
-              </div>
-            </div>
-            <div v-if="stationControlItems.length === 0" class="scp-empty">
-              未找到匹配的充电站
-            </div>
-          </div>
-        </aside>
-      </div>
-
-      <!-- 服务监控模式：道路耗时/运行趋势口径提示 -->
-      <div v-if="serviceModeNote" class="mode-notice-pill" role="status">
-        {{ serviceModeNote }}
       </div>
 
       <!-- 服务监控模式：点击任意路段弹出速度规划与致堵依据 -->
@@ -2665,138 +2120,137 @@ onBeforeUnmount(() => {
         </div>
       </aside>
 
-      <!-- 左上角地图搜索联想框 -->
-      <MapSearchBox
-        :hex-grid-wgs84="rawHexGridWgs84"
-        :spatial-index="spatialGridIndex"
-        :demand-snapshot="demandSnapshot"
-        :disabled="!mapLoaded"
-        @select-suggestion="handleSelectSearchSuggestion"
-      />
-
-      <!-- 左下角纵向图例：服务监控纵向排列站点（可点选显隐）、泰森/重叠/路况与分站POI图例 -->
+      <!-- 右下角统一 Atlas 风格可折叠纯白图例浮卡（两页签共用，位于右侧缩放栏左侧） -->
       <div
-        v-if="isMonitoringTab"
-        class="service-legend-bar"
-        aria-label="服务监控地图纵向图例"
+        class="service-legend-bar is-atlas-legend"
+        :class="{ 'is-collapsed': serviceLegendCollapsed }"
+        :aria-label="isMonitoringTab ? '服务监控图层图例' : '需求分析图层图例'"
       >
-        <div class="service-legend-section">
-          <span class="service-legend-title">充电站点</span>
-          <button
-            type="button"
-            class="service-legend-entry is-toggle"
-            :class="{ 'is-muted': !visibleServiceStatusKeys.includes('available') }"
-            title="点击切换可用充电站点位显示/隐藏"
-            @click="toggleServiceStatusVisibility('available')"
-          >
-            <span class="service-legend-dot" :style="{ backgroundColor: SERVICE_STATION_STATUS.available.color }"></span>
-            <span>可用 ({{ serviceStationSummary.counts.available }})</span>
-          </button>
-          <button
-            type="button"
-            class="service-legend-entry is-toggle"
-            :class="{ 'is-muted': !visibleServiceStatusKeys.includes('unavailable') }"
-            title="点击切换停运/非公开站点位显示/隐藏"
-            @click="toggleServiceStatusVisibility('unavailable')"
-          >
-            <span class="service-legend-dot" :style="{ backgroundColor: SERVICE_STATION_STATUS.unavailable.color }"></span>
-            <span>停运 ({{ serviceStationSummary.counts.unavailable }})</span>
-          </button>
-          <button
-            type="button"
-            class="service-legend-entry is-toggle"
-            :class="{ 'is-muted': !visibleServiceStatusKeys.includes('review') }"
-            title="点击切换区外/待核站点位显示/隐藏"
-            @click="toggleServiceStatusVisibility('review')"
-          >
-            <span class="service-legend-dot" :style="{ backgroundColor: SERVICE_STATION_STATUS.review.color }"></span>
-            <span>区外 ({{ serviceStationSummary.counts.review }})</span>
-          </button>
-        </div>
+        <button
+          type="button"
+          class="atlas-legend-head"
+          :aria-expanded="!serviceLegendCollapsed"
+          @click="serviceLegendCollapsed = !serviceLegendCollapsed"
+        >
+          <span class="atlas-legend-label">
+            <svg class="pill-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+              <path d="M7 2.2 12 4.9 7 7.6 2 4.9 7 2.2Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
+              <path d="M2.2 7.8 7 10.4l4.8-2.6" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>图例</span>
+          </span>
+          <svg class="legend-chevron" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <path
+              :d="serviceLegendCollapsed ? 'M2.5 7.5 6 4l3.5 3.5' : 'M2.5 4.5 6 8l3.5-3.5'"
+              stroke="currentColor"
+              stroke-width="1.35"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
 
-        <span class="service-legend-divider" aria-hidden="true"></span>
-
-        <div v-if="serviceActiveMode === 'partition' && voronoiMode === 'single'" class="service-legend-section">
-          <span class="service-legend-title">10分纯车程</span>
-          <span class="service-legend-entry">
-            <span class="service-legend-swatch is-voronoi-single"></span>
-            <span>单站泰森多边形</span>
-          </span>
-          <span class="service-legend-entry">
-            <span class="service-legend-swatch is-overlap-outline"></span>
-            <span>10分可重叠范围</span>
-          </span>
-        </div>
-
-        <div v-else-if="serviceActiveMode === 'partition' && voronoiMode === 'voronoi'" class="service-legend-section">
-          <span class="service-legend-title">10分纯车程</span>
-          <span class="service-legend-entry">
-            <span class="service-legend-swatch is-voronoi"></span>
-            <span>全区泰森分区</span>
-          </span>
-          <span class="service-legend-entry">
-            <span class="service-legend-swatch is-overlap-outline"></span>
-            <span>选中/叠图范围</span>
-          </span>
-        </div>
-
-        <div v-else-if="serviceActiveMode === 'partition' && voronoiMode === 'overlap'" class="service-legend-section">
-          <span class="service-legend-title">10分重叠站数</span>
-          <span
-            v-for="band in OVERLAP_DEPTH_LEGEND"
-            :key="band.key"
-            class="service-legend-entry"
-          >
-            <span class="service-legend-swatch" :style="{ backgroundColor: band.color }"></span>
-            <span>{{ band.label }}</span>
-          </span>
-        </div>
-
-        <div v-else class="service-legend-section">
-          <span class="service-legend-title">路况（TTI）</span>
-          <span class="service-legend-entry">
-            <span class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.smooth.color }"></span>
-            <span>畅通</span>
-          </span>
-          <span class="service-legend-entry">
-            <span class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.slow.color }"></span>
-            <span>缓行</span>
-          </span>
-          <span class="service-legend-entry">
-            <span class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.congested.color }"></span>
-            <span>拥堵</span>
-          </span>
-        </div>
-
-        <template v-if="visibleStationPoiIds.length > 0">
-          <span class="service-legend-divider" aria-hidden="true"></span>
+        <template v-if="!serviceLegendCollapsed && isMonitoringTab">
           <div class="service-legend-section">
-            <span class="service-legend-title">本站 POI ({{ activeStationPoiTotalCount }})</span>
-            <span
-              v-for="cat in POI_CATEGORIES"
-              :key="cat.id"
-              class="service-legend-entry"
+            <span class="service-legend-title">充电站点</span>
+            <button
+              type="button"
+              class="service-legend-entry is-toggle"
+              :class="{ 'is-muted': !visibleServiceStatusKeys.includes('available') }"
+              title="点击切换可用充电站点位显示/隐藏"
+              @click="toggleServiceStatusVisibility('available')"
             >
+              <span class="service-legend-dot" :style="{ backgroundColor: SERVICE_STATION_STATUS.available.color }"></span>
+              <span>可用 ({{ serviceStationSummary.counts.available }})</span>
+            </button>
+            <button
+              type="button"
+              class="service-legend-entry is-toggle"
+              :class="{ 'is-muted': !visibleServiceStatusKeys.includes('unavailable') }"
+              title="点击切换停运/非公开站点位显示/隐藏"
+              @click="toggleServiceStatusVisibility('unavailable')"
+            >
+              <span class="service-legend-dot" :style="{ backgroundColor: SERVICE_STATION_STATUS.unavailable.color }"></span>
+              <span>停运 ({{ serviceStationSummary.counts.unavailable }})</span>
+            </button>
+            <button
+              type="button"
+              class="service-legend-entry is-toggle"
+              :class="{ 'is-muted': !visibleServiceStatusKeys.includes('review') }"
+              title="点击切换区外/待核站点位显示/隐藏"
+              @click="toggleServiceStatusVisibility('review')"
+            >
+              <span class="service-legend-dot" :style="{ backgroundColor: SERVICE_STATION_STATUS.review.color }"></span>
+              <span>区外 ({{ serviceStationSummary.counts.review }})</span>
+            </button>
+          </div>
+
+          <span class="service-legend-divider" aria-hidden="true"></span>
+
+          <div v-if="serviceActiveMode === 'partition' && voronoiMode === 'single'" class="service-legend-section">
+            <span class="service-legend-title">10分纯车程</span>
+            <span class="service-legend-entry">
+              <span class="service-legend-swatch is-voronoi-single"></span>
+              <span>单站泰森多边形</span>
+            </span>
+          </div>
+
+          <div v-else-if="serviceActiveMode === 'partition' && voronoiMode === 'voronoi'" class="service-legend-section">
+            <span class="service-legend-title">10分纯车程</span>
+            <span class="service-legend-entry">
+              <span class="service-legend-swatch is-voronoi"></span>
+              <span>全区泰森分区</span>
+            </span>
+          </div>
+
+          <div v-else class="service-legend-section">
+            <span class="service-legend-title">路况（TTI）</span>
+            <span class="service-legend-entry">
+              <span class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.smooth.color }"></span>
+              <span>畅通</span>
+            </span>
+            <span class="service-legend-entry">
+              <span class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.slow.color }"></span>
+              <span>缓行</span>
+            </span>
+            <span class="service-legend-entry">
+              <span class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.congested.color }"></span>
+              <span>拥堵</span>
+            </span>
+          </div>
+        </template>
+
+        <template v-else-if="!serviceLegendCollapsed">
+          <div class="service-legend-section">
+            <span class="service-legend-title">需求指数</span>
+            <div class="demand-heat-bar" aria-hidden="true"></div>
+            <div class="demand-heat-scale">
+              <span>低</span>
+              <span>中</span>
+              <span>高</span>
+            </div>
+          </div>
+
+          <span class="service-legend-divider" aria-hidden="true"></span>
+
+          <div class="service-legend-section">
+            <span v-if="boundaryVisible" class="service-legend-entry">
+              <span class="service-legend-swatch is-boundary-swatch"></span>
+              <span>魏都区界</span>
+            </span>
+            <span v-if="stationsVisible" class="service-legend-entry">
+              <span class="service-legend-dot" style="background-color: #2563eb;"></span>
+              <span>充电站 ({{ stationTotalCount }})</span>
+            </span>
+            <span v-for="cat in activePoiLegendCategories" :key="cat.id" class="service-legend-entry">
               <span class="service-legend-dot is-poi-dot" :style="{ backgroundColor: cat.color }"></span>
               <span>{{ cat.label }}</span>
             </span>
           </div>
         </template>
       </div>
-      <MapLegendControl
-        v-else
-        :mounted-ready="mapMounted"
-        :boundary-visible="boundaryVisible"
-        :hex-grid-visible="hexGridVisible"
-        :hex-side-length-m="hexSideLengthM"
-        :selected-grid-summary="legendSelectedSummary"
-        :stations-visible="stationsVisible"
-        :station-total-count="stationTotalCount"
-        :has-user-location="!!userLocationWgs84 && !locationError"
-        :active-poi-categories="activePoiLegendCategories"
-      />
 
-      <!-- 右上角控件竖排组：正北方向按钮 + 下方统一样式的定位按钮 -->
+      <!-- 右上角控件竖排组：正北方向 + 定位 + 复位魏都区 -->
       <div class="map-top-right-controls">
         <button
           type="button"
@@ -2827,6 +2281,20 @@ onBeforeUnmount(() => {
               stroke-width="1.3"
               stroke-linecap="round"
             />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="map-tool-btn"
+          title="复位魏都区全景"
+          aria-label="复位魏都区全景"
+          @click="resetDistrictView"
+        >
+          <svg class="globe-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.35" />
+            <ellipse cx="8" cy="8" rx="2.9" ry="6" stroke="currentColor" stroke-width="1.2" />
+            <path d="M2.4 6h11.2M2.4 10h11.2" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" />
           </svg>
         </button>
       </div>
@@ -2907,6 +2375,25 @@ onBeforeUnmount(() => {
   overflow: hidden;
 }
 
+/* 全应用 Atlas 全屏地图画布模式：取消外框圆角，释放满屏视野，并将高德比例尺移至左侧悬浮岛外侧 */
+.demand-map-card.is-atlas-fullbleed {
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.demand-map-card.is-atlas-fullbleed :deep(.amap-scalecontrol) {
+  left: 344px !important;
+  bottom: 32px !important;
+  z-index: 10 !important;
+}
+
+.demand-map-card.is-atlas-fullbleed :deep(.amap-logo),
+.demand-map-card.is-atlas-fullbleed :deep(.amap-copyright) {
+  left: 344px !important;
+  z-index: 10 !important;
+}
+
 .card-toolbar {
   position: relative;
   z-index: 10;
@@ -2929,7 +2416,7 @@ onBeforeUnmount(() => {
 
 .card-title {
   margin: 0;
-  font-size: 13.5px;
+  font-size: 12.5px;
   font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--text-primary, #111827);
@@ -3220,15 +2707,15 @@ onBeforeUnmount(() => {
 
 .map-3d-btn:hover {
   background: #ffffff;
-  border-color: #0f766e;
-  color: #0f766e;
+  border-color: #2563eb;
+  color: #2563eb;
 }
 
 .map-3d-btn.is-active {
-  background: #0f766e;
-  border-color: #0f766e;
+  background: #2563eb;
+  border-color: #2563eb;
   color: #ffffff;
-  box-shadow: 0 4px 12px rgba(15, 118, 110, 0.34);
+  box-shadow: 0 4px 12px rgba(37, 99, 235, 0.34);
 }
 
 .zoom-controls {
@@ -3372,14 +2859,78 @@ onBeforeUnmount(() => {
   max-height: calc(100% - 140px);
   overflow-y: auto;
   padding: 8px 10px;
-  border: 1px solid var(--border-strong, rgba(15, 23, 42, 0.14));
-  border-radius: var(--radius-control, 8px);
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  border-radius: 12px;
   background: rgba(255, 255, 255, 0.96);
-  box-shadow: var(--shadow-card, 0 1px 2px rgba(15, 23, 42, 0.04));
-  backdrop-filter: blur(6px);
-  font-size: 11px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 8px 24px rgba(15, 23, 42, 0.09);
+  backdrop-filter: blur(12px);
+  font-size: 10.5px;
   font-variant-numeric: tabular-nums;
   color: var(--text-secondary, #4b5565);
+}
+
+.service-legend-bar.is-atlas-legend {
+  left: auto;
+  right: 58px;
+  bottom: 14px;
+  z-index: 15;
+  min-width: 132px;
+}
+
+.service-legend-bar.is-atlas-legend.is-collapsed {
+  min-width: 78px;
+  padding: 6px 10px;
+}
+
+.atlas-legend-head {
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary, #111827);
+  cursor: pointer;
+}
+
+.atlas-legend-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.pill-sym {
+  width: 11.5px;
+  height: 11.5px;
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+
+.legend-chevron {
+  width: 11px;
+  height: 11px;
+  color: #64748b;
+}
+
+.atlas-top-pill {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 14;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px 4px 5px;
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 8px 24px rgba(15, 23, 42, 0.09);
+  backdrop-filter: blur(14px);
 }
 
 .service-legend-section {
@@ -3457,9 +3008,9 @@ onBeforeUnmount(() => {
 
 .road-inspect-pill {
   position: absolute;
-  top: 56px;
-  left: 12px;
-  z-index: 10;
+  top: 58px;
+  left: 344px;
+  z-index: 16;
   width: 272px;
   padding: 9px 11px;
   border: 1px solid var(--border-strong, rgba(15, 23, 42, 0.14));
@@ -3537,40 +3088,25 @@ onBeforeUnmount(() => {
   line-height: 1.35;
 }
 
-.voronoi-control-bar {
-  position: absolute;
-  top: 12px;
-  left: 296px;
-  z-index: 9;
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  max-width: calc(100% - 360px);
-  padding: 4px 8px 4px 5px;
-  border: 1px solid var(--border-strong, rgba(15, 23, 42, 0.14));
-  border-radius: var(--radius-control, 8px);
-  background: rgba(255, 255, 255, 0.96);
-  box-shadow: var(--shadow-card, 0 1px 2px rgba(15, 23, 42, 0.04));
-  backdrop-filter: blur(6px);
-}
-
 .voronoi-seg-group {
   display: inline-flex;
   align-items: center;
   gap: 2px;
   padding: 2px;
-  border-radius: 6px;
+  border-radius: 7px;
   background: #f1f5f9;
 }
 
 .voronoi-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   height: 24px;
   padding: 0 9px;
   border: none;
   border-radius: 5px;
   background: transparent;
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
   color: #475569;
   cursor: pointer;
@@ -3579,281 +3115,16 @@ onBeforeUnmount(() => {
 }
 
 .voronoi-seg-btn.is-active {
-  background: #0f766e;
+  background: #2563eb;
   color: #ffffff;
 }
 
 .voronoi-meta-stat {
-  font-size: 11px;
-  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
   color: #475569;
   white-space: nowrap;
-}
-
-.voronoi-clear-pin-btn {
-  height: 22px;
-  padding: 0 7px;
-  border: 1px solid rgba(15, 118, 110, 0.3);
-  border-radius: 999px;
-  background: #f0fdfa;
-  color: #0f766e;
-  font-size: 11px;
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.voronoi-clear-pin-btn:hover {
-  background: #ccfbf1;
-}
-
-.voronoi-clear-pin-btn.is-poi {
-  border-color: rgba(37, 99, 235, 0.3);
-  background: #eff6ff;
-  color: #1d4ed8;
-}
-
-.voronoi-clear-pin-btn.is-poi:hover {
-  background: #dbeafe;
-}
-
-.voronoi-panel-trigger {
-  height: 24px;
-  padding: 0 8px;
-  border: 1px solid #cbd5e1;
-  border-radius: 6px;
-  background: #ffffff;
-  font-size: 11.5px;
-  font-weight: 600;
-  color: #334155;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.voronoi-panel-trigger:hover,
-.voronoi-panel-trigger.is-open {
-  border-color: #0f766e;
-  background: #f0fdfa;
-  color: #0f766e;
-}
-
-.voronoi-trigger-badge {
-  min-width: 15px;
-  height: 15px;
-  padding: 0 4px;
-  border-radius: 999px;
-  background: #2563eb;
-  color: #ffffff;
-  font-size: 10px;
-  font-weight: 700;
-  line-height: 15px;
-  text-align: center;
-}
-
-.station-control-popover {
-  position: absolute;
-  top: calc(100% + 6px);
-  left: 0;
-  z-index: 16;
-  width: 344px;
-  max-height: 360px;
-  padding: 8px 10px;
-  border: 1px solid var(--border-strong, rgba(15, 23, 42, 0.16));
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.98);
-  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14);
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-
-.scp-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.scp-title {
-  font-size: 12px;
-  font-weight: 700;
-  color: #0f172a;
-}
-
-.scp-close {
-  border: none;
-  background: transparent;
-  font-size: 16px;
-  line-height: 1;
-  color: #64748b;
-  cursor: pointer;
-  padding: 0 2px;
-}
-
-.scp-search-row {
-  display: flex;
-}
-
-.scp-search-input {
-  width: 100%;
-  height: 28px;
-  padding: 0 8px;
-  border: 1px solid #cbd5e1;
-  border-radius: 6px;
-  background: #f8fafc;
-  font-size: 11.5px;
-  color: #0f172a;
-  outline: none;
-}
-
-.scp-search-input:focus {
-  border-color: #0f766e;
-  background: #ffffff;
-}
-
-.scp-quick-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.scp-quick-btn {
-  height: 22px;
-  padding: 0 8px;
-  border: 1px solid #cbd5e1;
-  border-radius: 5px;
-  background: #f8fafc;
-  font-size: 11px;
-  font-weight: 600;
-  color: #334155;
-  cursor: pointer;
-}
-
-.scp-quick-btn:hover:not(:disabled) {
-  border-color: #0f766e;
-  color: #0f766e;
-  background: #f0fdfa;
-}
-
-.scp-quick-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.scp-list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  overflow-y: auto;
-  max-height: 242px;
-  padding-right: 2px;
-}
-
-.scp-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 4px 6px;
-  border: 1px solid rgba(15, 23, 42, 0.06);
-  border-radius: 6px;
-  background: #ffffff;
-}
-
-.scp-item.is-selected {
-  border-color: rgba(15, 118, 110, 0.36);
-  background: #f0fdfa;
-}
-
-.scp-station-btn {
-  flex: 1;
-  min-width: 0;
-  border: none;
-  background: transparent;
-  padding: 0;
-  display: grid;
-  grid-template-columns: 8px minmax(0, 1fr);
-  grid-template-rows: auto auto;
-  column-gap: 6px;
-  row-gap: 1px;
-  align-items: center;
-  text-align: left;
-  cursor: pointer;
-}
-
-.scp-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  grid-row: 1 / 3;
-}
-
-.scp-name {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: #0f172a;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.scp-sub {
-  font-size: 10px;
-  font-family: var(--font-mono);
-  color: #64748b;
-}
-
-.scp-toggles {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  flex-shrink: 0;
-}
-
-.scp-chip {
-  height: 21px;
-  padding: 0 5px;
-  border: 1px solid #cbd5e1;
-  border-radius: 4px;
-  background: #f8fafc;
-  font-size: 10.5px;
-  font-weight: 600;
-  color: #64748b;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.scp-chip:disabled {
-  opacity: 0.38;
-  cursor: not-allowed;
-}
-
-.scp-chip.is-on {
-  border-color: #334155;
-  background: #334155;
-  color: #ffffff;
-}
-
-.scp-chip.is-voronoi.is-on {
-  border-color: #0f766e;
-  background: #0f766e;
-  color: #ffffff;
-}
-
-.scp-chip.is-poi.is-on {
-  border-color: #2563eb;
-  background: #2563eb;
-  color: #ffffff;
-}
-
-.scp-empty {
-  padding: 12px 0;
-  text-align: center;
-  font-size: 11.5px;
-  color: #94a3b8;
 }
 
 .service-legend-swatch {
@@ -3864,17 +3135,32 @@ onBeforeUnmount(() => {
 }
 
 .service-legend-swatch.is-voronoi {
-  background: rgba(219, 234, 254, 0.78);
-  border: 1.5px solid #1e293b;
+  background: conic-gradient(#ddd6fe 0 90deg, #a7f3d0 90deg 180deg, #fde68a 180deg 270deg, #fbcfe8 270deg 360deg);
+  border: 1.4px solid #475569;
 }
 
 .service-legend-swatch.is-voronoi-single {
-  background: rgba(219, 234, 254, 0.88);
-  border: 2px solid #0f766e;
+  background: rgba(221, 214, 254, 0.88);
+  border: 2px solid #7c3aed;
 }
 
-.service-legend-swatch.is-overlap-outline {
-  background: rgba(15, 118, 110, 0.18);
-  border: 1.5px dashed #0f766e;
+.service-legend-swatch.is-boundary-swatch {
+  background: rgba(100, 116, 139, 0.08);
+  border: 1.8px solid #334155;
+}
+
+.demand-heat-bar {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #a7f3d0 0%, #6ee7b7 25%, #fde047 52%, #fb923c 78%, #f97316 100%);
+}
+
+.demand-heat-scale {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  font-size: 9.5px;
+  color: #64748b;
 }
 </style>

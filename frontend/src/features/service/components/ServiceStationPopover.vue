@@ -1,12 +1,12 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { computeCardResponsiveScale } from '../models/serviceMonitoringSummary.js'
+import { buildServiceLiveStatusSnapshot } from '../models/serviceLiveStatus.js'
 import { computePopoverWireLayout } from '../models/serviceMap.js'
 
-// 服务监控地图右侧按需弹出的「站点条件」浮窗 + 电线连接标注组件（支持自由拖拽位移、拖拉缩放大小与内容自适应）：
-// 1. 展示选中站点的真实 S04 属性（交直流枪数、装机功率、营业时间、当前时段电价与可用率），缺失值显示「未知」；
-// 2. 支持按住标题栏在地图画布内自由拖拽移动、按住右下角手柄拖拉调节宽高，内部文字与栅格随 --card-scale 等比缩放；
-// 3. 使用 SVG 虚线电话线（电线）从浮窗朝向站点的一侧平滑连向地图上的选中充电站坐标点。
+// 服务监控地图点击充电站弹出的「站点详情与排队时长」浮窗：
+// 1. 默认固定在地图左侧（紧邻搜索框下方，点击不同站点不乱跳），并随地图比例尺（zoom）平滑等比缩放大小；
+// 2. 无顶部粗色条，全面采用符号化 SVG 图标聚焦展示预估排队时长/负荷与核心基础数据；
+// 3. 支持按住顶部栏微调位置、拖拽右下角手柄自定义基准宽高（双击手柄一键复位），并用虚线连向选中充电站。
 
 const PERIOD_LABELS = {
   early_morning: '凌晨',
@@ -15,24 +15,33 @@ const PERIOD_LABELS = {
   night: '夜间',
 }
 
-const DEFAULT_CARD_WIDTH = 282
-const DEFAULT_CARD_HEIGHT = 272
-const MIN_CARD_WIDTH = 224
-const MAX_CARD_WIDTH = 460
-const MIN_CARD_HEIGHT = 188
-const MAX_CARD_HEIGHT = 440
+const BASE_ZOOM = 14.8
+const DEFAULT_BASE_WIDTH = 258
+const DEFAULT_CARD_HEIGHT = 216
+const INITIAL_POSITION = { x: 12, y: 52 }
 const STAGE_MARGIN = 12
-const DEFAULT_RIGHT_OFFSET = 54
-const DEFAULT_TOP_OFFSET = 12
 
 const props = defineProps({
   station: {
     type: Object,
     required: true,
   },
+  dayType: {
+    type: String,
+    default: 'weekday',
+  },
   timePeriod: {
     type: String,
     default: 'morning',
+  },
+  activeHour: {
+    type: Number,
+    default: 9,
+  },
+  // 当前地图缩放层级（与比例尺同步），驱动弹窗尺寸等比缩放
+  zoom: {
+    type: Number,
+    default: BASE_ZOOM,
   },
   // 选中充电站在 .map-stage 内的实时屏幕像素坐标 { x, y }
   targetPoint: {
@@ -44,47 +53,15 @@ const props = defineProps({
     type: Object,
     default: () => ({ width: 800, height: 540 }),
   },
-  // 当前情景下该站的 10 分钟纯道路耗时泰森与可重叠影响范围指标（不计排队）
-  voronoiMetrics: {
-    type: Object,
-    default: null,
-  },
-  // 是否已固定在地图上叠加对比该站的 10 分钟可重叠范围
-  isOverlapPinned: {
-    type: Boolean,
-    default: false,
-  },
-  // 是否已单独绘制该站的 10 分钟泰森多边形
-  isSingleVoronoiActive: {
-    type: Boolean,
-    default: false,
-  },
-  // 是否已单独开启该站范围内的 5 类需求 POI 点位显示
-  isStationPoiVisible: {
-    type: Boolean,
-    default: false,
-  },
-  // 该站泰森区（或 10 分钟服务面）内包含的 POI 数量
-  stationPoiCount: {
-    type: Number,
-    default: 0,
-  },
 })
 
-const emit = defineEmits([
-  'close',
-  'focus-station',
-  'toggle-pin-overlap',
-  'toggle-single-voronoi',
-  'toggle-station-poi',
-])
+const emit = defineEmits(['close'])
 
 const cardEl = ref(null)
-// 用户手动拖拽后的坐标；未拖拽前为 null（默认贴靠右上角工具条左侧）
-const userPosition = ref(null)
-const customWidth = ref(DEFAULT_CARD_WIDTH)
-const customHeight = ref(null)
-const measuredSize = ref({ width: DEFAULT_CARD_WIDTH, height: DEFAULT_CARD_HEIGHT })
+const userPosition = ref({ ...INITIAL_POSITION })
+const baseWidth = ref(DEFAULT_BASE_WIDTH)
+const baseHeight = ref(null)
+const measuredSize = ref({ width: DEFAULT_BASE_WIDTH, height: DEFAULT_CARD_HEIGHT })
 const isDragging = ref(false)
 const isResizing = ref(false)
 
@@ -96,15 +73,92 @@ function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value))
 }
 
-function formatNullableMetric(value, suffix = '') {
+const liveSnapshot = computed(() => buildServiceLiveStatusSnapshot({
+  dayType: props.dayType,
+  activeHour: props.activeHour,
+  selectedStation: props.station,
+}))
+
+const queueInfo = computed(() => liveSnapshot.value.queue || {
+  estimatedMinutes: null,
+  queueVehicles: null,
+  level: 'unknown',
+  label: '数据待补',
+  displayValue: '未知',
+  detail: '缺少枪数或负荷参数',
+})
+
+const loadBarWidth = computed(() => {
+  const pct = liveSnapshot.value.currentLoadPct
+  if (typeof pct !== 'number' || !Number.isFinite(pct)) return '0%'
+  return `${clamp(pct, 0, 100)}%`
+})
+
+const accentColor = computed(() => {
+  const level = queueInfo.value.level
+  if (level === 'smooth') return '#0f766e'
+  if (level === 'mild' || level === 'busy') return '#d97706'
+  if (level === 'congested') return '#dc2626'
+  return '#64748b'
+})
+
+function formatPowerKw(value) {
   if (value === null || value === undefined) return '未知'
-  return `${value}${suffix}`
+  return `${Math.round(value)} kW`
 }
+
+function formatPrice(value) {
+  if (value === null || value === undefined) return '未知'
+  return `${value.toFixed(2)} 元/度`
+}
+
+function formatAvailability(rate) {
+  if (rate === null || rate === undefined) return '未知'
+  return `${(rate * 100).toFixed(1)}%`
+}
+
+const parkingSummaryText = computed(() => {
+  const fee = props.station.parkingFeePerHour
+  const freeMin = props.station.freeParkingMinutes
+  if (fee === 0) return '免费停车'
+  const parts = []
+  if (fee !== null && fee !== undefined) {
+    parts.push(`${fee}元/时`)
+  }
+  if (freeMin !== null && freeMin !== undefined && freeMin > 0) {
+    parts.push(`免 ${Math.round(freeMin)} 分`)
+  }
+  if (parts.length > 0) return parts.join(' · ')
+  return props.station.statusLabel || '情景站点'
+})
+
+// 跟随地图比例尺（zoom）的缩放系数：放大地图（比例尺变小）时弹窗等比放大，缩小地图（比例尺变大）时等比收紧
+const zoomScale = computed(() => {
+  const safeZoom = Number.isFinite(props.zoom) ? props.zoom : BASE_ZOOM
+  return clamp(2 ** ((safeZoom - BASE_ZOOM) * 0.1), 0.82, 1.16)
+})
+
+// 叠加手动拖拽宽度的综合字体/间距比例因子
+const popupScale = computed(() => {
+  const widthRatio = baseWidth.value / DEFAULT_BASE_WIDTH
+  return clamp(zoomScale.value * Math.sqrt(widthRatio), 0.78, 1.24)
+})
 
 const stageBounds = computed(() => ({
   width: Math.max(320, Number(props.stageSize?.width) || 800),
   height: Math.max(240, Number(props.stageSize?.height) || 540),
 }))
+
+const displayWidth = computed(() => {
+  const maxW = Math.max(200, stageBounds.value.width - STAGE_MARGIN * 2)
+  return Math.round(clamp(baseWidth.value * zoomScale.value, 200, maxW))
+})
+
+const displayHeight = computed(() => {
+  if (baseHeight.value == null) return null
+  const maxH = Math.max(180, stageBounds.value.height - STAGE_MARGIN * 2)
+  return Math.round(clamp(baseHeight.value * zoomScale.value, 180, maxH))
+})
 
 function measureCardSize() {
   if (!cardEl.value) return
@@ -118,36 +172,18 @@ function measureCardSize() {
 }
 
 watch(
-  [() => props.station?.id, customWidth, customHeight],
+  [() => props.station?.id, () => props.activeHour, () => props.dayType, displayWidth, displayHeight],
   () => {
     requestAnimationFrame(measureCardSize)
   },
 )
 
-const cardScale = computed(() => {
-  if (customWidth.value === DEFAULT_CARD_WIDTH && customHeight.value == null) {
-    return 1
-  }
-  return computeCardResponsiveScale({
-    width: customWidth.value || DEFAULT_CARD_WIDTH,
-    height: customHeight.value || DEFAULT_CARD_HEIGHT,
-    baseWidth: DEFAULT_CARD_WIDTH,
-    baseHeight: DEFAULT_CARD_HEIGHT,
-  })
-})
-
-// 计算钳制在地图容器安全边界内的浮窗左上角坐标
 const clampedPosition = computed(() => {
-  const cardW = customWidth.value || measuredSize.value.width || DEFAULT_CARD_WIDTH
-  const cardH = customHeight.value || measuredSize.value.height || DEFAULT_CARD_HEIGHT
-  const defaultX = stageBounds.value.width - cardW - DEFAULT_RIGHT_OFFSET
-  const defaultY = DEFAULT_TOP_OFFSET
-  const rawX = userPosition.value ? userPosition.value.x : defaultX
-  const rawY = userPosition.value ? userPosition.value.y : defaultY
-
+  const cardW = displayWidth.value || measuredSize.value.width
+  const cardH = displayHeight.value ?? measuredSize.value.height
   return {
-    x: Math.round(clamp(rawX, STAGE_MARGIN, stageBounds.value.width - cardW - STAGE_MARGIN)),
-    y: Math.round(clamp(rawY, STAGE_MARGIN, stageBounds.value.height - cardH - STAGE_MARGIN)),
+    x: Math.round(clamp(userPosition.value.x, STAGE_MARGIN, stageBounds.value.width - cardW - STAGE_MARGIN)),
+    y: Math.round(clamp(userPosition.value.y, STAGE_MARGIN, stageBounds.value.height - cardH - STAGE_MARGIN)),
   }
 })
 
@@ -155,23 +191,22 @@ const cardStyle = computed(() => {
   const style = {
     left: `${clampedPosition.value.x}px`,
     top: `${clampedPosition.value.y}px`,
-    width: `${customWidth.value}px`,
-    '--card-scale': String(cardScale.value),
+    width: `${displayWidth.value}px`,
+    '--popover-accent': accentColor.value,
+    '--popup-scale': popupScale.value.toFixed(3),
   }
-  if (customHeight.value != null) {
-    style.height = `${customHeight.value}px`
+  if (displayHeight.value != null) {
+    style.height = `${displayHeight.value}px`
   }
   return style
 })
-
-const wireColor = computed(() => props.station?.statusColor || '#0f766e')
 
 const wireLayout = computed(() => computePopoverWireLayout({
   cardRect: {
     x: clampedPosition.value.x,
     y: clampedPosition.value.y,
-    width: customWidth.value || measuredSize.value.width || DEFAULT_CARD_WIDTH,
-    height: customHeight.value || measuredSize.value.height || DEFAULT_CARD_HEIGHT,
+    width: measuredSize.value.width || displayWidth.value,
+    height: displayHeight.value ?? measuredSize.value.height,
   },
   targetPoint: props.targetPoint,
   stageSize: stageBounds.value,
@@ -189,8 +224,8 @@ function startDrag(event) {
   const startY = event.clientY
   const originX = clampedPosition.value.x
   const originY = clampedPosition.value.y
-  const cardW = customWidth.value || measuredSize.value.width || DEFAULT_CARD_WIDTH
-  const cardH = customHeight.value || measuredSize.value.height || DEFAULT_CARD_HEIGHT
+  const cardW = measuredSize.value.width || displayWidth.value
+  const cardH = displayHeight.value ?? measuredSize.value.height
 
   function handlePointerMove(moveEvent) {
     const nextX = clamp(
@@ -220,25 +255,28 @@ function startDrag(event) {
   activePointerCleanup = stopDrag
 }
 
+// 拖拽右下角手柄自定义弹窗基准宽高（缩放比例尺时仍按新基准平滑联动）
 function startResize(event) {
   if (event.button !== 0) return
   event.preventDefault()
   event.stopPropagation()
 
   activePointerCleanup?.()
-  measureCardSize()
   isResizing.value = true
 
   const startX = event.clientX
   const startY = event.clientY
-  const startW = customWidth.value || measuredSize.value.width || DEFAULT_CARD_WIDTH
-  const startH = customHeight.value || measuredSize.value.height || DEFAULT_CARD_HEIGHT
+  const startDisplayW = measuredSize.value.width || displayWidth.value
+  const startDisplayH = displayHeight.value ?? measuredSize.value.height
+  const scale = zoomScale.value || 1
+  const maxAllowedW = Math.max(220, stageBounds.value.width - clampedPosition.value.x - STAGE_MARGIN)
+  const maxAllowedH = Math.max(200, stageBounds.value.height - clampedPosition.value.y - STAGE_MARGIN)
 
   function handlePointerMove(moveEvent) {
-    const maxW = Math.min(MAX_CARD_WIDTH, stageBounds.value.width - clampedPosition.value.x - STAGE_MARGIN)
-    const maxH = Math.min(MAX_CARD_HEIGHT, stageBounds.value.height - clampedPosition.value.y - STAGE_MARGIN)
-    customWidth.value = Math.round(clamp(startW + (moveEvent.clientX - startX), MIN_CARD_WIDTH, maxW))
-    customHeight.value = Math.round(clamp(startH + (moveEvent.clientY - startY), MIN_CARD_HEIGHT, maxH))
+    const nextDisplayW = clamp(startDisplayW + (moveEvent.clientX - startX), 210, Math.min(440, maxAllowedW))
+    const nextDisplayH = clamp(startDisplayH + (moveEvent.clientY - startY), 196, Math.min(460, maxAllowedH))
+    baseWidth.value = Math.round(clamp(nextDisplayW / scale, 210, 400))
+    baseHeight.value = Math.round(clamp(nextDisplayH / scale, 196, 420))
   }
 
   function stopResize() {
@@ -247,7 +285,6 @@ function startResize(event) {
     window.removeEventListener('pointerup', stopResize)
     window.removeEventListener('pointercancel', stopResize)
     activePointerCleanup = null
-    requestAnimationFrame(measureCardSize)
   }
 
   window.addEventListener('pointermove', handlePointerMove)
@@ -257,8 +294,9 @@ function startResize(event) {
 }
 
 function resetSize() {
-  customWidth.value = DEFAULT_CARD_WIDTH
-  customHeight.value = null
+  baseWidth.value = DEFAULT_BASE_WIDTH
+  baseHeight.value = null
+  userPosition.value = { ...INITIAL_POSITION }
   requestAnimationFrame(measureCardSize)
 }
 
@@ -280,34 +318,31 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="station-popover-overlay" aria-live="polite">
-    <!-- 虚线电话线（电线）连接图层：从浮窗侧边锚点连向被选中的充电站坐标点 -->
+    <!-- 轻量虚线连线：从卡片最近边缘连向地图上的选中充电站 -->
     <svg
       v-if="wireLayout.visible"
       class="station-wire-svg"
       aria-hidden="true"
     >
-      <path
-        :d="wireLayout.wirePath"
-        class="wire-halo"
-      />
+      <path :d="wireLayout.wirePath" class="wire-halo" />
       <path
         :d="wireLayout.wirePath"
         class="wire-line"
-        :style="{ stroke: wireColor }"
+        :style="{ stroke: accentColor }"
       />
       <circle
         :cx="wireLayout.anchorX"
         :cy="wireLayout.anchorY"
-        r="3.2"
+        r="3"
         class="wire-card-node"
-        :style="{ stroke: wireColor }"
+        :style="{ stroke: accentColor }"
       />
       <circle
         :cx="wireLayout.tx"
         :cy="wireLayout.ty"
-        r="4.5"
+        r="4"
         class="wire-station-node"
-        :style="{ fill: wireColor }"
+        :style="{ fill: accentColor }"
       />
     </svg>
 
@@ -316,29 +351,25 @@ onBeforeUnmount(() => {
       class="station-detail-card"
       :class="{ 'is-dragging': isDragging, 'is-resizing': isResizing }"
       :style="cardStyle"
-      aria-label="站点条件详情"
+      aria-label="充电站数据与排队时长"
     >
+      <!-- 顶部精简地址与关闭栏（不重复展示左上角已有站名，按住可拖动） -->
       <header
         class="detail-head"
-        title="按住拖动可调整站点详情卡位置"
+        title="按住可拖动卡片位置"
         @pointerdown="startDrag"
       >
-        <div class="detail-title-group">
-          <div class="detail-title-row">
-            <span class="drag-grip" aria-hidden="true">⋮⋮</span>
-            <h3 class="detail-title">{{ props.station.name }}</h3>
-          </div>
-          <span
-            class="detail-status-badge"
-            :style="{
-              backgroundColor: props.station.statusBadgeBg,
-              borderColor: props.station.statusBadgeBorder,
-              color: props.station.statusBadgeText,
-            }"
-          >
-            {{ props.station.statusLabel }}
-          </span>
-        </div>
+        <p class="detail-address" :title="props.station.address || '当前选中站点'">
+          <svg class="addr-icon" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+            <path
+              d="M7 1.4a4.1 4.1 0 0 0-4.1 4.1c0 2.9 4.1 7.1 4.1 7.1s4.1-4.2 4.1-7.1A4.1 4.1 0 0 0 7 1.4Z"
+              stroke="currentColor"
+              stroke-width="1.25"
+            />
+            <circle cx="7" cy="5.5" r="1.4" stroke="currentColor" stroke-width="1.2" />
+          </svg>
+          <span>{{ props.station.address || '排队与站点参数' }}</span>
+        </p>
         <button
           type="button"
           class="detail-close-btn"
@@ -349,156 +380,123 @@ onBeforeUnmount(() => {
         </button>
       </header>
 
-      <p v-if="props.station.address" class="detail-address">
-        {{ props.station.address }}
-      </p>
-
-      <div class="detail-grid">
-        <div class="detail-cell">
-          <span class="cell-label">交直流枪数</span>
-          <strong class="cell-value">
-            快 {{ formatNullableMetric(props.station.dcGuns) }} · 慢 {{ formatNullableMetric(props.station.acGuns) }}
-          </strong>
-        </div>
-        <div class="detail-cell">
-          <span class="cell-label">装机功率</span>
-          <strong class="cell-value">
-            {{ formatNullableMetric(props.station.installedPowerKw, ' kW') }}
-          </strong>
-        </div>
-        <div class="detail-cell">
-          <span class="cell-label">营业时间</span>
-          <strong class="cell-value">
-            {{ props.station.openingHours || '未知' }}
-          </strong>
-        </div>
-        <div class="detail-cell">
-          <span class="cell-label">{{ PERIOD_LABELS[props.timePeriod] || '当前' }}电价</span>
-          <strong class="cell-value">
-            {{ props.station.currentPeriodPrice != null ? `${props.station.currentPeriodPrice.toFixed(2)} 元/度` : '未知' }}
-          </strong>
-        </div>
-      </div>
-
-      <div class="detail-meta-row">
-        <span>可用率：{{ props.station.availabilityRate != null ? `${(props.station.availabilityRate * 100).toFixed(1)}%` : '未知' }}</span>
-        <span>{{ props.station.isSimulated ? '情景补全数据' : '原始观测' }}</span>
-      </div>
-
-      <div v-if="props.station.roadAnnotation" class="road-annotation-box">
-        <div class="road-ann-head">
-          <span class="road-ann-title">路网服务能力标注</span>
-          <span
-            class="road-cap-badge"
-            :class="`is-${props.station.roadAnnotation.serviceCapabilityTone}`"
-          >
-            {{ props.station.roadAnnotation.serviceCapabilityLabel }}
+      <!-- 核心焦点：符号化排队时长与负荷进度 -->
+      <section class="queue-hero" :class="`is-${queueInfo.level}`">
+        <div class="queue-top-row">
+          <span class="queue-caption">
+            <svg class="mini-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+              <path
+                d="M4 1.8h6M4 12.2h6M4.7 1.8v2.1c0 1.2 2.3 2.3 2.3 3.1s-2.3 1.9-2.3 3.1v2.1M9.3 1.8v2.1c0 1.2-2.3 2.3-2.3 3.1s2.3 1.9 2.3 3.1v2.1"
+                stroke="currentColor"
+                stroke-width="1.2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span>排队 · {{ liveSnapshot.currentLabel }}</span>
+          </span>
+          <span class="queue-pill" :class="`is-${queueInfo.level}`">
+            {{ queueInfo.label }}
           </span>
         </div>
-        <div class="road-ann-grid">
-          <div class="road-ann-item">
-            <span class="cell-label">接入道路</span>
-            <strong class="road-ann-val">
-              {{ props.station.roadAnnotation.snappedRoadName || props.station.roadAnnotation.snappedHighwayLabel || '未知' }}
-            </strong>
-          </div>
-          <div class="road-ann-item">
-            <span class="cell-label">站周 500m 路况</span>
-            <strong class="road-ann-val" :style="{ color: props.station.roadAnnotation.nearbyBadgeText }">
-              {{ props.station.roadAnnotation.nearbyAvgSpeedKmh != null
-                ? `${props.station.roadAnnotation.nearbyAvgSpeedKmh} km/h · ${props.station.roadAnnotation.nearbyStatusLabel}`
-                : '未知' }}
-            </strong>
-          </div>
-          <div class="road-ann-item">
-            <span class="cell-label">10分钟可达路网</span>
-            <strong class="road-ann-val">
-              {{ props.station.roadAnnotation.reachable10MinRoadKm != null
-                ? `${props.station.roadAnnotation.reachable10MinRoadKm} km`
-                : '未知' }}
-              <template v-if="props.station.roadAnnotation.peakShrinkPct > 0">
-                （-{{ props.station.roadAnnotation.peakShrinkPct }}%）
-              </template>
-            </strong>
-          </div>
-          <div class="road-ann-item">
-            <span class="cell-label">10分钟可达 POI</span>
-            <strong class="road-ann-val">
-              {{ props.station.roadAnnotation.reachable10MinPoiCount != null
-                ? `${props.station.roadAnnotation.reachable10MinPoiCount} 处`
-                : '未知' }}
-            </strong>
-          </div>
-          <div v-if="props.voronoiMetrics?.hasServiceArea" class="road-ann-item">
-            <span class="cell-label">10分可重叠范围</span>
-            <strong class="road-ann-val">
-              {{ props.voronoiMetrics.serviceAreaKm2 }} km²（{{ props.voronoiMetrics.serviceCoveragePct }}%）
-            </strong>
-          </div>
-          <div v-if="props.voronoiMetrics" class="road-ann-item">
-            <span class="cell-label">泰森主导区(无排队)</span>
-            <strong class="road-ann-val">
-              {{ props.voronoiMetrics.hasVoronoiRegion
-                ? `${props.voronoiMetrics.voronoiAreaKm2} km² · ${props.voronoiMetrics.voronoiAvgTravelMin}分`
-                : '紧邻更近站' }}
-            </strong>
+
+        <div class="queue-main-row">
+          <strong class="queue-duration">{{ queueInfo.displayValue }}</strong>
+          <span v-if="liveSnapshot.currentLoadPct !== null" class="queue-load-text">
+            <svg class="mini-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+              <path d="M2.2 9.8a5.2 5.2 0 1 1 9.6 0" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
+              <path d="M7 9.4 9.6 6.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+            </svg>
+            <span>{{ liveSnapshot.currentLoadPct.toFixed(1) }}%</span>
+          </span>
+        </div>
+
+        <div v-if="liveSnapshot.currentLoadPct !== null" class="load-track" aria-hidden="true">
+          <div class="load-fill" :style="{ width: loadBarWidth }"></div>
+          <span class="load-warn-mark" title="85% 高负荷警戒线"></span>
+        </div>
+
+        <p class="queue-subline">{{ queueInfo.detail }}</p>
+      </section>
+
+      <!-- 站点基础数据：2×2 符号化图标网格 -->
+      <dl class="station-metrics">
+        <div class="metric-item" :title="`${PERIOD_LABELS[props.timePeriod] || '当前'}电价`">
+          <span class="metric-sym" aria-hidden="true">
+            <svg viewBox="0 0 16 16" fill="none">
+              <path d="M5 3.5 8 7.5 11 3.5M4.8 8.2h6.4M4.8 10.6h6.4M8 7.5v5.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+          <div class="metric-content">
+            <dt>{{ PERIOD_LABELS[props.timePeriod] || '当前' }}电价</dt>
+            <dd>{{ formatPrice(props.station.currentPeriodPrice) }}</dd>
           </div>
         </div>
-      </div>
 
-      <div class="detail-actions">
-        <button
-          v-if="props.voronoiMetrics?.hasVoronoiRegion || props.voronoiMetrics?.hasServiceArea"
-          type="button"
-          class="detail-action-btn"
-          :class="{ 'is-pinned': props.isSingleVoronoiActive }"
-          :title="props.isSingleVoronoiActive ? '取消单独绘制该站泰森多边形' : '仅绘制该站的 10 分钟纯道路耗时泰森多边形'"
-          @click="emit('toggle-single-voronoi', props.station.id)"
-        >
-          {{ props.isSingleVoronoiActive ? '取消单站' : '单站泰森' }}
-        </button>
-        <button
-          v-if="props.voronoiMetrics?.hasVoronoiRegion || props.voronoiMetrics?.hasServiceArea"
-          type="button"
-          class="detail-action-btn"
-          :class="{ 'is-poi-active': props.isStationPoiVisible }"
-          :disabled="props.stationPoiCount === 0"
-          :title="props.stationPoiCount > 0
-            ? (props.isStationPoiVisible ? '隐藏该站泰森范围内的 POI 点位' : '单独显示该站泰森范围内的 5 类 POI 点位')
-            : '该站泰森范围内暂无 POI 点位'"
-          @click="emit('toggle-station-poi', props.station.id)"
-        >
-          {{ props.isStationPoiVisible ? `隐藏POI(${props.stationPoiCount})` : `本站POI(${props.stationPoiCount})` }}
-        </button>
-        <button
-          v-if="props.voronoiMetrics?.hasServiceArea"
-          type="button"
-          class="detail-action-btn"
-          :class="{ 'is-pinned': props.isOverlapPinned }"
-          :title="props.isOverlapPinned ? '取消固定该站的 10 分钟重叠范围' : '固定该站 10 分钟影响范围，继续点击其他站对比重叠区域'"
-          @click="emit('toggle-pin-overlap', props.station.id)"
-        >
-          {{ props.isOverlapPinned ? '取消叠图' : '叠图对比' }}
-        </button>
-        <button
-          type="button"
-          class="detail-action-btn"
-          @click="emit('focus-station', props.station)"
-        >
-          定位
-        </button>
-      </div>
+        <div class="metric-item" title="装机功率">
+          <span class="metric-sym" aria-hidden="true">
+            <svg viewBox="0 0 16 16" fill="none">
+              <path d="M9.1 2.2 4.2 9h3.5l-.8 4.8L11.8 7H8.3l.8-4.8Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+            </svg>
+          </span>
+          <div class="metric-content">
+            <dt>装机功率</dt>
+            <dd>{{ formatPowerKw(props.station.installedPowerKw) }}</dd>
+          </div>
+        </div>
 
+        <div class="metric-item" title="营业时间">
+          <span class="metric-sym" aria-hidden="true">
+            <svg viewBox="0 0 16 16" fill="none">
+              <circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.3" />
+              <path d="M8 4.8V8l2.2 1.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+          <div class="metric-content">
+            <dt>营业时间</dt>
+            <dd>{{ props.station.openingHours || '未知' }}</dd>
+          </div>
+        </div>
+
+        <div class="metric-item" title="设备可用率">
+          <span class="metric-sym" aria-hidden="true">
+            <svg viewBox="0 0 16 16" fill="none">
+              <path d="M8 2.2 12.8 4v3.7c0 2.9-2 5.2-4.8 6.1-2.8-.9-4.8-3.2-4.8-6.1V4L8 2.2Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+              <path d="m5.8 8 1.5 1.5 3-3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+          <div class="metric-content">
+            <dt>可用率</dt>
+            <dd>{{ formatAvailability(props.station.availabilityRate) }}</dd>
+          </div>
+        </div>
+      </dl>
+
+      <!-- 底部精简条：P 符号停车信息 + 情景估算 -->
+      <footer class="detail-footer">
+        <span class="footer-parking">
+          <span class="parking-badge" aria-hidden="true">P</span>
+          <span>{{ parkingSummaryText }}</span>
+        </span>
+        <span
+          class="footer-scope"
+          title="排队时长与在充枪位由 S02 分时负荷与 S04 站点参数估算，非实时桩端遥测"
+        >
+          情景估算
+        </span>
+      </footer>
+
+      <!-- 右下角大小调节手柄（随比例尺缩放的同时支持手动调大小，双击复位） -->
       <div
-        class="detail-resize-handle"
+        class="card-resize-handle"
         role="separator"
-        aria-label="拖拽调节站点详情卡大小"
-        title="拖拽调节卡片大小（双击恢复默认）"
+        aria-label="拖拉调整站点详情弹窗大小，双击恢复默认位置与尺寸"
+        title="拖拉调整弹窗大小（双击复位至左侧默认尺寸）"
         @pointerdown="startResize"
         @dblclick="resetSize"
       >
-        <svg viewBox="0 0 12 12" class="resize-icon" aria-hidden="true">
-          <path d="M10.5 2.5 2.5 10.5M10.5 6.5 6.5 10.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+        <svg class="resize-icon" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+          <path d="M4.5 10.5 10.5 4.5M8 10.5 10.5 8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
         </svg>
       </div>
     </aside>
@@ -524,60 +522,64 @@ onBeforeUnmount(() => {
 
 .wire-halo {
   fill: none;
-  stroke: rgba(255, 255, 255, 0.9);
-  stroke-width: 3.6;
-  stroke-dasharray: 5 4;
+  stroke: rgba(255, 255, 255, 0.88);
+  stroke-width: 3.2;
+  stroke-dasharray: 4 3.5;
   stroke-linecap: round;
 }
 
 .wire-line {
   fill: none;
   stroke: #0f766e;
-  stroke-width: 1.85;
-  stroke-dasharray: 5 4;
+  stroke-width: 1.5;
+  stroke-dasharray: 4 3.5;
   stroke-linecap: round;
 }
 
 .wire-card-node {
   fill: #ffffff;
   stroke: #0f766e;
-  stroke-width: 1.8;
+  stroke-width: 1.6;
 }
 
 .wire-station-node {
   fill: #0f766e;
   stroke: #ffffff;
-  stroke-width: 1.8;
+  stroke-width: 1.6;
 }
 
 .station-detail-card {
-  --card-scale: 1;
+  --popover-accent: #0f766e;
+  --popup-scale: 1;
   position: absolute;
-  padding: calc(12px * var(--card-scale)) calc(14px * var(--card-scale));
-  border: 1px solid var(--border-strong, rgba(15, 23, 42, 0.14));
-  border-radius: var(--radius-card, 12px);
-  background: rgba(255, 255, 255, 0.98);
-  box-shadow: var(--shadow-popover, 0 8px 24px rgba(15, 23, 42, 0.12));
-  backdrop-filter: blur(6px);
+  padding: calc(9px * var(--popup-scale)) calc(11px * var(--popup-scale)) calc(8px * var(--popup-scale));
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.97);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.12), 0 2px 8px rgba(15, 23, 42, 0.04);
+  backdrop-filter: blur(8px);
   pointer-events: auto;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
+  gap: calc(6px * var(--popup-scale));
   overflow: hidden;
+  transition: width 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
 }
 
 .station-detail-card.is-dragging,
 .station-detail-card.is-resizing {
+  transition: none;
   user-select: none;
-  border-color: var(--accent, #0f766e);
-  box-shadow: 0 14px 32px rgba(15, 23, 42, 0.18);
+  border-color: rgba(15, 118, 110, 0.4);
+  box-shadow: 0 16px 38px rgba(15, 23, 42, 0.16), 0 4px 12px rgba(15, 23, 42, 0.06);
 }
 
 .detail-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: calc(8px * var(--popup-scale));
   cursor: grab;
 }
 
@@ -585,247 +587,328 @@ onBeforeUnmount(() => {
   cursor: grabbing;
 }
 
-.detail-title-group {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+.detail-address {
+  margin: 0;
   min-width: 0;
-}
-
-.detail-title-row {
   display: flex;
   align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.drag-grip {
-  font-size: calc(12px * var(--card-scale));
-  line-height: 1;
-  color: #94a3b8;
-  letter-spacing: -1px;
-  user-select: none;
-  flex-shrink: 0;
-}
-
-.detail-title {
-  margin: 0;
-  font-size: calc(13px * var(--card-scale));
+  gap: 5px;
+  font-size: calc(11px * var(--popup-scale));
   font-weight: 600;
   color: var(--text-primary, #111827);
-  line-height: 1.35;
-}
-
-.detail-status-badge {
-  align-self: flex-start;
-  padding: 1px calc(7px * var(--card-scale));
-  border: 1px solid;
-  border-radius: var(--radius-tag, 6px);
-  font-size: calc(11px * var(--card-scale));
-  font-weight: 600;
-}
-
-.detail-close-btn {
-  border: none;
-  background: transparent;
-  font-size: calc(16px * var(--card-scale));
-  line-height: 1;
-  color: #64748b;
-  cursor: pointer;
-  padding: 0 2px;
-}
-
-.detail-address {
-  margin: calc(5px * var(--card-scale)) 0 0;
-  font-size: calc(11.5px * var(--card-scale));
-  color: #64748b;
-  line-height: 1.4;
-}
-
-.detail-grid {
-  margin-top: calc(8px * var(--card-scale));
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: calc(6px * var(--card-scale));
-}
-
-.detail-cell {
-  padding: calc(6px * var(--card-scale)) calc(8px * var(--card-scale));
-  border: 1px solid #e2e8f0;
-  border-radius: 8px;
-  background: #f8fafc;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.cell-label {
-  font-size: calc(10.5px * var(--card-scale));
-  color: #64748b;
-}
-
-.cell-value {
-  font-size: calc(12px * var(--card-scale));
-  font-weight: 600;
-  color: #0f172a;
-  font-variant-numeric: tabular-nums;
-}
-
-.detail-meta-row {
-  margin-top: calc(7px * var(--card-scale));
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: calc(11px * var(--card-scale));
-  color: #64748b;
-}
-
-.detail-actions {
-  margin-top: calc(7px * var(--card-scale));
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 5px;
-}
-
-.detail-action-btn {
-  height: calc(25px * var(--card-scale));
-  padding: 0 calc(8px * var(--card-scale));
-  border: 1px solid #cbd5e1;
-  border-radius: 6px;
-  background: #ffffff;
-  font-size: calc(11px * var(--card-scale));
-  font-weight: 600;
-  color: #0f766e;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.detail-action-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.detail-action-btn:hover:not(:disabled) {
-  background: #f0fdfa;
-  border-color: #0f766e;
-}
-
-.detail-action-btn.is-pinned {
-  background: #0f766e;
-  border-color: #0f766e;
-  color: #ffffff;
-}
-
-.detail-action-btn.is-poi-active {
-  background: #2563eb;
-  border-color: #2563eb;
-  color: #ffffff;
-}
-
-.road-annotation-box {
-  margin-top: calc(7px * var(--card-scale));
-  padding: calc(7px * var(--card-scale)) calc(8px * var(--card-scale));
-  border: 1px solid #dbe4ee;
-  border-radius: 8px;
-  background: #f8fafc;
-  display: flex;
-  flex-direction: column;
-  gap: calc(5px * var(--card-scale));
-}
-
-.road-ann-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-
-.road-ann-title {
-  font-size: calc(10.5px * var(--card-scale));
-  font-weight: 700;
-  color: #334155;
-}
-
-.road-cap-badge {
-  padding: 1px calc(6px * var(--card-scale));
-  border-radius: 999px;
-  font-size: calc(10px * var(--card-scale));
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.road-cap-badge.is-strong {
-  background: #ecfdf5;
-  color: #047857;
-}
-
-.road-cap-badge.is-steady {
-  background: #f0f9ff;
-  color: #0369a1;
-}
-
-.road-cap-badge.is-caution {
-  background: #fffbeb;
-  color: #b45309;
-}
-
-.road-cap-badge.is-limited {
-  background: #f1f5f9;
-  color: #475569;
-}
-
-.road-cap-badge.is-unavailable {
-  background: #fef2f2;
-  color: #b91c1c;
-}
-
-.road-cap-badge.is-review {
-  background: #fff7ed;
-  color: #92400e;
-}
-
-.road-ann-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: calc(4px * var(--card-scale));
-}
-
-.road-ann-item {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-}
-
-.road-ann-val {
-  font-size: calc(11px * var(--card-scale));
-  font-weight: 600;
-  color: #0f172a;
+  line-height: 1.3;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.detail-resize-handle {
+.addr-icon {
+  width: calc(12px * var(--popup-scale));
+  height: calc(12px * var(--popup-scale));
+  flex-shrink: 0;
+  color: #0f766e;
+}
+
+.detail-close-btn {
+  width: calc(22px * var(--popup-scale));
+  height: calc(22px * var(--popup-scale));
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  font-size: calc(15px * var(--popup-scale));
+  line-height: 1;
+  color: #94a3b8;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.detail-close-btn:hover {
+  background: #f1f5f9;
+  color: #0f172a;
+}
+
+/* 排队时长焦点卡 */
+.queue-hero {
+  padding: calc(6.5px * var(--popup-scale)) calc(9px * var(--popup-scale));
+  border-radius: 9px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  display: flex;
+  flex-direction: column;
+  gap: calc(4px * var(--popup-scale));
+}
+
+.queue-hero.is-smooth {
+  background: #f0fdfa;
+  border-color: #ccfbf1;
+}
+
+.queue-hero.is-mild,
+.queue-hero.is-busy {
+  background: #fffbeb;
+  border-color: #fde68a;
+}
+
+.queue-hero.is-congested {
+  background: #fef2f2;
+  border-color: #fecaca;
+}
+
+.queue-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.queue-caption {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: calc(10px * var(--popup-scale));
+  font-weight: 500;
+  color: var(--text-secondary, #4b5565);
+  font-variant-numeric: tabular-nums;
+}
+
+.mini-sym {
+  width: calc(11px * var(--popup-scale));
+  height: calc(11px * var(--popup-scale));
+  flex-shrink: 0;
+  color: currentColor;
+  opacity: 0.8;
+}
+
+.queue-pill {
+  padding: 1px calc(6px * var(--popup-scale));
+  border-radius: var(--radius-tag, 6px);
+  font-size: calc(9.5px * var(--popup-scale));
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.queue-pill.is-smooth {
+  background: rgba(15, 118, 110, 0.12);
+  color: #0f766e;
+}
+
+.queue-pill.is-mild,
+.queue-pill.is-busy {
+  background: rgba(217, 119, 6, 0.14);
+  color: #b45309;
+}
+
+.queue-pill.is-congested {
+  background: rgba(220, 38, 38, 0.12);
+  color: #b91c1c;
+}
+
+.queue-pill.is-closed,
+.queue-pill.is-unknown {
+  background: rgba(100, 116, 139, 0.14);
+  color: #475569;
+}
+
+.queue-main-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.queue-duration {
+  font-size: calc(14.5px * var(--popup-scale));
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary, #111827);
+}
+
+.queue-hero.is-smooth .queue-duration {
+  color: #0f766e;
+}
+
+.queue-hero.is-mild .queue-duration,
+.queue-hero.is-busy .queue-duration {
+  color: #b45309;
+}
+
+.queue-hero.is-congested .queue-duration {
+  color: #be123c;
+}
+
+.queue-hero.is-closed .queue-duration,
+.queue-hero.is-unknown .queue-duration {
+  color: #475569;
+}
+
+.queue-load-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: calc(10.5px * var(--popup-scale));
+  font-weight: 600;
+  color: var(--text-secondary, #4b5565);
+  font-variant-numeric: tabular-nums;
+}
+
+.load-track {
+  position: relative;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.08);
+  overflow: visible;
+}
+
+.load-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--popover-accent);
+  transition: width 0.2s ease;
+}
+
+.load-warn-mark {
+  position: absolute;
+  left: 85%;
+  top: -2px;
+  width: 1.5px;
+  height: 8px;
+  border-radius: 1px;
+  background: rgba(15, 23, 42, 0.32);
+}
+
+.queue-subline {
+  margin: 0;
+  font-size: calc(10px * var(--popup-scale));
+  color: var(--text-muted, #6b7487);
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 基础数据 2×2 符号化网格 */
+.station-metrics {
+  margin: 0;
+  padding: 1px 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: calc(5.5px * var(--popup-scale)) calc(8px * var(--popup-scale));
+}
+
+.metric-item {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: calc(6px * var(--popup-scale));
+}
+
+.metric-sym {
+  width: calc(22px * var(--popup-scale));
+  height: calc(22px * var(--popup-scale));
+  flex-shrink: 0;
+  border-radius: 6px;
+  background: #f1f5f9;
+  color: #475569;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.metric-sym svg {
+  width: calc(13px * var(--popup-scale));
+  height: calc(13px * var(--popup-scale));
+}
+
+.metric-content {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.metric-content dt {
+  font-size: calc(9.5px * var(--popup-scale));
+  color: var(--text-muted, #6b7487);
+  line-height: 1.2;
+}
+
+.metric-content dd {
+  margin: 0;
+  font-size: calc(11px * var(--popup-scale));
+  font-weight: 600;
+  color: var(--text-primary, #111827);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 底部精简条 */
+.detail-footer {
+  padding-top: calc(5px * var(--popup-scale));
+  padding-right: 12px;
+  border-top: 1px solid rgba(15, 23, 42, 0.07);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: calc(10px * var(--popup-scale));
+  color: #64748b;
+}
+
+.footer-parking {
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.parking-badge {
+  width: calc(15px * var(--popup-scale));
+  height: calc(15px * var(--popup-scale));
+  border-radius: 4px;
+  background: #e2e8f0;
+  color: #334155;
+  font-size: calc(9.5px * var(--popup-scale));
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.footer-scope {
+  flex-shrink: 0;
+  color: #94a3b8;
+}
+
+.card-resize-handle {
   position: absolute;
   right: 2px;
   bottom: 2px;
-  width: 15px;
-  height: 15px;
+  width: 16px;
+  height: 16px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   color: #94a3b8;
   cursor: nwse-resize;
   border-radius: 4px;
-  opacity: 0.75;
-  transition: opacity 0.15s ease, color 0.15s ease;
+  opacity: 0.72;
+  transition: opacity 0.14s ease, color 0.14s ease, background-color 0.14s ease;
 }
 
-.detail-resize-handle:hover {
+.card-resize-handle:hover {
   opacity: 1;
   color: #0f766e;
+  background: rgba(15, 118, 110, 0.08);
 }
 
 .resize-icon {

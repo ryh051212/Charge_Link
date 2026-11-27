@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  buildService24hAnalytics,
   buildServiceLiveStatusSnapshot,
   estimateStationLoadPct,
+  estimateStationQueueMetrics,
   formatStationShortTitle,
   parseOpeningHoursMask,
 } from '../../frontend/src/features/service/models/serviceLiveStatus.js'
@@ -129,4 +131,138 @@ test('buildServiceLiveStatusSnapshot switches cleanly between district summary, 
   assert.equal(estimateStationLoadPct(null, 0.9), null)
   assert.equal(estimateStationLoadPct(80, 0.92), 80)
   assert.ok(estimateStationLoadPct(80, 0.86) > 80)
+  assert.equal(openStation.queue.level, 'closed')
+  assert.equal(openStation.queue.estimatedMinutes, null)
+  assert.equal(pausedStation.queue.level, 'closed')
+  assert.equal(pausedStation.queue.displayValue, '暂不开放')
+  assert.ok(activeStation.queue.estimatedMinutes >= 0)
+})
+
+test('estimateStationQueueMetrics distinguishes closed, unknown, smooth, mild, busy, and congested stations', () => {
+  // 暂停开放 / 非营业闭站：不编造 0 分钟，返回 null
+  const unavailable = estimateStationQueueMetrics({
+    isOpen: false,
+    statusKey: 'unavailable',
+    accessPolicy: '暂停开放',
+    currentLoadPct: null,
+    dcGuns: 8,
+    acGuns: 0,
+  })
+  assert.equal(unavailable.estimatedMinutes, null)
+  assert.equal(unavailable.level, 'closed')
+  assert.equal(unavailable.displayValue, '暂不开放')
+
+  const offHours = estimateStationQueueMetrics({
+    isOpen: false,
+    statusKey: 'available',
+    currentLoadPct: null,
+    dcGuns: 8,
+    acGuns: 0,
+  })
+  assert.equal(offHours.estimatedMinutes, null)
+  assert.equal(offHours.displayValue, '当前闭站')
+
+  // 缺失枪数或负荷：返回 unknown，不填成 0
+  const unknown = estimateStationQueueMetrics({
+    isOpen: true,
+    statusKey: 'available',
+    currentLoadPct: 72,
+    dcGuns: null,
+    acGuns: null,
+  })
+  assert.equal(unknown.estimatedMinutes, null)
+  assert.equal(unknown.level, 'unknown')
+  assert.equal(unknown.displayValue, '未知')
+
+  // 低负荷（<65%）：无需排队（已知零值 0）
+  const smooth = estimateStationQueueMetrics({
+    isOpen: true,
+    statusKey: 'available',
+    currentLoadPct: 48,
+    dcGuns: 12,
+    acGuns: 0,
+  })
+  assert.equal(smooth.estimatedMinutes, 0)
+  assert.equal(smooth.level, 'smooth')
+  assert.equal(smooth.displayValue, '无需排队')
+
+  // 同等高负荷下：小站排队时长应高于大站，慢充站应高于快充站
+  const bigFastPeak = estimateStationQueueMetrics({
+    isOpen: true,
+    statusKey: 'available',
+    currentLoadPct: 90,
+    dcGuns: 16,
+    acGuns: 0,
+  })
+  const smallFastPeak = estimateStationQueueMetrics({
+    isOpen: true,
+    statusKey: 'available',
+    currentLoadPct: 90,
+    dcGuns: 4,
+    acGuns: 0,
+  })
+  const smallSlowPeak = estimateStationQueueMetrics({
+    isOpen: true,
+    statusKey: 'available',
+    currentLoadPct: 90,
+    dcGuns: 0,
+    acGuns: 4,
+  })
+  assert.ok(bigFastPeak.estimatedMinutes >= 1)
+  assert.ok(smallFastPeak.estimatedMinutes > bigFastPeak.estimatedMinutes)
+  assert.ok(smallSlowPeak.estimatedMinutes > smallFastPeak.estimatedMinutes)
+  assert.match(smallFastPeak.displayValue, /^约 \d+ 分钟$/)
+  assert.equal(smallSlowPeak.level, 'congested')
+})
+
+test('buildService24hAnalytics supports single-station vs district comparison, closed bands, and off-peak windows', () => {
+  const sampleStation = {
+    id: 'st-24h',
+    name: '测试快充示范站',
+    statusKey: 'available',
+    publicAccess: true,
+    dcGuns: 8,
+    acGuns: 2,
+    effectiveGuns: 9,
+    availabilityRate: 0.85,
+    openingHours: '08:00-22:00',
+    dailyOpenHours: 14,
+    totalPriceByPeriod: {
+      early_morning: 0.68,
+      morning: 1.05,
+      afternoon: 1.38,
+      night: 0.88,
+    },
+  }
+
+  const stationView = buildService24hAnalytics({
+    dayType: 'weekday',
+    scope: 'station',
+    selectedStation: sampleStation,
+    stations: [sampleStation],
+  })
+
+  assert.equal(stationView.effectiveScope, 'station')
+  assert.equal(stationView.hours.length, 24)
+  // 02:00 闭站严格保持 null 而非 0
+  assert.equal(stationView.hours[2].isOpen, false)
+  assert.equal(stationView.hours[2].loadPct, null)
+  assert.equal(stationView.hours[2].queueMinutes, null)
+  // 18:00 营业且有负荷、排队、电价与全区对照
+  assert.equal(stationView.hours[18].isOpen, true)
+  assert.ok(stationView.hours[18].loadPct > stationView.hours[18].districtLoadPct)
+  assert.equal(stationView.hours[18].priceYuan, 0.88)
+  assert.ok(stationView.recommendedWindow)
+  assert.ok(stationView.peakWarningWindow)
+  assert.equal(stationView.hasPriceData, true)
+
+  // 未选站时请求 station 自动安全回退到 district
+  const fallbackDistrict = buildService24hAnalytics({
+    dayType: 'weekend',
+    scope: 'station',
+    selectedStation: null,
+    stations: [sampleStation],
+  })
+  assert.equal(fallbackDistrict.effectiveScope, 'district')
+  assert.equal(fallbackDistrict.hours.every(h => h.isOpen && h.loadPct != null), true)
 })

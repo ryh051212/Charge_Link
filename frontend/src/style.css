@@ -21,14 +21,19 @@
   --text-secondary: #4b5565;
   --text-muted: #6b7487;
 
-  /* 单一主强调色（深青电网色）与语义状态色 */
-  --accent: #0f766e;
-  --accent-soft: rgba(15, 118, 110, 0.08);
-  --status-ok: #0d9488;
+  /* Atlas 极简主色体系：以纯净工程蓝为主色调，绿/琥珀/红仅用于语义状态 */
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-soft: #eff6ff;
+  --accent-mid: #dbeafe;
+  --accent-border: rgba(37, 99, 235, 0.24);
+  --status-ok: #059669;
   --status-warn: #d97706;
   --status-danger: #dc2626;
 
-  /* 统一圆角与动效曲线（4px 步进体系） */
+  /* 悬浮岛投影与统一圆角体系 */
+  --shadow-float: 0 1px 2px rgba(15, 23, 42, 0.05), 0 10px 28px rgba(15, 23, 42, 0.09);
+  --radius-float: 14px;
   --radius-card: 12px;
   --radius-control: 8px;
   --radius-tag: 6px;
