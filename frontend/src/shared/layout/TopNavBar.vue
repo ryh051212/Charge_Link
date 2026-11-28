@@ -68,6 +68,11 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  // 新增选址专用：当前是否处于全区总览，决定顶栏按钮文案（「返回片区索引」/「回到默认片区」）
+  siteIsDistrictAll: {
+    type: Boolean,
+    default: false,
+  },
 })
 
 // defineEmits 声明本组件向外抛出的所有自定义事件名称
@@ -86,10 +91,22 @@ const emit = defineEmits([
   'reset-filters',
   // 服务监控专用：点击「刷新」按钮时触发
   'refresh-service',
+  // 新增选址专用：切换全区总览 / 默认片区
+  'toggle-site-index',
+  // 新增选址专用：导出当前选址方案 JSON
+  'export-site-plan',
 ])
 
-// 当前是否处于「服务监控」模块，用于按模块切换顶栏情景控件而不影响需求分析原布局
+// 当前是否处于「服务监控」或「新增选址」模块
 const isMonitoringTab = computed(() => props.activeTab === 'monitoring')
+const isSitesTab = computed(() => props.activeTab === 'sites')
+
+const SITE_TIME_RANGE_BY_PERIOD = {
+  early_morning: '00:00-06:00',
+  morning: '06:00-12:00',
+  afternoon: '12:00-18:00',
+  night: '18:00-24:00',
+}
 
 // 当前选中时段在选项数组中的索引（0~3），用于同步横向时间滑动条位置与节点高亮
 const activeTimeIndex = computed(() => {
@@ -126,8 +143,13 @@ function selectTimePeriod(value) {
   }
 }
 
-// 生成时间节点展示文本：需求分析保持简洁时段名，服务监控在激活节点前加代表时刻（如「09:00 · 上午」）
+// 生成时间节点展示文本：需求分析保持简洁时段名，服务监控加代表时刻，新增选址在激活节点显示完整区间
 function getTimeNodeLabel(option) {
+  if (isSitesTab.value) {
+    return props.timePeriod === option.value
+      ? `${option.label} ${SITE_TIME_RANGE_BY_PERIOD[option.value] || ''}`.trim()
+      : option.label
+  }
   if (!isMonitoringTab.value) return option.label
   return formatServiceTimeLabel(option.value, option.label, props.timePeriod === option.value)
 }
@@ -138,13 +160,26 @@ function getTimeNodeLabel(option) {
   <div class="top-navbar">
     <!-- 左侧区域：包裹品牌标题、分隔线、模块页签和两个下拉筛选框 -->
     <div class="nav-left">
-      <!-- 品牌入口链接：保留 href 便于鼠标悬停查看地址；@click.prevent 阻止默认跳转，交由父级 selectTab 统一处理 -->
+      <!-- 品牌入口链接：极简字标 + 中置几何闪电 SVG 符号（Charge ⚡ Link） -->
       <a
         class="brand-block"
         :href="props.routeHash"
+        aria-label="ChargeLink 首页"
         @click.prevent="emit('select-tab', 'demand')"
       >
-        <span class="brand-name"><i class="brand-dot" aria-hidden="true"></i>ChargeLink</span>
+        <span class="brand-wordmark">
+          <span class="brand-charge">Charge</span><svg
+            class="brand-bolt"
+            viewBox="0 0 14 18"
+            fill="none"
+            aria-hidden="true"
+          >
+            <path
+              d="M8.6 1.2 2.4 9.8h4.2L5.4 16.8l6.2-8.6H7.4L8.6 1.2Z"
+              fill="currentColor"
+            />
+          </svg><span class="brand-link">Link</span>
+        </span>
       </a>
 
       <!-- 视觉分隔竖线：纯粹用于装饰分隔品牌区与导航页签，aria-hidden="true" 让读屏软件跳过 -->
@@ -187,7 +222,7 @@ function getTimeNodeLabel(option) {
         <!-- 一天时间横向滑动条：需求分析配 4 枚 SVG 图标；服务监控在激活节点加代表钟点前缀（如 09:00 · 上午） -->
         <div
           class="time-slider-control"
-          :class="{ 'is-monitoring': isMonitoringTab }"
+          :class="{ 'is-monitoring': isMonitoringTab, 'is-sites': isSitesTab }"
           role="group"
           aria-label="一天时段滑动条"
         >
@@ -237,8 +272,8 @@ function getTimeNodeLabel(option) {
               :title="`切换到${option.label}`"
               @click="selectTimePeriod(option.value)"
             >
-              <!-- 需求分析模式保留 4 枚时段图标；服务监控模式参考目标稿省略图标，为「09:00 · 上午」留出清晰宽度 -->
-              <template v-if="!isMonitoringTab">
+              <!-- 需求分析模式保留 4 枚时段图标；服务监控与新增选址省略图标留足时间标签宽度 -->
+              <template v-if="!isMonitoringTab && !isSitesTab">
                 <!-- 凌晨：弯月与微星 -->
                 <svg
                   v-if="option.value === 'early_morning'"
@@ -378,6 +413,24 @@ function getTimeNodeLabel(option) {
       </span>
     </div>
 
+    <div v-else-if="isSitesTab" class="nav-actions is-sites">
+      <button
+        type="button"
+        class="nav-action-btn"
+        @click="emit('toggle-site-index')"
+      >
+        重置视图
+      </button>
+
+      <button
+        type="button"
+        class="nav-action-btn is-primary-export"
+        @click="emit('export-site-plan')"
+      >
+        导出选址方案
+      </button>
+    </div>
+
     <div v-else class="nav-actions">
       <!-- 分析设置按钮：点击触发 toggle-settings，通过 is-active 类与 aria-pressed 表示开关状态 -->
       <button
@@ -426,18 +479,25 @@ function getTimeNodeLabel(option) {
 
 <!-- scoped 让下方样式只对当前组件生效，编译时会自动加上类似 data-v-xxx 的属性选择器 -->
 <style scoped>
-/* 顶部导航栏整体容器样式：56px 紧凑仪器顶栏，1px 细线分隔，不与地图争抢视觉权重 */
+/* Felt 风格悬浮雾化顶部导航栏：浮于全屏地图画布上方，地图底色与道路纹理轻柔透出 */
 .top-navbar {
+  position: fixed;
+  top: 10px;
+  left: 14px;
+  right: 14px;
+  z-index: 40;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  min-height: 56px;
-  padding: 0 24px;
-  background: var(--surface-card, #ffffff);
-  position: relative;
-  z-index: 20;
-  border-bottom: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
+  height: 50px;
+  padding: 0 16px;
+  border-radius: 14px;
+  background: var(--felt-surface, rgba(252, 253, 255, 0.72));
+  backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
+  box-shadow: var(--felt-shadow);
 }
 
 /* 左侧容器：品牌 + 分割线 + 页签 + 筛选框 */
@@ -448,40 +508,56 @@ function getTimeNodeLabel(option) {
   min-width: 0;
 }
 
-/* 品牌文本块 */
+/* 品牌标识区：极简平直字标 + 中置几何闪电符号（无冗余外框） */
 .brand-block {
-  display: flex;
-  flex-direction: column;
-  text-decoration: none;
-  flex-shrink: 0;
-}
-
-/* ChargeLink 品牌标题文字：克制 600 字重，靠紧字距体现精度 */
-.brand-name {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  font-size: 15.5px;
-  font-weight: 600;
-  line-height: 1.2;
-  letter-spacing: -0.02em;
-  color: var(--text-primary, #111827);
+  text-decoration: none;
+  flex-shrink: 0;
+  padding: 2px 0;
 }
 
-.brand-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--accent, #2563eb);
-  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+.brand-wordmark {
+  display: inline-flex;
+  align-items: center;
+  font-family: var(--font-display);
+  font-size: 16.5px;
+  line-height: 1;
+  letter-spacing: -0.025em;
+  user-select: none;
+}
+
+.brand-charge {
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.brand-bolt {
+  width: 11px;
+  height: 15px;
+  margin: 0 1.5px;
+  color: var(--accent, #2563eb);
   flex-shrink: 0;
+  display: inline-block;
+  transform: translateY(0.5px);
+  transition: transform 0.16s var(--ease-out, ease), color 0.16s var(--ease-out, ease);
+}
+
+.brand-block:hover .brand-bolt {
+  color: #1d4ed8;
+  transform: translateY(0.5px) scale(1.1);
+}
+
+.brand-link {
+  font-weight: 500;
+  color: #334155;
 }
 
 /* 品牌与模块导航之间的竖直分割线 */
 .brand-divider {
   width: 1px;
   height: 20px;
-  background: var(--border-hairline, rgba(15, 23, 42, 0.08));
+  background: var(--border-hairline, rgba(15, 23, 42, 0.09));
   flex-shrink: 0;
 }
 
@@ -492,42 +568,44 @@ function getTimeNodeLabel(option) {
   gap: 4px;
 }
 
-/* 单个模块页签按钮：字号统一 13.5px，避免切换时字号跳变引起布局抖动 */
+/* 单个模块页签按钮：采用 Noto Sans SC / Segoe UI Variable Display，清晰字重与克制悬停底 */
 .nav-tab {
   position: relative;
   height: 36px;
-  padding: 0 10px;
+  padding: 0 11px;
   border: none;
   border-radius: var(--radius-tag, 6px);
   background: transparent;
+  font-family: 'Segoe UI Variable Display', 'Noto Sans SC', var(--font-sans);
   font-size: 13.5px;
   font-weight: 500;
-  color: var(--text-muted, #6b7487);
+  letter-spacing: 0.01em;
+  color: #475569;
   cursor: pointer;
   white-space: nowrap;
   transition: color 0.16s var(--ease-out, ease), background-color 0.16s var(--ease-out, ease);
 }
 
 .nav-tab:hover {
-  color: var(--text-primary, #111827);
-  background: var(--surface-subtle, #f8fafc);
+  color: #0f172a;
+  background: rgba(15, 23, 42, 0.045);
 }
 
-/* 当前激活页签：深墨色 600 字重 + 底部 2px 深青指示条 */
+/* 当前激活页签：深墨黑加粗 + 底部 2.5px Atlas 电光蓝圆角指示条 */
 .nav-tab.is-active {
-  font-weight: 600;
-  color: var(--text-primary, #111827);
+  font-weight: 700;
+  color: #0f172a;
 }
 
 .nav-tab.is-active::after {
   content: '';
   position: absolute;
-  left: 10px;
-  right: 10px;
+  left: 11px;
+  right: 11px;
   bottom: 2px;
-  height: 2px;
-  border-radius: 1px;
-  background: var(--accent, #0f766e);
+  height: 2.5px;
+  border-radius: 999px;
+  background: var(--accent, #2563eb);
 }
 
 /* 日型分段控件与时间滑动条包裹容器 */
@@ -544,11 +622,11 @@ function getTimeNodeLabel(option) {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   align-items: center;
   width: 112px;
-  height: 36px;
+  height: 34px;
   padding: 2px;
-  border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
+  border: 1px solid var(--felt-border-subtle, rgba(15, 23, 42, 0.07));
   border-radius: var(--radius-control, 8px);
-  background: var(--surface-raised, #f1f5f9);
+  background: rgba(15, 23, 42, 0.045);
   flex-shrink: 0;
 }
 
@@ -556,7 +634,7 @@ function getTimeNodeLabel(option) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 30px;
+  height: 28px;
   padding: 0 8px;
   border: none;
   border-radius: var(--radius-tag, 6px);
@@ -570,10 +648,10 @@ function getTimeNodeLabel(option) {
 }
 
 .day-capsule-half.is-raised {
-  background: var(--surface-card, #ffffff);
+  background: rgba(255, 255, 255, 0.86);
   font-weight: 600;
   color: var(--text-primary, #111827);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
 }
 
 .day-capsule-half.is-sunken {
@@ -594,11 +672,11 @@ function getTimeNodeLabel(option) {
   justify-content: center;
   gap: 2px;
   width: clamp(204px, 20vw, 240px);
-  height: 36px;
+  height: 34px;
   padding: 2px 4px;
-  border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
+  border: 1px solid var(--felt-border-subtle, rgba(15, 23, 42, 0.07));
   border-radius: var(--radius-control, 8px);
-  background: var(--surface-subtle, #f8fafc);
+  background: rgba(255, 255, 255, 0.42);
   flex-shrink: 0;
 }
 
@@ -720,10 +798,10 @@ function getTimeNodeLabel(option) {
 }
 
 .time-node-btn.is-active {
-  background: var(--surface-card, #ffffff);
+  background: rgba(255, 255, 255, 0.86);
   font-weight: 600;
-  color: var(--accent, #0f766e);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+  color: var(--accent, #2563eb);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.07);
 }
 
 .time-node-icon {
@@ -736,14 +814,30 @@ function getTimeNodeLabel(option) {
   line-height: 1;
 }
 
-/* 服务监控模式的时间滑动条：微扩宽度容纳「09:00 · 上午」激活标签 */
+/* 服务监控与新增选址模式的时间滑动条：微扩宽度容纳代表时刻或时间区间 */
 .time-slider-control.is-monitoring {
   width: clamp(232px, 20.5vw, 272px);
 }
 
-.time-slider-control.is-monitoring .time-node-btn.is-active {
+.time-slider-control.is-sites {
+  width: clamp(268px, 23vw, 316px);
+}
+
+.time-slider-control.is-monitoring .time-node-btn.is-active,
+.time-slider-control.is-sites .time-node-btn.is-active {
   padding: 0 4px;
   font-variant-numeric: tabular-nums;
+}
+
+.nav-action-btn.is-primary-export {
+  border-color: rgba(37, 99, 235, 0.28);
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-weight: 600;
+}
+
+.nav-action-btn.is-primary-export:hover {
+  background: #dbeafe;
 }
 
 /* 服务监控：分时路网情景状态读数（去掉花哨彩色胶囊底，改用中性底 + 6px 语义圆点） */
@@ -754,8 +848,8 @@ function getTimeNodeLabel(option) {
   height: 28px;
   padding: 0 10px;
   border-radius: var(--radius-tag, 6px);
-  border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
-  background: var(--surface-subtle, #f8fafc);
+  border: 1px solid var(--felt-border-subtle, rgba(15, 23, 42, 0.08));
+  background: rgba(255, 255, 255, 0.52);
   font-size: 12px;
   font-weight: 500;
   color: var(--text-secondary, #4b5565);
@@ -803,12 +897,12 @@ function getTimeNodeLabel(option) {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 32px;
-  padding: 0 12px;
-  border: 1px solid var(--border-strong, rgba(15, 23, 42, 0.14));
+  height: 31px;
+  padding: 0 11px;
+  border: 1px solid rgba(15, 23, 42, 0.1);
   border-radius: var(--radius-tag, 6px);
-  background: var(--surface-card, #ffffff);
-  font-size: 12.5px;
+  background: rgba(255, 255, 255, 0.56);
+  font-size: 12px;
   font-weight: 500;
   color: var(--text-secondary, #4b5565);
   cursor: pointer;
@@ -820,8 +914,8 @@ function getTimeNodeLabel(option) {
 }
 
 .nav-action-btn:hover {
-  background: var(--surface-subtle, #f8fafc);
-  border-color: rgba(15, 23, 42, 0.24);
+  background: rgba(255, 255, 255, 0.86);
+  border-color: rgba(15, 23, 42, 0.2);
   color: var(--text-primary, #111827);
 }
 
@@ -842,9 +936,9 @@ function getTimeNodeLabel(option) {
   align-items: center;
   height: 28px;
   padding: 0 8px;
-  border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
+  border: 1px solid var(--felt-border-subtle, rgba(15, 23, 42, 0.08));
   border-radius: var(--radius-tag, 6px);
-  background: var(--surface-subtle, #f8fafc);
+  background: rgba(255, 255, 255, 0.48);
   font-size: 11.5px;
   font-weight: 500;
   color: var(--text-muted, #6b7487);

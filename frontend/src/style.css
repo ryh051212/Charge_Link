@@ -1,7 +1,8 @@
 /* :root 选中文档根元素 <html>，集中定义桌面监控台的颜色方案、字体栈、间距与圆角 Token */
 :root {
   color-scheme: light;
-  --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', 'PingFang SC', 'Microsoft YaHei UI', Helvetica, Arial, sans-serif;
+  --font-sans: 'Segoe UI Variable Text', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', Helvetica, Arial, sans-serif;
+  --font-display: 'Segoe UI Variable Display', 'Inter', -apple-system, BlinkMacSystemFont, 'Noto Sans SC', 'PingFang SC', sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
 
   /* 表面层级：冷墨中性灰画布 + 纯白面板 + 微抬升控件槽 */
@@ -31,8 +32,26 @@
   --status-warn: #d97706;
   --status-danger: #dc2626;
 
+  /* Felt 风格轻盈雾化玻璃表面体系：高透磨砂 + 色彩饱和增益 + 顶部微高光玻璃边 */
+  --felt-surface: rgba(252, 253, 255, 0.72);
+  --felt-surface-strong: rgba(255, 255, 255, 0.8);
+  --felt-surface-soft: rgba(248, 250, 252, 0.42);
+  --felt-card: rgba(255, 255, 255, 0.54);
+  --felt-card-hover: rgba(255, 255, 255, 0.78);
+  --felt-blur: blur(22px) saturate(175%);
+  --felt-border: rgba(15, 23, 42, 0.085);
+  --felt-border-subtle: rgba(15, 23, 42, 0.06);
+  --felt-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.88),
+    0 1px 2px rgba(15, 23, 42, 0.05),
+    0 12px 32px rgba(15, 23, 42, 0.09);
+  --felt-shadow-sm:
+    inset 0 1px 0 rgba(255, 255, 255, 0.85),
+    0 4px 16px rgba(15, 23, 42, 0.08);
+  --nav-float-offset: 72px;
+
   /* 悬浮岛投影与统一圆角体系 */
-  --shadow-float: 0 1px 2px rgba(15, 23, 42, 0.05), 0 10px 28px rgba(15, 23, 42, 0.09);
+  --shadow-float: var(--felt-shadow);
   --radius-float: 14px;
   --radius-card: 12px;
   --radius-control: 8px;
@@ -65,10 +84,10 @@ body {
 }
 
 #app {
+  position: relative;
   height: 100%;
   min-height: 620px;
-  display: flex;
-  flex-direction: column;
+  overflow: hidden;
 }
 
 /* 按钮与表单控件样式重置 */

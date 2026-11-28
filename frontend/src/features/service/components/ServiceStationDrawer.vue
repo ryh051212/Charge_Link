@@ -278,6 +278,53 @@ function getHourSlotTitle(hour, openState) {
   return `${clock} · 营业状态未知`
 }
 
+// 将交/直流枪位行数据规整为清晰的双列卡视图模型（避免固定 6/4 槽位图标误导真实枪数）
+function buildBayCardModel(row, kind) {
+  const total = typeof row?.gunCount === 'number' && Number.isFinite(row.gunCount) ? row.gunCount : 0
+  const charging = typeof row?.chargingGuns === 'number' && Number.isFinite(row.chargingGuns) ? row.chargingGuns : 0
+  const idle = typeof row?.idleGuns === 'number' && Number.isFinite(row.idleGuns) ? row.idleGuns : 0
+  const specParts = String(row?.specLabel || '').split('·')
+  const powerLabel = specParts.length > 1 && !specParts[1].includes('无配置') ? specParts[1] : ''
+  const isClosed = snapshot.value.currentOpen === false || props.station.statusKey === 'unavailable'
+
+  if (total <= 0) {
+    return {
+      kind,
+      configured: false,
+      isClosed,
+      total: 0,
+      charging: 0,
+      idle: 0,
+      occupancyPct: 0,
+      powerLabel: '未配置',
+      statusText: row?.specLabel === '未知枪数' ? '枪数待补' : '无配置',
+    }
+  }
+
+  const occupancyPct = isClosed ? 0 : Math.min(100, Math.max(0, Math.round((charging / total) * 100)))
+  return {
+    kind,
+    configured: true,
+    isClosed,
+    total,
+    charging,
+    idle,
+    occupancyPct,
+    powerLabel: powerLabel || (kind === 'dc' ? '直流快充' : '交流慢充'),
+    statusText: isClosed ? '当前闭站' : `在充 ${charging} 枪`,
+  }
+}
+
+const dcBay = computed(() => buildBayCardModel(snapshot.value.dcRow, 'dc'))
+const acBay = computed(() => buildBayCardModel(snapshot.value.acRow, 'ac'))
+
+const currentOpenStatusText = computed(() => {
+  const state = snapshot.value.openingMask?.hours?.[props.activeHour]
+  if (props.station.statusKey === 'unavailable' || state === false) return '闭站'
+  if (state === true) return '营业中'
+  return '状态未知'
+})
+
 const entryPreviewRoadLabel = computed(() => (
   props.station.address ? String(props.station.address).trim() : '文峰中路 / 建安大道辅路南侧'
 ))
@@ -440,7 +487,7 @@ const entryPreviewRoadLabel = computed(() => (
         </div>
       </section>
 
-      <!-- 3. 快慢充枪位实况与 24h 开闭时段 -->
+      <!-- 3. 快慢充枪位实况（双列可用率卡 + 连续 24h 营业时间轴） -->
       <section class="drawer-section">
         <div class="section-head">
           <h3 class="section-title">
@@ -453,51 +500,97 @@ const entryPreviewRoadLabel = computed(() => (
           <span class="section-accent">{{ snapshot.chargingSummary.headlineText }}</span>
         </div>
 
-        <div class="gun-rows">
-          <div class="gun-row">
-            <span class="gun-type-pill is-dc">快充 DC</span>
-            <div class="gun-slots">
-              <span
-                v-for="slot in snapshot.dcRow.slots"
-                :key="`dc-${slot.index}`"
-                class="gun-slot is-dc"
-                :class="`is-${slot.state}`"
-              >
-                <svg viewBox="0 0 14 14" width="10" height="10" aria-hidden="true">
-                  <path d="M7.8 1.6 3.5 7.4h3.1l-.5 5 4.4-5.9H7.4l.4-4.9Z" fill="currentColor" />
+        <!-- 快充 DC / 慢充 AC 双列实况卡 -->
+        <div class="bay-card-grid">
+          <!-- 快充 DC -->
+          <div class="bay-card is-dc" :class="{ 'is-empty': !dcBay.configured, 'is-closed': dcBay.isClosed }">
+            <div class="bay-head">
+              <span class="bay-label">
+                <svg class="bay-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                  <path d="M8.1 1.5 3.4 7.7h3.2l-.6 4.8 4.6-6.2H7.4l.7-4.8Z" fill="currentColor" />
                 </svg>
+                <span>快充 DC</span>
               </span>
+              <span class="bay-power">{{ dcBay.powerLabel }}</span>
             </div>
-            <span class="gun-spec is-dc">{{ snapshot.dcRow.specLabel }}</span>
+
+            <template v-if="dcBay.configured">
+              <div class="bay-figure-row">
+                <strong class="bay-idle-num">{{ dcBay.isClosed ? '0' : dcBay.idle }}</strong>
+                <span class="bay-total-unit">/ {{ dcBay.total }} 枪空闲</span>
+              </div>
+              <div class="bay-meter-track" aria-hidden="true">
+                <span
+                  class="bay-meter-fill is-dc"
+                  :class="`is-${queueInfo.level}`"
+                  :style="{ width: `${dcBay.occupancyPct}%` }"
+                ></span>
+              </div>
+              <div class="bay-foot">
+                <span>{{ dcBay.statusText }}</span>
+                <strong class="bay-pct">{{ dcBay.isClosed ? '—' : `${dcBay.occupancyPct}%` }}</strong>
+              </div>
+            </template>
+            <div v-else class="bay-unconfigured">
+              <strong class="bay-dash">—</strong>
+              <span>{{ dcBay.statusText }}</span>
+            </div>
           </div>
 
-          <div class="gun-row">
-            <span class="gun-type-pill is-ac">慢充 AC</span>
-            <div class="gun-slots">
-              <span
-                v-for="slot in snapshot.acRow.slots"
-                :key="`ac-${slot.index}`"
-                class="gun-slot is-ac"
-                :class="`is-${slot.state}`"
-              >
-                <svg viewBox="0 0 14 14" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.35" aria-hidden="true">
-                  <circle cx="7" cy="7" r="4.3" />
-                  <circle cx="7" cy="7" r="1.4" fill="currentColor" stroke="none" />
+          <!-- 慢充 AC -->
+          <div class="bay-card is-ac" :class="{ 'is-empty': !acBay.configured, 'is-closed': acBay.isClosed }">
+            <div class="bay-head">
+              <span class="bay-label">
+                <svg class="bay-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                  <circle cx="7" cy="7" r="4.4" stroke="currentColor" stroke-width="1.35" />
+                  <circle cx="7" cy="7" r="1.5" fill="currentColor" />
                 </svg>
+                <span>慢充 AC</span>
               </span>
+              <span class="bay-power">{{ acBay.powerLabel }}</span>
             </div>
-            <span class="gun-spec is-ac">{{ snapshot.acRow.specLabel }}</span>
+
+            <template v-if="acBay.configured">
+              <div class="bay-figure-row">
+                <strong class="bay-idle-num">{{ acBay.isClosed ? '0' : acBay.idle }}</strong>
+                <span class="bay-total-unit">/ {{ acBay.total }} 枪空闲</span>
+              </div>
+              <div class="bay-meter-track" aria-hidden="true">
+                <span
+                  class="bay-meter-fill is-ac"
+                  :style="{ width: `${acBay.occupancyPct}%` }"
+                ></span>
+              </div>
+              <div class="bay-foot">
+                <span>{{ acBay.statusText }}</span>
+                <strong class="bay-pct">{{ acBay.isClosed ? '—' : `${acBay.occupancyPct}%` }}</strong>
+              </div>
+            </template>
+            <div v-else class="bay-unconfigured">
+              <strong class="bay-dash">—</strong>
+              <span>{{ acBay.statusText }}</span>
+            </div>
           </div>
         </div>
 
-        <div class="hours-inline-row">
-          <span class="hours-label">开闭</span>
-          <div class="hours-strip" role="group" aria-label="24 小时营业时段">
+        <!-- 连续 24h 营业时间轴（点击任意小时切换时刻） -->
+        <div class="hours-timeline-block">
+          <div class="hours-timeline-head">
+            <span class="hours-timeline-title">
+              营业时段
+              <small>{{ snapshot.openingHoursLabel }}</small>
+            </span>
+            <span class="hours-now-pill" :class="{ 'is-closed': currentOpenStatusText === '闭站' }">
+              {{ snapshot.currentLabel }} · {{ currentOpenStatusText }}
+            </span>
+          </div>
+
+          <div class="hours-ribbon" role="group" aria-label="24 小时营业时段，点击切换时刻">
             <button
               v-for="(openState, hour) in snapshot.openingMask.hours"
               :key="`hour-${hour}`"
               type="button"
-              class="hour-cell"
+              class="hour-seg"
               :class="{
                 'is-open': openState === true,
                 'is-closed': openState === false,
@@ -508,7 +601,14 @@ const entryPreviewRoadLabel = computed(() => (
               @click="emit('change-hour', hour)"
             ></button>
           </div>
-          <span class="hours-clock">{{ snapshot.currentLabel }}</span>
+
+          <div class="hours-axis" aria-hidden="true">
+            <span>00:00</span>
+            <span>06:00</span>
+            <span>12:00</span>
+            <span>18:00</span>
+            <span>24:00</span>
+          </div>
         </div>
       </section>
 
@@ -753,18 +853,19 @@ const entryPreviewRoadLabel = computed(() => (
 <style scoped>
 .station-drawer {
   position: absolute;
-  top: 14px;
+  top: var(--nav-float-offset, 72px);
   right: 58px;
-  max-height: calc(100% - 196px);
+  max-height: calc(100% - 286px);
   width: 336px;
   z-index: 21;
   display: flex;
   flex-direction: column;
   border-radius: 14px;
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  background: rgba(255, 255, 255, 0.96);
-  backdrop-filter: blur(14px);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 12px 32px rgba(15, 23, 42, 0.11);
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
+  background: var(--felt-surface, rgba(252, 253, 255, 0.72));
+  backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  box-shadow: var(--felt-shadow);
   overflow: hidden;
 }
 
@@ -790,8 +891,8 @@ const entryPreviewRoadLabel = computed(() => (
 
 .drawer-head {
   padding: 12px 13px 10px 15px;
-  border-bottom: 1px solid rgba(15, 23, 42, 0.07);
-  background: #ffffff;
+  border-bottom: 1px solid var(--felt-border-subtle, rgba(15, 23, 42, 0.06));
+  background: transparent;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -1201,115 +1302,279 @@ const entryPreviewRoadLabel = computed(() => (
   background: rgba(37, 99, 235, 0.12);
 }
 
-/* 3. 枪位与 24h 开闭条 */
-.gun-rows {
+/* 3. 枪位实况：双列精准可用率卡 + 连续 24h 营业时间轴 */
+.bay-card-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.bay-card {
+  padding: 8px 9px 7px;
+  border-radius: 10px;
+  border: 1px solid rgba(15, 23, 42, 0.075);
+  background: var(--felt-card, rgba(255, 255, 255, 0.56));
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-width: 0;
 }
 
-.gun-row {
-  display: grid;
-  grid-template-columns: 50px minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 7px;
+.bay-card.is-empty {
+  background: rgba(248, 250, 252, 0.42);
+  border-color: rgba(15, 23, 42, 0.055);
 }
 
-.gun-type-pill {
-  height: 19px;
-  border-radius: 4px;
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  background: #f8fafc;
-  font-size: 9.5px;
-  font-weight: 600;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.gun-type-pill.is-dc { color: #111827; }
-.gun-type-pill.is-ac { color: #2563eb; }
-
-.gun-slots {
+.bay-head {
   display: flex;
   align-items: center;
-  gap: 3px;
+  justify-content: space-between;
+  gap: 4px;
 }
 
-.gun-slot {
-  width: 18px;
-  height: 18px;
-  border-radius: 4px;
-  border: 1px solid rgba(15, 23, 42, 0.12);
-  background: #f8fafc;
-  color: #94a3b8;
+.bay-label {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
+  gap: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #0f172a;
+  white-space: nowrap;
 }
 
-.gun-slot.is-dc.is-charging {
-  background: #fff7ed;
-  border-color: #d97706;
-  color: #d97706;
-}
-
-.gun-slot.is-ac.is-charging {
-  background: #eff6ff;
-  border-color: #3b82f6;
+.bay-card.is-dc .bay-sym {
   color: #2563eb;
 }
 
-.gun-slot.is-empty,
-.gun-slot.is-closed {
-  border-style: dashed;
+.bay-card.is-ac .bay-sym {
+  color: #0ea5e9;
+}
+
+.bay-card.is-empty .bay-label,
+.bay-card.is-empty .bay-sym {
+  color: #94a3b8;
+}
+
+.bay-sym {
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+}
+
+.bay-power {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.05);
+  font-size: 9.2px;
+  font-weight: 600;
+  color: #475569;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.bay-card.is-empty .bay-power {
+  background: transparent;
+  padding: 0;
+  color: #94a3b8;
+  font-weight: 500;
+}
+
+.bay-figure-row {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+}
+
+.bay-idle-num {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: #0f172a;
+}
+
+.bay-card.is-closed .bay-idle-num {
+  color: #94a3b8;
+}
+
+.bay-total-unit {
+  font-size: 10px;
+  font-weight: 500;
+  color: #64748b;
+  white-space: nowrap;
+}
+
+.bay-meter-track {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.08);
+  overflow: hidden;
+}
+
+.bay-meter-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.22s ease;
+}
+
+.bay-meter-fill.is-dc {
+  background: linear-gradient(90deg, #2563eb 0%, #3b82f6 100%);
+}
+
+.bay-meter-fill.is-dc.is-mild,
+.bay-meter-fill.is-dc.is-busy {
+  background: linear-gradient(90deg, #d97706 0%, #f59e0b 100%);
+}
+
+.bay-meter-fill.is-dc.is-congested {
+  background: linear-gradient(90deg, #dc2626 0%, #ef4444 100%);
+}
+
+.bay-meter-fill.is-ac {
+  background: linear-gradient(90deg, #0ea5e9 0%, #38bdf8 100%);
+}
+
+.bay-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 9.8px;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+}
+
+.bay-pct {
+  font-weight: 600;
+  color: #334155;
+}
+
+.bay-unconfigured {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  padding: 6px 0 4px;
+  font-size: 10px;
+  color: #94a3b8;
+}
+
+.bay-dash {
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.1;
   color: #cbd5e1;
 }
 
-.gun-spec {
+/* 连续 24h 营业时间轴 */
+.hours-timeline-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 2px;
+}
+
+.hours-timeline-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hours-timeline-title {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
   font-size: 10px;
+  font-weight: 600;
+  color: #475569;
+}
+
+.hours-timeline-title small {
+  font-size: 9.5px;
+  font-weight: 500;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+}
+
+.hours-now-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(37, 99, 235, 0.1);
+  color: #2563eb;
+  font-size: 9.5px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
-.gun-spec.is-dc { color: #111827; }
-.gun-spec.is-ac { color: #2563eb; }
-
-.hours-inline-row {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 6px;
+.hours-now-pill.is-closed {
+  background: rgba(15, 23, 42, 0.07);
+  color: #64748b;
 }
 
-.hours-label,
-.hours-clock {
-  font-size: 10px;
-  color: var(--text-muted, #6b7487);
-  font-variant-numeric: tabular-nums;
-}
-
-.hours-strip {
+.hours-ribbon {
   display: grid;
   grid-template-columns: repeat(24, minmax(0, 1fr));
-  gap: 2px;
+  gap: 1px;
+  padding: 2px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.055);
 }
 
-.hour-cell {
+.hour-seg {
+  position: relative;
   height: 7px;
   padding: 0;
   border: none;
   border-radius: 2px;
   cursor: pointer;
+  transition: transform 0.12s ease, background-color 0.12s ease;
 }
 
-.hour-cell.is-open { background: #2563eb; }
-.hour-cell.is-closed { background: #dce3ec; }
-.hour-cell.is-unknown { background: #e2e8f0; }
-.hour-cell.is-active {
-  background: #d97706;
-  box-shadow: 0 0 0 1px #ffffff, 0 0 0 2px #d97706;
+.hour-seg:first-child {
+  border-top-left-radius: 999px;
+  border-bottom-left-radius: 999px;
+}
+
+.hour-seg:last-child {
+  border-top-right-radius: 999px;
+  border-bottom-right-radius: 999px;
+}
+
+.hour-seg.is-open {
+  background: rgba(37, 99, 235, 0.34);
+}
+
+.hour-seg.is-open:hover {
+  background: rgba(37, 99, 235, 0.65);
+}
+
+.hour-seg.is-closed {
+  background: rgba(148, 163, 184, 0.24);
+}
+
+.hour-seg.is-unknown {
+  background: rgba(203, 213, 225, 0.38);
+}
+
+.hour-seg.is-active {
+  background: #2563eb;
+  border-radius: 999px;
+  transform: scaleY(1.38);
+  z-index: 2;
+  box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.95), 0 1px 4px rgba(37, 99, 235, 0.45);
+}
+
+.hours-axis {
+  display: flex;
+  justify-content: space-between;
+  font-size: 8.8px;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+  padding: 0 1px;
 }
 
 /* 4. 泰森服务区 */

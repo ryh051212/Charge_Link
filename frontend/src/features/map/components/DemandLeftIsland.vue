@@ -1,8 +1,12 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   buildSearchSuggestions,
   DAY_TYPE_LABELS,
+  getDistrictHourlyDemandCurve,
+  getGridHourlyDemandCurve,
+  getTimePeriodHourRange,
+  hourToTimePeriod,
   TIME_PERIOD_LABELS,
 } from '../models/gridDemand.js'
 import {
@@ -11,13 +15,10 @@ import {
   HEX_SIDE_STEP_M,
 } from '../models/hexGrid.js'
 import { AMAP_BASEMAP_OPTIONS } from '../config/basemaps.js'
-import DistrictDemandRadarCard from './DistrictDemandRadarCard.vue'
-import OwnerScalePieChart from './OwnerScalePieChart.vue'
 
-// Atlas × Felt 风格「需求分析」左侧悬浮岛（316px，Atlas 蓝 #2563eb 主色）：
-// 1. 顶部三分段切换「高需求榜 / 地区分析 / 图层参数」，一键收起为极简胶囊或拖拽右边缘自由调宽；
-// 2. Tab 1 内置全区搜索联想（复用 buildSearchSuggestions）+ Top 20 高需求六边形网格卡（点击即聚焦并在右侧滑出详情抽屉）；
-// 3. Tab 2 嵌入「时段功能区需求雷达图」与「地区数据背景环」，Tab 3 嵌入六边形边长滑块、图层显隐、五类 POI 与高德底图/3D 切换。
+// Felt × Atlas 风格「需求分析」左侧悬浮岛（316px，随内容自适应高度，全通透雾化玻璃画布）：
+// 1. Tab 1「需求概览」：去冗余 KPI 与长排行，直接呈现「精简检索 + 196px 圆头分段大圆环（Atlas 冷色调色板）+ Felt/Stripe 风 24h 柱线融合走势」；
+// 2. Tab 2「图层参数」：六边形边长滑块、基础空间图层开关、五类 POI 与高德底图/3D 控制。
 
 const props = defineProps({
   dayType: {
@@ -42,6 +43,7 @@ const emit = defineEmits([
   'change-time-period',
   'focus-grid',
   'select-search-suggestion',
+  'open-full-24h',
   'change-hex-side',
   'toggle-boundary',
   'toggle-hex-grid',
@@ -54,7 +56,16 @@ const emit = defineEmits([
   'retry-stations',
 ])
 
-const activeTab = ref('hot') // 'hot' | 'district' | 'layers'
+// 统一的 Atlas × Felt 现代冷色编辑调色板（取代旧版杂色彩虹，与电光蓝主色和雾化玻璃和谐融合）
+const EDITORIAL_RING_PALETTE = {
+  residential: '#2563eb', // Atlas 电光蓝
+  work: '#6366f1', // 现代靛紫
+  commercial: '#0ea5e9', // 晴空青蓝
+  public_service: '#14b8a6', // 清冽薄荷青
+  leisure: '#94a3b8', // 雾感石板蓝
+}
+
+const activeTab = ref('overview') // 'overview' | 'layers'
 const collapsed = ref(false)
 const searchQuery = ref('')
 const dropdownOpen = ref(false)
@@ -78,7 +89,7 @@ function startWidthResize(event) {
   const startW = customWidth.value ?? 316
 
   function onMove(moveEvent) {
-    const nextW = Math.round(Math.max(288, Math.min(440, startW + (moveEvent.clientX - startX))))
+    const nextW = Math.round(Math.max(296, Math.min(440, startW + (moveEvent.clientX - startX))))
     customWidth.value = nextW
   }
 
@@ -120,18 +131,12 @@ onBeforeUnmount(() => {
 const ctx = computed(() => props.panelContext || {})
 const gridDetail = computed(() => ctx.value.gridDetail || null)
 const demandSnapshot = computed(() => ctx.value.demandSnapshot || null)
-const topDemandGrids = computed(() => ctx.value.topDemandGrids || [])
 const hexGridStats = computed(() => ctx.value.hexGridStats || null)
 
 const dayTypeLabel = computed(() => DAY_TYPE_LABELS[props.dayType] || '工作日')
 const timePeriodLabel = computed(() => TIME_PERIOD_LABELS[props.timePeriod] || '上午')
 
-const districtOwnerTotal = computed(() => {
-  const val = demandSnapshot.value?.districtOwnerScale?.totalVehicles
-  return typeof val === 'number' && Number.isFinite(val) ? Math.round(val) : null
-})
-
-// 内置全区搜索联想（复用既有 buildSearchSuggestions）
+// 全区联想搜索
 const searchSuggestions = computed(() => {
   const q = searchQuery.value.trim()
   if (!q) return []
@@ -155,14 +160,269 @@ function clearSearch() {
   dropdownOpen.value = false
 }
 
-const filteredHotGrids = computed(() => {
-  const q = searchQuery.value.trim().toLowerCase()
-  if (!q) return topDemandGrids.value
-  return topDemandGrids.value.filter(item => (
-    String(item.gridId || '').toLowerCase().includes(q)
-    || String(item.dominantLabel || '').toLowerCase().includes(q)
-  ))
+// ==================== 核心视觉模块 A：196px 圆头分段大圆环（地区数据背景） ====================
+const hasSelectedGrid = computed(() => Boolean(props.selectedGrid))
+const ringScope = ref(props.selectedGrid ? 'grid' : 'district')
+const hoveredCatId = ref('')
+
+watch(
+  () => props.selectedGrid?.gridId || '',
+  nextGridId => {
+    ringScope.value = nextGridId ? 'grid' : 'district'
+    hoveredCatId.value = ''
+  },
+)
+
+const isGridRingMode = computed(() => ringScope.value === 'grid' && hasSelectedGrid.value)
+
+const ringDataReady = computed(() => {
+  if (!isGridRingMode.value) return Boolean(demandSnapshot.value?.districtOwnerScale?.items?.length)
+  return Boolean(ctx.value.poiLoaded && !ctx.value.poisLoading && !ctx.value.poiError)
 })
+
+const ringItems = computed(() => {
+  if (isGridRingMode.value) {
+    const raw = gridDetail.value?.ownerScaleBreakdown || []
+    return raw.map(item => ({
+      id: item.id,
+      label: item.label,
+      color: EDITORIAL_RING_PALETTE[item.id] || item.color || '#2563eb',
+      value: item.gridScaleVehicles ?? 0,
+      sharePercent: item.sharePercent ?? 0,
+      poiCount: item.poiCount ?? 0,
+    }))
+  }
+  const raw = demandSnapshot.value?.districtOwnerScale?.items || []
+  return raw.map(item => ({
+    id: item.id,
+    label: item.label,
+    color: EDITORIAL_RING_PALETTE[item.id] || item.color || '#2563eb',
+    value: item.scaleVehicles ?? 0,
+    sharePercent: item.sharePercent ?? 0,
+    poiCount: null,
+  }))
+})
+
+const ringTotalVehicles = computed(() => {
+  if (!ringDataReady.value) return null
+  if (isGridRingMode.value) return gridDetail.value?.estimatedOwnerScale ?? null
+  return demandSnapshot.value?.districtOwnerScale?.totalVehicles ?? null
+})
+
+// 圆头分段 SVG 弧线计算（viewBox 0 0 216 216，r=82，stroke-width=13.5，段间留白 7°）
+const RING_CX = 108
+const RING_CY = 108
+const RING_R = 82
+
+function polarToCartesian(cx, cy, r, deg) {
+  const rad = (deg * Math.PI) / 180
+  return {
+    x: cx + r * Math.cos(rad),
+    y: cy + r * Math.sin(rad),
+  }
+}
+
+function buildRoundedArcPath(cx, cy, r, startDeg, endDeg) {
+  const start = polarToCartesian(cx, cy, r, startDeg)
+  const end = polarToCartesian(cx, cy, r, endDeg)
+  const sweep = endDeg - startDeg
+  const largeArc = sweep > 180 ? 1 : 0
+  return `M ${start.x.toFixed(2)} ${start.y.toFixed(2)} A ${r} ${r} 0 ${largeArc} 1 ${end.x.toFixed(2)} ${end.y.toFixed(2)}`
+}
+
+const positiveRingItems = computed(() => ringItems.value.filter(item => item.value > 0))
+
+const singleFullRingItem = computed(() => (
+  ringDataReady.value && positiveRingItems.value.length === 1 ? positiveRingItems.value[0] : null
+))
+
+const ringArcs = computed(() => {
+  if (!ringDataReady.value || !ringTotalVehicles.value || ringTotalVehicles.value <= 0) return []
+  const items = positiveRingItems.value
+  if (items.length <= 1) return []
+
+  const total = ringTotalVehicles.value
+  // 每段两端各留 4.2° 呼吸间隙，确保 round linecap 清爽不粘连
+  const gapDeg = items.length >= 4 ? 8.4 : 7.0
+  let cursor = -90
+  return items.map(item => {
+    const rawSweep = (item.value / total) * 360
+    const pad = Math.min(gapDeg / 2, rawSweep * 0.28)
+    const startDeg = cursor + pad
+    const endDeg = Math.max(startDeg + 1.2, cursor + rawSweep - pad)
+    cursor += rawSweep
+    return {
+      ...item,
+      path: buildRoundedArcPath(RING_CX, RING_CY, RING_R, startDeg, endDeg),
+    }
+  })
+})
+
+const hoveredRingItem = computed(() => (
+  hoveredCatId.value ? ringItems.value.find(i => i.id === hoveredCatId.value) || null : null
+))
+
+const ringStationSubtext = computed(() => {
+  const totalSt = ctx.value.stationTotalCount
+  if (isGridRingMode.value && Array.isArray(gridDetail.value?.stations)) {
+    return `${gridDetail.value.stations.length} / ${totalSt ?? '—'} 座站`
+  }
+  return totalSt != null ? `${totalSt} 座在册站` : ''
+})
+
+function formatVehicles(val) {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return '—'
+  if (val >= 1000) return val.toLocaleString('zh-CN', { maximumFractionDigits: 0 })
+  return val.toFixed(1)
+}
+
+// ==================== 核心视觉模块 B：Felt × Stripe 24h 柱线融合走势 ====================
+const CURVE_W = 280
+const CURVE_H = 114
+const C_PAD_L = 6
+const C_PAD_R = 6
+const C_PAD_T = 14
+const C_PAD_B = 18
+const C_PLOT_W = CURVE_W - C_PAD_L - C_PAD_R
+const C_PLOT_H = CURVE_H - C_PAD_T - C_PAD_B
+
+const curveScope = ref(props.selectedGrid ? 'grid' : 'district')
+const hoveredHour = ref(null)
+
+watch(
+  () => props.selectedGrid?.gridId || '',
+  nextGridId => {
+    curveScope.value = nextGridId ? 'grid' : 'district'
+  },
+)
+
+const hasGridCurveData = computed(() => Boolean(props.selectedGrid && gridDetail.value?.poisLoaded))
+const isGridCurveMode = computed(() => curveScope.value === 'grid' && hasGridCurveData.value)
+
+const curveData = computed(() => (
+  isGridCurveMode.value
+    ? getGridHourlyDemandCurve(gridDetail.value, props.dayType)
+    : getDistrictHourlyDemandCurve(props.dayType)
+))
+
+const activeHour = computed(() => (
+  hoveredHour.value != null
+    ? hoveredHour.value
+    : getTimePeriodHourRange(props.timePeriod).defaultHour
+))
+
+const activeHourData = computed(() => (
+  curveData.value.hours?.[activeHour.value] || curveData.value.hours?.[0] || null
+))
+
+const activePeriodRange = computed(() => getTimePeriodHourRange(props.timePeriod))
+
+function curveX(hour) {
+  return C_PAD_L + (hour / 23) * C_PLOT_W
+}
+
+function curveY(val) {
+  const maxY = Math.max(0.01, curveData.value.yMaxHundreds || 1)
+  const clamped = Math.max(0, Math.min(maxY, val || 0))
+  return C_PAD_T + (1 - clamped / maxY) * C_PLOT_H
+}
+
+function buildSmoothCurvePath(points) {
+  if (points.length === 0) return ''
+  if (points.length === 1) return `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`
+  const minY = C_PAD_T
+  const maxY = C_PAD_T + C_PLOT_H
+  let d = `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`
+  for (let i = 0; i < points.length - 1; i += 1) {
+    const p0 = points[Math.max(0, i - 1)]
+    const p1 = points[i]
+    const p2 = points[i + 1]
+    const p3 = points[Math.min(points.length - 1, i + 2)]
+    const cp1x = p1.x + (p2.x - p0.x) / 6
+    const cp1y = Math.max(minY, Math.min(maxY, p1.y + (p2.y - p0.y) / 6))
+    const cp2x = p2.x - (p3.x - p1.x) / 6
+    const cp2y = Math.max(minY, Math.min(maxY, p2.y - (p3.y - p1.y) / 6))
+    d += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`
+  }
+  return d
+}
+
+const curvePoints = computed(() => {
+  const range = activePeriodRange.value
+  const baseY = C_PAD_T + C_PLOT_H
+  return (curveData.value.hours || []).map(h => {
+    const x = curveX(h.hour)
+    const y = curveY(h.totalHundreds || 0)
+    const inPeriod = h.hour >= range.startHour && h.hour <= range.endHour
+    return {
+      hour: h.hour,
+      label: h.label,
+      val: h.totalHundreds || 0,
+      x,
+      y,
+      barH: Math.max(2, baseY - y),
+      inPeriod,
+    }
+  })
+})
+
+const curveLinePath = computed(() => buildSmoothCurvePath(curvePoints.value))
+
+const curveAreaPath = computed(() => {
+  const pts = curvePoints.value
+  if (pts.length < 2) return ''
+  const baseY = (C_PAD_T + C_PLOT_H).toFixed(1)
+  return `${curveLinePath.value} L ${pts[pts.length - 1].x.toFixed(1)} ${baseY} L ${pts[0].x.toFixed(1)} ${baseY} Z`
+})
+
+const activePeriodCap = computed(() => {
+  const r = activePeriodRange.value
+  const x1 = curveX(r.startHour)
+  const x2 = curveX(Math.min(23, r.endHour))
+  return { x: x1, width: Math.max(12, x2 - x1) }
+})
+
+const peakPoint = computed(() => {
+  const pk = curveData.value.peakHour
+  if (!pk) return null
+  return {
+    hour: pk.hour,
+    label: pk.label,
+    val: pk.totalHundreds || 0,
+    x: curveX(pk.hour),
+    y: curveY(pk.totalHundreds || 0),
+  }
+})
+
+const activePoint = computed(() => curvePoints.value[activeHour.value] || null)
+
+function resolveHourFromPointer(event) {
+  const svg = event.currentTarget
+  if (!svg) return null
+  const rect = svg.getBoundingClientRect()
+  if (!rect.width) return null
+  const relX = ((event.clientX - rect.left) / rect.width) * CURVE_W
+  const ratio = Math.max(0, Math.min(1, (relX - C_PAD_L) / C_PLOT_W))
+  return Math.round(ratio * 23)
+}
+
+function handleCurveMove(event) {
+  const h = resolveHourFromPointer(event)
+  if (h != null) hoveredHour.value = h
+}
+
+function handleCurveLeave() {
+  hoveredHour.value = null
+}
+
+function handleCurveClick(event) {
+  const h = resolveHourFromPointer(event)
+  if (h == null) return
+  const period = hourToTimePeriod(h)
+  if (period && period !== props.timePeriod) {
+    emit('change-time-period', period)
+  }
+}
 
 function handleHexRangeInput(event) {
   const nextVal = Number(event.target.value)
@@ -173,7 +433,7 @@ function handleHexRangeInput(event) {
 </script>
 
 <template>
-  <!-- 收起态：左上角极简悬浮胶囊，释放 100% 地图画布 -->
+  <!-- 收起态：左上角 Felt 雾化悬浮胶囊 -->
   <button
     v-if="collapsed"
     type="button"
@@ -187,7 +447,7 @@ function handleHexRangeInput(event) {
     <span class="pill-chevron" aria-hidden="true">›</span>
   </button>
 
-  <!-- 展开态：Atlas × Felt 左侧悬浮白卡 -->
+  <!-- 展开态：Felt 雾化玻璃主面板（单容器流式排版，告别多层套娃卡片） -->
   <aside
     v-else
     class="left-island"
@@ -200,7 +460,7 @@ function handleHexRangeInput(event) {
         <div class="brand-title-group">
           <span class="brand-dot" aria-hidden="true"></span>
           <h2 class="island-title">需求分析</h2>
-          <span class="region-badge">魏都区 · {{ hexGridStats?.sideLengthM ?? ctx.hexSideLengthM ?? 500 }}m</span>
+          <span class="region-meta">{{ hexGridStats?.cellCount ?? '—' }}格 · {{ ctx.stationTotalCount ?? '—' }}站</span>
         </div>
         <button
           type="button"
@@ -220,27 +480,15 @@ function handleHexRangeInput(event) {
           type="button"
           role="tab"
           class="seg-btn"
-          :class="{ 'is-active': activeTab === 'hot' }"
-          :aria-selected="activeTab === 'hot'"
-          @click="activeTab = 'hot'"
+          :class="{ 'is-active': activeTab === 'overview' }"
+          :aria-selected="activeTab === 'overview'"
+          @click="activeTab = 'overview'"
         >
           <svg class="tab-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-            <path d="M2.2 10.6V6.8M5.4 10.6V3.4M8.6 10.6V5.2M11.8 10.6V2.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+            <circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.35" />
+            <circle cx="7" cy="7" r="1.8" stroke="currentColor" stroke-width="1.2" />
           </svg>
-          <span>高需求榜</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="seg-btn"
-          :class="{ 'is-active': activeTab === 'district' }"
-          :aria-selected="activeTab === 'district'"
-          @click="activeTab = 'district'"
-        >
-          <svg class="tab-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-            <path d="M7 1.8 11.8 5.3 10 11.2H4L2.2 5.3 7 1.8Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
-          </svg>
-          <span>地区分析</span>
+          <span>需求概览</span>
         </button>
         <button
           type="button"
@@ -259,39 +507,8 @@ function handleHexRangeInput(event) {
       </div>
     </header>
 
-    <!-- Tab 1: 高需求榜（3-KPI + 内置联想检索 + 高需求网格卡） -->
-    <div v-if="activeTab === 'hot'" class="tab-panel">
-      <div class="kpi-strip">
-        <div class="kpi-cell">
-          <span class="kpi-label">
-            <svg class="kpi-sym is-primary" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-              <path d="M7 1.6 11.8 4.4v5.2L7 12.4 2.2 9.6V4.4L7 1.6Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
-            </svg>
-            <span>分析网格</span>
-          </span>
-          <strong class="kpi-val is-primary">{{ hexGridStats?.cellCount ?? '—' }}</strong>
-        </div>
-        <div class="kpi-cell">
-          <span class="kpi-label">
-            <svg class="kpi-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-              <path d="M7.8 1.8 3.6 7.4h3.1l-.5 4.8 4.2-5.6H7.3l.5-4.8Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
-            </svg>
-            <span>现有站点</span>
-          </span>
-          <strong class="kpi-val">{{ ctx.stationTotalCount ?? '—' }}</strong>
-        </div>
-        <div class="kpi-cell">
-          <span class="kpi-label">
-            <svg class="kpi-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-              <circle cx="7" cy="4.8" r="2.2" stroke="currentColor" stroke-width="1.2" />
-              <path d="M2.6 11.6a4.4 4.4 0 0 1 8.8 0" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
-            </svg>
-            <span>全区车主</span>
-          </span>
-          <strong class="kpi-val">{{ districtOwnerTotal != null ? districtOwnerTotal.toLocaleString('zh-CN') : '—' }}</strong>
-        </div>
-      </div>
-
+    <!-- Tab 1: 需求概览（无框 Felt 流体结构：检索 + 196px 圆头大圆环 + 24h 柱线融合走势） -->
+    <div v-if="activeTab === 'overview'" class="overview-flow">
       <div ref="searchRootRef" class="search-wrap">
         <svg class="search-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
           <circle cx="7.2" cy="7.2" r="4.6" stroke="currentColor" stroke-width="1.35" />
@@ -301,7 +518,7 @@ function handleHexRangeInput(event) {
           v-model="searchQuery"
           type="text"
           class="search-input"
-          placeholder="搜索网格编号、充电站或地标..."
+          placeholder="搜索网格、充电站或地标..."
           aria-label="搜索网格编号、充电站或地标"
           @focus="dropdownOpen = true"
           @input="dropdownOpen = true"
@@ -316,7 +533,6 @@ function handleHexRangeInput(event) {
           ×
         </button>
 
-        <!-- 实时搜索联想浮层 -->
         <div
           v-if="dropdownOpen && searchSuggestions.length > 0"
           class="suggestion-popover"
@@ -340,105 +556,324 @@ function handleHexRangeInput(event) {
         </div>
       </div>
 
-      <div class="list-meta-bar">
-        <span class="list-meta-title">{{ dayTypeLabel }} · {{ timePeriodLabel }}需求排位</span>
-        <span v-if="demandSnapshot?.districtMeanIndex != null" class="list-meta-sub">
-          全区均值 {{ demandSnapshot.districtMeanIndex.toFixed(1) }}
-        </span>
-      </div>
+      <!-- 板块 1：地区数据背景（Atlas × Felt 196px 圆头大圆环） -->
+      <section class="editorial-block" aria-label="地区数据背景">
+        <div class="block-head">
+          <div class="block-title-group">
+            <h3 class="block-title">地区数据背景</h3>
+            <span class="context-pill" :class="{ 'is-grid': isGridRingMode }">
+              {{ isGridRingMode ? props.selectedGrid?.gridId : '全区' }}
+            </span>
+          </div>
 
-      <div v-if="ctx.poiError && topDemandGrids.length === 0" class="state-box is-error">
-        <p>{{ ctx.poiError }}</p>
-        <button type="button" class="retry-btn" @click="emit('retry-pois')">重试</button>
-      </div>
-      <div v-else-if="ctx.poisLoading && topDemandGrids.length === 0" class="state-box">
-        <p>正在计算魏都区六边形网格需求…</p>
-      </div>
+          <div v-if="hasSelectedGrid" class="mini-seg" role="tablist" aria-label="圆环数据口径">
+            <button
+              type="button"
+              role="tab"
+              class="mini-seg-btn"
+              :class="{ 'is-active': ringScope === 'grid' }"
+              :aria-selected="ringScope === 'grid'"
+              @click="ringScope = 'grid'"
+            >
+              格内
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="mini-seg-btn"
+              :class="{ 'is-active': ringScope === 'district' }"
+              :aria-selected="ringScope === 'district'"
+              @click="ringScope = 'district'"
+            >
+              全区
+            </button>
+          </div>
+          <span v-else class="block-subtle-meta">{{ dayTypeLabel }} · {{ timePeriodLabel }}</span>
+        </div>
 
-      <div v-else class="grid-card-list" role="list">
-        <button
-          v-for="(item, idx) in filteredHotGrids"
-          :key="item.gridId"
-          type="button"
-          role="listitem"
-          class="grid-card"
-          :class="{ 'is-selected': props.selectedGrid?.gridId === item.gridId }"
-          @click="emit('focus-grid', item.gridSummary || item)"
+        <div class="hero-ring-stage">
+          <svg
+            class="hero-ring-svg"
+            viewBox="0 0 216 216"
+            role="img"
+            :aria-label="isGridRingMode ? `${props.selectedGrid?.gridId} 五类功能区车主分布圆环` : '魏都全区五类功能区车主分布圆环'"
+          >
+            <!-- 外圈精密刻度细环 -->
+            <circle
+              :cx="RING_CX"
+              :cy="RING_CY"
+              r="98"
+              fill="none"
+              stroke="rgba(15, 23, 42, 0.055)"
+              stroke-width="1"
+              stroke-dasharray="2 4"
+            />
+            <!-- 柔雾轨道底环 -->
+            <circle
+              :cx="RING_CX"
+              :cy="RING_CY"
+              :r="RING_R"
+              fill="none"
+              stroke="rgba(15, 23, 42, 0.055)"
+              stroke-width="13.5"
+            />
+            <!-- 内圈微亮玻璃边 -->
+            <circle
+              :cx="RING_CX"
+              :cy="RING_CY"
+              r="65"
+              fill="rgba(255, 255, 255, 0.34)"
+              stroke="rgba(255, 255, 255, 0.72)"
+              stroke-width="1"
+            />
+
+            <!-- 单一功能占 100% 时的完整圆环 -->
+            <circle
+              v-if="singleFullRingItem"
+              :cx="RING_CX"
+              :cy="RING_CY"
+              :r="RING_R"
+              fill="none"
+              :stroke="singleFullRingItem.color"
+              stroke-width="13.5"
+              class="ring-arc"
+              :class="{ 'is-hovered': hoveredCatId === singleFullRingItem.id }"
+              @mouseenter="hoveredCatId = singleFullRingItem.id"
+              @mouseleave="hoveredCatId = ''"
+            />
+
+            <!-- 现代圆头分段弧线（Atlas / Apple / Felt 标志性视觉） -->
+            <path
+              v-for="arc in ringArcs"
+              :key="arc.id"
+              :d="arc.path"
+              fill="none"
+              :stroke="arc.color"
+              stroke-linecap="round"
+              class="ring-arc"
+              :class="{
+                'is-hovered': hoveredCatId === arc.id,
+                'is-dimmed': hoveredCatId && hoveredCatId !== arc.id,
+              }"
+              @mouseenter="hoveredCatId = arc.id"
+              @mouseleave="hoveredCatId = ''"
+            >
+              <title>{{ arc.label }}：{{ formatVehicles(arc.value) }} 辆（{{ arc.sharePercent.toFixed(1) }}%）</title>
+            </path>
+          </svg>
+
+          <div class="hero-ring-center">
+            <template v-if="isGridRingMode && ctx.poisLoading">
+              <strong class="ring-num is-muted">计算中</strong>
+            </template>
+            <template v-else-if="hoveredRingItem">
+              <span class="ring-kicker">
+                <i class="kicker-dot" :style="{ backgroundColor: hoveredRingItem.color }"></i>
+                <span>{{ hoveredRingItem.label }}</span>
+              </span>
+              <strong class="ring-num">{{ hoveredRingItem.sharePercent.toFixed(1) }}<small>%</small></strong>
+              <span class="ring-sub">{{ formatVehicles(hoveredRingItem.value) }} 辆</span>
+            </template>
+            <template v-else>
+              <span class="ring-kicker">
+                {{ isGridRingMode ? `${props.selectedGrid?.gridId} 估算车主` : '全区估算车主' }}
+              </span>
+              <strong class="ring-num">{{ formatVehicles(ringTotalVehicles) }}</strong>
+              <span class="ring-sub">
+                辆<template v-if="ringStationSubtext"> · {{ ringStationSubtext }}</template>
+              </span>
+            </template>
+          </div>
+        </div>
+
+        <!-- 极简无底框五类分布明细（悬停双向高亮大圆环） -->
+        <ul class="clean-legend" aria-label="功能区车主构成明细">
+          <li
+            v-for="item in ringItems"
+            :key="item.id"
+            class="clean-legend-row"
+            :class="{
+              'is-hovered': hoveredCatId === item.id,
+              'is-dimmed': hoveredCatId && hoveredCatId !== item.id,
+            }"
+            @mouseenter="hoveredCatId = item.id"
+            @mouseleave="hoveredCatId = ''"
+          >
+            <span class="cl-left">
+              <span class="cl-swatch" :style="{ backgroundColor: item.color }"></span>
+              <span class="cl-name">{{ item.label }}</span>
+            </span>
+            <span class="cl-right">
+              <span class="cl-val">{{ ringDataReady ? `${formatVehicles(item.value)} 辆` : '—' }}</span>
+              <strong class="cl-pct">{{ ringDataReady ? `${item.sharePercent.toFixed(1)}%` : '' }}</strong>
+            </span>
+          </li>
+        </ul>
+      </section>
+
+      <div class="editorial-divider" aria-hidden="true"></div>
+
+      <!-- 板块 2：24h 需求走势（Felt × Stripe 柱线融合曲线，零截断双行表头） -->
+      <section class="editorial-block" aria-label="24 小时需求走势">
+        <div class="block-head">
+          <h3 class="block-title">24h 需求走势</h3>
+          <div class="curve-head-controls">
+            <div v-if="hasGridCurveData" class="mini-seg" role="tablist" aria-label="曲线口径">
+              <button
+                type="button"
+                role="tab"
+                class="mini-seg-btn"
+                :class="{ 'is-active': curveScope === 'grid' }"
+                :aria-selected="curveScope === 'grid'"
+                @click="curveScope = 'grid'"
+              >
+                格内
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="mini-seg-btn"
+                :class="{ 'is-active': curveScope === 'district' }"
+                :aria-selected="curveScope === 'district'"
+                @click="curveScope = 'district'"
+              >
+                全区
+              </button>
+            </div>
+            <button
+              type="button"
+              class="expand-text-btn"
+              title="在底部展开五类功能区完整 24h 堆叠分析"
+              @click="emit('open-full-24h')"
+            >
+              详图 ↗
+            </button>
+          </div>
+        </div>
+
+        <!-- 清晰独立的实时读数行：彻底杜绝省略号截断 -->
+        <div class="curve-stat-line">
+          <div v-if="activeHourData" class="curve-now-group">
+            <strong class="curve-now-val">{{ activeHourData.totalHundreds.toFixed(2) }}</strong>
+            <span class="curve-now-unit">{{ curveData.unitLabel }}</span>
+            <span class="curve-now-clock">@ {{ activeHourData.label }}</span>
+          </div>
+          <span v-if="peakPoint" class="curve-peak-badge">
+            峰值 {{ peakPoint.label }} · {{ peakPoint.val.toFixed(2) }}
+          </span>
+        </div>
+
+        <svg
+          class="editorial-curve-svg"
+          :viewBox="`0 0 ${CURVE_W} ${CURVE_H}`"
+          role="img"
+          aria-label="24 小时充电需求走势曲线，悬停查看每小时读数，点击切换全页时段"
+          @pointermove="handleCurveMove"
+          @pointerleave="handleCurveLeave"
+          @click="handleCurveClick"
         >
-          <div class="grid-card-top">
-            <span class="grid-title-wrap">
-              <span class="rank-chip" :class="{ 'is-top3': idx < 3 }">#{{ idx + 1 }}</span>
-              <strong class="grid-id">{{ item.gridId }}</strong>
-              <span class="grid-dom">{{ item.dominantLabel || '综合功能' }}</span>
-            </span>
-            <strong class="grid-score">{{ item.demandIndex != null ? item.demandIndex.toFixed(1) : '—' }}</strong>
-          </div>
+          <defs>
+            <linearGradient id="felt-demand-area-grad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#2563eb" stop-opacity="0.22" />
+              <stop offset="100%" stop-color="#2563eb" stop-opacity="0.01" />
+            </linearGradient>
+          </defs>
 
-          <div class="grid-bar-track" aria-hidden="true">
-            <span
-              class="grid-bar-fill"
-              :style="{ width: `${Math.min(100, Math.max(4, item.demandIndex || 0))}%` }"
-            ></span>
-          </div>
+          <!-- 激活时段顶部 2px 精细指示条 -->
+          <rect
+            :x="activePeriodCap.x"
+            :y="C_PAD_T - 5"
+            :width="activePeriodCap.width"
+            height="2.2"
+            rx="1.1"
+            fill="#2563eb"
+            opacity="0.72"
+          />
 
-          <div class="grid-card-foot">
-            <span class="grid-specs">
-              <span class="spec-chip">
-                <svg class="row-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-                  <path d="M7.8 1.6 3.6 7.5h3.1l-.5 4.9 4.2-5.9H7.3l.5-4.9Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
-                </svg>
-                {{ item.stationCount ?? 0 }} 站
-              </span>
-              <span class="spec-chip">
-                <svg class="row-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-                  <circle cx="7" cy="4.8" r="2.2" stroke="currentColor" stroke-width="1.2" />
-                  <path d="M2.6 11.6a4.4 4.4 0 0 1 8.8 0" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
-                </svg>
-                {{ item.estimatedOwnerScale != null ? `${item.estimatedOwnerScale.toFixed(1)} 辆` : '—' }}
-              </span>
-            </span>
-            <span v-if="item.stationCount === 0" class="gap-tag">0站空白</span>
-            <span v-else class="normal-tag">已有供给</span>
-          </div>
-        </button>
+          <!-- 24 小时柔和微柱底律（Stripe / Felt 节律感） -->
+          <rect
+            v-for="pt in curvePoints"
+            :key="`bar-${pt.hour}`"
+            :x="pt.x - 3.2"
+            :y="pt.y"
+            width="6.4"
+            :height="pt.barH"
+            rx="2"
+            :fill="pt.hour === activeHour ? 'rgba(37, 99, 235, 0.24)' : (pt.inPeriod ? 'rgba(37, 99, 235, 0.11)' : 'rgba(148, 163, 184, 0.14)')"
+          />
 
-        <p v-if="filteredHotGrids.length === 0" class="list-empty">
-          没有匹配当前搜索词的高需求网格。
-        </p>
-      </div>
+          <!-- 底轴细线 -->
+          <line
+            :x1="C_PAD_L"
+            :y1="C_PAD_T + C_PLOT_H"
+            :x2="C_PAD_L + C_PLOT_W"
+            :y2="C_PAD_T + C_PLOT_H"
+            stroke="rgba(15, 23, 42, 0.09)"
+          />
+
+          <!-- 平滑雾蓝面积与主曲线 -->
+          <path v-if="curveAreaPath" :d="curveAreaPath" fill="url(#felt-demand-area-grad)" />
+          <path
+            v-if="curveLinePath"
+            :d="curveLinePath"
+            fill="none"
+            stroke="#2563eb"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+
+          <!-- 峰值微标点 -->
+          <circle
+            v-if="peakPoint && peakPoint.hour !== activeHour"
+            :cx="peakPoint.x"
+            :cy="peakPoint.y"
+            r="2.8"
+            fill="#0ea5e9"
+            stroke="#ffffff"
+            stroke-width="1.3"
+          />
+
+          <!-- 当前/悬停时刻垂直微线 + 光晕圆点 -->
+          <line
+            v-if="activePoint"
+            :x1="activePoint.x"
+            :y1="C_PAD_T"
+            :x2="activePoint.x"
+            :y2="C_PAD_T + C_PLOT_H"
+            stroke="#2563eb"
+            stroke-width="1"
+            stroke-dasharray="2 2"
+            opacity="0.55"
+          />
+          <circle
+            v-if="activePoint"
+            :cx="activePoint.x"
+            :cy="activePoint.y"
+            r="7.5"
+            fill="rgba(37, 99, 235, 0.16)"
+          />
+          <circle
+            v-if="activePoint"
+            :cx="activePoint.x"
+            :cy="activePoint.y"
+            r="3.4"
+            fill="#2563eb"
+            stroke="#ffffff"
+            stroke-width="1.7"
+          />
+
+          <!-- X 轴关键整点 -->
+          <text :x="curveX(0)" :y="CURVE_H - 3" text-anchor="start" class="curve-axis-tick">00:00</text>
+          <text :x="curveX(6)" :y="CURVE_H - 3" text-anchor="middle" class="curve-axis-tick">06:00</text>
+          <text :x="curveX(12)" :y="CURVE_H - 3" text-anchor="middle" class="curve-axis-tick">12:00</text>
+          <text :x="curveX(18)" :y="CURVE_H - 3" text-anchor="middle" class="curve-axis-tick">18:00</text>
+          <text :x="curveX(23)" :y="CURVE_H - 3" text-anchor="end" class="curve-axis-tick">23:00</text>
+        </svg>
+      </section>
     </div>
 
-    <!-- Tab 2: 地区分析（时段功能区需求雷达图 + 地区数据背景环） -->
-    <div v-else-if="activeTab === 'district'" class="tab-panel is-scroll">
-      <DistrictDemandRadarCard
-        :day-type="props.dayType"
-        :time-period="props.timePeriod"
-        :selected-grid="props.selectedGrid"
-        :grid-detail="gridDetail"
-        @change-time-period="emit('change-time-period', $event)"
-      />
-
-      <OwnerScalePieChart
-        :has-selected-grid="Boolean(props.selectedGrid)"
-        :selected-grid-id="props.selectedGrid?.gridId || ''"
-        :day-type-label="dayTypeLabel"
-        :time-period-label="timePeriodLabel"
-        :pois-loaded="Boolean(ctx.poiLoaded)"
-        :pois-loading="Boolean(ctx.poisLoading)"
-        :pois-error="ctx.poiError || ''"
-        :stations-loaded="Boolean(ctx.stationsLoaded)"
-        :stations-loading="Boolean(ctx.stationsLoading)"
-        :stations-error="ctx.stationsError || ''"
-        :grid-owner-breakdown="gridDetail?.ownerScaleBreakdown || []"
-        :grid-estimated-total="gridDetail?.estimatedOwnerScale ?? null"
-        :grid-station-count="Array.isArray(gridDetail?.stations) ? gridDetail.stations.length : null"
-        :total-station-count="ctx.stationTotalCount ?? null"
-        :global-peak="demandSnapshot?.globalPeak ?? null"
-        :district-scale="demandSnapshot?.districtOwnerScale || null"
-      />
-    </div>
-
-    <!-- Tab 3: 图层参数（Felt 内嵌式功能堆叠：六边形边长 + 图层开关 + 五类 POI + 高德底图/3D） -->
+    <!-- Tab 2: 图层参数 -->
     <div v-else class="tab-panel is-scroll">
       <section class="island-section">
         <div class="section-head">
@@ -569,7 +1004,6 @@ function handleHexRangeInput(event) {
       </section>
     </div>
 
-    <!-- 右边缘调宽拖拽条 -->
     <div
       class="island-width-handle"
       role="separator"
@@ -585,16 +1019,17 @@ function handleHexRangeInput(event) {
 <style scoped>
 .island-collapsed-pill {
   position: absolute;
-  top: 14px;
+  top: var(--nav-float-offset, 72px);
   left: 14px;
   z-index: 20;
   height: 38px;
   padding: 0 13px;
   border-radius: 999px;
-  border: 1px solid rgba(15, 23, 42, 0.1);
-  background: rgba(255, 255, 255, 0.96);
-  backdrop-filter: blur(12px);
-  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.1);
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
+  background: var(--felt-surface, rgba(252, 253, 255, 0.72));
+  backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  box-shadow: var(--felt-shadow-sm);
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -622,18 +1057,20 @@ function handleHexRangeInput(event) {
 
 .left-island {
   position: absolute;
-  top: 14px;
+  top: var(--nav-float-offset, 72px);
   left: 14px;
-  bottom: 14px;
+  height: auto;
+  max-height: calc(100% - 86px);
   width: 316px;
   z-index: 20;
   display: flex;
   flex-direction: column;
-  border-radius: 14px;
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  background: rgba(255, 255, 255, 0.96);
-  backdrop-filter: blur(14px);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 12px 32px rgba(15, 23, 42, 0.1);
+  border-radius: 16px;
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
+  background: var(--felt-surface, rgba(252, 253, 255, 0.72));
+  backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  box-shadow: var(--felt-shadow);
   overflow: hidden;
 }
 
@@ -657,12 +1094,12 @@ function handleHexRangeInput(event) {
 }
 
 .island-header {
-  padding: 12px 13px 10px;
-  border-bottom: 1px solid rgba(15, 23, 42, 0.07);
-  background: #ffffff;
+  padding: 13px 15px 10px;
+  border-bottom: 1px solid var(--felt-border-subtle, rgba(15, 23, 42, 0.06));
+  background: transparent;
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 10px;
   flex-shrink: 0;
 }
 
@@ -681,11 +1118,11 @@ function handleHexRangeInput(event) {
 }
 
 .brand-dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: #2563eb;
-  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.16);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.15);
   flex-shrink: 0;
 }
 
@@ -694,17 +1131,14 @@ function handleHexRangeInput(event) {
   font-size: 13.5px;
   font-weight: 700;
   letter-spacing: -0.015em;
-  color: var(--text-primary, #111827);
+  color: #0f172a;
   white-space: nowrap;
 }
 
-.region-badge {
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: #f1f5f9;
-  font-size: 10.5px;
+.region-meta {
+  font-size: 11px;
   font-weight: 500;
-  color: var(--text-secondary, #4b5565);
+  color: #64748b;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -712,9 +1146,9 @@ function handleHexRangeInput(event) {
 .collapse-btn {
   width: 24px;
   height: 24px;
-  border: 1px solid rgba(15, 23, 42, 0.08);
+  border: none;
   border-radius: 7px;
-  background: #f8fafc;
+  background: transparent;
   color: #64748b;
   display: inline-flex;
   align-items: center;
@@ -723,9 +1157,8 @@ function handleHexRangeInput(event) {
 }
 
 .collapse-btn:hover {
-  background: #eff6ff;
-  border-color: rgba(37, 99, 235, 0.25);
-  color: #2563eb;
+  background: rgba(15, 23, 42, 0.06);
+  color: #0f172a;
 }
 
 .collapse-btn svg {
@@ -735,22 +1168,22 @@ function handleHexRangeInput(event) {
 
 .segmented-control {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 2px;
   padding: 2.5px;
   border-radius: 9px;
-  background: #f1f5f9;
+  background: rgba(15, 23, 42, 0.05);
 }
 
 .seg-btn {
-  height: 26px;
+  height: 27px;
   padding: 0 4px;
   border: none;
   border-radius: 7px;
   background: transparent;
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 500;
-  color: var(--text-secondary, #4b5565);
+  color: #64748b;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -764,78 +1197,26 @@ function handleHexRangeInput(event) {
   width: 12px;
   height: 12px;
   flex-shrink: 0;
-  opacity: 0.8;
+  opacity: 0.82;
 }
 
 .seg-btn.is-active {
-  background: #ffffff;
+  background: rgba(255, 255, 255, 0.88);
   color: #2563eb;
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
 }
 
-.tab-panel {
-  flex: 1;
+/* Tab 1: Felt 无套娃流体主内容区 */
+.overview-flow {
+  flex: 0 1 auto;
   min-height: 0;
-  padding: 10px 12px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-  overflow: hidden;
-}
-
-.tab-panel.is-scroll {
   overflow-y: auto;
   scrollbar-width: thin;
-}
-
-.kpi-strip {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.kpi-cell {
-  padding: 7px 8px;
-  border-radius: 9px;
-  background: #f8fafc;
-  border: 1px solid rgba(15, 23, 42, 0.06);
+  padding: 12px 15px 14px;
   display: flex;
   flex-direction: column;
-  gap: 3px;
-}
-
-.kpi-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 10px;
-  color: var(--text-muted, #6b7487);
-  white-space: nowrap;
-}
-
-.kpi-sym {
-  width: 11px;
-  height: 11px;
-  color: #64748b;
-  flex-shrink: 0;
-}
-
-.kpi-sym.is-primary {
-  color: #2563eb;
-}
-
-.kpi-val {
-  font-size: 14px;
-  font-weight: 700;
-  color: var(--text-primary, #111827);
-  font-variant-numeric: tabular-nums;
-  line-height: 1.15;
-}
-
-.kpi-val.is-primary {
-  color: #2563eb;
+  gap: 14px;
 }
 
 .search-wrap {
@@ -847,7 +1228,7 @@ function handleHexRangeInput(event) {
 
 .search-icon {
   position: absolute;
-  left: 9px;
+  left: 10px;
   width: 13px;
   height: 13px;
   color: #94a3b8;
@@ -856,30 +1237,31 @@ function handleHexRangeInput(event) {
 
 .search-input {
   width: 100%;
-  height: 31px;
-  padding: 0 26px 0 28px;
-  border: 1px solid rgba(15, 23, 42, 0.1);
-  border-radius: 8px;
-  background: #f8fafc;
+  height: 32px;
+  padding: 0 26px 0 30px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.56);
   font-size: 11.5px;
-  color: var(--text-primary, #111827);
+  color: #0f172a;
   outline: none;
+  transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .search-input:focus {
-  background: #ffffff;
-  border-color: #2563eb;
-  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.14);
+  background: rgba(255, 255, 255, 0.92);
+  border-color: rgba(37, 99, 235, 0.45);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.1);
 }
 
 .search-clear {
   position: absolute;
-  right: 6px;
+  right: 7px;
   width: 18px;
   height: 18px;
   border: none;
   border-radius: 50%;
-  background: #e2e8f0;
+  background: rgba(15, 23, 42, 0.08);
   color: #475569;
   font-size: 12px;
   cursor: pointer;
@@ -887,22 +1269,23 @@ function handleHexRangeInput(event) {
 
 .suggestion-popover {
   position: absolute;
-  top: calc(100% + 4px);
+  top: calc(100% + 5px);
   left: 0;
   right: 0;
-  z-index: 15;
-  border-radius: 10px;
-  border: 1px solid rgba(15, 23, 42, 0.1);
-  background: #ffffff;
-  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.14);
+  z-index: 25;
+  border-radius: 11px;
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(18px);
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.14);
   overflow: hidden;
 }
 
 .suggestion-row {
   width: 100%;
-  padding: 7px 9px;
+  padding: 7px 10px;
   border: none;
-  border-bottom: 1px solid #f1f5f9;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.05);
   background: transparent;
   display: flex;
   align-items: center;
@@ -911,13 +1294,8 @@ function handleHexRangeInput(event) {
   cursor: pointer;
 }
 
-.suggestion-row:last-child {
-  border-bottom: none;
-}
-
-.suggestion-row:hover {
-  background: #eff6ff;
-}
+.suggestion-row:last-child { border-bottom: none; }
+.suggestion-row:hover { background: rgba(37, 99, 235, 0.07); }
 
 .suggestion-dot {
   width: 7px;
@@ -927,15 +1305,15 @@ function handleHexRangeInput(event) {
 }
 
 .suggestion-text {
+  min-width: 0;
   display: flex;
   flex-direction: column;
-  min-width: 0;
 }
 
 .suggestion-title {
   font-size: 11.5px;
   font-weight: 600;
-  color: var(--text-primary, #111827);
+  color: #0f172a;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -943,224 +1321,356 @@ function handleHexRangeInput(event) {
 
 .suggestion-sub {
   font-size: 10px;
-  color: var(--text-muted, #6b7487);
+  color: #64748b;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.list-meta-bar {
+/* 无框编辑区块 */
+.editorial-block {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+  flex-direction: column;
+  gap: 10px;
   flex-shrink: 0;
 }
 
-.list-meta-title {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--text-secondary, #4b5565);
+.editorial-divider {
+  height: 1px;
+  background: rgba(15, 23, 42, 0.07);
+  flex-shrink: 0;
 }
 
-.list-meta-sub {
-  font-size: 10.5px;
-  color: #2563eb;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-
-.grid-card-list {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  scrollbar-width: thin;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding-right: 2px;
-}
-
-.grid-card {
-  width: 100%;
-  padding: 8px 10px;
-  border-radius: 10px;
-  border: 1px solid rgba(15, 23, 42, 0.07);
-  background: #ffffff;
-  text-align: left;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  cursor: pointer;
-  transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
-}
-
-.grid-card:hover {
-  border-color: rgba(37, 99, 235, 0.3);
-  background: #f8fbff;
-}
-
-.grid-card.is-selected {
-  border-color: #2563eb;
-  background: #eff6ff;
-  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.14);
-}
-
-.grid-card-top {
+.block-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
 }
 
-.grid-title-wrap {
+.block-title-group {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
 }
 
-.rank-chip {
-  padding: 0 5px;
-  height: 17px;
-  border-radius: 4px;
-  background: #f1f5f9;
-  color: #475569;
+.block-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: #0f172a;
+  white-space: nowrap;
+}
+
+.context-pill {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(15, 23, 42, 0.055);
   font-size: 10px;
-  font-weight: 700;
-  display: inline-flex;
-  align-items: center;
+  font-weight: 600;
+  color: #475569;
   font-variant-numeric: tabular-nums;
 }
 
-.rank-chip.is-top3 {
-  background: #dbeafe;
+.context-pill.is-grid {
+  background: rgba(37, 99, 235, 0.12);
   color: #1d4ed8;
 }
 
-.grid-id {
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--text-primary, #111827);
-  font-variant-numeric: tabular-nums;
-}
-
-.grid-dom {
-  font-size: 10px;
-  color: var(--text-muted, #6b7487);
+.block-subtle-meta {
+  font-size: 10.5px;
+  color: #64748b;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
-.grid-score {
-  font-size: 13px;
-  font-weight: 700;
-  color: #2563eb;
-  font-variant-numeric: tabular-nums;
-  flex-shrink: 0;
+.mini-seg {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.055);
 }
 
-.grid-bar-track {
-  height: 4px;
-  border-radius: 999px;
-  background: #e2e8f0;
-  overflow: hidden;
-}
-
-.grid-bar-fill {
-  display: block;
-  height: 100%;
-  border-radius: 999px;
-  background: linear-gradient(90deg, #6ee7b7 0%, #fde047 52%, #fb923c 82%, #f97316 100%);
-}
-
-.grid-card-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+.mini-seg-btn {
+  padding: 2px 7px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
   font-size: 10px;
-}
-
-.grid-specs {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--text-muted, #6b7487);
-  font-variant-numeric: tabular-nums;
-}
-
-.spec-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-}
-
-.row-sym {
-  width: 11px;
-  height: 11px;
-  color: #64748b;
-  flex-shrink: 0;
-}
-
-.gap-tag {
-  padding: 1px 6px;
-  border-radius: 5px;
-  background: #fffbeb;
-  border: 1px solid rgba(217, 119, 6, 0.25);
-  color: #b45309;
-  font-size: 9.5px;
-  font-weight: 600;
-}
-
-.normal-tag {
-  padding: 1px 6px;
-  border-radius: 5px;
-  background: #f1f5f9;
-  color: #475569;
-  font-size: 9.5px;
   font-weight: 500;
-}
-
-.state-box {
-  padding: 14px 10px;
-  border-radius: 10px;
-  background: #f8fafc;
-  font-size: 11.5px;
   color: #64748b;
-  text-align: center;
-}
-
-.state-box.is-error {
-  background: #fef2f2;
-  color: #b91c1c;
-}
-
-.retry-btn {
-  margin-top: 6px;
-  padding: 3px 10px;
-  border-radius: 6px;
-  border: 1px solid #fca5a5;
-  background: #ffffff;
-  color: #b91c1c;
-  font-size: 11px;
   cursor: pointer;
 }
 
-.list-empty {
-  margin: 12px 0;
-  font-size: 11.5px;
-  color: #94a3b8;
-  text-align: center;
+.mini-seg-btn.is-active {
+  background: rgba(255, 255, 255, 0.9);
+  color: #2563eb;
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
 }
 
-/* Tab 3: 图层参数区块 */
+/* ===== 196px 圆头大圆环舞台 ===== */
+.hero-ring-stage {
+  position: relative;
+  width: 196px;
+  height: 196px;
+  margin: 2px auto 0;
+  flex-shrink: 0;
+}
+
+.hero-ring-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  overflow: visible;
+}
+
+.ring-arc {
+  stroke-width: 13.5;
+  cursor: pointer;
+  transition: stroke-width 0.18s ease, opacity 0.18s ease, filter 0.18s ease;
+}
+
+.ring-arc.is-hovered {
+  stroke-width: 16.5;
+  filter: drop-shadow(0 4px 10px rgba(37, 99, 235, 0.28));
+}
+
+.ring-arc.is-dimmed {
+  opacity: 0.26;
+}
+
+.hero-ring-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  pointer-events: none;
+  padding: 0 28px;
+}
+
+.ring-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: #64748b;
+  margin-bottom: 2px;
+}
+
+.kicker-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.ring-num {
+  font-size: 27px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.08;
+  color: #0f172a;
+  font-variant-numeric: tabular-nums;
+}
+
+.ring-num small {
+  font-size: 14px;
+  font-weight: 600;
+  margin-left: 1px;
+  color: #475569;
+}
+
+.ring-num.is-muted {
+  font-size: 14px;
+  color: #64748b;
+}
+
+.ring-sub {
+  margin-top: 3px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 极简无底框五类图例 */
+.clean-legend {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.clean-legend-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5.5px 6px;
+  border-radius: 7px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.045);
+  cursor: pointer;
+  transition: background-color 0.14s ease, opacity 0.14s ease;
+}
+
+.clean-legend-row:last-child {
+  border-bottom: none;
+}
+
+.clean-legend-row.is-hovered,
+.clean-legend-row:hover {
+  background: rgba(255, 255, 255, 0.58);
+}
+
+.clean-legend-row.is-dimmed {
+  opacity: 0.45;
+}
+
+.cl-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cl-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.cl-name {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #334155;
+}
+
+.cl-right {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cl-val {
+  font-size: 11px;
+  color: #64748b;
+}
+
+.cl-pct {
+  min-width: 38px;
+  text-align: right;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+/* ===== 24h 需求走势（柱线融合） ===== */
+.curve-head-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.expand-text-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #2563eb;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.expand-text-btn:hover {
+  text-decoration: underline;
+}
+
+.curve-stat-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: -4px;
+}
+
+.curve-now-group {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.curve-now-val {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: #2563eb;
+  line-height: 1.1;
+}
+
+.curve-now-unit {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: #64748b;
+}
+
+.curve-now-clock {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #475569;
+  margin-left: 2px;
+}
+
+.curve-peak-badge {
+  font-size: 10px;
+  font-weight: 500;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.editorial-curve-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  cursor: crosshair;
+  overflow: visible;
+}
+
+.curve-axis-tick {
+  font-size: 9px;
+  fill: #64748b;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Tab 2 图层参数面板 */
+.tab-panel {
+  flex: 0 1 auto;
+  min-height: 0;
+  padding: 12px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow: hidden;
+}
+
+.tab-panel.is-scroll {
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
 .island-section {
   padding: 10px 11px;
   border-radius: 11px;
   border: 1px solid rgba(15, 23, 42, 0.07);
-  background: #ffffff;
+  background: var(--felt-card, rgba(255, 255, 255, 0.54));
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1177,12 +1687,12 @@ function handleHexRangeInput(event) {
   margin: 0;
   font-size: 12px;
   font-weight: 600;
-  color: var(--text-primary, #111827);
+  color: #0f172a;
 }
 
 .section-meta {
   font-size: 10.5px;
-  color: var(--text-muted, #6b7487);
+  color: #64748b;
   font-variant-numeric: tabular-nums;
 }
 
@@ -1192,7 +1702,7 @@ function handleHexRangeInput(event) {
   justify-content: space-between;
   gap: 8px;
   font-size: 11.5px;
-  color: var(--text-secondary, #4b5565);
+  color: #475569;
   cursor: pointer;
   user-select: none;
 }
@@ -1238,7 +1748,7 @@ function handleHexRangeInput(event) {
 .layer-inline-box {
   padding: 8px 9px;
   border-radius: 8px;
-  background: #f8fafc;
+  background: rgba(255, 255, 255, 0.48);
   border: 1px solid rgba(15, 23, 42, 0.06);
   display: flex;
   flex-direction: column;
@@ -1252,30 +1762,10 @@ function handleHexRangeInput(event) {
   font-size: 10.5px;
 }
 
-.inline-label {
-  color: var(--text-muted, #6b7487);
-}
-
-.inline-val {
-  color: #2563eb;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-
-.hex-slider {
-  width: 100%;
-  margin: 0;
-  accent-color: #2563eb;
-  cursor: pointer;
-}
-
-.slider-scale {
-  display: flex;
-  justify-content: space-between;
-  font-size: 9.5px;
-  color: #94a3b8;
-  font-variant-numeric: tabular-nums;
-}
+.inline-label { color: #64748b; }
+.inline-val { color: #2563eb; font-weight: 600; font-variant-numeric: tabular-nums; }
+.hex-slider { width: 100%; margin: 0; accent-color: #2563eb; cursor: pointer; }
+.slider-scale { display: flex; justify-content: space-between; font-size: 9.5px; color: #94a3b8; font-variant-numeric: tabular-nums; }
 
 .poi-pill-grid {
   display: flex;
@@ -1289,9 +1779,9 @@ function handleHexRangeInput(event) {
   padding: 0 7px;
   border-radius: 6px;
   border: 1px solid rgba(15, 23, 42, 0.09);
-  background: #f8fafc;
+  background: rgba(255, 255, 255, 0.56);
   font-size: 10.5px;
-  color: var(--text-secondary, #4b5565);
+  color: #475569;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -1299,45 +1789,32 @@ function handleHexRangeInput(event) {
 }
 
 .poi-pill.is-active {
-  background: #eff6ff;
+  background: rgba(239, 246, 255, 0.85);
   border-color: rgba(37, 99, 235, 0.35);
   color: #1d4ed8;
   font-weight: 600;
 }
 
-.poi-pill small {
-  font-size: 9.5px;
-  opacity: 0.72;
-  font-variant-numeric: tabular-nums;
-}
+.poi-pill small { font-size: 9.5px; opacity: 0.72; font-variant-numeric: tabular-nums; }
+.poi-dot { width: 6px; height: 6px; border-radius: 50%; }
 
-.poi-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-}
-
-.basemap-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 5px;
-}
-
+.basemap-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; }
 .basemap-pill {
   height: 26px;
   border-radius: 7px;
   border: 1px solid rgba(15, 23, 42, 0.09);
-  background: #f8fafc;
+  background: rgba(255, 255, 255, 0.56);
   font-size: 11px;
   font-weight: 500;
-  color: var(--text-secondary, #4b5565);
+  color: #475569;
   cursor: pointer;
 }
+.basemap-pill.is-active { background: #2563eb; border-color: #2563eb; color: #ffffff; font-weight: 600; }
 
-.basemap-pill.is-active {
-  background: #2563eb;
-  border-color: #2563eb;
-  color: #ffffff;
-  font-weight: 600;
+@media (max-height: 840px) {
+  .overview-flow { gap: 10px; padding: 10px 14px; }
+  .hero-ring-stage { width: 168px; height: 168px; }
+  .ring-num { font-size: 23px; }
+  .clean-legend-row { padding: 4px 6px; }
 }
 </style>

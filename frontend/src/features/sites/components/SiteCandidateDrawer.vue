@@ -1,0 +1,1137 @@
+<script setup>
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import {
+  CHECKLIST_DIMENSIONS,
+  CHECKLIST_STATUS_META,
+  evaluateCandidateVerification,
+  getNextChecklistStatus,
+  SITE_CONTOUR_VIEW_MODES,
+  SITE_LAND_PRICE_CAP_OPTIONS,
+  SITE_SEARCH_RADIUS_OPTIONS,
+  SITE_STATION_CLEARANCE_OPTIONS,
+  STATION_POWER_OPTIONS,
+  STATION_TIER_OPTIONS,
+} from '../models/siteSelection.js'
+
+// Atlas × Felt 风格「新增选址」右侧极简双页抽屉（336px，top: 72px; right: 58px;）：
+// - Tab 1「地区情况」：聚焦当前选中区域实况（片区/地价/面积概览 + 整合式悬停显详情的空间核验条 + 450m 地上/地下可用载体 + 4 芯片踏勘核验）；
+// - Tab 2「可建与参数」：集中设置充电站参数（站型等级/枪数/单枪功率）与空间筛选条件（缓冲半径/参考地价上限/既有站避让半径）。
+// （24h 负荷与配电/投资图已优化迁至左侧面板微缩图下方；交通微循环与双碳卡片已按要求移除。）
+
+const SHORT_CHECK_LABELS = {
+  parking: '停车',
+  land: '用地',
+  roadAccess: '道路',
+  power: '配电',
+}
+
+const CHECK_SHORT_TITLES = {
+  boundary: '边界',
+  remote_sensing_clear: '建筑水体',
+  residential_zone: '居住区',
+  buildable_contour: '空白轮廓',
+  spacing: '既有站距',
+  parking_ref: '停车载体',
+}
+
+const props = defineProps({
+  impact: { type: Object, default: null },
+  postImpact: { type: Object, default: null },
+  checklistOverride: { type: Object, default: null },
+  contourRegion: { type: Object, default: null },
+  contourViewMode: { type: String, default: 'vector' },
+  stationConfig: { type: Object, default: null },
+  nearbyCarriers: { type: Object, default: null },
+  bufferRadiusM: { type: Number, default: 1000 },
+  bufferStationClearanceM: { type: Number, default: 200 },
+  maxLandPricePerM2: { type: Number, default: null },
+  isBest: { type: Boolean, default: false },
+})
+
+const emit = defineEmits([
+  'close',
+  'clear-contour-region',
+  'change-contour-view-mode',
+  'apply-only-plan',
+  'remove-custom-candidate',
+  'update-checklist',
+  'select-station-tier',
+  'change-station-config',
+  'change-buffer-radius',
+  'change-station-clearance',
+  'change-max-land-price',
+  'reset-spatial-filters',
+])
+
+const drawerTab = ref('area') // 'area' | 'params'
+const hoveredCheckKey = ref('')
+const customWidth = ref(null)
+const isResizing = ref(false)
+let activeResizeCleanup = null
+
+function openTab(tabKey) {
+  if (tabKey === 'area' || tabKey === 'params') {
+    drawerTab.value = tabKey
+  }
+}
+
+defineExpose({ openTab })
+
+const drawerStyle = computed(() => (
+  customWidth.value != null ? { width: `${customWidth.value}px` } : undefined
+))
+
+function startWidthResize(event) {
+  if (event.button !== 0) return
+  event.preventDefault()
+  activeResizeCleanup?.()
+  isResizing.value = true
+  const startX = event.clientX
+  const startW = customWidth.value ?? 336
+
+  function onMove(moveEvent) {
+    const nextW = Math.round(Math.max(308, Math.min(448, startW - (moveEvent.clientX - startX))))
+    customWidth.value = nextW
+  }
+
+  function onStop() {
+    isResizing.value = false
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onStop)
+    window.removeEventListener('pointercancel', onStop)
+    activeResizeCleanup = null
+  }
+
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', onStop)
+  window.addEventListener('pointercancel', onStop)
+  activeResizeCleanup = onStop
+}
+
+function resetWidth() {
+  customWidth.value = null
+}
+
+onBeforeUnmount(() => {
+  activeResizeCleanup?.()
+  activeResizeCleanup = null
+})
+
+const candidate = computed(() => props.impact?.candidate || null)
+const isCustom = computed(() => candidate.value?.sourceType === 'custom_map_pick')
+const isBlocked = computed(() => candidate.value?.feasible === false)
+const showingRegion = computed(() => Boolean(props.contourRegion))
+
+// 整合空间核验条目（优先使用实时缓冲判别 checks；预设候选自动汇总关键空间事实，供 hover 查看完整说明）
+const consolidatedChecks = computed(() => {
+  const raw = candidate.value?.feasibilityChecks || []
+  if (raw.length > 0) {
+    return raw.map(ck => ({
+      key: ck.key,
+      shortLabel: CHECK_SHORT_TITLES[ck.key] || ck.label,
+      label: ck.label,
+      passed: ck.passed,
+      isSoft: Boolean(ck.isSoft),
+      detail: ck.detail,
+    }))
+  }
+  const cand = candidate.value
+  if (!cand) return []
+  return [
+    {
+      key: 'boundary',
+      shortLabel: '研究区内',
+      label: '行政区划核验',
+      passed: true,
+      isSoft: false,
+      detail: `位于许昌市魏都区 ${cand.zoneCode || '研究区'}（网格 ${cand.gridId || '—'}），在有效规划范围内。`,
+    },
+    {
+      key: 'road',
+      shortLabel: '道路接入',
+      label: '道路开口可达',
+      passed: true,
+      isSoft: false,
+      detail: cand.snappedRoadName
+        ? `邻近普通道路「${cand.snappedRoadName}」，接入距离约 ${cand.snapDistM ?? 0} m（避开高速主线）。`
+        : `距可接入普通道路约 ${cand.snapDistM ?? 0} m，具备进出站通道条件。`,
+    },
+    {
+      key: 'spacing',
+      shortLabel: '既有站距',
+      label: '既有站防重避让',
+      passed: true,
+      isSoft: false,
+      detail: cand.nearestExistingStation
+        ? `距最近既有公开充电站「${cand.nearestExistingStation.name}」约 ${cand.nearestExistingStation.distM} m。`
+        : '周边无紧邻既有公开充电站冲突。',
+    },
+  ]
+})
+
+const checkPassStats = computed(() => {
+  const list = consolidatedChecks.value
+  const passed = list.filter(c => c.passed).length
+  const hasHardFail = list.some(c => !c.isSoft && !c.passed)
+  return {
+    total: list.length,
+    passed,
+    hasHardFail,
+    summaryText: hasHardFail ? `${passed}/${list.length} 项通过` : `${passed}/${list.length} 全部通过`,
+  }
+})
+
+const hoveredCheckItem = computed(() => (
+  consolidatedChecks.value.find(c => c.key === hoveredCheckKey.value) || null
+))
+
+const verification = computed(() => (
+  candidate.value
+    ? evaluateCandidateVerification(candidate.value, props.checklistOverride)
+    : null
+))
+
+function cycleDimension(dimKey) {
+  if (!candidate.value || !verification.value) return
+  const current = verification.value.checklist?.[dimKey] || 'pending'
+  emit('update-checklist', {
+    candidateId: candidate.value.id,
+    dimensionKey: dimKey,
+    nextStatus: getNextChecklistStatus(current),
+  })
+}
+
+const activeStationConfig = computed(() => (
+  props.stationConfig || props.postImpact?.stationConfig || candidate.value?.stationConfig || {
+    tier: 'standard',
+    tierLabel: '标准中型站',
+    gunCount: 10,
+    gunPowerKw: 120,
+    totalPowerKw: 1200,
+    transformerKva: 800,
+    requiredAreaM2: 380,
+  }
+))
+
+function stepGunCount(delta) {
+  const current = Number(activeStationConfig.value?.gunCount) || 10
+  const next = Math.max(2, Math.min(32, current + delta))
+  if (next !== current) emit('change-station-config', { gunCount: next })
+}
+
+function selectGunPower(kw) {
+  if (activeStationConfig.value?.gunPowerKw === kw) return
+  emit('change-station-config', { gunPowerKw: kw })
+}
+
+function formatRadiusLabel(r) {
+  return r >= 1000 ? `${(r / 1000).toFixed(r % 1000 === 0 ? 0 : 1)}km` : `${r}m`
+}
+
+const baselineSummaryText = computed(() => {
+  const s = candidate.value?.remoteSensingStats
+  if (s) {
+    const resNote = s.excludeResidentialZones ? `、${s.excludedResidentialCount} 处居住区` : ''
+    return `默认已剔除 ${s.excludedBuildingCount} 栋建筑、${s.excludedWaterCount} 处水体${resNote}与加油站 50m 红线`
+  }
+  return activeStationConfig.value.tier === 'micro'
+    ? '默认已剔除建筑、水体与加油站；微型站允许社区边缘补盲'
+    : '默认已剔除建筑、水体、加油站与居住区内部（标准/超充）'
+})
+
+watch(
+  () => candidate.value?.id || '',
+  () => {
+    hoveredCheckKey.value = ''
+  },
+)
+
+const regionCoordText = computed(() => {
+  const c = props.contourRegion?.centerWgs84
+  if (!Array.isArray(c) || c.length < 2) return '—'
+  return `${Number(c[0]).toFixed(5)}°E, ${Number(c[1]).toFixed(5)}°N`
+})
+</script>
+
+<template>
+  <aside
+    v-if="showingRegion || candidate"
+    class="site-drawer"
+    :class="{
+      'is-resizing': isResizing,
+      'is-region': showingRegion,
+      'is-blocked': !showingRegion && isBlocked,
+    }"
+    :style="drawerStyle"
+    :aria-label="showingRegion ? '可建设轮廓地块详情' : '选址地区情况与建站参数'"
+  >
+    <div
+      class="drawer-width-handle"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="拖动调整右侧抽屉宽度，双击恢复默认"
+      title="拖动调整抽屉宽度（双击恢复默认）"
+      @pointerdown="startWidthResize"
+      @dblclick="resetWidth"
+    ></div>
+
+    <!-- 分支 1：点击地图具体蓝色可建地块轮廓详情 -->
+    <template v-if="showingRegion">
+      <header class="drawer-head">
+        <div class="drawer-identity">
+          <div class="drawer-title-row">
+            <span class="badge-chip is-emerald">{{ props.contourRegion.label }}</span>
+            <span class="dom-badge">{{ props.contourRegion.gridId || '魏都全区' }}</span>
+          </div>
+          <p class="drawer-sub">
+            {{ props.contourRegion.fitsStationArea ? '满足建设面积' : '面积偏紧' }}
+            <template v-if="props.contourRegion.costPerformanceLabel"> · {{ props.contourRegion.costPerformanceLabel }}</template>
+          </p>
+        </div>
+        <button type="button" class="drawer-close-btn" aria-label="关闭轮廓详情" @click="emit('close')">×</button>
+      </header>
+
+      <div class="drawer-scroll">
+        <div class="area-summary-strip">
+          <div class="as-cell">
+            <span>参考地价</span>
+            <strong class="is-emerald">
+              {{ props.contourRegion.estimatedLandPricePerM2 != null ? `¥${props.contourRegion.estimatedLandPricePerM2.toLocaleString()}/㎡` : '—' }}
+            </strong>
+          </div>
+          <div class="as-cell">
+            <span>轮廓面积</span>
+            <strong class="is-blue">{{ props.contourRegion.areaWanM2 }} 万㎡</strong>
+          </div>
+          <div class="as-cell">
+            <span>周边用地</span>
+            <strong>{{ props.contourRegion.landUseContext || '综合用地' }}</strong>
+          </div>
+        </div>
+
+        <section class="compact-card">
+          <div class="detail-list">
+            <div class="detail-row">
+              <span class="detail-k">位置 / 网格</span>
+              <span class="detail-v">{{ props.contourRegion.zoneCode }} · {{ props.contourRegion.gridId || '—' }}</span>
+            </div>
+            <div class="detail-row">
+              <span class="detail-k">中心坐标</span>
+              <span class="detail-v">{{ regionCoordText }}</span>
+            </div>
+            <div class="detail-row">
+              <span class="detail-k">接入道路</span>
+              <span class="detail-v">
+                {{ props.contourRegion.snappedRoadName || '普通道路' }}
+                <template v-if="props.contourRegion.roadDistM != null">（约 {{ props.contourRegion.roadDistM }}m）</template>
+              </span>
+            </div>
+            <div class="detail-row">
+              <span class="detail-k">最近既有站</span>
+              <span class="detail-v">
+                {{ props.contourRegion.nearestStationName || '—' }}
+                <template v-if="props.contourRegion.nearestStationDistM != null">（{{ props.contourRegion.nearestStationDistM }}m）</template>
+              </span>
+            </div>
+            <div class="detail-row">
+              <span class="detail-k">地块停车</span>
+              <span class="detail-v">{{ props.contourRegion.nearbyParkingName || '无现成公共停车场' }}</span>
+            </div>
+          </div>
+        </section>
+
+        <div class="action-row">
+          <button type="button" class="primary-cta" @click="emit('clear-contour-region')">返回当前选址地区</button>
+        </div>
+      </div>
+    </template>
+
+    <!-- 分支 2：候选场地 / 缓冲区 P1 双页抽屉 -->
+    <template v-else>
+      <header class="drawer-head">
+        <div class="drawer-identity">
+          <div class="drawer-title-row">
+            <span class="badge-chip" :class="isBlocked ? 'is-red' : (isCustom ? 'is-emerald' : 'is-blue')">
+              {{ candidate.code }}
+            </span>
+            <strong class="drawer-title" :title="candidate.name">
+              {{ candidate.shortName || candidate.name }}
+            </strong>
+          </div>
+          <p class="drawer-sub">
+            {{ isBlocked ? '暂不可建设' : (isCustom ? `缓冲可建 · ${candidate.searchRadiusM || props.bufferRadiusM}m` : (candidate.sourceType === 'amap_parking_poi' ? '公共停车场候选' : '可建候选场地')) }}
+            <template v-if="props.isBest && !isBlocked"> · ★ 优选推荐</template>
+          </p>
+        </div>
+        <button type="button" class="drawer-close-btn" aria-label="关闭候选详情抽屉" @click="emit('close')">×</button>
+      </header>
+
+      <!-- 双页签：地区情况 | 可建与参数 -->
+      <div class="drawer-tabs" role="tablist" aria-label="选址抽屉分页">
+        <button
+          type="button"
+          role="tab"
+          class="drawer-tab-btn"
+          :class="{ 'is-active': drawerTab === 'area' }"
+          :aria-selected="drawerTab === 'area'"
+          @click="drawerTab = 'area'"
+        >
+          地区情况
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="drawer-tab-btn"
+          :class="{ 'is-active': drawerTab === 'params' }"
+          :aria-selected="drawerTab === 'params'"
+          @click="drawerTab = 'params'"
+        >
+          可建与参数
+        </button>
+      </div>
+
+      <!-- Tab 1：当前选择地区的全部实况（极简发丝线 + 整合 hover 空间核验 + 周边地上/地下载体 + 4 芯片踏勘） -->
+      <div v-if="drawerTab === 'area'" class="drawer-scroll">
+        <!-- 1. 地区核心概览三列细栏 -->
+        <div class="area-summary-strip" aria-label="当前地区核心指标">
+          <div class="as-cell">
+            <span>所属片区</span>
+            <strong>{{ candidate.gridId || candidate.zoneCode || '魏都区' }}</strong>
+          </div>
+          <div class="as-cell">
+            <span>情景地价</span>
+            <strong class="is-emerald">
+              {{ candidate.estimatedLandPricePerM2 != null ? `¥${candidate.estimatedLandPricePerM2.toLocaleString()}` : '—' }}
+            </strong>
+          </div>
+          <div class="as-cell">
+            <span>{{ isCustom ? '可建净面积' : '距主道路' }}</span>
+            <strong class="is-blue">
+              <template v-if="isCustom">{{ ((candidate.buildableAreaKm2 || 0) * 100).toFixed(1) }} 万㎡</template>
+              <template v-else>{{ candidate.snapDistM != null ? `${candidate.snapDistM} m` : '—' }}</template>
+            </strong>
+          </div>
+        </div>
+
+        <!-- 2. 整合式「空间核验」单条（图三重构：合并 5 项为紧凑胶囊，hover 显示完整核验明细） -->
+        <section
+          v-if="consolidatedChecks.length > 0"
+          class="compact-card verify-strip-card"
+          aria-label="空间可建性核验摘要"
+          @mouseleave="hoveredCheckKey = ''"
+        >
+          <div class="card-head-row">
+            <span class="card-title">空间核验</span>
+            <span class="verify-summary-pill" :class="checkPassStats.hasHardFail ? 'is-fail' : 'is-pass'">
+              {{ checkPassStats.hasHardFail ? '✕' : '✓' }} {{ checkPassStats.summaryText }}
+            </span>
+          </div>
+
+          <div class="verify-pill-list">
+            <button
+              v-for="ck in consolidatedChecks"
+              :key="ck.key"
+              type="button"
+              class="verify-pill"
+              :class="[
+                ck.passed ? 'is-pass' : (ck.isSoft ? 'is-warn' : 'is-fail'),
+                { 'is-hovered': hoveredCheckKey === ck.key },
+              ]"
+              @mouseenter="hoveredCheckKey = ck.key"
+              @focus="hoveredCheckKey = ck.key"
+              @click="hoveredCheckKey = hoveredCheckKey === ck.key ? '' : ck.key"
+            >
+              <i>{{ ck.passed ? '✓' : (ck.isSoft ? '!' : '✕') }}</i>
+              <span>{{ ck.shortLabel }}</span>
+            </button>
+          </div>
+
+          <!-- 悬停任意核验胶囊即时展开完整明细（无信息丢失，零长文本堆积） -->
+          <div v-if="hoveredCheckItem" class="verify-hover-detail" role="tooltip">
+            <strong>{{ hoveredCheckItem.label }}</strong>
+            <p>{{ hoveredCheckItem.detail }}</p>
+          </div>
+          <p v-else class="verify-hover-hint">悬停上方各项查看建筑、水体、居住区与站距核验明细</p>
+        </section>
+
+        <!-- 3. 周边可用载体（450m 查勘：地上公共停车 + 地下车库/地下室） -->
+        <section v-if="props.nearbyCarriers" class="compact-card" aria-label="周边可用停车载体查勘">
+          <div class="card-head-row">
+            <span class="card-title">周边可用载体</span>
+            <span class="meta-tag">{{ props.nearbyCarriers.searchRadiusM || 450 }}m 查勘</span>
+          </div>
+          <div class="carrier-pair">
+            <div class="carrier-col">
+              <div class="carrier-col-head">
+                <span class="carrier-k">地上公共停车</span>
+                <strong class="carrier-cnt">{{ props.nearbyCarriers.surfaceCount }} 处</strong>
+              </div>
+              <p v-if="props.nearbyCarriers.surfaceParkings?.length" class="carrier-list">
+                <span
+                  v-for="p in props.nearbyCarriers.surfaceParkings.slice(0, 2)"
+                  :key="p.id"
+                  class="carrier-item"
+                  :title="`${p.name}（约 ${p.distM}m）`"
+                >
+                  {{ p.name }} <em>{{ p.distM }}m</em>
+                </span>
+              </p>
+              <p v-else class="carrier-empty">周边无现成地上场</p>
+            </div>
+
+            <div class="carrier-col">
+              <div class="carrier-col-head">
+                <span class="carrier-k">地下车库/地下室</span>
+                <strong class="carrier-cnt is-indigo">{{ props.nearbyCarriers.undergroundCount }} 处</strong>
+              </div>
+              <p v-if="props.nearbyCarriers.undergroundParkings?.length" class="carrier-list">
+                <span
+                  v-for="p in props.nearbyCarriers.undergroundParkings.slice(0, 2)"
+                  :key="p.id"
+                  class="carrier-item"
+                  :title="`${p.name}（约 ${p.distM}m）`"
+                >
+                  {{ p.name }} <em>{{ p.distM }}m</em>
+                </span>
+              </p>
+              <p v-else class="carrier-empty">周边无登记地下库</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 4. 地区接入与周边背景紧凑键值 -->
+        <section class="compact-card">
+          <div class="detail-list">
+            <div class="detail-row">
+              <span class="detail-k">周边功能用地</span>
+              <span class="detail-v">{{ candidate.landUseContext || '综合用地' }} · {{ candidate.costPerformanceLabel || '性价比适中' }}</span>
+            </div>
+            <div class="detail-row">
+              <span class="detail-k">最近接入道路</span>
+              <span class="detail-v">
+                {{ candidate.snappedRoadName || '片区支路' }}
+                <template v-if="candidate.snapDistM != null">（约 {{ candidate.snapDistM }}m）</template>
+              </span>
+            </div>
+            <div class="detail-row">
+              <span class="detail-k">最近既有站</span>
+              <span class="detail-v">
+                {{ candidate.nearestExistingStation?.name || '—' }}
+                <template v-if="candidate.nearestExistingStation?.distM != null">（{{ candidate.nearestExistingStation.distM }}m）</template>
+              </span>
+            </div>
+          </div>
+        </section>
+
+        <!-- 5. 精简 4 芯片踏勘核验 -->
+        <section v-if="verification" class="compact-card" aria-label="现场踏勘核验">
+          <div class="card-head-row">
+            <span class="card-title">踏勘核验</span>
+            <span class="cc-badge" :class="`is-${verification.badgeTone}`">{{ verification.badgeLabel }}</span>
+          </div>
+          <div class="compact-check-chips">
+            <button
+              v-for="dim in CHECKLIST_DIMENSIONS"
+              :key="dim.key"
+              type="button"
+              class="cc-chip"
+              :class="`is-${CHECKLIST_STATUS_META[verification.checklist[dim.key]]?.tone || 'amber'}`"
+              :title="`点击切换「${dim.label}」状态`"
+              @click="cycleDimension(dim.key)"
+            >
+              <i class="cc-dot" aria-hidden="true"></i>
+              <span>{{ SHORT_CHECK_LABELS[dim.key] || dim.label }}</span>
+              <strong>{{ CHECKLIST_STATUS_META[verification.checklist[dim.key]]?.label === '已满足' ? '✓' : (CHECKLIST_STATUS_META[verification.checklist[dim.key]]?.label === '受限' ? '✕' : '待') }}</strong>
+            </button>
+          </div>
+        </section>
+
+        <div class="action-row">
+          <button type="button" class="primary-cta" @click="emit('apply-only-plan', candidate.id)">
+            仅看建 {{ candidate.code }}
+          </button>
+          <button
+            v-if="isCustom"
+            type="button"
+            class="danger-cta"
+            @click="emit('remove-custom-candidate', candidate.id)"
+          >
+            清除范围
+          </button>
+        </div>
+      </div>
+
+      <!-- Tab 2：充电站参数设置 + 空间筛选条件（从左侧移植至此，统一控制） -->
+      <div v-else class="drawer-scroll">
+        <!-- 1. 充电站规模与功率参数 -->
+        <section class="compact-card" aria-label="充电站建设参数设置">
+          <div class="card-head-row">
+            <span class="card-title">充电站参数设置</span>
+            <span class="param-val">{{ activeStationConfig.totalPowerKw }} kW</span>
+          </div>
+
+          <div class="drawer-tier-row">
+            <button
+              v-for="t in STATION_TIER_OPTIONS"
+              :key="t.key"
+              type="button"
+              class="dt-btn"
+              :class="{ 'is-active': activeStationConfig.tier === t.key }"
+              @click="emit('select-station-tier', t.key)"
+            >
+              <strong>{{ t.label.replace('站', '') }}</strong>
+              <span>{{ t.key === 'micro' ? '社区边缘' : '避居住区' }}</span>
+            </button>
+          </div>
+
+          <div class="drawer-spec-row">
+            <div class="ds-stepper" title="调整直流充电枪数量（2–32 枪）">
+              <button type="button" class="ds-step-btn" :disabled="activeStationConfig.gunCount <= 2" @click="stepGunCount(-2)">−</button>
+              <span>{{ activeStationConfig.gunCount }} 枪</span>
+              <button type="button" class="ds-step-btn" :disabled="activeStationConfig.gunCount >= 32" @click="stepGunCount(2)">+</button>
+            </div>
+            <div class="ds-powers" role="group" aria-label="单枪额定功率">
+              <button
+                v-for="kw in STATION_POWER_OPTIONS"
+                :key="kw"
+                type="button"
+                class="ds-kw-btn"
+                :class="{ 'is-active': activeStationConfig.gunPowerKw === kw }"
+                @click="selectGunPower(kw)"
+              >
+                {{ kw }}kW
+              </button>
+            </div>
+          </div>
+
+          <p class="cfg-sub">
+            配变 <strong>{{ activeStationConfig.transformerKva }} kVA</strong>
+            · 净用地 <strong>≥{{ activeStationConfig.requiredAreaM2 }} ㎡</strong>
+            <template v-if="candidate.estimatedTotalCostWan"> · 估投 <strong>{{ candidate.estimatedTotalCostWan }} 万</strong></template>
+          </p>
+        </section>
+
+        <!-- 2. 空间筛选条件（从左岛移植至此，调整后实时重算地图蓝区轮廓） -->
+        <section class="compact-card" aria-label="空间筛选条件设置">
+          <div class="card-head-row">
+            <span class="card-title">空间筛选条件</span>
+            <button type="button" class="link-reset-btn" @click="emit('reset-spatial-filters')">
+              恢复默认
+            </button>
+          </div>
+
+          <div class="filter-field">
+            <div class="ff-head">
+              <span>缓冲区半径</span>
+              <strong>{{ formatRadiusLabel(props.bufferRadiusM) }}</strong>
+            </div>
+            <div class="pill-grid is-4">
+              <button
+                v-for="r in SITE_SEARCH_RADIUS_OPTIONS"
+                :key="r"
+                type="button"
+                class="param-pill"
+                :class="{ 'is-active': props.bufferRadiusM === r }"
+                @click="emit('change-buffer-radius', r)"
+              >
+                {{ formatRadiusLabel(r) }}
+              </button>
+            </div>
+          </div>
+
+          <div class="filter-field">
+            <div class="ff-head">
+              <span>参考地价上限</span>
+              <strong>{{ props.maxLandPricePerM2 != null ? `≤ ¥${props.maxLandPricePerM2}/㎡` : '不限' }}</strong>
+            </div>
+            <div class="pill-grid is-5">
+              <button
+                v-for="opt in SITE_LAND_PRICE_CAP_OPTIONS"
+                :key="String(opt.value)"
+                type="button"
+                class="param-pill is-tight"
+                :class="{ 'is-active': props.maxLandPricePerM2 === opt.value }"
+                @click="emit('change-max-land-price', opt.value)"
+              >
+                {{ opt.label }}
+              </button>
+            </div>
+          </div>
+
+          <div class="filter-field">
+            <div class="ff-head">
+              <span>既有站避让半径</span>
+              <strong>{{ props.bufferStationClearanceM }} m</strong>
+            </div>
+            <div class="pill-grid is-4">
+              <button
+                v-for="c in SITE_STATION_CLEARANCE_OPTIONS"
+                :key="c"
+                type="button"
+                class="param-pill"
+                :class="{ 'is-active': props.bufferStationClearanceM === c }"
+                @click="emit('change-station-clearance', c)"
+              >
+                {{ c }}m
+              </button>
+            </div>
+          </div>
+
+          <p class="baseline-note">{{ baselineSummaryText }}</p>
+        </section>
+
+        <!-- 3. 底图形态快捷切换（存在缓冲范围时提供） -->
+        <section v-if="isCustom && !isBlocked" class="compact-card">
+          <div class="card-head-row">
+            <span class="card-title">遥感对照底图</span>
+            <span class="meta-tag">{{ ((candidate.buildableAreaKm2 || 0) * 100).toFixed(1) }} 万㎡</span>
+          </div>
+          <div class="view-switch" role="tablist" aria-label="缓冲区底图形态">
+            <button
+              v-for="m in SITE_CONTOUR_VIEW_MODES"
+              :key="m.key"
+              type="button"
+              role="tab"
+              class="view-btn"
+              :class="{ 'is-active': props.contourViewMode === m.key }"
+              :aria-selected="props.contourViewMode === m.key"
+              @click="emit('change-contour-view-mode', m.key)"
+            >
+              {{ m.label }}
+            </button>
+          </div>
+        </section>
+      </div>
+    </template>
+  </aside>
+</template>
+
+<style scoped>
+.site-drawer {
+  position: absolute;
+  top: var(--nav-float-offset, 72px);
+  right: 58px;
+  width: 336px;
+  max-height: calc(100% - 338px);
+  z-index: 22;
+  display: flex;
+  flex-direction: column;
+  border-radius: 16px;
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
+  background: var(--felt-surface, rgba(252, 253, 255, 0.72));
+  backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  box-shadow: var(--felt-shadow);
+  overflow: hidden;
+}
+
+.site-drawer.is-resizing { user-select: none; }
+
+.drawer-width-handle {
+  position: absolute;
+  top: 12px;
+  left: -3px;
+  bottom: 12px;
+  width: 6px;
+  cursor: ew-resize;
+  z-index: 2;
+}
+
+.drawer-head {
+  padding: 11px 13px 9px;
+  border-bottom: 1px solid var(--felt-border-subtle, rgba(15, 23, 42, 0.06));
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.drawer-identity { min-width: 0; flex: 1; }
+.drawer-title-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+
+.badge-chip {
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.badge-chip.is-blue { background: #2563eb; }
+.badge-chip.is-emerald { background: #059669; }
+.badge-chip.is-red { background: #dc2626; }
+
+.dom-badge {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(15, 23, 42, 0.06);
+  color: #475569;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.drawer-title {
+  font-size: 12.6px;
+  font-weight: 700;
+  color: #0f172a;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.drawer-sub { margin: 3px 0 0; font-size: 10.2px; color: #64748b; }
+
+.drawer-close-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(255, 255, 255, 0.72);
+  color: #475569;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.drawer-close-btn:hover { background: rgba(15, 23, 42, 0.06); color: #0f172a; }
+
+.drawer-tabs {
+  margin: 8px 12px 0;
+  padding: 3px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.055);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.drawer-tab-btn {
+  height: 26px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: #64748b;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.drawer-tab-btn.is-active {
+  background: #ffffff;
+  color: #1d4ed8;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.09);
+}
+
+.drawer-scroll {
+  padding: 9px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
+}
+
+/* 单行三列地区概览发丝线条 */
+.area-summary-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  padding: 6px 4px;
+  border-radius: 10px;
+  border: 1px solid rgba(15, 23, 42, 0.07);
+  background: rgba(255, 255, 255, 0.72);
+}
+
+.as-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  position: relative;
+  padding: 0 4px;
+  min-width: 0;
+}
+
+.as-cell + .as-cell::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 20%;
+  bottom: 20%;
+  width: 1px;
+  background: rgba(15, 23, 42, 0.08);
+}
+
+.as-cell span { font-size: 9.4px; color: #64748b; }
+.as-cell strong {
+  font-size: 12px;
+  font-weight: 700;
+  color: #0f172a;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+.as-cell strong.is-blue { color: #2563eb; }
+.as-cell strong.is-emerald { color: #047857; }
+
+.compact-card {
+  padding: 9px 10px;
+  border-radius: 11px;
+  border: 1px solid rgba(15, 23, 42, 0.07);
+  background: rgba(255, 255, 255, 0.76);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.card-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.card-title { font-size: 11.4px; font-weight: 700; color: #0f172a; }
+.meta-tag { font-size: 9.8px; color: #64748b; font-variant-numeric: tabular-nums; }
+.param-val { font-size: 11px; font-weight: 700; color: #2563eb; font-variant-numeric: tabular-nums; }
+
+/* 整合式空间核验（图三精简 hover 展开） */
+.verify-summary-pill {
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  font-size: 9.8px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.verify-summary-pill.is-pass { background: rgba(16, 185, 129, 0.12); color: #047857; }
+.verify-summary-pill.is-fail { background: rgba(239, 68, 68, 0.12); color: #b91c1c; }
+
+.verify-pill-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.verify-pill {
+  height: 23px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 120ms ease, box-shadow 120ms ease, border-color 120ms ease;
+}
+
+.verify-pill i { font-style: normal; font-weight: 700; font-size: 9.5px; }
+.verify-pill.is-pass { background: rgba(236, 253, 245, 0.9); border-color: rgba(16, 185, 129, 0.24); color: #065f46; }
+.verify-pill.is-warn { background: rgba(255, 251, 235, 0.92); border-color: rgba(245, 158, 11, 0.3); color: #92400e; }
+.verify-pill.is-fail { background: rgba(254, 242, 242, 0.92); border-color: rgba(239, 68, 68, 0.28); color: #991b1b; }
+.verify-pill.is-hovered { box-shadow: 0 2px 8px rgba(15, 23, 42, 0.1); border-color: #2563eb; }
+
+.verify-hover-detail {
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(248, 250, 252, 0.96);
+  border: 1px solid rgba(37, 99, 235, 0.2);
+  font-size: 10.2px;
+  line-height: 1.45;
+  color: #334155;
+}
+
+.verify-hover-detail strong { display: block; font-size: 10.4px; color: #0f172a; margin-bottom: 2px; }
+.verify-hover-detail p { margin: 0; }
+.verify-hover-hint { margin: 0; font-size: 9.5px; color: #94a3b8; }
+
+/* 周边可用载体 */
+.carrier-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.carrier-col {
+  padding: 6px 7px;
+  border-radius: 8px;
+  background: rgba(248, 250, 252, 0.9);
+  border: 1px solid rgba(15, 23, 42, 0.055);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.carrier-col-head { display: flex; align-items: baseline; justify-content: space-between; gap: 4px; }
+.carrier-k { font-size: 9.6px; color: #64748b; white-space: nowrap; }
+.carrier-cnt { font-size: 11px; font-weight: 700; color: #2563eb; font-variant-numeric: tabular-nums; }
+.carrier-cnt.is-indigo { color: #4f46e5; }
+.carrier-list { margin: 0; display: flex; flex-direction: column; gap: 2px; }
+.carrier-item { font-size: 9.5px; color: #334155; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.carrier-item em { font-style: normal; color: #64748b; font-variant-numeric: tabular-nums; }
+.carrier-empty { margin: 0; font-size: 9.5px; color: #94a3b8; }
+
+/* 紧凑键值行 */
+.detail-list { display: flex; flex-direction: column; gap: 4px; }
+.detail-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 10.2px; }
+.detail-k { color: #64748b; flex-shrink: 0; }
+.detail-v {
+  color: #0f172a;
+  font-weight: 500;
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 精简 4 芯片踏勘 */
+.cc-badge { padding: 1.5px 6px; border-radius: 999px; font-size: 9.6px; font-weight: 700; }
+.cc-badge.is-emerald { background: rgba(16, 185, 129, 0.12); color: #047857; }
+.cc-badge.is-amber { background: rgba(245, 158, 11, 0.14); color: #b45309; }
+.cc-badge.is-red { background: rgba(239, 68, 68, 0.12); color: #b91c1c; }
+
+.compact-check-chips { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; }
+
+.cc-chip {
+  height: 25px;
+  padding: 0 5px;
+  border-radius: 7px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: #ffffff;
+  font-size: 10px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  cursor: pointer;
+}
+.cc-dot { width: 5px; height: 5px; border-radius: 50%; flex-shrink: 0; }
+.cc-chip.is-emerald { color: #047857; border-color: rgba(16, 185, 129, 0.25); background: rgba(236, 253, 245, 0.72); }
+.cc-chip.is-emerald .cc-dot { background: #10b981; }
+.cc-chip.is-amber { color: #b45309; border-color: rgba(245, 158, 11, 0.28); background: rgba(255, 251, 235, 0.76); }
+.cc-chip.is-amber .cc-dot { background: #f59e0b; }
+.cc-chip.is-red { color: #b91c1c; border-color: rgba(239, 68, 68, 0.28); background: rgba(254, 242, 242, 0.8); }
+.cc-chip.is-red .cc-dot { background: #ef4444; }
+
+/* Tab 2 充电站参数 + 空间筛选 */
+.drawer-tier-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
+
+.dt-btn {
+  padding: 6px 4px;
+  border-radius: 8px;
+  border: 1px solid rgba(15, 23, 42, 0.085);
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  cursor: pointer;
+}
+.dt-btn strong { font-size: 10.6px; color: #0f172a; }
+.dt-btn span { font-size: 9px; color: #64748b; }
+.dt-btn.is-active { background: rgba(37, 99, 235, 0.1); border-color: #2563eb; }
+.dt-btn.is-active strong,
+.dt-btn.is-active span { color: #1d4ed8; }
+
+.drawer-spec-row { display: flex; align-items: center; gap: 6px; }
+
+.ds-stepper {
+  height: 26px;
+  border-radius: 7px;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  background: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #0f172a;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.ds-step-btn {
+  width: 24px;
+  height: 100%;
+  border: none;
+  background: transparent;
+  color: #334155;
+  font-size: 13px;
+  cursor: pointer;
+}
+.ds-step-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+
+.ds-powers { flex: 1; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 3px; }
+
+.ds-kw-btn {
+  height: 26px;
+  border-radius: 7px;
+  border: 1px solid rgba(15, 23, 42, 0.085);
+  background: #ffffff;
+  color: #475569;
+  font-size: 9.8px;
+  font-weight: 600;
+  padding: 0 2px;
+  cursor: pointer;
+}
+.ds-kw-btn.is-active { background: #2563eb; border-color: #2563eb; color: #ffffff; }
+
+.cfg-sub { margin: 0; font-size: 10px; color: #64748b; font-variant-numeric: tabular-nums; }
+.cfg-sub strong { color: #0f172a; }
+
+.link-reset-btn { border: none; background: transparent; padding: 0; font-size: 10.4px; font-weight: 600; color: #2563eb; cursor: pointer; }
+.link-reset-btn:hover { text-decoration: underline; }
+
+.filter-field { display: flex; flex-direction: column; gap: 4px; }
+.ff-head { display: flex; align-items: center; justify-content: space-between; font-size: 10.2px; color: #475569; }
+.ff-head strong { color: #2563eb; font-weight: 700; font-variant-numeric: tabular-nums; }
+
+.pill-grid { display: grid; gap: 4px; }
+.pill-grid.is-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.pill-grid.is-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+
+.param-pill {
+  height: 25px;
+  border-radius: 7px;
+  border: 1px solid rgba(15, 23, 42, 0.085);
+  background: #ffffff;
+  color: #334155;
+  font-size: 10.2px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.param-pill.is-tight { padding: 0 2px; font-size: 9.6px; }
+.param-pill:hover { border-color: rgba(37, 99, 235, 0.32); color: #1d4ed8; }
+.param-pill.is-active { background: #2563eb; border-color: #2563eb; color: #ffffff; }
+
+.baseline-note {
+  margin: 0;
+  padding: 5px 7px;
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.035);
+  font-size: 9.6px;
+  line-height: 1.4;
+  color: #64748b;
+}
+
+.view-switch { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2px; padding: 2px; border-radius: 8px; background: rgba(15, 23, 42, 0.055); }
+.view-btn { height: 24px; border: none; border-radius: 6px; background: transparent; font-size: 10px; font-weight: 500; color: #475569; cursor: pointer; }
+.view-btn.is-active { background: rgba(255, 255, 255, 0.92); color: #2563eb; font-weight: 600; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08); }
+
+.action-row { display: flex; gap: 7px; }
+.primary-cta { flex: 1; height: 29px; border: none; border-radius: 8px; background: #2563eb; color: #ffffff; font-size: 11px; font-weight: 600; cursor: pointer; }
+.primary-cta:hover { background: #1d4ed8; }
+.danger-cta { height: 29px; padding: 0 10px; border-radius: 8px; border: 1px solid rgba(220, 38, 38, 0.25); background: rgba(254, 242, 242, 0.8); color: #b91c1c; font-size: 11px; font-weight: 600; cursor: pointer; }
+.danger-cta:hover { background: #fee2e2; }
+</style>

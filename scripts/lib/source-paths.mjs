@@ -1,16 +1,26 @@
+import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 // 项目代码根目录：scripts/lib/source-paths.mjs 向上退两级即为 ChargeLink 根目录
 export const PROJECT_ROOT = fileURLToPath(new URL('../../', import.meta.url))
 
-// 整理后的资产根目录：默认指向同级目录 Cl资产整理，也允许通过环境变量 CHARGELINK_ASSET_ROOT 显式覆盖
+// 整理后的资产根目录：优先使用环境变量 CHARGELINK_ASSET_ROOT，其次使用同级 Cl资产整理；
+// 若当前运行在独立 Git worktree 中导致同级目录不存在，则安全兜底至主学习目录的 Cl资产整理。
 export function assetRoot() {
   const configured = process.env.CHARGELINK_ASSET_ROOT?.trim()
   if (configured) {
     return path.resolve(configured)
   }
-  return path.resolve(PROJECT_ROOT, '..', 'Cl资产整理')
+  const siblingRoot = path.resolve(PROJECT_ROOT, '..', 'Cl资产整理')
+  if (fs.existsSync(siblingRoot)) {
+    return siblingRoot
+  }
+  const fallbackRoot = path.resolve('D:/jstrae/项目学习/Cl资产整理')
+  if (fs.existsSync(fallbackRoot)) {
+    return fallbackRoot
+  }
+  return siblingRoot
 }
 
 // 受控资产白名单映射表：
@@ -31,6 +41,11 @@ export const ASSET_FILES = {
   s04ParcelDemand: '99_新数据待整理/魏都区缺失数据情景模拟_S04_20261122/02_功能地块缺失属性与2026四时段需求_1260地块.csv',
   s04HexDemand: '99_新数据待整理/魏都区缺失数据情景模拟_S04_20261122/03_六边形网格缺失属性与2026四时段需求_168网格.csv',
   s04Validation: '99_新数据待整理/魏都区缺失数据情景模拟_S04_20261122/校验结果.json',
+  // S05 遥感提取与补全魏都区建筑轮廓与真实河湖水体（EPSG:4326 / WGS84，用于选址扣除建筑物与水体）
+  buildings3d: '99_新数据待整理/魏都区三维地形与建筑_S05_20261123/weidu_3d_buildings.geojson',
+  waterPolygons: '99_新数据待整理/魏都区三维地形与建筑_S05_20261123/weidu_water_polygons.geojson',
+  // OSM 真实用地、居住区、加油站安全红线与停车载体（EPSG:4326 / WGS84，460 要素）
+  sitingContext: '01_业务数据/processed/weidu-siting-context.geojson',
   // S06 多源融合路网速度规划与拥堵情景 GeoJSON + 247 座充电站路网服务能力标注（只读访问）
   roadSpeeds: '99_新数据待整理/魏都区路网速度与拥堵情景_S06_20261124/weidu_roads_speed_scenarios.geojson',
   stationRoadAnnotations: '99_新数据待整理/魏都区路网速度与拥堵情景_S06_20261124/station_service_road_annotations.json',
@@ -44,6 +59,16 @@ export const ASSET_FILES = {
   serviceVoronoi_weekend_morning: '99_新数据待整理/魏都区路网泰森分区与10分钟范围_S07_20261124/service_voronoi_10min_weekend_morning.json',
   serviceVoronoi_weekend_afternoon: '99_新数据待整理/魏都区路网泰森分区与10分钟范围_S07_20261124/service_voronoi_10min_weekend_afternoon.json',
   serviceVoronoi_weekend_night: '99_新数据待整理/魏都区路网泰森分区与10分钟范围_S07_20261124/service_voronoi_10min_weekend_night.json',
+  // L01 固定 10 分钟纯道路耗时新增选址候选与片区耗时矩阵（8 情景白名单）
+  siteSelectionIndex: '99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261125/index.json',
+  siteSelection_weekday_early_morning: '99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261125/site_selection_10min_weekday_early_morning.json',
+  siteSelection_weekday_morning: '99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261125/site_selection_10min_weekday_morning.json',
+  siteSelection_weekday_afternoon: '99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261125/site_selection_10min_weekday_afternoon.json',
+  siteSelection_weekday_night: '99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261125/site_selection_10min_weekday_night.json',
+  siteSelection_weekend_early_morning: '99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261125/site_selection_10min_weekend_early_morning.json',
+  siteSelection_weekend_morning: '99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261125/site_selection_10min_weekend_morning.json',
+  siteSelection_weekend_afternoon: '99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261125/site_selection_10min_weekend_afternoon.json',
+  siteSelection_weekend_night: '99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261125/site_selection_10min_weekend_night.json',
 }
 
 // 根据白名单键名解析对应的绝对文件路径；未登记的键名直接返回 null

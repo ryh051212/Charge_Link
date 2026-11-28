@@ -19,10 +19,11 @@ import { SERVICE_MAP_MODES, SERVICE_STATION_STATUS } from '../models/serviceMap.
 import { DEFAULT_TRAVEL_TIME_MIN } from '../models/serviceNav.js'
 import { AMAP_BASEMAP_OPTIONS } from '../../map/config/basemaps.js'
 
-// Atlas × Felt 风格服务监控左侧悬浮岛：
-// 1. 以 316px 圆角毛玻璃悬浮卡收敛原 4 张挤压卡片与零散控件，顶部三分段切换「站点清单 / 全区总览 / 图层视图」；
-// 2. 支持左侧整栏一键收起为精简胶囊，或拖拽右边缘自由调节宽度（双击复位）；
-// 3. 全部复用 S02 / S04 / S06 / S07 真实模型，确保左栏负责全区检索/总览/图层控制，不与右侧单站抽屉重复。
+// Atlas × Felt 风格「服务监控」左侧悬浮岛（316px，全通透雾化玻璃画布）：
+// 1. 顶部三分段按「全区总览 / 站点清单 / 图层视图」排序，默认首屏展示「全区总览」；
+// 2. 「全区总览」与「图层视图」采用随内容自适应高度（不强行拉满底部），释放更多地图呼吸感；
+//    「站点清单」自动展开为定高可滚动清单，保留完整检索、筛选与单站联动能力；
+// 3. 视觉呼应需求分析的简洁大气编辑流，但采用运维专属的 210° 半圆分段仪表弧、发丝线态势摘要条与左侧色条告警列表，避免套娃框与样式照搬。
 
 const props = defineProps({
   stations: {
@@ -94,13 +95,23 @@ const emit = defineEmits([
   'toggle-3d',
 ])
 
-const activeTab = ref('sites')
+// 默认停留在「全区总览」，与「站点清单」互换位置
+const activeTab = ref('overview') // 'overview' | 'sites' | 'layers'
 const collapsed = ref(false)
 const searchQuery = ref('')
 const siteFilter = ref('all') // 'all' | 'high_load' | 'closed' | 'congested'
-const hoveredDonutKey = ref(null)
+const hoveredGaugeKey = ref(null)
+const hoveredRoadKey = ref(null)
 
-// 左侧悬浮岛边缘调宽状态
+// 站点供给 4 分类视觉调色板（克制清晰的现代运维语义色，与雾化玻璃画布协调）
+const SUPPLY_GAUGE_PALETTE = {
+  in_service: '#2563eb', // Atlas 工程蓝：公开在服
+  closed: '#ef4444', // 珊瑚警红：暂停/非营业闭站
+  private: '#f59e0b', // 暖琥珀金：内部非公开
+  review: '#94a3b8', // 雾感石板蓝：区外/待核
+}
+
+// 左侧悬浮岛右边缘调宽（与需求分析统一范围 296–440px，双击复位）
 const customWidth = ref(null)
 const isResizing = ref(false)
 let activeResizeCleanup = null
@@ -118,7 +129,7 @@ function startWidthResize(event) {
   const startW = customWidth.value ?? 316
 
   function onMove(moveEvent) {
-    const nextW = Math.round(Math.max(284, Math.min(436, startW + (moveEvent.clientX - startX))))
+    const nextW = Math.round(Math.max(296, Math.min(440, startW + (moveEvent.clientX - startX))))
     customWidth.value = nextW
   }
 
@@ -145,7 +156,7 @@ onBeforeUnmount(() => {
   activeResizeCleanup = null
 })
 
-// 全区汇总指标（复用现有模型，口径严格一致）
+// ==================== 全区汇总模型（完全复用 S02 / S04 / S06 口径） ====================
 const districtSnapshot = computed(() => buildServiceLiveStatusSnapshot({
   dayType: props.dayType,
   activeHour: props.activeHour,
@@ -163,13 +174,97 @@ const alertSummary = computed(() => buildMonitoringAlerts({
   stationRoadAnnotations: props.stationRoadAnnotations,
 }))
 
+// 将告警原始文案拆分为「对象主名 / 状态副标 / 右侧核心读数」，避免硬拼接前缀导致标题截断
+function formatEditorialAlert(item) {
+  const rawTitle = String(item?.title || '')
+  const rawStatus = String(item?.statusText || '')
+  const [prefix, ...restTitle] = rawTitle.split(' · ')
+  const targetName = restTitle.join(' · ').trim()
+
+  if (item.kind === 'load') {
+    const pctMatch = rawStatus.match(/(\d+(?:\.\d+)?%)/)
+    const metricValue = pctMatch ? pctMatch[1] : (rawStatus || '—')
+    const statusHint = rawStatus.replace(/(\d+(?:\.\d+)?%)/, '').trim()
+    const subTag = statusHint === '最高' ? '全区最高' : statusHint
+    return {
+      ...item,
+      subject: targetName || prefix || '全区负荷监测',
+      subtitle: [prefix, subTag].filter(Boolean).join(' · '),
+      metricValue,
+    }
+  }
+
+  if (item.kind === 'closed') {
+    const countMatch = rawStatus.match(/共\s*(\d+)\s*站/)
+    const metricValue = countMatch ? `${countMatch[1]} 站` : '0 站'
+    const cleanHint = rawStatus
+      .replace(/·?\s*共\s*\d+\s*站/, '')
+      .replace(/^·\s*|\s*·$/g, '')
+      .trim()
+    return {
+      ...item,
+      subject: targetName && targetName !== '暂无异常' ? targetName : '区内无闭站',
+      subtitle: targetName === '暂无异常'
+        ? '闭站监测 · 运行正常'
+        : [prefix, cleanHint].filter(Boolean).join(' · '),
+      metricValue,
+    }
+  }
+
+  const ttiMatch = rawStatus.match(/(TTI\s*\d+(?:\.\d+)?)/i)
+  if (ttiMatch) {
+    const blindHint = rawStatus
+      .replace(ttiMatch[0], '')
+      .replace(/^[\s·]+|[\s·]+$/g, '')
+      .replace(/盲区(\d+)格/, '盲区 $1 格')
+    return {
+      ...item,
+      subject: targetName || prefix || '路网瓶颈',
+      subtitle: [prefix, blindHint].filter(Boolean).join(' · '),
+      metricValue: ttiMatch[1].toUpperCase(),
+    }
+  }
+
+  const blindMatch = rawStatus.match(/盲区\s*(\d+)\s*格/)
+  if (blindMatch) {
+    const speedHint = rawStatus
+      .replace(/·?\s*盲区\s*\d+\s*格/, '')
+      .replace(/^[\s·]+|[\s·]+$/g, '')
+    return {
+      ...item,
+      subject: targetName || prefix || '边缘盲区',
+      subtitle: [prefix, speedHint].filter(Boolean).join(' · '),
+      metricValue: `${blindMatch[1]} 格`,
+    }
+  }
+
+  return {
+    ...item,
+    subject: targetName || prefix || '路网盲区',
+    subtitle: '10 分钟路网可达性',
+    metricValue: rawStatus || '待接入',
+  }
+}
+
+const editorialAlerts = computed(() => (
+  (alertSummary.value.items || []).map(formatEditorialAlert)
+))
+
 const roadSummary = computed(() => buildDistrictRoadCapabilitySummary(
   props.stationRoadAnnotations,
   props.dayType,
   props.timePeriod,
 ))
 
-// 路网拥堵等级分布条（Felt 内嵌直方图风格）
+const districtLoadTone = computed(() => {
+  const pct = districtSnapshot.value.currentLoadPct
+  if (pct == null) return 'muted'
+  if (pct >= 85) return 'danger'
+  if (pct >= 75) return 'warn'
+  return 'accent'
+})
+
+// 路网拥堵等级分布条
 const roadCongestionBars = computed(() => {
   const counts = roadSummary.value.statusCounts || {}
   const total = (counts.smooth || 0) + (counts.slow || 0) + (counts.congested || 0) + (counts.severe || 0)
@@ -189,7 +284,83 @@ const roadCongestionBars = computed(() => {
     .filter(item => item.count > 0)
 })
 
-// 为站点清单预计算当前时刻的实时状态、负荷与筛选标签
+// ==================== 210° 敞口半圆分段仪表弧（服务供给专属视觉） ====================
+// viewBox 0 0 232 128：圆心 (116, 108)，主半径 84，起止角度 -195° → +15°（共 210°）
+const GAUGE_CX = 116
+const GAUGE_CY = 108
+const GAUGE_R = 84
+const GAUGE_START_DEG = -195
+const GAUGE_SWEEP_DEG = 210
+
+function polarToCartesian(cx, cy, r, deg) {
+  const rad = (deg * Math.PI) / 180
+  return {
+    x: cx + r * Math.cos(rad),
+    y: cy + r * Math.sin(rad),
+  }
+}
+
+function buildArcPath(cx, cy, r, startDeg, endDeg) {
+  const start = polarToCartesian(cx, cy, r, startDeg)
+  const end = polarToCartesian(cx, cy, r, endDeg)
+  const sweep = endDeg - startDeg
+  const largeArc = sweep > 180 ? 1 : 0
+  return `M ${start.x.toFixed(2)} ${start.y.toFixed(2)} A ${r} ${r} 0 ${largeArc} 1 ${end.x.toFixed(2)} ${end.y.toFixed(2)}`
+}
+
+const gaugeTrackPath = buildArcPath(
+  GAUGE_CX,
+  GAUGE_CY,
+  GAUGE_R,
+  GAUGE_START_DEG,
+  GAUGE_START_DEG + GAUGE_SWEEP_DEG,
+)
+
+const gaugeOuterTickPath = buildArcPath(
+  GAUGE_CX,
+  GAUGE_CY,
+  GAUGE_R + 13,
+  GAUGE_START_DEG,
+  GAUGE_START_DEG + GAUGE_SWEEP_DEG,
+)
+
+const gaugeSegments = computed(() => (
+  overview.value.segments.map(seg => ({
+    ...seg,
+    color: SUPPLY_GAUGE_PALETTE[seg.key] || seg.color,
+  }))
+))
+
+const gaugeArcs = computed(() => {
+  const total = overview.value.total
+  if (!total) return []
+  const active = gaugeSegments.value.filter(seg => seg.count > 0)
+  if (!active.length) return []
+
+  // stroke-width=11 在 r=84 上双圆帽约占 7.5°，预留 10° 中心间隙可得约 3.5px 净呼吸缝且零粘连
+  const gapDeg = active.length > 1 ? 10 : 0
+  const usableSweep = Math.max(20, GAUGE_SWEEP_DEG - gapDeg * (active.length - 1))
+  let cursor = GAUGE_START_DEG
+
+  return active.map(seg => {
+    const segSweep = Math.max(1.5, (seg.count / total) * usableSweep)
+    const startDeg = cursor
+    const endDeg = startDeg + segSweep
+    cursor = endDeg + gapDeg
+    return {
+      ...seg,
+      path: buildArcPath(GAUGE_CX, GAUGE_CY, GAUGE_R, startDeg, endDeg),
+    }
+  })
+})
+
+const hoveredGaugeSegment = computed(() => (
+  hoveredGaugeKey.value
+    ? gaugeSegments.value.find(seg => seg.key === hoveredGaugeKey.value) || null
+    : null
+))
+
+// ==================== 站点清单数据预计算 ====================
 const enrichedStations = computed(() => {
   const baseLoad = districtSnapshot.value.currentLoadPct ?? 0
   const hour = Math.max(0, Math.min(23, Math.floor(Number(props.activeHour) || 0)))
@@ -249,11 +420,12 @@ const enrichedStations = computed(() => {
       isHighLoad,
       isCongestedRoad,
       loadPct,
+      loadWidthPct: loadPct != null ? Math.max(4, Math.min(100, Math.round(loadPct))) : 0,
       loadTone,
       tagLabel,
       tagTone,
       totalGuns,
-      powerText: st.installedPowerKw != null ? `${Math.round(st.installedPowerKw)} kW` : '功率未知',
+      powerText: st.installedPowerKw != null ? `${Math.round(st.installedPowerKw)} kW` : '功率待补',
       gunText: totalGuns > 0 ? `${totalGuns} 枪` : '枪数待补',
       priority,
     }
@@ -292,35 +464,6 @@ const filteredStations = computed(() => {
 
 const displayedStations = computed(() => filteredStations.value.slice(0, 48))
 
-// 全区总览环形图几何
-const RADIUS = 38
-const CIRCUMFERENCE = 2 * Math.PI * RADIUS
-
-const donutArcs = computed(() => {
-  const total = overview.value.total
-  if (!total) return []
-  const activeSegments = overview.value.segments.filter(seg => seg.count > 0)
-  const gapPx = activeSegments.length > 1 ? 2.2 : 0
-  let offset = 0
-  return activeSegments.map(seg => {
-    const rawLen = (seg.count / total) * CIRCUMFERENCE
-    const visibleLen = Math.max(2, rawLen - gapPx)
-    const arc = {
-      ...seg,
-      dashArray: `${visibleLen.toFixed(2)} ${(CIRCUMFERENCE - visibleLen).toFixed(2)}`,
-      dashOffset: `${(-offset).toFixed(2)}`,
-    }
-    offset += rawLen
-    return arc
-  })
-})
-
-const hoveredSegment = computed(() => (
-  hoveredDonutKey.value
-    ? overview.value.segments.find(seg => seg.key === hoveredDonutKey.value) || null
-    : null
-))
-
 const statusToggleItems = computed(() => ([
   {
     key: 'available',
@@ -356,10 +499,15 @@ function handleAlertClick(item) {
     emit('change-map-mode', 'travel_time')
   }
 }
+
+function openFilteredSites(filterKey) {
+  siteFilter.value = filterKey
+  activeTab.value = 'sites'
+}
 </script>
 
 <template>
-  <!-- 收起态：左上角极简悬浮胶囊，释放 100% 地图视野 -->
+  <!-- 收起态：左上角 Felt 雾化悬浮胶囊，释放 100% 地图视野 -->
   <button
     v-if="collapsed"
     type="button"
@@ -373,21 +521,24 @@ function handleAlertClick(item) {
     <span class="pill-chevron" aria-hidden="true">›</span>
   </button>
 
-  <!-- 展开态：Atlas × Felt 左侧悬浮白卡 -->
+  <!-- 展开态：Atlas × Felt 左侧悬浮雾化玻璃面板 -->
   <aside
     v-else
     class="left-island"
-    :class="{ 'is-resizing': isResizing }"
+    :class="{
+      'is-resizing': isResizing,
+      'is-list-mode': activeTab === 'sites',
+    }"
     :style="islandStyle"
     aria-label="服务监控左侧悬浮面板"
   >
-    <!-- 顶部品牌行 + Atlas 三分段控制条 -->
+    <!-- 顶部品牌行 + 三分段控制条（全区总览 与 站点清单 已互换位置） -->
     <header class="island-header">
       <div class="brand-row">
         <div class="brand-title-group">
           <span class="brand-dot" aria-hidden="true"></span>
           <h2 class="island-title">服务监控</h2>
-          <span class="region-badge">魏都区 · {{ overview.total }} 站</span>
+          <span class="region-meta">魏都区 · {{ overview.total }} 站</span>
         </div>
         <button
           type="button"
@@ -407,6 +558,21 @@ function handleAlertClick(item) {
           type="button"
           role="tab"
           class="seg-btn"
+          :class="{ 'is-active': activeTab === 'overview' }"
+          :aria-selected="activeTab === 'overview'"
+          @click="activeTab = 'overview'"
+        >
+          <svg class="tab-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+            <path d="M2.2 10.2a5.2 5.2 0 1 1 9.6 0" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+            <path d="M7 9.6 9.5 6.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+          </svg>
+          <span>全区总览</span>
+          <span v-if="alertSummary.activeAlertCount > 0" class="tab-dot" aria-hidden="true"></span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="seg-btn"
           :class="{ 'is-active': activeTab === 'sites' }"
           :aria-selected="activeTab === 'sites'"
           @click="activeTab = 'sites'"
@@ -415,21 +581,6 @@ function handleAlertClick(item) {
             <path d="M5 3.5h7M5 7h7M5 10.5h7M2.2 3.5h.6M2.2 7h.6M2.2 10.5h.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
           </svg>
           <span>站点清单</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="seg-btn"
-          :class="{ 'is-active': activeTab === 'overview' }"
-          :aria-selected="activeTab === 'overview'"
-          @click="activeTab = 'overview'"
-        >
-          <svg class="tab-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-            <circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.3" />
-            <path d="M7 2.2V7l3.4 3.4" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
-          </svg>
-          <span>全区总览</span>
-          <span v-if="alertSummary.activeAlertCount > 0" class="tab-dot" aria-hidden="true"></span>
         </button>
         <button
           type="button"
@@ -448,43 +599,291 @@ function handleAlertClick(item) {
       </div>
     </header>
 
-    <!-- Tab 1: 站点清单（Atlas 卡片列表 + Felt 内置检索/筛选） -->
-    <div v-if="activeTab === 'sites'" class="tab-panel">
-      <div class="kpi-strip">
-        <div class="kpi-cell">
-          <span class="kpi-label">
-            <svg class="kpi-sym is-teal" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-              <path d="M7.8 1.8 3.6 7.4h3.1l-.5 4.8 4.2-5.6H7.3l.5-4.8Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
-            </svg>
-            <span>当前在服</span>
-          </span>
-          <strong class="kpi-val is-teal">{{ overview.inServiceCount }}</strong>
-        </div>
-        <div class="kpi-cell">
-          <span class="kpi-label">
-            <svg class="kpi-sym" :class="alertSummary.activeAlertCount > 0 ? 'is-amber' : ''" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-              <path d="M7 2.1 12.2 11.4H1.8L7 2.1Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
-              <path d="M7 5.6v2.6" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
-              <circle cx="7" cy="9.9" r="0.6" fill="currentColor" />
-            </svg>
-            <span>活跃告警</span>
-          </span>
-          <strong class="kpi-val" :class="alertSummary.activeAlertCount > 0 ? 'is-amber' : ''">
-            {{ alertSummary.activeAlertCount }}
-          </strong>
-        </div>
-        <div class="kpi-cell">
-          <span class="kpi-label">
-            <svg class="kpi-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-              <path d="M2.2 9.8a5.2 5.2 0 1 1 9.6 0" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
-              <path d="M7 9.4 9.6 6.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
-            </svg>
-            <span>全区负荷</span>
-          </span>
-          <strong class="kpi-val">
+    <!-- Tab 1: 全区总览（无套娃 Felt 流体结构：实时态势条 + 210° 半圆供给仪表 + 极简色条告警 + 路网态势） -->
+    <div v-if="activeTab === 'overview'" class="overview-flow">
+      <!-- 顶部单行发丝线态势摘要条 -->
+      <div class="telemetry-strip" aria-label="全区运行关键指标">
+        <div class="telemetry-cell">
+          <span class="telemetry-label">全区负荷</span>
+          <strong class="telemetry-val" :class="`is-${districtLoadTone}`">
             {{ districtSnapshot.currentLoadPct != null ? `${districtSnapshot.currentLoadPct.toFixed(1)}%` : '—' }}
           </strong>
         </div>
+        <span class="telemetry-sep" aria-hidden="true"></span>
+        <div class="telemetry-cell">
+          <span class="telemetry-label">路网均速</span>
+          <strong class="telemetry-val">
+            {{ roadSummary.loaded && roadSummary.avgSpeedKmh != null ? roadSummary.avgSpeedKmh : '—' }}
+            <small v-if="roadSummary.loaded && roadSummary.avgSpeedKmh != null">km/h</small>
+          </strong>
+        </div>
+        <span class="telemetry-sep" aria-hidden="true"></span>
+        <button
+          type="button"
+          class="telemetry-cell is-action"
+          :title="alertSummary.activeAlertCount > 0 ? '点击前往站点清单查看闭站或偏忙站' : '当前运行平稳，点击查看全部站点'"
+          @click="openFilteredSites(alertSummary.activeAlertCount > 0 ? 'closed' : 'all')"
+        >
+          <span class="telemetry-label">告警监测</span>
+          <strong
+            class="telemetry-val"
+            :class="alertSummary.activeAlertCount > 0 ? 'is-warn' : 'is-ok'"
+          >
+            {{ alertSummary.activeAlertCount > 0 ? `${alertSummary.activeAlertCount} 项` : '平稳' }}
+          </strong>
+        </button>
+      </div>
+
+      <div class="editorial-divider" aria-hidden="true"></div>
+
+      <!-- 板块 1：站点供给总览（210° 敞口半圆分段仪表弧 + 2×2 无框指标格） -->
+      <section class="editorial-block" aria-label="站点供给总览">
+        <div class="block-head">
+          <div class="block-title-group">
+            <h3 class="block-title">站点供给总览</h3>
+            <span class="context-pill">{{ overview.clockLabel }}</span>
+          </div>
+          <span class="block-subtle-meta">在服 {{ overview.inServiceCount }} / {{ overview.total }}</span>
+        </div>
+
+        <div class="gauge-stage" @mouseleave="hoveredGaugeKey = null">
+          <svg
+            class="gauge-svg"
+            viewBox="0 0 232 128"
+            role="img"
+            :aria-label="`全区 ${overview.total} 座充电站供给分布，当前在服 ${overview.inServiceCount} 座`"
+          >
+            <!-- 外圈精密刻度虚线弧 -->
+            <path
+              :d="gaugeOuterTickPath"
+              fill="none"
+              stroke="rgba(15, 23, 42, 0.08)"
+              stroke-width="1"
+              stroke-dasharray="2 5"
+            />
+            <!-- 柔雾轨道底弧 -->
+            <path
+              :d="gaugeTrackPath"
+              fill="none"
+              stroke="rgba(15, 23, 42, 0.06)"
+              stroke-width="11"
+              stroke-linecap="round"
+            />
+            <!-- 四分类圆头分段弧 -->
+            <path
+              v-for="arc in gaugeArcs"
+              :key="arc.key"
+              :d="arc.path"
+              fill="none"
+              :stroke="arc.color"
+              stroke-linecap="round"
+              class="gauge-arc"
+              :class="{
+                'is-hovered': hoveredGaugeKey === arc.key,
+                'is-dimmed': hoveredGaugeKey && hoveredGaugeKey !== arc.key,
+              }"
+              @mouseenter="hoveredGaugeKey = arc.key"
+            >
+              <title>{{ arc.label }}：{{ arc.count }} 站（{{ arc.sharePct }}%）· {{ arc.detail }}</title>
+            </path>
+          </svg>
+
+          <div class="gauge-center">
+            <template v-if="hoveredGaugeSegment">
+              <span class="gauge-kicker">
+                <i class="kicker-dot" :style="{ backgroundColor: hoveredGaugeSegment.color }"></i>
+                <span>{{ hoveredGaugeSegment.label }}</span>
+              </span>
+              <strong class="gauge-num">
+                {{ hoveredGaugeSegment.count }}<small>站</small>
+              </strong>
+              <span class="gauge-sub">占全区 {{ hoveredGaugeSegment.sharePct }}%</span>
+            </template>
+            <template v-else>
+              <span class="gauge-kicker">当前在服占比</span>
+              <strong class="gauge-num">
+                {{ overview.inServiceSharePct != null ? overview.inServiceSharePct.toFixed(1) : '—' }}<small v-if="overview.inServiceSharePct != null">%</small>
+              </strong>
+              <span class="gauge-sub">{{ overview.inServiceCount }} / {{ overview.total }} 座公开可用</span>
+            </template>
+          </div>
+        </div>
+
+        <!-- 2×2 无套娃分类明细格（悬停与上方半圆仪表双向高亮） -->
+        <ul class="supply-grid" aria-label="站点供给四分类明细" @mouseleave="hoveredGaugeKey = null">
+          <li
+            v-for="seg in gaugeSegments"
+            :key="seg.key"
+            class="supply-cell"
+            :class="{
+              'is-hovered': hoveredGaugeKey === seg.key,
+              'is-dimmed': hoveredGaugeKey && hoveredGaugeKey !== seg.key,
+            }"
+            :title="seg.detail"
+            @mouseenter="hoveredGaugeKey = seg.key"
+          >
+            <span class="supply-left">
+              <span class="supply-swatch" :style="{ backgroundColor: seg.color }"></span>
+              <span class="supply-name">{{ seg.label }}</span>
+            </span>
+            <span class="supply-right">
+              <strong class="supply-count">{{ seg.count }}</strong>
+              <span class="supply-pct">{{ seg.sharePct }}%</span>
+            </span>
+          </li>
+        </ul>
+      </section>
+
+      <div class="editorial-divider" aria-hidden="true"></div>
+
+      <!-- 板块 2：监控告警与瓶颈（无框发丝线三段式：左图标徽标 + 中对象名与状态 + 右核心读数） -->
+      <section class="editorial-block" aria-label="监控告警与瓶颈">
+        <div class="block-head">
+          <h3 class="block-title">监控告警与瓶颈</h3>
+          <span
+            class="alert-meta-tag"
+            :class="alertSummary.activeAlertCount > 0 ? 'is-active' : 'is-calm'"
+          >
+            <i class="meta-dot" aria-hidden="true"></i>
+            <span>{{ alertSummary.activeAlertCount > 0 ? `${alertSummary.activeAlertCount} 项待关注` : '全区平稳' }}</span>
+          </span>
+        </div>
+
+        <div class="alert-stream" role="list">
+          <button
+            v-for="item in editorialAlerts"
+            :key="item.id"
+            type="button"
+            role="listitem"
+            class="alert-item"
+            :class="`is-${item.tone}`"
+            :disabled="item.actionType === 'none'"
+            :title="item.detail"
+            @click="handleAlertClick(item)"
+          >
+            <span class="alert-icon-badge" :class="`is-${item.tone}`" aria-hidden="true">
+              <svg v-if="item.kind === 'load'" viewBox="0 0 14 14" fill="none">
+                <path d="M7.9 1.6 3.5 7.5h3.1l-.5 4.9 4.4-5.9H7.4l.5-4.9Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
+              </svg>
+              <svg v-else-if="item.kind === 'closed'" viewBox="0 0 14 14" fill="none">
+                <circle cx="7" cy="7" r="4.9" stroke="currentColor" stroke-width="1.25" />
+                <path d="M4.2 9.8 9.8 4.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
+              </svg>
+              <svg v-else viewBox="0 0 14 14" fill="none">
+                <path d="M4.6 2 2.9 12M9.4 2l1.7 10M7 3v2M7 6.8v2M7 10.6V12" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
+              </svg>
+            </span>
+
+            <span class="alert-body">
+              <span class="alert-title">{{ item.subject }}</span>
+              <span class="alert-status">{{ item.subtitle }}</span>
+            </span>
+
+            <span class="alert-right">
+              <strong class="alert-metric" :class="`is-${item.tone}`">{{ item.metricValue }}</strong>
+              <svg
+                v-if="item.actionType !== 'none'"
+                class="alert-arrow"
+                viewBox="0 0 14 14"
+                fill="none"
+                aria-hidden="true"
+              >
+                <path d="M5.2 3.4 8.8 7l-3.6 3.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </span>
+          </button>
+        </div>
+      </section>
+
+      <template v-if="roadSummary.loaded">
+        <div class="editorial-divider" aria-hidden="true"></div>
+
+        <!-- 板块 3：当前路网态势（精致胶囊分段条 + 多列发丝线比例与路段量级） -->
+        <section class="editorial-block" aria-label="当前路网态势">
+          <div class="block-head">
+            <h3 class="block-title">当前路网态势</h3>
+            <button
+              type="button"
+              class="road-mode-link"
+              title="切换至道路耗时视图查看全区拥堵路网"
+              @click="emit('change-map-mode', 'travel_time')"
+            >
+              <span>TTI {{ roadSummary.avgTti ?? '—' }}</span>
+              <span class="road-link-sep" aria-hidden="true">·</span>
+              <span>路网</span>
+              <span aria-hidden="true">↗</span>
+            </button>
+          </div>
+
+          <div
+            class="congestion-track"
+            aria-label="全区道路拥堵比例"
+            @mouseleave="hoveredRoadKey = null"
+          >
+            <span
+              v-for="seg in roadCongestionBars"
+              :key="seg.key"
+              class="congestion-seg"
+              :class="{
+                'is-hovered': hoveredRoadKey === seg.key,
+                'is-dimmed': hoveredRoadKey && hoveredRoadKey !== seg.key,
+              }"
+              :style="{ width: `${seg.pct}%`, backgroundColor: seg.color }"
+              :title="`${seg.label}：${seg.count} 条路段（${seg.pct}%）`"
+              @mouseenter="hoveredRoadKey = seg.key"
+            ></span>
+          </div>
+
+          <div class="congestion-grid" @mouseleave="hoveredRoadKey = null">
+            <div
+              v-for="seg in roadCongestionBars"
+              :key="seg.key"
+              class="congestion-col"
+              :class="{
+                'is-hovered': hoveredRoadKey === seg.key,
+                'is-dimmed': hoveredRoadKey && hoveredRoadKey !== seg.key,
+              }"
+              @mouseenter="hoveredRoadKey = seg.key"
+            >
+              <span class="congestion-col-head">
+                <i class="congestion-dot" :style="{ backgroundColor: seg.color }"></i>
+                <span class="congestion-label">{{ seg.label }}</span>
+              </span>
+              <span class="congestion-col-val">
+                <strong class="congestion-pct">{{ seg.pct }}%</strong>
+                <small class="congestion-count">{{ seg.count }}段</small>
+              </span>
+            </div>
+          </div>
+        </section>
+      </template>
+    </div>
+
+    <!-- Tab 2: 站点清单（精简态势条 + 雾面检索/筛选 + 高信息密度极简行列表） -->
+    <div v-else-if="activeTab === 'sites'" class="sites-panel">
+      <!-- 紧凑内联态势摘要，避免与全区总览重复套卡，把空间留给站点清单 -->
+      <div class="sites-summary-bar" aria-label="站点清单实时概览">
+        <span class="summary-chip">
+          <span class="summary-label">在服</span>
+          <strong class="summary-num is-accent">{{ overview.inServiceCount }}</strong>
+        </span>
+        <span class="summary-dot" aria-hidden="true"></span>
+        <span class="summary-chip">
+          <span class="summary-label">负荷</span>
+          <strong class="summary-num" :class="`is-${districtLoadTone}`">
+            {{ districtSnapshot.currentLoadPct != null ? `${districtSnapshot.currentLoadPct.toFixed(1)}%` : '—' }}
+          </strong>
+        </span>
+        <span class="summary-dot" aria-hidden="true"></span>
+        <span class="summary-chip">
+          <span class="summary-label">告警</span>
+          <strong
+            class="summary-num"
+            :class="alertSummary.activeAlertCount > 0 ? 'is-warn' : ''"
+          >
+            {{ alertSummary.activeAlertCount }}
+          </strong>
+        </span>
       </div>
 
       <div class="search-wrap">
@@ -510,38 +909,42 @@ function handleAlertClick(item) {
         </button>
       </div>
 
-      <div class="filter-pills" role="group" aria-label="站点状态筛选">
+      <div class="filter-bar" role="group" aria-label="站点状态筛选">
         <button
           type="button"
-          class="filter-pill"
+          class="filter-btn"
           :class="{ 'is-active': siteFilter === 'all' }"
           @click="siteFilter = 'all'"
         >
-          全部 {{ filterCounts.all }}
+          <span>全部</span>
+          <small>{{ filterCounts.all }}</small>
         </button>
         <button
           type="button"
-          class="filter-pill"
+          class="filter-btn"
           :class="{ 'is-active': siteFilter === 'high_load' }"
           @click="siteFilter = 'high_load'"
         >
-          偏忙 {{ filterCounts.highLoad }}
+          <span>偏忙</span>
+          <small>{{ filterCounts.highLoad }}</small>
         </button>
         <button
           type="button"
-          class="filter-pill"
+          class="filter-btn"
           :class="{ 'is-active': siteFilter === 'congested' }"
           @click="siteFilter = 'congested'"
         >
-          拥堵 {{ filterCounts.congested }}
+          <span>拥堵</span>
+          <small>{{ filterCounts.congested }}</small>
         </button>
         <button
           type="button"
-          class="filter-pill"
+          class="filter-btn"
           :class="{ 'is-active': siteFilter === 'closed' }"
           @click="siteFilter = 'closed'"
         >
-          闭站 {{ filterCounts.closed }}
+          <span>闭站</span>
+          <small>{{ filterCounts.closed }}</small>
         </button>
       </div>
 
@@ -554,17 +957,17 @@ function handleAlertClick(item) {
         <p>正在加载魏都区充电站点数据…</p>
       </div>
 
-      <div v-else class="site-card-list" role="list">
+      <div v-else class="site-list" role="list">
         <button
           v-for="item in displayedStations"
           :key="item.id"
           type="button"
           role="listitem"
-          class="site-card"
+          class="site-row"
           :class="{ 'is-selected': item.id === props.selectedStationId }"
           @click="emit('select-station', item.station)"
         >
-          <div class="site-card-top">
+          <div class="site-row-head">
             <span class="site-title-wrap">
               <span class="site-status-dot" :class="`is-${item.loadTone}`" aria-hidden="true"></span>
               <strong class="site-name" :title="item.fullName">{{ item.shortName }}</strong>
@@ -573,29 +976,9 @@ function handleAlertClick(item) {
               {{ item.loadPct != null ? `${item.loadPct.toFixed(0)}%` : '闭站' }}
             </span>
           </div>
-          <p class="site-address" :title="item.address">
-            <svg class="row-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-              <path d="M7 1.6a3.8 3.8 0 0 0-3.8 3.8c0 2.6 3.8 6.6 3.8 6.6s3.8-4 3.8-6.6A3.8 3.8 0 0 0 7 1.6Z" stroke="currentColor" stroke-width="1.2" />
-              <circle cx="7" cy="5.4" r="1.2" stroke="currentColor" stroke-width="1.15" />
-            </svg>
-            <span>{{ item.address }}</span>
-          </p>
-          <div class="site-card-foot">
-            <span class="site-specs">
-              <span class="spec-chip">
-                <svg class="row-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-                  <path d="M7.8 1.6 3.6 7.5h3.1l-.5 4.9 4.2-5.9H7.3l.5-4.9Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
-                </svg>
-                {{ item.powerText }}
-              </span>
-              <span class="spec-chip">
-                <svg class="row-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-                  <rect x="3" y="2.2" width="6.5" height="9.6" rx="1.4" stroke="currentColor" stroke-width="1.2" />
-                  <path d="M9.5 4.8h1.2a1 1 0 0 1 1 1v3.2a1 1 0 0 1-1 1H9.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
-                </svg>
-                {{ item.gunText }}
-              </span>
-            </span>
+
+          <div class="site-row-sub">
+            <span class="site-address" :title="item.address">{{ item.address }}</span>
             <span class="site-tags-group">
               <span
                 v-if="item.isCongestedRoad"
@@ -610,6 +993,21 @@ function handleAlertClick(item) {
               <span class="site-tag" :class="`is-${item.tagTone}`">{{ item.tagLabel }}</span>
             </span>
           </div>
+
+          <div class="site-row-foot">
+            <span class="site-specs">
+              <span>{{ item.powerText }}</span>
+              <span class="spec-sep" aria-hidden="true">·</span>
+              <span>{{ item.gunText }}</span>
+            </span>
+            <span v-if="item.loadPct != null" class="load-meter" aria-hidden="true">
+              <span
+                class="load-meter-fill"
+                :class="`is-${item.loadTone}`"
+                :style="{ width: `${item.loadWidthPct}%` }"
+              ></span>
+            </span>
+          </div>
         </button>
 
         <p v-if="filteredStations.length === 0" class="list-empty">
@@ -621,130 +1019,7 @@ function handleAlertClick(item) {
       </div>
     </div>
 
-    <!-- Tab 2: 全区总览（247 站四分类环 + 监控告警/拥堵瓶颈路段） -->
-    <div v-else-if="activeTab === 'overview'" class="tab-panel is-scroll">
-      <section class="island-section">
-        <div class="section-head">
-          <h3 class="section-title">站点供给总览</h3>
-          <span class="section-meta">全区 · {{ overview.clockLabel }}</span>
-        </div>
-
-        <div class="overview-body">
-          <div class="donut-wrap" @mouseleave="hoveredDonutKey = null">
-            <svg class="donut-svg" viewBox="0 0 104 104" role="img" :aria-label="`全区 ${overview.total} 站`">
-              <circle cx="52" cy="52" :r="RADIUS" fill="none" stroke="#edf2f7" stroke-width="11" />
-              <g transform="rotate(-90 52 52)">
-                <circle
-                  v-for="arc in donutArcs"
-                  :key="arc.key"
-                  cx="52"
-                  cy="52"
-                  :r="RADIUS"
-                  fill="none"
-                  :stroke="arc.color"
-                  stroke-width="11"
-                  :stroke-dasharray="arc.dashArray"
-                  :stroke-dashoffset="arc.dashOffset"
-                  class="donut-arc"
-                  :class="{ 'is-dimmed': hoveredDonutKey && hoveredDonutKey !== arc.key }"
-                  @mouseenter="hoveredDonutKey = arc.key"
-                />
-              </g>
-            </svg>
-            <div class="donut-center">
-              <strong class="donut-total">
-                {{ hoveredSegment ? hoveredSegment.count : overview.total }}
-              </strong>
-              <span class="donut-sub">
-                {{ hoveredSegment ? hoveredSegment.label : '全区站点' }}
-              </span>
-            </div>
-          </div>
-
-          <ul class="legend-list" @mouseleave="hoveredDonutKey = null">
-            <li
-              v-for="seg in overview.segments"
-              :key="seg.key"
-              class="legend-row"
-              :class="{ 'is-highlighted': hoveredDonutKey === seg.key }"
-              @mouseenter="hoveredDonutKey = seg.key"
-            >
-              <span class="legend-left">
-                <span class="legend-dot" :style="{ backgroundColor: seg.color }"></span>
-                <span>{{ seg.label }}</span>
-              </span>
-              <span class="legend-right">
-                <strong>{{ seg.count }}</strong>
-                <span class="legend-share">{{ seg.sharePct }}%</span>
-              </span>
-            </li>
-          </ul>
-        </div>
-
-        <div class="overview-ratio-row">
-          <span>在服站点占全区</span>
-          <strong>{{ overview.inServiceSharePct != null ? `${overview.inServiceSharePct.toFixed(1)}%` : '—' }}</strong>
-        </div>
-      </section>
-
-      <section class="island-section">
-        <div class="section-head">
-          <h3 class="section-title">监控告警与瓶颈</h3>
-          <span class="count-badge" :class="{ 'is-calm': alertSummary.activeAlertCount === 0 }">
-            {{ alertSummary.activeAlertCount }} 项
-          </span>
-        </div>
-
-        <div class="alert-list" role="list">
-          <button
-            v-for="item in alertSummary.items"
-            :key="item.id"
-            type="button"
-            role="listitem"
-            class="alert-row"
-            :class="`is-${item.tone}`"
-            :disabled="item.actionType === 'none'"
-            :title="item.detail"
-            @click="handleAlertClick(item)"
-          >
-            <div class="alert-main">
-              <span class="alert-title">{{ item.title }}</span>
-              <span class="alert-status">{{ item.statusText }}</span>
-            </div>
-            <span v-if="item.actionType !== 'none'" class="alert-chevron" aria-hidden="true">›</span>
-          </button>
-        </div>
-      </section>
-
-      <section v-if="roadSummary.loaded" class="island-section">
-        <div class="section-head">
-          <h3 class="section-title">当前路网态势</h3>
-          <span class="section-meta">
-            {{ roadSummary.avgSpeedKmh != null ? `${roadSummary.avgSpeedKmh} km/h` : '' }}
-            · TTI {{ roadSummary.avgTti ?? '—' }}
-          </span>
-        </div>
-
-        <div class="congestion-bar" aria-label="全区道路拥堵比例">
-          <span
-            v-for="seg in roadCongestionBars"
-            :key="seg.key"
-            class="congestion-seg"
-            :style="{ width: `${seg.pct}%`, backgroundColor: seg.color }"
-            :title="`${seg.label}：${seg.count} 条（${seg.pct}%）`"
-          ></span>
-        </div>
-
-        <div class="congestion-legend">
-          <span v-for="seg in roadCongestionBars" :key="seg.key" class="congestion-item">
-            <i class="congestion-dot" :style="{ backgroundColor: seg.color }"></i>
-            {{ seg.label }} {{ seg.pct }}%
-          </span>
-        </div>
-      </section>
-    </div>
-
-    <!-- Tab 3: 图层视图（Felt 内嵌式功能堆叠：把地图上散落控件统一收敛进图层行） -->
+    <!-- Tab 3: 图层视图（与需求分析统一的雾化玻璃控制区） -->
     <div v-else class="tab-panel is-scroll">
       <section class="island-section">
         <div class="section-head">
@@ -767,7 +1042,6 @@ function handleAlertClick(item) {
           </button>
         </div>
 
-        <!-- 内嵌服务分区子模式（Felt 风格挂在对应图层下方） -->
         <div v-if="props.serviceMapMode === 'partition'" class="layer-inline-box">
           <div class="inline-row">
             <span class="inline-label">泰森分区模式</span>
@@ -794,7 +1068,7 @@ function handleAlertClick(item) {
             <span class="inline-label">拥堵分布（TTI {{ roadSummary.avgTti }}）</span>
             <span class="inline-note">{{ roadSummary.avgSpeedKmh }} km/h</span>
           </div>
-          <div class="congestion-bar">
+          <div class="congestion-track is-compact">
             <span
               v-for="seg in roadCongestionBars"
               :key="seg.key"
@@ -866,7 +1140,7 @@ function handleAlertClick(item) {
             :class="{ 'is-active': props.basemapStyle === bm.id }"
             @click="emit('select-basemap', bm.id)"
           >
-            {{ bm.label }}
+            {{ bm.shortLabel || bm.label }}
           </button>
         </div>
       </section>
@@ -886,60 +1160,70 @@ function handleAlertClick(item) {
 </template>
 
 <style scoped>
+/* ==================== 收起态悬浮胶囊 ==================== */
 .island-collapsed-pill {
   position: absolute;
-  top: 14px;
+  top: var(--nav-float-offset, 72px);
   left: 14px;
   z-index: 20;
   display: inline-flex;
   align-items: center;
   gap: 8px;
   height: 38px;
-  padding: 0 14px;
+  padding: 0 13px;
   border-radius: 999px;
-  border: 1px solid rgba(15, 23, 42, 0.09);
-  background: rgba(255, 255, 255, 0.96);
-  backdrop-filter: blur(14px);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 8px 24px rgba(15, 23, 42, 0.1);
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
+  background: var(--felt-surface, rgba(252, 253, 255, 0.72));
+  backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  box-shadow: var(--felt-shadow-sm);
   color: var(--text-primary, #111827);
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-  transition: transform 0.14s ease, box-shadow 0.14s ease;
+  transition: border-color 0.14s ease, transform 0.14s ease;
 }
 
 .island-collapsed-pill:hover {
+  border-color: rgba(37, 99, 235, 0.35);
   transform: translateY(-1px);
-  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08), 0 12px 28px rgba(15, 23, 42, 0.12);
 }
 
 .pill-meta {
   font-size: 11px;
   font-weight: 500;
-  color: var(--text-muted, #6b7487);
+  color: var(--accent, #2563eb);
   font-variant-numeric: tabular-nums;
 }
 
 .pill-chevron {
   font-size: 15px;
-  color: var(--accent, #2563eb);
+  color: #64748b;
 }
 
+/* ==================== 展开态主悬浮岛 ==================== */
 .left-island {
   position: absolute;
-  top: 14px;
+  top: var(--nav-float-offset, 72px);
   left: 14px;
-  bottom: 14px;
+  height: auto;
+  max-height: calc(100% - 86px);
   width: 316px;
   z-index: 20;
   display: flex;
   flex-direction: column;
-  border-radius: 14px;
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  background: rgba(255, 255, 255, 0.96);
-  backdrop-filter: blur(14px);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 10px 28px rgba(15, 23, 42, 0.09);
+  border-radius: 16px;
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
+  background: var(--felt-surface, rgba(252, 253, 255, 0.72));
+  backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  box-shadow: var(--felt-shadow);
   overflow: hidden;
+}
+
+/* 站点清单页签需要稳定的内部滚动高度，避免列表长短跳动 */
+.left-island.is-list-mode {
+  height: calc(100% - 86px);
 }
 
 .left-island.is-resizing {
@@ -948,9 +1232,9 @@ function handleAlertClick(item) {
 }
 
 .island-header {
-  padding: 13px 14px 11px;
-  border-bottom: 1px solid rgba(15, 23, 42, 0.07);
-  background: #ffffff;
+  padding: 13px 15px 10px;
+  border-bottom: 1px solid var(--felt-border-subtle, rgba(15, 23, 42, 0.06));
+  background: transparent;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -975,27 +1259,24 @@ function handleAlertClick(item) {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--accent, #2563eb);
+  background: #2563eb;
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.15);
   flex-shrink: 0;
 }
 
 .island-title {
   margin: 0;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text-primary, #111827);
-  letter-spacing: -0.01em;
+  font-size: 13.5px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: #0f172a;
   white-space: nowrap;
 }
 
-.region-badge {
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: var(--surface-subtle, #f8fafc);
-  border: 1px solid rgba(15, 23, 42, 0.07);
-  font-size: 10px;
+.region-meta {
+  font-size: 11px;
   font-weight: 500;
-  color: var(--text-muted, #6b7487);
+  color: #64748b;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -1004,9 +1285,9 @@ function handleAlertClick(item) {
   width: 24px;
   height: 24px;
   border: none;
-  border-radius: 6px;
+  border-radius: 7px;
   background: transparent;
-  color: var(--text-muted, #6b7487);
+  color: #64748b;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1015,8 +1296,8 @@ function handleAlertClick(item) {
 }
 
 .collapse-btn:hover {
-  background: var(--surface-raised, #f1f5f9);
-  color: var(--text-primary, #111827);
+  background: rgba(15, 23, 42, 0.06);
+  color: #0f172a;
 }
 
 .collapse-btn svg {
@@ -1024,128 +1305,692 @@ function handleAlertClick(item) {
   height: 13px;
 }
 
-/* Atlas 分段切换器 */
+/* 三分段控制条 */
 .segmented-control {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 3px;
-  padding: 3px;
+  gap: 2px;
+  padding: 2.5px;
   border-radius: 9px;
-  background: #f1f5f9;
+  background: rgba(15, 23, 42, 0.05);
 }
 
 .seg-btn {
   position: relative;
-  height: 28px;
+  height: 27px;
+  padding: 0 4px;
   border: none;
   border-radius: 7px;
   background: transparent;
   font-size: 11.5px;
   font-weight: 500;
-  color: var(--text-secondary, #4b5565);
+  color: #64748b;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 4px;
   cursor: pointer;
+  white-space: nowrap;
   transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
 }
 
 .seg-btn.is-active {
-  background: #ffffff;
-  color: var(--accent, #2563eb);
+  background: rgba(255, 255, 255, 0.88);
+  color: #2563eb;
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
 }
 
 .tab-sym {
   width: 12px;
   height: 12px;
   flex-shrink: 0;
-  opacity: 0.85;
+  opacity: 0.82;
 }
 
 .tab-dot {
   width: 5px;
   height: 5px;
   border-radius: 50%;
-  background: #d97706;
-}
-
-.tab-panel {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  padding: 11px 13px 12px;
-  gap: 9px;
-  overflow: hidden;
-}
-
-.tab-panel.is-scroll {
-  overflow-y: auto;
-  scrollbar-width: thin;
-  gap: 12px;
-}
-
-/* KPI 摘要条 */
-.kpi-strip {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 7px;
+  background: #f59e0b;
   flex-shrink: 0;
 }
 
-.kpi-cell {
-  padding: 7px 9px;
-  border-radius: 9px;
-  border: 1px solid rgba(15, 23, 42, 0.06);
-  background: #f8fafc;
+/* ==================== Tab 1: 全区总览（无套娃 Felt 流体结构） ==================== */
+.overview-flow {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  padding: 16px 15px 18px;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 16px;
 }
 
-.kpi-label {
+/* 顶部单行发丝线态势摘要条 */
+.telemetry-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 2px 2px;
+  flex-shrink: 0;
+}
+
+.telemetry-cell {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 3px 4px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  text-align: left;
+}
+
+.telemetry-cell.is-action {
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+
+.telemetry-cell.is-action:hover {
+  background: rgba(255, 255, 255, 0.52);
+}
+
+.telemetry-sep {
+  width: 1px;
+  height: 24px;
+  background: rgba(15, 23, 42, 0.08);
+  flex-shrink: 0;
+  margin: 0 4px;
+}
+
+.telemetry-label {
+  font-size: 10px;
+  font-weight: 500;
+  color: #64748b;
+  white-space: nowrap;
+}
+
+.telemetry-val {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.12;
+  color: #0f172a;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.telemetry-val small {
+  font-size: 10px;
+  font-weight: 500;
+  color: #64748b;
+  margin-left: 1px;
+}
+
+.telemetry-val.is-accent { color: #2563eb; }
+.telemetry-val.is-ok { color: #059669; }
+.telemetry-val.is-warn { color: #d97706; }
+.telemetry-val.is-danger { color: #dc2626; }
+.telemetry-val.is-muted { color: #94a3b8; }
+
+.editorial-block {
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+  flex-shrink: 0;
+}
+
+.editorial-divider {
+  height: 1px;
+  background: rgba(15, 23, 42, 0.065);
+  flex-shrink: 0;
+}
+
+.block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.block-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.block-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: #0f172a;
+  white-space: nowrap;
+}
+
+.context-pill {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(37, 99, 235, 0.1);
+  font-size: 10px;
+  font-weight: 600;
+  color: #1d4ed8;
+  font-variant-numeric: tabular-nums;
+}
+
+.block-subtle-meta {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* ===== 210° 半圆分段供给仪表弧 ===== */
+.gauge-stage {
+  position: relative;
+  width: 214px;
+  height: 118px;
+  margin: 4px auto 2px;
+  flex-shrink: 0;
+}
+
+.gauge-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  overflow: visible;
+}
+
+.gauge-arc {
+  stroke-width: 11;
+  cursor: pointer;
+  transition: stroke-width 0.18s ease, opacity 0.18s ease, filter 0.18s ease;
+}
+
+.gauge-arc.is-hovered {
+  stroke-width: 14;
+  filter: drop-shadow(0 4px 9px rgba(37, 99, 235, 0.24));
+}
+
+.gauge-arc.is-dimmed {
+  opacity: 0.25;
+}
+
+.gauge-center {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  pointer-events: none;
+}
+
+.gauge-kicker {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   font-size: 10px;
-  color: var(--text-muted, #6b7487);
+  font-weight: 500;
+  color: #64748b;
+  margin-bottom: 1px;
 }
 
-.kpi-sym {
-  width: 11px;
-  height: 11px;
+.kicker-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.gauge-num {
+  font-size: 27px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.06;
+  color: #0f172a;
+  font-variant-numeric: tabular-nums;
+}
+
+.gauge-num small {
+  font-size: 13px;
+  font-weight: 600;
+  color: #475569;
+  margin-left: 1px;
+}
+
+.gauge-sub {
+  margin-top: 3px;
+  font-size: 10.5px;
+  font-weight: 500;
   color: #64748b;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 2×2 无套娃分类明细格 */
+.supply-grid {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px 10px;
+}
+
+.supply-cell {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 6px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background-color 0.14s ease, opacity 0.14s ease;
+}
+
+.supply-cell:hover,
+.supply-cell.is-hovered {
+  background: rgba(255, 255, 255, 0.62);
+}
+
+.supply-cell.is-dimmed {
+  opacity: 0.42;
+}
+
+.supply-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.supply-swatch {
+  width: 7px;
+  height: 7px;
+  border-radius: 2.5px;
   flex-shrink: 0;
 }
 
-.kpi-sym.is-teal {
-  color: #2563eb;
+.supply-name {
+  font-size: 11px;
+  font-weight: 500;
+  color: #334155;
+  white-space: nowrap;
 }
 
-.kpi-sym.is-amber {
-  color: #d97706;
-}
-
-.kpi-val {
-  font-size: 14px;
-  font-weight: 700;
-  color: var(--text-primary, #111827);
+.supply-right {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
   font-variant-numeric: tabular-nums;
-  line-height: 1.2;
 }
 
-.kpi-val.is-teal {
-  color: #2563eb;
+.supply-count {
+  font-size: 12px;
+  font-weight: 600;
+  color: #0f172a;
 }
 
-.kpi-val.is-amber {
+.supply-pct {
+  font-size: 10px;
+  color: #64748b;
+  min-width: 30px;
+  text-align: right;
+}
+
+/* ===== 监控告警与瓶颈（无框发丝线三段式编辑列表） ===== */
+.alert-meta-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.alert-meta-tag.is-active {
   color: #b45309;
 }
 
-/* 搜索框 */
+.alert-meta-tag.is-calm {
+  color: #059669;
+}
+
+.meta-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.alert-stream {
+  display: flex;
+  flex-direction: column;
+  margin: -2px -6px 0;
+}
+
+.alert-item {
+  position: relative;
+  width: 100%;
+  padding: 9.5px 6px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+
+.alert-item + .alert-item::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 41px;
+  right: 6px;
+  height: 1px;
+  background: rgba(15, 23, 42, 0.055);
+  pointer-events: none;
+}
+
+.alert-item:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.64);
+}
+
+.alert-item:hover:not(:disabled)::before,
+.alert-item:hover:not(:disabled) + .alert-item::before {
+  opacity: 0;
+}
+
+.alert-item:disabled {
+  cursor: default;
+  opacity: 0.78;
+}
+
+.alert-icon-badge {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: rgba(148, 163, 184, 0.12);
+  color: #64748b;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.alert-icon-badge svg {
+  width: 13px;
+  height: 13px;
+}
+
+.alert-icon-badge.is-calm {
+  background: rgba(37, 99, 235, 0.1);
+  color: #2563eb;
+}
+
+.alert-icon-badge.is-warning {
+  background: rgba(245, 158, 11, 0.13);
+  color: #d97706;
+}
+
+.alert-icon-badge.is-danger {
+  background: rgba(239, 68, 68, 0.12);
+  color: #dc2626;
+}
+
+.alert-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.alert-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #0f172a;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.alert-status {
+  font-size: 10px;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.alert-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.alert-metric {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: #0f172a;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.alert-metric.is-calm { color: #2563eb; }
+.alert-metric.is-warning { color: #d97706; }
+.alert-metric.is-danger { color: #dc2626; }
+.alert-metric.is-muted { color: #64748b; font-weight: 600; font-size: 11px; }
+
+.alert-arrow {
+  width: 12px;
+  height: 12px;
+  color: #94a3b8;
+  flex-shrink: 0;
+  transition: transform 0.14s ease, color 0.14s ease;
+}
+
+.alert-item:hover:not(:disabled) .alert-arrow {
+  color: #2563eb;
+  transform: translateX(2px);
+}
+
+/* ===== 当前路网态势（精致胶囊分段条 + 多列发丝线指标） ===== */
+.road-mode-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #2563eb;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.road-mode-link:hover {
+  text-decoration: underline;
+}
+
+.road-link-sep {
+  opacity: 0.45;
+}
+
+.congestion-track {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 8px;
+  gap: 3px;
+}
+
+.congestion-track.is-compact {
+  height: 6px;
+  gap: 2px;
+}
+
+.congestion-seg {
+  height: 6px;
+  border-radius: 999px;
+  min-width: 4px;
+  opacity: 0.9;
+  transition: width 0.22s ease, height 0.14s ease, opacity 0.14s ease;
+}
+
+.congestion-seg.is-hovered {
+  height: 8px;
+  opacity: 1;
+}
+
+.congestion-seg.is-dimmed {
+  opacity: 0.26;
+}
+
+.congestion-grid {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  margin: 2px -4px 0;
+}
+
+.congestion-col {
+  position: relative;
+  padding: 6px 6px;
+  border-radius: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  cursor: default;
+  transition: background-color 0.14s ease, opacity 0.14s ease;
+}
+
+.congestion-col + .congestion-col::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 7px;
+  bottom: 7px;
+  width: 1px;
+  background: rgba(15, 23, 42, 0.065);
+}
+
+.congestion-col.is-hovered {
+  background: rgba(255, 255, 255, 0.58);
+}
+
+.congestion-col.is-dimmed {
+  opacity: 0.36;
+}
+
+.congestion-col-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.congestion-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.congestion-label {
+  font-size: 10px;
+  font-weight: 500;
+  color: #64748b;
+  white-space: nowrap;
+}
+
+.congestion-col-val {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.congestion-pct {
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: #0f172a;
+  line-height: 1.15;
+}
+
+.congestion-count {
+  font-size: 9.5px;
+  font-weight: 500;
+  color: #94a3b8;
+  white-space: nowrap;
+}
+
+/* ==================== Tab 2: 站点清单（清爽紧凑编辑列表） ==================== */
+.sites-panel {
+  flex: 1;
+  min-height: 0;
+  padding: 12px 15px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  overflow: hidden;
+}
+
+.sites-summary-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 10px;
+  border-radius: 9px;
+  background: rgba(15, 23, 42, 0.038);
+  flex-shrink: 0;
+}
+
+.summary-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.summary-label {
+  font-size: 10px;
+  font-weight: 500;
+  color: #64748b;
+}
+
+.summary-num {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.summary-num.is-accent { color: #2563eb; }
+.summary-num.is-warn { color: #d97706; }
+.summary-num.is-danger { color: #dc2626; }
+.summary-num.is-muted { color: #94a3b8; }
+
+.summary-dot {
+  width: 1px;
+  height: 12px;
+  background: rgba(15, 23, 42, 0.1);
+}
+
+/* 搜索框（与需求分析统一质感） */
 .search-wrap {
   position: relative;
   display: flex;
@@ -1166,18 +2011,19 @@ function handleAlertClick(item) {
   width: 100%;
   height: 32px;
   padding: 0 26px 0 30px;
-  border-radius: 8px;
-  border: 1px solid rgba(15, 23, 42, 0.1);
-  background: #ffffff;
+  border-radius: 9px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(255, 255, 255, 0.56);
   font-size: 11.5px;
-  color: var(--text-primary, #111827);
+  color: #0f172a;
   outline: none;
-  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
 }
 
 .search-input:focus {
-  border-color: var(--accent, #2563eb);
-  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.1);
+  background: rgba(255, 255, 255, 0.92);
+  border-color: rgba(37, 99, 235, 0.45);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.1);
 }
 
 .search-input::placeholder {
@@ -1186,91 +2032,104 @@ function handleAlertClick(item) {
 
 .search-clear {
   position: absolute;
-  right: 6px;
+  right: 7px;
   width: 18px;
   height: 18px;
   border: none;
   border-radius: 50%;
-  background: #e2e8f0;
+  background: rgba(15, 23, 42, 0.08);
   color: #475569;
   font-size: 12px;
   line-height: 1;
   cursor: pointer;
 }
 
-/* Felt 风格筛选胶囊 */
-.filter-pills {
+/* 轻盈分段筛选条 */
+.filter-bar {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 5px;
+  gap: 2px;
+  padding: 2.5px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.045);
   flex-shrink: 0;
 }
 
-.filter-pill {
+.filter-btn {
   height: 24px;
   padding: 0 4px;
+  border: none;
   border-radius: 6px;
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  background: #ffffff;
-  font-size: 10px;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  font-size: 10.5px;
   font-weight: 500;
-  color: var(--text-secondary, #4b5565);
+  color: #64748b;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
 }
 
-.filter-pill:hover {
-  background: #f8fafc;
+.filter-btn small {
+  font-size: 9.5px;
+  opacity: 0.78;
 }
 
-.filter-pill.is-active {
-  background: #eff6ff;
-  border-color: rgba(37, 99, 235, 0.35);
+.filter-btn:hover {
+  color: #0f172a;
+}
+
+.filter-btn.is-active {
+  background: rgba(255, 255, 255, 0.9);
   color: #2563eb;
   font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
 }
 
-/* Atlas 站点白卡滚动列表 */
-.site-card-list {
+/* 极简发丝线站点清单 */
+.site-list {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   scrollbar-width: thin;
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  padding-right: 2px;
+  gap: 6px;
+  margin: 0 -4px;
+  padding: 0 4px 2px;
 }
 
-.site-card {
+.site-row {
+  position: relative;
   width: 100%;
   text-align: left;
-  padding: 9px 11px;
+  padding: 9.5px 10px;
   border-radius: 10px;
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+  border: 1px solid rgba(15, 23, 42, 0.055);
+  background: rgba(255, 255, 255, 0.46);
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
   cursor: pointer;
-  transition: border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
 }
 
-.site-card:hover {
-  border-color: rgba(37, 99, 235, 0.32);
-  background: #fcfefe;
+.site-row:hover {
+  background: rgba(255, 255, 255, 0.84);
+  border-color: rgba(37, 99, 235, 0.28);
 }
 
-.site-card.is-selected {
-  border-color: #2563eb;
-  background: #eff6ff;
-  box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.18);
+.site-row.is-selected {
+  background: rgba(239, 246, 255, 0.82);
+  border-color: rgba(37, 99, 235, 0.45);
+  box-shadow: inset 3px 0 0 #2563eb;
 }
 
-.site-card-top {
+.site-row-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1292,89 +2151,51 @@ function handleAlertClick(item) {
   flex-shrink: 0;
 }
 
-.site-status-dot.is-warn { background: #d97706; }
-.site-status-dot.is-danger { background: #dc2626; }
+.site-status-dot.is-warn { background: #f59e0b; }
+.site-status-dot.is-danger { background: #ef4444; }
 .site-status-dot.is-closed { background: #94a3b8; }
 
 .site-name {
   min-width: 0;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
-  color: var(--text-primary, #111827);
+  color: #0f172a;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .site-metric {
-  font-size: 11.5px;
-  font-weight: 600;
+  font-size: 12px;
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
   color: #2563eb;
   flex-shrink: 0;
 }
 
-.site-metric.is-warn {
-  color: #b45309;
-}
-
-.site-metric.is-danger {
-  color: #dc2626;
-}
-
+.site-metric.is-warn { color: #d97706; }
+.site-metric.is-danger { color: #dc2626; }
 .site-metric.is-closed,
 .site-metric.is-muted {
   color: #94a3b8;
   font-weight: 500;
+  font-size: 11px;
 }
 
-.site-address {
-  margin: 0;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 10px;
-  color: var(--text-muted, #6b7487);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.site-address span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.row-sym {
-  width: 11px;
-  height: 11px;
-  flex-shrink: 0;
-  color: #94a3b8;
-}
-
-.site-card-foot {
+.site-row-sub {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-top: 2px;
 }
 
-.site-specs {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 10px;
-  font-weight: 500;
-  color: var(--text-secondary, #4b5565);
-  font-variant-numeric: tabular-nums;
-}
-
-.spec-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
+.site-address {
+  min-width: 0;
+  font-size: 10.5px;
+  color: #64748b;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .site-tags-group {
@@ -1385,20 +2206,19 @@ function handleAlertClick(item) {
 }
 
 .road-warn-dot {
-  width: 18px;
-  height: 18px;
+  width: 17px;
+  height: 17px;
   border-radius: 5px;
-  background: #fff7ed;
-  border: 1px solid rgba(217, 119, 6, 0.22);
-  color: #c2410c;
+  background: rgba(254, 243, 199, 0.85);
+  color: #b45309;
   display: inline-flex;
   align-items: center;
   justify-content: center;
 }
 
 .road-warn-dot svg {
-  width: 11px;
-  height: 11px;
+  width: 10px;
+  height: 10px;
 }
 
 .site-tag {
@@ -1406,47 +2226,101 @@ function handleAlertClick(item) {
   border-radius: 5px;
   font-size: 9.5px;
   font-weight: 600;
-  background: #eff6ff;
-  color: #2563eb;
+  background: rgba(37, 99, 235, 0.1);
+  color: #1d4ed8;
   white-space: nowrap;
 }
 
 .site-tag.is-warn {
-  background: #fffbeb;
+  background: rgba(245, 158, 11, 0.14);
   color: #b45309;
 }
 
 .site-tag.is-danger {
-  background: #fef2f2;
+  background: rgba(239, 68, 68, 0.14);
   color: #b91c1c;
 }
 
 .site-tag.is-closed,
 .site-tag.is-muted {
-  background: #f1f5f9;
+  background: rgba(148, 163, 184, 0.16);
   color: #64748b;
 }
 
-.list-empty,
-.list-more-note {
-  margin: 4px 0 2px;
-  text-align: center;
-  font-size: 10.5px;
-  color: var(--text-muted, #6b7487);
+.site-row-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 1px;
 }
 
-/* Tab 2 & Tab 3 内部章节 */
+.site-specs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+  font-weight: 500;
+  color: #475569;
+  font-variant-numeric: tabular-nums;
+}
+
+.spec-sep {
+  color: #cbd5e1;
+}
+
+.load-meter {
+  width: 54px;
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.075);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.load-meter-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: #2563eb;
+  transition: width 0.2s ease;
+}
+
+.load-meter-fill.is-warn { background: #f59e0b; }
+.load-meter-fill.is-danger { background: #ef4444; }
+
+.list-empty,
+.list-more-note {
+  margin: 6px 0 2px;
+  text-align: center;
+  font-size: 10.5px;
+  color: #64748b;
+}
+
+/* ==================== Tab 3: 图层视图（统一雾化质感） ==================== */
+.tab-panel {
+  flex: 0 1 auto;
+  min-height: 0;
+  padding: 12px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow: hidden;
+}
+
+.tab-panel.is-scroll {
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
 .island-section {
+  padding: 10px 11px;
+  border-radius: 11px;
+  border: 1px solid rgba(15, 23, 42, 0.07);
+  background: var(--felt-card, rgba(255, 255, 255, 0.54));
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding-bottom: 12px;
-  border-bottom: 1px solid rgba(15, 23, 42, 0.06);
-}
-
-.island-section:last-child {
-  border-bottom: none;
-  padding-bottom: 0;
 }
 
 .section-head {
@@ -1460,250 +2334,15 @@ function handleAlertClick(item) {
   margin: 0;
   font-size: 12px;
   font-weight: 600;
-  color: var(--text-primary, #111827);
+  color: #0f172a;
 }
 
 .section-meta {
-  font-size: 10px;
-  color: var(--text-muted, #6b7487);
-  font-variant-numeric: tabular-nums;
-}
-
-.overview-body {
-  display: grid;
-  grid-template-columns: 98px minmax(0, 1fr);
-  align-items: center;
-  gap: 10px;
-}
-
-.donut-wrap {
-  position: relative;
-  width: 98px;
-  height: 98px;
-}
-
-.donut-svg {
-  width: 100%;
-  height: 100%;
-  display: block;
-}
-
-.donut-arc {
-  cursor: pointer;
-  transition: opacity 0.14s ease;
-}
-
-.donut-arc.is-dimmed {
-  opacity: 0.3;
-}
-
-.donut-center {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  pointer-events: none;
-}
-
-.donut-total {
-  font-size: 17px;
-  font-weight: 600;
-  color: var(--text-primary, #111827);
-  line-height: 1.1;
-  font-variant-numeric: tabular-nums;
-}
-
-.donut-sub {
-  margin-top: 2px;
-  font-size: 9.5px;
-  color: var(--text-muted, #6b7487);
-}
-
-.legend-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.legend-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 3px 7px;
-  border-radius: 6px;
-  background: #f8fafc;
   font-size: 10.5px;
-  color: var(--text-secondary, #4b5565);
-}
-
-.legend-row.is-highlighted {
-  background: #f1f5f9;
-}
-
-.legend-left,
-.legend-right {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.legend-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-}
-
-.legend-right strong {
-  color: var(--text-primary, #111827);
+  color: #64748b;
   font-variant-numeric: tabular-nums;
 }
 
-.legend-share {
-  min-width: 32px;
-  text-align: right;
-  font-size: 10px;
-  color: var(--text-muted, #6b7487);
-  font-variant-numeric: tabular-nums;
-}
-
-.overview-ratio-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding-top: 6px;
-  border-top: 1px solid rgba(15, 23, 42, 0.06);
-  font-size: 10.5px;
-  color: var(--text-muted, #6b7487);
-}
-
-.overview-ratio-row strong {
-  color: #2563eb;
-  font-variant-numeric: tabular-nums;
-}
-
-.count-badge {
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-size: 10px;
-  font-weight: 600;
-  background: #fffbeb;
-  color: #b45309;
-  border: 1px solid rgba(217, 119, 6, 0.22);
-}
-
-.count-badge.is-calm {
-  background: #f8fafc;
-  color: var(--text-muted, #6b7487);
-  border-color: rgba(15, 23, 42, 0.08);
-}
-
-.alert-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.alert-row {
-  width: 100%;
-  padding: 8px 10px;
-  border-radius: 8px;
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  background: #f8fafc;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  text-align: left;
-  cursor: pointer;
-  transition: border-color 0.14s ease, background-color 0.14s ease;
-}
-
-.alert-row.is-warning {
-  background: #fffbeb;
-  border-color: rgba(217, 119, 6, 0.24);
-}
-
-.alert-row.is-danger {
-  background: #fef2f2;
-  border-color: rgba(220, 38, 38, 0.24);
-}
-
-.alert-row.is-calm {
-  background: #eff6ff;
-  border-color: rgba(37, 99, 235, 0.2);
-}
-
-.alert-main {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.alert-title {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--text-primary, #111827);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.alert-status {
-  font-size: 10px;
-  color: var(--text-secondary, #4b5565);
-  font-variant-numeric: tabular-nums;
-}
-
-.alert-chevron {
-  font-size: 14px;
-  color: var(--text-muted, #6b7487);
-  flex-shrink: 0;
-}
-
-/* Felt 路网拥堵分布条 */
-.congestion-bar {
-  display: flex;
-  width: 100%;
-  height: 7px;
-  border-radius: 999px;
-  overflow: hidden;
-  background: #e2e8f0;
-  gap: 1px;
-}
-
-.congestion-seg {
-  height: 100%;
-  transition: width 0.22s ease;
-}
-
-.congestion-legend {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 10px;
-  font-size: 10px;
-  color: var(--text-secondary, #4b5565);
-  font-variant-numeric: tabular-nums;
-}
-
-.congestion-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.congestion-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-}
-
-/* Tab 3 图层控制 */
 .mode-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1711,13 +2350,13 @@ function handleAlertClick(item) {
 }
 
 .mode-btn {
-  height: 28px;
+  height: 27px;
   border-radius: 7px;
   border: 1px solid rgba(15, 23, 42, 0.08);
-  background: #ffffff;
+  background: rgba(255, 255, 255, 0.62);
   font-size: 11px;
   font-weight: 500;
-  color: var(--text-secondary, #4b5565);
+  color: #475569;
   cursor: pointer;
 }
 
@@ -1729,9 +2368,9 @@ function handleAlertClick(item) {
 }
 
 .layer-inline-box {
-  padding: 9px 10px;
-  border-radius: 9px;
-  background: #f8fafc;
+  padding: 8px 9px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.48);
   border: 1px solid rgba(15, 23, 42, 0.06);
   display: flex;
   flex-direction: column;
@@ -1748,13 +2387,13 @@ function handleAlertClick(item) {
 .inline-label {
   font-size: 10.5px;
   font-weight: 600;
-  color: var(--text-secondary, #4b5565);
+  color: #475569;
 }
 
 .inline-note {
   margin: 0;
   font-size: 10px;
-  color: var(--text-muted, #6b7487);
+  color: #64748b;
   font-variant-numeric: tabular-nums;
 }
 
@@ -1762,24 +2401,24 @@ function handleAlertClick(item) {
   display: inline-flex;
   padding: 2px;
   border-radius: 7px;
-  background: #e2e8f0;
+  background: rgba(15, 23, 42, 0.06);
   gap: 2px;
 }
 
 .mini-seg-btn {
-  height: 22px;
-  padding: 0 8px;
+  height: 21px;
+  padding: 0 7px;
   border: none;
   border-radius: 5px;
   background: transparent;
   font-size: 10px;
   font-weight: 500;
-  color: #475569;
+  color: #64748b;
   cursor: pointer;
 }
 
 .mini-seg-btn.is-active {
-  background: #ffffff;
+  background: rgba(255, 255, 255, 0.92);
   color: #2563eb;
   font-weight: 600;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
@@ -1797,15 +2436,15 @@ function handleAlertClick(item) {
   justify-content: space-between;
   padding: 5px 8px;
   border-radius: 6px;
-  border: 1px solid rgba(220, 38, 38, 0.18);
-  background: #ffffff;
+  border: 1px solid rgba(239, 68, 68, 0.18);
+  background: rgba(255, 255, 255, 0.72);
   font-size: 10.5px;
-  color: var(--text-primary, #111827);
+  color: #0f172a;
   cursor: pointer;
 }
 
 .bottleneck-chip:hover {
-  background: #fef2f2;
+  background: rgba(254, 242, 242, 0.9);
 }
 
 .bottleneck-chip strong {
@@ -1822,21 +2461,21 @@ function handleAlertClick(item) {
 
 .layer-check-row {
   width: 100%;
-  padding: 7px 9px;
+  padding: 6.5px 9px;
   border-radius: 8px;
   border: 1px solid rgba(15, 23, 42, 0.07);
-  background: #ffffff;
+  background: rgba(255, 255, 255, 0.62);
   display: flex;
   align-items: center;
   justify-content: space-between;
   font-size: 11px;
-  color: var(--text-primary, #111827);
+  color: #0f172a;
   cursor: pointer;
 }
 
 .layer-check-row.is-off {
   opacity: 0.55;
-  background: #f8fafc;
+  background: rgba(248, 250, 252, 0.45);
 }
 
 .layer-check-left,
@@ -1854,7 +2493,7 @@ function handleAlertClick(item) {
 
 .layer-count {
   font-size: 10.5px;
-  color: var(--text-muted, #6b7487);
+  color: #64748b;
   font-variant-numeric: tabular-nums;
 }
 
@@ -1892,10 +2531,10 @@ function handleAlertClick(item) {
   padding: 0 8px;
   border-radius: 6px;
   border: 1px solid rgba(15, 23, 42, 0.1);
-  background: #ffffff;
+  background: rgba(255, 255, 255, 0.68);
   font-size: 10px;
   font-weight: 600;
-  color: var(--text-secondary, #4b5565);
+  color: #475569;
   cursor: pointer;
 }
 
@@ -1907,34 +2546,34 @@ function handleAlertClick(item) {
 
 .basemap-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
 }
 
 .basemap-pill {
-  height: 28px;
+  height: 26px;
   border-radius: 7px;
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  background: #ffffff;
-  font-size: 10.5px;
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  background: rgba(255, 255, 255, 0.56);
+  font-size: 11px;
   font-weight: 500;
-  color: var(--text-secondary, #4b5565);
+  color: #475569;
   cursor: pointer;
 }
 
 .basemap-pill.is-active {
-  background: #eff6ff;
+  background: #2563eb;
   border-color: #2563eb;
-  color: #2563eb;
+  color: #ffffff;
   font-weight: 600;
 }
 
 .state-box {
   padding: 12px;
   border-radius: 9px;
-  background: #f8fafc;
+  background: rgba(255, 255, 255, 0.56);
   font-size: 11px;
-  color: var(--text-muted, #6b7487);
+  color: #64748b;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1942,7 +2581,7 @@ function handleAlertClick(item) {
 }
 
 .state-box.is-error {
-  background: #fef2f2;
+  background: rgba(254, 242, 242, 0.85);
   color: #b91c1c;
 }
 
@@ -1965,10 +2604,67 @@ function handleAlertClick(item) {
   bottom: 24px;
   width: 5px;
   cursor: ew-resize;
+  z-index: 4;
   transition: background-color 0.14s ease;
 }
 
 .island-width-handle:hover {
-  background: rgba(37, 99, 235, 0.18);
+  background: rgba(37, 99, 235, 0.22);
+}
+
+/* 紧凑桌面高度适配（如 1280×800）：保证全区总览一屏完整舒展无裁剪 */
+@media (max-height: 840px) {
+  .overview-flow {
+    gap: 11px;
+    padding: 12px 14px 13px;
+  }
+
+  .editorial-block {
+    gap: 9px;
+  }
+
+  .telemetry-val {
+    font-size: 14.5px;
+  }
+
+  .gauge-stage {
+    width: 192px;
+    height: 104px;
+    margin: 0 auto;
+  }
+
+  .gauge-num {
+    font-size: 23px;
+  }
+
+  .supply-grid {
+    gap: 4px 10px;
+  }
+
+  .supply-cell {
+    padding: 4px 5px;
+  }
+
+  .alert-item {
+    padding: 6.5px 6px;
+  }
+
+  .alert-body {
+    gap: 2px;
+  }
+
+  .alert-icon-badge {
+    width: 24px;
+    height: 24px;
+  }
+
+  .congestion-col {
+    padding: 4px 5px;
+    gap: 2px;
+  }
+
+  .congestion-pct {
+    font-size: 11.5px;
+  }
 }
 </style>

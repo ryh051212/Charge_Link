@@ -121,3 +121,100 @@ export async function fetchServiceVoronoi(scenarioKey = 'weekday_morning', { sig
   }
   return data
 }
+
+// 请求指定日型×时段情景的固定 10 分钟新增选址片区、候选场地与耗时矩阵 JSON（L01）
+export async function fetchSiteSelectionScenario(scenarioKey = 'weekday_night', { signal } = {}) {
+  const safeKey = encodeURIComponent(String(scenarioKey || 'weekday_night'))
+  const response = await fetch(`/api/site-selection?scenario=${safeKey}`, {
+    method: 'GET',
+    signal,
+    headers: {
+      Accept: 'application/json',
+    },
+  })
+
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}`
+    try {
+      const payload = await response.json()
+      if (payload?.error) detail = payload.error
+    } catch {
+      // 保留 HTTP 状态码提示
+    }
+    throw new Error(`加载新增选址情景数据失败（${detail}）`)
+  }
+
+  const data = await response.json()
+  if (
+    !data
+    || !Array.isArray(data.zones)
+    || !Array.isArray(data.candidates)
+    || !data.gridBaselines
+    || !data.candidateTravelMinutes
+  ) {
+    throw new Error('新增选址情景数据格式无效：缺少 zones、candidates、gridBaselines 或 candidateTravelMinutes')
+  }
+  return data
+}
+
+// 实时评估以地图点击点为边界中心的探索范围内可建设区域轮廓（GeoJSON）及范围内最优推荐落点
+export async function evaluateSiteSelectionPoint({
+  lng,
+  lat,
+  scenarioKey = 'weekday_morning',
+  radiusM = 1000,
+  roadCorridorM = null,
+  stationClearanceM = null,
+  maxLandPricePerM2 = null,
+  excludeBuildings = true,
+  onlyFitArea = true,
+  requireParkingOnly = false,
+  avoidCongestedRoads = false,
+  pinExact = false,
+  stationConfig = null,
+  signal,
+} = {}) {
+  const params = new URLSearchParams({
+    lng: String(lng),
+    lat: String(lat),
+    scenario: String(scenarioKey || 'weekday_morning'),
+    radiusM: String(radiusM || 1000),
+  })
+  if (roadCorridorM != null) params.set('roadCorridorM', String(roadCorridorM))
+  if (stationClearanceM != null) params.set('stationClearanceM', String(stationClearanceM))
+  if (maxLandPricePerM2 != null && Number.isFinite(Number(maxLandPricePerM2))) {
+    params.set('maxLandPricePerM2', String(Math.round(Number(maxLandPricePerM2))))
+  }
+  if (excludeBuildings === false) params.set('excludeBuildings', '0')
+  if (onlyFitArea === false) params.set('onlyFitArea', '0')
+  if (requireParkingOnly === true) params.set('requireParkingOnly', '1')
+  if (avoidCongestedRoads === true) params.set('avoidCongestedRoads', '1')
+  if (pinExact === true) params.set('pinExact', '1')
+  if (stationConfig?.tier) params.set('tier', String(stationConfig.tier))
+  if (stationConfig?.gunCount) params.set('gunCount', String(stationConfig.gunCount))
+  if (stationConfig?.gunPowerKw) params.set('gunPowerKw', String(stationConfig.gunPowerKw))
+  const response = await fetch(`/api/site-selection/evaluate-point?${params.toString()}`, {
+    method: 'GET',
+    signal,
+    headers: {
+      Accept: 'application/json',
+    },
+  })
+
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}`
+    try {
+      const payload = await response.json()
+      if (payload?.error) detail = payload.error
+    } catch {
+      // 保留 HTTP 状态码提示
+    }
+    throw new Error(`选点可建性判别失败（${detail}）`)
+  }
+
+  const data = await response.json()
+  if (!data || typeof data.feasible !== 'boolean' || !Array.isArray(data.checks)) {
+    throw new Error('选点可建性判别响应格式无效')
+  }
+  return data
+}

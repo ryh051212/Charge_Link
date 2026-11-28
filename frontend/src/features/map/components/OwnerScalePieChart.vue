@@ -70,6 +70,11 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  // 开启 Atlas / Felt 大圆环居中展示态（用于左侧悬浮岛主视觉卡）
+  heroRing: {
+    type: Boolean,
+    default: false,
+  },
 })
 
 // chartScope：当前饼图统计口径（'grid' 格内数据 / 'district' 全区参数）；选中网格后默认看格内
@@ -170,18 +175,21 @@ const pieSlices = computed(() => {
   if (!dataReady.value || !totalVehicles.value || totalVehicles.value <= 0) return []
   if (positiveItems.value.length <= 1) return []
 
+  const rOuter = props.heroRing ? 82 : 74
+  const rInner = props.heroRing ? 57 : 50
+  const gapDeg = props.heroRing ? 1.5 : 0
   let currentDeg = -90
   const total = totalVehicles.value
   return chartItems.value
     .filter(item => item.value > 0)
     .map(item => {
       const sweep = (item.value / total) * 360
-      const startDeg = currentDeg
-      const endDeg = currentDeg + sweep
-      currentDeg = endDeg
+      const startDeg = currentDeg + (sweep > gapDeg * 2 ? gapDeg / 2 : 0)
+      const endDeg = currentDeg + sweep - (sweep > gapDeg * 2 ? gapDeg / 2 : 0)
+      currentDeg += sweep
       return {
         ...item,
-        path: buildDonutArcPath(90, 90, 74, 50, startDeg, endDeg),
+        path: buildDonutArcPath(90, 90, rOuter, rInner, startDeg, endDeg),
       }
     })
 })
@@ -232,7 +240,7 @@ const globalParamSummary = computed(() => {
 </script>
 
 <template>
-  <section class="pie-section" aria-label="选中地区数据背景展示">
+  <section class="pie-section" :class="{ 'is-hero': props.heroRing }" aria-label="选中地区数据背景展示">
     <div class="section-head">
       <div class="section-title-wrap">
         <h3 class="section-title">地区数据背景</h3>
@@ -284,10 +292,21 @@ const globalParamSummary = computed(() => {
           <circle
             cx="90"
             cy="90"
-            r="62"
+            :r="props.heroRing ? 69.5 : 62"
             fill="none"
-            stroke="#e2e8f0"
-            stroke-width="24"
+            stroke="rgba(148, 163, 184, 0.2)"
+            :stroke-width="props.heroRing ? 25 : 24"
+          />
+
+          <!-- 大圆环内圈柔光装饰环（Atlas / Felt 精致仪表质感） -->
+          <circle
+            v-if="props.heroRing"
+            cx="90"
+            cy="90"
+            r="51"
+            fill="rgba(255, 255, 255, 0.52)"
+            stroke="rgba(15, 23, 42, 0.06)"
+            stroke-width="1"
           />
 
           <!-- 单一功能占 100% 时用整圆环表达，避免 SVG 圆弧退化 -->
@@ -295,10 +314,10 @@ const globalParamSummary = computed(() => {
             v-if="singleFullSlice"
             cx="90"
             cy="90"
-            r="62"
+            :r="props.heroRing ? 69.5 : 62"
             fill="none"
             :stroke="singleFullSlice.color"
-            stroke-width="24"
+            :stroke-width="props.heroRing ? 25 : 24"
             class="pie-slice"
             :class="{ 'is-hovered': hoveredId === singleFullSlice.id }"
             @mouseenter="hoveredId = singleFullSlice.id"
@@ -311,8 +330,8 @@ const globalParamSummary = computed(() => {
             :key="slice.id"
             :d="slice.path"
             :fill="slice.color"
-            stroke="#ffffff"
-            stroke-width="1.5"
+            stroke="rgba(255, 255, 255, 0.85)"
+            :stroke-width="props.heroRing ? 1.2 : 1.5"
             class="pie-slice"
             :class="{
               'is-hovered': hoveredId === slice.id,
@@ -337,9 +356,12 @@ const globalParamSummary = computed(() => {
               {{ hoveredItem.label }}{{ hoveredItem.poiCount != null ? `·${hoveredItem.poiCount}` : '' }}
             </span>
             <strong class="center-value">{{ formatVehicles(hoveredItem.value) }}</strong>
-            <span class="center-unit">辆</span>
+            <span class="center-unit">{{ hoveredItem.sharePercent.toFixed(1) }}% · 辆</span>
           </template>
           <template v-else>
+            <span v-if="props.heroRing" class="center-kicker">
+              {{ isGridMode ? `${props.selectedGridId} 格内` : '全区车主' }}
+            </span>
             <strong class="center-value">{{ formatVehicles(totalVehicles) }}</strong>
             <span class="center-unit">辆</span>
           </template>
@@ -398,11 +420,62 @@ const globalParamSummary = computed(() => {
 .pie-section {
   position: relative;
   padding: 9px 12px;
-  border: 1px solid rgba(15, 23, 42, 0.07);
-  border-radius: 14px;
-  background: #ffffff;
-  box-shadow: 0 4px 18px -4px rgba(15, 23, 42, 0.07), 0 1px 3px rgba(15, 23, 42, 0.04);
+  border: 1px solid rgba(15, 23, 42, 0.075);
+  border-radius: 12px;
+  background: var(--felt-card, rgba(255, 255, 255, 0.54));
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
   flex-shrink: 0;
+}
+
+.pie-section.is-hero {
+  padding: 11px 12px 10px;
+}
+
+.pie-section.is-hero .section-head {
+  margin-bottom: 8px;
+}
+
+.pie-section.is-hero .pie-body {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+
+.pie-section.is-hero .pie-svg-wrap {
+  width: 168px;
+  height: 168px;
+}
+
+.pie-section.is-hero .pie-svg {
+  filter: drop-shadow(0 6px 16px rgba(15, 23, 42, 0.1));
+}
+
+.pie-section.is-hero .center-kicker {
+  font-size: 10px;
+  margin-bottom: 1px;
+}
+
+.pie-section.is-hero .center-value {
+  font-size: 22px;
+  letter-spacing: -0.02em;
+}
+
+.pie-section.is-hero .center-unit {
+  font-size: 10.5px;
+  margin-top: 1px;
+}
+
+.pie-section.is-hero .pie-legend-list {
+  gap: 3px;
+}
+
+.pie-section.is-hero .pie-legend-item {
+  padding: 2.5px 7px;
+}
+
+.pie-section.is-hero .bg-meta-bar {
+  margin-top: 8px;
+  background: rgba(255, 255, 255, 0.46);
+  border-color: rgba(15, 23, 42, 0.06);
 }
 
 .section-head {
@@ -727,6 +800,20 @@ const globalParamSummary = computed(() => {
   .pie-svg-wrap {
     width: 84px;
     height: 84px;
+  }
+
+  .pie-section.is-hero .pie-body {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  .pie-section.is-hero .pie-svg-wrap {
+    width: 146px;
+    height: 146px;
+  }
+
+  .pie-section.is-hero .center-value {
+    font-size: 19px;
   }
 
   .center-value {

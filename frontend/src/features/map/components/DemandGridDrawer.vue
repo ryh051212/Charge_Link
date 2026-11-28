@@ -2,14 +2,20 @@
 import { computed, onBeforeUnmount, ref } from 'vue'
 import {
   DAY_TYPE_LABELS,
-  getDistrictHourlyDemandCurve,
-  getGridHourlyDemandCurve,
   TIME_PERIOD_LABELS,
 } from '../models/gridDemand.js'
 
-// Atlas × Felt 风格「需求分析」右侧按需滑出网格详情抽屉（336px，以 Atlas 蓝 #2563eb 为主色）：
-// 1. 仅在选中六边形网格时于右侧滑出（不遮挡地图与右下角图例），集中呈现需求指数 Hero、核心 KPI、格内充电站清单、五类功能构成与格内 24h 需求微图；
-// 2. 与服务监控右侧 ServiceStationDrawer 保持完全一致的悬浮抽屉视觉语法与左边缘调宽能力。
+// Atlas × Felt 风格「需求分析」右侧按需滑出网格详情抽屉（336px，自适应内容高度）：
+// 1. 仅在选中六边形网格时于右侧滑出（不遮挡地图与右下角图例），集中呈现需求指数 Hero、核心 KPI、格内充电站清单与五类功能占比条；
+// 2. 与左侧 DemandLeftIsland 保持统一的 Atlas × Felt 冷色调色板与雾化玻璃层级，并支持左边缘调宽。
+
+const EDITORIAL_CATEGORY_COLORS = {
+  residential: '#2563eb',
+  work: '#6366f1',
+  commercial: '#0ea5e9',
+  public_service: '#14b8a6',
+  leisure: '#94a3b8',
+}
 
 const props = defineProps({
   selectedGrid: {
@@ -34,7 +40,7 @@ const props = defineProps({
   },
 })
 
-const emit = defineEmits(['close', 'focus-station', 'open-full-24h'])
+const emit = defineEmits(['close', 'focus-station'])
 
 // 左边缘调宽
 const customWidth = ref(null)
@@ -130,48 +136,41 @@ const ownersPerStationText = computed(() => {
   return '—'
 })
 
+const hoveredCatId = ref('')
+
+const totalPoiInBreakdown = computed(() => {
+  const rows = props.gridDetail?.categoryBreakdown || []
+  return rows.reduce((sum, row) => sum + (row.count || 0), 0)
+})
+
 const categoryBreakdown = computed(() => {
   const rows = props.gridDetail?.categoryBreakdown || []
-  const maxPoi = Math.max(1, ...rows.map(r => r.count || 0))
-  return rows.map(row => ({
-    ...row,
-    poiCount: row.count ?? 0,
-    barPct: (row.count || 0) > 0 ? Math.max(6, Math.round((row.count / maxPoi) * 100)) : 0,
-  }))
+  const total = totalPoiInBreakdown.value
+  return rows.map(row => {
+    const poiCount = row.count ?? 0
+    const poiSharePct = total > 0 ? (poiCount / total) * 100 : 0
+    return {
+      ...row,
+      editorialColor: EDITORIAL_CATEGORY_COLORS[row.id] || row.color || '#2563eb',
+      poiCount,
+      poiSharePct,
+    }
+  })
 })
+
+const activeCategorySegments = computed(() => (
+  categoryBreakdown.value.filter(cat => cat.poiCount > 0)
+))
+
+const hoveredCategory = computed(() => (
+  hoveredCatId.value
+    ? categoryBreakdown.value.find(cat => cat.id === hoveredCatId.value) || null
+    : null
+))
 
 const periodLabel = computed(() => (
   `${DAY_TYPE_LABELS[props.dayType] || '工作日'} · ${TIME_PERIOD_LABELS[props.timePeriod] || '上午'}`
 ))
-
-// 格内 24h 需求微图
-const SPARK_W = 296
-const SPARK_H = 52
-const SPARK_PAD = 6
-
-const sparkCurve = computed(() => (
-  props.gridDetail?.poisLoaded
-    ? getGridHourlyDemandCurve(props.gridDetail, props.dayType)
-    : getDistrictHourlyDemandCurve(props.dayType)
-))
-
-const sparkPath = computed(() => {
-  const hours = sparkCurve.value?.hours || []
-  const yMax = Math.max(0.01, sparkCurve.value?.yMaxHundreds || 1)
-  return hours
-    .map((h, idx) => {
-      const x = SPARK_PAD + (idx / 23) * (SPARK_W - SPARK_PAD * 2)
-      const y = SPARK_PAD + (1 - Math.min(1, Math.max(0, h.totalHundreds / yMax))) * (SPARK_H - SPARK_PAD * 2)
-      return `${idx === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${y.toFixed(1)}`
-    })
-    .join(' ')
-})
-
-const sparkAreaPath = computed(() => {
-  if (!sparkPath.value) return ''
-  const bottomY = SPARK_H - SPARK_PAD
-  return `${sparkPath.value} L ${(SPARK_W - SPARK_PAD).toFixed(1)} ${bottomY} L ${SPARK_PAD} ${bottomY} Z`
-})
 </script>
 
 <template>
@@ -350,7 +349,7 @@ const sparkAreaPath = computed(() => {
         </ul>
       </section>
 
-      <!-- 4. 五类功能区分布 -->
+      <!-- 4. 五类功能构成：100% 胶囊分段占比条 + 交互式标签矩阵 -->
       <section v-if="categoryBreakdown.length > 0" class="drawer-section">
         <div class="section-head">
           <h3 class="section-title">
@@ -360,46 +359,60 @@ const sparkAreaPath = computed(() => {
             </svg>
             <span>五类功能构成</span>
           </h3>
-          <span class="section-meta">POI 数量</span>
+          <span class="section-meta">
+            <template v-if="hoveredCategory">
+              {{ hoveredCategory.label }} · {{ hoveredCategory.poiCount }} 处（{{ hoveredCategory.poiSharePct.toFixed(0) }}%）
+            </template>
+            <template v-else>
+              {{ totalPoiInBreakdown > 0 ? `共 ${totalPoiInBreakdown} 处 POI` : '暂无 POI' }}
+            </template>
+          </span>
         </div>
 
-        <div class="cat-bars">
-          <div v-for="cat in categoryBreakdown" :key="cat.id" class="cat-row">
-            <span class="cat-label">
-              <i class="cat-dot" :style="{ backgroundColor: cat.color }"></i>
-              <span>{{ cat.label }}</span>
-            </span>
-            <div class="cat-track">
-              <span class="cat-fill" :style="{ width: `${cat.barPct}%`, backgroundColor: cat.color }"></span>
-            </div>
-            <strong class="cat-count">{{ cat.poiCount }}</strong>
-          </div>
+        <div
+          v-if="activeCategorySegments.length > 0"
+          class="mix-stack-bar"
+          role="img"
+          :aria-label="`格内五类功能占比条，共 ${totalPoiInBreakdown} 处 POI`"
+        >
+          <span
+            v-for="seg in activeCategorySegments"
+            :key="seg.id"
+            class="mix-stack-seg"
+            :class="{
+              'is-hovered': hoveredCatId === seg.id,
+              'is-dimmed': hoveredCatId && hoveredCatId !== seg.id,
+            }"
+            :style="{
+              flexGrow: seg.poiCount,
+              backgroundColor: seg.editorialColor,
+            }"
+            :title="`${seg.label}：${seg.poiCount} 处（${seg.poiSharePct.toFixed(1)}%）`"
+            @mouseenter="hoveredCatId = seg.id"
+            @mouseleave="hoveredCatId = ''"
+          ></span>
         </div>
-      </section>
+        <div v-else class="mix-stack-empty" aria-hidden="true"></div>
 
-      <!-- 5. 格内 24h 需求微图 -->
-      <section class="drawer-section">
-        <div class="section-head">
-          <h3 class="section-title">
-            <svg class="sec-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-              <path d="M1.8 9.8 4.8 6.4 7.4 8.2 12.2 3.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-            <span>24h 需求走势</span>
-          </h3>
-          <button
-            type="button"
-            class="expand-24h-link"
-            @click="emit('open-full-24h')"
+        <div class="mix-chip-grid" role="list" aria-label="五类功能构成明细">
+          <div
+            v-for="cat in categoryBreakdown"
+            :key="cat.id"
+            role="listitem"
+            class="mix-chip"
+            :class="{
+              'is-hovered': hoveredCatId === cat.id,
+              'is-dimmed': hoveredCatId && hoveredCatId !== cat.id,
+              'is-zero': cat.poiCount === 0,
+            }"
+            @mouseenter="hoveredCatId = cat.id"
+            @mouseleave="hoveredCatId = ''"
           >
-            展开完整分析 ↗
-          </button>
-        </div>
-
-        <div class="spark-card">
-          <svg class="spark-svg" :viewBox="`0 0 ${SPARK_W} ${SPARK_H}`" role="img" aria-label="格内 24 小时需求走势微图">
-            <path v-if="sparkAreaPath" :d="sparkAreaPath" fill="rgba(37, 99, 235, 0.1)" />
-            <path v-if="sparkPath" :d="sparkPath" fill="none" stroke="#2563eb" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
+            <span class="mix-chip-swatch" :style="{ backgroundColor: cat.editorialColor }"></span>
+            <span class="mix-chip-name">{{ cat.label }}</span>
+            <strong class="mix-chip-val">{{ cat.poiCount }}</strong>
+            <span v-if="cat.poiCount > 0" class="mix-chip-pct">{{ Math.round(cat.poiSharePct) }}%</span>
+          </div>
         </div>
       </section>
     </div>
@@ -409,18 +422,20 @@ const sparkAreaPath = computed(() => {
 <style scoped>
 .grid-drawer {
   position: absolute;
-  top: 14px;
+  top: var(--nav-float-offset, 72px);
   right: 58px;
-  max-height: calc(100% - 196px);
+  height: auto;
+  max-height: calc(100% - 226px);
   width: 336px;
   z-index: 21;
   display: flex;
   flex-direction: column;
   border-radius: 14px;
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  background: rgba(255, 255, 255, 0.96);
-  backdrop-filter: blur(14px);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 12px 32px rgba(15, 23, 42, 0.11);
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
+  background: var(--felt-surface, rgba(252, 253, 255, 0.72));
+  backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  box-shadow: var(--felt-shadow);
   overflow: hidden;
 }
 
@@ -445,8 +460,8 @@ const sparkAreaPath = computed(() => {
 
 .drawer-head {
   padding: 12px 13px 10px 15px;
-  border-bottom: 1px solid rgba(15, 23, 42, 0.07);
-  background: #ffffff;
+  border-bottom: 1px solid var(--felt-border-subtle, rgba(15, 23, 42, 0.06));
+  background: transparent;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -490,7 +505,7 @@ const sparkAreaPath = computed(() => {
 .dom-badge {
   padding: 2px 7px;
   border-radius: 5px;
-  background: #f8fafc;
+  background: var(--felt-card, rgba(255, 255, 255, 0.54));
   border: 1px solid rgba(15, 23, 42, 0.07);
   font-size: 10px;
   font-weight: 600;
@@ -519,16 +534,16 @@ const sparkAreaPath = computed(() => {
 }
 
 .drawer-close-btn:hover {
-  background: #f1f5f9;
+  background: rgba(15, 23, 42, 0.06);
   color: #111827;
 }
 
 .drawer-scroll {
-  flex: 1;
+  flex: 0 1 auto;
   min-height: 0;
   overflow-y: auto;
   scrollbar-width: thin;
-  padding: 11px 14px 12px;
+  padding: 11px 14px 13px;
   display: flex;
   flex-direction: column;
   gap: 11px;
@@ -537,8 +552,8 @@ const sparkAreaPath = computed(() => {
 .demand-hero {
   padding: 9px 11px;
   border-radius: 10px;
-  border: 1px solid rgba(37, 99, 235, 0.2);
-  background: #eff6ff;
+  border: 1px solid rgba(37, 99, 235, 0.18);
+  background: rgba(239, 246, 255, 0.7);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -709,6 +724,9 @@ const sparkAreaPath = computed(() => {
   list-style: none;
   margin: 0;
   padding: 0;
+  max-height: 226px;
+  overflow-y: auto;
+  scrollbar-width: thin;
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -722,7 +740,7 @@ const sparkAreaPath = computed(() => {
   padding: 6px 8px;
   border-radius: 8px;
   border: 1px solid rgba(15, 23, 42, 0.07);
-  background: #f8fafc;
+  background: var(--felt-card, rgba(255, 255, 255, 0.54));
 }
 
 .st-info {
@@ -753,7 +771,7 @@ const sparkAreaPath = computed(() => {
   flex-shrink: 0;
   border-radius: 6px;
   border: 1px solid rgba(37, 99, 235, 0.22);
-  background: #eff6ff;
+  background: rgba(239, 246, 255, 0.85);
   color: #2563eb;
   display: inline-flex;
   align-items: center;
@@ -770,79 +788,99 @@ const sparkAreaPath = computed(() => {
   height: 13px;
 }
 
-.cat-bars {
+/* 五类功能构成：100% 胶囊分段占比条 + 交互式轻量标签矩阵 */
+.mix-stack-bar {
   display: flex;
-  flex-direction: column;
+  align-items: stretch;
+  gap: 2.5px;
+  height: 10px;
+  padding: 1.5px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.055);
+}
+
+.mix-stack-seg {
+  flex: 1 1 0;
+  min-width: 7px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: transform 0.16s ease, opacity 0.16s ease, filter 0.16s ease;
+}
+
+.mix-stack-seg.is-hovered {
+  transform: scaleY(1.22);
+  filter: saturate(1.12);
+}
+
+.mix-stack-seg.is-dimmed {
+  opacity: 0.3;
+}
+
+.mix-stack-empty {
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.06);
+}
+
+.mix-chip-grid {
+  display: flex;
+  flex-wrap: wrap;
   gap: 5px;
 }
 
-.cat-row {
-  display: grid;
-  grid-template-columns: 74px minmax(0, 1fr) 26px;
-  align-items: center;
-  gap: 7px;
-  font-size: 10px;
-}
-
-.cat-label {
+.mix-chip {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  color: var(--text-secondary, #4b5565);
-  white-space: nowrap;
+  padding: 3.5px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.075);
+  background: var(--felt-card, rgba(255, 255, 255, 0.56));
+  font-size: 10.5px;
+  line-height: 1.2;
+  color: #334155;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease, transform 0.14s ease;
 }
 
-.cat-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
+.mix-chip.is-hovered,
+.mix-chip:hover {
+  background: rgba(255, 255, 255, 0.92);
+  border-color: rgba(37, 99, 235, 0.32);
+  transform: translateY(-0.5px);
+}
+
+.mix-chip.is-dimmed {
+  opacity: 0.42;
+}
+
+.mix-chip.is-zero {
+  opacity: 0.52;
+  background: rgba(255, 255, 255, 0.32);
+}
+
+.mix-chip-swatch {
+  width: 7px;
+  height: 7px;
+  border-radius: 2.5px;
   flex-shrink: 0;
 }
 
-.cat-track {
-  height: 5px;
-  border-radius: 999px;
-  background: #e2e8f0;
-  overflow: hidden;
+.mix-chip-name {
+  font-weight: 500;
+  color: #334155;
 }
 
-.cat-fill {
-  display: block;
-  height: 100%;
-  border-radius: 999px;
-}
-
-.cat-count {
-  text-align: right;
-  font-size: 10px;
-  color: var(--text-primary, #111827);
+.mix-chip-val {
+  font-weight: 700;
+  color: #0f172a;
   font-variant-numeric: tabular-nums;
 }
 
-.expand-24h-link {
-  border: none;
-  background: transparent;
-  padding: 0;
-  font-size: 10px;
+.mix-chip-pct {
+  font-size: 9.8px;
   font-weight: 600;
-  color: #2563eb;
-  cursor: pointer;
-}
-
-.expand-24h-link:hover {
-  text-decoration: underline;
-}
-
-.spark-card {
-  padding: 6px 8px;
-  border-radius: 9px;
-  border: 1px solid rgba(15, 23, 42, 0.07);
-  background: #f8fafc;
-}
-
-.spark-svg {
-  width: 100%;
-  height: 52px;
-  display: block;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
 }
 </style>

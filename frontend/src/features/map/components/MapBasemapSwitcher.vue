@@ -343,7 +343,7 @@ onBeforeUnmount(() => {
   background: rgba(37, 99, 235, 0.9);
 }
 
-/* 向左展开的高德风格抽屉面板 */
+/* 向左展开的 Felt 雾化玻璃底图抽屉面板 */
 .switcher-drawer {
   position: absolute;
   right: calc(100% + 10px);
@@ -351,11 +351,12 @@ onBeforeUnmount(() => {
   z-index: 25;
   width: 344px;
   padding: 10px 12px 9px;
-  border: 1px solid rgba(203, 213, 225, 0.95);
-  border-radius: 12px;
-  background: rgba(255, 255, 255, 0.98);
-  box-shadow: 0 12px 28px -6px rgba(15, 23, 42, 0.2), 0 2px 6px rgba(15, 23, 42, 0.08);
-  backdrop-filter: blur(8px);
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
+  border-radius: 13px;
+  background: var(--felt-surface-strong, rgba(255, 255, 255, 0.78));
+  box-shadow: var(--felt-shadow);
+  backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
 }
 
 .drawer-head {

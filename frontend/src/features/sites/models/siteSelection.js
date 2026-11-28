@@ -1,0 +1,1431 @@
+// 新增选址分析纯函数模型（L2 约束核查 + L3 最大覆盖贪心 + L4 固定 10 分钟并集去重对比）：
+// 零 Vue / DOM 依赖，可独立进行小样例手算核对与单元测试。
+
+export const FIXED_SITE_TRAVEL_LIMIT_MIN = 10
+export const DISTRICT_ALL_ZONE_ID = 'district_all'
+
+export const SITE_MAP_MODES = [
+  { key: 'demand_gap', label: '供需缺口' },
+  { key: 'blank_spots', label: '可建空间' },
+  { key: 'coverage_gain', label: '覆盖收益' },
+]
+
+export const SITE_GAP_TIER_META = {
+  critical_blank: {
+    key: 'critical_blank',
+    label: '优先空白缺口',
+    shortLabel: '优先空白',
+    desc: '10 分钟盲区或高需 0 站薄弱区',
+    fill: '#f97316',
+    stroke: '#c2410c',
+  },
+  underserved: {
+    key: 'underserved',
+    label: '高需弱覆盖',
+    shortLabel: '弱覆盖',
+    desc: '需求偏高且站内无站或车程偏长',
+    fill: '#f59e0b',
+    stroke: '#b45309',
+  },
+  low_demand_blank: {
+    key: 'low_demand_blank',
+    label: '低需远郊盲区',
+    shortLabel: '远郊盲区',
+    desc: '超出 10 分钟但当前需求偏低',
+    fill: '#cbd5e1',
+    stroke: '#94a3b8',
+  },
+  served: {
+    key: 'served',
+    label: '服务已覆盖',
+    shortLabel: '已覆盖',
+    desc: '10 分钟内可达且供需基本平衡',
+    fill: '#e2e8f0',
+    stroke: '#cbd5e1',
+  },
+}
+
+export const STATION_TIER_OPTIONS = [
+  {
+    key: 'micro',
+    label: '微型便民站',
+    badge: '社区补盲',
+    defaultGunCount: 4,
+    defaultGunPowerKw: 60,
+    minAreaM2: 150,
+    desc: '4 枪 · 60 kW 直流快充，适合支路与小型停车场',
+  },
+  {
+    key: 'standard',
+    label: '标准中型站',
+    badge: '片区主力',
+    defaultGunCount: 10,
+    defaultGunPowerKw: 120,
+    minAreaM2: 380,
+    desc: '10 枪 · 120 kW 双枪快充，适合主次干道与公共停车场',
+  },
+  {
+    key: 'hub',
+    label: '大型枢纽超充站',
+    badge: '商圈超充',
+    defaultGunCount: 20,
+    defaultGunPowerKw: 240,
+    minAreaM2: 800,
+    desc: '20 枪 · 240 kW 超充矩阵，适合商圈枢纽与高需片区',
+  },
+]
+
+export const STATION_POWER_OPTIONS = [60, 120, 180, 240]
+export const SITE_SEARCH_RADIUS_OPTIONS = [600, 1000, 1500, 2000]
+export const DEFAULT_SITE_SEARCH_RADIUS_M = 1000
+export const SITE_ROAD_CORRIDOR_OPTIONS = [70, 95, 140, 180]
+export const DEFAULT_SITE_ROAD_CORRIDOR_M = 95
+export const SITE_STATION_CLEARANCE_OPTIONS = [150, 200, 300, 400]
+export const DEFAULT_SITE_STATION_CLEARANCE_M = 200
+export const SITE_LAND_PRICE_CAP_OPTIONS = [
+  { value: null, label: '不限' },
+  { value: 1800, label: '≤1800' },
+  { value: 2200, label: '≤2200' },
+  { value: 2600, label: '≤2600' },
+  { value: 3000, label: '≤3000' },
+]
+
+// 国家及行业电动汽车充电站建设硬性规范摘要（供新增选址「?」规范弹窗查阅）
+export const NATIONAL_SITE_MANDATORY_RULES = [
+  {
+    code: 'GB/T 50966-2024',
+    title: '消防安全与安全退距红线',
+    tag: '一票否决',
+    tone: 'danger',
+    points: [
+      '严禁贴临甲/乙类火灾危险性厂房、加油加气站及危化品储罐，需严格满足规范防火间距。',
+      '充电区周边须保留完整消防车通道与安全疏散出口，不得占用建筑防火间距及消防登高面。',
+      '场内须配置相应等级灭火器材与急停断电装置，电池热失控风险区与主体建筑保持安全退距（≥8–16m）。',
+    ],
+  },
+  {
+    code: '遥感基底 + GB/T 50966',
+    title: '建筑、水体与居住区用地底线',
+    tag: '空间刚性',
+    tone: 'primary',
+    points: [
+      '基于遥感影像与三维建筑底图，自动剔除既有建筑物本体、河湖水体、铁路/军事/墓园红线及加油加气站 50m 安全范围。',
+      '居住区内部严禁建设标准中型站与大型枢纽超充站（系统已按站型自动避让居住区地块与小区核心）；仅微型便民站允许在社区边缘配建。',
+      '单枪标准车位与回转通道须满足最小净面积：微型站 ≥150㎡、标准中型站 ≥380㎡、大型超充站 ≥800㎡。',
+    ],
+  },
+  {
+    code: 'CJJ 37 / 交通接入',
+    title: '道路开口与交通微循环约束',
+    tag: '交通准入',
+    tone: 'amber',
+    points: [
+      '严禁在高速公路、城市快速路主线直接开口接入，应优先利用城市次干路、支路或公共停车场内部通道。',
+      '主干道旁建站须实行“右进右出”并预留 ≥15–25m 进站蓄车缓冲段，避免排队溢出引发主路拥堵。',
+      '建议避开高峰严重拥堵瓶颈路段（TTI > 1.9），提升车主实际 10 分钟可达性。',
+    ],
+  },
+  {
+    code: 'GB 50052 / 配电标准',
+    title: '供配电容量、电能质量与防重复建设',
+    tag: '电网与集约',
+    tone: 'emerald',
+    points: [
+      '按总装机功率 × 同时系数（0.60）÷ 功率因数（≥0.90）核算所需配变容量（kVA），大功率超充须核验 10kV 线路余量。',
+      '控制充电桩谐波畸变率并落实防雷接地保护，避免对邻近居民台区造成过载冲击。',
+      '结合既有公开站避让半径（默认 200m）防止局部低效重复建设，优先向高需低供空白片区倾斜。',
+    ],
+  },
+]
+
+// 缓冲区可建区展示形态：默认规划底图（仿 Atlas 清爽底图），支持按需切卫星与 3D 地形
+export const SITE_CONTOUR_VIEW_MODES = [
+  { key: 'vector', label: '规划底图' },
+  { key: 'satellite', label: '实景卫星' },
+  { key: 'terrain3d', label: '3D 地形' },
+]
+
+export const CANDIDATE_FILTER_OPTIONS = [
+  { key: 'all_buildable', label: '全部可建' },
+  { key: 'high_demand_low_supply', label: '高需求低供给' },
+  { key: 'high_value_land', label: '地价高性价比' },
+  { key: 'meets_construction', label: '满足建设' },
+]
+
+const STANDARD_TRANSFORMER_KVA = [100, 160, 200, 250, 315, 400, 500, 630, 800, 1000, 1250, 1600, 2000, 2500, 3150, 4000]
+const ZONE_BASE_LAND_PRICE_PER_M2 = {
+  zone_center: 3450,
+  zone_east: 2950,
+  zone_south: 2250,
+  zone_north: 1950,
+  zone_west: 1580,
+}
+const WEIDU_CORE_LNG = 113.822
+const WEIDU_CORE_LAT = 34.034
+
+// 选定站点后，基于真实高德 POI 查询周边地上公共停车场与地下车库/地下室载体（仅作选后查勘参考，不作前置过滤约束）
+export function findNearbyParkingCarriers(coordsWgs84, rawPoisGeojson, radiusM = 450) {
+  const empty = {
+    searchRadiusM: radiusM,
+    surfaceParkings: [],
+    undergroundParkings: [],
+    surfaceCount: 0,
+    undergroundCount: 0,
+    osmParkingCount: 0,
+  }
+  if (!Array.isArray(coordsWgs84) || coordsWgs84.length < 2) return empty
+  const features = rawPoisGeojson?.features || []
+  if (features.length === 0) return empty
+
+  const [lng0, lat0] = coordsWgs84
+  const cosLat = Math.cos((lat0 * Math.PI) / 180)
+  const surface = []
+  const underground = []
+
+  for (const feat of features) {
+    const props = feat?.properties || {}
+    const coords = feat?.geometry?.coordinates
+    if (!Array.isArray(coords) || coords.length < 2) continue
+    const rawCat = String(props.raw_category || '')
+    const name = String(props.name || '')
+    if (!rawCat.includes('停车场') && !name.includes('停车场') && !name.includes('地下车库')) continue
+
+    const dx = (coords[0] - lng0) * 111320 * cosLat
+    const dy = (coords[1] - lat0) * 111320
+    const distM = Math.round(Math.hypot(dx, dy))
+    if (distM > radiusM) continue
+
+    const isUnderground = name.includes('地下') || rawCat.includes('地下')
+    const item = {
+      id: String(props.id || props.source_id || `${name}_${distM}`),
+      name: name || (isUnderground ? '地下停车场' : '公共停车场'),
+      address: String(props.address || ''),
+      distM,
+      kind: isUnderground ? 'underground' : 'surface',
+      coordinates: coords,
+    }
+    if (isUnderground) underground.push(item)
+    else surface.push(item)
+  }
+
+  surface.sort((a, b) => a.distM - b.distM)
+  underground.sort((a, b) => a.distM - b.distM)
+
+  return {
+    searchRadiusM: radiusM,
+    surfaceParkings: surface.slice(0, 4),
+    undergroundParkings: underground.slice(0, 4),
+    surfaceCount: surface.length,
+    undergroundCount: underground.length,
+    osmParkingCount: 0,
+  }
+}
+
+// 根据站点等级、充电枪数与单枪额定功率计算装机规模、S04 口径配变参考容量、建议场地面积与设备参考投入
+export function computeStationConfigMetrics(raw = {}) {
+  const preset = STATION_TIER_OPTIONS.find(t => t.key === raw?.tier) || STATION_TIER_OPTIONS[1]
+  const gunCount = Math.max(2, Math.min(32, Math.round(Number(raw?.gunCount) || preset.defaultGunCount)))
+  const rawPower = Number(raw?.gunPowerKw) || preset.defaultGunPowerKw
+  const gunPowerKw = STATION_POWER_OPTIONS.reduce((best, cur) => (
+    Math.abs(cur - rawPower) < Math.abs(best - rawPower) ? cur : best
+  ), preset.defaultGunPowerKw)
+
+  const totalPowerKw = gunCount * gunPowerKw
+  const rawKva = (totalPowerKw * 0.6) / 0.9
+  const transformerKva = STANDARD_TRANSFORMER_KVA.find(v => v >= rawKva) || Math.ceil(rawKva / 500) * 500
+  const requiredAreaM2 = Math.max(preset.minAreaM2, Math.round(gunCount * 32 + 40))
+  const unitGunCostWan = gunPowerKw <= 60 ? 4.2 : (gunPowerKw <= 120 ? 7.2 : (gunPowerKw <= 180 ? 9.8 : 12.8))
+  const equipmentCostWan = roundTo(gunCount * unitGunCostWan + transformerKva * 0.032, 1)
+
+  return {
+    tier: preset.key,
+    tierLabel: preset.label,
+    gunCount,
+    gunPowerKw,
+    totalPowerKw,
+    transformerKva,
+    requiredAreaM2,
+    equipmentCostWan,
+  }
+}
+
+function approxKmToWeiduCore(coords) {
+  if (!Array.isArray(coords) || coords.length < 2) return 3
+  const dx = (coords[0] - WEIDU_CORE_LNG) * 92.2
+  const dy = (coords[1] - WEIDU_CORE_LAT) * 111.2
+  return Math.hypot(dx, dy)
+}
+
+// 统一估算任意候选场地的透明情景参考地价（元/㎡）与地价性价比标签（若已有后端轮廓估值则直接沿用）
+export function estimateCandidateLandEconomics(candidate, gridDetail = null) {
+  if (typeof candidate?.estimatedLandPricePerM2 === 'number' && Number.isFinite(candidate.estimatedLandPricePerM2)) {
+    return {
+      estimatedLandPricePerM2: candidate.estimatedLandPricePerM2,
+      landPriceTier: candidate.landPriceTier || (candidate.estimatedLandPricePerM2 <= 2000 ? '偏低' : (candidate.estimatedLandPricePerM2 <= 2750 ? '适中' : '偏高')),
+      costPerformanceLabel: candidate.costPerformanceLabel || (candidate.estimatedLandPricePerM2 <= 2350 ? '地价高性价比' : '性价比适中'),
+      landUseContext: candidate.landUseContext || gridDetail?.dominantZone || '综合用地',
+    }
+  }
+  const basePrice = ZONE_BASE_LAND_PRICE_PER_M2[candidate?.zoneId] ?? 2150
+  const distKm = approxKmToWeiduCore(candidate?.coordinates)
+  const distFactor = Math.max(0.86, Math.min(1.12, 1.12 - distKm * 0.045))
+  const roadDist = typeof candidate?.snapDistM === 'number' ? candidate.snapDistM : 85
+  const roadFactor = roadDist <= 65 ? 1.04 : (roadDist <= 140 ? 1.0 : 0.94)
+  const hasParking = candidate?.sourceType === 'amap_parking_poi' || Boolean(candidate?.nearbyParking)
+  const parkingFactor = hasParking ? 0.86 : 1.0
+  const landUseContext = gridDetail?.dominantZone || (hasParking ? '公共停车设施' : '综合用地')
+  const useFactor = String(landUseContext).includes('商') ? 1.08 : (String(landUseContext).includes('郊') ? 0.9 : 1.0)
+
+  const estimatedLandPricePerM2 = Math.round((basePrice * distFactor * roadFactor * parkingFactor * useFactor) / 50) * 50
+  const landPriceTier = estimatedLandPricePerM2 <= 2000
+    ? '偏低'
+    : (estimatedLandPricePerM2 <= 2750 ? '适中' : '偏高')
+  const costPerformanceLabel = (estimatedLandPricePerM2 <= 2150 || (hasParking && estimatedLandPricePerM2 <= 2650))
+    ? '地价高性价比'
+    : (estimatedLandPricePerM2 >= 3100 && !hasParking ? '地价偏高' : '性价比适中')
+
+  return {
+    estimatedLandPricePerM2,
+    landPriceTier,
+    costPerformanceLabel,
+    landUseContext,
+  }
+}
+
+// 综合需求分析快照、现状充电站供给、情景参考地价与可建性核验，为「候选场地核验」提供多维识别标签与筛选能力
+export function enrichCandidatesWithPlanningSignals({
+  candidates = [],
+  demandSnapshot = null,
+  gridBaselines = {},
+  checklistByCandidateId = {},
+  zoneGridIds = [],
+}) {
+  const detailsMap = demandSnapshot?.detailsByGridId instanceof Map
+    ? demandSnapshot.detailsByGridId
+    : null
+
+  // 计算当前分析范围的需求指数中位数，作为「高需求」客观判定门槛
+  const zoneDemands = []
+  for (const gid of zoneGridIds) {
+    const detail = detailsMap?.get(gid)
+    const val = detail?.estimatedChargingVehicles ?? detail?.demandIndex
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      zoneDemands.push(val)
+    }
+  }
+  zoneDemands.sort((a, b) => a - b)
+  const medianDemand = zoneDemands.length > 0
+    ? zoneDemands[Math.floor(zoneDemands.length * 0.5)]
+    : 12
+
+  return candidates.map(cand => {
+    const verification = evaluateCandidateVerification(cand, checklistByCandidateId[cand.id])
+    const gridDetail = cand.gridId && detailsMap ? detailsMap.get(cand.gridId) : null
+    const gridBase = cand.gridId ? gridBaselines[cand.gridId] : null
+
+    const rawDemand = gridDetail?.estimatedChargingVehicles ?? gridDetail?.demandIndex
+    const demandIndex = typeof rawDemand === 'number' && Number.isFinite(rawDemand) ? roundTo(rawDemand, 1) : null
+    const existingStationCount = Array.isArray(gridDetail?.stations) ? gridDetail.stations.length : null
+    const baselineMinutes = typeof gridBase?.baselineMinutes === 'number' ? gridBase.baselineMinutes : null
+
+    const economics = estimateCandidateLandEconomics(cand, gridDetail)
+    const meetsConstruction = verification.eligible && cand.feasible !== false
+
+    // 高需求但充电供给偏低：网格估算需求处于片区中高位，且格内既有站 <= 1 座（或现状未 10 分钟覆盖/到站车程偏长）
+    const isHighDemandLowSupply = Boolean(
+      meetsConstruction
+      && (
+        (demandIndex !== null && demandIndex >= Math.max(8, medianDemand * 0.85) && (existingStationCount === null || existingStationCount <= 1))
+        || (gridBase && !gridBase.baselineCovered && (demandIndex === null || demandIndex > 0))
+        || (baselineMinutes !== null && baselineMinutes >= 6.5 && (existingStationCount === null || existingStationCount <= 1))
+      ),
+    )
+
+    const isHighValueLandPrice = Boolean(
+      meetsConstruction
+      && (economics.costPerformanceLabel === '地价高性价比' || economics.estimatedLandPricePerM2 <= 2250),
+    )
+
+    const planningTags = []
+    if (isHighDemandLowSupply) {
+      planningTags.push({ key: 'high_demand_low_supply', label: '高需求·低供给', tone: 'blue' })
+    }
+    if (isHighValueLandPrice) {
+      planningTags.push({ key: 'high_value_land', label: '地价高性价比', tone: 'emerald' })
+    }
+    if (meetsConstruction) {
+      planningTags.push({ key: 'meets_construction', label: '满足建设', tone: 'teal' })
+    } else {
+      planningTags.push({ key: 'infeasible', label: '暂不满足', tone: 'red' })
+    }
+
+    return {
+      ...cand,
+      verification,
+      demandIndex,
+      existingStationCount,
+      baselineMinutes,
+      ...economics,
+      meetsConstruction,
+      isHighDemandLowSupply,
+      isHighValueLandPrice,
+      planningTags,
+    }
+  })
+}
+
+export const CHECKLIST_DIMENSIONS = [
+  { key: 'parking', label: '停车条件', description: '车位与充电位布置', defaultPendingLabel: '待踏勘' },
+  { key: 'land', label: '产权与用地', description: '使用权与建设许可', defaultPendingLabel: '待核验' },
+  { key: 'roadAccess', label: '道路接入', description: '入口位置与车辆进出', defaultPendingLabel: '待核验' },
+  { key: 'power', label: '配电条件', description: '容量与接入位置', defaultPendingLabel: '待核验' },
+]
+
+export const CHECKLIST_STATUS_CYCLE = ['pending', 'passed', 'blocked']
+
+export const CHECKLIST_STATUS_META = {
+  pending: { key: 'pending', label: '待核验', tone: 'amber' },
+  passed: { key: 'passed', label: '已满足', tone: 'teal' },
+  blocked: { key: 'blocked', label: '受限', tone: 'red' },
+}
+
+export const SITE_HEX_COLORS = {
+  existing_covered: {
+    fill: '#a7d7c5',
+    fillOpacity: 0.72,
+    stroke: '#46826d',
+    strokeWidth: 1.4,
+    labelColor: '#134e4a',
+  },
+  newly_covered: {
+    fill: '#7ea8f8',
+    fillOpacity: 0.78,
+    stroke: '#2563eb',
+    strokeWidth: 1.8,
+    labelColor: '#1e3a8a',
+  },
+  uncovered: {
+    fill: '#edd59f',
+    fillOpacity: 0.74,
+    stroke: '#b07d2b',
+    strokeWidth: 1.5,
+    labelColor: '#713f12',
+  },
+  dimmed_covered: {
+    fill: '#e2e8f0',
+    fillOpacity: 0.34,
+    stroke: '#94a3b8',
+    strokeWidth: 0.9,
+    labelColor: '#64748b',
+  },
+  gap_highlight: {
+    fill: '#f5c26b',
+    fillOpacity: 0.82,
+    stroke: '#b45309',
+    strokeWidth: 1.8,
+    labelColor: '#78350f',
+  },
+  candidate_context: {
+    fill: '#cbd5e1',
+    fillOpacity: 0.28,
+    stroke: '#64748b',
+    strokeWidth: 1.0,
+    labelColor: '#334155',
+  },
+  // 非当前分析片区的暗淡样式（按要求保持可见不可隐藏，低饱和冷雾灰）
+  inactive_zone: {
+    fill: '#cbd5e1',
+    fillOpacity: 0.24,
+    stroke: '#94a3b8',
+    strokeWidth: 0.85,
+    labelColor: '#64748b',
+  },
+}
+
+function roundTo(value, digits = 1) {
+  if (!Number.isFinite(value)) return 0
+  const factor = 10 ** digits
+  return Math.round(value * factor) / factor
+}
+
+// 将模块一需求快照（detailsByGridId Map 或 byGridId 字典）映射到目标网格 ID；
+// 未知网格返回 null（不伪造需求），已知零需求保持 0。
+export function buildGridDemandValueMap(gridIds = [], demandSnapshot = null) {
+  const detailsMap = demandSnapshot?.detailsByGridId instanceof Map
+    ? demandSnapshot.detailsByGridId
+    : null
+  const byGridId = demandSnapshot?.byGridId || null
+  const result = {}
+  for (const gid of gridIds) {
+    const entry = detailsMap ? detailsMap.get(gid) : byGridId?.[gid]
+    if (!entry) {
+      result[gid] = null
+      continue
+    }
+    const raw = entry.estimatedChargingVehicles ?? entry.demandIndex
+    result[gid] = typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, raw) : null
+  }
+  return result
+}
+
+// L2 约束核查：将候选场地的实时可建性硬约束 + 4 项现场踏勘维度归结为「不可建设 / 暂排除 / 已核验 / 待踏勘」
+export function evaluateCandidateVerification(candidate, checklistOverride = null) {
+  const base = candidate?.defaultChecklist || {}
+  const merged = {}
+  for (const dim of CHECKLIST_DIMENSIONS) {
+    const val = checklistOverride?.[dim.key] ?? base[dim.key] ?? 'pending'
+    merged[dim.key] = CHECKLIST_STATUS_META[val] ? val : 'pending'
+  }
+
+  const statuses = Object.values(merged)
+  const blockedDims = CHECKLIST_DIMENSIONS.filter(dim => merged[dim.key] === 'blocked')
+  const passedCount = statuses.filter(s => s === 'passed').length
+  const pendingCount = statuses.filter(s => s === 'pending').length
+
+  // 若地图选点实时可建性判别已触发硬约束阻断（区外 / 距既有站 < 150 m / 无普通道路接入），直接判为不可建设
+  if (candidate?.feasible === false) {
+    const reasons = Array.isArray(candidate.blockReasons) && candidate.blockReasons.length > 0
+      ? candidate.blockReasons.join('；')
+      : '未通过空间与道路接入硬约束'
+    return {
+      checklist: merged,
+      eligibility: 'infeasible',
+      eligible: false,
+      badgeLabel: '不可建设',
+      badgeTone: 'red',
+      summaryLabel: reasons,
+      passedCount,
+      pendingCount,
+      blockedCount: Math.max(1, blockedDims.length),
+    }
+  }
+
+  if (blockedDims.length > 0) {
+    return {
+      checklist: merged,
+      eligibility: 'excluded',
+      eligible: false,
+      badgeLabel: '暂排除',
+      badgeTone: 'red',
+      summaryLabel: `${blockedDims.map(d => d.label).join('、')}受限`,
+      passedCount,
+      pendingCount,
+      blockedCount: blockedDims.length,
+    }
+  }
+
+  if (passedCount === CHECKLIST_DIMENSIONS.length) {
+    return {
+      checklist: merged,
+      eligibility: 'verified',
+      eligible: true,
+      badgeLabel: '已核验',
+      badgeTone: 'teal',
+      summaryLabel: '4 项现场条件已核验',
+      passedCount,
+      pendingCount: 0,
+      blockedCount: 0,
+    }
+  }
+
+  if (candidate?.sourceType === 'custom_map_pick') {
+    return {
+      checklist: merged,
+      eligibility: 'pending',
+      eligible: true,
+      badgeLabel: '可建·待踏勘',
+      badgeTone: 'teal',
+      summaryLabel: passedCount > 0 ? `已通过空间判别，核验 ${passedCount}/4 项` : '通过空间与路网判别，待现场踏勘',
+      passedCount,
+      pendingCount,
+      blockedCount: 0,
+    }
+  }
+
+  const isDemo = candidate?.sourceType === 'road_node_demo'
+  return {
+    checklist: merged,
+    eligibility: 'pending',
+    eligible: true,
+    badgeLabel: isDemo ? '教学待勘' : '待踏勘',
+    badgeTone: 'amber',
+    summaryLabel: passedCount > 0 ? `已核验 ${passedCount}/4 项，余项待踏勘` : '待核验',
+    passedCount,
+    pendingCount,
+    blockedCount: 0,
+  }
+}
+
+export function getNextChecklistStatus(currentStatus) {
+  const idx = CHECKLIST_STATUS_CYCLE.indexOf(currentStatus)
+  return CHECKLIST_STATUS_CYCLE[(idx + 1) % CHECKLIST_STATUS_CYCLE.length]
+}
+
+// 构造「魏都区全区（182 格）」虚拟索引片区，用于从单一缺口片区返回全区总览
+export function buildDistrictAllZone(scenarioData) {
+  if (!scenarioData?.gridBaselines) return null
+  const gridIds = Object.keys(scenarioData.gridBaselines)
+  const allCandidateIds = (scenarioData.candidates || []).map(c => c.id)
+  const baselineCoveredGridCount = gridIds.filter(id => scenarioData.gridBaselines[id]?.baselineCovered).length
+  return {
+    id: DISTRICT_ALL_ZONE_ID,
+    code: '全区总览',
+    name: '魏都区全区 · 182 个网格',
+    subtitle: '汇总全部缺口片区与跨区候选场地（最多新增 5 站）',
+    gridIds,
+    seedBlindGridIds: gridIds.filter(id => !scenarioData.gridBaselines[id]?.baselineCovered),
+    gridCount: gridIds.length,
+    centerWgs84: [113.82, 34.035],
+    defaultBudget: 3,
+    maxRecommendedBudget: 5,
+    candidateIds: allCandidateIds,
+    baselineCoveredGridCount,
+    baselineBlindGridCount: gridIds.length - baselineCoveredGridCount,
+    referenceStations: [],
+    isDistrictAll: true,
+  }
+}
+
+// L4 单方案覆盖评价（固定 10 分钟纯道路阈值，严格并集去重，每一格仅计一次）
+export function evaluateSitePlan({
+  zoneGridIds = [],
+  gridBaselines = {},
+  candidateTravelMinutes = {},
+  demandByGridId = {},
+  selectedCandidateIds = [],
+  travelLimitMinutes = FIXED_SITE_TRAVEL_LIMIT_MIN,
+}) {
+  const safeSelected = [...new Set(selectedCandidateIds.filter(Boolean))]
+  const limit = Number.isFinite(travelLimitMinutes) && travelLimitMinutes > 0
+    ? travelLimitMinutes
+    : FIXED_SITE_TRAVEL_LIMIT_MIN
+
+  // 统计片区总估算需求与未覆盖盲区需求；
+  // 若总需求 > 0 且盲区存在非零需求，按需求指数加权计算；若盲区 POI 需求全为 0（纯城郊空白格），
+  // 回退至等权网格空间覆盖口径并在界面如实说明，避免盲区收益全显 0.0% 误导空间判读。
+  let totalEstimatedDemand = 0
+  let blindEstimatedDemand = 0
+  for (const gid of zoneGridIds) {
+    const val = demandByGridId[gid]
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      totalEstimatedDemand += val
+      if (!gridBaselines[gid]?.baselineCovered) {
+        blindEstimatedDemand += val
+      }
+    }
+  }
+  const hasAnyBlindGrid = zoneGridIds.some(gid => !gridBaselines[gid]?.baselineCovered)
+  const useDemandWeight = totalEstimatedDemand > 1e-6 && (!hasAnyBlindGrid || blindEstimatedDemand > 1e-6)
+  const totalWeight = useDemandWeight ? totalEstimatedDemand : zoneGridIds.length
+
+  let baselineCoveredWeight = 0
+  let planCoveredWeight = 0
+  let existingCoveredGridCount = 0
+  const newlyCoveredGridIds = []
+  const uncoveredGridIds = []
+  const gridStates = {}
+
+  for (const gid of zoneGridIds) {
+    const base = gridBaselines[gid] || {
+      gridId: gid,
+      baselineMinutes: null,
+      baselineCovered: false,
+      routeStatus: 'unreachable',
+    }
+    const rawDemand = demandByGridId[gid]
+    const gridDemand = typeof rawDemand === 'number' && Number.isFinite(rawDemand) ? Math.max(0, rawDemand) : 0
+    const weight = useDemandWeight ? gridDemand : 1
+
+    const baselineCovered = Boolean(base.baselineCovered)
+    const baselineMinutes = typeof base.baselineMinutes === 'number' && Number.isFinite(base.baselineMinutes)
+      ? base.baselineMinutes
+      : null
+
+    let bestCandidateId = null
+    let bestCandidateMinutes = null
+    for (const cid of safeSelected) {
+      const m = candidateTravelMinutes?.[cid]?.[gid]
+      if (typeof m !== 'number' || !Number.isFinite(m) || m < 0) continue
+      if (bestCandidateMinutes === null || m < bestCandidateMinutes) {
+        bestCandidateMinutes = m
+        bestCandidateId = cid
+      }
+    }
+
+    const candidateReaches = bestCandidateMinutes !== null && bestCandidateMinutes <= limit
+    const coveredAfter = baselineCovered || candidateReaches
+    let status = 'uncovered'
+    if (baselineCovered) {
+      status = 'existing_covered'
+      existingCoveredGridCount += 1
+      baselineCoveredWeight += weight
+      planCoveredWeight += weight
+    } else if (candidateReaches) {
+      status = 'newly_covered'
+      newlyCoveredGridIds.push(gid)
+      planCoveredWeight += weight
+    } else {
+      uncoveredGridIds.push(gid)
+    }
+
+    let effectiveMinutes = baselineMinutes
+    if (bestCandidateMinutes !== null && (effectiveMinutes === null || bestCandidateMinutes < effectiveMinutes)) {
+      effectiveMinutes = bestCandidateMinutes
+    }
+
+    gridStates[gid] = {
+      gridId: gid,
+      status,
+      baselineCovered,
+      coveredAfter,
+      baselineMinutes,
+      bestCandidateId,
+      bestCandidateMinutes,
+      effectiveMinutes,
+      routeStatus: base.routeStatus || 'ok',
+      demandValue: gridDemand,
+    }
+  }
+
+  const baselineCoveragePct = totalWeight > 0 ? roundTo((baselineCoveredWeight / totalWeight) * 100, 1) : 0
+  const planCoveragePct = totalWeight > 0 ? roundTo((planCoveredWeight / totalWeight) * 100, 1) : 0
+  const gainPctPoints = roundTo(planCoveragePct - baselineCoveragePct, 1)
+  const baselineGapDemand = roundTo(Math.max(0, totalWeight - baselineCoveredWeight), 1)
+  const remainingGapDemand = roundTo(Math.max(0, totalWeight - planCoveredWeight), 1)
+  const gainedDemand = roundTo(Math.max(0, planCoveredWeight - baselineCoveredWeight), 1)
+
+  const existingGridSharePct = zoneGridIds.length > 0
+    ? roundTo((existingCoveredGridCount / zoneGridIds.length) * 100, 1)
+    : 0
+  const newlyGridSharePct = zoneGridIds.length > 0
+    ? roundTo((newlyCoveredGridIds.length / zoneGridIds.length) * 100, 1)
+    : 0
+
+  return {
+    selectedCandidateIds: safeSelected,
+    travelLimitMinutes: limit,
+    demandBasis: useDemandWeight ? 'estimated_demand' : 'grid_count_fallback',
+    demandUnitLabel: useDemandWeight ? '需求指数 / 时段' : '格 / 时段',
+    totalGridCount: zoneGridIds.length,
+    totalDemandWeight: roundTo(totalWeight, 1),
+    baselineCoveragePct,
+    planCoveragePct,
+    gainPctPoints,
+    baselineGapDemand,
+    remainingGapDemand,
+    gainedDemand,
+    existingCoveredGridCount,
+    newlyCoveredGridIds,
+    newlyCoveredGridCount: newlyCoveredGridIds.length,
+    uncoveredGridIds,
+    uncoveredGridCount: uncoveredGridIds.length,
+    existingGridSharePct,
+    newlyGridSharePct,
+    gridStates,
+  }
+}
+
+// L3 最大覆盖贪心求解：至多 maxStations 站、无正增益即提前停止、并列按候选 ID 升序确定性破平
+export function solveGreedyMaxCoverage({
+  zoneGridIds = [],
+  candidates = [],
+  checklistByCandidateId = {},
+  gridBaselines = {},
+  candidateTravelMinutes = {},
+  demandByGridId = {},
+  maxStations = 2,
+  travelLimitMinutes = FIXED_SITE_TRAVEL_LIMIT_MIN,
+}) {
+  const budget = Math.max(0, Math.min(5, Math.floor(Number(maxStations) || 0)))
+  const eligibleCandidates = candidates.filter(cand => (
+    evaluateCandidateVerification(cand, checklistByCandidateId[cand.id]).eligible
+  ))
+
+  const selectedIds = []
+  const rounds = []
+  let currentEval = evaluateSitePlan({
+    zoneGridIds,
+    gridBaselines,
+    candidateTravelMinutes,
+    demandByGridId,
+    selectedCandidateIds: [],
+    travelLimitMinutes,
+  })
+
+  let stoppedReason = budget === 0 ? 'budget_zero' : 'budget_reached'
+
+  for (let roundIdx = 1; roundIdx <= budget; roundIdx += 1) {
+    const remaining = eligibleCandidates.filter(c => !selectedIds.includes(c.id))
+    if (remaining.length === 0) {
+      stoppedReason = 'no_eligible_candidates'
+      break
+    }
+
+    let bestPick = null
+    for (const cand of remaining) {
+      const nextIds = [...selectedIds, cand.id]
+      const trialEval = evaluateSitePlan({
+        zoneGridIds,
+        gridBaselines,
+        candidateTravelMinutes,
+        demandByGridId,
+        selectedCandidateIds: nextIds,
+        travelLimitMinutes,
+      })
+      const marginalDemand = roundTo(trialEval.gainedDemand - currentEval.gainedDemand, 3)
+      const marginalGrids = trialEval.newlyCoveredGridCount - currentEval.newlyCoveredGridCount
+      const marginalPctPoints = roundTo(trialEval.planCoveragePct - currentEval.planCoveragePct, 1)
+
+      if (marginalDemand <= 0 && marginalGrids <= 0) continue
+
+      if (
+        !bestPick
+        || marginalDemand > bestPick.marginalDemand + 1e-6
+        || (
+          Math.abs(marginalDemand - bestPick.marginalDemand) <= 1e-6
+          && marginalGrids > bestPick.marginalGrids
+        )
+        || (
+          Math.abs(marginalDemand - bestPick.marginalDemand) <= 1e-6
+          && marginalGrids === bestPick.marginalGrids
+          && cand.id.localeCompare(bestPick.candidate.id) < 0
+        )
+      ) {
+        bestPick = {
+          candidate: cand,
+          trialEval,
+          marginalDemand,
+          marginalGrids,
+          marginalPctPoints,
+        }
+      }
+    }
+
+    if (!bestPick) {
+      stoppedReason = 'no_positive_gain'
+      break
+    }
+
+    const prevCoveredSet = new Set(currentEval.newlyCoveredGridIds)
+    const roundNewGrids = bestPick.trialEval.newlyCoveredGridIds.filter(gid => !prevCoveredSet.has(gid))
+
+    selectedIds.push(bestPick.candidate.id)
+    currentEval = bestPick.trialEval
+    rounds.push({
+      round: roundIdx,
+      candidateId: bestPick.candidate.id,
+      candidateCode: bestPick.candidate.code,
+      candidateName: bestPick.candidate.name,
+      marginalDemand: roundTo(bestPick.marginalDemand, 1),
+      marginalPctPoints: bestPick.marginalPctPoints,
+      marginalGrids: bestPick.marginalGrids,
+      newlyCoveredGridIds: roundNewGrids,
+      cumulativeCoveragePct: currentEval.planCoveragePct,
+      remainingGapDemand: currentEval.remainingGapDemand,
+    })
+  }
+
+  return {
+    selectedIds,
+    rounds,
+    stoppedReason,
+    evaluation: currentEval,
+  }
+}
+
+function summarizePlanSiteStatus(selectedIds, candidateById, checklistByCandidateId) {
+  if (selectedIds.length === 0) return '—'
+  const items = selectedIds
+    .map(id => {
+      const cand = candidateById.get(id)
+      if (!cand) return null
+      const ver = evaluateCandidateVerification(cand, checklistByCandidateId[id])
+      return { cand, ver }
+    })
+    .filter(Boolean)
+
+  if (items.length === 1) {
+    const { cand, ver } = items[0]
+    const prefix = cand.sourceType === 'amap_parking_poi'
+      ? '停车场'
+      : (cand.sourceType === 'custom_map_pick' ? '手动选点' : '教学候选')
+    return `${prefix} · ${ver.badgeLabel}`
+  }
+
+  const excludedCount = items.filter(i => !i.ver.eligible).length
+  if (excludedCount > 0) return `含 ${excludedCount} 处受限排除`
+  const verifiedCount = items.filter(i => i.ver.eligibility === 'verified').length
+  if (verifiedCount === items.length) return `${items.length} 处均已核验`
+  if (verifiedCount === 0) return `${items.length} 处均待踏勘`
+  return `${verifiedCount}/${items.length} 处已核验`
+}
+
+// 生成「建设方案对比」表行（现状 / 仅建 A / 仅建 B / 组合方案），保持清晰可点选对比
+export function buildComparisonPlans({
+  zoneGridIds = [],
+  candidates = [],
+  checklistByCandidateId = {},
+  gridBaselines = {},
+  candidateTravelMinutes = {},
+  demandByGridId = {},
+  greedyResult = null,
+  travelLimitMinutes = FIXED_SITE_TRAVEL_LIMIT_MIN,
+}) {
+  const candidateById = new Map(candidates.map(c => [c.id, c]))
+  const plans = []
+
+  // 1. 现状基线
+  plans.push({
+    key: 'baseline',
+    label: '现状',
+    shortLabel: '现状',
+    selectedIds: [],
+    isGreedyMatch: false,
+    hasExcluded: false,
+    siteStatusLabel: '—',
+    evaluation: evaluateSitePlan({
+      zoneGridIds,
+      gridBaselines,
+      candidateTravelMinutes,
+      demandByGridId,
+      selectedCandidateIds: [],
+      travelLimitMinutes,
+    }),
+  })
+
+  // 2. 片区单站对比方案：优先纳入用户手动点选的自定义位置 + 片区预设候选（最多展示 4 条单站保持桌面紧凑）
+  const customFirst = [
+    ...candidates.filter(c => c.sourceType === 'custom_map_pick'),
+    ...candidates.filter(c => c.sourceType !== 'custom_map_pick'),
+  ]
+  const singleCandidates = customFirst.slice(0, 4)
+  for (const cand of singleCandidates) {
+    const ver = evaluateCandidateVerification(cand, checklistByCandidateId[cand.id])
+    const selectedIds = [cand.id]
+    plans.push({
+      key: `only_${cand.id}`,
+      label: `仅建 ${cand.code}`,
+      shortLabel: `仅建 ${cand.code}`,
+      selectedIds,
+      isGreedyMatch: Boolean(
+        greedyResult && greedyResult.selectedIds.length === 1 && greedyResult.selectedIds[0] === cand.id,
+      ),
+      hasExcluded: !ver.eligible,
+      siteStatusLabel: summarizePlanSiteStatus(selectedIds, candidateById, checklistByCandidateId),
+      evaluation: evaluateSitePlan({
+        zoneGridIds,
+        gridBaselines,
+        candidateTravelMinutes,
+        demandByGridId,
+        selectedCandidateIds: selectedIds,
+        travelLimitMinutes,
+      }),
+    })
+  }
+
+  // 3. 组合方案行：优先展示当前贪心组合（若选出 >= 2 站），否则展示前两可用候选组合 A + B
+  let comboIds = []
+  let comboLabel = ''
+  let isGreedyCombo = false
+
+  if (greedyResult && greedyResult.selectedIds.length >= 2) {
+    comboIds = [...greedyResult.selectedIds]
+    comboLabel = comboIds.map(id => candidateById.get(id)?.code || id).join(' + ')
+    isGreedyCombo = true
+  } else if (singleCandidates.length >= 2) {
+    const eligiblePair = singleCandidates.filter(c => (
+      evaluateCandidateVerification(c, checklistByCandidateId[c.id]).eligible
+    )).slice(0, 2)
+    const fallbackPair = eligiblePair.length >= 2 ? eligiblePair : singleCandidates.slice(0, 2)
+    comboIds = fallbackPair.map(c => c.id)
+    comboLabel = fallbackPair.map(c => c.code).join(' + ')
+  }
+
+  if (comboIds.length >= 2) {
+    const hasExcluded = comboIds.some(id => {
+      const c = candidateById.get(id)
+      return c ? !evaluateCandidateVerification(c, checklistByCandidateId[id]).eligible : false
+    })
+    plans.push({
+      key: `combo_${comboIds.join('_')}`,
+      label: comboLabel,
+      shortLabel: comboLabel,
+      selectedIds: comboIds,
+      isGreedyMatch: isGreedyCombo,
+      hasExcluded,
+      siteStatusLabel: summarizePlanSiteStatus(comboIds, candidateById, checklistByCandidateId),
+      evaluation: evaluateSitePlan({
+        zoneGridIds,
+        gridBaselines,
+        candidateTravelMinutes,
+        demandByGridId,
+        selectedCandidateIds: comboIds,
+        travelLimitMinutes,
+      }),
+    })
+  }
+
+  return plans
+}
+
+// 构造地图右上角「候选详情浮卡」摘要（单建该候选的覆盖提升 + 最具代表性的车程缩短格）
+export function buildCandidateImpactSummary({
+  candidate,
+  verification,
+  zoneGridIds = [],
+  gridBaselines = {},
+  candidateTravelMinutes = {},
+  demandByGridId = {},
+  travelLimitMinutes = FIXED_SITE_TRAVEL_LIMIT_MIN,
+}) {
+  if (!candidate) return null
+  const singleEval = evaluateSitePlan({
+    zoneGridIds,
+    gridBaselines,
+    candidateTravelMinutes,
+    demandByGridId,
+    selectedCandidateIds: [candidate.id],
+    travelLimitMinutes,
+  })
+
+  // 找一个最具代表性的耗时缩短网格（优先选新变可达且基准有明确分钟数的盲区格）
+  let sampleImprovement = null
+  const candTimes = candidateTravelMinutes?.[candidate.id] || {}
+  for (const gid of singleEval.newlyCoveredGridIds) {
+    const baseMin = gridBaselines[gid]?.baselineMinutes
+    const newMin = candTimes[gid]
+    if (typeof newMin !== 'number') continue
+    const drop = typeof baseMin === 'number' ? roundTo(baseMin - newMin, 1) : 99
+    if (!sampleImprovement || drop > sampleImprovement.drop) {
+      sampleImprovement = {
+        gridId: gid,
+        beforeMinutes: typeof baseMin === 'number' ? baseMin : null,
+        afterMinutes: newMin,
+        drop,
+      }
+    }
+  }
+
+  if (!sampleImprovement) {
+    // 若无新覆盖盲区，则找片区内耗时缩短最明显的格
+    for (const gid of zoneGridIds) {
+      const baseMin = gridBaselines[gid]?.baselineMinutes
+      const newMin = candTimes[gid]
+      if (typeof baseMin !== 'number' || typeof newMin !== 'number' || newMin >= baseMin) continue
+      const drop = roundTo(baseMin - newMin, 1)
+      if (!sampleImprovement || drop > sampleImprovement.drop) {
+        sampleImprovement = {
+          gridId: gid,
+          beforeMinutes: baseMin,
+          afterMinutes: newMin,
+          drop,
+        }
+      }
+    }
+  }
+
+  return {
+    candidate,
+    verification,
+    gainPctPoints: singleEval.gainPctPoints,
+    newlyCoveredGridCount: singleEval.newlyCoveredGridCount,
+    newlyCoveredGridIds: singleEval.newlyCoveredGridIds,
+    planCoveragePct: singleEval.planCoveragePct,
+    remainingGapDemand: singleEval.remainingGapDemand,
+    demandUnitLabel: singleEval.demandUnitLabel,
+    sampleImprovement,
+  }
+}
+
+// 综合可建性 + 10 分钟覆盖增益 + 填补盲区格数 + 片区平均到站车程缩短，对全部候选（含用户地图选点）寻找最优位置
+export function rankOptimalCandidates({
+  zoneGridIds = [],
+  candidates = [],
+  checklistByCandidateId = {},
+  gridBaselines = {},
+  candidateTravelMinutes = {},
+  demandByGridId = {},
+  travelLimitMinutes = FIXED_SITE_TRAVEL_LIMIT_MIN,
+}) {
+  const scored = candidates.map(cand => {
+    const verification = evaluateCandidateVerification(cand, checklistByCandidateId[cand.id])
+    const singleEval = evaluateSitePlan({
+      zoneGridIds,
+      gridBaselines,
+      candidateTravelMinutes,
+      demandByGridId,
+      selectedCandidateIds: verification.eligible ? [cand.id] : [],
+      travelLimitMinutes,
+    })
+
+    // 计算片区可达网格的平均车程缩短（分钟），便于全覆盖片区（如东城片区）也能客观分出最优
+    let improvedGridCount = 0
+    let totalSavedMin = 0
+    const candTimes = candidateTravelMinutes?.[cand.id] || {}
+    if (verification.eligible) {
+      for (const gid of zoneGridIds) {
+        const baseMin = gridBaselines[gid]?.baselineMinutes
+        const newMin = candTimes[gid]
+        if (typeof baseMin === 'number' && typeof newMin === 'number' && newMin < baseMin) {
+          improvedGridCount += 1
+          totalSavedMin += baseMin - newMin
+        }
+      }
+    }
+    const avgSavedMinutes = improvedGridCount > 0 ? roundTo(totalSavedMin / improvedGridCount, 2) : 0
+    const hasParkingSupport = cand.sourceType === 'amap_parking_poi' || Boolean(cand.nearbyParking)
+
+    return {
+      candidate: cand,
+      verification,
+      eligible: verification.eligible,
+      gainPctPoints: singleEval.gainPctPoints,
+      newlyCoveredGridCount: singleEval.newlyCoveredGridCount,
+      improvedGridCount,
+      avgSavedMinutes,
+      totalSavedMinutes: roundTo(totalSavedMin, 1),
+      hasParkingSupport,
+      evaluation: singleEval,
+    }
+  })
+
+  scored.sort((a, b) => (
+    Number(b.eligible) - Number(a.eligible)
+    || b.gainPctPoints - a.gainPctPoints
+    || b.newlyCoveredGridCount - a.newlyCoveredGridCount
+    || b.totalSavedMinutes - a.totalSavedMinutes
+    || Number(b.hasParkingSupport) - Number(a.hasParkingSupport)
+    || a.candidate.id.localeCompare(b.candidate.id)
+  ))
+
+  const best = scored.find(item => item.eligible) || null
+  let bestReason = '当前片区暂无通过可建性判别的候选场地'
+  if (best) {
+    if (best.newlyCoveredGridCount > 0) {
+      bestReason = `通过可建性判别，单站新增覆盖 +${best.gainPctPoints.toFixed(1)} 个百分点（填补 ${best.newlyCoveredGridCount} 格盲区）`
+    } else if (best.improvedGridCount > 0) {
+      bestReason = `当前片区已 100% 满足 10 分钟覆盖，该点可进一步缩短 ${best.improvedGridCount} 格平均到站车程 ${best.avgSavedMinutes} 分钟`
+    } else {
+      bestReason = '通过可建性判别（当前片区无新增 10 分钟覆盖缺口）'
+    }
+  }
+
+  return {
+    ranked: scored,
+    bestCandidateId: best?.candidate?.id || null,
+    bestReason,
+  }
+}
+
+// 构造可复算的「导出方案」JSON 对象
+export function buildSiteExportPayload({
+  scenarioMetadata,
+  zone,
+  dayType,
+  timePeriod,
+  maxStations,
+  activePlan,
+  greedyResult,
+  candidates,
+  checklistByCandidateId,
+}) {
+  return {
+    exportedAt: new Date().toISOString(),
+    module: 'ChargeLink 新增选址分析',
+    dataVersion: scenarioMetadata?.version || 'L01_site_selection_10min_20261125',
+    dataNature: scenarioMetadata?.dataNature || '情景模拟数据，非实测施工条件',
+    parameters: {
+      dayType,
+      timePeriod,
+      travelLimitMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
+      maxStations,
+      zoneId: zone?.id || null,
+      zoneName: zone?.name || null,
+      gridCount: zone?.gridCount || 0,
+    },
+    activePlan: activePlan ? {
+      key: activePlan.key,
+      label: activePlan.label,
+      selectedCandidateIds: activePlan.selectedIds,
+      baselineCoveragePct: activePlan.evaluation.baselineCoveragePct,
+      planCoveragePct: activePlan.evaluation.planCoveragePct,
+      gainPctPoints: activePlan.evaluation.gainPctPoints,
+      remainingGapDemand: activePlan.evaluation.remainingGapDemand,
+      demandBasis: activePlan.evaluation.demandBasis,
+      newlyCoveredGridIds: activePlan.evaluation.newlyCoveredGridIds,
+    } : null,
+    greedySolution: greedyResult ? {
+      selectedIds: greedyResult.selectedIds,
+      stoppedReason: greedyResult.stoppedReason,
+      rounds: greedyResult.rounds,
+    } : null,
+    candidates: (candidates || []).map(cand => ({
+      id: cand.id,
+      code: cand.code,
+      name: cand.name,
+      sourceType: cand.sourceType,
+      sourceLabel: cand.sourceLabel,
+      gridId: cand.gridId,
+      coordinates: cand.coordinates,
+      verification: evaluateCandidateVerification(cand, checklistByCandidateId?.[cand.id]),
+    })),
+  }
+}
+
+function approxMetersBetween(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length < 2 || b.length < 2) return Infinity
+  const dx = (a[0] - b[0]) * 92200
+  const dy = (a[1] - b[1]) * 111200
+  return Math.hypot(dx, dy)
+}
+
+function extractFeatureCenterWgs84(feature) {
+  const props = feature?.properties || {}
+  if (typeof props.centerLng === 'number' && typeof props.centerLat === 'number') {
+    return [roundTo(props.centerLng, 6), roundTo(props.centerLat, 6)]
+  }
+  if (typeof props.center_lng === 'number' && typeof props.center_lat === 'number') {
+    return [roundTo(props.center_lng, 6), roundTo(props.center_lat, 6)]
+  }
+  const ring = feature?.geometry?.coordinates?.[0]
+  if (!Array.isArray(ring) || ring.length < 3) return null
+  const n = ring.length > 1 && ring[0][0] === ring[ring.length - 1][0] && ring[0][1] === ring[ring.length - 1][1]
+    ? ring.length - 1
+    : ring.length
+  if (n <= 0) return null
+  let sumLng = 0
+  let sumLat = 0
+  for (let i = 0; i < n; i += 1) {
+    sumLng += ring[i][0]
+    sumLat += ring[i][1]
+  }
+  return [roundTo(sumLng / n, 6), roundTo(sumLat / n, 6)]
+}
+
+// 全区连续空间「需求 × 服务」缺口诊断与空白地址自动发现（不按人工片区切分）：
+// 融合模块一潜在需求估算与模块二 10 分钟纯道路到站耗时/站点数，按 Atlas/CARTO 四级供需象限识别高优先空白选址点。
+export function buildDistrictDemandServiceGap({
+  gridIds = [],
+  gridBaselines = {},
+  demandSnapshot = null,
+  hexFeaturesById = null,
+  maxBlankSpots = 12,
+  minClusterSpacingM = 620,
+} = {}) {
+  const allGridIds = gridIds.length > 0 ? gridIds : Object.keys(gridBaselines || {})
+  const detailsMap = demandSnapshot?.detailsByGridId instanceof Map
+    ? demandSnapshot.detailsByGridId
+    : null
+  const hexMap = hexFeaturesById instanceof Map ? hexFeaturesById : null
+
+  const positiveDemands = []
+  let maxDemand = 0
+  let totalDemandVehicles = 0
+  const rawEntries = []
+
+  for (const gid of allGridIds) {
+    const base = gridBaselines[gid] || {}
+    const detail = detailsMap ? detailsMap.get(gid) : null
+    const feature = hexMap ? hexMap.get(gid) : null
+    const rawDemand = detail?.estimatedOwnerScale ?? detail?.estimatedChargingVehicles ?? detail?.demandIndex
+    const demandVehicles = typeof rawDemand === 'number' && Number.isFinite(rawDemand)
+      ? roundTo(rawDemand, 1)
+      : 0
+    const stationCount = Array.isArray(detail?.stations) ? detail.stations.length : 0
+    const poiCount = typeof detail?.poiCount === 'number'
+      ? detail.poiCount
+      : (typeof detail?.totalPoiCount === 'number' ? detail.totalPoiCount : 0)
+    const rawDom = detail?.dominantZone
+    const dominantZone = typeof rawDom === 'string' && rawDom
+      ? rawDom
+      : (rawDom?.label && rawDom.id !== 'empty' ? rawDom.label : (poiCount > 0 ? '混合功能区' : '待拓展片带'))
+    const baselineMinutes = typeof base.baselineMinutes === 'number' && Number.isFinite(base.baselineMinutes)
+      ? roundTo(base.baselineMinutes, 1)
+      : null
+    const baselineCovered = typeof base.baselineCovered === 'boolean'
+      ? base.baselineCovered
+      : (baselineMinutes !== null && baselineMinutes <= FIXED_SITE_TRAVEL_LIMIT_MIN)
+    const centerWgs84 = (typeof detail?.centerLng === 'number' && typeof detail?.centerLat === 'number')
+      ? [roundTo(detail.centerLng, 6), roundTo(detail.centerLat, 6)]
+      : extractFeatureCenterWgs84(feature)
+
+    if (demandVehicles > 0) {
+      positiveDemands.push(demandVehicles)
+      totalDemandVehicles += demandVehicles
+      if (demandVehicles > maxDemand) maxDemand = demandVehicles
+    }
+    rawEntries.push({
+      gridId: gid,
+      demandVehicles,
+      stationCount,
+      poiCount,
+      dominantZone,
+      baselineMinutes,
+      baselineCovered,
+      centerWgs84,
+    })
+  }
+
+  positiveDemands.sort((a, b) => a - b)
+  const medianDemand = positiveDemands.length > 0
+    ? positiveDemands[Math.floor(positiveDemands.length * 0.5)]
+    : 5
+  const highDemandThreshold = positiveDemands.length > 0
+    ? positiveDemands[Math.floor(positiveDemands.length * 0.65)]
+    : 12
+  const lowDemandFloor = positiveDemands.length > 0
+    ? Math.max(0.5, positiveDemands[Math.floor(positiveDemands.length * 0.15)])
+    : 0.5
+
+  const gridGapById = {}
+  const quadrantCounts = {
+    critical_blank: 0,
+    underserved: 0,
+    low_demand_blank: 0,
+    served: 0,
+  }
+
+  let coveredGridCount = 0
+  let blindGridCount = 0
+  let zeroStationGridCount = 0
+  let unmetDemandVehicles = 0
+  let coveredDemandVehicles = 0
+  const rankedCandidates = []
+
+  for (const item of rawEntries) {
+    if (item.baselineCovered) {
+      coveredGridCount += 1
+      coveredDemandVehicles += item.demandVehicles
+    } else {
+      blindGridCount += 1
+      unmetDemandVehicles += item.demandVehicles
+    }
+    if (item.stationCount === 0) zeroStationGridCount += 1
+
+    const demandNorm = maxDemand > 0 ? Math.min(1, Math.sqrt(item.demandVehicles / maxDemand)) : 0
+    let serviceShortfall = 0
+    if (!item.baselineCovered) {
+      serviceShortfall = 1
+    } else if (item.baselineMinutes !== null && item.baselineMinutes >= 6.0 && item.stationCount === 0) {
+      serviceShortfall = 0.55 + ((item.baselineMinutes - 6.0) / 4.0) * 0.35
+    } else if (item.stationCount === 0 && item.demandVehicles >= highDemandThreshold) {
+      serviceShortfall = 0.48 + Math.min(0.25, ((item.baselineMinutes ?? 4) / 10) * 0.25)
+    } else {
+      serviceShortfall = Math.min(0.28, ((item.baselineMinutes ?? 3) / 10) * 0.24)
+    }
+
+    let gapTier = 'served'
+    let reason = '10 分钟内可达且供需基本平衡'
+    if (!item.baselineCovered && item.demandVehicles >= lowDemandFloor) {
+      gapTier = 'critical_blank'
+      reason = item.baselineMinutes !== null
+        ? `10 分钟服务盲区（到站 ${item.baselineMinutes.toFixed(1)} 分），存在 ${item.demandVehicles.toFixed(1)} 辆估算需求`
+        : `10 分钟路网盲区，存在 ${item.demandVehicles.toFixed(1)} 辆估算需求`
+    } else if (!item.baselineCovered) {
+      gapTier = 'low_demand_blank'
+      reason = item.baselineMinutes !== null
+        ? `超出 10 分钟（${item.baselineMinutes.toFixed(1)} 分），当前需求偏低`
+        : '超出 10 分钟可达边界，属远郊低需空白'
+    } else if (
+      item.stationCount === 0
+      && item.baselineMinutes !== null
+      && item.baselineMinutes >= 6.5
+      && item.demandVehicles >= medianDemand
+    ) {
+      gapTier = 'critical_blank'
+      reason = `格内 0 站且到站偏长（${item.baselineMinutes.toFixed(1)} 分），需求 ${item.demandVehicles.toFixed(1)} 辆`
+    } else if (
+      (item.stationCount === 0 && item.demandVehicles >= highDemandThreshold)
+      || (item.stationCount === 0 && item.baselineMinutes !== null && item.baselineMinutes >= 5.5 && item.demandVehicles >= lowDemandFloor)
+    ) {
+      gapTier = 'underserved'
+      reason = item.demandVehicles >= highDemandThreshold
+        ? `高需求零站网格（${item.demandVehicles.toFixed(1)} 辆 · 0 站），建议就近加密`
+        : `0 站弱覆盖区（到站 ${item.baselineMinutes?.toFixed(1) ?? '—'} 分），适合补充站点`
+    }
+
+    quadrantCounts[gapTier] += 1
+
+    const tierBonus = gapTier === 'critical_blank'
+      ? 24
+      : (gapTier === 'underserved' ? 12 : (gapTier === 'low_demand_blank' ? 4 : 0))
+    const zeroStationBonus = item.stationCount === 0 ? 8 : 0
+    const gapScore = Math.min(
+      100,
+      Math.round(demandNorm * 44 + serviceShortfall * 30 + zeroStationBonus + tierBonus),
+    )
+
+    const gapRecord = {
+      ...item,
+      gapTier,
+      gapLabel: SITE_GAP_TIER_META[gapTier].label,
+      gapShortLabel: SITE_GAP_TIER_META[gapTier].shortLabel,
+      gapScore,
+      reason,
+    }
+    gridGapById[item.gridId] = gapRecord
+
+    if (gapTier !== 'served') {
+      rankedCandidates.push(gapRecord)
+    }
+  }
+
+  // 按缺口等级优先级 → 综合缺口分 → 估算需求量 → 网格编号排序，并做空间去重使空白地址分散覆盖全区不同热区
+  const tierWeight = { critical_blank: 3, underserved: 2, low_demand_blank: 1, served: 0 }
+  rankedCandidates.sort((a, b) => (
+    (tierWeight[b.gapTier] - tierWeight[a.gapTier])
+    || (b.gapScore - a.gapScore)
+    || (b.demandVehicles - a.demandVehicles)
+    || a.gridId.localeCompare(b.gridId)
+  ))
+
+  const blankSpots = []
+  for (const cand of rankedCandidates) {
+    if (blankSpots.length >= maxBlankSpots) break
+    if (cand.centerWgs84 && minClusterSpacingM > 0) {
+      const tooClose = blankSpots.some(
+        existing => existing.centerWgs84 && approxMetersBetween(existing.centerWgs84, cand.centerWgs84) < minClusterSpacingM,
+      )
+      if (tooClose) continue
+    }
+    const rank = blankSpots.length + 1
+    blankSpots.push({
+      ...cand,
+      rank,
+      code: `G${rank}`,
+      title: `${cand.gridId} · ${cand.dominantZone}`,
+      subtitle: cand.baselineCovered
+        ? `0 站 · 现状 ${cand.baselineMinutes?.toFixed(1) ?? '—'} 分`
+        : (cand.baselineMinutes !== null ? `10分盲区 · 现状 ${cand.baselineMinutes.toFixed(1)} 分` : '10分路网盲区'),
+    })
+  }
+
+  const totalGridCount = rawEntries.length
+  const coveragePct = totalDemandVehicles > 0
+    ? roundTo((coveredDemandVehicles / totalDemandVehicles) * 100, 1)
+    : (totalGridCount > 0 ? roundTo((coveredGridCount / totalGridCount) * 100, 1) : 0)
+  const unmetDemandSharePct = totalDemandVehicles > 0
+    ? roundTo((unmetDemandVehicles / totalDemandVehicles) * 100, 1)
+    : (totalGridCount > 0 ? roundTo((blindGridCount / totalGridCount) * 100, 1) : 0)
+
+  return {
+    gridGapById,
+    quadrantCounts,
+    blankSpots,
+    summary: {
+      totalGridCount,
+      coveredGridCount,
+      blindGridCount,
+      zeroStationGridCount,
+      coveragePct,
+      criticalBlankCount: quadrantCounts.critical_blank,
+      underservedCount: quadrantCounts.underserved,
+      lowDemandBlankCount: quadrantCounts.low_demand_blank,
+      servedCount: quadrantCounts.served,
+      totalDemandVehicles: roundTo(totalDemandVehicles, 1),
+      unmetDemandVehicles: roundTo(unmetDemandVehicles, 1),
+      unmetDemandSharePct,
+      highDemandThreshold: roundTo(highDemandThreshold, 1),
+    },
+  }
+}

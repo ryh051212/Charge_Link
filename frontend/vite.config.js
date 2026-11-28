@@ -8,6 +8,8 @@ import { defineConfig } from 'vite'
 import { ASSET_FILES, resolveAssetFile } from '../scripts/lib/source-paths.mjs'
 // 导入 S04 充电站 CSV → GeoJSON 转换器，使 /api/stations 直接输出 276 座情景站点
 import { loadS04StationsGeoJSON } from '../scripts/lib/s04-stations.mjs'
+// 导入新增选址实时路网可建性判别引擎，供地图点击选址接口实时计算
+import { evaluateCustomSitePoint } from '../scripts/lib/site-selection-router.mjs'
 
 // 根据当前配置文件所在位置计算 frontend 目录的绝对路径
 const configDir = fileURLToPath(new URL('.', import.meta.url))
@@ -29,6 +31,12 @@ function resolveControlledRouteAssetKey(reqUrl) {
     const candidateKey = `serviceVoronoi_${rawScenario}`
     return ASSET_FILES[candidateKey] ? candidateKey : 'serviceVoronoi_weekday_morning'
   }
+  if (pathname === '/api/site-selection') {
+    const params = new URLSearchParams(queryStr)
+    const rawScenario = params.get('scenario') || 'weekday_night'
+    const candidateKey = `siteSelection_${rawScenario}`
+    return ASSET_FILES[candidateKey] ? candidateKey : 'siteSelection_weekday_night'
+  }
   return CONTROLLED_ASSET_ROUTES[pathname] || null
 }
 
@@ -37,6 +45,50 @@ function resolveControlledRouteAssetKey(reqUrl) {
 // 后续切换到 FastAPI 时，前端请求代码无需改动。
 function attachControlledAssetApi(middlewares) {
   middlewares.use((req, res, next) => {
+    const [pathname, queryStr = ''] = String(req.url || '').split('?')
+    if (req.method === 'GET' && pathname === '/api/site-selection/evaluate-point') {
+      try {
+        const params = new URLSearchParams(queryStr)
+        const stationConfig = (params.has('tier') || params.has('gunCount') || params.has('gunPowerKw'))
+          ? {
+            tier: params.get('tier') || undefined,
+            gunCount: params.has('gunCount') ? Number(params.get('gunCount')) : undefined,
+            gunPowerKw: params.has('gunPowerKw') ? Number(params.get('gunPowerKw')) : undefined,
+          }
+          : null
+        const parseBoolParam = (key, fallback) => {
+          if (!params.has(key)) return fallback
+          const raw = String(params.get(key) || '').trim().toLowerCase()
+          if (raw === '1' || raw === 'true') return true
+          if (raw === '0' || raw === 'false') return false
+          return fallback
+        }
+        const result = evaluateCustomSitePoint({
+          lng: Number(params.get('lng')),
+          lat: Number(params.get('lat')),
+          scenarioKey: params.get('scenario') || 'weekday_morning',
+          radiusM: params.has('radiusM') ? Number(params.get('radiusM')) : undefined,
+          roadCorridorM: params.has('roadCorridorM') ? Number(params.get('roadCorridorM')) : undefined,
+          stationClearanceM: params.has('stationClearanceM') ? Number(params.get('stationClearanceM')) : undefined,
+          maxLandPricePerM2: params.has('maxLandPricePerM2') ? Number(params.get('maxLandPricePerM2')) : null,
+          excludeBuildings: parseBoolParam('excludeBuildings', true),
+          onlyFitArea: parseBoolParam('onlyFitArea', true),
+          requireParkingOnly: parseBoolParam('requireParkingOnly', false),
+          avoidCongestedRoads: parseBoolParam('avoidCongestedRoads', false),
+          pinExact: parseBoolParam('pinExact', false),
+          stationConfig,
+        })
+        res.statusCode = 200
+        res.setHeader('Content-Type', 'application/json; charset=utf-8')
+        res.end(JSON.stringify(result))
+      } catch (error) {
+        res.statusCode = 400
+        res.setHeader('Content-Type', 'application/json; charset=utf-8')
+        res.end(JSON.stringify({ error: error?.message || '选点实时判别失败' }))
+      }
+      return
+    }
+
     const assetKey = req.method === 'GET' ? resolveControlledRouteAssetKey(req.url) : null
     if (!assetKey) {
       next()
@@ -59,7 +111,11 @@ function attachControlledAssetApi(middlewares) {
         ? JSON.stringify(loadS04StationsGeoJSON(filePath))
         : fs.readFileSync(filePath, 'utf8')
       res.statusCode = 200
-      const isJsonOnly = assetKey === 'stationRoadAnnotations' || assetKey.startsWith('serviceVoronoi_')
+      const isJsonOnly = (
+        assetKey === 'stationRoadAnnotations'
+        || assetKey.startsWith('serviceVoronoi_')
+        || assetKey.startsWith('siteSelection_')
+      )
       const contentType = isJsonOnly
         ? 'application/json; charset=utf-8'
         : 'application/geo+json; charset=utf-8'

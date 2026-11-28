@@ -73,6 +73,13 @@ import {
   ROAD_CONGESTION_STATUS,
   SERVICE_VORONOI_MODES,
 } from '../../service/models/serviceRoadNetwork.js'
+// 导入新增选址纯模型常量（与需求分析、服务监控共享同一高德 JS API 2.0 单实例）
+import {
+  evaluateCandidateVerification,
+  SITE_CONTOUR_VIEW_MODES,
+  SITE_HEX_COLORS,
+  SITE_MAP_MODES,
+} from '../../sites/models/siteSelection.js'
 
 const props = defineProps({
   activeTab: {
@@ -105,6 +112,11 @@ const props = defineProps({
     type: Number,
     default: 0,
   },
+  // 新增选址专用：由 App.vue 打包下发的片区、候选、1km 扫查与方案上下文
+  siteSelectionContext: {
+    type: Object,
+    default: null,
+  },
 })
 
 const emit = defineEmits([
@@ -114,6 +126,15 @@ const emit = defineEmits([
   'panel-context-change',
   // 服务监控模式：将站点供给分类计数与当前选中站点同步给父组件
   'service-map-context',
+  // 新增选址模式：点选候选、点击蓝区自由落点、点击可建轮廓、切换底图形态、地图点击扫缓冲
+  'select-site-candidate',
+  'place-site-in-buffer',
+  'select-contour-region',
+  'change-site-contour-view-mode',
+  'select-site-zone',
+  'pick-site-point',
+  'scan-blank-spot',
+  'toggle-site-pick-mode',
 ])
 
 const MAP_MODES = [
@@ -122,7 +143,9 @@ const MAP_MODES = [
 ]
 
 const isMonitoringTab = computed(() => props.activeTab === 'monitoring')
+const isSitesTab = computed(() => props.activeTab === 'sites')
 const serviceActiveMode = ref('partition')
+const siteActiveMode = ref('demand_gap')
 const selectedServiceStationId = ref('')
 
 // 魏都区核心商圈默认 3D 观察点（未选中网格且当前视野过远时推进到这里展示高德全城 3D 建筑）
@@ -224,6 +247,7 @@ let voronoiAbortController = null
 const locationAbortController = new AbortController()
 
 let rawBoundaryWgs84 = null
+const rawBoundaryGeojson = shallowRef(null)
 let boundaryBoundsGcj02 = null
 let hoverGridId = ''
 let isDarkBasemapActive = false
@@ -316,7 +340,9 @@ const {
   },
   onInitialFailed: () => {
     pendingManualLocate = false
-    fitDistrictBounds({ immediate: true })
+    if (!isSitesTab.value) {
+      fitDistrictBounds({ immediate: true })
+    }
   },
 })
 
@@ -402,6 +428,7 @@ const panelContext = computed(() => ({
   basemapStyle: basemapStyle.value,
   is3DMode: is3DMode.value,
   rawHexGridWgs84: rawHexGridWgs84.value,
+  rawPoisWgs84: rawPoisWgs84.value,
   spatialGridIndex: spatialGridIndex.value,
   poiLoaded: poiLoaded.value,
   poisLoading: poiLoading.value,
@@ -492,6 +519,8 @@ watch(
     serviceStationSummary,
     selectedServiceStation,
     activeStationVoronoiAnalysis,
+    rawBoundaryGeojson,
+    rawRoadSpeedsWgs84,
     stationRoadAnnotations,
     serviceActiveMode,
     voronoiMode,
@@ -513,6 +542,8 @@ watch(
       stations: serviceStationSummary.value.stations,
       selectedStation: selectedServiceStation.value,
       stationVoronoiAnalysis: activeStationVoronoiAnalysis.value,
+      boundaryGeojson: rawBoundaryGeojson.value,
+      rawRoadSpeeds: rawRoadSpeedsWgs84.value,
       stationRoadAnnotations: stationRoadAnnotations.value,
       serviceMapMode: serviceActiveMode.value,
       voronoiMode: voronoiMode.value,
@@ -719,7 +750,7 @@ function clearHexGridOverlays() {
 let lastHexClickTimestamp = 0
 
 function handleHexPolygonClick(gridId) {
-  if (isMonitoringTab.value) return
+  if (isMonitoringTab.value || isSitesTab.value) return
   const summary = hexSummariesById.get(gridId)
   if (!summary) return
   lastHexClickTimestamp = typeof performance !== 'undefined' ? performance.now() : Date.now()
@@ -733,8 +764,17 @@ function handleHexPolygonClick(gridId) {
   emit('select-grid', summary)
 }
 
-// 地图底板点击兜底：当用户点在充电站圆点、POI 圆点或边界轮廓线上时，事件冒泡到 map 后仍能按坐标精准切换对应六边形
+// 地图底板点击：新增选址模式下直接点击任意空白处发起 Atlas 适宜性缓冲区扫描；需求分析模式下兜底切换六边形
 function handleMapClick(event) {
+  if (isSitesTab.value) {
+    if (!event?.lnglat) return
+    const lng = typeof event.lnglat.getLng === 'function' ? event.lnglat.getLng() : event.lnglat.lng
+    const lat = typeof event.lnglat.getLat === 'function' ? event.lnglat.getLat() : event.lnglat.lat
+    if (!Number.isFinite(lng) || !Number.isFinite(lat)) return
+    const [wgsLng, wgsLat] = fromMapCoordinate([lng, lat], 'street')
+    emit('pick-site-point', { lng: wgsLng, lat: wgsLat })
+    return
+  }
   if (!hexGridVisible.value || !rawHexGridWgs84.value || !event?.lnglat) return
   const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
   if (now - lastHexClickTimestamp < 80) return
@@ -774,7 +814,7 @@ function rebuildHexGrid() {
       path: ring,
       cursor: 'pointer',
       bubble: false,
-      visible: hexGridVisible.value,
+      visible: hexGridVisible.value && !isMonitoringTab.value && !isSitesTab.value,
       ...computeHexPolygonOptions(summary.gridId),
     })
 
@@ -802,7 +842,7 @@ function rebuildHexGrid() {
 
   if (polygonsToAdd.length > 0) {
     map.add(polygonsToAdd)
-    if (!hexGridVisible.value) {
+    if (!hexGridVisible.value || isMonitoringTab.value || isSitesTab.value) {
       for (const polygon of polygonsToAdd) {
         polygon.hide()
       }
@@ -876,6 +916,7 @@ async function loadWeiduBoundary() {
     if (controller.signal.aborted || !map || !AMapRef) return
 
     rawBoundaryWgs84 = rawWgs84GeoJSON
+    rawBoundaryGeojson.value = rawWgs84GeoJSON
     const displayGcj02GeoJSON = toMapGeoJSON(rawWgs84GeoJSON, 'street')
 
     if (boundaryPolygons.length > 0) {
@@ -1081,8 +1122,30 @@ function syncSelectedServiceHalo(station) {
 
 function syncStationMarkerStyles() {
   const monitoring = isMonitoringTab.value
+  const sites = isSitesTab.value
+  const sitesHasBuffer = Boolean(props.siteSelectionContext?.hasSavedRange)
   const visibleStatusKeys = visibleServiceStatusKeys.value
   for (const item of stationMarkerItems) {
+    if (sites) {
+      const status = classifyServiceStation(item.feature)
+      // 选址缺口浏览时以克制小蓝点标出既有可用站，直观对照空白区域；开启 Atlas 缓冲区后隐藏站点，保持橙圈蓝块纯净化
+      if (!sitesHasBuffer && status.key === 'available') {
+        item.marker.setOptions({
+          radius: 3.4,
+          fillColor: '#2563eb',
+          fillOpacity: 0.68,
+          strokeColor: '#ffffff',
+          strokeWeight: 1,
+          zIndex: 44,
+          cursor: 'crosshair',
+          bubble: true,
+        })
+        item.marker.show()
+      } else {
+        item.marker.hide()
+      }
+      continue
+    }
     if (monitoring) {
       const status = classifyServiceStation(item.feature)
       const isHighlightedSingle = serviceActiveMode.value === 'partition'
@@ -1490,6 +1553,608 @@ watch(visibleServiceStatusKeys, () => {
   syncStationMarkerStyles()
 })
 
+// ==================== 新增选址（activeTab === 'sites'）高德地图图层管理 ====================
+let siteInactivePolygons = []
+let siteInactiveZoneLabels = []
+let siteZonePolygons = []
+let siteGridLabels = []
+let siteCandidateMarkers = []
+let siteRefStationMarkers = []
+let siteBuildableOverlays = []
+let siteReliefOverlays = []
+let siteReliefHoverMarker = null
+let lastFittedSiteZoneId = ''
+let lastFittedCustomId = ''
+let savedSiteBasemapState = null
+
+function clearSiteSelectionOverlays() {
+  if (map) {
+    if (siteInactivePolygons.length) map.remove(siteInactivePolygons)
+    if (siteInactiveZoneLabels.length) map.remove(siteInactiveZoneLabels)
+    if (siteZonePolygons.length) map.remove(siteZonePolygons)
+    if (siteGridLabels.length) map.remove(siteGridLabels)
+    if (siteCandidateMarkers.length) map.remove(siteCandidateMarkers)
+    if (siteRefStationMarkers.length) map.remove(siteRefStationMarkers)
+    if (siteBuildableOverlays.length) map.remove(siteBuildableOverlays)
+    if (siteReliefOverlays.length) map.remove(siteReliefOverlays)
+    if (siteReliefHoverMarker) map.remove(siteReliefHoverMarker)
+  }
+  siteInactivePolygons = []
+  siteInactiveZoneLabels = []
+  siteZonePolygons = []
+  siteGridLabels = []
+  siteCandidateMarkers = []
+  siteRefStationMarkers = []
+  siteBuildableOverlays = []
+  siteReliefOverlays = []
+  siteReliefHoverMarker = null
+}
+
+function getStandard500mHexFeatureMap() {
+  let sourceFC = rawHexGridWgs84.value
+  if (!sourceFC || hexSideLengthM.value !== HEX_SIDE_DEFAULT_M) {
+    if (rawBoundaryWgs84) {
+      sourceFC = generateWeiduHexGrid(rawBoundaryWgs84, HEX_SIDE_DEFAULT_M)
+    }
+  }
+  const byId = new Map()
+  for (const feat of sourceFC?.features || []) {
+    const gid = feat?.properties?.gridId
+    if (gid) byId.set(String(gid), feat)
+  }
+  return byId
+}
+
+function buildSiteHexLabelHtml(gridId, state, mode, compactMode = false) {
+  if (!state) return ''
+  let subText = ''
+  let toneClass = 'is-existing'
+  if (mode === 'remaining_gap') {
+    if (state.status === 'uncovered') {
+      subText = state.baselineMinutes !== null ? `${state.baselineMinutes.toFixed(1)}分` : '缺口'
+      toneClass = 'is-uncovered'
+    } else {
+      return ''
+    }
+  } else if (state.status === 'newly_covered') {
+    subText = '新增覆盖'
+    toneClass = 'is-newly'
+  } else if (state.status === 'uncovered') {
+    subText = state.baselineMinutes !== null ? `${state.baselineMinutes.toFixed(1)}分` : '未覆盖'
+    toneClass = 'is-uncovered'
+  } else {
+    if (compactMode) return ''
+    subText = state.effectiveMinutes !== null ? `${state.effectiveMinutes.toFixed(1)}分` : '已覆盖'
+    toneClass = 'is-existing'
+  }
+  return `<div class="site-hex-label ${toneClass}"><strong>${gridId}</strong><span>${subText}</span></div>`
+}
+
+const SITE_GAP_PALETTE = {
+  critical_blank: { fill: '#fb923c', fillOpacity: 0.44, stroke: '#ea580c', strokeWidth: 1.2 },
+  underserved: { fill: '#fbbf24', fillOpacity: 0.3, stroke: '#d97706', strokeWidth: 1.0 },
+  low_demand_blank: { fill: '#cbd5e1', fillOpacity: 0.24, stroke: '#94a3b8', strokeWidth: 0.8 },
+  served: { fill: '#e2e8f0', fillOpacity: 0.08, stroke: '#cbd5e1', strokeWidth: 0.55 },
+  dimmed: { fill: '#f1f5f9', fillOpacity: 0.04, stroke: '#cbd5e1', strokeWidth: 0.45 },
+}
+
+function syncSiteSelectionOverlays({ fitView = false } = {}) {
+  clearSiteSelectionOverlays()
+  if (!map || !AMapRef || !isSitesTab.value) return
+
+  const ctx = props.siteSelectionContext
+  const zone = ctx?.zone
+  const activePlan = ctx?.activePlan
+  const gapAnalysis = ctx?.gapAnalysis || null
+  if (!zone || !activePlan?.evaluation?.gridStates) return
+
+  const hexById = getStandard500mHexFeatureMap()
+  if (hexById.size === 0) return
+
+  const gridStates = activePlan.evaluation.gridStates
+  const gridGapById = gapAnalysis?.gridGapById || {}
+  const mode = siteActiveMode.value
+  const gapTierFilter = ctx.activeGapTierFilter || 'all'
+  const contourViewMode = ctx.contourViewMode || 'vector'
+  const isRealView = contourViewMode === 'satellite' || contourViewMode === 'terrain3d'
+  const hasBuffer = Boolean(ctx.hasSavedRange)
+  const bufferKey = ctx.bufferFitKey || ''
+
+  // 1. 全魏都区 182 格连续空间：不按片区切分；激活 Atlas 缓冲区时自动柔化退居背景，突出橙圈与蓝块
+  const allGridIds = zone.gridIds || []
+  const hideHex = hasBuffer && isRealView
+  for (const gid of hideHex ? [] : allGridIds) {
+    const feat = hexById.get(gid)
+    if (!feat) continue
+    const gcjRing = toMapGeoJSON(feat, 'street')?.geometry?.coordinates?.[0]
+    if (!Array.isArray(gcjRing) || gcjRing.length < 3) continue
+
+    const state = gridStates[gid]
+    const gapRec = gridGapById[gid]
+    const gapTier = gapRec?.gapTier || 'served'
+    let palette = SITE_GAP_PALETTE.served
+
+    if (mode === 'coverage_gain') {
+      if (state?.status === 'newly_covered') {
+        palette = SITE_HEX_COLORS.newly_covered
+      } else if (state?.status === 'uncovered') {
+        palette = SITE_HEX_COLORS.uncovered
+      } else {
+        palette = SITE_HEX_COLORS.existing_covered
+      }
+    } else if (mode === 'blank_spots') {
+      if (gapTier === 'critical_blank') {
+        palette = { fill: '#f97316', fillOpacity: 0.52, stroke: '#c2410c', strokeWidth: 1.35 }
+      } else if (gapTier === 'underserved') {
+        palette = { fill: '#fbbf24', fillOpacity: 0.36, stroke: '#b45309', strokeWidth: 1.1 }
+      } else if (gapTier === 'low_demand_blank') {
+        palette = { fill: '#cbd5e1', fillOpacity: 0.22, stroke: '#94a3b8', strokeWidth: 0.75 }
+      } else {
+        palette = SITE_GAP_PALETTE.dimmed
+      }
+    } else {
+      palette = SITE_GAP_PALETTE[gapTier] || SITE_GAP_PALETTE.served
+    }
+
+    if (mode !== 'coverage_gain' && gapTierFilter !== 'all' && gapTier !== gapTierFilter) {
+      palette = SITE_GAP_PALETTE.dimmed
+    }
+
+    const isFocusedSpot = !hasBuffer && ctx.activeBlankSpotGridId && ctx.activeBlankSpotGridId === gid
+    const effectiveFillOpacity = hasBuffer
+      ? Math.min(palette.fillOpacity, mode === 'coverage_gain' ? 0.22 : 0.05)
+      : palette.fillOpacity
+    const effectiveStrokeOpacity = hasBuffer ? 0.2 : 0.88
+
+    const polygon = new AMapRef.Polygon({
+      path: gcjRing,
+      fillColor: palette.fill,
+      fillOpacity: isFocusedSpot ? Math.min(0.62, palette.fillOpacity + 0.16) : effectiveFillOpacity,
+      strokeColor: isFocusedSpot ? '#2563eb' : palette.stroke,
+      strokeWeight: isFocusedSpot ? 2.4 : palette.strokeWidth,
+      strokeOpacity: isFocusedSpot ? 0.96 : effectiveStrokeOpacity,
+      zIndex: isFocusedSpot ? 40 : (gapTier === 'critical_blank' ? 37 : 35),
+      cursor: 'crosshair',
+      bubble: true,
+    })
+    siteZonePolygons.push(polygon)
+  }
+
+  // 2. 全区自动发现的空白地址热点标牌（G1, G2...）：未扫缓冲或处于缺口视图时清晰标出，点击即刻发起缓冲区扫描
+  const blankSpots = Array.isArray(gapAnalysis?.blankSpots) ? gapAnalysis.blankSpots : []
+  const showBlankPins = !hasBuffer && mode !== 'coverage_gain'
+  if (showBlankPins) {
+    const visibleSpots = blankSpots
+      .filter(s => gapTierFilter === 'all' || s.gapTier === gapTierFilter)
+      .slice(0, mode === 'blank_spots' ? 10 : 6)
+    for (const spot of visibleSpots) {
+      if (!Array.isArray(spot.centerWgs84) || spot.centerWgs84.length < 2) continue
+      const pos = toMapCoordinate(spot.centerWgs84, 'street')
+      const isFocused = ctx.activeBlankSpotGridId === spot.gridId
+      const classes = [
+        'site-blank-pin',
+        `is-${spot.gapTier}`,
+        isFocused ? 'is-focused' : '',
+      ].filter(Boolean).join(' ')
+      const pin = new AMapRef.Marker({
+        position: pos,
+        content: `<div class="${classes}" title="${spot.title}：${spot.reason}（点击立即扫缓冲区）"><strong>${spot.code}</strong><span>${spot.gridId}</span></div>`,
+        offset: new AMapRef.Pixel(-24, -12),
+        zIndex: isFocused ? 68 : 60,
+        cursor: 'pointer',
+        bubble: false,
+      })
+      pin.on('click', () => {
+        emit('scan-blank-spot', spot)
+      })
+      siteGridLabels.push(pin)
+    }
+  }
+
+  // 3. 覆盖收益模式或方案内候选用点标记（避免在缓冲扫描视图堆砌无关标签）
+  const selectedIdsSet = new Set(activePlan.selectedIds || [])
+  for (const cand of ctx.candidates || []) {
+    if (!Array.isArray(cand.coordinates) || cand.coordinates.length < 2) continue
+    const isCustom = cand.sourceType === 'custom_map_pick'
+    const isInPlan = selectedIdsSet.has(cand.id)
+    const isFocused = cand.id === ctx.selectedCandidateId
+    if (!isCustom && mode !== 'coverage_gain' && !(ctx.drawerOpen && isFocused)) continue
+
+    const ver = evaluateCandidateVerification(cand, ctx.checklistByCandidateId?.[cand.id])
+    const isInfeasible = cand.feasible === false
+    const isExcluded = !ver.eligible
+    const isBest = Boolean(ctx.bestCandidateId && cand.id === ctx.bestCandidateId && !isExcluded)
+    const pos = toMapCoordinate(cand.coordinates, 'street')
+
+    if (isCustom && !isInfeasible) {
+      // 仿 Atlas 风电选址：缓冲区中心仅留克制定位原点，不堆叠厚重文字标牌遮挡蓝区
+      const centerDot = new AMapRef.CircleMarker({
+        center: pos,
+        radius: 4.5,
+        fillColor: '#ffffff',
+        fillOpacity: 1,
+        strokeColor: '#4338ca',
+        strokeWeight: 2,
+        zIndex: 65,
+        cursor: 'pointer',
+        bubble: false,
+      })
+      centerDot.on('click', () => {
+        emit('select-site-candidate', cand.id)
+      })
+      siteCandidateMarkers.push(centerDot)
+      continue
+    }
+
+    const classes = [
+      'site-cand-pin-wrap',
+      isFocused ? 'is-focused' : '',
+      isInPlan ? 'is-in-plan' : '',
+      isCustom ? 'is-custom' : '',
+      isBest ? 'is-best' : '',
+      isExcluded ? 'is-excluded' : '',
+      isInfeasible ? 'is-infeasible' : '',
+    ].filter(Boolean).join(' ')
+
+    const circleText = isInfeasible ? '✕' : cand.code
+    const tagText = isInfeasible
+      ? `${cand.code} 不可建`
+      : (isBest ? `★ 候选 ${cand.code}` : `候选 ${cand.code}`)
+
+    const marker = new AMapRef.Marker({
+      position: pos,
+      content: `
+        <div class="${classes}" title="${cand.name}（${cand.sourceLabel}）">
+          <span class="site-cand-circle">${circleText}</span>
+          <span class="site-cand-tag">${tagText}</span>
+        </div>
+      `,
+      offset: new AMapRef.Pixel(-14, -14),
+      zIndex: isFocused ? 76 : (isBest ? 72 : 66),
+      cursor: 'pointer',
+      bubble: false,
+    })
+    marker.on('click', () => {
+      emit('select-site-candidate', cand.id)
+    })
+    siteCandidateMarkers.push(marker)
+  }
+
+  // 4. 仿 Atlas 风电站选址缓冲区：暖橙实线圆环 + 淡杏橙半透明缓冲底面 + 矢车菊蓝光滑有机可建空地（点击蓝区自由落点，不自动固定站点）
+  const activeBuffers = []
+  if (ctx.bufferZone && Array.isArray(ctx.bufferZone.clickCoordinates)) {
+    activeBuffers.push(ctx.bufferZone)
+  } else {
+    for (const c of ctx.candidates || []) {
+      if (c.sourceType === 'custom_map_pick' && Array.isArray(c.clickCoordinates)) {
+        activeBuffers.push(c)
+      }
+    }
+  }
+  let primarySearchCircle = null
+  let primaryCustomFitKey = ''
+  for (const buf of activeBuffers) {
+    const clickGcj = toMapCoordinate(buf.clickCoordinates, 'street')
+    const radiusM = buf.searchRadiusM || 1000
+
+    const searchCircle = new AMapRef.Circle({
+      center: clickGcj,
+      radius: radiusM,
+      fillColor: buf.feasible ? '#fb923c' : '#ef4444',
+      fillOpacity: isRealView ? 0.08 : (buf.feasible ? 0.16 : 0.12),
+      strokeColor: buf.feasible ? '#ea580c' : '#dc2626',
+      strokeWeight: 1.9,
+      strokeOpacity: 0.94,
+      strokeStyle: 'solid',
+      zIndex: 46,
+      cursor: 'crosshair',
+      bubble: true,
+    })
+    siteBuildableOverlays.push(searchCircle)
+    if (!primarySearchCircle) {
+      primarySearchCircle = searchCircle
+      primaryCustomFitKey = bufferKey || `${buf.id || 'buf'}_${radiusM}`
+    }
+
+    let regionItems = Array.isArray(buf.contourRegions) ? buf.contourRegions : []
+    if (regionItems.length === 0 && buf.buildableGeometry) {
+      const polyGroups = buf.buildableGeometry.type === 'MultiPolygon'
+        ? buf.buildableGeometry.coordinates
+        : (buf.buildableGeometry.type === 'Polygon' ? [buf.buildableGeometry.coordinates] : [])
+      regionItems = polyGroups.map((rings, idx) => ({
+        regionId: `R${idx + 1}`,
+        regionIndex: idx + 1,
+        label: `可建空地 #${idx + 1}`,
+        centerWgs84: buf.coordinates || buf.clickCoordinates,
+        areaM2: null,
+        areaWanM2: null,
+        zoneCode: buf.zoneCode,
+        gridId: buf.gridId,
+        snappedRoadName: buf.snappedRoadName || null,
+        roadDistM: buf.snapDistM ?? null,
+        landUseContext: buf.landUseContext || null,
+        estimatedLandPricePerM2: buf.estimatedLandPricePerM2 ?? null,
+        stationConfig: buf.stationConfig || null,
+        fitsStationArea: true,
+        ringsWgs84: rings,
+      }))
+    }
+
+    const activeRegionId = ctx.selectedContourRegion?.regionId || ''
+    for (const region of regionItems) {
+      const gcjRings = (region.ringsWgs84 || [])
+        .map(ring => ring.map(pt => toMapCoordinate(pt, 'street')))
+        .filter(r => r.length >= 3)
+      if (gcjRings.length === 0) continue
+
+      const isRegionSelected = Boolean(activeRegionId && activeRegionId === region.regionId)
+      const baseFillOpacity = isRegionSelected ? 0.8 : (isRealView ? 0.44 : 0.64)
+      const baseStrokeColor = isRegionSelected ? '#1d4ed8' : '#4338ca'
+      const baseStrokeWeight = isRegionSelected ? 2.2 : 1.25
+
+      const contourPoly = new AMapRef.Polygon({
+        path: gcjRings,
+        fillColor: isRegionSelected ? '#6366f1' : '#818cf8',
+        fillOpacity: baseFillOpacity,
+        strokeColor: baseStrokeColor,
+        strokeWeight: baseStrokeWeight,
+        strokeOpacity: 0.94,
+        zIndex: isRegionSelected ? 56 : 52,
+        cursor: 'crosshair',
+        bubble: false,
+      })
+
+      contourPoly.on('mouseover', () => {
+        contourPoly.setOptions({
+          fillColor: '#6366f1',
+          fillOpacity: Math.min(0.84, baseFillOpacity + 0.14),
+          strokeColor: '#1d4ed8',
+          strokeWeight: baseStrokeWeight + 0.6,
+        })
+      })
+      contourPoly.on('mouseout', () => {
+        contourPoly.setOptions({
+          fillColor: isRegionSelected ? '#6366f1' : '#818cf8',
+          fillOpacity: baseFillOpacity,
+          strokeColor: baseStrokeColor,
+          strokeWeight: baseStrokeWeight,
+        })
+      })
+      contourPoly.on('click', (event) => {
+        const lng = event?.lnglat?.getLng?.() ?? event?.lnglat?.lng
+        const lat = event?.lnglat?.getLat?.() ?? event?.lnglat?.lat
+        if (Number.isFinite(lng) && Number.isFinite(lat)) {
+          const [wgsLng, wgsLat] = fromMapCoordinate([lng, lat], 'street')
+          emit('place-site-in-buffer', { lng: wgsLng, lat: wgsLat, region })
+        } else if (Array.isArray(region.centerWgs84) && region.centerWgs84.length >= 2) {
+          emit('place-site-in-buffer', { lng: region.centerWgs84[0], lat: region.centerWgs84[1], region })
+        }
+      })
+      siteBuildableOverlays.push(contourPoly)
+    }
+  }
+
+  // 标注「获得减压的周边既有老站」：平时仅显示克制翠绿分流虚线与脉冲绿环（零文字杂乱），鼠标悬停老站时按需浮现名称与减压详情
+  const relievedList = Array.isArray(ctx.relievedStations) ? ctx.relievedStations : []
+  const reliefOrigin = Array.isArray(ctx.relievedSourceCoords) && ctx.relievedSourceCoords.length >= 2
+    ? toMapCoordinate(ctx.relievedSourceCoords, 'street')
+    : null
+  const showReliefOnMap = Boolean((ctx.drawerOpen || siteActiveMode.value === 'coverage_gain') && relievedList.length > 0 && reliefOrigin)
+
+  function escapeTooltipText(val) {
+    return String(val ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+  }
+
+  function showReliefTooltip(rel, targetGcj) {
+    if (!map || !AMapRef) return
+    if (siteReliefHoverMarker) {
+      map.remove(siteReliefHoverMarker)
+      siteReliefHoverMarker = null
+    }
+    const accent = rel.impactColor || '#059669'
+    const tierLabel = rel.impactLabel || '分流减压'
+    const queueLine = rel.queueDropMin > 0
+      ? `排队 ${rel.beforeQueueMin} → ${rel.afterQueueMin} 分（省 ${rel.queueDropMin} 分）`
+      : `排队 ${escapeTooltipText(rel.afterQueueLabel || '无需排队')}`
+    const tooltipHtml = `<div style="transform:translate(-50%,calc(-100% - 14px));min-width:200px;max-width:260px;padding:8px 10px;border-radius:10px;background:rgba(255,255,255,0.95);backdrop-filter:blur(16px);border:1px solid ${accent}55;box-shadow:0 8px 22px rgba(15,23,42,0.14);font-family:var(--font-sans);pointer-events:none;font-variant-numeric:tabular-nums;"><div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px;"><strong style="font-size:11.4px;font-weight:700;color:#0f172a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeTooltipText(rel.name)}</strong><span style="padding:1px 6px;border-radius:999px;background:${accent}1a;color:${accent};font-size:9.5px;font-weight:700;flex-shrink:0;">${escapeTooltipText(tierLabel)}</span></div><div style="display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:10.4px;color:#334155;margin-bottom:2px;"><span>负荷 ${rel.beforeLoadPct.toFixed(0)}% → <b style="color:#0f172a;">${rel.afterLoadPct.toFixed(0)}%</b> <b style="color:${accent};">(-${rel.loadDropPct.toFixed(0)}%)</b></span><span style="font-size:9.8px;color:#64748b;">${escapeTooltipText(rel.distanceText)}</span></div><div style="font-size:10px;color:${accent};font-weight:600;">${queueLine} · 共 ${rel.totalGuns} 枪</div></div>`
+
+    siteReliefHoverMarker = new AMapRef.Marker({
+      position: targetGcj,
+      content: tooltipHtml,
+      offset: new AMapRef.Pixel(0, 0),
+      zIndex: 92,
+      bubble: true,
+    })
+    map.add(siteReliefHoverMarker)
+  }
+
+  function hideReliefTooltip() {
+    if (map && siteReliefHoverMarker) {
+      map.remove(siteReliefHoverMarker)
+      siteReliefHoverMarker = null
+    }
+  }
+
+  if (showReliefOnMap) {
+    for (const rel of relievedList) {
+      if (!Array.isArray(rel?.coordinates) || rel.coordinates.length < 2) continue
+      const targetGcj = toMapCoordinate(rel.coordinates, 'street')
+      const style = rel.impactStyle || {
+        strokeColor: '#059669',
+        fillColor: '#10b981',
+        strokeWeight: 2.2,
+        strokeOpacity: 0.8,
+        dashArray: [6, 5],
+        ringRadius: 10,
+        ringStrokeWeight: 2,
+        ringFillOpacity: 0.22,
+      }
+
+      const offloadLine = new AMapRef.Polyline({
+        path: [reliefOrigin, targetGcj],
+        strokeColor: style.strokeColor,
+        strokeWeight: style.strokeWeight,
+        strokeOpacity: style.strokeOpacity,
+        strokeStyle: 'dashed',
+        strokeDasharray: style.dashArray,
+        lineCap: 'round',
+        zIndex: rel.impactTier === 'strong' ? 60 : (rel.impactTier === 'medium' ? 58 : 56),
+        cursor: 'pointer',
+        bubble: true,
+      })
+      siteReliefOverlays.push(offloadLine)
+
+      const haloRing = new AMapRef.CircleMarker({
+        center: targetGcj,
+        radius: style.ringRadius,
+        strokeColor: style.strokeColor,
+        strokeWeight: style.ringStrokeWeight,
+        strokeOpacity: 0.94,
+        fillColor: style.fillColor,
+        fillOpacity: style.ringFillOpacity,
+        zIndex: rel.impactTier === 'strong' ? 68 : 66,
+        cursor: 'pointer',
+        bubble: false,
+      })
+      const handleEnter = () => {
+        haloRing.setOptions({
+          radius: style.ringRadius + 2.5,
+          fillOpacity: Math.min(0.42, style.ringFillOpacity + 0.14),
+          strokeWeight: style.ringStrokeWeight + 0.6,
+        })
+        offloadLine.setOptions({
+          strokeWeight: style.strokeWeight + 1.0,
+          strokeOpacity: 1,
+        })
+        showReliefTooltip(rel, targetGcj)
+      }
+      const handleLeave = () => {
+        haloRing.setOptions({
+          radius: style.ringRadius,
+          fillOpacity: style.ringFillOpacity,
+          strokeWeight: style.ringStrokeWeight,
+        })
+        offloadLine.setOptions({
+          strokeWeight: style.strokeWeight,
+          strokeOpacity: style.strokeOpacity,
+        })
+        hideReliefTooltip()
+      }
+      haloRing.on('mouseover', handleEnter)
+      haloRing.on('mouseout', handleLeave)
+      offloadLine.on('mouseover', handleEnter)
+      offloadLine.on('mouseout', handleLeave)
+      siteReliefOverlays.push(haloRing)
+    }
+  }
+
+  if (siteZonePolygons.length) map.add(siteZonePolygons)
+  if (siteBuildableOverlays.length) map.add(siteBuildableOverlays)
+  if (siteReliefOverlays.length) map.add(siteReliefOverlays)
+  if (siteGridLabels.length) map.add(siteGridLabels)
+  if (siteCandidateMarkers.length) map.add(siteCandidateMarkers)
+
+  if (!primaryCustomFitKey) {
+    lastFittedCustomId = ''
+  } else if (primaryCustomFitKey !== lastFittedCustomId) {
+    lastFittedCustomId = primaryCustomFitKey
+    // AMap 2.0 setFitView 避让顺序为 [上, 下, 左, 右]，让橙色缓冲圆与蓝区居中呈现于开阔视野
+    map.setFitView([primarySearchCircle], false, [76, 96, 356, 408], 15.2)
+    return
+  }
+
+  const shouldFit = fitView || lastFittedSiteZoneId !== 'weidu_all'
+  if (shouldFit && siteZonePolygons.length) {
+    lastFittedSiteZoneId = 'weidu_all'
+    map.setFitView(siteZonePolygons, false, [60, 76, 344, 96], 13.0)
+  }
+}
+
+function focusSiteCandidate(candidate) {
+  if (!map || !candidate?.coordinates) return
+  const gcj = toMapCoordinate(candidate.coordinates, 'street')
+  map.setZoomAndCenter(14.8, gcj, false, 380)
+}
+
+function applySiteContourViewMode(mode) {
+  if (!map || !AMapRef) return
+  const isReal = mode === 'satellite' || mode === 'terrain3d'
+  if (isReal) {
+    if (!savedSiteBasemapState) {
+      savedSiteBasemapState = {
+        basemapStyle: basemapStyle.value,
+        roadNetVisible: roadNetVisible.value,
+        is3DMode: is3DMode.value,
+        pitch: typeof map.getPitch === 'function' ? map.getPitch() : 0,
+      }
+    }
+    basemapStyle.value = 'satellite'
+    roadNetVisible.value = true
+    is3DMode.value = mode === 'terrain3d'
+    syncAmapDisplayLayers()
+    map.setPitch(mode === 'terrain3d' ? 45 : 0, false, 380)
+    return
+  }
+  if (!savedSiteBasemapState) return
+  const saved = savedSiteBasemapState
+  savedSiteBasemapState = null
+  basemapStyle.value = saved.basemapStyle
+  roadNetVisible.value = saved.roadNetVisible
+  is3DMode.value = saved.is3DMode
+  syncAmapDisplayLayers()
+  map.setPitch(saved.pitch, false, 320)
+}
+
+watch(
+  [() => props.siteSelectionContext?.contourViewMode || 'vector', isSitesTab, mapLoaded],
+  ([mode, sitesTab, loaded]) => {
+    if (!loaded) return
+    applySiteContourViewMode(sitesTab ? mode : 'vector')
+  },
+)
+
+watch(
+  [() => props.siteSelectionContext, siteActiveMode, isSitesTab, rawHexGridWgs84, mapLoaded],
+  ([ctx, , sitesTab]) => {
+    if (!sitesTab) {
+      clearSiteSelectionOverlays()
+      lastFittedSiteZoneId = ''
+      return
+    }
+    syncStationMarkerStyles()
+    const zoneChanged = lastFittedSiteZoneId !== 'weidu_all'
+    syncSiteSelectionOverlays({ fitView: Boolean(zoneChanged) })
+  },
+  { deep: true },
+)
+
+watch(isSitesTab, nextSites => {
+  if (nextSites) {
+    for (const polygon of hexPolygonsById.values()) {
+      polygon.hide()
+    }
+    calloutOpen.value = false
+    void loadServiceRoadData()
+    syncStationMarkerStyles()
+    syncRoadNetworkStyles()
+    syncVoronoiVisibility()
+    syncSiteSelectionOverlays({ fitView: true })
+  } else {
+    clearSiteSelectionOverlays()
+    lastFittedSiteZoneId = ''
+    if (!isMonitoringTab.value && hexGridVisible.value) {
+      for (const polygon of hexPolygonsById.values()) {
+        polygon.show()
+      }
+    }
+    syncStationMarkerStyles()
+  }
+})
+
 watch(isMonitoringTab, nextMonitoring => {
   if (nextMonitoring) {
     savedDemandHexVisible = hexGridVisible.value
@@ -1506,9 +2171,11 @@ watch(isMonitoringTab, nextMonitoring => {
     void loadServiceVoronoiData()
   } else {
     hexGridVisible.value = savedDemandHexVisible
-    for (const polygon of hexPolygonsById.values()) {
-      if (savedDemandHexVisible) polygon.show()
-      else polygon.hide()
+    if (!isSitesTab.value) {
+      for (const polygon of hexPolygonsById.values()) {
+        if (savedDemandHexVisible) polygon.show()
+        else polygon.hide()
+      }
     }
     selectedServiceStationId.value = ''
     selectedRoadOsmId.value = ''
@@ -1785,6 +2452,7 @@ defineExpose({
   focusStation,
   focusServiceStation,
   focusRoad,
+  focusSiteCandidate,
   selectMapMode,
   setHexSideLength,
   toggleBoundaryVisibility,
@@ -1893,14 +2561,18 @@ onMounted(async () => {
     map.on('moveend', syncViewState)
     map.on('click', handleMapClick)
 
-    // 打开页面并发启动：定位当前位置 + 边界与网格 + POI + 充电站（服务监控页签同步载入路网与 10 分钟泰森分区）
-    locateUser({ isInitial: true })
+    // 打开页面并发启动：边界与网格 + POI + 充电站（非新增选址模式自动定位当前位置，避免抢走片区选址视野）
+    if (!isSitesTab.value) {
+      locateUser({ isInitial: true })
+    }
     void loadWeiduBoundary()
     void loadWeiduPois()
     void loadWeiduStations()
     if (isMonitoringTab.value) {
       void loadServiceRoadData()
       void loadServiceVoronoiData()
+    } else if (isSitesTab.value) {
+      void loadServiceRoadData()
     }
     rebuildRoadPolylinesIfReady()
     rebuildVoronoiPolygonsIfReady()
@@ -1938,6 +2610,7 @@ onBeforeUnmount(() => {
   voronoiAbortController = null
   voronoiCacheByScenario.clear()
   rawBoundaryWgs84 = null
+  rawBoundaryGeojson.value = null
   rawHexGridWgs84.value = null
   rawPoisWgs84.value = null
   rawStationsWgs84.value = null
@@ -1954,6 +2627,7 @@ onBeforeUnmount(() => {
     map.off('moveend', syncViewState)
     map.off('click', handleMapClick)
     clearHexGridOverlays()
+    clearSiteSelectionOverlays()
     clearPoiOverlays()
     clearRoadOverlays()
     clearVoronoiOverlays()
@@ -1983,9 +2657,13 @@ onBeforeUnmount(() => {
 <template>
   <section
     class="demand-map-card is-atlas-fullbleed"
-    :aria-label="isMonitoringTab ? '服务与监控地图' : '需求地图'"
+    :aria-label="isMonitoringTab ? '服务与监控地图' : (isSitesTab ? '片区候选选址地图' : '需求地图')"
   >
-    <div ref="mapStageEl" class="map-stage">
+    <div
+      ref="mapStageEl"
+      class="map-stage"
+      :class="{ 'is-site-picking': isSitesTab && props.siteSelectionContext?.pickMode }"
+    >
       <div ref="mapContainerEl" class="map-canvas"></div>
 
       <!-- 全应用 Atlas 顶部居中悬浮视图切换胶囊 -->
@@ -2050,6 +2728,51 @@ onBeforeUnmount(() => {
         </span>
         <span v-else-if="serviceActiveMode === 'travel_time'" class="voronoi-meta-stat">
           10分钟路网 TTI · 点击路段查详情
+        </span>
+      </div>
+
+      <div
+        v-else-if="isSitesTab"
+        class="atlas-top-pill"
+        role="region"
+        aria-label="新增选址地图视图快捷切换"
+      >
+        <div class="voronoi-seg-group" role="tablist" aria-label="选址视图模式">
+          <button
+            v-for="mode in SITE_MAP_MODES"
+            :key="mode.key"
+            type="button"
+            role="tab"
+            class="voronoi-seg-btn"
+            :class="{ 'is-active': siteActiveMode === mode.key }"
+            :aria-selected="siteActiveMode === mode.key"
+            @click="siteActiveMode = mode.key"
+          >
+            <span>{{ mode.label }}</span>
+          </button>
+        </div>
+
+        <template v-if="props.siteSelectionContext?.hasSavedRange">
+          <span class="pill-divider" aria-hidden="true"></span>
+          <div class="voronoi-seg-group" role="tablist" aria-label="1公里可建区展示形态">
+            <button
+              v-for="m in SITE_CONTOUR_VIEW_MODES"
+              :key="m.key"
+              type="button"
+              role="tab"
+              class="voronoi-seg-btn"
+              :class="{ 'is-active': (props.siteSelectionContext?.contourViewMode || 'vector') === m.key }"
+              @click="emit('change-site-contour-view-mode', m.key)"
+            >
+              {{ m.label }}
+            </button>
+          </div>
+        </template>
+        <span v-else-if="props.siteSelectionContext?.pickingLoading" class="voronoi-meta-stat is-picking">
+          正在扫描 {{ props.siteSelectionContext?.searchRadiusM || 1000 }}m 缓冲可建区…
+        </span>
+        <span v-else class="voronoi-meta-stat">
+          魏都全区 · 点击任意空白处生成缓冲区
         </span>
       </div>
 
@@ -2217,6 +2940,68 @@ onBeforeUnmount(() => {
               <span class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.congested.color }"></span>
               <span>拥堵</span>
             </span>
+          </div>
+        </template>
+
+        <template v-else-if="!serviceLegendCollapsed && isSitesTab">
+          <div v-if="siteActiveMode === 'coverage_gain'" class="service-legend-section">
+            <span class="service-legend-title">10分覆盖状态</span>
+            <span class="service-legend-entry">
+              <span class="service-legend-swatch is-site-existing"></span>
+              <span>既有覆盖</span>
+            </span>
+            <span class="service-legend-entry">
+              <span class="service-legend-swatch is-site-newly"></span>
+              <span>新增覆盖</span>
+            </span>
+            <span class="service-legend-entry">
+              <span class="service-legend-swatch is-site-uncovered"></span>
+              <span>仍未覆盖</span>
+            </span>
+          </div>
+          <div v-else class="service-legend-section">
+            <span class="service-legend-title">供需缺口</span>
+            <span class="service-legend-entry">
+              <span class="service-legend-swatch is-gap-critical"></span>
+              <span>优先空白</span>
+            </span>
+            <span class="service-legend-entry">
+              <span class="service-legend-swatch is-gap-underserved"></span>
+              <span>高需弱覆盖</span>
+            </span>
+            <span class="service-legend-entry">
+              <span class="service-legend-swatch is-gap-fringe"></span>
+              <span>远郊盲区</span>
+            </span>
+            <span class="service-legend-entry">
+              <span class="service-legend-swatch is-gap-served"></span>
+              <span>服务已覆盖</span>
+            </span>
+          </div>
+
+          <span class="service-legend-divider" aria-hidden="true"></span>
+
+          <div class="service-legend-section">
+            <span class="service-legend-title">Atlas 缓冲区</span>
+            <span class="service-legend-entry">
+              <span class="service-legend-swatch is-atlas-buffer"></span>
+              <span>适宜性缓冲圆</span>
+            </span>
+            <span class="service-legend-entry">
+              <span class="service-legend-swatch is-atlas-buildable"></span>
+              <span>可建设区域</span>
+            </span>
+          </div>
+
+          <span class="service-legend-divider" aria-hidden="true"></span>
+
+          <div class="service-legend-section">
+            <span class="service-legend-title">老站分流影响</span>
+            <div class="relief-legend-inline">
+              <span class="rl-item"><i class="rl-line is-strong"></i>强</span>
+              <span class="rl-item"><i class="rl-line is-medium"></i>中</span>
+              <span class="rl-item"><i class="rl-line is-mild"></i>轻</span>
+            </div>
           </div>
         </template>
 
@@ -2614,12 +3399,12 @@ onBeforeUnmount(() => {
   background: #eef2f6;
 }
 
-/* 右上角地图辅助按钮竖排容器 */
+/* 右上角地图辅助按钮竖排容器：位于悬浮雾化顶栏下方，同享 Felt 雾化玻璃质感 */
 .map-top-right-controls {
   position: absolute;
-  top: 12px;
-  right: 12px;
-  z-index: 4;
+  top: var(--nav-float-offset, 72px);
+  right: 14px;
+  z-index: 14;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -2633,19 +3418,21 @@ onBeforeUnmount(() => {
   width: 36px;
   height: 32px;
   padding: 0;
-  border: 1px solid #cbd5e1;
-  border-radius: 6px;
-  background: rgba(255, 255, 255, 0.96);
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
+  border-radius: 9px;
+  background: var(--felt-surface, rgba(252, 253, 255, 0.72));
+  backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
   font-size: 12px;
   font-weight: 600;
   color: #334155;
   cursor: pointer;
-  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.14);
+  box-shadow: var(--felt-shadow-sm);
   transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
 .map-tool-btn:hover {
-  background: #ffffff;
+  background: var(--felt-surface-strong, rgba(255, 255, 255, 0.86));
   color: #0f172a;
 }
 
@@ -2693,20 +3480,22 @@ onBeforeUnmount(() => {
   width: 38px;
   height: 30px;
   padding: 0;
-  border: 1px solid #cbd5e1;
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.96);
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
+  border-radius: 9px;
+  background: var(--felt-surface, rgba(252, 253, 255, 0.72));
+  backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
   font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.02em;
   color: #334155;
   cursor: pointer;
-  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.14);
+  box-shadow: var(--felt-shadow-sm);
   transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .map-3d-btn:hover {
-  background: #ffffff;
+  background: var(--felt-surface-strong, rgba(255, 255, 255, 0.86));
   border-color: #2563eb;
   color: #2563eb;
 }
@@ -2722,10 +3511,12 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   width: 38px;
-  border: 1px solid #cbd5e1;
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.96);
-  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.14);
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
+  border-radius: 9px;
+  background: var(--felt-surface, rgba(252, 253, 255, 0.72));
+  backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  box-shadow: var(--felt-shadow-sm);
   overflow: hidden;
 }
 
@@ -2856,14 +3647,15 @@ onBeforeUnmount(() => {
   gap: 6px;
   min-width: 118px;
   max-width: 168px;
-  max-height: calc(100% - 140px);
+  max-height: calc(100% - 196px);
   overflow-y: auto;
   padding: 8px 10px;
-  border: 1px solid rgba(15, 23, 42, 0.09);
-  border-radius: 12px;
-  background: rgba(255, 255, 255, 0.96);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 8px 24px rgba(15, 23, 42, 0.09);
-  backdrop-filter: blur(12px);
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
+  border-radius: 13px;
+  background: var(--felt-surface, rgba(252, 253, 255, 0.72));
+  box-shadow: var(--felt-shadow);
+  backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
   font-size: 10.5px;
   font-variant-numeric: tabular-nums;
   color: var(--text-secondary, #4b5565);
@@ -2918,7 +3710,7 @@ onBeforeUnmount(() => {
 
 .atlas-top-pill {
   position: absolute;
-  top: 14px;
+  top: var(--nav-float-offset, 72px);
   left: 50%;
   transform: translateX(-50%);
   z-index: 14;
@@ -2926,11 +3718,12 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   padding: 4px 10px 4px 5px;
-  border: 1px solid rgba(15, 23, 42, 0.09);
-  border-radius: 12px;
-  background: rgba(255, 255, 255, 0.96);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 8px 24px rgba(15, 23, 42, 0.09);
-  backdrop-filter: blur(14px);
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
+  border-radius: 13px;
+  background: var(--felt-surface, rgba(252, 253, 255, 0.72));
+  box-shadow: var(--felt-shadow);
+  backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
 }
 
 .service-legend-section {
@@ -3008,16 +3801,17 @@ onBeforeUnmount(() => {
 
 .road-inspect-pill {
   position: absolute;
-  top: 58px;
+  top: 116px;
   left: 344px;
   z-index: 16;
   width: 272px;
   padding: 9px 11px;
-  border: 1px solid var(--border-strong, rgba(15, 23, 42, 0.14));
-  border-radius: var(--radius-control, 8px);
-  background: rgba(255, 255, 255, 0.96);
-  box-shadow: var(--shadow-popover, 0 8px 24px rgba(15, 23, 42, 0.12));
-  backdrop-filter: blur(6px);
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
+  border-radius: 12px;
+  background: var(--felt-surface, rgba(252, 253, 255, 0.76));
+  box-shadow: var(--felt-shadow);
+  backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -3093,8 +3887,8 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 2px;
   padding: 2px;
-  border-radius: 7px;
-  background: #f1f5f9;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.05);
 }
 
 .voronoi-seg-btn {
@@ -3162,5 +3956,310 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   font-size: 9.5px;
   color: #64748b;
+}
+
+/* ==================== 新增选址 Atlas 地图标记与图例样式 ==================== */
+.pill-divider {
+  width: 1px;
+  height: 16px;
+  background: rgba(15, 23, 42, 0.12);
+}
+
+.voronoi-meta-stat.is-picking {
+  color: #2563eb;
+  font-weight: 600;
+}
+
+.map-stage.is-site-picking,
+.map-stage.is-site-picking :deep(.amap-layers),
+.map-stage.is-site-picking :deep(.amap-maps) {
+  cursor: crosshair !important;
+}
+
+.service-legend-swatch.is-site-existing {
+  background: #a7d7c5;
+  border: 1px solid #46826d;
+}
+
+.service-legend-swatch.is-site-newly {
+  background: #7ea8f8;
+  border: 1px solid #2563eb;
+}
+
+.service-legend-swatch.is-site-uncovered {
+  background: #edd59f;
+  border: 1px solid #b07d2b;
+}
+
+.service-legend-swatch.is-site-dim {
+  background: rgba(203, 213, 225, 0.55);
+  border: 1px solid #94a3b8;
+}
+
+.service-legend-swatch.is-site-contour {
+  background: rgba(16, 185, 129, 0.34);
+  border: 1.6px solid #047857;
+}
+
+:deep(.site-hex-label) {
+  width: 68px;
+  text-align: center;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  line-height: 1.15;
+  text-shadow: 0 1px 2px rgba(255, 255, 255, 0.92);
+}
+
+:deep(.site-hex-label strong) {
+  font-size: 10px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+:deep(.site-hex-label span) {
+  font-size: 9.5px;
+  font-weight: 600;
+}
+
+:deep(.site-hex-label.is-existing) { color: #115e59; }
+:deep(.site-hex-label.is-newly) { color: #1e3a8a; }
+:deep(.site-hex-label.is-uncovered) { color: #78350f; }
+
+:deep(.site-ref-station-pin) {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: #475569;
+  color: #ffffff;
+  border: 2px solid #ffffff;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.28);
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+:deep(.site-cand-pin-wrap) {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+:deep(.site-cand-circle) {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: #2563eb;
+  color: #ffffff;
+  border: 2px solid #ffffff;
+  box-shadow: 0 3px 10px rgba(37, 99, 235, 0.35);
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+:deep(.site-cand-pin-wrap.is-focused .site-cand-circle) {
+  box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.28), 0 3px 10px rgba(37, 99, 235, 0.45);
+  transform: scale(1.08);
+}
+
+:deep(.site-cand-pin-wrap.is-excluded .site-cand-circle) {
+  background: #94a3b8;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.22);
+}
+
+:deep(.site-cand-pin-wrap.is-custom .site-cand-circle) {
+  background: #059669;
+  box-shadow: 0 3px 10px rgba(5, 150, 105, 0.35);
+}
+
+:deep(.site-cand-pin-wrap.is-infeasible .site-cand-circle) {
+  background: #dc2626;
+  box-shadow: 0 3px 10px rgba(220, 38, 38, 0.35);
+}
+
+:deep(.site-cand-tag) {
+  background: rgba(255, 255, 255, 0.96);
+  color: #1e293b;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 10.5px;
+  font-weight: 600;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.12);
+}
+
+:deep(.site-cand-pin-wrap.is-focused .site-cand-tag) {
+  border-color: #2563eb;
+  color: #1d4ed8;
+}
+
+:deep(.site-cand-pin-wrap.is-best .site-cand-tag) {
+  border-color: #2563eb;
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+
+:deep(.site-cand-pin-wrap.is-infeasible .site-cand-tag) {
+  border-color: #fca5a5;
+  background: #fef2f2;
+  color: #b91c1c;
+}
+
+:deep(.site-dim-zone-tag) {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.78);
+  border: 1px solid rgba(148, 163, 184, 0.55);
+  color: #475569;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.06);
+}
+
+:deep(.site-dim-zone-tag:hover) {
+  background: rgba(255, 255, 255, 0.96);
+  border-color: #2563eb;
+  color: #2563eb;
+}
+
+:deep(.site-blank-pin) {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.96);
+  border: 1.5px solid #ea580c;
+  color: #9a3412;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 2px 8px rgba(234, 88, 12, 0.22);
+  transition: transform 0.14s ease, box-shadow 0.14s ease;
+}
+
+:deep(.site-blank-pin strong) {
+  color: #ea580c;
+  font-weight: 700;
+}
+
+:deep(.site-blank-pin.is-underserved) {
+  border-color: #d97706;
+  color: #92400e;
+  box-shadow: 0 2px 8px rgba(217, 119, 6, 0.18);
+}
+
+:deep(.site-blank-pin.is-underserved strong) {
+  color: #d97706;
+}
+
+:deep(.site-blank-pin.is-focused),
+:deep(.site-blank-pin:hover) {
+  background: #ea580c;
+  border-color: #c2410c;
+  color: #ffffff;
+  transform: scale(1.06);
+}
+
+:deep(.site-blank-pin.is-focused strong),
+:deep(.site-blank-pin:hover strong) {
+  color: #ffffff;
+}
+
+.service-legend-swatch.is-gap-critical {
+  background: rgba(251, 146, 60, 0.55);
+  border-color: #ea580c;
+}
+
+.service-legend-swatch.is-gap-underserved {
+  background: rgba(251, 191, 36, 0.42);
+  border-color: #d97706;
+}
+
+.service-legend-swatch.is-gap-fringe {
+  background: rgba(203, 213, 225, 0.5);
+  border-color: #94a3b8;
+}
+
+.service-legend-swatch.is-gap-served {
+  background: rgba(226, 232, 240, 0.4);
+  border-color: #cbd5e1;
+}
+
+.service-legend-swatch.is-atlas-buffer {
+  border-radius: 50%;
+  background: rgba(251, 146, 60, 0.2);
+  border-color: #ea580c;
+}
+
+.service-legend-swatch.is-atlas-buildable {
+  background: rgba(129, 140, 248, 0.72);
+  border-color: #4338ca;
+}
+
+.relief-legend-inline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.rl-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 9.8px;
+  color: #334155;
+  font-weight: 600;
+}
+
+.rl-line {
+  display: inline-block;
+  width: 14px;
+  height: 0;
+  border-top-style: dashed;
+}
+
+.rl-line.is-strong { border-top-width: 2.6px; border-top-color: #059669; }
+.rl-line.is-medium { border-top-width: 2px; border-top-color: #0284c7; }
+.rl-line.is-mild { border-top-width: 1.5px; border-top-color: #64748b; border-top-style: dotted; }
+
+:deep(.site-contour-badge) {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.94);
+  border: 1.5px solid #047857;
+  color: #064e3b;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.18);
+}
+
+:deep(.site-contour-badge.is-real) {
+  background: rgba(6, 78, 59, 0.88);
+  border-color: #4ade80;
+  color: #ecfdf5;
+}
+
+:deep(.site-contour-badge.is-selected) {
+  background: #facc15;
+  border-color: #854d0e;
+  color: #422006;
+  transform: scale(1.06);
 }
 </style>
