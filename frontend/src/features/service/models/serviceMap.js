@@ -146,6 +146,13 @@ export function extractServiceStationDetail(feature, timePeriod = 'morning', opt
     freeParkingMinutes: toFiniteOrNull(props.free_parking_minutes),
     isSimulated: Boolean(props.is_simulated),
     dataNature: props.data_nature || null,
+    placementType: props.placement_type || null,
+    hostBuildingName: props.host_building_name || null,
+    hostBuildingHeightM: toFiniteOrNull(props.host_building_height_m),
+    mergedPoiCount: toFiniteOrNull(props.merged_poi_count),
+    mergedPoiNames: Array.isArray(props.merged_poi_names) ? props.merged_poi_names : null,
+    subBrands: Array.isArray(props.sub_brands) ? props.sub_brands : null,
+    mergeReason: props.merge_reason || null,
     roadAnnotation,
   }
 }

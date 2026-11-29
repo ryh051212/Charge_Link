@@ -49,9 +49,17 @@ export function fetchWeiduPois({ signal } = {}) {
   })
 }
 
-// 请求许昌市魏都区充电地点 GeoJSON
+// 请求许昌市魏都区充电地点 GeoJSON（原 S04 247 站点口径）
 export function fetchWeiduStations({ signal } = {}) {
   return fetchControlledGeoJSON('/api/stations', '魏都区充电站点', {
+    signal,
+    requireNonEmpty: true,
+  })
+}
+
+// 请求 S08 物理去重与地库识别后的实体充电站 GeoJSON（用于 3D 城市场景防穿模与去重展示）
+export function fetchWeiduDedupStations({ signal } = {}) {
+  return fetchControlledGeoJSON('/api/stations-dedup', '魏都区物理去重充电站点', {
     signal,
     requireNonEmpty: true,
   })
@@ -215,6 +223,44 @@ export async function evaluateSiteSelectionPoint({
   const data = await response.json()
   if (!data || typeof data.feasible !== 'boolean' || !Array.isArray(data.checks)) {
     throw new Error('选点可建性判别响应格式无效')
+  }
+  return data
+}
+
+// 获取选址坐标周边 1km（可调半径）魏都区实测 3D 建筑、分层地标、路网与水系局部场景（WGS84）
+export async function fetchLocalCity3DScene({
+  lng,
+  lat,
+  radiusM = 1000,
+  signal,
+} = {}) {
+  const params = new URLSearchParams({
+    lng: String(lng),
+    lat: String(lat),
+    radiusM: String(radiusM || 1000),
+  })
+  const response = await fetch(`/api/city3d/local-scene?${params.toString()}`, {
+    method: 'GET',
+    signal,
+    headers: {
+      Accept: 'application/json',
+    },
+  })
+
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}`
+    try {
+      const payload = await response.json()
+      if (payload?.error) detail = payload.error
+    } catch {
+      // 保留 HTTP 状态码提示
+    }
+    throw new Error(`加载局部 3D 城市建筑数据失败（${detail}）`)
+  }
+
+  const data = await response.json()
+  if (!data || !data.buildings || !data.stats) {
+    throw new Error('局部 3D 场景响应格式无效：缺少 buildings 或 stats')
   }
   return data
 }

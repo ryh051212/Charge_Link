@@ -5,6 +5,7 @@ import {
   fetchServiceVoronoi,
   fetchStationRoadAnnotations,
   fetchWeiduBoundary,
+  fetchWeiduDedupStations,
   fetchWeiduPois,
   fetchWeiduRoadSpeeds,
   fetchWeiduStations,
@@ -54,6 +55,8 @@ import {
 import { useMapLocation } from '../composables/useMapLocation.js'
 // 导入仿高德右下角底图图层切换器子组件
 import MapBasemapSwitcher from './MapBasemapSwitcher.vue'
+// 导入全画布浅灰 3D 城市空间沙盘组件（点击 3D 时无缝切换，含实时充电站车辆与选址缓冲区/待建设区）
+import Weidu3DCityCanvas from './Weidu3DCityCanvas.vue'
 // 导入服务监控纯数据模型（单站详情已升级为右侧 Atlas 悬浮抽屉，与需求分析共享同一个高德地图实例）
 import { formatStationShortTitle } from '../../service/models/serviceLiveStatus.js'
 import {
@@ -154,6 +157,7 @@ const DEFAULT_3D_FOCUS_WGS84 = [113.852, 34.035]
 // 【状态区 1：DOM 引用与弹窗投影坐标】
 const mapStageEl = ref(null)
 const mapContainerEl = ref(null)
+const weidu3dRef = ref(null)
 const mapStageSize = ref({ width: 800, height: 540 })
 const selectedGridPixelPoint = ref(null)
 const selectedServiceStationPixelPoint = ref(null)
@@ -205,6 +209,7 @@ const stationTotalCount = ref(0)
 const rawHexGridWgs84 = shallowRef(null)
 const rawPoisWgs84 = shallowRef(null)
 const rawStationsWgs84 = shallowRef(null)
+const rawDedupStationsWgs84 = shallowRef(null)
 const rawRoadSpeedsWgs84 = shallowRef(null)
 const stationRoadAnnotations = shallowRef(null)
 const serviceVoronoiPayload = shallowRef(null)
@@ -407,6 +412,58 @@ const selectedGridDetail = computed(() => (
   getGridDemandDetail(demandSnapshot.value, props.selectedGrid?.gridId)
 ))
 
+// 为 3D 实景城市底面合成带实时需求指数的六边形 GeoJSON
+const enrichedHexGridFor3D = computed(() => {
+  const raw = rawHexGridWgs84.value
+  if (!raw?.features?.length) return null
+  const byId = demandSnapshot.value?.byGridId || {}
+  return {
+    type: 'FeatureCollection',
+    features: raw.features.map(feat => {
+      const gid = feat?.properties?.gridId
+      const metric = gid ? byId[gid] : null
+      return {
+        ...feat,
+        properties: {
+          ...feat.properties,
+          demandIndex: typeof metric?.demandIndex === 'number' ? metric.demandIndex : null,
+        },
+      }
+    }),
+  }
+})
+
+// 为 3D 实景城市底面输出当前生效的服务监控 10 分钟泰森 GeoJSON
+const activeVoronoiFor3D = computed(() => {
+  const payload = serviceVoronoiPayload.value
+  if (!payload || serviceActiveMode.value !== 'partition') return null
+  if (voronoiMode.value === 'single') {
+    const sid = activeSingleVoronoiId.value
+    const feat = payload.voronoi?.features?.find(f => String(f?.properties?.stationId) === String(sid))
+    if (!feat) return null
+    return {
+      type: 'FeatureCollection',
+      features: [{
+        ...feat,
+        properties: { ...feat.properties, fillColor: '#ddd6fe', strokeColor: '#7c3aed' },
+      }],
+    }
+  }
+  const feats = payload.voronoi?.features || []
+  if (feats.length === 0) return null
+  return {
+    type: 'FeatureCollection',
+    features: feats.map((feat, idx) => ({
+      ...feat,
+      properties: {
+        ...feat.properties,
+        fillColor: ['#e0e7ff', '#d1fae5', '#fef3c7', '#fce7f3', '#e0f2fe', '#ede9fe'][idx % 6],
+        strokeColor: '#64748b',
+      },
+    })),
+  }
+})
+
 // 【计算流水线 ④：高需求 Top 20 榜单】
 const topDemandGrids = computed(() => (
   buildTopDemandGrids(rawHexGridWgs84.value, demandSnapshot.value, { limit: 20 })
@@ -455,6 +512,15 @@ const serviceStationSummary = computed(() => (
     stationRoadAnnotations: stationRoadAnnotations.value,
   })
 ))
+
+// 供全城 3D 沙盘使用的 S08 物理去重与楼内/地库识别站点列表（无去重文件时优雅回退原 247 集并走前端防穿模聚合）
+const dedupStationsFor3D = computed(() => {
+  if (!rawDedupStationsWgs84.value) return serviceStationSummary.value.stations
+  return summarizeServiceStations(rawDedupStationsWgs84.value, props.timePeriod, {
+    dayType: props.dayType,
+    stationRoadAnnotations: stationRoadAnnotations.value,
+  }).stations
+})
 
 const selectedServiceStation = computed(() => (
   serviceStationSummary.value.stations.find(item => item.id === selectedServiceStationId.value) || null
@@ -694,28 +760,115 @@ function toggleBoundaryVisibility() {
   }
 }
 
-// 切换高德官方全城 3D 建筑物模式：开启时倾斜视角并在远景时推进至 16 级近景让满城 3D 建筑立即可见
+// 切换 2D 高德地图 ⇄ 全画布浅灰 3D 魏都城市实景沙盘：
+// - 开启 3D 时：继承当前 2D 精确中心与缩放（远景自动聚焦当前选中站点/选址缓冲区或核心商圈），丝滑仰起为 3D 城市透视；
+// - 切回 2D 时：将 3D 当前精确中心与缩放同步回高德 2D 地图并平滑回平切回，保持零闪烁与零状态丢失。
+function resolveCurrent2DCameraWgs84() {
+  if (!map) {
+    return { lng: DEFAULT_3D_FOCUS_WGS84[0], lat: DEFAULT_3D_FOCUS_WGS84[1], zoom: 14.2 }
+  }
+  const center = map.getCenter?.()
+  const rawZoom = typeof map.getZoom === 'function' ? map.getZoom() : 13.8
+  const gcj = center ? [center.lng ?? center.getLng?.(), center.lat ?? center.getLat?.()] : null
+  const wgs = gcj && Number.isFinite(gcj[0]) && Number.isFinite(gcj[1])
+    ? fromMapCoordinate(gcj, 'street')
+    : DEFAULT_3D_FOCUS_WGS84
+  return { lng: wgs[0], lat: wgs[1], zoom: rawZoom }
+}
+
 function toggle3DMode() {
   const next3D = !is3DMode.value
   is3DMode.value = next3D
   syncAmapDisplayLayers()
-  if (!map) return
 
   if (next3D) {
-    const currentZ = map.getZoom()
-    if (currentZ < 15.2) {
-      const targetWgs84 = props.selectedGrid?.centerLng != null && props.selectedGrid?.centerLat != null
-        ? [props.selectedGrid.centerLng, props.selectedGrid.centerLat]
-        : DEFAULT_3D_FOCUS_WGS84
-      map.setZoomAndCenter(DEFAULT_3D_MIN_ZOOM, toMapCoordinate(targetWgs84, 'street'), false, 600)
+    const cam = resolveCurrent2DCameraWgs84()
+    let targetLng = cam.lng
+    let targetLat = cam.lat
+    let targetZoom = cam.zoom
+
+    // 若当前视野较远或处于选址激活缓冲区，优先对焦当前业务焦点（选址缓冲/拟建站 → 服务选中站 → 选中网格 → 魏都核心）
+    const siteCtx = props.siteSelectionContext
+    const activeBufferCenter = isSitesTab.value
+      ? (siteCtx?.bufferZone?.clickCoordinates || siteCtx?.bufferZone?.coordinates || null)
+      : null
+    if (Array.isArray(activeBufferCenter) && activeBufferCenter.length >= 2) {
+      targetLng = Number(activeBufferCenter[0])
+      targetLat = Number(activeBufferCenter[1])
+      targetZoom = Math.max(14.5, Math.min(targetZoom, 15.2))
+    } else if (targetZoom < 14.8) {
+      const siteFocus = isSitesTab.value
+        ? (siteCtx?.candidates?.find(c => c?.isCustom)?.coordinates
+          || siteCtx?.candidates?.find(c => c?.id === siteCtx?.selectedCandidateId)?.coordinates)
+        : null
+      if (Array.isArray(siteFocus) && siteFocus.length >= 2) {
+        targetLng = Number(siteFocus[0])
+        targetLat = Number(siteFocus[1])
+        targetZoom = 15.6
+      } else if (isMonitoringTab.value && selectedServiceStation.value) {
+        targetLng = selectedServiceStation.value.lng
+        targetLat = selectedServiceStation.value.lat
+        targetZoom = 16.4
+      } else if (props.selectedGrid?.centerLng != null && props.selectedGrid?.centerLat != null) {
+        targetLng = props.selectedGrid.centerLng
+        targetLat = props.selectedGrid.centerLat
+        targetZoom = 15.4
+      } else {
+        targetLng = DEFAULT_3D_FOCUS_WGS84[0]
+        targetLat = DEFAULT_3D_FOCUS_WGS84[1]
+        targetZoom = 15.2
+      }
     }
-    map.setPitch(DEFAULT_3D_PITCH, false, 600)
-    map.setRotation(DEFAULT_3D_ROTATION, false, 600)
+
+    weidu3dRef.value?.enterFrom2DCamera?.({
+      lng: targetLng,
+      lat: targetLat,
+      zoom: targetZoom,
+      pitch: 56,
+      bearing: -14,
+    })
     return
   }
 
-  map.setPitch(0, false, 500)
-  map.setRotation(0, false, 500)
+  const exitCam = weidu3dRef.value?.easeToFlatForExit?.()
+  if (map) {
+    if (exitCam && Number.isFinite(exitCam.lng) && Number.isFinite(exitCam.lat)) {
+      map.setZoomAndCenter(
+        Math.max(11.2, Math.min(18.5, exitCam.zoom)),
+        toMapCoordinate([exitCam.lng, exitCam.lat], 'street'),
+        true,
+      )
+    }
+    map.setPitch(0, true)
+    map.setRotation(0, true)
+    currentBearing.value = 0
+  }
+}
+
+// 3D 沙盘交互回调：同步联动 ChargeLink 既有的站点详情抽屉、六边形选中、选址扫缓冲与落点建站
+function handle3DSelectStation(stationId) {
+  const matched = serviceStationSummary.value.stations.find(s => String(s.id) === String(stationId))
+  if (!matched) return
+  if (isMonitoringTab.value) {
+    selectedServiceStationId.value = matched.id
+    syncSelectedServiceHalo(matched)
+  }
+  weidu3dRef.value?.flyToLocation?.({ lng: matched.lng, lat: matched.lat, zoom: 18.2, pitch: 62 })
+}
+
+function handle3DSelectGridAt({ lng, lat }) {
+  if (!rawHexGridWgs84.value) return
+  const located = findHexGridSummaryAtLngLat(rawHexGridWgs84.value, lng, lat)
+  if (!located) return
+  userHasManuallyChangedGrid = true
+  calloutOpen.value = true
+  emit('select-grid', located)
+}
+
+function handle3DBearingChange(bearing) {
+  if (Number.isFinite(bearing)) {
+    currentBearing.value = -bearing
+  }
 }
 
 function toggleHexGridVisibility() {
@@ -1522,7 +1675,11 @@ function focusRoad(roadSummary) {
       syncRoadNetworkStyles()
     }
   }
-  if (!map || !Array.isArray(coords) || coords.length < 2) return
+  if (!Array.isArray(coords) || coords.length < 2) return
+  if (is3DMode.value) {
+    weidu3dRef.value?.flyToLocation?.({ lng: coords[0], lat: coords[1], zoom: 16.0, pitch: 58 })
+  }
+  if (!map) return
   map.setZoomAndCenter(
     Math.max(map.getZoom(), is3DMode.value ? DEFAULT_3D_MIN_ZOOM : 15),
     toMapCoordinate(coords, 'street'),
@@ -2074,10 +2231,70 @@ function syncSiteSelectionOverlays({ fitView = false } = {}) {
   }
 }
 
+let siteCompareFocusMarker = null
+let siteCompareFocusTimer = null
+
+function clearSiteCompareFocusMarker() {
+  if (siteCompareFocusTimer !== null) {
+    window.clearTimeout(siteCompareFocusTimer)
+    siteCompareFocusTimer = null
+  }
+  if (siteCompareFocusMarker && map) {
+    map.remove(siteCompareFocusMarker)
+  }
+  siteCompareFocusMarker = null
+}
+
 function focusSiteCandidate(candidate) {
-  if (!map || !candidate?.coordinates) return
+  if (!candidate?.coordinates) return
+  if (is3DMode.value) {
+    weidu3dRef.value?.flyToLocation?.({
+      lng: Number(candidate.coordinates[0]),
+      lat: Number(candidate.coordinates[1]),
+      zoom: 16.8,
+      pitch: 60,
+    })
+  }
+  if (!map) return
   const gcj = toMapCoordinate(candidate.coordinates, 'street')
-  map.setZoomAndCenter(14.8, gcj, false, 380)
+  map.setZoomAndCenter(15.6, gcj, false, 420)
+}
+
+// 响应底部对比地图点击任意网格/空白位置：平滑飞往该坐标并放大比例尺至近景（默认 16.2 级）
+function focusSiteLocation(coordinates, { zoom = 16.2 } = {}) {
+  if (!Array.isArray(coordinates) || coordinates.length < 2) return
+  const lng = Number(coordinates[0])
+  const lat = Number(coordinates[1])
+  if (!Number.isFinite(lng) || !Number.isFinite(lat)) return
+
+  if (is3DMode.value) {
+    weidu3dRef.value?.flyToLocation?.({ lng, lat, zoom: Math.max(16.2, zoom), pitch: 58 })
+  }
+  if (!map) return
+
+  const gcj = toMapCoordinate([lng, lat], 'street')
+  const currentZoom = typeof map.getZoom === 'function' ? map.getZoom() : 12
+  const targetZoom = Math.max(currentZoom, zoom)
+  map.setZoomAndCenter(targetZoom, gcj, false, 480)
+
+  if (AMapRef) {
+    clearSiteCompareFocusMarker()
+    siteCompareFocusMarker = new AMapRef.CircleMarker({
+      center: gcj,
+      radius: 13,
+      strokeColor: '#2563eb',
+      strokeWeight: 2.5,
+      strokeOpacity: 0.92,
+      fillColor: '#3b82f6',
+      fillOpacity: 0.22,
+      zIndex: 135,
+      bubble: true,
+    })
+    map.add(siteCompareFocusMarker)
+    siteCompareFocusTimer = window.setTimeout(() => {
+      clearSiteCompareFocusMarker()
+    }, 2400)
+  }
 }
 
 function applySiteContourViewMode(mode) {
@@ -2221,8 +2438,18 @@ async function loadWeiduStations() {
   stationsError.value = ''
 
   try {
-    const rawWgs84Stations = await fetchWeiduStations({ signal: controller.signal })
+    const [rawStationsResult, dedupStationsResult] = await Promise.allSettled([
+      fetchWeiduStations({ signal: controller.signal }),
+      fetchWeiduDedupStations({ signal: controller.signal }),
+    ])
     if (controller.signal.aborted || isUnmounted) return
+    if (rawStationsResult.status !== 'fulfilled') {
+      throw rawStationsResult.reason
+    }
+    const rawWgs84Stations = rawStationsResult.value
+    if (dedupStationsResult.status === 'fulfilled') {
+      rawDedupStationsWgs84.value = dedupStationsResult.value
+    }
 
     rawStationsWgs84.value = rawWgs84Stations
     stationTotalCount.value = rawWgs84Stations.features.length
@@ -2355,27 +2582,41 @@ function fitDistrictBounds({ immediate = false } = {}) {
 }
 
 function resetDistrictView() {
+  if (is3DMode.value) {
+    weidu3dRef.value?.resetDistrict?.()
+    return
+  }
   if (!map) return
   if (fitDistrictBounds({ immediate: false })) return
   map.setZoomAndCenter(DEFAULT_MAP_ZOOM, toMapCoordinate(WEIDU_CENTER_WGS84, 'street'), false, 500)
-  map.setPitch(is3DMode.value ? DEFAULT_3D_PITCH : 0, false, 450)
-  map.setRotation(is3DMode.value ? DEFAULT_3D_ROTATION : 0, false, 450)
+  map.setPitch(0, false, 450)
+  map.setRotation(0, false, 450)
 }
 
 function resetNorthBearing() {
+  if (is3DMode.value) {
+    weidu3dRef.value?.resetNorth?.()
+    return
+  }
   if (!map) return
   map.setRotation(0, false, 300)
-  if (!is3DMode.value) {
-    map.setPitch(0, false, 300)
-  }
+  map.setPitch(0, false, 300)
 }
 
 function zoomInMap() {
+  if (is3DMode.value) {
+    weidu3dRef.value?.zoomIn?.()
+    return
+  }
   if (!map) return
   map.zoomIn()
 }
 
 function zoomOutMap() {
+  if (is3DMode.value) {
+    weidu3dRef.value?.zoomOut?.()
+    return
+  }
   if (!map) return
   map.zoomOut()
 }
@@ -2413,7 +2654,11 @@ function handleSelectSearchSuggestion(item) {
 }
 
 function focusStation(station) {
-  if (!map || typeof station?.lng !== 'number' || typeof station?.lat !== 'number') return
+  if (typeof station?.lng !== 'number' || typeof station?.lat !== 'number') return
+  if (is3DMode.value) {
+    weidu3dRef.value?.flyToLocation?.({ lng: station.lng, lat: station.lat, zoom: 18.2, pitch: 62 })
+  }
+  if (!map) return
   map.setZoomAndCenter(
     Math.max(map.getZoom(), is3DMode.value ? DEFAULT_3D_MIN_ZOOM : 15.5),
     toMapCoordinate([station.lng, station.lat], 'street'),
@@ -2427,7 +2672,16 @@ function focusGrid(gridSummary) {
   userHasManuallyChangedGrid = true
   calloutOpen.value = true
   emit('select-grid', gridSummary)
-  if (!map || typeof gridSummary.centerLng !== 'number' || typeof gridSummary.centerLat !== 'number') return
+  if (typeof gridSummary.centerLng !== 'number' || typeof gridSummary.centerLat !== 'number') return
+  if (is3DMode.value) {
+    weidu3dRef.value?.flyToLocation?.({
+      lng: gridSummary.centerLng,
+      lat: gridSummary.centerLat,
+      zoom: 15.6,
+      pitch: 56,
+    })
+  }
+  if (!map) return
   map.setZoomAndCenter(
     Math.max(map.getZoom(), is3DMode.value ? DEFAULT_3D_MIN_ZOOM : 13.8),
     toMapCoordinate([gridSummary.centerLng, gridSummary.centerLat], 'street'),
@@ -2453,6 +2707,7 @@ defineExpose({
   focusServiceStation,
   focusRoad,
   focusSiteCandidate,
+  focusSiteLocation,
   selectMapMode,
   setHexSideLength,
   toggleBoundaryVisibility,
@@ -2490,6 +2745,7 @@ onMounted(async () => {
           }
         }
         map?.resize?.()
+        weidu3dRef.value?.resize?.()
         updateSelectedGridProjection()
         updateSelectedServiceStationProjection()
       })
@@ -2628,6 +2884,7 @@ onBeforeUnmount(() => {
     map.off('click', handleMapClick)
     clearHexGridOverlays()
     clearSiteSelectionOverlays()
+    clearSiteCompareFocusMarker()
     clearPoiOverlays()
     clearRoadOverlays()
     clearVoronoiOverlays()
@@ -2665,6 +2922,27 @@ onBeforeUnmount(() => {
       :class="{ 'is-site-picking': isSitesTab && props.siteSelectionContext?.pickMode }"
     >
       <div ref="mapContainerEl" class="map-canvas"></div>
+
+      <!-- 全画布浅灰 3D 城市空间沙盘（点击右下角 3D 按钮时平滑仰起切入，点击 2D 无缝回切高德平面地图） -->
+      <Weidu3DCityCanvas
+        ref="weidu3dRef"
+        :active="is3DMode"
+        :active-tab="props.activeTab"
+        :day-type="props.dayType"
+        :active-hour="props.activeHour"
+        :stations="dedupStationsFor3D"
+        :selected-station-id="selectedServiceStationId"
+        :hex-grid-geojson="enrichedHexGridFor3D"
+        :selected-grid-id="props.selectedGrid?.gridId || ''"
+        :voronoi-geojson="activeVoronoiFor3D"
+        :site-selection-context="props.siteSelectionContext"
+        @bearing-change="handle3DBearingChange"
+        @select-station="handle3DSelectStation"
+        @select-grid-at="handle3DSelectGridAt"
+        @pick-site-point="coords => emit('pick-site-point', coords)"
+        @place-site-in-buffer="coords => emit('place-site-in-buffer', coords)"
+        @select-site-candidate="id => emit('select-site-candidate', id)"
+      />
 
       <!-- 全应用 Atlas 顶部居中悬浮视图切换胶囊 -->
       <div
@@ -3101,12 +3379,12 @@ onBeforeUnmount(() => {
           type="button"
           class="map-3d-btn"
           :class="{ 'is-active': is3DMode }"
-          :title="is3DMode ? '当前已开启高德 3D 建筑模式，点击切回 2D 平面视角' : '切换至高德 3D 倾斜视角并展示全城 3D 建筑楼块'"
-          :aria-label="is3DMode ? '切回 2D 平面视图' : '开启 3D 建筑图层'"
+          :title="is3DMode ? '当前处于浅灰 3D 城市模型，点击切回 2D 平面地图' : '切换至浅灰 3D 城市实景模型（含实时充电站车辆与选址缓冲区）'"
+          :aria-label="is3DMode ? '切回 2D 平面地图' : '切换至 3D 城市模型'"
           :aria-pressed="is3DMode"
           @click="toggle3DMode"
         >
-          {{ is3DMode ? '3D' : '2D' }}
+          {{ is3DMode ? '2D' : '3D' }}
         </button>
 
         <div class="zoom-controls" aria-label="地图缩放控制">
@@ -3394,6 +3672,8 @@ onBeforeUnmount(() => {
 }
 
 .map-canvas {
+  position: relative;
+  z-index: 1;
   width: 100%;
   height: 100%;
   background: #eef2f6;

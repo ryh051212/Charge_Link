@@ -2,10 +2,15 @@
 import { computed, ref } from 'vue'
 import { useResizableCard } from '../../service/composables/useResizableCard.js'
 
-// Atlas × Felt 风格「新增选址」底部双形态悬浮「空间覆盖与公平性」面板（高 48px ⇄ 208px 展开态）：
-// 1. 形态 A（默认）：48px 居中悬浮摘要胶囊（方案快捷切换 + 10 分覆盖变化 + 一键展开）；
-// 2. 形态 B（展开）：去除旧版冗余多行对比表与右侧踏勘大框，直接横向呈现四列「空间覆盖与公平性对比」编辑风核心卡片
-//    （10 分钟覆盖率 + 盲区清零进展 + 全区平均车程 + 空间公平度 Gini），点击顶栏方案胶囊即时联动刷新。
+// Atlas × Felt 风格「新增选址」底部双形态悬浮看板（聚焦建设所在六边形及可影响局域，不按全区稀释）：
+// 1. 形态 A（默认）：48px 居中悬浮摘要胶囊（所在六边形编号 + 方案切换 + 局部减压幅度与受惠格数 + 一键展开）；
+// 2. 形态 B（展开）：顶部提供「空间对比 / 数据变化」双 Tab 切换：
+//    - Tab 1「空间对比」（默认）：左右双联局域放大同步 SVG 地图——
+//      · 左图聚焦「建设所在六边形 + 周边影响圈」，可一键切换「需求分布（本区充电压力热力）」与「服务分布（本区现状车程与既有在服站）」；
+//      · 右图同比例放大展示「建后减压影响与主减压方向」：按真实压力减轻百分比分级着色（深翠绿强减压 / 电光蓝中减压 / 天蓝轻缓解），
+//        格内标注减压幅度，并从新增站绘出指向真正减压方向的箭头向量与方向减压标签；
+//      · 点击左右地图任意六边形、空白位置或新增站标点，同步锁定高亮并驱动主地图平滑飞至该位置且放大比例尺至 16.2 级近景。
+//    - Tab 2「数据变化」：四张聚焦当前六边形与影响圈的定量变化卡（所在格充电压力 / 局域供给扩容 / 影响圈平均车程 / 主减压方向与老站分流）。
 
 const props = defineProps({
   zoneCode: {
@@ -28,6 +33,34 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  localImpact: {
+    type: Object,
+    default: null,
+  },
+  boundaryGeojson: {
+    type: Object,
+    default: null,
+  },
+  hexGridGeojson: {
+    type: Object,
+    default: null,
+  },
+  stations: {
+    type: Array,
+    default: () => [],
+  },
+  candidates: {
+    type: Array,
+    default: () => [],
+  },
+  relievedStations: {
+    type: Array,
+    default: () => [],
+  },
+  selectedCandidateId: {
+    type: String,
+    default: '',
+  },
   maxStations: {
     type: Number,
     default: 2,
@@ -42,6 +75,8 @@ const emit = defineEmits([
   'select-plan',
   'generate-plan',
   'change-max-stations',
+  'focus-location',
+  'open-3d-preview',
 ])
 
 function stepBudget(delta) {
@@ -51,6 +86,10 @@ function stepBudget(delta) {
 
 const cardRef = ref(null)
 const expanded = ref(false)
+const activeViewTab = ref('maps') // 'maps' | 'data'
+const leftMapLayer = ref('demand') // 'demand' | 'service'
+const hoveredGridId = ref('')
+const selectedGridId = ref('')
 
 const {
   isResizing,
@@ -60,71 +99,383 @@ const {
 } = useResizableCard({
   cardRef,
   baseWidth: 760,
-  baseHeight: 208,
-  minHeight: 184,
-  maxHeight: 300,
+  baseHeight: 304,
+  minHeight: 240,
+  maxHeight: 430,
   invertY: true,
 })
 
-const evalData = computed(() => props.activePlan?.evaluation || null)
+const local = computed(() => props.localImpact || null)
+const localSummary = computed(() => local.value?.summary || null)
+const hasAddedStations = computed(() => Boolean(local.value?.hasAddedPlan))
 
-const spatial = computed(() => {
-  if (props.spatialImpact) return props.spatialImpact
-  const ev = evalData.value
-  if (!ev) return null
+// ==================== Tab 2：局域定量变化派生指标 ====================
+const anchorPressureBars = computed(() => {
+  const s = localSummary.value
+  if (!s) return { afterPct: 0, dropPct: 0 }
+  const before = Math.max(0, Math.min(100, s.anchorBeforePressure || 0))
+  const after = Math.max(0, Math.min(before, s.anchorAfterPressure || 0))
   return {
-    beforeCoveragePct: ev.baselineCoveragePct ?? 0,
-    afterCoveragePct: ev.planCoveragePct ?? 0,
-    gainPctPoints: ev.gainPctPoints ?? 0,
-    baselineBlindCount: (ev.newlyCoveredGridCount ?? 0) + (ev.uncoveredGridCount ?? 0),
-    afterBlindCount: ev.uncoveredGridCount ?? 0,
-    newlyCoveredGridCount: ev.newlyCoveredGridCount ?? 0,
-    beforeAvgMinutes: null,
-    afterAvgMinutes: null,
-    avgMinutesDrop: 0,
-    improvedGridCount: 0,
-    beforeGini: 0,
-    afterGini: 0,
-    giniDelta: 0,
-    equityImproved: false,
-    highDemandZeroImproved: 0,
+    afterPct: after,
+    dropPct: Math.max(0, before - after),
   }
 })
 
-const coverageSegments = computed(() => {
-  const s = spatial.value
-  if (!s) return { basePct: 0, gainPct: 0 }
-  const basePct = Math.max(0, Math.min(100, s.beforeCoveragePct || 0))
-  const afterPct = Math.max(basePct, Math.min(100, s.afterCoveragePct || basePct))
+const supplyRatioBars = computed(() => {
+  const s = localSummary.value
+  if (!s || !s.localAfterGuns) return { basePct: 0, addPct: 0 }
+  const total = Math.max(1, s.localAfterGuns)
+  const basePct = Math.min(100, (s.localBeforeGuns / total) * 100)
   return {
     basePct,
-    gainPct: Math.max(0, afterPct - basePct),
+    addPct: Math.max(0, 100 - basePct),
   }
 })
 
-const blindClearedPct = computed(() => {
-  const s = spatial.value
-  if (!s || !s.baselineBlindCount) return 0
-  return Math.min(100, Math.round((s.newlyCoveredGridCount / s.baselineBlindCount) * 100))
+// ==================== Tab 1：局域放大双联对比 SVG 地图投影 ====================
+const MAP_W = 280
+const MAP_H = 186
+const MAP_PAD = 10
+const COS_WEIDU_LAT = Math.cos((34.035 * Math.PI) / 180)
+
+// 基于当前建设六边形影响圈（localGrids）自动计算局域放大包围盒，让目标六边形及周边 2 环清晰饱满呈现
+const localProjection = computed(() => {
+  const grids = local.value?.localGrids || []
+  let minLng = Infinity
+  let maxLng = -Infinity
+  let minLat = Infinity
+  let maxLat = -Infinity
+
+  for (const g of grids) {
+    for (const pt of g.ring || []) {
+      if (!Array.isArray(pt) || pt.length < 2) continue
+      if (pt[0] < minLng) minLng = pt[0]
+      if (pt[0] > maxLng) maxLng = pt[0]
+      if (pt[1] < minLat) minLat = pt[1]
+      if (pt[1] > maxLat) maxLat = pt[1]
+    }
+  }
+
+  if (!Number.isFinite(minLng) || maxLng <= minLng || maxLat <= minLat) {
+    const anchor = local.value?.anchorCoords || [113.828, 34.035]
+    minLng = anchor[0] - 0.022
+    maxLng = anchor[0] + 0.022
+    minLat = anchor[1] - 0.018
+    maxLat = anchor[1] + 0.018
+  }
+
+  const spanX = (maxLng - minLng) * COS_WEIDU_LAT
+  const spanY = maxLat - minLat
+  const innerW = MAP_W - MAP_PAD * 2
+  const innerH = MAP_H - MAP_PAD * 2
+  const scale = Math.min(innerW / Math.max(1e-6, spanX), innerH / Math.max(1e-6, spanY))
+  const offsetX = MAP_PAD + (innerW - spanX * scale) / 2
+  const offsetY = MAP_PAD + (innerH - spanY * scale) / 2
+
+  function project(coords) {
+    if (!Array.isArray(coords) || coords.length < 2) return null
+    return {
+      x: offsetX + (coords[0] - minLng) * COS_WEIDU_LAT * scale,
+      y: offsetY + (maxLat - coords[1]) * scale,
+    }
+  }
+
+  function unproject(x, y) {
+    const lng = minLng + (x - offsetX) / (COS_WEIDU_LAT * scale)
+    const lat = maxLat - (y - offsetY) / scale
+    if (!Number.isFinite(lng) || !Number.isFinite(lat)) return null
+    return [lng, lat]
+  }
+
+  const pxPerKm = (1000 / 111200) * scale
+  return { project, unproject, pxPerKm }
 })
 
-const giniStatusText = computed(() => {
-  const delta = spatial.value?.giniDelta
-  if (typeof delta !== 'number' || !Number.isFinite(delta)) return '基本持平'
-  if (delta <= -0.001) return `改善 ${Math.abs(delta).toFixed(3)}`
-  if (delta >= 0.001) return `+${delta.toFixed(3)}`
-  return '基本持平'
+// 左图「需求分布」：按局部充电需求压力（0..100）暖意分层，直观指出周边哪个方向压力最紧绷
+function resolveLeftDemandStyle(g) {
+  const score = g.beforePressureScore || 0
+  if (score >= 65) {
+    return { fill: 'rgba(239, 68, 68, 0.72)', stroke: 'rgba(185, 28, 28, 0.52)' }
+  }
+  if (score >= 45) {
+    return { fill: 'rgba(249, 115, 22, 0.66)', stroke: 'rgba(194, 65, 12, 0.42)' }
+  }
+  if (score >= 25) {
+    return { fill: 'rgba(251, 191, 36, 0.62)', stroke: 'rgba(180, 83, 9, 0.32)' }
+  }
+  if (score > 0) {
+    return { fill: 'rgba(110, 231, 183, 0.56)', stroke: 'rgba(16, 185, 129, 0.34)' }
+  }
+  return { fill: 'rgba(226, 232, 240, 0.45)', stroke: 'rgba(148, 163, 184, 0.28)' }
+}
+
+// 左图「服务分布」：按现状 10 分钟车程与盲区展示本区既有服务快慢
+function resolveLeftServiceStyle(g) {
+  if (!g.baselineCovered || g.beforeMinutes === null) {
+    return { fill: 'rgba(239, 68, 68, 0.58)', stroke: 'rgba(220, 38, 38, 0.48)' }
+  }
+  if (g.beforeMinutes <= 3) {
+    return { fill: 'rgba(13, 148, 136, 0.64)', stroke: 'rgba(15, 118, 110, 0.38)' }
+  }
+  if (g.beforeMinutes <= 6) {
+    return { fill: 'rgba(56, 189, 248, 0.56)', stroke: 'rgba(2, 132, 199, 0.34)' }
+  }
+  return { fill: 'rgba(191, 219, 254, 0.68)', stroke: 'rgba(96, 165, 250, 0.36)' }
+}
+
+// 右图「建后减压结果」：高对比度突出真正减轻充电压力的六边形梯度
+function resolveRightReliefStyle(g, showDelta) {
+  if (!showDelta) {
+    return { fill: 'rgba(226, 232, 240, 0.48)', stroke: 'rgba(148, 163, 184, 0.28)' }
+  }
+  if (g.newlyCovered || g.reliefTier === 'strong') {
+    return { fill: 'rgba(5, 150, 105, 0.78)', stroke: 'rgba(4, 120, 87, 0.72)' }
+  }
+  if (g.reliefTier === 'medium') {
+    return { fill: 'rgba(2, 132, 199, 0.62)', stroke: 'rgba(3, 105, 161, 0.58)' }
+  }
+  if (g.reliefTier === 'mild') {
+    return { fill: 'rgba(56, 189, 248, 0.42)', stroke: 'rgba(14, 165, 233, 0.42)' }
+  }
+  if (!g.coveredAfter) {
+    return { fill: 'rgba(248, 113, 113, 0.32)', stroke: 'rgba(220, 38, 38, 0.3)' }
+  }
+  return { fill: 'rgba(226, 232, 240, 0.44)', stroke: 'rgba(148, 163, 184, 0.24)' }
+}
+
+const projectedLocalCells = computed(() => {
+  const grids = local.value?.localGrids || []
+  if (grids.length === 0) return []
+  const { project } = localProjection.value
+  const showDelta = hasAddedStations.value
+
+  const out = []
+  for (const g of grids) {
+    const pts = []
+    for (const pt of g.ring || []) {
+      const p = project(pt)
+      if (p) pts.push(`${pts.length === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
+    }
+    const center = project(g.centroid)
+    if (pts.length < 3 || !center) continue
+
+    const leftStyle = leftMapLayer.value === 'demand'
+      ? resolveLeftDemandStyle(g)
+      : resolveLeftServiceStyle(g)
+    const rightStyle = resolveRightReliefStyle(g, showDelta)
+
+    const cellLabel = g.isAnchor
+      ? g.gridId
+      : (showDelta && g.reliefPct >= 8 ? `-${Math.round(g.reliefPct)}%` : '')
+
+    out.push({
+      ...g,
+      path: `${pts.join(' ')} Z`,
+      cx: center.x,
+      cy: center.y,
+      leftFill: leftStyle.fill,
+      leftStroke: leftStyle.stroke,
+      rightFill: rightStyle.fill,
+      rightStroke: rightStyle.stroke,
+      cellLabel,
+      isDarkText: !(showDelta && (g.newlyCovered || g.reliefTier === 'strong' || g.reliefTier === 'medium')),
+    })
+  }
+  return out
 })
+
+// 局域范围内的既有充电站投影点（仅显示落入当前局域视窗内的既有站，按枪数微调半径）
+const projectedLocalStations = computed(() => {
+  const { project } = localProjection.value
+  const out = []
+  for (const st of props.stations || []) {
+    if (!st || st.insideBoundary === false) continue
+    const coords = Array.isArray(st.coordinates)
+      ? st.coordinates
+      : (typeof st.lng === 'number' && typeof st.lat === 'number' ? [st.lng, st.lat] : null)
+    const pt = project(coords)
+    if (!pt || pt.x < 4 || pt.x > MAP_W - 4 || pt.y < 4 || pt.y > MAP_H - 4) continue
+    const isUnavailable = st.statusKey === 'unavailable' || st.publicAccess === false
+    const guns = Number(st.gunCount || (st.dcGuns || 0) + (st.acGuns || 0)) || 4
+    out.push({
+      id: st.id,
+      name: st.name || '',
+      x: pt.x,
+      y: pt.y,
+      r: Math.max(2.1, Math.min(4.2, 1.7 + Math.sqrt(guns) * 0.35)),
+      isUnavailable,
+    })
+  }
+  return out
+})
+
+// 局域新增站点标点（带 1km 柔和影响圈）
+const localAddedPins = computed(() => {
+  if (!hasAddedStations.value) return []
+  const { project, pxPerKm } = localProjection.value
+  const ringR = Math.max(22, Math.min(54, pxPerKm * 0.95))
+  return (local.value?.siteSpecs || [])
+    .map(spec => {
+      const pt = project(spec.coordinates)
+      if (!pt) return null
+      return {
+        id: spec.id,
+        code: spec.code,
+        name: spec.name,
+        coordinates: spec.coordinates,
+        x: pt.x,
+        y: pt.y,
+        ringR,
+      }
+    })
+    .filter(Boolean)
+})
+
+// 核心视觉：从建设所在六边形新增站指向「真正减轻充电压力方向」的方向向量箭头
+const reliefDirectionVectors = computed(() => {
+  if (!hasAddedStations.value || !local.value?.anchorCoords) return []
+  const dirs = local.value.primaryDirections || []
+  if (dirs.length === 0) return []
+  const { project } = localProjection.value
+  const origin = project(local.value.anchorCoords)
+  if (!origin) return []
+
+  return dirs
+    .map((dir, idx) => {
+      const target = project(dir.targetCoords)
+      if (!target) return null
+      const dx = target.x - origin.x
+      const dy = target.y - origin.y
+      const dist = Math.hypot(dx, dy)
+      if (dist < 10) return null
+
+      // 起点从新站圆外缘略退 8px，终点落在受惠热区质心方向（保证落在画布安全区内）
+      const ux = dx / dist
+      const uy = dy / dist
+      const startX = origin.x + ux * 9
+      const startY = origin.y + uy * 9
+      const clampedLen = Math.max(28, Math.min(64, dist * (0.82 + dir.strengthNorm * 0.22)))
+      const endX = Math.max(18, Math.min(MAP_W - 18, origin.x + ux * clampedLen))
+      const endY = Math.max(16, Math.min(MAP_H - 24, origin.y + uy * clampedLen))
+      const labelX = Math.max(26, Math.min(MAP_W - 26, endX + ux * 10))
+      const labelY = Math.max(14, Math.min(MAP_H - 22, endY + uy * 8))
+
+      return {
+        key: dir.key,
+        label: dir.shortLabel,
+        avgReliefPct: dir.avgReliefPct,
+        gridCount: dir.gridCount,
+        isTop: idx === 0,
+        x1: startX,
+        y1: startY,
+        x2: endX,
+        y2: endY,
+        labelX,
+        labelY,
+        strokeWidth: idx === 0 ? 2.8 : 2.1,
+        badgeText: `${dir.shortLabel} -${Math.round(dir.avgReliefPct)}%`,
+      }
+    })
+    .filter(Boolean)
+})
+
+const localCellById = computed(() => {
+  const map = new Map()
+  for (const g of local.value?.localGrids || []) {
+    map.set(g.gridId, g)
+  }
+  return map
+})
+
+const activeInspectGridId = computed(() => hoveredGridId.value || selectedGridId.value)
+
+const inspectReadout = computed(() => {
+  const gid = activeInspectGridId.value
+  if (!gid) return null
+  const g = localCellById.value.get(gid)
+  if (!g) return null
+
+  const leftText = leftMapLayer.value === 'demand'
+    ? `压力 ${g.beforePressureScore.toFixed(0)} · 需求 ${g.demand}`
+    : (g.baselineCovered && g.beforeMinutes !== null
+      ? `现状 ${g.beforeMinutes} 分 · 周边 ${g.beforeSupplyGuns} 枪`
+      : '现状 >10 分盲区')
+
+  let rightText = `压力 ${g.beforePressureScore.toFixed(0)}`
+  if (hasAddedStations.value) {
+    if (g.newlyCovered) {
+      rightText = `补盲清零 · 减压 -${g.reliefPct.toFixed(0)}%`
+    } else if (g.reliefPct >= 3) {
+      rightText = `压力 ${g.beforePressureScore.toFixed(0)}→${g.afterPressureScore.toFixed(0)}（-${g.reliefPct.toFixed(0)}%）`
+    } else {
+      rightText = `距站 ${g.distKm}km · 变化微弱`
+    }
+  }
+
+  return {
+    gridId: gid,
+    isAnchor: g.isAnchor,
+    leftText,
+    rightText,
+  }
+})
+
+// 点击局域六边形：双图同步锁定并驱动主地图平滑飞往该六边形、放大比例尺
+function handleClickHexCell(cell) {
+  if (!cell?.centroid) return
+  selectedGridId.value = cell.gridId
+  emit('focus-location', {
+    coordinates: cell.centroid,
+    gridId: cell.gridId,
+    zoom: 16.2,
+  })
+}
+
+function handleClickAddedPin(pin) {
+  if (!pin?.coordinates) return
+  selectedGridId.value = local.value?.anchorGridId || ''
+  emit('focus-location', {
+    coordinates: pin.coordinates,
+    gridId: local.value?.anchorGridId || '',
+    zoom: 16.2,
+  })
+}
+
+// 点击地图空白区域：通过逆投影还原真实经纬度并驱动主地图飞行放大
+function handleClickMapBlank(event) {
+  const svg = event.currentTarget
+  if (!svg || typeof svg.getBoundingClientRect !== 'function') return
+  const rect = svg.getBoundingClientRect()
+  if (!rect.width || !rect.height) return
+  const scale = Math.min(rect.width / MAP_W, rect.height / MAP_H)
+  const drawW = MAP_W * scale
+  const drawH = MAP_H * scale
+  const padX = (rect.width - drawW) / 2
+  const padY = (rect.height - drawH) / 2
+  const svgX = (event.clientX - rect.left - padX) / scale
+  const svgY = (event.clientY - rect.top - padY) / scale
+  if (svgX < 0 || svgX > MAP_W || svgY < 0 || svgY > MAP_H) return
+  const coords = localProjection.value.unproject(svgX, svgY)
+  if (!coords) return
+  selectedGridId.value = ''
+  emit('focus-location', {
+    coordinates: coords,
+    gridId: '',
+    zoom: 16.2,
+  })
+}
 </script>
 
 <template>
-  <!-- 形态 A（默认）：48px 居中 Felt 雾化悬浮方案胶囊 -->
+  <!-- 形态 A（默认）：48px 居中 Felt 雾化悬浮局部影响胶囊 -->
   <section
     v-if="!expanded"
     class="floating-site-dock"
-    aria-label="新增选址方案摘要悬浮条"
+    aria-label="新增选址局域影响摘要悬浮条"
   >
-    <span class="dock-zone-pill">{{ props.zoneCode }}</span>
+    <span class="dock-zone-pill">
+      {{ local ? `${local.anchorGridId} 影响圈` : props.zoneCode }}
+    </span>
 
     <div class="dock-plan-pills" role="tablist" aria-label="快捷切换建设方案">
       <button
@@ -141,36 +492,50 @@ const giniStatusText = computed(() => {
       </button>
     </div>
 
-    <div v-if="evalData" class="dock-metrics">
+    <div v-if="localSummary" class="dock-metrics">
       <span class="dock-cov">
-        {{ evalData.baselineCoveragePct.toFixed(1) }}% →
-        <strong>{{ evalData.planCoveragePct.toFixed(1) }}%</strong>
+        压力 {{ localSummary.anchorBeforePressure.toFixed(0) }} →
+        <strong>{{ localSummary.anchorAfterPressure.toFixed(0) }}</strong>
       </span>
-      <span class="dock-gain" :class="{ 'is-zero': evalData.gainPctPoints <= 0 }">
-        +{{ evalData.gainPctPoints.toFixed(1) }}% · 补{{ evalData.newlyCoveredGridCount }}格
+      <span class="dock-gain" :class="{ 'is-zero': localSummary.anchorReliefPct <= 0 }">
+        {{ localSummary.anchorReliefPct > 0 ? `减压 -${localSummary.anchorReliefPct.toFixed(0)}% · 惠${localSummary.affectedGridCount}格` : '现状基线' }}
       </span>
     </div>
+
+    <button
+      v-if="local?.anchorCoords"
+      type="button"
+      class="dock-3d-pill-btn"
+      title="打开局部 1km 3D 实景踏勘与拟建站模型"
+      @click="emit('open-3d-preview')"
+    >
+      3D 踏勘
+    </button>
 
     <button
       type="button"
       class="dock-expand-btn"
       @click="expanded = true"
     >
-      <span>覆盖与公平</span>
+      <span>局域影响</span>
       <svg viewBox="0 0 12 12" fill="none" aria-hidden="true">
         <path d="M2.5 7.5 6 4l3.5 3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
       </svg>
     </button>
   </section>
 
-  <!-- 形态 B（展开）：横向四列「空间覆盖与公平性对比」Felt 悬浮看板 -->
+  <!-- 形态 B（展开）：建设所在六边形局域双联对比图 + 局部数据变化 Tab 看板 -->
   <section
     v-else
     ref="cardRef"
     class="site-dock-card"
-    :class="{ 'is-resizing': isResizing, 'has-right-drawer': props.hasRightDrawer }"
+    :class="{
+      'is-resizing': isResizing,
+      'has-right-drawer': props.hasRightDrawer,
+      'is-data-tab': activeViewTab === 'data',
+    }"
     :style="resizableStyle"
-    aria-label="空间覆盖与公平性对比面板"
+    aria-label="建设所在六边形局域影响与减压方向对比面板"
   >
     <div
       class="top-resize-strip"
@@ -186,7 +551,29 @@ const giniStatusText = computed(() => {
 
     <header class="dock-head">
       <div class="head-left">
-        <h3 class="dock-title">空间覆盖与公平性</h3>
+        <div class="view-tab-seg" role="tablist" aria-label="局域对比视图切换">
+          <button
+            type="button"
+            role="tab"
+            class="view-tab-btn"
+            :class="{ 'is-active': activeViewTab === 'maps' }"
+            :aria-selected="activeViewTab === 'maps'"
+            @click="activeViewTab = 'maps'"
+          >
+            局域方向图
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="view-tab-btn"
+            :class="{ 'is-active': activeViewTab === 'data' }"
+            :aria-selected="activeViewTab === 'data'"
+            @click="activeViewTab = 'data'"
+          >
+            数据变化
+          </button>
+        </div>
+
         <div class="head-plan-pills" role="tablist" aria-label="切换对比建设方案">
           <button
             v-for="plan in props.plans.slice(0, 5)"
@@ -226,6 +613,15 @@ const giniStatusText = computed(() => {
             +
           </button>
         </div>
+        <button
+          type="button"
+          class="dock-3d-mini-btn"
+          :disabled="!local?.anchorCoords"
+          title="打开局部 1km 3D 实景踏勘与拟建站模型"
+          @click="emit('open-3d-preview')"
+        >
+          3D 踏勘
+        </button>
         <button type="button" class="opt-mini-btn" @click="emit('generate-plan')">
           自动寻优
         </button>
@@ -243,89 +639,396 @@ const giniStatusText = computed(() => {
       </div>
     </header>
 
-    <!-- 四列横向编辑风「空间覆盖与公平性」对比卡片 -->
-    <div v-if="spatial" class="spatial-grid">
-      <!-- 1. 10 分钟覆盖率 -->
+    <!-- Tab 1：局域放大双联对比地图（左：本区需求/服务分布，右：减压热区与主减压方向向量） -->
+    <div v-if="activeViewTab === 'maps'" class="dual-maps-grid">
+      <!-- 左图：所在六边形周边现状（需求分布 ⇄ 服务分布） -->
+      <article class="compare-map-pane" aria-label="建设六边形周边现状图">
+        <div class="pane-head">
+          <div class="pane-title-group">
+            <span class="pane-kicker">{{ local?.anchorGridId || '本区' }} 现状</span>
+            <div class="layer-switch-seg" role="tablist" aria-label="切换本区现状维度">
+              <button
+                type="button"
+                role="tab"
+                class="layer-seg-btn"
+                :class="{ 'is-active': leftMapLayer === 'demand' }"
+                :aria-selected="leftMapLayer === 'demand'"
+                @click="leftMapLayer = 'demand'"
+              >
+                需求分布
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="layer-seg-btn"
+                :class="{ 'is-active': leftMapLayer === 'service' }"
+                :aria-selected="leftMapLayer === 'service'"
+                @click="leftMapLayer = 'service'"
+              >
+                服务分布
+              </button>
+            </div>
+          </div>
+
+          <span class="pane-readout">
+            <template v-if="inspectReadout">
+              <strong>{{ inspectReadout.gridId }}</strong> · {{ inspectReadout.leftText }}
+            </template>
+            <template v-else-if="localSummary">
+              影响圈 {{ local.localGridCount }} 格 · 既有 {{ localSummary.localBeforeGuns }} 枪
+            </template>
+          </span>
+        </div>
+
+        <div class="map-canvas-wrap" @mouseleave="hoveredGridId = ''">
+          <svg
+            v-if="projectedLocalCells.length > 0"
+            class="compare-map-svg"
+            :viewBox="`0 0 ${MAP_W} ${MAP_H}`"
+            preserveAspectRatio="xMidYMid meet"
+            role="img"
+            :aria-label="leftMapLayer === 'demand' ? '建设所在六边形及周边充电压力分布' : '建设所在六边形及周边既有服务分布'"
+            @click="handleClickMapBlank"
+          >
+            <path
+              v-for="cell in projectedLocalCells"
+              :key="`lh-${cell.gridId}`"
+              :d="cell.path"
+              :fill="cell.leftFill"
+              :stroke="selectedGridId === cell.gridId ? '#4f46e5' : (cell.isAnchor ? '#1d4ed8' : (hoveredGridId === cell.gridId ? '#0f172a' : cell.leftStroke))"
+              :stroke-width="selectedGridId === cell.gridId ? 2.4 : (cell.isAnchor ? 2.1 : (hoveredGridId === cell.gridId ? 1.6 : 0.85))"
+              :stroke-dasharray="cell.isAnchor && selectedGridId !== cell.gridId ? '3 2' : undefined"
+              class="hex-cell"
+              @mouseenter="hoveredGridId = cell.gridId"
+              @click.stop="handleClickHexCell(cell)"
+            />
+            <!-- 锚点六边形编号标识 -->
+            <text
+              v-for="cell in projectedLocalCells.filter(c => c.isAnchor)"
+              :key="`la-${cell.gridId}`"
+              :x="cell.cx"
+              :y="cell.cy + 3"
+              text-anchor="middle"
+              class="hex-anchor-label"
+            >
+              {{ cell.gridId }}
+            </text>
+            <!-- 局域既有充电站 -->
+            <circle
+              v-for="st in projectedLocalStations"
+              :key="`ls-${st.id}`"
+              :cx="st.x"
+              :cy="st.y"
+              :r="leftMapLayer === 'service' ? st.r : 2.1"
+              :fill="leftMapLayer === 'service' ? (st.isUnavailable ? '#dc2626' : '#2563eb') : 'rgba(15, 23, 42, 0.45)'"
+              stroke="rgba(255, 255, 255, 0.85)"
+              stroke-width="0.7"
+              class="station-dot"
+            >
+              <title>{{ st.name }}</title>
+            </circle>
+          </svg>
+          <div v-else class="map-empty-state">请在地图选择或点击建设六边形…</div>
+
+          <div class="map-legend-overlay">
+            <template v-if="leftMapLayer === 'demand'">
+              <span class="leg-item"><i class="leg-box" style="background: #6ee7b7"></i>低压</span>
+              <span class="leg-item"><i class="leg-box" style="background: #fbbf24"></i>中压</span>
+              <span class="leg-item"><i class="leg-box" style="background: #f97316"></i>高压</span>
+              <span class="leg-item"><i class="leg-box" style="background: #ef4444"></i>紧缺</span>
+            </template>
+            <template v-else>
+              <span class="leg-item"><i class="leg-box" style="background: #0d9488"></i>≤3分</span>
+              <span class="leg-item"><i class="leg-box" style="background: #38bdf8"></i>3–6分</span>
+              <span class="leg-item"><i class="leg-box" style="background: #bfdbfe"></i>6–10分</span>
+              <span class="leg-item"><i class="leg-box" style="background: #ef4444"></i>盲区</span>
+            </template>
+          </div>
+        </div>
+      </article>
+
+      <!-- 右图：建后减压结果与真正减轻充电压力的方向向量 -->
+      <article class="compare-map-pane is-result" aria-label="新增站点局域减压方向可视化图">
+        <div class="pane-head">
+          <div class="pane-title-group">
+            <span class="pane-kicker is-accent">减压方向</span>
+            <span class="pane-plan-tag">{{ props.activePlan?.shortLabel || '现状' }}</span>
+          </div>
+
+          <span class="pane-readout">
+            <template v-if="inspectReadout">
+              <strong>{{ inspectReadout.gridId }}</strong> · {{ inspectReadout.rightText }}
+            </template>
+            <template v-else-if="hasAddedStations && localSummary">
+              主方向 <strong class="is-emerald">{{ localSummary.primaryDirectionText }}</strong> · 惠 <strong class="is-blue">{{ localSummary.affectedGridCount }}</strong> 格
+            </template>
+            <template v-else>
+              当前为现状 · 请选择新建方案查看减压方向
+            </template>
+          </span>
+        </div>
+
+        <div class="map-canvas-wrap" @mouseleave="hoveredGridId = ''">
+          <svg
+            v-if="projectedLocalCells.length > 0"
+            class="compare-map-svg"
+            :viewBox="`0 0 ${MAP_W} ${MAP_H}`"
+            preserveAspectRatio="xMidYMid meet"
+            role="img"
+            aria-label="建设所在六边形建后压力减轻与主减压方向向量图"
+            @click="handleClickMapBlank"
+          >
+            <defs>
+              <marker
+                id="relief-arrow-primary"
+                viewBox="0 0 10 10"
+                refX="7.5"
+                refY="5"
+                markerWidth="5.5"
+                markerHeight="5.5"
+                orient="auto-start-reverse"
+              >
+                <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#047857" />
+              </marker>
+              <marker
+                id="relief-arrow-secondary"
+                viewBox="0 0 10 10"
+                refX="7.5"
+                refY="5"
+                markerWidth="5"
+                markerHeight="5"
+                orient="auto-start-reverse"
+              >
+                <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#1d4ed8" />
+              </marker>
+            </defs>
+
+            <path
+              v-for="cell in projectedLocalCells"
+              :key="`rh-${cell.gridId}`"
+              :d="cell.path"
+              :fill="cell.rightFill"
+              :stroke="selectedGridId === cell.gridId ? '#4f46e5' : (cell.isAnchor ? '#1d4ed8' : (hoveredGridId === cell.gridId ? '#0f172a' : cell.rightStroke))"
+              :stroke-width="selectedGridId === cell.gridId ? 2.4 : (cell.isAnchor ? 2.1 : (hoveredGridId === cell.gridId ? 1.6 : 0.85))"
+              class="hex-cell"
+              @mouseenter="hoveredGridId = cell.gridId"
+              @click.stop="handleClickHexCell(cell)"
+            />
+
+            <!-- 显著减压网格内直接标注减压幅度（如 -34%） -->
+            <text
+              v-for="cell in projectedLocalCells.filter(c => c.cellLabel && !c.isAnchor)"
+              :key="`rl-${cell.gridId}`"
+              :x="cell.cx"
+              :y="cell.cy + 2.8"
+              text-anchor="middle"
+              class="hex-relief-label"
+              :class="{ 'is-dark': cell.isDarkText }"
+            >
+              {{ cell.cellLabel }}
+            </text>
+
+            <!-- 既有老站淡色底点 -->
+            <circle
+              v-for="st in projectedLocalStations"
+              :key="`rs-${st.id}`"
+              :cx="st.x"
+              :cy="st.y"
+              r="1.9"
+              fill="rgba(30, 41, 59, 0.34)"
+              stroke="rgba(255, 255, 255, 0.68)"
+              stroke-width="0.5"
+              class="station-dot"
+            />
+
+            <!-- 主减压方向向量箭头（明确指出新站真正减轻充电压力的方位） -->
+            <g
+              v-for="vec in reliefDirectionVectors"
+              :key="`dv-${vec.key}`"
+              class="direction-vector"
+            >
+              <!-- 外层白边晕线保证在彩色六边形上清晰锐利 -->
+              <line
+                :x1="vec.x1"
+                :y1="vec.y1"
+                :x2="vec.x2"
+                :y2="vec.y2"
+                stroke="rgba(255, 255, 255, 0.88)"
+                :stroke-width="vec.strokeWidth + 2"
+                stroke-linecap="round"
+              />
+              <line
+                :x1="vec.x1"
+                :y1="vec.y1"
+                :x2="vec.x2"
+                :y2="vec.y2"
+                :stroke="vec.isTop ? '#047857' : '#1d4ed8'"
+                :stroke-width="vec.strokeWidth"
+                stroke-linecap="round"
+                :marker-end="vec.isTop ? 'url(#relief-arrow-primary)' : 'url(#relief-arrow-secondary)'"
+              />
+              <text
+                :x="vec.labelX"
+                :y="vec.labelY"
+                text-anchor="middle"
+                class="dir-badge-text"
+                :class="{ 'is-top': vec.isTop }"
+              >
+                {{ vec.badgeText }}
+              </text>
+            </g>
+
+            <!-- 新增站 1km 柔和辐射环与可点击脉冲标点 -->
+            <g
+              v-for="pin in localAddedPins"
+              :key="`ap-${pin.id}`"
+              class="added-pin"
+              @click.stop="handleClickAddedPin(pin)"
+            >
+              <circle
+                :cx="pin.x"
+                :cy="pin.y"
+                :r="pin.ringR"
+                fill="none"
+                stroke="rgba(37, 99, 235, 0.36)"
+                stroke-width="1"
+                stroke-dasharray="3 2.5"
+              />
+              <circle
+                :cx="pin.x"
+                :cy="pin.y"
+                r="9.5"
+                fill="rgba(37, 99, 235, 0.22)"
+                stroke="rgba(37, 99, 235, 0.68)"
+                stroke-width="1.1"
+              />
+              <circle
+                :cx="pin.x"
+                :cy="pin.y"
+                r="5"
+                fill="#2563eb"
+                stroke="#ffffff"
+                stroke-width="1.6"
+              >
+                <title>点击定位新增站 {{ pin.code }} · {{ pin.name }}</title>
+              </circle>
+              <text
+                :x="pin.x"
+                :y="pin.y - 8"
+                text-anchor="middle"
+                class="added-pin-label"
+              >
+                {{ pin.code }}
+              </text>
+            </g>
+          </svg>
+          <div v-else class="map-empty-state">请在地图选择或点击建设六边形…</div>
+
+          <div class="map-legend-overlay">
+            <span class="leg-item"><i class="leg-box" style="background: #059669"></i>强减压 ≥22%</span>
+            <span class="leg-item"><i class="leg-box" style="background: #0284c7"></i>中减压 10–22%</span>
+            <span class="leg-item"><i class="leg-box" style="background: #38bdf8"></i>轻缓解</span>
+            <span class="leg-item"><i class="leg-arrow"></i>主减压方向</span>
+          </div>
+        </div>
+      </article>
+    </div>
+
+    <!-- Tab 2：建设所在六边形及影响圈定量数据变化（告别全区稀释后的全 0） -->
+    <div v-else-if="localSummary" class="spatial-grid">
+      <!-- 1. 建设所在六边形充电压力 -->
       <article class="sp-card is-primary">
         <div class="sp-head">
-          <span class="sp-k">10 分钟覆盖率</span>
-          <span class="sp-badge" :class="spatial.gainPctPoints > 0 ? 'is-gain' : 'is-flat'">
-            {{ spatial.gainPctPoints > 0 ? `+${spatial.gainPctPoints.toFixed(1)}%` : '持平' }}
+          <span class="sp-k">{{ local.anchorGridId }} 格充电压力</span>
+          <span class="sp-badge" :class="localSummary.anchorReliefPct > 0 ? 'is-gain' : 'is-flat'">
+            {{ localSummary.anchorReliefPct > 0 ? `减压 -${localSummary.anchorReliefPct.toFixed(0)}%` : '现状' }}
           </span>
         </div>
         <div class="sp-val-line">
-          <span class="sp-before">{{ spatial.beforeCoveragePct.toFixed(1) }}%</span>
+          <span class="sp-before">{{ localSummary.anchorBeforePressure.toFixed(1) }}</span>
           <span class="sp-arrow">→</span>
-          <strong class="sp-after is-blue">{{ spatial.afterCoveragePct.toFixed(1) }}%</strong>
+          <strong class="sp-after is-blue">{{ localSummary.anchorAfterPressure.toFixed(1) }}</strong>
         </div>
         <div class="sp-bar" aria-hidden="true">
-          <span class="sp-seg is-base" :style="{ width: `${coverageSegments.basePct}%` }"></span>
-          <span class="sp-seg is-gain" :style="{ width: `${coverageSegments.gainPct}%` }"></span>
+          <span class="sp-seg is-base" :style="{ width: `${anchorPressureBars.afterPct}%` }"></span>
+          <span class="sp-seg is-emerald" :style="{ width: `${anchorPressureBars.dropPct}%` }"></span>
         </div>
-        <span class="sp-sub">{{ props.scenarioSummary }} · 10 分并集去重</span>
+        <span class="sp-sub">本六边形建前/建后供给压力指数（0–100）</span>
       </article>
 
-      <!-- 2. 盲区清零 / 剩余 -->
+      <!-- 2. 影响圈有效供给扩容 -->
       <article class="sp-card">
         <div class="sp-head">
-          <span class="sp-k">盲区清零进展</span>
-          <span class="sp-badge" :class="spatial.newlyCoveredGridCount > 0 ? 'is-gain' : 'is-flat'">
-            {{ blindClearedPct > 0 ? `清零 ${blindClearedPct}%` : '待补盲' }}
+          <span class="sp-k">影响圈供给扩容</span>
+          <span class="sp-badge" :class="localSummary.supplyGrowthPct > 0 ? 'is-gain' : 'is-flat'">
+            {{ localSummary.supplyGrowthPct > 0 ? `+${localSummary.supplyGrowthPct.toFixed(1)}%` : '持平' }}
           </span>
         </div>
         <div class="sp-val-line">
-          <strong class="sp-after">补盲 {{ spatial.newlyCoveredGridCount }} 格</strong>
+          <span class="sp-before">{{ localSummary.localBeforeGuns }}</span>
+          <span class="sp-arrow">→</span>
+          <strong class="sp-after">{{ localSummary.localAfterGuns }}<small>等效枪</small></strong>
         </div>
         <div class="sp-bar" aria-hidden="true">
-          <span class="sp-seg is-emerald" :style="{ width: `${blindClearedPct}%` }"></span>
+          <span class="sp-seg is-base" :style="{ width: `${supplyRatioBars.basePct}%` }"></span>
+          <span class="sp-seg is-gain" :style="{ width: `${supplyRatioBars.addPct}%` }"></span>
         </div>
-        <span class="sp-sub">盲区网格 {{ spatial.baselineBlindCount }} → {{ spatial.afterBlindCount }} 格</span>
+        <span class="sp-sub">实质缓解 {{ localSummary.affectedGridCount }} / {{ local.localGridCount }} 个周边六边形</span>
       </article>
 
-      <!-- 3. 全区平均到站车程 -->
+      <!-- 3. 影响圈平均到站车程 -->
       <article class="sp-card">
         <div class="sp-head">
-          <span class="sp-k">全区平均车程</span>
-          <span class="sp-badge" :class="spatial.avgMinutesDrop > 0 ? 'is-blue' : 'is-flat'">
-            {{ spatial.avgMinutesDrop > 0 ? `-${spatial.avgMinutesDrop.toFixed(2)} 分` : '—' }}
+          <span class="sp-k">影响圈平均车程</span>
+          <span class="sp-badge" :class="localSummary.avgMinDrop > 0 ? 'is-blue' : 'is-flat'">
+            {{ localSummary.avgMinDrop > 0 ? `-${localSummary.avgMinDrop.toFixed(2)} 分` : '—' }}
           </span>
         </div>
         <div class="sp-val-line">
-          <template v-if="spatial.beforeAvgMinutes !== null">
-            <span class="sp-before">{{ spatial.beforeAvgMinutes.toFixed(2) }}</span>
+          <template v-if="localSummary.beforeAvgMin !== null">
+            <span class="sp-before">{{ localSummary.beforeAvgMin.toFixed(2) }}</span>
             <span class="sp-arrow">→</span>
-            <strong class="sp-after">{{ spatial.afterAvgMinutes.toFixed(2) }}<small>分</small></strong>
+            <strong class="sp-after">{{ localSummary.afterAvgMin.toFixed(2) }}<small>分</small></strong>
           </template>
           <strong v-else class="sp-after">—</strong>
         </div>
-        <span class="sp-sub">缩短车程惠及 {{ spatial.improvedGridCount }} 个网格</span>
+        <span class="sp-sub">
+          {{ localSummary.newlyCoveredCount > 0 ? `顺带清零 ${localSummary.newlyCoveredCount} 格盲区` : `聚焦 ${local.anchorGridId} 周边 ${local.radiusKm}km 圈` }}
+        </span>
       </article>
 
-      <!-- 4. 空间公平度 Gini -->
+      <!-- 4. 主减压方向与老站分流 -->
       <article class="sp-card">
         <div class="sp-head">
-          <span class="sp-k">空间公平 Gini</span>
-          <span class="sp-badge" :class="spatial.equityImproved ? 'is-gain' : 'is-flat'">
-            {{ giniStatusText }}
+          <span class="sp-k">主减压方向与分流</span>
+          <span class="sp-badge" :class="localSummary.maxStationLoadDropPct > 0 ? 'is-gain' : 'is-flat'">
+            {{ localSummary.maxStationLoadDropPct > 0 ? `老站 -${localSummary.maxStationLoadDropPct.toFixed(0)}%` : '新建分流' }}
           </span>
         </div>
         <div class="sp-val-line">
-          <span class="sp-before">{{ spatial.beforeGini.toFixed(3) }}</span>
-          <span class="sp-arrow">→</span>
-          <strong class="sp-after">{{ spatial.afterGini.toFixed(3) }}</strong>
+          <strong class="sp-after is-dir">{{ localSummary.primaryDirectionText }}</strong>
         </div>
-        <span class="sp-sub">高需零站改善 {{ spatial.highDemandZeroImproved }} 格（越低越公平）</span>
+        <span class="sp-sub">
+          <template v-if="localSummary.relievedStationCount > 0">
+            分流 {{ localSummary.relievedStationCount }} 座老站 · 排队最多降 {{ localSummary.maxQueueDropMin.toFixed(1) }} 分
+          </template>
+          <template v-else>
+            按高需求加权识别真实减轻充电压力方位
+          </template>
+        </span>
       </article>
     </div>
 
     <footer class="dock-foot">
       <span class="foot-plan">
-        当前方案：<strong>{{ props.activePlan?.label || '现状' }}</strong>
-        <template v-if="props.activePlan?.siteStatusLabel && props.activePlan.siteStatusLabel !== '—'">
-          · {{ props.activePlan.siteStatusLabel }}
+        聚焦 <strong>{{ local?.anchorGridId || '—' }}</strong>（{{ props.activePlan?.label || '现状' }}）
+        <template v-if="localSummary && hasAddedStations">
+          · 减压 <strong>-{{ localSummary.anchorReliefPct.toFixed(0) }}%</strong> · 主方向 {{ localSummary.primaryDirectionText }}
         </template>
       </span>
-      <span class="foot-note">L01 路网 + 模块一需求直算 · 悬停地图绿环老站查分流详情</span>
+      <span class="foot-note">
+        {{ activeViewTab === 'maps' ? '点击任意六边形或空白区可联动大地图飞跃放大 · 悬停同步对照' : '仅统计所在六边形及 2km 影响圈，不被全区均值稀释' }}
+      </span>
     </footer>
   </section>
 </template>
@@ -339,7 +1042,7 @@ const giniStatusText = computed(() => {
   transform: translateX(-50%);
   z-index: 22;
   height: 48px;
-  max-width: min(740px, calc(100% - 420px));
+  max-width: min(760px, calc(100% - 410px));
   min-width: 472px;
   padding: 5px 9px;
   border-radius: 14px;
@@ -362,6 +1065,7 @@ const giniStatusText = computed(() => {
   font-weight: 700;
   white-space: nowrap;
   flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
 }
 
 .dock-plan-pills {
@@ -440,35 +1144,42 @@ const giniStatusText = computed(() => {
 .dock-expand-btn:hover { background: rgba(37, 99, 235, 0.15); }
 .dock-expand-btn svg { width: 11px; height: 11px; }
 
-/* ===== 形态 B：展开态「空间覆盖与公平性」横向四列看板 ===== */
+/* ===== 形态 B：展开态双联局域对比地图 + 数据变化看板 ===== */
 .site-dock-card {
   position: absolute;
-  left: 344px;
-  right: 204px;
+  left: 356px;
+  right: 196px;
   bottom: 14px;
-  height: 208px;
+  height: 304px;
   z-index: 23;
+  container-type: inline-size;
+  container-name: sitedock;
   border-radius: 16px;
   border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
-  background: var(--felt-surface-strong, rgba(252, 253, 255, 0.8));
+  background: var(--felt-surface-strong, rgba(252, 253, 255, 0.86));
   backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
   -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
   box-shadow: var(--felt-shadow);
-  padding: 5px 14px 10px;
+  padding: 5px 14px 9px;
   display: flex;
   flex-direction: column;
   gap: 8px;
   overflow: hidden;
-  transition: right 0.16s ease;
+  transition: right 0.16s ease, height 0.16s ease;
+}
+
+.site-dock-card.is-data-tab {
+  height: 236px;
 }
 
 .site-dock-card.has-right-drawer {
-  right: 408px;
+  right: 398px;
 }
 
 .site-dock-card.is-resizing {
   user-select: none;
   border-color: rgba(37, 99, 235, 0.38);
+  transition: none;
 }
 
 .top-resize-strip {
@@ -499,20 +1210,50 @@ const giniStatusText = computed(() => {
   flex-shrink: 0;
 }
 
-.head-left,
-.head-right {
+.head-left {
   display: inline-flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
 }
 
-.dock-title {
-  margin: 0;
-  font-size: 12.5px;
-  font-weight: 700;
-  color: #0f172a;
+.head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.view-tab-seg {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.06);
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.view-tab-btn {
+  height: 22px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  font-size: 11px;
+  font-weight: 500;
+  color: #64748b;
   white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.view-tab-btn.is-active {
+  background: rgba(255, 255, 255, 0.95);
+  color: #2563eb;
+  font-weight: 700;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.09);
 }
 
 .head-plan-pills {
@@ -520,7 +1261,7 @@ const giniStatusText = computed(() => {
   align-items: center;
   padding: 2px;
   border-radius: 8px;
-  background: rgba(15, 23, 42, 0.055);
+  background: rgba(15, 23, 42, 0.045);
   gap: 2px;
   overflow-x: auto;
   scrollbar-width: none;
@@ -553,6 +1294,50 @@ const giniStatusText = computed(() => {
   font-style: normal;
   font-size: 9px;
   color: #2563eb;
+}
+
+.dock-3d-pill-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(37, 99, 235, 0.28);
+  background: rgba(37, 99, 235, 0.09);
+  color: #1d4ed8;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.dock-3d-pill-btn:hover {
+  background: rgba(37, 99, 235, 0.17);
+  border-color: rgba(37, 99, 235, 0.45);
+}
+
+.dock-3d-mini-btn {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid rgba(37, 99, 235, 0.28);
+  background: rgba(37, 99, 235, 0.09);
+  color: #1d4ed8;
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.dock-3d-mini-btn:hover:not(:disabled) {
+  background: rgba(37, 99, 235, 0.17);
+  border-color: rgba(37, 99, 235, 0.45);
+}
+
+.dock-3d-mini-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 .opt-mini-btn {
@@ -593,7 +1378,265 @@ const giniStatusText = computed(() => {
 
 .collapse-dock-btn svg { width: 11px; height: 11px; }
 
-/* 四列横向空间覆盖与公平性对比卡 */
+/* ===== Tab 1：左右双联局域放大对比地图 ===== */
+.dual-maps-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.compare-map-pane {
+  min-width: 0;
+  min-height: 0;
+  padding: 7px 9px 6px;
+  border-radius: 12px;
+  border: 1px solid rgba(15, 23, 42, 0.075);
+  background: rgba(255, 255, 255, 0.6);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  overflow: hidden;
+}
+
+.compare-map-pane.is-result {
+  background: rgba(248, 250, 255, 0.76);
+  border-color: rgba(37, 99, 235, 0.16);
+}
+
+.pane-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.pane-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.pane-kicker {
+  font-size: 11px;
+  font-weight: 700;
+  color: #0f172a;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.pane-kicker.is-accent {
+  color: #1d4ed8;
+}
+
+.pane-plan-tag {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(37, 99, 235, 0.1);
+  font-size: 10px;
+  font-weight: 600;
+  color: #1d4ed8;
+  white-space: nowrap;
+}
+
+.layer-switch-seg {
+  display: inline-flex;
+  padding: 1.5px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.055);
+  gap: 1.5px;
+}
+
+.layer-seg-btn {
+  height: 19px;
+  padding: 0 6px;
+  border: none;
+  border-radius: 4.5px;
+  background: transparent;
+  font-size: 9.5px;
+  font-weight: 500;
+  color: #64748b;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.layer-seg-btn.is-active {
+  background: rgba(255, 255, 255, 0.95);
+  color: #2563eb;
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.pane-readout {
+  font-size: 10px;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pane-readout strong { color: #0f172a; }
+.pane-readout strong.is-emerald { color: #059669; }
+.pane-readout strong.is-blue { color: #2563eb; }
+
+.map-canvas-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  border-radius: 9px;
+  background: rgba(241, 245, 249, 0.56);
+  border: 1px solid rgba(15, 23, 42, 0.05);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.compare-map-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: pointer;
+}
+
+.hex-cell {
+  cursor: pointer;
+  transition: fill 0.14s ease, stroke-width 0.1s ease;
+}
+
+.hex-anchor-label {
+  font-size: 8.5px;
+  font-weight: 700;
+  fill: #1e3a8a;
+  paint-order: stroke;
+  stroke: rgba(255, 255, 255, 0.92);
+  stroke-width: 2.4px;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+
+.hex-relief-label {
+  font-size: 7.8px;
+  font-weight: 700;
+  fill: #ffffff;
+  paint-order: stroke;
+  stroke: rgba(15, 23, 42, 0.42);
+  stroke-width: 1.6px;
+  stroke-linejoin: round;
+  pointer-events: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.hex-relief-label.is-dark {
+  fill: #0f172a;
+  stroke: rgba(255, 255, 255, 0.85);
+}
+
+.station-dot {
+  pointer-events: none;
+}
+
+.direction-vector {
+  pointer-events: none;
+}
+
+.dir-badge-text {
+  font-size: 8.5px;
+  font-weight: 700;
+  fill: #1d4ed8;
+  paint-order: stroke;
+  stroke: rgba(255, 255, 255, 0.96);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+  font-variant-numeric: tabular-nums;
+}
+
+.dir-badge-text.is-top {
+  fill: #047857;
+  font-size: 9px;
+}
+
+.added-pin {
+  cursor: pointer;
+}
+
+.added-pin-label {
+  font-size: 9px;
+  font-weight: 700;
+  fill: #1d4ed8;
+  paint-order: stroke;
+  stroke: rgba(255, 255, 255, 0.94);
+  stroke-width: 2.6px;
+  stroke-linejoin: round;
+}
+
+.map-empty-state {
+  font-size: 10.5px;
+  color: #64748b;
+}
+
+.map-legend-overlay {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 5px;
+  width: fit-content;
+  max-width: calc(100% - 12px);
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.88);
+  border: 1px solid rgba(15, 23, 42, 0.06);
+  backdrop-filter: blur(8px);
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 7px;
+  font-size: 9px;
+  font-weight: 500;
+  color: #475569;
+  pointer-events: none;
+}
+
+.leg-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+}
+
+.leg-box {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.leg-arrow {
+  width: 11px;
+  height: 2.5px;
+  border-radius: 999px;
+  background: #047857;
+  display: inline-block;
+  position: relative;
+}
+
+.leg-arrow::after {
+  content: '';
+  position: absolute;
+  right: -1px;
+  top: -2px;
+  border-left: 4px solid #047857;
+  border-top: 3px solid transparent;
+  border-bottom: 3px solid transparent;
+}
+
+/* ===== Tab 2：四列局部定量变化卡 ===== */
 .spatial-grid {
   flex: 1;
   min-height: 0;
@@ -631,6 +1674,8 @@ const giniStatusText = computed(() => {
   font-weight: 600;
   color: #475569;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .sp-badge {
@@ -640,6 +1685,7 @@ const giniStatusText = computed(() => {
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .sp-badge.is-gain {
@@ -687,6 +1733,7 @@ const giniStatusText = computed(() => {
 }
 
 .sp-after.is-blue { color: #2563eb; }
+.sp-after.is-dir { font-size: 15px; color: #047857; }
 
 .sp-after small {
   margin-left: 2px;
@@ -777,4 +1824,62 @@ const giniStatusText = computed(() => {
 .dbs-btn:hover:not(:disabled) { background: rgba(15, 23, 42, 0.06); color: #0f172a; }
 .dbs-btn:disabled { opacity: 0.35; cursor: not-allowed; }
 .dbs-val { padding: 0 4px; }
+
+/* 容器自适应：较窄窗口或同时开启右抽屉时自动收敛排版，彻底杜绝溢出碰撞 */
+@container sitedock (max-width: 660px) {
+  .dock-budget-stepper {
+    display: none;
+  }
+
+  .spatial-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .sp-card {
+    padding: 7px 9px;
+    gap: 3px;
+  }
+
+  .sp-after {
+    font-size: 14.5px;
+  }
+
+  .sp-after.is-dir {
+    font-size: 13.5px;
+  }
+
+  .pane-readout {
+    display: none;
+  }
+
+  .foot-note {
+    display: none;
+  }
+}
+
+@container sitedock (max-width: 480px) {
+  .head-plan-pills {
+    display: none;
+  }
+
+  .compare-map-pane {
+    padding: 6px 6px 5px;
+  }
+
+  .map-legend-overlay {
+    gap: 2px 5px;
+    font-size: 8.5px;
+  }
+}
+
+@media (max-height: 840px) {
+  .site-dock-card {
+    height: 262px;
+  }
+
+  .site-dock-card.is-data-tab {
+    height: 208px;
+  }
+}
 </style>

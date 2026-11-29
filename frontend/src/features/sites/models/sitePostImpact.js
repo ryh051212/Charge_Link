@@ -618,6 +618,426 @@ function computeTrafficAndCarbon({
   }
 }
 
+// 8 地理方位定义（按数学极角 atan2(dy, dx) 弧度顺次划分，用于计算真正减轻充电压力的主方向）
+const COMPASS_SECTORS = [
+  { key: 'E', label: '正东', shortLabel: '东', centerDeg: 0 },
+  { key: 'NE', label: '东北', shortLabel: '东北', centerDeg: 45 },
+  { key: 'N', label: '正北', shortLabel: '北', centerDeg: 90 },
+  { key: 'NW', label: '西北', shortLabel: '西北', centerDeg: 135 },
+  { key: 'W', label: '正西', shortLabel: '西', centerDeg: 180 },
+  { key: 'SW', label: '西南', shortLabel: '西南', centerDeg: -135 },
+  { key: 'S', label: '正南', shortLabel: '南', centerDeg: -90 },
+  { key: 'SE', label: '东南', shortLabel: '东南', centerDeg: -45 },
+]
+
+function resolveCompassSector(dxMeters, dyMeters) {
+  const deg = (Math.atan2(dyMeters, dxMeters) * 180) / Math.PI
+  const normalized = ((deg + 22.5 + 360) % 360)
+  const index = Math.floor(normalized / 45) % 8
+  return COMPASS_SECTORS[index]
+}
+
+function estimateExistingStationEquivGuns(station) {
+  const dcGuns = typeof station?.dcGuns === 'number' && Number.isFinite(station.dcGuns) ? station.dcGuns : 0
+  const acGuns = typeof station?.acGuns === 'number' && Number.isFinite(station.acGuns) ? station.acGuns : 0
+  const totalGuns = typeof station?.gunCount === 'number' && Number.isFinite(station.gunCount)
+    ? station.gunCount
+    : (dcGuns + acGuns)
+  if (dcGuns > 0 || acGuns > 0) {
+    const dcPower = typeof station?.dcGunRatedKw === 'number' && station.dcGunRatedKw > 0 ? station.dcGunRatedKw : 90
+    const acPower = typeof station?.acGunRatedKw === 'number' && station.acGunRatedKw > 0 ? station.acGunRatedKw : 7
+    return dcGuns * Math.sqrt(dcPower / 120) + acGuns * Math.sqrt(acPower / 120)
+  }
+  if (totalGuns > 0) {
+    const avgKw = typeof station?.installedPowerKw === 'number' && station.installedPowerKw > 0
+      ? station.installedPowerKw / totalGuns
+      : 60
+    return totalGuns * Math.sqrt(clamp(avgKw, 7, 240) / 120)
+  }
+  return 3.5
+}
+
+function computeHexCentroid(ring) {
+  if (!Array.isArray(ring) || ring.length < 3) return null
+  const isClosed = ring.length > 3
+    && ring[0][0] === ring[ring.length - 1][0]
+    && ring[0][1] === ring[ring.length - 1][1]
+  const count = isClosed ? ring.length - 1 : ring.length
+  if (count <= 0) return null
+  let sumLng = 0
+  let sumLat = 0
+  for (let i = 0; i < count; i += 1) {
+    sumLng += ring[i][0]
+    sumLat += ring[i][1]
+  }
+  return [sumLng / count, sumLat / count]
+}
+
+function pressureRatioToScore(rawRatio) {
+  if (!Number.isFinite(rawRatio) || rawRatio <= 0) return 0
+  return roundTo(clamp((100 * rawRatio) / (rawRatio + 1.4), 0, 99), 1)
+}
+
+// 局域六边形影响分析（不按全区稀释）：
+// 聚焦「建设所在六边形 + 可真正辐射减压的周边局域六边形圈」，计算建前/建后局部供给压力降幅与 8 方位真实减压方向向量
+export function computeLocalHexImpact({
+  anchorCandidate = null,
+  planCandidates = [],
+  hexGridGeojson = null,
+  spatialImpact = null,
+  stations = [],
+  stationConfig = null,
+  relief = null,
+  radiusKm = 2.0,
+} = {}) {
+  const activeSites = (Array.isArray(planCandidates) ? planCandidates : [])
+    .filter(c => c && Array.isArray(c.coordinates) && c.coordinates.length >= 2)
+  const primarySite = (anchorCandidate && Array.isArray(anchorCandidate.coordinates) && anchorCandidate.coordinates.length >= 2)
+    ? anchorCandidate
+    : (activeSites[0] || null)
+
+  if (!primarySite) return null
+
+  const features = Array.isArray(hexGridGeojson?.features) ? hexGridGeojson.features : []
+  if (features.length === 0) return null
+
+  const changeById = new Map()
+  for (const rec of spatialImpact?.gridDemandChanges || []) {
+    if (rec?.gridId) changeById.set(String(rec.gridId), rec)
+  }
+
+  // 1. 提取全部六边形质心并定位建设所在锚点六边形
+  const hexEntries = []
+  let anchorEntry = null
+  let bestAnchorDist = Infinity
+
+  for (const feat of features) {
+    const gid = String(feat?.properties?.gridId || '')
+    const ring = feat?.geometry?.coordinates?.[0]
+    const centroid = computeHexCentroid(ring)
+    if (!gid || !centroid) continue
+    const distToPrimaryKm = approxMetersBetween(centroid, primarySite.coordinates) / 1000
+    const entry = {
+      gridId: gid,
+      ring,
+      centroid,
+      distToPrimaryKm,
+      rec: changeById.get(gid) || null,
+    }
+    hexEntries.push(entry)
+
+    if (primarySite.gridId && gid === String(primarySite.gridId)) {
+      anchorEntry = entry
+      bestAnchorDist = -1
+    } else if (bestAnchorDist >= 0 && distToPrimaryKm < bestAnchorDist) {
+      bestAnchorDist = distToPrimaryKm
+      anchorEntry = entry
+    }
+  }
+
+  if (!anchorEntry) return null
+
+  // 2. 筛选建设点周边可影响局域六边形（默认 2.0km 内约 15-24 格，若多站则取并集）
+  const evalSites = activeSites.length > 0 ? activeSites : [primarySite]
+  const siteSpecs = evalSites.map(site => {
+    const cfg = computeStationConfigMetrics(site.stationConfig || stationConfig || {})
+    const equivGuns = Math.max(2, cfg.gunCount * Math.sqrt(cfg.gunPowerKw / 120))
+    return {
+      site,
+      id: site.id,
+      code: site.code || '新',
+      name: site.shortName || site.name || site.id,
+      coordinates: site.coordinates,
+      gunCount: cfg.gunCount,
+      gunPowerKw: cfg.gunPowerKw,
+      equivGuns,
+    }
+  })
+
+  const availableStations = (Array.isArray(stations) ? stations : [])
+    .filter(st => {
+      if (!st || st.insideBoundary === false) return false
+      if (st.statusKey === 'unavailable' || st.publicAccess === false) return false
+      const coords = Array.isArray(st.coordinates)
+        ? st.coordinates
+        : (typeof st.lng === 'number' && typeof st.lat === 'number' ? [st.lng, st.lat] : null)
+      return Boolean(coords)
+    })
+    .map(st => ({
+      id: st.id,
+      coordinates: Array.isArray(st.coordinates) ? st.coordinates : [st.lng, st.lat],
+      equivGuns: estimateExistingStationEquivGuns(st),
+    }))
+
+  const localEntries = hexEntries.filter(entry => {
+    if (entry.gridId === anchorEntry.gridId) return true
+    for (const spec of siteSpecs) {
+      const dKm = approxMetersBetween(entry.centroid, spec.coordinates) / 1000
+      if (dKm <= radiusKm) return true
+    }
+    return Boolean(entry.rec?.newlyCovered)
+  })
+
+  // 3. 计算每个局域六边形的建前/建后局部供给压力与真实压力降幅
+  const hasAddedPlan = activeSites.length > 0
+  const localGrids = []
+  let localDemandSum = 0
+  let beforeTimeWeighted = 0
+  let afterTimeWeighted = 0
+  let timeWeightTotal = 0
+  let newlyCoveredCount = 0
+  let affectedGridCount = 0
+
+  for (const entry of localEntries) {
+    const rec = entry.rec
+    const demand = typeof rec?.demand === 'number' && Number.isFinite(rec.demand) ? Math.max(0, rec.demand) : 0
+    const demandNorm = typeof rec?.demandNorm === 'number' && Number.isFinite(rec.demandNorm) ? rec.demandNorm : 0
+    const isAnchor = entry.gridId === anchorEntry.gridId
+
+    // 建前局部有效枪力（1.8km 邻域既有可用站按距离核聚合）
+    let beforeSupplyGuns = 0
+    for (const st of availableStations) {
+      const dKm = approxMetersBetween(entry.centroid, st.coordinates) / 1000
+      if (dKm > 1.8) continue
+      beforeSupplyGuns += st.equivGuns * Math.exp(-dKm / 0.85)
+    }
+
+    // 建后新增局部有效枪力（锚点 100% 承接，周边按距离与车程阻抗衰减）
+    let addedSupplyGuns = 0
+    let nearestNewDistKm = Infinity
+    if (hasAddedPlan) {
+      for (const spec of siteSpecs) {
+        const dKm = approxMetersBetween(entry.centroid, spec.coordinates) / 1000
+        if (dKm < nearestNewDistKm) nearestNewDistKm = dKm
+        const isSiteHomeHex = isAnchor && spec.id === primarySite.id
+          || (spec.site.gridId && String(spec.site.gridId) === entry.gridId)
+          || dKm <= 0.36
+        if (isSiteHomeHex) {
+          addedSupplyGuns += spec.equivGuns
+          continue
+        }
+        if (dKm > 2.15) continue
+        const afterMin = rec?.afterMinutes
+        const roadReachFactor = (typeof afterMin === 'number' && Number.isFinite(afterMin))
+          ? clamp(1.08 - afterMin / 12, 0.28, 1)
+          : (dKm <= 1.25 ? 0.62 : 0.25)
+        addedSupplyGuns += spec.equivGuns * Math.exp(-dKm / 0.95) * roadReachFactor
+      }
+    }
+
+    const beforeMin = typeof rec?.beforeMinutes === 'number' && Number.isFinite(rec.beforeMinutes)
+      ? rec.beforeMinutes
+      : null
+    const afterMinRaw = typeof rec?.afterMinutes === 'number' && Number.isFinite(rec.afterMinutes)
+      ? rec.afterMinutes
+      : beforeMin
+    // 锚点六边形新建站后到站车程不高于 1.2 分钟
+    const afterMin = hasAddedPlan && isAnchor
+      ? (afterMinRaw !== null ? Math.min(afterMinRaw, 1.2) : 1.0)
+      : afterMinRaw
+    const baselineCovered = Boolean(rec?.baselineCovered)
+    const coveredAfter = hasAddedPlan
+      ? (Boolean(rec?.coveredAfter) || isAnchor || (afterMin !== null && afterMin <= 10))
+      : baselineCovered
+    const newlyCovered = !baselineCovered && coveredAfter
+    const dropMin = (beforeMin !== null && afterMin !== null && afterMin < beforeMin)
+      ? roundTo(beforeMin - afterMin, 1)
+      : 0
+
+    const beforeTimeFactor = baselineCovered
+      ? 0.76 + 0.055 * Math.min(10, beforeMin ?? 6)
+      : 1.52
+    const afterTimeFactor = coveredAfter
+      ? 0.76 + 0.055 * Math.min(10, afterMin ?? 6)
+      : 1.52
+
+    // 有效需求量（确保有需求的格子按需求加权，零需求格子不虚构高压力）
+    const effectiveDemand = demand > 0 ? demand : (demandNorm > 0 ? demandNorm * 20 : 0)
+    const rawBefore = effectiveDemand > 0
+      ? (effectiveDemand / (beforeSupplyGuns + 3.5)) * beforeTimeFactor
+      : 0
+    const rawAfter = effectiveDemand > 0
+      ? (effectiveDemand / (beforeSupplyGuns + addedSupplyGuns + 3.5)) * afterTimeFactor
+      : 0
+
+    const beforeScore = pressureRatioToScore(rawBefore)
+    const afterScore = hasAddedPlan ? pressureRatioToScore(rawAfter) : beforeScore
+    const scoreDrop = roundTo(Math.max(0, beforeScore - afterScore), 1)
+    const reliefPct = beforeScore > 0.1
+      ? roundTo(clamp(((beforeScore - afterScore) / beforeScore) * 100, 0, 95), 1)
+      : (newlyCovered ? 35 : 0)
+
+    let reliefTier = 'neutral'
+    if (hasAddedPlan) {
+      if (newlyCovered || reliefPct >= 22) reliefTier = 'strong'
+      else if (reliefPct >= 10) reliefTier = 'medium'
+      else if (reliefPct >= 3) reliefTier = 'mild'
+    }
+
+    if (reliefTier !== 'neutral') {
+      affectedGridCount += 1
+    }
+    if (newlyCovered) {
+      newlyCoveredCount += 1
+    }
+
+    const w = effectiveDemand > 0 ? effectiveDemand : 1
+    localDemandSum += effectiveDemand
+    if (beforeMin !== null) {
+      beforeTimeWeighted += beforeMin * w
+      afterTimeWeighted += (afterMin ?? beforeMin) * w
+      timeWeightTotal += w
+    }
+
+    localGrids.push({
+      gridId: entry.gridId,
+      ring: entry.ring,
+      centroid: entry.centroid,
+      isAnchor,
+      distKm: roundTo(entry.distToPrimaryKm, 2),
+      demand: roundTo(demand, 1),
+      demandNorm: roundTo(demandNorm, 3),
+      beforeMinutes: beforeMin,
+      afterMinutes: afterMin,
+      dropMin,
+      baselineCovered,
+      coveredAfter,
+      newlyCovered,
+      beforeSupplyGuns: roundTo(beforeSupplyGuns, 1),
+      addedSupplyGuns: roundTo(addedSupplyGuns, 1),
+      beforePressureScore: beforeScore,
+      afterPressureScore: afterScore,
+      scoreDrop,
+      reliefPct,
+      reliefTier,
+    })
+  }
+
+  // 4. 计算 8 方位真实减压方向向量（按需求×压力降幅加权，排除零需求空地）
+  const sectorBuckets = new Map(
+    COMPASS_SECTORS.map(s => [s.key, {
+      ...s,
+      weightedRelief: 0,
+      reliefPctSum: 0,
+      gridCount: 0,
+      sumLngW: 0,
+      sumLatW: 0,
+      maxDistKm: 0,
+      topGridId: '',
+      topGridReliefPct: 0,
+    }]),
+  )
+
+  if (hasAddedPlan) {
+    for (const g of localGrids) {
+      if (g.isAnchor || g.reliefPct < 3) continue
+      const dxM = (g.centroid[0] - primarySite.coordinates[0]) * 92200
+      const dyM = (g.centroid[1] - primarySite.coordinates[1]) * 111200
+      if (Math.hypot(dxM, dyM) < 80) continue
+      const sector = resolveCompassSector(dxM, dyM)
+      const bucket = sectorBuckets.get(sector.key)
+      const weight = Math.max(1, g.demand) * Math.max(1, g.scoreDrop + (g.newlyCovered ? 15 : 0))
+      bucket.weightedRelief += weight
+      bucket.reliefPctSum += g.reliefPct
+      bucket.gridCount += 1
+      bucket.sumLngW += g.centroid[0] * weight
+      bucket.sumLatW += g.centroid[1] * weight
+      bucket.maxDistKm = Math.max(bucket.maxDistKm, g.distKm)
+      if (g.reliefPct > bucket.topGridReliefPct) {
+        bucket.topGridReliefPct = g.reliefPct
+        bucket.topGridId = g.gridId
+      }
+    }
+  }
+
+  const rawDirections = Array.from(sectorBuckets.values())
+    .filter(b => b.gridCount > 0 && b.weightedRelief > 0)
+    .sort((a, b) => b.weightedRelief - a.weightedRelief)
+
+  const peakWeight = rawDirections[0]?.weightedRelief || 1
+  const reliefDirections = rawDirections.map((b, idx) => {
+    const shareNorm = clamp(b.weightedRelief / peakWeight, 0.2, 1)
+    return {
+      key: b.key,
+      label: b.label,
+      shortLabel: b.shortLabel,
+      centerDeg: b.centerDeg,
+      gridCount: b.gridCount,
+      avgReliefPct: roundTo(b.reliefPctSum / b.gridCount, 1),
+      topGridId: b.topGridId,
+      topGridReliefPct: b.topGridReliefPct,
+      strengthNorm: roundTo(shareNorm, 2),
+      isPrimary: idx < 3 && shareNorm >= 0.32,
+      targetCoords: [b.sumLngW / b.weightedRelief, b.sumLatW / b.weightedRelief],
+    }
+  })
+
+  // 5. 汇总影响圈 4 项核心对比指标（不按全区稀释）
+  const anchorGrid = localGrids.find(g => g.isAnchor) || localGrids[0]
+  // 影响圈物理既有在服总枪力 + 本方案新增等效枪力
+  let ringBeforeGuns = 0
+  for (const st of availableStations) {
+    const dKm = approxMetersBetween(st.coordinates, primarySite.coordinates) / 1000
+    if (dKm <= 1.6) ringBeforeGuns += st.equivGuns
+  }
+  const totalAddedEquivGuns = hasAddedPlan
+    ? siteSpecs.reduce((sum, s) => sum + s.equivGuns, 0)
+    : 0
+  const ringBeforeRounded = roundTo(ringBeforeGuns, 1)
+  const ringAfterRounded = roundTo(ringBeforeGuns + totalAddedEquivGuns, 1)
+  const supplyGrowthPct = ringBeforeGuns > 0.5
+    ? roundTo((totalAddedEquivGuns / ringBeforeGuns) * 100, 1)
+    : (totalAddedEquivGuns > 0 ? 100 : 0)
+
+  const beforeAvgMin = timeWeightTotal > 0 ? roundTo(beforeTimeWeighted / timeWeightTotal, 2) : null
+  const afterAvgMin = timeWeightTotal > 0 ? roundTo(afterTimeWeighted / timeWeightTotal, 2) : null
+  const avgMinDrop = (beforeAvgMin !== null && afterAvgMin !== null)
+    ? roundTo(Math.max(0, beforeAvgMin - afterAvgMin), 2)
+    : 0
+
+  const relievedStations = Array.isArray(relief?.relievedStations) ? relief.relievedStations : []
+  const maxStationLoadDropPct = relievedStations.length > 0
+    ? roundTo(Math.max(...relievedStations.map(s => s.loadDropPct || 0)), 1)
+    : 0
+  const maxQueueDropMin = relief?.maxQueueDropMin ?? 0
+  const primaryDirections = reliefDirections.filter(d => d.isPrimary)
+
+  return {
+    anchorGridId: anchorGrid.gridId,
+    anchorCoords: primarySite.coordinates,
+    anchorCode: primarySite.code || 'P1',
+    anchorName: primarySite.shortName || primarySite.name || anchorGrid.gridId,
+    hasAddedPlan,
+    radiusKm,
+    localGridCount: localGrids.length,
+    localDemandSum: roundTo(localDemandSum, 1),
+    localGrids,
+    siteSpecs,
+    reliefDirections,
+    primaryDirections,
+    summary: {
+      anchorBeforePressure: anchorGrid.beforePressureScore,
+      anchorAfterPressure: anchorGrid.afterPressureScore,
+      anchorReliefPct: anchorGrid.reliefPct,
+      localBeforeGuns: ringBeforeRounded,
+      localAfterGuns: ringAfterRounded,
+      localAddedGuns: roundTo(totalAddedEquivGuns, 1),
+      supplyGrowthPct,
+      affectedGridCount,
+      beforeAvgMin,
+      afterAvgMin,
+      avgMinDrop,
+      newlyCoveredCount,
+      primaryDirectionText: primaryDirections.length > 0
+        ? primaryDirections.slice(0, 2).map(d => d.label).join(' · ')
+        : '以本六边形为主',
+      maxStationLoadDropPct,
+      maxQueueDropMin,
+      relievedStationCount: relievedStations.length,
+    },
+  }
+}
+
 // 统一入口：生成单个候选站或自定义缓冲区 P1 的「建后四维综合影响评估报告」
 export function buildSitePostConstructionImpact({
   candidate,

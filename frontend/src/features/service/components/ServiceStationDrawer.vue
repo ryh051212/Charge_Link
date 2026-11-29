@@ -38,6 +38,10 @@ const props = defineProps({
     type: Number,
     default: 9,
   },
+  serviceMapMode: {
+    type: String,
+    default: 'partition',
+  },
   voronoiAnalysis: {
     type: Object,
     default: null,
@@ -92,6 +96,15 @@ function resetWidth() {
 
 // 入口位置导视占位弹窗状态
 const entryPreviewOpen = ref(false)
+// 切换至「道路耗时」模式时自动折叠「泰森服务区」，切回非道路耗时模式自动展开
+const voronoiCollapsed = ref(props.serviceMapMode === 'travel_time')
+
+watch(
+  () => props.serviceMapMode,
+  (mode) => {
+    voronoiCollapsed.value = mode === 'travel_time'
+  },
+)
 
 function handleGlobalKeydown(event) {
   if (event.key === 'Escape' && entryPreviewOpen.value) {
@@ -612,9 +625,15 @@ const entryPreviewRoadLabel = computed(() => (
         </div>
       </section>
 
-      <!-- 4. 泰森服务区（统一青灰冷静质感 + 符号化图标 + 2×2 地标芯片） -->
-      <section class="drawer-section">
-        <div class="section-head">
+      <!-- 4. 泰森服务区（道路耗时模式自动折叠，非道路耗时自动展开，支持手动点击切换） -->
+      <section class="drawer-section" :class="{ 'is-section-collapsed': voronoiCollapsed }">
+        <button
+          type="button"
+          class="section-head section-head-toggle"
+          :aria-expanded="!voronoiCollapsed"
+          :title="voronoiCollapsed ? '点击展开泰森服务区详情' : '点击折叠泰森服务区'"
+          @click="voronoiCollapsed = !voronoiCollapsed"
+        >
           <h3 class="section-title">
             <svg class="sec-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
               <path d="M7 1.6 12 4.5v5L7 12.4 2 9.5v-5L7 1.6Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
@@ -622,18 +641,33 @@ const entryPreviewRoadLabel = computed(() => (
             </svg>
             <span>泰森服务区</span>
           </h3>
-          <span v-if="props.voronoiAnalysis?.poiTotalCount != null" class="section-meta">
-            涵盖 {{ props.voronoiAnalysis.poiTotalCount }} 处地标
+          <span class="section-head-right">
+            <span v-if="!voronoiCollapsed && props.voronoiAnalysis?.poiTotalCount != null" class="section-meta">
+              涵盖 {{ props.voronoiAnalysis.poiTotalCount }} 处地标
+            </span>
+            <span v-else-if="voronoiCollapsed" class="section-meta is-collapsed-tag">
+              已折叠
+            </span>
+            <svg
+              class="section-chevron"
+              :class="{ 'is-open': !voronoiCollapsed }"
+              viewBox="0 0 12 12"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
           </span>
-        </div>
+        </button>
 
-        <div v-if="!props.voronoiAnalysis" class="empty-note">
-          正在加载该站 10 分钟泰森服务区…
-        </div>
-        <div v-else-if="props.voronoiAnalysis.scope === 'none'" class="empty-note">
-          该站当前未划定 10 分钟泰森服务区（{{ props.voronoiAnalysis.statusReason || props.voronoiAnalysis.statusLabel }}）。
-        </div>
-        <template v-else>
+        <template v-if="!voronoiCollapsed">
+          <div v-if="!props.voronoiAnalysis" class="empty-note">
+            正在加载该站 10 分钟泰森服务区…
+          </div>
+          <div v-else-if="props.voronoiAnalysis.scope === 'none'" class="empty-note">
+            该站当前未划定 10 分钟泰森服务区（{{ props.voronoiAnalysis.statusReason || props.voronoiAnalysis.statusLabel }}）。
+          </div>
+          <template v-else>
           <div class="voronoi-tiles">
             <div class="v-tile is-primary">
               <span class="v-kicker">
@@ -703,6 +737,7 @@ const entryPreviewRoadLabel = computed(() => (
               <span class="place-name">{{ place.name }}</span>
             </li>
           </ul>
+        </template>
         </template>
       </section>
 
@@ -1149,6 +1184,52 @@ const entryPreviewRoadLabel = computed(() => (
   gap: 7px;
   padding-top: 9px;
   border-top: 1px solid rgba(15, 23, 42, 0.06);
+}
+
+.drawer-section.is-section-collapsed {
+  gap: 0;
+}
+
+.section-head-toggle {
+  width: 100%;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 0.14s ease;
+}
+
+.section-head-toggle:hover {
+  background: rgba(15, 23, 42, 0.045);
+}
+
+.section-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.section-meta.is-collapsed-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.055);
+  color: #64748b;
+  font-size: 9.8px;
+}
+
+.section-chevron {
+  width: 12px;
+  height: 12px;
+  color: #64748b;
+  transition: transform 0.16s ease;
+}
+
+.section-chevron.is-open {
+  transform: rotate(180deg);
 }
 
 .section-head {

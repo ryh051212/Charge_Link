@@ -61,6 +61,7 @@ const emit = defineEmits([
   'change-station-clearance',
   'change-max-land-price',
   'reset-spatial-filters',
+  'open-3d-preview',
 ])
 
 const drawerTab = ref('area') // 'area' | 'params'
@@ -288,7 +289,18 @@ const regionCoordText = computed(() => {
             <template v-if="props.contourRegion.costPerformanceLabel"> · {{ props.contourRegion.costPerformanceLabel }}</template>
           </p>
         </div>
-        <button type="button" class="drawer-close-btn" aria-label="关闭轮廓详情" @click="emit('close')">×</button>
+        <div class="drawer-head-actions">
+          <button
+            v-if="props.contourRegion?.centerWgs84"
+            type="button"
+            class="drawer-3d-btn"
+            title="打开局部 1km 3D 实景踏勘与拟建站预览"
+            @click="emit('open-3d-preview')"
+          >
+            3D 踏勘
+          </button>
+          <button type="button" class="drawer-close-btn" aria-label="关闭轮廓详情" @click="emit('close')">×</button>
+        </div>
       </header>
 
       <div class="drawer-scroll">
@@ -363,7 +375,17 @@ const regionCoordText = computed(() => {
             <template v-if="props.isBest && !isBlocked"> · ★ 优选推荐</template>
           </p>
         </div>
-        <button type="button" class="drawer-close-btn" aria-label="关闭候选详情抽屉" @click="emit('close')">×</button>
+        <div class="drawer-head-actions">
+          <button
+            type="button"
+            class="drawer-3d-btn"
+            title="打开局部 1km 3D 实景踏勘与拟建站模型"
+            @click="emit('open-3d-preview')"
+          >
+            3D 踏勘
+          </button>
+          <button type="button" class="drawer-close-btn" aria-label="关闭候选详情抽屉" @click="emit('close')">×</button>
+        </div>
       </header>
 
       <!-- 双页签：地区情况 | 可建与参数 -->
@@ -784,6 +806,32 @@ const regionCoordText = computed(() => {
 }
 
 .drawer-sub { margin: 3px 0 0; font-size: 10.2px; color: #64748b; }
+
+.drawer-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.drawer-3d-btn {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(37, 99, 235, 0.24);
+  background: rgba(37, 99, 235, 0.08);
+  color: #1d4ed8;
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.drawer-3d-btn:hover {
+  background: rgba(37, 99, 235, 0.16);
+  border-color: rgba(37, 99, 235, 0.42);
+}
 
 .drawer-close-btn {
   width: 24px;

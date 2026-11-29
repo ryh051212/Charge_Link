@@ -38,12 +38,14 @@ import {
 } from './features/sites/models/siteSelection.js'
 import {
   buildSitePostConstructionImpact,
+  computeLocalHexImpact,
   computeSpatialCoverageAndEquity,
 } from './features/sites/models/sitePostImpact.js'
 import SiteLeftIsland from './features/sites/components/SiteLeftIsland.vue'
 import SiteCandidateDrawer from './features/sites/components/SiteCandidateDrawer.vue'
 import SiteBottomDock from './features/sites/components/SiteBottomDock.vue'
 import SiteStationConfigModal from './features/sites/components/SiteStationConfigModal.vue'
+import SiteLocal3DModal from './features/sites/components/SiteLocal3DModal.vue'
 // 导入服务监控顶栏情景参数模型（固定 10 分钟车程基线、分时路网情景、数据口径常量）
 import {
   DEFAULT_TRAVEL_TIME_MIN,
@@ -143,6 +145,7 @@ const siteChecklistByCandidateId = ref({})
 const siteActivePlanKey = ref('')
 const siteSelectedCandidateId = ref('')
 const siteDrawerOpen = ref(false)
+const site3dPreviewOpen = ref(false)
 const siteDrawerRef = ref(null)
 const sitePickMode = ref(false)
 const siteSearchRadiusM = ref(1000)
@@ -361,6 +364,31 @@ const siteActivePlanSpatialImpact = computed(() => {
   })
 })
 
+// 底部看板专用：聚焦「建设所在六边形及周边可影响局域」（不按全区稀释），量化真实局部减压幅度与 8 方位主减压方向
+const siteLocalHexImpact = computed(() => {
+  const plan = siteActivePlan.value
+  const spatial = siteActivePlanSpatialImpact.value
+  const allCandidates = siteZoneCandidates.value || []
+  const selectedIds = Array.isArray(plan?.selectedIds) ? plan.selectedIds : []
+  const planCandidates = allCandidates.filter(c => c && selectedIds.includes(c.id))
+  const currentCand = siteSelectedCandidate.value
+  const anchorCandidate = planCandidates.find(c => c.id === currentCand?.id)
+    || planCandidates[0]
+    || currentCand
+    || null
+  if (!anchorCandidate) return null
+
+  return computeLocalHexImpact({
+    anchorCandidate,
+    planCandidates,
+    hexGridGeojson: gridPanelContext.value?.rawHexGridWgs84 || null,
+    spatialImpact: spatial,
+    stations: serviceMapContext.value?.stations || [],
+    stationConfig: siteStationConfig.value,
+    relief: sitePostImpact.value?.relief || null,
+  })
+})
+
 const siteShowRightDrawer = computed(() => (
   Boolean(siteDrawerOpen.value && (siteSelectedCandidateImpact.value || siteSelectedContourRegion.value))
 ))
@@ -384,6 +412,7 @@ const siteMapPayload = computed(() => ({
   activeBlankSpotGridId: siteActiveBlankSpotGridId.value,
   bufferFitKey: siteBufferFitKey.value,
   bufferZone: siteBufferZone.value,
+  stationConfig: siteStationConfig.value,
   candidates: siteZoneCandidates.value,
   bestCandidateId: siteOptimalRanking.value.bestCandidateId || '',
   checklistByCandidateId: siteChecklistByCandidateId.value,
@@ -906,9 +935,46 @@ function handleChangeSiteContourViewMode(nextMode) {
 }
 
 function handleSiteKeydown(event) {
-  if (event.key === 'Escape' && activeTab.value === 'sites' && !sitePendingPickCoords.value && siteHasSavedRange.value) {
+  if (
+    event.key === 'Escape'
+    && activeTab.value === 'sites'
+    && !site3dPreviewOpen.value
+    && !sitePendingPickCoords.value
+    && siteHasSavedRange.value
+  ) {
     handleClearSiteBuffer()
   }
+}
+
+// 局部 1km 3D 实景踏勘目标站点：优先采用当前高亮可建地块中心，其次当前候选站，再次局域锚点
+const site3dPreviewCandidate = computed(() => {
+  const region = siteSelectedContourRegion.value
+  if (Array.isArray(region?.centerWgs84) && region.centerWgs84.length >= 2) {
+    return {
+      code: region.label || '地块',
+      shortName: `${region.gridId || '魏都区'} · ${region.label || '可建地块'}`,
+      name: `${region.gridId || '魏都区'} · ${region.label || '可建地块'}`,
+      coordinates: region.centerWgs84,
+    }
+  }
+  if (siteSelectedCandidate.value?.coordinates) {
+    return siteSelectedCandidate.value
+  }
+  const impact = siteLocalHexImpact.value
+  if (Array.isArray(impact?.anchorCoords) && impact.anchorCoords.length >= 2) {
+    return {
+      code: impact.anchorCode || 'P1',
+      shortName: `${impact.anchorGridId || '魏都区'} 拟建站`,
+      name: `${impact.anchorGridId || '魏都区'} 拟建站`,
+      coordinates: impact.anchorCoords,
+    }
+  }
+  return null
+})
+
+function handleOpenSite3DPreview() {
+  if (!site3dPreviewCandidate.value?.coordinates) return
+  site3dPreviewOpen.value = true
 }
 
 function handleSelectSiteCandidate(candidateId) {
@@ -924,6 +990,13 @@ function handleFocusSiteCandidate(candidate) {
   siteSelectedContourRegion.value = null
   siteDrawerOpen.value = true
   demandMapRef.value?.focusSiteCandidate?.(candidate)
+}
+
+function handleFocusSiteCompareLocation(payload) {
+  if (!payload?.coordinates) return
+  demandMapRef.value?.focusSiteLocation?.(payload.coordinates, {
+    zoom: payload.zoom ?? 16.2,
+  })
 }
 
 function handleApplyOnlyCandidatePlan(candidateId) {
@@ -974,6 +1047,7 @@ watch(
       void loadSiteSelectionData()
     } else {
       sitePendingPickCoords.value = null
+      site3dPreviewOpen.value = false
       siteContourViewMode.value = 'vector'
     }
   },
@@ -1330,6 +1404,7 @@ onBeforeUnmount(() => {
           :day-type="dayType"
           :time-period="timePeriod"
           :active-hour="serviceActiveHour"
+          :service-map-mode="serviceMapContext.serviceMapMode"
           :voronoi-analysis="serviceMapContext.stationVoronoiAnalysis"
           :station-road-annotations="serviceMapContext.stationRoadAnnotations"
           @close="clearServiceStation"
@@ -1407,6 +1482,7 @@ onBeforeUnmount(() => {
           @change-station-clearance="handleChangeSiteStationClearance"
           @change-max-land-price="handleChangeSiteMaxLandPrice"
           @reset-spatial-filters="handleResetSpatialFilters"
+          @open-3d-preview="handleOpenSite3DPreview"
         />
 
         <SiteBottomDock
@@ -1415,11 +1491,20 @@ onBeforeUnmount(() => {
           :plans="siteComparisonPlans"
           :active-plan="siteActivePlan"
           :spatial-impact="siteActivePlanSpatialImpact"
+          :local-impact="siteLocalHexImpact"
+          :boundary-geojson="serviceMapContext.boundaryGeojson"
+          :hex-grid-geojson="gridPanelContext.rawHexGridWgs84"
+          :stations="serviceMapContext.stations"
+          :candidates="siteZoneCandidates"
+          :relieved-stations="sitePostImpact?.relief?.relievedStations || []"
+          :selected-candidate-id="siteSelectedCandidate?.id || ''"
           :max-stations="siteMaxStations"
           :has-right-drawer="siteShowRightDrawer"
           @select-plan="key => { siteActivePlanKey = key }"
           @generate-plan="handleGenerateSitePlan"
           @change-max-stations="handleChangeSiteMaxStations"
+          @focus-location="handleFocusSiteCompareLocation"
+          @open-3d-preview="handleOpenSite3DPreview"
         />
 
         <SiteStationConfigModal
@@ -1429,6 +1514,17 @@ onBeforeUnmount(() => {
           :has-saved-range="siteHasSavedRange"
           @confirm="handleConfirmSiteConfig"
           @cancel="handleCancelSiteConfig"
+        />
+
+        <SiteLocal3DModal
+          :open="site3dPreviewOpen"
+          :candidate="site3dPreviewCandidate"
+          :station-config="siteStationConfig"
+          :local-impact="siteLocalHexImpact"
+          :stations="serviceMapContext.stations"
+          :radius-m="siteSearchRadiusM"
+          @close="site3dPreviewOpen = false"
+          @select-station-tier="handleSelectStationTier"
         />
       </template>
 

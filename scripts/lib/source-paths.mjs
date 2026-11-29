@@ -32,6 +32,8 @@ export const ASSET_FILES = {
   pois: '02_研究区基础数据/pois/pois.geojson',
   // 许昌市魏都区既有 247 座充电站 S04 情景补全集（沿用原 247 座高德站点，匹配 S04 并对无对应站点做情景模拟补全）
   stations: '99_新数据待整理/魏都区充电站247情景补全_S04_20261122/charging_stations_247_s04_enriched.geojson',
+  // S08 物理去重与楼内/地库识别充电站集（剔除 2 换电站、合并 22 组 <=45m 同址重复/同场站点，保留原始 247 不覆盖）
+  stationsDedup: '99_新数据待整理/魏都区充电站物理去重_S08_20261129/charging_stations_physical_dedup_s08.geojson',
   // 原始 247 座高德充电地点底表（只读保留）
   stationsRaw247: '02_研究区基础数据/charging/charging_stations.geojson',
   // S04 情景配套参数与原始 276 站点参考表（按白名单只读访问）
@@ -69,6 +71,16 @@ export const ASSET_FILES = {
   siteSelection_weekend_morning: '99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261125/site_selection_10min_weekend_morning.json',
   siteSelection_weekend_afternoon: '99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261125/site_selection_10min_weekend_afternoon.json',
   siteSelection_weekend_night: '99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261125/site_selection_10min_weekend_night.json',
+  // 08 许昌市魏都区 3D 城市建模归档资产（37,071 栋实测建筑 + 14 座分层精模地标 + 路网水系用地与注记，WGS84）
+  city3dBuildings: '08_魏都区3D城市建模/buildings_all.geojson',
+  city3dLandmarks: '08_魏都区3D城市建模/hero_landmarks_3d.geojson',
+  city3dRoads: '08_魏都区3D城市建模/roads.geojson',
+  city3dRoadLabels: '08_魏都区3D城市建模/road_labels.geojson',
+  city3dWater: '08_魏都区3D城市建模/water.geojson',
+  city3dWaterLabels: '08_魏都区3D城市建模/water_labels.geojson',
+  city3dLanduse: '08_魏都区3D城市建模/landuse.geojson',
+  city3dBoundary: '08_魏都区3D城市建模/boundary.geojson',
+  city3dMask: '08_魏都区3D城市建模/weidu_mask.geojson',
 }
 
 // 根据白名单键名解析对应的绝对文件路径；未登记的键名直接返回 null

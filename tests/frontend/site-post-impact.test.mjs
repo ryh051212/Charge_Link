@@ -5,6 +5,7 @@ import {
   buildSitePostConstructionImpact,
   classifyReliefImpactTier,
   computeGiniCoefficient,
+  computeLocalHexImpact,
 } from '../../frontend/src/features/sites/models/sitePostImpact.js'
 
 test('computeGiniCoefficient 对极小样例满足手算解析值', () => {
@@ -179,4 +180,79 @@ test('buildSitePostConstructionImpact 完整输出四维建后影响评估且严
   assert.ok(impact.trafficCarbon.dailySavedDetourKm > 0)
   assert.ok(impact.trafficCarbon.annualCo2ReductionTons > 0)
   assert.match(impact.trafficCarbon.scenarioFootnote, /情景估算/)
+})
+
+test('computeLocalHexImpact 聚焦建设所在六边形局域减压并识别真正减轻压力的主方向', () => {
+  const makeHex = (gridId, cLng, cLat) => ({
+    type: 'Feature',
+    properties: { gridId },
+    geometry: {
+      type: 'Polygon',
+      coordinates: [[
+        [cLng - 0.002, cLat - 0.002],
+        [cLng + 0.002, cLat - 0.002],
+        [cLng + 0.002, cLat + 0.002],
+        [cLng - 0.002, cLat + 0.002],
+        [cLng - 0.002, cLat - 0.002],
+      ]],
+    },
+  })
+
+  // 中心建站格 H0（已有覆盖但高需求），正东高需紧缺格 H_E（0.74km），正西低需格 H_W（0.74km），远郊 4km 格 H_FAR（应被局域排除）
+  const hexGridGeojson = {
+    type: 'FeatureCollection',
+    features: [
+      makeHex('H0', 113.820, 34.035),
+      makeHex('H_E', 113.828, 34.035),
+      makeHex('H_W', 113.812, 34.035),
+      makeHex('H_FAR', 113.870, 34.035),
+    ],
+  }
+
+  const spatialImpact = {
+    gridDemandChanges: [
+      { gridId: 'H0', demand: 60, demandNorm: 0.9, beforeMinutes: 3.2, afterMinutes: 1.0, dropMin: 2.2, baselineCovered: true, coveredAfter: true, newlyCovered: false },
+      { gridId: 'H_E', demand: 70, demandNorm: 1.0, beforeMinutes: 5.0, afterMinutes: 2.8, dropMin: 2.2, baselineCovered: true, coveredAfter: true, newlyCovered: false },
+      { gridId: 'H_W', demand: 10, demandNorm: 0.15, beforeMinutes: 3.0, afterMinutes: 2.8, dropMin: 0.2, baselineCovered: true, coveredAfter: true, newlyCovered: false },
+      { gridId: 'H_FAR', demand: 50, demandNorm: 0.75, beforeMinutes: 6.0, afterMinutes: 6.0, dropMin: 0, baselineCovered: true, coveredAfter: true, newlyCovered: false },
+    ],
+  }
+
+  const candidate = {
+    id: 'p1',
+    code: 'P1',
+    gridId: 'H0',
+    coordinates: [113.820, 34.035],
+    shortName: '自选中心站',
+  }
+
+  const local = computeLocalHexImpact({
+    anchorCandidate: candidate,
+    planCandidates: [candidate],
+    hexGridGeojson,
+    spatialImpact,
+    stations: [
+      { id: 's_old', coordinates: [113.819, 34.035], insideBoundary: true, statusKey: 'available', publicAccess: true, dcGuns: 8, acGuns: 0 },
+    ],
+    stationConfig: { tier: 'standard', gunCount: 10, gunPowerKw: 120 },
+    relief: {
+      relievedStations: [{ id: 's_old', loadDropPct: 14.5 }],
+      maxQueueDropMin: 2.6,
+    },
+  })
+
+  assert.ok(local)
+  assert.equal(local.anchorGridId, 'H0')
+  // 4km 外的 H_FAR 不应混入局域影响圈
+  assert.equal(local.localGridCount, 3)
+  assert.equal(local.localGrids.some(g => g.gridId === 'H_FAR'), false)
+  // 即使全区原本 100% 几何覆盖，所在格与局域供给压力仍显著下降
+  assert.ok(local.summary.anchorAfterPressure < local.summary.anchorBeforePressure)
+  assert.ok(local.summary.anchorReliefPct > 20)
+  assert.ok(local.summary.localAfterGuns > local.summary.localBeforeGuns)
+  assert.ok(local.summary.affectedGridCount >= 2)
+  // 高需求的「正东」方向应排在首位为主减压方向
+  assert.equal(local.primaryDirections[0].key, 'E')
+  assert.equal(local.primaryDirections[0].label, '正东')
+  assert.equal(local.summary.maxStationLoadDropPct, 14.5)
 })

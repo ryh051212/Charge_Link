@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   buildMonitoringAlerts,
   buildStationOverviewSummary,
@@ -102,6 +102,20 @@ const searchQuery = ref('')
 const siteFilter = ref('all') // 'all' | 'high_load' | 'closed' | 'congested'
 const hoveredGaugeKey = ref(null)
 const hoveredRoadKey = ref(null)
+// 视图模式分工自动折叠：
+// - 道路耗时（travel_time）：展开「当前路网态势」，折叠「监控告警与瓶颈」（以 `!` 展示）
+// - 非道路耗时（单站/全区泰森）：展开「监控告警与瓶颈」，折叠「当前路网态势」（收拢为单行 TTI 条）
+const alertsCollapsed = ref(props.serviceMapMode === 'travel_time')
+const roadCollapsed = ref(props.serviceMapMode !== 'travel_time')
+
+watch(
+  () => props.serviceMapMode,
+  (mode) => {
+    const isRoadMode = mode === 'travel_time'
+    alertsCollapsed.value = isRoadMode
+    roadCollapsed.value = !isRoadMode
+  },
+)
 
 // 站点供给 4 分类视觉调色板（克制清晰的现代运维语义色，与雾化玻璃画布协调）
 const SUPPLY_GAUGE_PALETTE = {
@@ -736,125 +750,190 @@ function openFilteredSites(filterKey) {
 
       <div class="editorial-divider" aria-hidden="true"></div>
 
-      <!-- 板块 2：监控告警与瓶颈（无框发丝线三段式：左图标徽标 + 中对象名与状态 + 右核心读数） -->
-      <section class="editorial-block" aria-label="监控告警与瓶颈">
-        <div class="block-head">
-          <h3 class="block-title">监控告警与瓶颈</h3>
-          <span
-            class="alert-meta-tag"
-            :class="alertSummary.activeAlertCount > 0 ? 'is-active' : 'is-calm'"
-          >
-            <i class="meta-dot" aria-hidden="true"></i>
-            <span>{{ alertSummary.activeAlertCount > 0 ? `${alertSummary.activeAlertCount} 项待关注` : '全区平稳' }}</span>
+      <!-- 板块 2：监控告警与瓶颈（道路耗时模式下自动折叠为「!」警示条，非道路耗时自动展开） -->
+      <section class="editorial-block" :class="{ 'is-alerts-collapsed': alertsCollapsed }" aria-label="监控告警与瓶颈">
+        <button
+          v-if="alertsCollapsed"
+          type="button"
+          class="alert-collapsed-bar"
+          :class="alertSummary.activeAlertCount > 0 ? 'is-active' : 'is-calm'"
+          :aria-expanded="false"
+          title="点击展开监控告警与瓶颈详情"
+          @click="alertsCollapsed = false"
+        >
+          <span class="alert-bang-badge" :class="alertSummary.activeAlertCount > 0 ? 'is-active' : 'is-calm'" aria-hidden="true">!</span>
+          <span class="alert-collapsed-title">监控告警与瓶颈</span>
+          <span class="alert-collapsed-right">
+            <span class="alert-collapsed-count">
+              {{ alertSummary.activeAlertCount > 0 ? `${alertSummary.activeAlertCount} 项待关注` : '全区平稳' }}
+            </span>
+            <svg class="alert-collapse-chevron" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
           </span>
-        </div>
+        </button>
 
-        <div class="alert-stream" role="list">
-          <button
-            v-for="item in editorialAlerts"
-            :key="item.id"
-            type="button"
-            role="listitem"
-            class="alert-item"
-            :class="`is-${item.tone}`"
-            :disabled="item.actionType === 'none'"
-            :title="item.detail"
-            @click="handleAlertClick(item)"
-          >
-            <span class="alert-icon-badge" :class="`is-${item.tone}`" aria-hidden="true">
-              <svg v-if="item.kind === 'load'" viewBox="0 0 14 14" fill="none">
-                <path d="M7.9 1.6 3.5 7.5h3.1l-.5 4.9 4.4-5.9H7.4l.5-4.9Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
+        <template v-else>
+          <div class="block-head">
+            <h3 class="block-title">监控告警与瓶颈</h3>
+            <button
+              type="button"
+              class="alert-meta-tag is-toggleable"
+              :class="alertSummary.activeAlertCount > 0 ? 'is-active' : 'is-calm'"
+              :aria-expanded="true"
+              title="点击折叠监控告警与瓶颈"
+              @click="alertsCollapsed = true"
+            >
+              <i class="meta-dot" aria-hidden="true"></i>
+              <span>{{ alertSummary.activeAlertCount > 0 ? `${alertSummary.activeAlertCount} 项待关注` : '全区平稳' }}</span>
+              <svg class="alert-collapse-chevron is-open" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
               </svg>
-              <svg v-else-if="item.kind === 'closed'" viewBox="0 0 14 14" fill="none">
-                <circle cx="7" cy="7" r="4.9" stroke="currentColor" stroke-width="1.25" />
-                <path d="M4.2 9.8 9.8 4.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
-              </svg>
-              <svg v-else viewBox="0 0 14 14" fill="none">
-                <path d="M4.6 2 2.9 12M9.4 2l1.7 10M7 3v2M7 6.8v2M7 10.6V12" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
-              </svg>
-            </span>
+            </button>
+          </div>
 
-            <span class="alert-body">
-              <span class="alert-title">{{ item.subject }}</span>
-              <span class="alert-status">{{ item.subtitle }}</span>
-            </span>
+          <div class="alert-stream" role="list">
+            <button
+              v-for="item in editorialAlerts"
+              :key="item.id"
+              type="button"
+              role="listitem"
+              class="alert-item"
+              :class="`is-${item.tone}`"
+              :disabled="item.actionType === 'none'"
+              :title="item.detail"
+              @click="handleAlertClick(item)"
+            >
+              <span class="alert-icon-badge" :class="`is-${item.tone}`" aria-hidden="true">
+                <svg v-if="item.kind === 'load'" viewBox="0 0 14 14" fill="none">
+                  <path d="M7.9 1.6 3.5 7.5h3.1l-.5 4.9 4.4-5.9H7.4l.5-4.9Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
+                </svg>
+                <svg v-else-if="item.kind === 'closed'" viewBox="0 0 14 14" fill="none">
+                  <circle cx="7" cy="7" r="4.9" stroke="currentColor" stroke-width="1.25" />
+                  <path d="M4.2 9.8 9.8 4.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
+                </svg>
+                <svg v-else viewBox="0 0 14 14" fill="none">
+                  <path d="M4.6 2 2.9 12M9.4 2l1.7 10M7 3v2M7 6.8v2M7 10.6V12" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
+                </svg>
+              </span>
 
-            <span class="alert-right">
-              <strong class="alert-metric" :class="`is-${item.tone}`">{{ item.metricValue }}</strong>
-              <svg
-                v-if="item.actionType !== 'none'"
-                class="alert-arrow"
-                viewBox="0 0 14 14"
-                fill="none"
-                aria-hidden="true"
-              >
-                <path d="M5.2 3.4 8.8 7l-3.6 3.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
-              </svg>
-            </span>
-          </button>
-        </div>
+              <span class="alert-body">
+                <span class="alert-title">{{ item.subject }}</span>
+                <span class="alert-status">{{ item.subtitle }}</span>
+              </span>
+
+              <span class="alert-right">
+                <strong class="alert-metric" :class="`is-${item.tone}`">{{ item.metricValue }}</strong>
+                <svg
+                  v-if="item.actionType !== 'none'"
+                  class="alert-arrow"
+                  viewBox="0 0 14 14"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path d="M5.2 3.4 8.8 7l-3.6 3.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </span>
+            </button>
+          </div>
+        </template>
       </section>
 
       <template v-if="roadSummary.loaded">
         <div class="editorial-divider" aria-hidden="true"></div>
 
-        <!-- 板块 3：当前路网态势（精致胶囊分段条 + 多列发丝线比例与路段量级） -->
-        <section class="editorial-block" aria-label="当前路网态势">
-          <div class="block-head">
-            <h3 class="block-title">当前路网态势</h3>
-            <button
-              type="button"
-              class="road-mode-link"
-              title="切换至道路耗时视图查看全区拥堵路网"
-              @click="emit('change-map-mode', 'travel_time')"
-            >
-              <span>TTI {{ roadSummary.avgTti ?? '—' }}</span>
-              <span class="road-link-sep" aria-hidden="true">·</span>
-              <span>路网</span>
-              <span aria-hidden="true">↗</span>
-            </button>
-          </div>
-
-          <div
-            class="congestion-track"
-            aria-label="全区道路拥堵比例"
-            @mouseleave="hoveredRoadKey = null"
+        <!-- 板块 3：当前路网态势（道路耗时模式展开，正常/泰森模式自动折叠为单行摘要） -->
+        <section class="editorial-block" :class="{ 'is-road-collapsed': roadCollapsed }" aria-label="当前路网态势">
+          <button
+            v-if="roadCollapsed"
+            type="button"
+            class="road-collapsed-bar"
+            :aria-expanded="false"
+            title="点击展开当前路网态势详情"
+            @click="roadCollapsed = false"
           >
-            <span
-              v-for="seg in roadCongestionBars"
-              :key="seg.key"
-              class="congestion-seg"
-              :class="{
-                'is-hovered': hoveredRoadKey === seg.key,
-                'is-dimmed': hoveredRoadKey && hoveredRoadKey !== seg.key,
-              }"
-              :style="{ width: `${seg.pct}%`, backgroundColor: seg.color }"
-              :title="`${seg.label}：${seg.count} 条路段（${seg.pct}%）`"
-              @mouseenter="hoveredRoadKey = seg.key"
-            ></span>
-          </div>
+            <span class="road-collapsed-icon" aria-hidden="true">
+              <svg viewBox="0 0 14 14" fill="none">
+                <path d="M4.6 2 2.9 12M9.4 2l1.7 10M7 3v2M7 6.8v2M7 10.6V12" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
+              </svg>
+            </span>
+            <span class="alert-collapsed-title">当前路网态势</span>
+            <span class="alert-collapsed-right">
+              <span class="road-collapsed-tti">TTI {{ roadSummary.avgTti ?? '—' }}</span>
+              <svg class="alert-collapse-chevron" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </span>
+          </button>
 
-          <div class="congestion-grid" @mouseleave="hoveredRoadKey = null">
-            <div
-              v-for="seg in roadCongestionBars"
-              :key="seg.key"
-              class="congestion-col"
-              :class="{
-                'is-hovered': hoveredRoadKey === seg.key,
-                'is-dimmed': hoveredRoadKey && hoveredRoadKey !== seg.key,
-              }"
-              @mouseenter="hoveredRoadKey = seg.key"
-            >
-              <span class="congestion-col-head">
-                <i class="congestion-dot" :style="{ backgroundColor: seg.color }"></i>
-                <span class="congestion-label">{{ seg.label }}</span>
-              </span>
-              <span class="congestion-col-val">
-                <strong class="congestion-pct">{{ seg.pct }}%</strong>
-                <small class="congestion-count">{{ seg.count }}段</small>
-              </span>
+          <template v-else>
+            <div class="block-head">
+              <button
+                type="button"
+                class="road-head-toggle"
+                :aria-expanded="true"
+                title="点击折叠当前路网态势"
+                @click="roadCollapsed = true"
+              >
+                <h3 class="block-title">当前路网态势</h3>
+                <svg class="alert-collapse-chevron is-open" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                  <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                class="road-mode-link"
+                title="切换至道路耗时视图查看全区拥堵路网"
+                @click="emit('change-map-mode', 'travel_time')"
+              >
+                <span>TTI {{ roadSummary.avgTti ?? '—' }}</span>
+                <span class="road-link-sep" aria-hidden="true">·</span>
+                <span>路网</span>
+                <span aria-hidden="true">↗</span>
+              </button>
             </div>
-          </div>
+
+            <div
+              class="congestion-track"
+              aria-label="全区道路拥堵比例"
+              @mouseleave="hoveredRoadKey = null"
+            >
+              <span
+                v-for="seg in roadCongestionBars"
+                :key="seg.key"
+                class="congestion-seg"
+                :class="{
+                  'is-hovered': hoveredRoadKey === seg.key,
+                  'is-dimmed': hoveredRoadKey && hoveredRoadKey !== seg.key,
+                }"
+                :style="{ width: `${seg.pct}%`, backgroundColor: seg.color }"
+                :title="`${seg.label}：${seg.count} 条路段（${seg.pct}%）`"
+                @mouseenter="hoveredRoadKey = seg.key"
+              ></span>
+            </div>
+
+            <div class="congestion-grid" @mouseleave="hoveredRoadKey = null">
+              <div
+                v-for="seg in roadCongestionBars"
+                :key="seg.key"
+                class="congestion-col"
+                :class="{
+                  'is-hovered': hoveredRoadKey === seg.key,
+                  'is-dimmed': hoveredRoadKey && hoveredRoadKey !== seg.key,
+                }"
+                @mouseenter="hoveredRoadKey = seg.key"
+              >
+                <span class="congestion-col-head">
+                  <i class="congestion-dot" :style="{ backgroundColor: seg.color }"></i>
+                  <span class="congestion-label">{{ seg.label }}</span>
+                </span>
+                <span class="congestion-col-val">
+                  <strong class="congestion-pct">{{ seg.pct }}%</strong>
+                  <small class="congestion-count">{{ seg.count }}段</small>
+                </span>
+              </div>
+            </div>
+          </template>
         </section>
       </template>
     </div>
@@ -1588,7 +1667,7 @@ function openFilteredSites(filterKey) {
 .supply-cell {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: space-evenly;
   padding: 6px 6px;
   border-radius: 7px;
   cursor: pointer;
@@ -1689,6 +1768,165 @@ function openFilteredSites(filterKey) {
   text-align: left;
   cursor: pointer;
   transition: background-color 0.14s ease;
+}
+
+.alert-meta-tag.is-toggleable {
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+
+.alert-meta-tag.is-toggleable:hover {
+  background: rgba(15, 23, 42, 0.055);
+}
+
+.alert-collapsed-bar {
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: 10px;
+  border: 1px solid rgba(15, 23, 42, 0.07);
+  background: rgba(255, 255, 255, 0.54);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.alert-collapsed-bar.is-active {
+  border-color: rgba(217, 119, 6, 0.22);
+  background: rgba(255, 251, 235, 0.72);
+}
+
+.alert-collapsed-bar:hover {
+  background: rgba(255, 255, 255, 0.84);
+}
+
+.alert-bang-badge {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 800;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.alert-bang-badge.is-active {
+  background: rgba(245, 158, 11, 0.18);
+  color: #b45309;
+  box-shadow: inset 0 0 0 1px rgba(217, 119, 6, 0.28);
+}
+
+.alert-bang-badge.is-calm {
+  background: rgba(37, 99, 235, 0.11);
+  color: #2563eb;
+  box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.22);
+}
+
+.alert-collapsed-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #0f172a;
+  flex: 1;
+  min-width: 0;
+}
+
+.alert-collapsed-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.alert-collapsed-count {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #b45309;
+  font-variant-numeric: tabular-nums;
+}
+
+.alert-collapsed-bar.is-calm .alert-collapsed-count {
+  color: #64748b;
+}
+
+.alert-collapse-chevron {
+  width: 12px;
+  height: 12px;
+  color: #64748b;
+  flex-shrink: 0;
+  transition: transform 0.16s ease;
+}
+
+.alert-collapse-chevron.is-open {
+  transform: rotate(180deg);
+}
+
+.road-collapsed-bar {
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: 10px;
+  border: 1px solid rgba(15, 23, 42, 0.07);
+  background: rgba(255, 255, 255, 0.54);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.road-collapsed-bar:hover {
+  background: rgba(255, 255, 255, 0.84);
+  border-color: rgba(37, 99, 235, 0.22);
+}
+
+.road-collapsed-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  background: rgba(37, 99, 235, 0.09);
+  color: #2563eb;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.road-collapsed-icon svg {
+  width: 12px;
+  height: 12px;
+}
+
+.road-collapsed-tti {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #2563eb;
+  font-variant-numeric: tabular-nums;
+}
+
+.road-head-toggle {
+  border: none;
+  background: transparent;
+  padding: 1px 4px;
+  margin: -1px -4px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+
+.road-head-toggle:hover {
+  background: rgba(15, 23, 42, 0.055);
 }
 
 .alert-item + .alert-item::before {

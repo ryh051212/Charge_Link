@@ -10,6 +10,8 @@ import { ASSET_FILES, resolveAssetFile } from '../scripts/lib/source-paths.mjs'
 import { loadS04StationsGeoJSON } from '../scripts/lib/s04-stations.mjs'
 // 导入新增选址实时路网可建性判别引擎，供地图点击选址接口实时计算
 import { evaluateCustomSitePoint } from '../scripts/lib/site-selection-router.mjs'
+// 导入魏都区 3D 城市建模 1km 局部裁剪模块，供新增选址局部 3D 实景踏勘按需调用
+import { clipLocalCity3DScene } from '../scripts/lib/city3d-local-clip.mjs'
 
 // 根据当前配置文件所在位置计算 frontend 目录的绝对路径
 const configDir = fileURLToPath(new URL('.', import.meta.url))
@@ -19,12 +21,31 @@ const CONTROLLED_ASSET_ROUTES = {
   '/api/boundary': 'boundary',
   '/api/pois': 'pois',
   '/api/stations': 'stations',
+  '/api/stations-dedup': 'stationsDedup',
   '/api/road-speeds': 'roadSpeeds',
   '/api/station-service-annotations': 'stationRoadAnnotations',
 }
 
+// 全城 3D 城市模型受控静态图层映射（仅允许按白名单键读取 08_魏都区3D城市建模）
+const CITY3D_LAYER_KEYS = {
+  buildings: 'city3dBuildings',
+  landmarks: 'city3dLandmarks',
+  roads: 'city3dRoads',
+  road_labels: 'city3dRoadLabels',
+  water: 'city3dWater',
+  water_labels: 'city3dWaterLabels',
+  landuse: 'city3dLanduse',
+  boundary: 'city3dBoundary',
+  mask: 'city3dMask',
+}
+
 function resolveControlledRouteAssetKey(reqUrl) {
   const [pathname, queryStr = ''] = String(reqUrl || '').split('?')
+  if (pathname === '/api/city3d/layer') {
+    const params = new URLSearchParams(queryStr)
+    const name = params.get('name') || ''
+    return CITY3D_LAYER_KEYS[name] || null
+  }
   if (pathname === '/api/service-voronoi') {
     const params = new URLSearchParams(queryStr)
     const rawScenario = params.get('scenario') || 'weekday_morning'
@@ -89,6 +110,34 @@ function attachControlledAssetApi(middlewares) {
       return
     }
 
+    if (req.method === 'GET' && pathname.startsWith('/api/city3d/glyphs/')) {
+      // MapLibre 中文注记由 localIdeographFontFamily 本地栅格化，仅需合法空 PBF 响应兜底零星 ASCII 字符以避免 404
+      res.statusCode = 200
+      res.setHeader('Content-Type', 'application/x-protobuf')
+      res.setHeader('Cache-Control', 'public, max-age=86400')
+      res.end(Buffer.alloc(0))
+      return
+    }
+
+    if (req.method === 'GET' && pathname === '/api/city3d/local-scene') {
+      const params = new URLSearchParams(queryStr)
+      try {
+        const scene = clipLocalCity3DScene({
+          lng: Number(params.get('lng')),
+          lat: Number(params.get('lat')),
+          radiusM: params.has('radiusM') ? Number(params.get('radiusM')) : 1000,
+        })
+        res.statusCode = 200
+        res.setHeader('Content-Type', 'application/json; charset=utf-8')
+        res.end(JSON.stringify(scene))
+      } catch (error) {
+        res.statusCode = 400
+        res.setHeader('Content-Type', 'application/json; charset=utf-8')
+        res.end(JSON.stringify({ error: error?.message || '局部 3D 场景裁剪失败' }))
+      }
+      return
+    }
+
     const assetKey = req.method === 'GET' ? resolveControlledRouteAssetKey(req.url) : null
     if (!assetKey) {
       next()
@@ -120,6 +169,9 @@ function attachControlledAssetApi(middlewares) {
         ? 'application/json; charset=utf-8'
         : 'application/geo+json; charset=utf-8'
       res.setHeader('Content-Type', contentType)
+      if (assetKey.startsWith('city3d')) {
+        res.setHeader('Cache-Control', 'public, max-age=3600')
+      }
       res.end(content)
     } catch (error) {
       res.statusCode = 500
