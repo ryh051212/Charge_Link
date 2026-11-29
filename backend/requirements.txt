@@ -1,0 +1,13 @@
+# ChargeLink 学习版 FastAPI 后端依赖（Python 3.12 / Windows）
+# 安装：在仓库根目录执行 backend\.venv\Scripts\python -m pip install -r backend\requirements.txt
+# 只列直接依赖并锁定版本；版本与旧版 weidu-ev-webgis/backend 保持一致，便于对照。
+
+# ---- Web 框架 ----
+fastapi==0.141.1
+# [standard] 附带 watchfiles，--reload 热重载更高效
+uvicorn[standard]==0.54.0
+
+# ---- 测试 ----
+pytest==8.4.2
+# FastAPI 的 TestClient 依赖 httpx 在进程内模拟 HTTP 请求
+httpx==0.28.1

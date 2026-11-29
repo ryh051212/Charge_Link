@@ -67,19 +67,19 @@ export const AMAP_BASEMAP_OPTIONS = [
 // 避免底层矢量 building 被半透明六边形遮糊，同时在 4 套底图（含卫星影像）下保持一致清晰的立体建筑效果。
 export function resolveAmapDisplayConfig(
   styleId = DEFAULT_BASEMAP_STYLE,
-  { basemapVisible = true, roadNetVisible = true, is3DMode = false } = {},
+  { basemapVisible = true, roadNetVisible = true, is3DMode = false, darkTheme = false } = {},
 ) {
   const option = AMAP_BASEMAP_OPTIONS.find(item => item.id === styleId) || AMAP_BASEMAP_OPTIONS[0]
 
   if (!basemapVisible) {
     return {
       option,
-      mapStyle: option.mapStyle,
+      mapStyle: darkTheme ? 'amap://styles/dark' : option.mapStyle,
       features: [],
       showSatellite: false,
       showRoadNetTile: false,
       show3DBuildings: Boolean(is3DMode),
-      isDarkBasemap: false,
+      isDarkBasemap: Boolean(darkTheme),
     }
   }
 
@@ -103,16 +103,16 @@ export function resolveAmapDisplayConfig(
 
   return {
     option,
-    mapStyle: option.mapStyle,
+    mapStyle: darkTheme ? 'amap://styles/dark' : option.mapStyle,
     features,
     showSatellite: false,
     showRoadNetTile: false,
     show3DBuildings: Boolean(is3DMode),
-    isDarkBasemap: false,
+    isDarkBasemap: Boolean(darkTheme),
   }
 }
 
-// 需求热力分段插值节点（多色暖意梯度：柔薄荷绿 → 清新草青 → 明快暖金 → 活力琥珀 → 珊瑚橙红，彻底避开充电站主蓝 #2563eb，保证点面高分离度）
+// 需求热力分段插值节点（浅色模式：柔薄荷绿 → 珊瑚橙红；暗夜黑模式仿 Atlas 新西兰图谱：深翠暗底 → 霓虹薄荷青，衬托红偏紫充电站）
 const DEMAND_HEAT_STOPS = [
   { value: 0.1, rgb: [167, 243, 208], opacity: 0.24 }, // #a7f3d0 极低：柔薄荷绿
   { value: 15, rgb: [110, 231, 183], opacity: 0.30 },  // #6ee7b7 偏低：清新草青
@@ -121,33 +121,46 @@ const DEMAND_HEAT_STOPS = [
   { value: 85, rgb: [249, 115, 22], opacity: 0.56 },   // #f97316 极高：珊瑚橙红
 ]
 
+const DARK_DEMAND_HEAT_STOPS = [
+  { value: 0.1, rgb: [16, 46, 38], opacity: 0.38 },
+  { value: 15, rgb: [15, 86, 65], opacity: 0.46 },
+  { value: 35, rgb: [14, 138, 98], opacity: 0.54 },
+  { value: 60, rgb: [16, 185, 129], opacity: 0.62 },
+  { value: 85, rgb: [16, 232, 160], opacity: 0.7 },
+]
+
 function rgbToHex(r, g, b) {
   const toHex = n => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0')
   return `#${toHex(r)}${toHex(g)}${toHex(b)}`
 }
 
 // 根据单格相对需求指数（0~100 或 null）计算六边形填充色与透明度；严格区分 null 缺失与 0 已知零值
-export function getHexDemandFillStyle(demandIndex) {
+export function getHexDemandFillStyle(demandIndex, { darkTheme = false } = {}) {
+  const stops = darkTheme ? DARK_DEMAND_HEAT_STOPS : DEMAND_HEAT_STOPS
   if (typeof demandIndex !== 'number' || !Number.isFinite(demandIndex)) {
-    return { fillColor: '#94a3b8', fillOpacity: 0.08 }
+    return darkTheme
+      ? { fillColor: '#27272a', fillOpacity: 0.18 }
+      : { fillColor: '#94a3b8', fillOpacity: 0.08 }
   }
   if (demandIndex <= 0) {
-    return { fillColor: '#cbd5e1', fillOpacity: 0.12 }
+    return darkTheme
+      ? { fillColor: '#1f1f23', fillOpacity: 0.24 }
+      : { fillColor: '#cbd5e1', fillOpacity: 0.12 }
   }
-  if (demandIndex <= DEMAND_HEAT_STOPS[0].value) {
-    const [r, g, b] = DEMAND_HEAT_STOPS[0].rgb
-    return { fillColor: rgbToHex(r, g, b), fillOpacity: DEMAND_HEAT_STOPS[0].opacity }
+  if (demandIndex <= stops[0].value) {
+    const [r, g, b] = stops[0].rgb
+    return { fillColor: rgbToHex(r, g, b), fillOpacity: stops[0].opacity }
   }
 
-  const last = DEMAND_HEAT_STOPS[DEMAND_HEAT_STOPS.length - 1]
+  const last = stops[stops.length - 1]
   if (demandIndex >= last.value) {
     const [r, g, b] = last.rgb
     return { fillColor: rgbToHex(r, g, b), fillOpacity: last.opacity }
   }
 
-  for (let i = 0; i < DEMAND_HEAT_STOPS.length - 1; i++) {
-    const start = DEMAND_HEAT_STOPS[i]
-    const end = DEMAND_HEAT_STOPS[i + 1]
+  for (let i = 0; i < stops.length - 1; i++) {
+    const start = stops[i]
+    const end = stops[i + 1]
     if (demandIndex >= start.value && demandIndex <= end.value) {
       const ratio = (demandIndex - start.value) / (end.value - start.value)
       const r = start.rgb[0] + (end.rgb[0] - start.rgb[0]) * ratio
@@ -158,7 +171,9 @@ export function getHexDemandFillStyle(demandIndex) {
     }
   }
 
-  return { fillColor: '#94a3b8', fillOpacity: 0.08 }
+  return darkTheme
+    ? { fillColor: '#27272a', fillOpacity: 0.18 }
+    : { fillColor: '#94a3b8', fillOpacity: 0.08 }
 }
 
 // 把单个分析基准坐标（WGS84）转换为当前底图使用的展示坐标（GCJ-02）

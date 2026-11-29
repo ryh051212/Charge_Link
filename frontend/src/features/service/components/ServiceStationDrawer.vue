@@ -888,8 +888,8 @@ const entryPreviewRoadLabel = computed(() => (
 <style scoped>
 .station-drawer {
   position: absolute;
-  top: var(--nav-float-offset, 72px);
-  right: 58px;
+  top: var(--nav-float-offset, 60px);
+  right: 16px;
   max-height: calc(100% - 286px);
   width: 336px;
   z-index: 21;

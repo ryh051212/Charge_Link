@@ -1,56 +1,62 @@
 /* :root 选中文档根元素 <html>，集中定义桌面监控台的颜色方案、字体栈、间距与圆角 Token */
+/* 浅色模式采用克制中性灰阶面板（不刺眼、凸显地图与图表）；暗夜模式采用仿 Atlas 纯中性炭黑灰 + 霓虹薄荷绿 + 红偏紫充电站体系 */
 :root {
   color-scheme: light;
   --font-sans: 'Segoe UI Variable Text', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', Helvetica, Arial, sans-serif;
   --font-display: 'Segoe UI Variable Display', 'Inter', -apple-system, BlinkMacSystemFont, 'Noto Sans SC', 'PingFang SC', sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
 
-  /* 表面层级：冷墨中性灰画布 + 纯白面板 + 微抬升控件槽 */
-  --surface-page: #f5f7fa;
-  --surface-card: #ffffff;
-  --surface-subtle: #f8fafc;
-  --surface-raised: #f1f5f9;
+  /* 浅色中性灰度表面层级：更沉静克制的建筑浅灰，降低刺眼白度 */
+  --surface-page: #eceef1;
+  --surface-card: #f4f5f7;
+  --surface-subtle: #e9ebee;
+  --surface-raised: #e2e4e9;
 
-  /* 1px 细线边框与克制阴影 */
-  --border-hairline: rgba(15, 23, 42, 0.08);
-  --border-strong: rgba(15, 23, 42, 0.14);
-  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px rgba(15, 23, 42, 0.025);
-  --shadow-popover: 0 8px 24px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.05);
+  /* 1px 中性细线边框与柔和阴影 */
+  --border-hairline: rgba(24, 24, 27, 0.09);
+  --border-strong: rgba(24, 24, 27, 0.16);
+  --shadow-card: 0 1px 2px rgba(24, 24, 27, 0.05), 0 4px 12px rgba(24, 24, 27, 0.03);
+  --shadow-popover: 0 10px 28px rgba(24, 24, 27, 0.14), 0 2px 6px rgba(24, 24, 27, 0.06);
 
-  /* 三级文字墨色：主文案 / 次级读数 / 辅助说明 */
-  --text-primary: #111827;
-  --text-secondary: #4b5565;
-  --text-muted: #6b7487;
+  /* 三级中性石墨墨色 */
+  --text-primary: #18181b;
+  --text-secondary: #52525b;
+  --text-muted: #71717a;
 
-  /* Atlas 极简主色体系：以纯净工程蓝为主色调，绿/琥珀/红仅用于语义状态 */
+  /* 浅色主色与图表调色板 */
   --accent: #2563eb;
   --accent-hover: #1d4ed8;
-  --accent-soft: #eff6ff;
-  --accent-mid: #dbeafe;
-  --accent-border: rgba(37, 99, 235, 0.24);
+  --accent-soft: #e8effc;
+  --accent-mid: #d6e4fb;
+  --accent-border: rgba(37, 99, 235, 0.26);
+  --station-color: #2563eb;
+  --chart-c1: #2563eb;
+  --chart-c2: #6366f1;
+  --chart-c3: #0ea5e9;
+  --chart-c4: #14b8a6;
+  --chart-c5: #94a3b8;
   --status-ok: #059669;
   --status-warn: #d97706;
   --status-danger: #dc2626;
 
-  /* Felt 风格轻盈雾化玻璃表面体系：高透磨砂 + 色彩饱和增益 + 顶部微高光玻璃边 */
-  --felt-surface: rgba(252, 253, 255, 0.72);
-  --felt-surface-strong: rgba(255, 255, 255, 0.8);
-  --felt-surface-soft: rgba(248, 250, 252, 0.42);
-  --felt-card: rgba(255, 255, 255, 0.54);
-  --felt-card-hover: rgba(255, 255, 255, 0.78);
-  --felt-blur: blur(22px) saturate(175%);
-  --felt-border: rgba(15, 23, 42, 0.085);
-  --felt-border-subtle: rgba(15, 23, 42, 0.06);
+  /* Felt 风格中性灰度磨砂玻璃表面 */
+  --felt-surface: rgba(242, 243, 246, 0.84);
+  --felt-surface-strong: rgba(246, 247, 249, 0.92);
+  --felt-surface-soft: rgba(235, 237, 241, 0.56);
+  --felt-card: rgba(234, 236, 240, 0.68);
+  --felt-card-hover: rgba(242, 244, 247, 0.88);
+  --felt-blur: blur(22px) saturate(145%);
+  --felt-border: rgba(24, 24, 27, 0.095);
+  --felt-border-subtle: rgba(24, 24, 27, 0.065);
   --felt-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.88),
-    0 1px 2px rgba(15, 23, 42, 0.05),
-    0 12px 32px rgba(15, 23, 42, 0.09);
+    inset 0 1px 0 rgba(255, 255, 255, 0.72),
+    0 1px 2px rgba(24, 24, 27, 0.06),
+    0 12px 30px rgba(24, 24, 27, 0.09);
   --felt-shadow-sm:
-    inset 0 1px 0 rgba(255, 255, 255, 0.85),
-    0 4px 16px rgba(15, 23, 42, 0.08);
-  --nav-float-offset: 72px;
+    inset 0 1px 0 rgba(255, 255, 255, 0.68),
+    0 4px 14px rgba(24, 24, 27, 0.08);
+  --nav-float-offset: 70px;
 
-  /* 悬浮岛投影与统一圆角体系 */
   --shadow-float: var(--felt-shadow);
   --radius-float: 14px;
   --radius-card: 12px;
@@ -64,12 +70,10 @@
   background-color: var(--surface-page);
 }
 
-/* 通配选择器：把所有元素的盒模型统一为 border-box */
 * {
   box-sizing: border-box;
 }
 
-/* 页面主体基础布局 */
 html,
 body {
   height: 100%;
@@ -77,7 +81,6 @@ body {
 
 body {
   margin: 0;
-  /* 沉静纯色画布，去掉装饰性径向渐变，让地图与数据卡成为视觉焦点 */
   background: var(--surface-page);
   min-width: 920px;
   -webkit-font-smoothing: antialiased;
@@ -90,10 +93,668 @@ body {
   overflow: hidden;
 }
 
-/* 按钮与表单控件样式重置 */
 button,
 input,
 select,
 textarea {
   font: inherit;
+}
+
+/* ==================== Atlas 纯中性炭灰暗黑配色（仿 New Zealand Atlas 暗黑图谱） ==================== */
+/* 纯中性炭黑灰底面（零偏蓝） + 霓虹薄荷青主曲线（#10e8a0） + 红偏紫充电站与强调色（#d91b6b） */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --surface-page: #0c0c0e;
+  --surface-card: #161619;
+  --surface-subtle: #1f1f23;
+  --surface-raised: #27272c;
+
+  --border-hairline: rgba(255, 255, 255, 0.085);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --shadow-card: 0 2px 6px rgba(0, 0, 0, 0.46), 0 8px 24px rgba(0, 0, 0, 0.36);
+  --shadow-popover: 0 16px 40px rgba(0, 0, 0, 0.68), 0 2px 8px rgba(0, 0, 0, 0.45);
+
+  --text-primary: #f4f4f5;
+  --text-secondary: #a1a1aa;
+  --text-muted: #71717a;
+
+  /* Atlas 暗黑核心色：霓虹薄荷绿（曲线/高亮） + 红偏紫（充电站/次强调） */
+  --accent: #10e8a0;
+  --accent-hover: #34f5b5;
+  --accent-soft: rgba(16, 232, 160, 0.14);
+  --accent-mid: rgba(16, 232, 160, 0.24);
+  --accent-border: rgba(16, 232, 160, 0.36);
+  --station-color: #d91b6b;
+
+  /* 暗黑模式全站图表联动色板 */
+  --chart-c1: #10e8a0;
+  --chart-c2: #d91b6b;
+  --chart-c3: #a855f7;
+  --chart-c4: #38bdf8;
+  --chart-c5: #71717a;
+
+  /* 纯中性石墨炭灰磨砂面板 */
+  --felt-surface: rgba(22, 22, 25, 0.88);
+  --felt-surface-strong: rgba(26, 26, 30, 0.95);
+  --felt-surface-soft: rgba(255, 255, 255, 0.045);
+  --felt-card: rgba(34, 34, 39, 0.82);
+  --felt-card-hover: rgba(44, 44, 50, 0.92);
+  --felt-blur: blur(22px) saturate(130%);
+  --felt-border: rgba(255, 255, 255, 0.09);
+  --felt-border-subtle: rgba(255, 255, 255, 0.06);
+  --felt-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    0 4px 14px rgba(0, 0, 0, 0.5),
+    0 18px 42px rgba(0, 0, 0, 0.6);
+  --felt-shadow-sm:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 6px 20px rgba(0, 0, 0, 0.52);
+}
+
+/* ==================== Atlas 暗夜黑：一体化悬浮磨砂顶部导航栏（纯炭灰） ==================== */
+:root[data-theme="dark"] .top-navbar {
+  background: rgba(22, 22, 25, 0.88) !important;
+  border-color: rgba(255, 255, 255, 0.095) !important;
+  box-shadow: var(--felt-shadow) !important;
+}
+
+:root[data-theme="dark"] .top-navbar .felt-divider {
+  background: rgba(255, 255, 255, 0.1) !important;
+}
+
+:root[data-theme="dark"] .top-navbar .brand-charge {
+  color: #f4f4f5 !important;
+}
+
+:root[data-theme="dark"] .top-navbar .brand-bolt {
+  color: #10e8a0 !important;
+}
+
+:root[data-theme="dark"] .top-navbar .brand-link {
+  color: #a1a1aa !important;
+}
+
+:root[data-theme="dark"] .top-navbar .nav-tab {
+  color: #a1a1aa !important;
+}
+
+:root[data-theme="dark"] .top-navbar .nav-tab:hover,
+:root[data-theme="dark"] .top-navbar .nav-tab.is-active {
+  background: rgba(255, 255, 255, 0.08) !important;
+  color: #f4f4f5 !important;
+}
+
+:root[data-theme="dark"] .top-navbar .nav-tab.is-active .tab-sym {
+  color: #10e8a0 !important;
+}
+
+:root[data-theme="dark"] .top-navbar .felt-tool-trigger,
+:root[data-theme="dark"] .top-navbar .felt-icon-btn,
+:root[data-theme="dark"] .top-navbar .felt-text-btn {
+  color: #e4e4e7 !important;
+}
+
+:root[data-theme="dark"] .top-navbar .felt-tool-trigger:hover,
+:root[data-theme="dark"] .top-navbar .felt-tool-trigger.is-open,
+:root[data-theme="dark"] .top-navbar .felt-icon-btn:hover,
+:root[data-theme="dark"] .top-navbar .felt-text-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.085) !important;
+}
+
+:root[data-theme="dark"] .top-navbar .felt-tool-trigger.is-measuring {
+  background: rgba(217, 27, 107, 0.22) !important;
+  border-color: rgba(217, 27, 107, 0.5) !important;
+  color: #f9a8d4 !important;
+}
+
+:root[data-theme="dark"] .top-navbar .felt-icon-btn.is-active {
+  background: rgba(16, 232, 160, 0.16) !important;
+  color: #10e8a0 !important;
+}
+
+:root[data-theme="dark"] .top-navbar .felt-icon-btn.is-theme-toggle.is-dark-active {
+  background: rgba(217, 27, 107, 0.18) !important;
+  color: #f472b6 !important;
+}
+
+:root[data-theme="dark"] .top-navbar .felt-caret {
+  color: #a1a1aa !important;
+}
+
+:root[data-theme="dark"] .top-navbar .felt-dropdown-menu,
+:root[data-theme="dark"] .top-navbar .felt-time-popover {
+  background: #18181b !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.72) !important;
+}
+
+:root[data-theme="dark"] .top-navbar .fdm-section-label,
+:root[data-theme="dark"] .top-navbar .ftp-title,
+:root[data-theme="dark"] .top-navbar .ftp-road-note {
+  color: #a1a1aa !important;
+}
+
+:root[data-theme="dark"] .top-navbar .fdm-item {
+  color: #e4e4e7 !important;
+}
+
+:root[data-theme="dark"] .top-navbar .fdm-item:hover:not(:disabled),
+:root[data-theme="dark"] .top-navbar .fdm-item.is-selected {
+  background: rgba(217, 27, 107, 0.22) !important;
+  color: #fbcfe8 !important;
+}
+
+:root[data-theme="dark"] .top-navbar .fdm-kbd.is-active {
+  color: #f472b6 !important;
+}
+
+:root[data-theme="dark"] .top-navbar .fdm-sep,
+:root[data-theme="dark"] .top-navbar .ftp-road-footer {
+  background: rgba(255, 255, 255, 0.08) !important;
+  border-top-color: rgba(255, 255, 255, 0.08) !important;
+}
+
+:root[data-theme="dark"] .top-navbar .time-track-rail {
+  background: rgba(255, 255, 255, 0.14) !important;
+}
+
+:root[data-theme="dark"] .top-navbar .time-track-tick {
+  background: #18181b !important;
+  border-color: #52525b !important;
+}
+
+:root[data-theme="dark"] .top-navbar .time-node-btn {
+  color: #a1a1aa !important;
+}
+
+:root[data-theme="dark"] .top-navbar .time-node-btn.is-active {
+  color: #10e8a0 !important;
+}
+
+:root[data-theme="dark"] .top-navbar .day-capsule {
+  background: #222226 !important;
+}
+
+:root[data-theme="dark"] .top-navbar .day-capsule-half.is-raised {
+  background: #323238 !important;
+  color: #f4f4f5 !important;
+}
+
+:root[data-theme="dark"] .top-navbar .day-capsule-half.is-sunken {
+  color: #a1a1aa !important;
+}
+
+:root[data-theme="dark"] .top-navbar .felt-done-btn {
+  background: #202024 !important;
+  border-color: rgba(255, 255, 255, 0.16) !important;
+  color: #f4f4f5 !important;
+}
+
+:root[data-theme="dark"] .top-navbar .felt-done-btn:hover:not(:disabled) {
+  background: #2a2a30 !important;
+  border-color: rgba(255, 255, 255, 0.28) !important;
+}
+
+:root[data-theme="dark"] .top-navbar .felt-outline-pill {
+  background: rgba(255, 255, 255, 0.06) !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+  color: #d4d4d8 !important;
+}
+
+:root[data-theme="dark"] .top-navbar .felt-hover-tip {
+  background: #0c0c0e !important;
+  border-color: rgba(255, 255, 255, 0.16) !important;
+}
+
+/* ==================== Atlas 暗夜黑：画布、悬浮岛、右抽屉与底栏全面炭灰化 ==================== */
+:root[data-theme="dark"] .map-stage,
+:root[data-theme="dark"] .map-canvas {
+  background: #0c0c0e !important;
+}
+
+:root[data-theme="dark"] .left-island,
+:root[data-theme="dark"] .grid-drawer,
+:root[data-theme="dark"] .station-drawer,
+:root[data-theme="dark"] .site-drawer,
+:root[data-theme="dark"] .floating-time-dock,
+:root[data-theme="dark"] .demand-curve-card,
+:root[data-theme="dark"] .service-curve-card,
+:root[data-theme="dark"] .site-dock-card {
+  color: #f4f4f5;
+  background: rgba(22, 22, 25, 0.88) !important;
+  border-color: rgba(255, 255, 255, 0.095) !important;
+}
+
+/* 三页所有主标题、核心数字、百分比、状态计数、告警名与负荷值（彻底消除暗底暗字） */
+:root[data-theme="dark"] .left-island .island-title,
+:root[data-theme="dark"] .left-island .block-title,
+:root[data-theme="dark"] .left-island .section-title,
+:root[data-theme="dark"] .left-island .card-title,
+:root[data-theme="dark"] .left-island .ring-num,
+:root[data-theme="dark"] .left-island .cl-name,
+:root[data-theme="dark"] .left-island .cl-pct,
+:root[data-theme="dark"] .left-island .telemetry-val,
+:root[data-theme="dark"] .left-island .gauge-num,
+:root[data-theme="dark"] .left-island .supply-count,
+:root[data-theme="dark"] .left-island .supply-name,
+:root[data-theme="dark"] .left-island .gauge-legend strong,
+:root[data-theme="dark"] .left-island .gauge-stat-val,
+:root[data-theme="dark"] .left-island .status-val,
+:root[data-theme="dark"] .left-island .alert-name,
+:root[data-theme="dark"] .left-island .alert-title,
+:root[data-theme="dark"] .left-island .alert-obj,
+:root[data-theme="dark"] .left-island .alert-collapsed-title,
+:root[data-theme="dark"] .left-island .st-name,
+:root[data-theme="dark"] .left-island .row-name,
+:root[data-theme="dark"] .left-island .le-title,
+:root[data-theme="dark"] .left-island .le-val-main,
+:root[data-theme="dark"] .left-island .le-tri-cell strong,
+:root[data-theme="dark"] .left-island .le-invest-head strong,
+:root[data-theme="dark"] .left-island .es-val,
+:root[data-theme="dark"] .left-island h3,
+:root[data-theme="dark"] .left-island h4,
+:root[data-theme="dark"] .grid-drawer .drawer-title,
+:root[data-theme="dark"] .grid-drawer .station-name,
+:root[data-theme="dark"] .grid-drawer .kpi-value,
+:root[data-theme="dark"] .grid-drawer .hero-score,
+:root[data-theme="dark"] .station-drawer .drawer-title,
+:root[data-theme="dark"] .station-drawer .bay-idle-num,
+:root[data-theme="dark"] .station-drawer .queue-main,
+:root[data-theme="dark"] .site-drawer .drawer-title,
+:root[data-theme="dark"] .site-drawer .card-title,
+:root[data-theme="dark"] .site-drawer .detail-v {
+  color: #f4f4f5 !important;
+}
+
+/* 保留语义红/橙/绿强调读数不被强制盖成白色 */
+:root[data-theme="dark"] .left-island .telemetry-val.is-warn,
+:root[data-theme="dark"] .left-island .telemetry-val.is-caution {
+  color: #fbbf24 !important;
+}
+
+:root[data-theme="dark"] .left-island .telemetry-val.is-danger,
+:root[data-theme="dark"] .left-island .telemetry-val.is-exceed {
+  color: #f43f5e !important;
+}
+
+:root[data-theme="dark"] .left-island .island-sub,
+:root[data-theme="dark"] .left-island .cl-val,
+:root[data-theme="dark"] .left-island .ring-cap,
+:root[data-theme="dark"] .left-island .ring-sub,
+:root[data-theme="dark"] .left-island .telemetry-label,
+:root[data-theme="dark"] .left-island .gauge-kicker,
+:root[data-theme="dark"] .left-island .gauge-sub,
+:root[data-theme="dark"] .left-island .block-subtle-meta,
+:root[data-theme="dark"] .left-island .alert-sub,
+:root[data-theme="dark"] .left-island .le-tri-cell span,
+:root[data-theme="dark"] .left-island .le-invest-head span,
+:root[data-theme="dark"] .left-island .es-label,
+:root[data-theme="dark"] .left-island .curve-peak,
+:root[data-theme="dark"] .grid-drawer .drawer-sub,
+:root[data-theme="dark"] .grid-drawer .station-meta,
+:root[data-theme="dark"] .grid-drawer .kpi-label,
+:root[data-theme="dark"] .station-drawer .drawer-address,
+:root[data-theme="dark"] .site-drawer .detail-k {
+  color: #a1a1aa !important;
+}
+
+/* 内层卡片、输入槽、相对需求指数卡、站点定位按钮、折叠条与迷你图统一炭灰 */
+:root[data-theme="dark"] .left-island .search-input,
+:root[data-theme="dark"] .left-island input[type="text"],
+:root[data-theme="dark"] .left-island input[type="search"],
+:root[data-theme="dark"] .left-island .seg-bar,
+:root[data-theme="dark"] .left-island .island-tabs,
+:root[data-theme="dark"] .left-island .scope-switch,
+:root[data-theme="dark"] .left-island .alert-collapsed-bar,
+:root[data-theme="dark"] .left-island .road-collapsed-bar,
+:root[data-theme="dark"] .left-island .editorial-strip,
+:root[data-theme="dark"] .left-island .es-strip,
+:root[data-theme="dark"] .left-island .tool-pill-btn,
+:root[data-theme="dark"] .left-island .le-spec-pill,
+:root[data-theme="dark"] .grid-drawer .demand-hero,
+:root[data-theme="dark"] .grid-drawer .hero-card,
+:root[data-theme="dark"] .grid-drawer .station-row,
+:root[data-theme="dark"] .grid-drawer .kpi-cell,
+:root[data-theme="dark"] .grid-drawer .mix-chip,
+:root[data-theme="dark"] .station-drawer .queue-hero,
+:root[data-theme="dark"] .station-drawer .bay-card,
+:root[data-theme="dark"] .station-drawer .meta-tile,
+:root[data-theme="dark"] .station-drawer .voronoi-card,
+:root[data-theme="dark"] .site-drawer .compact-card,
+:root[data-theme="dark"] .site-drawer .dt-btn,
+:root[data-theme="dark"] .site-drawer .param-pill,
+:root[data-theme="dark"] .site-drawer .cc-chip {
+  background: rgba(34, 34, 39, 0.86) !important;
+  border-color: rgba(255, 255, 255, 0.09) !important;
+  color: #e4e4e7 !important;
+}
+
+/* 右侧抽屉 4 枚站点定位小按钮与图标底圆 */
+:root[data-theme="dark"] .grid-drawer button[aria-label="定位该充电站"],
+:root[data-theme="dark"] .grid-drawer .kpi-icon-box,
+:root[data-theme="dark"] .grid-drawer .kpi-icon,
+:root[data-theme="dark"] .station-drawer .meta-icon-box {
+  background: rgba(16, 232, 160, 0.14) !important;
+  border-color: rgba(16, 232, 160, 0.28) !important;
+  color: #10e8a0 !important;
+}
+
+:root[data-theme="dark"] .grid-drawer .mix-chip strong,
+:root[data-theme="dark"] .grid-drawer .mix-chip em,
+:root[data-theme="dark"] .grid-drawer .mix-chip b {
+  color: #f4f4f5 !important;
+}
+
+:root[data-theme="dark"] .grid-drawer .rank-pill,
+:root[data-theme="dark"] .left-island .context-pill {
+  background: rgba(16, 232, 160, 0.14) !important;
+  border-color: rgba(16, 232, 160, 0.3) !important;
+  color: #10e8a0 !important;
+}
+
+/* 圆环内部背景与 SVG 文本 */
+:root[data-theme="dark"] .left-island .hero-ring-svg circle[fill*="rgba(255"],
+:root[data-theme="dark"] .left-island .hero-ring-svg circle[fill="#ffffff"],
+:root[data-theme="dark"] .left-island .hero-ring-svg circle[fill="#f8fafc"] {
+  fill: rgba(22, 22, 25, 0.85) !important;
+}
+
+:root[data-theme="dark"] .left-island .hero-ring-svg text,
+:root[data-theme="dark"] .left-island .gauge-svg text {
+  fill: #f4f4f5 !important;
+}
+
+:root[data-theme="dark"] .left-island .seg-btn.is-active,
+:root[data-theme="dark"] .left-island .tab-btn.is-active,
+:root[data-theme="dark"] .left-island .scope-btn.is-active,
+:root[data-theme="dark"] .left-island .mini-seg button.is-active,
+:root[data-theme="dark"] .site-drawer .dt-btn.is-active,
+:root[data-theme="dark"] .site-drawer .param-pill.is-active {
+  background: rgba(16, 232, 160, 0.18) !important;
+  border-color: rgba(16, 232, 160, 0.42) !important;
+  color: #10e8a0 !important;
+}
+
+:root[data-theme="dark"] .left-island .mini-seg {
+  background: #222226 !important;
+  border-color: rgba(255, 255, 255, 0.09) !important;
+}
+
+:root[data-theme="dark"] .left-island .mini-seg button:not(.is-active) {
+  color: #a1a1aa !important;
+}
+
+:root[data-theme="dark"] .left-island .mini-map-box,
+:root[data-theme="dark"] .left-island .minimap-stage {
+  background: #141417 !important;
+  border-color: rgba(255, 255, 255, 0.08) !important;
+}
+
+/* 顶部模式胶囊（监控/选址）与底部悬浮时间条 */
+:root[data-theme="dark"] .atlas-top-pill {
+  background: rgba(22, 22, 25, 0.9) !important;
+  border-color: rgba(255, 255, 255, 0.1) !important;
+}
+
+:root[data-theme="dark"] .atlas-top-pill .voronoi-seg-group {
+  background: rgba(255, 255, 255, 0.06) !important;
+}
+
+:root[data-theme="dark"] .atlas-top-pill .voronoi-seg-btn {
+  color: #a1a1aa !important;
+}
+
+:root[data-theme="dark"] .atlas-top-pill .voronoi-seg-btn.is-active {
+  background: #10e8a0 !important;
+  color: #09090b !important;
+}
+
+:root[data-theme="dark"] .atlas-top-pill .voronoi-meta-stat {
+  color: #a1a1aa !important;
+}
+
+:root[data-theme="dark"] .floating-time-dock .play-btn {
+  background: #10e8a0 !important;
+  color: #09090b !important;
+}
+
+:root[data-theme="dark"] .floating-time-dock .day-toggle,
+:root[data-theme="dark"] .floating-time-dock .day-seg,
+:root[data-theme="dark"] .floating-time-dock .day-switch,
+:root[data-theme="dark"] .floating-time-dock .dock-day-group,
+:root[data-theme="dark"] .floating-time-dock .pill-switch {
+  background: #222226 !important;
+  border-color: rgba(255, 255, 255, 0.09) !important;
+}
+
+:root[data-theme="dark"] .floating-time-dock .day-btn,
+:root[data-theme="dark"] .floating-time-dock .day-seg-btn,
+:root[data-theme="dark"] .floating-time-dock .day-switch button,
+:root[data-theme="dark"] .floating-time-dock .dock-day-btn,
+:root[data-theme="dark"] .floating-time-dock .pill-switch-btn {
+  background: transparent !important;
+  color: #a1a1aa !important;
+}
+
+:root[data-theme="dark"] .floating-time-dock .day-btn.is-active,
+:root[data-theme="dark"] .floating-time-dock .day-seg-btn.is-active,
+:root[data-theme="dark"] .floating-time-dock .day-switch button.is-active,
+:root[data-theme="dark"] .floating-time-dock .dock-day-btn.is-active,
+:root[data-theme="dark"] .floating-time-dock .pill-switch-btn.is-active {
+  background: #323238 !important;
+  color: #f4f4f5 !important;
+}
+
+:root[data-theme="dark"] .floating-time-dock button:not(.play-btn):not(.is-active),
+:root[data-theme="dark"] .demand-curve-card .dock-toggle-btn,
+:root[data-theme="dark"] .service-curve-card .dock-toggle-btn,
+:root[data-theme="dark"] .site-dock-card .dock-toggle-btn {
+  background: rgba(255, 255, 255, 0.06) !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+  color: #e4e4e7 !important;
+}
+
+:root[data-theme="dark"] .floating-time-dock .dock-metric,
+:root[data-theme="dark"] .floating-time-dock .dock-hour,
+:root[data-theme="dark"] .floating-time-dock strong {
+  color: #f4f4f5 !important;
+}
+
+/* 图例、底图抽屉、比例尺、右下角控制条与测量条 */
+:root[data-theme="dark"] .service-legend-bar.is-atlas-legend {
+  background: rgba(22, 22, 25, 0.94) !important;
+  border-color: rgba(255, 255, 255, 0.11) !important;
+  color: #d4d4d8 !important;
+}
+
+:root[data-theme="dark"] .service-legend-bar .atlas-legend-head,
+:root[data-theme="dark"] .service-legend-bar .service-legend-title {
+  color: #f4f4f5 !important;
+}
+
+:root[data-theme="dark"] .service-legend-bar .demand-heat-bar {
+  background: linear-gradient(90deg, #0d241c 0%, #0f4c3a 28%, #0d8560 56%, #10b981 80%, #10e8a0 100%) !important;
+}
+
+:root[data-theme="dark"] .switcher-drawer {
+  background: #18181b !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.68) !important;
+}
+
+:root[data-theme="dark"] .switcher-drawer .drawer-title,
+:root[data-theme="dark"] .switcher-drawer .drawer-checkbox {
+  color: #e4e4e7 !important;
+}
+
+:root[data-theme="dark"] .switcher-drawer .style-card {
+  background: #222226 !important;
+  border-color: rgba(255, 255, 255, 0.1) !important;
+}
+
+:root[data-theme="dark"] .switcher-drawer .style-card-label {
+  background: #222226 !important;
+  color: #d4d4d8 !important;
+}
+
+:root[data-theme="dark"] .switcher-drawer .style-card.is-active .style-card-label {
+  background: #10e8a0 !important;
+  color: #09090b !important;
+}
+
+:root[data-theme="dark"] .felt-scale-ticks,
+:root[data-theme="dark"] .felt-scale-zoom,
+:root[data-theme="dark"] .felt-scale-full {
+  color: #f4f4f5 !important;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9) !important;
+}
+
+:root[data-theme="dark"] .felt-scale-half,
+:root[data-theme="dark"] .felt-scale-credit {
+  color: #a1a1aa !important;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9) !important;
+}
+
+:root[data-theme="dark"] .felt-scale-ruler {
+  border-color: rgba(244, 244, 245, 0.72) !important;
+  background: rgba(12, 12, 14, 0.85) !important;
+}
+
+:root[data-theme="dark"] .felt-scale-seg.is-first {
+  background: #f4f4f5 !important;
+  border-right-color: rgba(244, 244, 245, 0.75) !important;
+}
+
+:root[data-theme="dark"] .felt-scale-seg.is-second {
+  background: #18181b !important;
+}
+
+:root[data-theme="dark"] .felt-map-pill-btn {
+  background: rgba(24, 24, 27, 0.94) !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  color: #f4f4f5 !important;
+}
+
+:root[data-theme="dark"] .felt-map-pill-btn.is-active {
+  background: #10e8a0 !important;
+  border-color: #10e8a0 !important;
+  color: #09090b !important;
+}
+
+:root[data-theme="dark"] .felt-map-icon-btn {
+  color: #f4f4f5 !important;
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.9)) !important;
+}
+
+:root[data-theme="dark"] .felt-map-icon-btn:hover {
+  background: rgba(255, 255, 255, 0.12) !important;
+}
+
+:root[data-theme="dark"] .felt-map-icon-btn.is-locate {
+  color: #10e8a0 !important;
+}
+
+:root[data-theme="dark"] .felt-help-circle-btn {
+  background: #1c1c20 !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  color: #f4f4f5 !important;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.56) !important;
+}
+
+:root[data-theme="dark"] .felt-help-popover {
+  background: #18181b !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.68) !important;
+}
+
+:root[data-theme="dark"] .felt-help-item {
+  color: #e4e4e7 !important;
+}
+
+:root[data-theme="dark"] .felt-help-item:hover {
+  background: rgba(255, 255, 255, 0.08) !important;
+}
+
+:root[data-theme="dark"] .felt-help-item-icon {
+  color: #d4d4d8 !important;
+}
+
+:root[data-theme="dark"] .felt-help-divider {
+  background: rgba(255, 255, 255, 0.08) !important;
+}
+
+:root[data-theme="dark"] .felt-help-tip-row {
+  color: #a1a1aa !important;
+}
+
+:root[data-theme="dark"] .felt-measure-hud {
+  background: rgba(22, 22, 25, 0.95) !important;
+  border-color: rgba(217, 27, 107, 0.45) !important;
+  color: #f4f4f5 !important;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.6) !important;
+}
+
+:root[data-theme="dark"] .felt-measure-hud .fmh-badge {
+  background: rgba(217, 27, 107, 0.24) !important;
+  color: #f9a8d4 !important;
+}
+
+:root[data-theme="dark"] .felt-measure-hud .fmh-badge.is-idle {
+  background: rgba(255, 255, 255, 0.09) !important;
+  color: #e4e4e7 !important;
+}
+
+:root[data-theme="dark"] .felt-measure-hud .fmh-reading {
+  color: #f4f4f5 !important;
+}
+
+:root[data-theme="dark"] .felt-measure-hud .fmh-btn {
+  background: #242429 !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  color: #e4e4e7 !important;
+}
+
+:root[data-theme="dark"] .felt-measure-hud .fmh-btn.is-primary {
+  background: #d91b6b !important;
+  border-color: #ec4899 !important;
+  color: #ffffff !important;
+}
+
+:root[data-theme="dark"] .felt-measure-pill {
+  background: rgba(22, 22, 25, 0.96) !important;
+  border-color: rgba(217, 27, 107, 0.56) !important;
+  color: #fbcfe8 !important;
+}
+
+/* 3D 实景模式暗黑炭灰浮标与状态牌 */
+:root[data-theme="dark"] .city3d-live-badge,
+:root[data-theme="dark"] .city3d-loading-pill,
+:root[data-theme="dark"] .city3d-hover-card {
+  background: rgba(22, 22, 25, 0.92) !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+  color: #e4e4e7 !important;
+}
+
+:root[data-theme="dark"] .city3d-live-badge strong,
+:root[data-theme="dark"] .city3d-hover-card .hc-name {
+  color: #f4f4f5 !important;
+}
+
+:root[data-theme="dark"] .city3d-station-pill {
+  background: rgba(22, 22, 25, 0.94) !important;
+  border-color: rgba(217, 27, 107, 0.42) !important;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.6) !important;
+}
+
+:root[data-theme="dark"] .city3d-station-pill .csp-val {
+  color: #f4f4f5 !important;
+}
+
+:root[data-theme="dark"] .city3d-station-pill .csp-pct {
+  color: #a1a1aa !important;
+}
+
+:root[data-theme="dark"] .city3d-station-pill .csp-tag {
+  background: rgba(255, 255, 255, 0.1) !important;
+  color: #e4e4e7 !important;
 }

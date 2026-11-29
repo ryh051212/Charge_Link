@@ -18,7 +18,7 @@ function resolveAiReportPath(root) {
 export function sourceSnapshot(root) {
   const result = spawnSync('git', [
     'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--',
-    'frontend', 'scripts', 'package.json', 'package-lock.json',
+    'frontend', 'backend', 'tests', 'scripts', 'package.json', 'package-lock.json', 'pytest.ini',
     'frontend/package.json', 'frontend/vite.config.js', 'AGENTS.md',
   ], { cwd: root, encoding: 'utf8', windowsHide: true, maxBuffer: 16 * 1024 * 1024 })
 
@@ -67,10 +67,19 @@ export function runChecks(root, changedFiles) {
     }
   }
 
+  // 后端测试使用 backend/.venv 中的 Python；虚拟环境缺失时如实记为失败，不跳过。
+  if (fs.existsSync(path.join(root, 'tests/backend'))) {
+    tasks.push({
+      name: '后端测试',
+      command: path.join(root, 'backend/.venv/Scripts/python.exe'),
+      args: ['-m', 'pytest', '-q'],
+    })
+  }
+
   const checks = []
   for (const task of tasks) {
     const started = Date.now()
-    const result = spawnSync(process.execPath, task.args, {
+    const result = spawnSync(task.command || process.execPath, task.args, {
       cwd: task.cwd || root,
       encoding: 'utf8',
       windowsHide: true,

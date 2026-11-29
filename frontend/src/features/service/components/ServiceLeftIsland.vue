@@ -117,12 +117,12 @@ watch(
   },
 )
 
-// 站点供给 4 分类视觉调色板（克制清晰的现代运维语义色，与雾化玻璃画布协调）
+// 站点供给 4 分类视觉调色板（自动响应浅色/Atlas暗夜黑 CSS 变量切换）
 const SUPPLY_GAUGE_PALETTE = {
-  in_service: '#2563eb', // Atlas 工程蓝：公开在服
-  closed: '#ef4444', // 珊瑚警红：暂停/非营业闭站
-  private: '#f59e0b', // 暖琥珀金：内部非公开
-  review: '#94a3b8', // 雾感石板蓝：区外/待核
+  in_service: 'var(--chart-c1, #2563eb)',
+  closed: 'var(--chart-c2, #ef4444)',
+  private: 'var(--chart-c3, #f59e0b)',
+  review: 'var(--chart-c5, #94a3b8)',
 }
 
 // 左侧悬浮岛右边缘调宽（与需求分析统一范围 296–440px，双击复位）
@@ -1283,10 +1283,10 @@ function openFilteredSites(filterKey) {
 /* ==================== 展开态主悬浮岛 ==================== */
 .left-island {
   position: absolute;
-  top: var(--nav-float-offset, 72px);
+  top: var(--nav-float-offset, 70px);
   left: 14px;
   height: auto;
-  max-height: calc(100% - 86px);
+  max-height: calc(100% - 128px);
   width: 316px;
   z-index: 20;
   display: flex;
@@ -1302,7 +1302,7 @@ function openFilteredSites(filterKey) {
 
 /* 站点清单页签需要稳定的内部滚动高度，避免列表长短跳动 */
 .left-island.is-list-mode {
-  height: calc(100% - 86px);
+  height: calc(100% - 128px);
 }
 
 .left-island.is-resizing {

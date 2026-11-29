@@ -76,6 +76,16 @@ import {
   ROAD_CONGESTION_STATUS,
   SERVICE_VORONOI_MODES,
 } from '../../service/models/serviceRoadNetwork.js'
+// 导入仿 Felt 风格空间测量纯计算模型（标点 / 直线测距 / 多边形测面积 / 半径测圈）
+import {
+  computeCircleMetrics,
+  computePolygonMetrics,
+  computePolylineMetrics,
+  findNearestStationFromCoord,
+  formatCoordPair,
+  formatMeasureDistance,
+  MEASURE_TOOL_OPTIONS,
+} from '../models/mapMeasure.js'
 // 导入新增选址纯模型常量（与需求分析、服务监控共享同一高德 JS API 2.0 单实例）
 import {
   evaluateCandidateVerification,
@@ -120,6 +130,16 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  // 全局 Atlas 黑色系配色开关（驱动 2D 高德暗黑底图与 3D 暗夜城市白模）
+  darkTheme: {
+    type: Boolean,
+    default: false,
+  },
+  // 仿 Felt 顶栏空间测量工具（'' | 'pin' | 'line' | 'polygon' | 'circle'）
+  activeMeasureTool: {
+    type: String,
+    default: '',
+  },
 })
 
 const emit = defineEmits([
@@ -138,6 +158,8 @@ const emit = defineEmits([
   'pick-site-point',
   'scan-blank-spot',
   'toggle-site-pick-mode',
+  // 通知父组件同步空间测量模式与已标注条目数量
+  'measure-state-change',
 ])
 
 const MAP_MODES = [
@@ -166,8 +188,11 @@ const mapMounted = ref(false)
 const mapLoaded = ref(false)
 const mapError = ref('')
 const currentZoom = ref(DEFAULT_MAP_ZOOM)
+const currentResolutionM = ref(null)
 const currentBearing = ref(0)
 const calloutOpen = ref(false)
+const helpMenuOpen = ref(false)
+const helpMenuRef = ref(null)
 
 // 【状态区 2：高德官方多套底图与全城 3D 建筑楼块状态】
 const basemapVisible = ref(true)
@@ -217,7 +242,7 @@ const voronoiMode = ref('single')
 const activeSingleVoronoiId = ref('')
 const visibleServiceStatusKeys = ref(['available', 'unavailable', 'review'])
 const selectedRoadOsmId = ref('')
-const serviceLegendCollapsed = ref(false)
+const serviceLegendCollapsed = ref(true)
 
 // 【状态区 8：非响应式高德地图实例、图层引用与并发控制】
 let AMapRef = null
@@ -225,7 +250,6 @@ let map = null
 let satelliteLayer = null
 let roadNetLayer = null
 let buildings3DLayer = null
-let scaleControl = null
 let boundaryPolygons = []
 let hexPolygonsById = new Map()
 let hexSummariesById = new Map()
@@ -631,7 +655,7 @@ function computeHexPolygonOptions(gridId) {
     ? detail.demandIndex
     : null
 
-  const baseFill = getHexDemandFillStyle(demandIndex)
+  const baseFill = getHexDemandFillStyle(demandIndex, { darkTheme: props.darkTheme })
   const isSelected = props.selectedGrid?.gridId === gridId
   const isHovered = hoverGridId === gridId
 
@@ -639,7 +663,7 @@ function computeHexPolygonOptions(gridId) {
     return {
       fillColor: baseFill.fillColor,
       fillOpacity: is3DMode.value ? 0.26 : Math.max(baseFill.fillOpacity, 0.46),
-      strokeColor: '#4f46e5',
+      strokeColor: props.darkTheme ? '#10e8a0' : '#4f46e5',
       strokeWeight: 2.8,
       strokeOpacity: 0.98,
       zIndex: 35,
@@ -650,7 +674,7 @@ function computeHexPolygonOptions(gridId) {
     return {
       fillColor: baseFill.fillColor,
       fillOpacity: Math.max(baseFill.fillOpacity, 0.36),
-      strokeColor: isDarkBasemapActive ? '#a5b4fc' : '#4f46e5',
+      strokeColor: props.darkTheme ? '#34f5b5' : (isDarkBasemapActive ? '#a5b4fc' : '#4f46e5'),
       strokeWeight: 1.8,
       strokeOpacity: 0.92,
       zIndex: 30,
@@ -660,9 +684,9 @@ function computeHexPolygonOptions(gridId) {
   return {
     fillColor: baseFill.fillColor,
     fillOpacity: baseFill.fillOpacity,
-    strokeColor: isDarkBasemapActive ? '#cbd5e1' : '#64748b',
+    strokeColor: props.darkTheme ? 'rgba(255, 255, 255, 0.16)' : (isDarkBasemapActive ? '#cbd5e1' : '#64748b'),
     strokeWeight: 1,
-    strokeOpacity: isDarkBasemapActive ? 0.45 : 0.28,
+    strokeOpacity: props.darkTheme ? 0.52 : (isDarkBasemapActive ? 0.45 : 0.28),
     zIndex: 20,
   }
 }
@@ -686,9 +710,538 @@ watch(demandSnapshot, () => {
 })
 
 function syncViewState() {
-  if (!map) return
+  if (!map || is3DMode.value) return
   currentZoom.value = map.getZoom()
   currentBearing.value = map.getRotation()
+  if (typeof map.getResolution === 'function') {
+    const res = Number(map.getResolution())
+    currentResolutionM.value = Number.isFinite(res) && res > 0 ? res : null
+  }
+}
+
+// 仿 Felt 风格动态比例尺：统一支持 2D 高德地图与 3D MapLibre 实景模型，输出缩放级 + 半程/全程刻度与像素宽度
+const FELT_SCALE_STEPS_M = [20, 40, 100, 200, 400, 1000, 2000, 4000, 10000, 20000]
+
+function formatFeltScaleDistance(meters) {
+  if (meters >= 1000) {
+    const km = meters / 1000
+    return `${Number.isInteger(km) ? km : km.toFixed(1)}km`
+  }
+  return `${Math.round(meters)}m`
+}
+
+const feltScaleBar = computed(() => {
+  const zoom = Number.isFinite(currentZoom.value) ? currentZoom.value : DEFAULT_MAP_ZOOM
+  const latRad = (WEIDU_CENTER_WGS84[1] * Math.PI) / 180
+  let metersPerPx = (156543.03392 * Math.cos(latRad)) / Math.pow(2, zoom)
+  if (is3DMode.value) {
+    metersPerPx = (78271.51696 * Math.cos(latRad)) / Math.pow(2, zoom)
+  } else if (Number.isFinite(currentResolutionM.value) && currentResolutionM.value > 0) {
+    metersPerPx = currentResolutionM.value
+  }
+
+  let bestStep = FELT_SCALE_STEPS_M[FELT_SCALE_STEPS_M.length - 1]
+  let bestDiff = Infinity
+  for (const step of FELT_SCALE_STEPS_M) {
+    const px = step / metersPerPx
+    const diff = Math.abs(px - 108)
+    if (px >= 72 && px <= 148 && diff < bestDiff) {
+      bestDiff = diff
+      bestStep = step
+    }
+  }
+  if (!Number.isFinite(bestDiff)) {
+    for (const step of FELT_SCALE_STEPS_M) {
+      const px = step / metersPerPx
+      const diff = Math.abs(px - 108)
+      if (diff < bestDiff) {
+        bestDiff = diff
+        bestStep = step
+      }
+    }
+  }
+  const widthPx = Math.max(76, Math.min(136, Math.round(bestStep / metersPerPx)))
+  return {
+    zoomLabel: `${zoom.toFixed(1)}z`,
+    halfLabel: formatFeltScaleDistance(bestStep / 2),
+    fullLabel: formatFeltScaleDistance(bestStep),
+    widthPx,
+  }
+})
+
+const showCompassBtn = computed(() => Math.abs(Number(currentBearing.value) || 0) >= 1)
+
+function toggleHelpMenu() {
+  helpMenuOpen.value = !helpMenuOpen.value
+}
+
+function closeHelpMenu() {
+  helpMenuOpen.value = false
+}
+
+function handleHelpMenuOutsideClick(event) {
+  if (!helpMenuOpen.value) return
+  if (helpMenuRef.value && !helpMenuRef.value.contains(event.target)) {
+    helpMenuOpen.value = false
+  }
+}
+
+function handleHelpMenuKeydown(event) {
+  if (event.key === 'Escape') {
+    if (helpMenuOpen.value) {
+      helpMenuOpen.value = false
+      return
+    }
+    if (draftMeasurePoints.value.length > 0) {
+      draftMeasurePoints.value = []
+      measureCursorWgs84.value = null
+      rebuildMeasureOverlays()
+      return
+    }
+    if (props.activeMeasureTool) {
+      exitMeasureMode()
+    }
+    return
+  }
+  const tag = event.target?.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+  if (event.key === 'Enter' && props.activeMeasureTool) {
+    finishCurrentMeasure()
+  } else if (event.key === 'Delete' && (completedMeasurements.value.length > 0 || draftMeasurePoints.value.length > 0)) {
+    clearMeasurements()
+  } else if (event.key === 'Backspace' && draftMeasurePoints.value.length > 0) {
+    undoMeasurePoint()
+  }
+}
+
+// ==================== 仿 Felt 风格空间测量引擎（Pin / Line / Polygon / Circle） ====================
+const completedMeasurements = ref([])
+const draftMeasurePoints = ref([])
+const measureCursorWgs84 = ref(null)
+let measureOverlays = []
+let measureIdSeed = 0
+
+const activeMeasureOption = computed(() => (
+  MEASURE_TOOL_OPTIONS.find(item => item.id === props.activeMeasureTool) || null
+))
+
+const measureStationsList = computed(() => serviceStationSummary.value.stations || [])
+
+const liveMeasureSummary = computed(() => {
+  const tool = props.activeMeasureTool
+  const draft = draftMeasurePoints.value
+  const cursor = measureCursorWgs84.value
+
+  if (tool === 'pin') {
+    const lastPin = [...completedMeasurements.value].reverse().find(m => m.tool === 'pin')
+    return lastPin ? lastPin.summaryText : '点击地图任意位置标记坐标并测距最近充电站'
+  }
+  if (tool === 'line') {
+    const preview = cursor && draft.length > 0 ? [...draft, cursor] : draft
+    if (preview.length < 2) {
+      return draft.length === 1 ? '移动并点击下一点继续测距，双击或按 Enter 完成' : '点击地图起点开始直线测距'
+    }
+    const m = computePolylineMetrics(preview)
+    return `总长 ${m.formattedTotal}（${draft.length} 点 · 双击或按 Enter 完成）`
+  }
+  if (tool === 'polygon') {
+    const preview = cursor && draft.length > 0 ? [...draft, cursor] : draft
+    if (preview.length < 3) {
+      return draft.length === 0 ? '依次点击地图至少 3 个顶点圈出区域' : `已点 ${draft.length} 顶，继续点击形成闭合多边形`
+    }
+    const m = computePolygonMetrics(preview, measureStationsList.value)
+    return `面积 ${m.formattedArea} · 周长 ${m.formattedPerimeter} · 圈内 ${m.stationsInsideCount} 站`
+  }
+  if (tool === 'circle') {
+    if (draft.length === 0) return '第 1 步：点击地图定圆心'
+    if (cursor) {
+      const m = computeCircleMetrics(draft[0], cursor, measureStationsList.value)
+      return `半径 ${m.formattedRadius} · 面积 ${m.formattedArea} · 圈内 ${m.stationsInsideCount} 站（点击定圈）`
+    }
+    return '第 2 步：移动鼠标并点击确定半径'
+  }
+  if (completedMeasurements.value.length > 0) {
+    const latest = completedMeasurements.value[completedMeasurements.value.length - 1]
+    return `已保留 ${completedMeasurements.value.length} 项测量 · 最近：${latest.summaryText}`
+  }
+  return ''
+})
+
+const canFinishMeasureDraft = computed(() => (
+  (props.activeMeasureTool === 'line' && draftMeasurePoints.value.length >= 2)
+  || (props.activeMeasureTool === 'polygon' && draftMeasurePoints.value.length >= 3)
+))
+
+function emitMeasureCount() {
+  emit('measure-state-change', {
+    count: completedMeasurements.value.length,
+  })
+}
+
+function exitMeasureMode() {
+  draftMeasurePoints.value = []
+  measureCursorWgs84.value = null
+  rebuildMeasureOverlays()
+  emit('measure-state-change', {
+    activeTool: '',
+    count: completedMeasurements.value.length,
+  })
+}
+
+function clearMeasureOverlaysOnly() {
+  if (map && measureOverlays.length > 0) {
+    map.remove(measureOverlays)
+  }
+  measureOverlays = []
+}
+
+function clearMeasurements() {
+  completedMeasurements.value = []
+  draftMeasurePoints.value = []
+  measureCursorWgs84.value = null
+  clearMeasureOverlaysOnly()
+  emitMeasureCount()
+}
+
+function undoMeasurePoint() {
+  if (draftMeasurePoints.value.length === 0) return
+  draftMeasurePoints.value = draftMeasurePoints.value.slice(0, -1)
+  rebuildMeasureOverlays()
+}
+
+function escapeMeasureHtml(text) {
+  return String(text || '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+}
+
+function createMeasurePillMarker(wgsCoord, labelText, variant = 'pill') {
+  if (!AMapRef || !Array.isArray(wgsCoord)) return null
+  const gcj = toMapCoordinate(wgsCoord, 'street')
+  const html = variant === 'pin'
+    ? `<div class="felt-measure-pin-wrap"><span class="felt-measure-pin-dot"></span><span class="felt-measure-pill is-pin">${escapeMeasureHtml(labelText)}</span></div>`
+    : `<div class="felt-measure-pill${variant === 'draft' ? ' is-draft' : ''}">${escapeMeasureHtml(labelText)}</div>`
+  return new AMapRef.Marker({
+    position: gcj,
+    content: html,
+    anchor: variant === 'pin' ? 'bottom-center' : 'center',
+    offset: variant === 'pin' ? new AMapRef.Pixel(0, -6) : new AMapRef.Pixel(0, -16),
+    zIndex: 145,
+    bubble: true,
+  })
+}
+
+function createMeasureVertexDot(wgsCoord, isDraft = false) {
+  if (!AMapRef || !Array.isArray(wgsCoord)) return null
+  const gcj = toMapCoordinate(wgsCoord, 'street')
+  return new AMapRef.CircleMarker({
+    center: gcj,
+    radius: isDraft ? 4.5 : 4,
+    fillColor: '#ffffff',
+    fillOpacity: 1,
+    strokeColor: '#e11d48',
+    strokeWeight: 2.2,
+    zIndex: 140,
+    bubble: true,
+  })
+}
+
+function renderSingleMeasurement(item, isDraft = false) {
+  if (!AMapRef || !item) return []
+  const overlays = []
+  const strokeColor = '#e11d48'
+  const fillColor = '#fb7185'
+  const pts = item.pointsWgs84 || []
+
+  if (item.tool === 'pin' && pts.length >= 1) {
+    const marker = createMeasurePillMarker(pts[0], item.summaryText, 'pin')
+    if (marker) overlays.push(marker)
+    return overlays
+  }
+
+  if (item.tool === 'line' && pts.length >= 1) {
+    for (const p of pts) {
+      const dot = createMeasureVertexDot(p, isDraft)
+      if (dot) overlays.push(dot)
+    }
+    if (pts.length >= 2) {
+      const gcjPath = pts.map(p => toMapCoordinate(p, 'street'))
+      overlays.push(new AMapRef.Polyline({
+        path: gcjPath,
+        strokeColor,
+        strokeWeight: isDraft ? 2.6 : 3,
+        strokeOpacity: isDraft ? 0.86 : 0.96,
+        strokeStyle: isDraft ? 'dashed' : 'solid',
+        lineJoin: 'round',
+        lineCap: 'round',
+        zIndex: 135,
+        bubble: true,
+      }))
+      const m = computePolylineMetrics(pts)
+      // 每段中点标分段长（≥2段时更清晰），终点标总长
+      if (pts.length >= 3) {
+        for (let i = 1; i < pts.length; i += 1) {
+          const mid = [(pts[i - 1][0] + pts[i][0]) / 2, (pts[i - 1][1] + pts[i][1]) / 2]
+          const segLabel = createMeasurePillMarker(mid, formatMeasureDistance(m.segmentLengthsM[i - 1]), 'draft')
+          if (segLabel) overlays.push(segLabel)
+        }
+      }
+      const endPill = createMeasurePillMarker(pts[pts.length - 1], m.formattedTotal, isDraft ? 'draft' : 'pill')
+      if (endPill) overlays.push(endPill)
+    }
+    return overlays
+  }
+
+  if (item.tool === 'polygon' && pts.length >= 1) {
+    for (const p of pts) {
+      const dot = createMeasureVertexDot(p, isDraft)
+      if (dot) overlays.push(dot)
+    }
+    if (pts.length === 2) {
+      overlays.push(new AMapRef.Polyline({
+        path: pts.map(p => toMapCoordinate(p, 'street')),
+        strokeColor,
+        strokeWeight: 2.4,
+        strokeStyle: 'dashed',
+        zIndex: 135,
+        bubble: true,
+      }))
+    } else if (pts.length >= 3) {
+      const gcjPath = pts.map(p => toMapCoordinate(p, 'street'))
+      overlays.push(new AMapRef.Polygon({
+        path: gcjPath,
+        fillColor,
+        fillOpacity: isDraft ? 0.14 : 0.2,
+        strokeColor,
+        strokeWeight: 2.4,
+        strokeStyle: isDraft ? 'dashed' : 'solid',
+        zIndex: 134,
+        bubble: true,
+      }))
+      const m = computePolygonMetrics(pts, measureStationsList.value)
+      const cx = pts.reduce((acc, p) => acc + p[0], 0) / pts.length
+      const cy = pts.reduce((acc, p) => acc + p[1], 0) / pts.length
+      const pill = createMeasurePillMarker(
+        [cx, cy],
+        `${m.formattedArea} · ${m.stationsInsideCount}站`,
+        isDraft ? 'draft' : 'pill',
+      )
+      if (pill) overlays.push(pill)
+    }
+    return overlays
+  }
+
+  if (item.tool === 'circle' && pts.length >= 2) {
+    const center = pts[0]
+    const edge = pts[1]
+    const m = computeCircleMetrics(center, edge, measureStationsList.value)
+    const gcjCenter = toMapCoordinate(center, 'street')
+    const gcjEdge = toMapCoordinate(edge, 'street')
+    overlays.push(new AMapRef.Circle({
+      center: gcjCenter,
+      radius: Math.max(5, m.radiusM),
+      fillColor,
+      fillOpacity: isDraft ? 0.13 : 0.18,
+      strokeColor,
+      strokeWeight: 2.4,
+      strokeStyle: isDraft ? 'dashed' : 'solid',
+      zIndex: 134,
+      bubble: true,
+    }))
+    overlays.push(new AMapRef.Polyline({
+      path: [gcjCenter, gcjEdge],
+      strokeColor,
+      strokeWeight: 1.8,
+      strokeStyle: 'dashed',
+      zIndex: 136,
+      bubble: true,
+    }))
+    const cDot = createMeasureVertexDot(center, isDraft)
+    if (cDot) overlays.push(cDot)
+    const labelCoord = [(center[0] + edge[0]) / 2, (center[1] + edge[1]) / 2]
+    const pill = createMeasurePillMarker(
+      labelCoord,
+      `R=${m.formattedRadius} · ${m.formattedArea} · ${m.stationsInsideCount}站`,
+      isDraft ? 'draft' : 'pill',
+    )
+    if (pill) overlays.push(pill)
+  }
+
+  return overlays
+}
+
+function rebuildMeasureOverlays() {
+  clearMeasureOverlaysOnly()
+  if (!map || !AMapRef) return
+  const next = []
+  for (const item of completedMeasurements.value) {
+    next.push(...renderSingleMeasurement(item, false))
+  }
+  if (props.activeMeasureTool && draftMeasurePoints.value.length > 0) {
+    const previewPts = measureCursorWgs84.value
+      ? [...draftMeasurePoints.value, measureCursorWgs84.value]
+      : [...draftMeasurePoints.value]
+    next.push(...renderSingleMeasurement({
+      tool: props.activeMeasureTool,
+      pointsWgs84: previewPts,
+      summaryText: '',
+    }, true))
+  }
+  if (next.length > 0) {
+    map.add(next)
+    measureOverlays = next
+  }
+}
+
+function finishCurrentMeasure() {
+  const tool = props.activeMeasureTool
+  const pts = draftMeasurePoints.value
+  if (tool === 'line' && pts.length >= 2) {
+    const m = computePolylineMetrics(pts)
+    completedMeasurements.value = [
+      ...completedMeasurements.value,
+      {
+        id: `m-${++measureIdSeed}`,
+        tool: 'line',
+        pointsWgs84: [...pts],
+        summaryText: `直线总长 ${m.formattedTotal}`,
+      },
+    ]
+    draftMeasurePoints.value = []
+    measureCursorWgs84.value = null
+    rebuildMeasureOverlays()
+    emitMeasureCount()
+    return
+  }
+  if (tool === 'polygon' && pts.length >= 3) {
+    const m = computePolygonMetrics(pts, measureStationsList.value)
+    completedMeasurements.value = [
+      ...completedMeasurements.value,
+      {
+        id: `m-${++measureIdSeed}`,
+        tool: 'polygon',
+        pointsWgs84: [...pts],
+        summaryText: `面积 ${m.formattedArea} · 周长 ${m.formattedPerimeter} · 圈内 ${m.stationsInsideCount} 站`,
+      },
+    ]
+    draftMeasurePoints.value = []
+    measureCursorWgs84.value = null
+    rebuildMeasureOverlays()
+    emitMeasureCount()
+  }
+}
+
+function handleMeasureClick(wgsCoord) {
+  const tool = props.activeMeasureTool
+  if (!tool || !Array.isArray(wgsCoord)) return
+
+  if (tool === 'pin') {
+    const nearest = findNearestStationFromCoord(wgsCoord, measureStationsList.value)
+    const coordStr = formatCoordPair(wgsCoord)
+    const summaryText = nearest
+      ? `${coordStr} · 最近 ${nearest.formattedDistance}`
+      : coordStr
+    completedMeasurements.value = [
+      ...completedMeasurements.value,
+      {
+        id: `m-${++measureIdSeed}`,
+        tool: 'pin',
+        pointsWgs84: [wgsCoord],
+        summaryText,
+      },
+    ]
+    rebuildMeasureOverlays()
+    emitMeasureCount()
+    return
+  }
+
+  if (tool === 'circle') {
+    if (draftMeasurePoints.value.length === 0) {
+      draftMeasurePoints.value = [wgsCoord]
+      measureCursorWgs84.value = wgsCoord
+      rebuildMeasureOverlays()
+      return
+    }
+    const center = draftMeasurePoints.value[0]
+    const m = computeCircleMetrics(center, wgsCoord, measureStationsList.value)
+    completedMeasurements.value = [
+      ...completedMeasurements.value,
+      {
+        id: `m-${++measureIdSeed}`,
+        tool: 'circle',
+        pointsWgs84: [center, wgsCoord],
+        summaryText: `半径 ${m.formattedRadius} · 面积 ${m.formattedArea} · 圈内 ${m.stationsInsideCount} 站`,
+      },
+    ]
+    draftMeasurePoints.value = []
+    measureCursorWgs84.value = null
+    rebuildMeasureOverlays()
+    emitMeasureCount()
+    return
+  }
+
+  if (tool === 'line' || tool === 'polygon') {
+    draftMeasurePoints.value = [...draftMeasurePoints.value, wgsCoord]
+    measureCursorWgs84.value = wgsCoord
+    rebuildMeasureOverlays()
+  }
+}
+
+function handleMeasureMouseMove(event) {
+  if (!props.activeMeasureTool || draftMeasurePoints.value.length === 0 || !event?.lnglat) return
+  const lng = typeof event.lnglat.getLng === 'function' ? event.lnglat.getLng() : event.lnglat.lng
+  const lat = typeof event.lnglat.getLat === 'function' ? event.lnglat.getLat() : event.lnglat.lat
+  if (!Number.isFinite(lng) || !Number.isFinite(lat)) return
+  measureCursorWgs84.value = fromMapCoordinate([lng, lat], 'street')
+  rebuildMeasureOverlays()
+}
+
+function handleMeasureDblClick() {
+  if (!props.activeMeasureTool) return
+  if (props.activeMeasureTool === 'line' || props.activeMeasureTool === 'polygon') {
+    // 双击往往会在前两次 click 末尾多追加一个重复点，去重后再收口
+    if (draftMeasurePoints.value.length >= 2) {
+      const len = draftMeasurePoints.value.length
+      const a = draftMeasurePoints.value[len - 2]
+      const b = draftMeasurePoints.value[len - 1]
+      if (Math.abs(a[0] - b[0]) < 1e-6 && Math.abs(a[1] - b[1]) < 1e-6) {
+        draftMeasurePoints.value = draftMeasurePoints.value.slice(0, -1)
+      }
+    }
+    finishCurrentMeasure()
+  }
+}
+
+watch(
+  () => props.activeMeasureTool,
+  (nextTool) => {
+    draftMeasurePoints.value = []
+    measureCursorWgs84.value = null
+    if (nextTool && is3DMode.value) {
+      // 测量需要精确平面交互，若当前在 3D 模式则平滑切回 2D 平面进行标绘
+      toggle3DMode()
+    }
+    rebuildMeasureOverlays()
+  },
+)
+
+watch(
+  () => props.darkTheme,
+  () => {
+    syncAmapDisplayLayers()
+    syncStationMarkerStyles()
+  },
+)
+
+function runHelpAction(action) {
+  closeHelpMenu()
+  if (action === 'reset-district') resetDistrictView()
+  else if (action === 'reset-north') resetNorthBearing()
+  else if (action === 'toggle-3d') toggle3DMode()
+  else if (action === 'toggle-legend') {
+    serviceLegendCollapsed.value = !serviceLegendCollapsed.value
+  }
 }
 
 function selectMapMode(modeKey) {
@@ -702,6 +1255,7 @@ function syncAmapDisplayLayers() {
     basemapVisible: basemapVisible.value,
     roadNetVisible: roadNetVisible.value,
     is3DMode: is3DMode.value,
+    darkTheme: props.darkTheme,
   })
 
   isDarkBasemapActive = cfg.isDarkBasemap
@@ -827,6 +1381,8 @@ function toggle3DMode() {
       pitch: 56,
       bearing: -14,
     })
+    currentResolutionM.value = null
+    currentZoom.value = targetZoom
     return
   }
 
@@ -842,6 +1398,7 @@ function toggle3DMode() {
     map.setPitch(0, true)
     map.setRotation(0, true)
     currentBearing.value = 0
+    syncViewState()
   }
 }
 
@@ -868,6 +1425,12 @@ function handle3DSelectGridAt({ lng, lat }) {
 function handle3DBearingChange(bearing) {
   if (Number.isFinite(bearing)) {
     currentBearing.value = -bearing
+  }
+}
+
+function handle3DZoomChange(zoom) {
+  if (is3DMode.value && Number.isFinite(zoom)) {
+    currentZoom.value = zoom
   }
 }
 
@@ -903,6 +1466,7 @@ function clearHexGridOverlays() {
 let lastHexClickTimestamp = 0
 
 function handleHexPolygonClick(gridId) {
+  if (props.activeMeasureTool) return
   if (isMonitoringTab.value || isSitesTab.value) return
   const summary = hexSummariesById.get(gridId)
   if (!summary) return
@@ -917,8 +1481,16 @@ function handleHexPolygonClick(gridId) {
   emit('select-grid', summary)
 }
 
-// 地图底板点击：新增选址模式下直接点击任意空白处发起 Atlas 适宜性缓冲区扫描；需求分析模式下兜底切换六边形
+// 地图底板点击：若开启 Felt 测量工具则优先采集量测点；否则执行选址扫缓冲或六边形选中
 function handleMapClick(event) {
+  if (props.activeMeasureTool) {
+    if (!event?.lnglat) return
+    const lng = typeof event.lnglat.getLng === 'function' ? event.lnglat.getLng() : event.lnglat.lng
+    const lat = typeof event.lnglat.getLat === 'function' ? event.lnglat.getLat() : event.lnglat.lat
+    if (!Number.isFinite(lng) || !Number.isFinite(lat)) return
+    handleMeasureClick(fromMapCoordinate([lng, lat], 'street'))
+    return
+  }
   if (isSitesTab.value) {
     if (!event?.lnglat) return
     const lng = typeof event.lnglat.getLng === 'function' ? event.lnglat.getLng() : event.lnglat.lng
@@ -966,7 +1538,7 @@ function rebuildHexGrid() {
     const polygon = new AMapRef.Polygon({
       path: ring,
       cursor: 'pointer',
-      bubble: false,
+      bubble: true,
       visible: hexGridVisible.value && !isMonitoringTab.value && !isSitesTab.value,
       ...computeHexPolygonOptions(summary.gridId),
     })
@@ -1278,17 +1850,21 @@ function syncStationMarkerStyles() {
   const sites = isSitesTab.value
   const sitesHasBuffer = Boolean(props.siteSelectionContext?.hasSavedRange)
   const visibleStatusKeys = visibleServiceStatusKeys.value
+  // 暗夜黑模式仿照 Atlas 新西兰暗黑图谱，将充电站点切换为高辨识度红偏紫色（#d91b6b）
+  const dark = Boolean(props.darkTheme)
+  const primaryStationFill = dark ? '#d91b6b' : '#2563eb'
+  const primaryStationStroke = dark ? '#fce7f3' : '#ffffff'
+
   for (const item of stationMarkerItems) {
     if (sites) {
       const status = classifyServiceStation(item.feature)
-      // 选址缺口浏览时以克制小蓝点标出既有可用站，直观对照空白区域；开启 Atlas 缓冲区后隐藏站点，保持橙圈蓝块纯净化
       if (!sitesHasBuffer && status.key === 'available') {
         item.marker.setOptions({
-          radius: 3.4,
-          fillColor: '#2563eb',
-          fillOpacity: 0.68,
-          strokeColor: '#ffffff',
-          strokeWeight: 1,
+          radius: dark ? 4.2 : 3.4,
+          fillColor: primaryStationFill,
+          fillOpacity: dark ? 0.92 : 0.68,
+          strokeColor: primaryStationStroke,
+          strokeWeight: 1.1,
           zIndex: 44,
           cursor: 'crosshair',
           bubble: true,
@@ -1304,15 +1880,16 @@ function syncStationMarkerStyles() {
       const isHighlightedSingle = serviceActiveMode.value === 'partition'
         && voronoiMode.value === 'single'
         && activeSingleVoronoiStationId.value === item.stationId
+      const markerFill = dark && status.key === 'available' ? primaryStationFill : status.color
       item.marker.setOptions({
         radius: isHighlightedSingle ? 7.5 : (status.key === 'available' ? 6 : 5.5),
-        fillColor: status.color,
-        fillOpacity: 0.94,
-        strokeColor: isHighlightedSingle ? '#0f172a' : '#ffffff',
-        strokeWeight: isHighlightedSingle ? 2.2 : 1.8,
+        fillColor: markerFill,
+        fillOpacity: 0.95,
+        strokeColor: isHighlightedSingle ? (dark ? '#10e8a0' : '#0f172a') : primaryStationStroke,
+        strokeWeight: isHighlightedSingle ? 2.2 : 1.7,
         zIndex: isHighlightedSingle ? 64 : (status.key === 'unavailable' ? 62 : 60),
         cursor: 'pointer',
-        bubble: false,
+        bubble: Boolean(props.activeMeasureTool),
       })
       const shouldShow = stationsVisible.value && isServiceStationMarkerVisible(item.stationId, status.key, {
         visibleStatusKeys,
@@ -1322,11 +1899,11 @@ function syncStationMarkerStyles() {
       else item.marker.hide()
     } else {
       item.marker.setOptions({
-        radius: 5.5,
-        fillColor: '#2563eb',
-        fillOpacity: 0.95,
-        strokeColor: '#ffffff',
-        strokeWeight: 1.8,
+        radius: dark ? 6 : 5.5,
+        fillColor: primaryStationFill,
+        fillOpacity: 0.96,
+        strokeColor: primaryStationStroke,
+        strokeWeight: 1.6,
         zIndex: 60,
         cursor: 'default',
         bubble: true,
@@ -1343,6 +1920,7 @@ function syncStationMarkerStyles() {
 }
 
 function handleStationMarkerClick(stationId) {
+  if (props.activeMeasureTool) return
   if (!isMonitoringTab.value || !stationId) return
   selectedServiceStationId.value = stationId
   const metrics = extractStationVoronoiMetrics(serviceVoronoiPayload.value, stationId)
@@ -2722,6 +3300,7 @@ defineExpose({
   selectBasemapStyle,
   toggle3DMode,
   resetDistrictView,
+  clearMeasurements,
   clearServiceStation: clearSelectedServiceStation,
   retryPois: loadWeiduPois,
   retryStations: loadWeiduStations,
@@ -2729,6 +3308,8 @@ defineExpose({
 
 // 【生命周期 1：组件挂载并异步加载高德 JS API 2.0】
 onMounted(async () => {
+  document.addEventListener('click', handleHelpMenuOutsideClick)
+  document.addEventListener('keydown', handleHelpMenuKeydown)
   if (!mapContainerEl.value) return
 
   if (mapStageEl.value) {
@@ -2762,6 +3343,7 @@ onMounted(async () => {
       basemapVisible: basemapVisible.value,
       roadNetVisible: roadNetVisible.value,
       is3DMode: is3DMode.value,
+      darkTheme: props.darkTheme,
     })
 
     // 卫星、路网与高德官方全城 3D 建筑物楼块图层（zIndex=45 置于六边形热力之上，不被半透明多边形糊住）
@@ -2796,14 +3378,6 @@ onMounted(async () => {
       ],
     })
 
-    // 左下角挂载高德原生公制比例尺（放在高德 logo 上方，与图例卡片错开不重叠）
-    if (AMap.Scale) {
-      scaleControl = new AMap.Scale({
-        position: { bottom: '32px', left: '12px' },
-      })
-      map.addControl(scaleControl)
-    }
-
     mapMounted.value = true
     mapLoaded.value = true
     mapError.value = ''
@@ -2816,6 +3390,8 @@ onMounted(async () => {
     map.on('pitchchange', scheduleSelectedGridProjection)
     map.on('moveend', syncViewState)
     map.on('click', handleMapClick)
+    map.on('mousemove', handleMeasureMouseMove)
+    map.on('dblclick', handleMeasureDblClick)
 
     // 打开页面并发启动：边界与网格 + POI + 充电站（非新增选址模式自动定位当前位置，避免抢走片区选址视野）
     if (!isSitesTab.value) {
@@ -2848,6 +3424,8 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   isUnmounted = true
   mapMounted.value = false
+  document.removeEventListener('click', handleHelpMenuOutsideClick)
+  document.removeEventListener('keydown', handleHelpMenuKeydown)
   if (projectionRafId !== null) {
     cancelAnimationFrame(projectionRafId)
     projectionRafId = null
@@ -2882,6 +3460,9 @@ onBeforeUnmount(() => {
     map.off('pitchchange', scheduleSelectedGridProjection)
     map.off('moveend', syncViewState)
     map.off('click', handleMapClick)
+    map.off('mousemove', handleMeasureMouseMove)
+    map.off('dblclick', handleMeasureDblClick)
+    clearMeasureOverlaysOnly()
     clearHexGridOverlays()
     clearSiteSelectionOverlays()
     clearSiteCompareFocusMarker()
@@ -2907,7 +3488,6 @@ onBeforeUnmount(() => {
   satelliteLayer = null
   roadNetLayer = null
   buildings3DLayer = null
-  scaleControl = null
 })
 </script>
 
@@ -2919,14 +3499,18 @@ onBeforeUnmount(() => {
     <div
       ref="mapStageEl"
       class="map-stage"
-      :class="{ 'is-site-picking': isSitesTab && props.siteSelectionContext?.pickMode }"
+      :class="{
+        'is-site-picking': isSitesTab && props.siteSelectionContext?.pickMode,
+        'is-measuring': Boolean(props.activeMeasureTool),
+      }"
     >
       <div ref="mapContainerEl" class="map-canvas"></div>
 
-      <!-- 全画布浅灰 3D 城市空间沙盘（点击右下角 3D 按钮时平滑仰起切入，点击 2D 无缝回切高德平面地图） -->
+      <!-- 全画布浅灰/暗黑 3D 城市空间沙盘（点击 3D 按钮时平滑仰起切入，点击 2D 无缝回切高德平面地图） -->
       <Weidu3DCityCanvas
         ref="weidu3dRef"
         :active="is3DMode"
+        :dark-mode="props.darkTheme"
         :active-tab="props.activeTab"
         :day-type="props.dayType"
         :active-hour="props.activeHour"
@@ -2937,6 +3521,7 @@ onBeforeUnmount(() => {
         :voronoi-geojson="activeVoronoiFor3D"
         :site-selection-context="props.siteSelectionContext"
         @bearing-change="handle3DBearingChange"
+        @zoom-change="handle3DZoomChange"
         @select-station="handle3DSelectStation"
         @select-grid-at="handle3DSelectGridAt"
         @pick-site-point="coords => emit('pick-site-point', coords)"
@@ -3054,36 +3639,52 @@ onBeforeUnmount(() => {
         </span>
       </div>
 
+      <!-- 仿 Felt 顶部悬浮空间测量状态条（仅在 2D 激活测量或存在测量标注时出现，位于顶部居中） -->
       <div
-        v-else
-        class="atlas-top-pill"
-        role="region"
-        aria-label="需求分析视图模式快捷切换"
+        v-if="!is3DMode && (props.activeMeasureTool || completedMeasurements.length > 0)"
+        class="felt-measure-hud"
+        :class="{ 'is-top-slot': !isMonitoringTab && !isSitesTab }"
+        role="status"
+        aria-label="空间测量状态与操作"
       >
-        <div class="voronoi-seg-group" role="tablist" aria-label="需求地图模式">
+        <span class="fmh-badge" :class="{ 'is-idle': !activeMeasureOption }">
+          {{ activeMeasureOption ? activeMeasureOption.englishLabel : 'Measure' }}
+        </span>
+        <span class="fmh-reading">{{ liveMeasureSummary }}</span>
+        <div class="fmh-actions">
           <button
-            v-for="mode in MAP_MODES"
-            :key="mode.key"
+            v-if="draftMeasurePoints.length > 0"
             type="button"
-            role="tab"
-            class="voronoi-seg-btn"
-            :class="{ 'is-active': activeMode === mode.key }"
-            :aria-selected="activeMode === mode.key"
-            @click="selectMapMode(mode.key)"
+            class="fmh-btn"
+            @click="undoMeasurePoint"
           >
-            <svg v-if="mode.key === 'demand'" class="pill-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-              <path d="M7 1.8 11.8 4.6v4.8L7 12.2 2.2 9.4V4.6L7 1.8Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
-            </svg>
-            <svg v-else class="pill-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-              <path d="M2.2 10.6V6.8M5.4 10.6V3.4M8.6 10.6V5.2M11.8 10.6V2.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
-            </svg>
-            <span>{{ mode.label }}</span>
+            撤销
+          </button>
+          <button
+            v-if="canFinishMeasureDraft"
+            type="button"
+            class="fmh-btn is-primary"
+            @click="finishCurrentMeasure"
+          >
+            完成
+          </button>
+          <button
+            v-if="completedMeasurements.length > 0 || draftMeasurePoints.length > 0"
+            type="button"
+            class="fmh-btn"
+            @click="clearMeasurements"
+          >
+            清除
+          </button>
+          <button
+            v-if="props.activeMeasureTool"
+            type="button"
+            class="fmh-btn"
+            @click="exitMeasureMode"
+          >
+            退出
           </button>
         </div>
-
-        <span class="voronoi-meta-stat">
-          {{ hexGridStats?.sideLengthM ?? hexSideLengthM }}m 六边形 · {{ hexGridStats?.cellCount ?? '—' }}格 · {{ stationTotalCount }}站
-        </span>
       </div>
 
       <!-- 服务监控模式：点击任意路段弹出速度规划与致堵依据 -->
@@ -3161,7 +3762,7 @@ onBeforeUnmount(() => {
               title="点击切换可用充电站点位显示/隐藏"
               @click="toggleServiceStatusVisibility('available')"
             >
-              <span class="service-legend-dot" :style="{ backgroundColor: SERVICE_STATION_STATUS.available.color }"></span>
+              <span class="service-legend-dot" :style="{ backgroundColor: props.darkTheme ? '#d91b6b' : SERVICE_STATION_STATUS.available.color }"></span>
               <span>可用 ({{ serviceStationSummary.counts.available }})</span>
             </button>
             <button
@@ -3302,7 +3903,7 @@ onBeforeUnmount(() => {
               <span>魏都区界</span>
             </span>
             <span v-if="stationsVisible" class="service-legend-entry">
-              <span class="service-legend-dot" style="background-color: #2563eb;"></span>
+              <span class="service-legend-dot" :style="{ backgroundColor: props.darkTheme ? '#d91b6b' : '#2563eb' }"></span>
               <span>充电站 ({{ stationTotalCount }})</span>
             </span>
             <span v-for="cat in activePoiLegendCategories" :key="cat.id" class="service-legend-entry">
@@ -3313,57 +3914,22 @@ onBeforeUnmount(() => {
         </template>
       </div>
 
-      <!-- 右上角控件竖排组：正北方向 + 定位 + 复位魏都区 -->
-      <div class="map-top-right-controls">
-        <button
-          type="button"
-          class="map-tool-btn"
-          title="点击重置正北方向"
-          aria-label="重置正北方向"
-          @click="resetNorthBearing"
-        >
-          <span class="compass-text">N</span>
-          <span class="compass-arrow" :style="compassStyle" aria-hidden="true">↑</span>
-        </button>
-
-        <button
-          type="button"
-          class="map-tool-btn locate-map-btn"
-          :class="{ 'is-active': !!userLocationWgs84 && !locationError, 'is-locating': locating }"
-          :disabled="locating"
-          :title="locating ? '正在获取当前位置…' : '定位到我当前所在位置'"
-          aria-label="定位当前位置"
-          @click="handleLocateClick"
-        >
-          <svg class="locate-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <circle cx="8" cy="8" r="4.5" stroke="currentColor" stroke-width="1.3" />
-            <circle cx="8" cy="8" r="1.5" fill="currentColor" />
-            <path
-              d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2"
-              stroke="currentColor"
-              stroke-width="1.3"
-              stroke-linecap="round"
-            />
-          </svg>
-        </button>
-
-        <button
-          type="button"
-          class="map-tool-btn"
-          title="复位魏都区全景"
-          aria-label="复位魏都区全景"
-          @click="resetDistrictView"
-        >
-          <svg class="globe-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.35" />
-            <ellipse cx="8" cy="8" rx="2.9" ry="6" stroke="currentColor" stroke-width="1.2" />
-            <path d="M2.4 6h11.2M2.4 10h11.2" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" />
-          </svg>
-        </button>
+      <!-- 仿 Felt 风格左下角统一比例尺（2D 高德与 3D MapLibre 实景模式共用，置于左侧浮岛右缘下方，与图例胶囊上下错开零遮挡） -->
+      <div class="felt-scale-bar" aria-label="地图比例尺">
+        <div class="felt-scale-ticks" :style="{ width: `${feltScaleBar.widthPx}px` }">
+          <span class="felt-scale-zoom">{{ feltScaleBar.zoomLabel }}</span>
+          <span class="felt-scale-half">{{ feltScaleBar.halfLabel }}</span>
+          <span class="felt-scale-full">{{ feltScaleBar.fullLabel }}</span>
+        </div>
+        <div class="felt-scale-ruler" :style="{ width: `${feltScaleBar.widthPx}px` }" aria-hidden="true">
+          <span class="felt-scale-seg is-first"></span>
+          <span class="felt-scale-seg is-second"></span>
+        </div>
+        <div class="felt-scale-credit">ChargeLink · 许昌魏都区</div>
       </div>
 
-      <!-- 右下角控件竖排组：仿高德底图图层切换器 + 2D/3D 高德建筑切换按钮，紧贴放大/缩小控件正上方 -->
-      <div class="map-bottom-right-controls">
+      <!-- 仿 Felt 风格右下角横向地图控制条：微缩底图 + 3D 切换 + (旋转时正北复位) + 蓝纸飞机定位 + 横向 − / + + 悬浮纯白圆 ? 菜单 -->
+      <div class="felt-bottom-right-bar" role="toolbar" aria-label="地图底图、视角与缩放控制">
         <MapBasemapSwitcher
           :active-style="basemapStyle"
           :basemap-visible="basemapVisible"
@@ -3377,7 +3943,7 @@ onBeforeUnmount(() => {
 
         <button
           type="button"
-          class="map-3d-btn"
+          class="felt-map-pill-btn"
           :class="{ 'is-active': is3DMode }"
           :title="is3DMode ? '当前处于浅灰 3D 城市模型，点击切回 2D 平面地图' : '切换至浅灰 3D 城市实景模型（含实时充电站车辆与选址缓冲区）'"
           :aria-label="is3DMode ? '切回 2D 平面地图' : '切换至 3D 城市模型'"
@@ -3387,25 +3953,129 @@ onBeforeUnmount(() => {
           {{ is3DMode ? '2D' : '3D' }}
         </button>
 
-        <div class="zoom-controls" aria-label="地图缩放控制">
+        <button
+          v-if="showCompassBtn"
+          type="button"
+          class="felt-map-icon-btn is-compass"
+          title="点击重置正北方向"
+          aria-label="重置正北方向"
+          @click="resetNorthBearing"
+        >
+          <span class="compass-arrow" :style="compassStyle" aria-hidden="true">N↑</span>
+        </button>
+
+        <button
+          type="button"
+          class="felt-map-icon-btn is-locate"
+          :class="{ 'is-active': !!userLocationWgs84 && !locationError, 'is-locating': locating }"
+          :disabled="locating"
+          :title="locating ? '正在获取当前位置…' : '定位到我当前所在位置'"
+          aria-label="定位当前位置"
+          @click="handleLocateClick"
+        >
+          <svg class="felt-locate-svg" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path
+              d="M17.2 2.8 9.9 17.1 8.3 11.7 2.9 10.1 17.2 2.8Z"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="felt-map-icon-btn is-zoom"
+          title="缩小一级"
+          aria-label="缩小地图"
+          @click="zoomOutMap"
+        >
+          <svg class="felt-zoom-svg" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M4.5 10h11" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="felt-map-icon-btn is-zoom"
+          title="放大一级"
+          aria-label="放大地图"
+          @click="zoomInMap"
+        >
+          <svg class="felt-zoom-svg" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <path d="M10 4.5v11M4.5 10h11" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+          </svg>
+        </button>
+
+        <div ref="helpMenuRef" class="felt-help-wrap">
           <button
             type="button"
-            class="zoom-btn"
-            title="放大一级"
-            aria-label="放大地图"
-            @click="zoomInMap"
+            class="felt-help-circle-btn"
+            :class="{ 'is-open': helpMenuOpen }"
+            title="地图快捷操作与交互说明"
+            aria-label="地图帮助与快捷操作"
+            :aria-expanded="helpMenuOpen"
+            aria-haspopup="menu"
+            @click.stop="toggleHelpMenu"
           >
-            +
+            <svg class="felt-help-svg" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path
+                d="M7.6 7.5a2.4 2.4 0 1 1 3.7 2c-.7.45-1.3.95-1.3 1.9v.4"
+                stroke="currentColor"
+                stroke-width="1.85"
+                stroke-linecap="round"
+              />
+              <circle cx="10" cy="14.7" r="1.05" fill="currentColor" />
+            </svg>
           </button>
-          <button
-            type="button"
-            class="zoom-btn"
-            title="缩小一级"
-            aria-label="缩小地图"
-            @click="zoomOutMap"
-          >
-            −
-          </button>
+
+          <div v-if="helpMenuOpen" class="felt-help-popover" role="menu" aria-label="地图帮助与视图操作">
+            <div class="felt-help-section-label">VIEW ACTIONS</div>
+            <button type="button" class="felt-help-item" role="menuitem" @click="runHelpAction('reset-district')">
+              <span class="felt-help-item-main">
+                <svg class="felt-help-item-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.35" />
+                  <ellipse cx="8" cy="8" rx="2.6" ry="5.6" stroke="currentColor" stroke-width="1.2" />
+                  <path d="M2.6 8h10.8" stroke="currentColor" stroke-width="1.15" />
+                </svg>
+                <span>复位魏都区全景</span>
+              </span>
+              <span class="felt-help-hint">全景</span>
+            </button>
+            <button type="button" class="felt-help-item" role="menuitem" @click="runHelpAction('reset-north')">
+              <span class="felt-help-item-main">
+                <svg class="felt-help-item-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M8 2.4 10.6 12.6 8 10.7 5.4 12.6 8 2.4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                </svg>
+                <span>重置正北方向</span>
+              </span>
+              <span class="felt-help-hint">N↑</span>
+            </button>
+            <button type="button" class="felt-help-item" role="menuitem" @click="runHelpAction('toggle-3d')">
+              <span class="felt-help-item-main">
+                <svg class="felt-help-item-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M8 2.2 13.2 5v6L8 13.8 2.8 11V5L8 2.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                  <path d="M8 8v5.8M8 8 13.2 5M8 8 2.8 5" stroke="currentColor" stroke-width="1.2" />
+                </svg>
+                <span>{{ is3DMode ? '切回 2D 平面地图' : '切换浅灰 3D 实景模型' }}</span>
+              </span>
+              <span class="felt-help-hint">{{ is3DMode ? '2D' : '3D' }}</span>
+            </button>
+            <button type="button" class="felt-help-item" role="menuitem" @click="runHelpAction('toggle-legend')">
+              <span class="felt-help-item-main">
+                <svg class="felt-help-item-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M8 2.8 13.5 5.8 8 8.8 2.5 5.8 8 2.8Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+                  <path d="M2.6 9.5 8 12.5l5.4-3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span>{{ serviceLegendCollapsed ? '展开图层图例' : '收起图层图例' }}</span>
+              </span>
+            </button>
+
+            <div class="felt-help-divider" role="separator"></div>
+            <div class="felt-help-section-label">MAP TIPS · {{ feltScaleBar.zoomLabel }}</div>
+            <div class="felt-help-tip-row">滚轮缩放 · 左键拖拽平移画布</div>
+            <div class="felt-help-tip-row">3D 模式下右键拖拽可旋转视角与仰角</div>
+          </div>
         </div>
       </div>
 
@@ -3445,16 +4115,10 @@ onBeforeUnmount(() => {
   box-shadow: none;
 }
 
-.demand-map-card.is-atlas-fullbleed :deep(.amap-scalecontrol) {
-  left: 344px !important;
-  bottom: 32px !important;
-  z-index: 10 !important;
-}
-
+.demand-map-card.is-atlas-fullbleed :deep(.amap-scalecontrol),
 .demand-map-card.is-atlas-fullbleed :deep(.amap-logo),
 .demand-map-card.is-atlas-fullbleed :deep(.amap-copyright) {
-  left: 344px !important;
-  z-index: 10 !important;
+  display: none !important;
 }
 
 .card-toolbar {
@@ -3679,61 +4343,178 @@ onBeforeUnmount(() => {
   background: #eef2f6;
 }
 
-/* 右上角地图辅助按钮竖排容器：位于悬浮雾化顶栏下方，同享 Felt 雾化玻璃质感 */
-.map-top-right-controls {
+/* 仿 Felt 左下角统一比例尺（2D/3D 共用，置于左侧浮岛下方专用底条，与右侧图例胶囊及居中时间栏零重叠） */
+.felt-scale-bar {
   position: absolute;
-  top: var(--nav-float-offset, 72px);
-  right: 14px;
-  z-index: 14;
+  left: 16px;
+  bottom: 10px;
+  z-index: 16;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  align-items: flex-start;
+  gap: 2px;
+  pointer-events: none;
+  user-select: none;
 }
 
-.map-tool-btn {
+.felt-scale-ticks {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.15;
+  color: #111827;
+  font-variant-numeric: tabular-nums;
+  text-shadow:
+    0 0 3px rgba(255, 255, 255, 0.96),
+    0 1px 2px rgba(255, 255, 255, 0.92);
+}
+
+.felt-scale-zoom {
+  font-weight: 700;
+  color: #111827;
+}
+
+.felt-scale-half {
+  color: #374151;
+}
+
+.felt-scale-full {
+  color: #111827;
+}
+
+.felt-scale-ruler {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  height: 5px;
+  border: 1px solid rgba(17, 24, 39, 0.45);
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.94);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.16);
+  overflow: hidden;
+}
+
+.felt-scale-seg.is-first {
+  background: rgba(17, 24, 39, 0.12);
+  border-right: 1px solid rgba(17, 24, 39, 0.42);
+}
+
+.felt-scale-seg.is-second {
+  background: #ffffff;
+}
+
+.felt-scale-credit {
+  margin-top: 1px;
+  font-size: 9.5px;
+  font-weight: 500;
+  line-height: 1.15;
+  color: #4b5563;
+  text-shadow:
+    0 0 3px rgba(255, 255, 255, 0.95),
+    0 1px 2px rgba(255, 255, 255, 0.9);
+}
+
+/* 仿 Felt 右下角横向地图控制条：微缩底图 + 3D + 蓝纸飞机定位 + 横向 − / + + 悬浮纯白圆 ? 按钮 */
+.felt-bottom-right-bar {
+  position: absolute;
+  right: 16px;
+  bottom: 14px;
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.felt-map-pill-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 2px;
-  width: 36px;
-  height: 32px;
-  padding: 0;
-  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
-  border-radius: 9px;
-  background: var(--felt-surface, rgba(252, 253, 255, 0.72));
-  backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
-  -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
-  font-size: 12px;
-  font-weight: 600;
-  color: #334155;
+  height: 28px;
+  min-width: 30px;
+  padding: 0 7px;
+  margin-left: 2px;
+  border: 1px solid rgba(17, 24, 39, 0.14);
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.92);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.1);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #111827;
   cursor: pointer;
-  box-shadow: var(--felt-shadow-sm);
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
 }
 
-.map-tool-btn:hover {
-  background: var(--felt-surface-strong, rgba(255, 255, 255, 0.86));
-  color: #0f172a;
-}
-
-.map-tool-btn:disabled {
-  opacity: 0.65;
-  cursor: wait;
-}
-
-.locate-map-btn.is-active {
-  background: #eff6ff;
-  border-color: #3b82f6;
+.felt-map-pill-btn:hover {
+  background: #ffffff;
+  border-color: #2563eb;
   color: #2563eb;
 }
 
-.locate-map-btn.is-locating {
+.felt-map-pill-btn.is-active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+  box-shadow: 0 3px 10px rgba(37, 99, 235, 0.34);
+}
+
+.felt-map-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: #111827;
+  cursor: pointer;
+  filter: drop-shadow(0 0 2px rgba(255, 255, 255, 0.92));
+  transition: background-color 0.14s ease, color 0.14s ease, transform 0.12s ease;
+}
+
+.felt-map-icon-btn:hover {
+  background: rgba(255, 255, 255, 0.88);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.1);
+}
+
+.felt-map-icon-btn:active {
+  transform: scale(0.95);
+}
+
+.felt-map-icon-btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.felt-map-icon-btn.is-locate {
+  color: #2563eb;
+}
+
+.felt-map-icon-btn.is-locate:hover {
+  color: #1d4ed8;
+  background: rgba(239, 246, 255, 0.92);
+}
+
+.felt-map-icon-btn.is-locate.is-locating {
   color: #0284c7;
 }
 
-.locate-icon {
-  width: 16px;
-  height: 16px;
+.felt-map-icon-btn.is-compass {
+  width: auto;
+  padding: 0 5px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #111827;
+}
+
+.felt-locate-svg,
+.felt-zoom-svg {
+  width: 17px;
+  height: 17px;
+  flex-shrink: 0;
 }
 
 .compass-arrow {
@@ -3741,83 +4522,125 @@ onBeforeUnmount(() => {
   transition: transform 0.15s ease;
 }
 
-/* 右下角竖排控件容器：仿高德底图图层切换器 + 2D/3D 按钮 + 缩放控件，右边缘严丝合缝对齐 */
-.map-bottom-right-controls {
-  position: absolute;
-  right: 12px;
-  bottom: 14px;
-  z-index: 6;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 7px;
+.felt-help-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  margin-left: 4px;
 }
 
-.map-3d-btn {
+.felt-help-circle-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 38px;
-  height: 30px;
+  width: 34px;
+  height: 34px;
   padding: 0;
-  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
-  border-radius: 9px;
-  background: var(--felt-surface, rgba(252, 253, 255, 0.72));
-  backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
-  -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.02em;
-  color: #334155;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  border-radius: 999px;
+  background: #ffffff;
+  color: #111827;
   cursor: pointer;
-  box-shadow: var(--felt-shadow-sm);
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+  box-shadow:
+    0 2px 10px rgba(15, 23, 42, 0.14),
+    0 1px 2px rgba(15, 23, 42, 0.06);
+  transition: background-color 0.14s ease, box-shadow 0.14s ease, transform 0.12s ease;
 }
 
-.map-3d-btn:hover {
-  background: var(--felt-surface-strong, rgba(255, 255, 255, 0.86));
-  border-color: #2563eb;
-  color: #2563eb;
+.felt-help-circle-btn:hover,
+.felt-help-circle-btn.is-open {
+  background: #f9fafb;
+  box-shadow:
+    0 4px 14px rgba(15, 23, 42, 0.18),
+    0 0 0 1px rgba(15, 23, 42, 0.1);
 }
 
-.map-3d-btn.is-active {
-  background: #2563eb;
-  border-color: #2563eb;
-  color: #ffffff;
-  box-shadow: 0 4px 12px rgba(37, 99, 235, 0.34);
+.felt-help-svg {
+  width: 18px;
+  height: 18px;
 }
 
-.zoom-controls {
+.felt-help-popover {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 10px);
+  z-index: 30;
+  width: 228px;
+  padding: 6px;
+  border: 1px solid #e5e7eb;
+  border-radius: 12px;
+  background: #ffffff;
+  box-shadow:
+    0 12px 32px rgba(15, 23, 42, 0.14),
+    0 2px 6px rgba(15, 23, 42, 0.06);
   display: flex;
   flex-direction: column;
-  width: 38px;
-  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
-  border-radius: 9px;
-  background: var(--felt-surface, rgba(252, 253, 255, 0.72));
-  backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
-  -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
-  box-shadow: var(--felt-shadow-sm);
-  overflow: hidden;
+  gap: 2px;
 }
 
-.zoom-btn {
+.felt-help-section-label {
+  padding: 5px 8px 3px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: #9ca3af;
+  text-transform: uppercase;
+}
+
+.felt-help-item {
   width: 100%;
-  height: 30px;
+  height: 31px;
+  padding: 0 8px;
   border: none;
+  border-radius: 7px;
   background: transparent;
-  font-size: 16px;
-  line-height: 1;
-  color: #334155;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #111827;
   cursor: pointer;
+  transition: background-color 0.12s ease;
 }
 
-.zoom-btn + .zoom-btn {
-  border-top: 1px solid #e2e8f0;
+.felt-help-item:hover {
+  background: #f3f4f6;
 }
 
-.zoom-btn:hover {
+.felt-help-item-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.felt-help-item-icon {
+  width: 15px;
+  height: 15px;
+  color: #111827;
+  flex-shrink: 0;
+}
+
+.felt-help-hint {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #9ca3af;
+  font-variant-numeric: tabular-nums;
+}
+
+.felt-help-divider {
+  height: 1px;
+  margin: 4px 6px;
   background: #f1f5f9;
-  color: #0f172a;
+}
+
+.felt-help-tip-row {
+  padding: 3px 8px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #6b7280;
 }
 
 .map-error-banner {
@@ -3865,23 +4688,22 @@ onBeforeUnmount(() => {
   box-shadow: 0 0 0 5px rgba(37, 99, 235, 0.24), 0 2px 6px rgba(15, 23, 42, 0.28);
 }
 
-/* 协调高德原生版权 logo 与比例尺在左下角的位置，分层错开不重叠 */
+/* 隐藏高德默认比例尺，统一使用自定义 Felt 风格 2D/3D 比例尺 */
 :global(.amap-logo) {
   left: 12px !important;
   bottom: 8px !important;
-  opacity: 0.78;
+  opacity: 0.68;
 }
 
 :global(.amap-copyright) {
   left: 88px !important;
   bottom: 8px !important;
   font-size: 10px !important;
-  opacity: 0.78;
+  opacity: 0.68;
 }
 
 :global(.amap-scalecontrol) {
-  left: 12px !important;
-  bottom: 32px !important;
+  display: none !important;
 }
 
 .threshold-badge {
@@ -3942,16 +4764,22 @@ onBeforeUnmount(() => {
 }
 
 .service-legend-bar.is-atlas-legend {
-  left: auto;
-  right: 58px;
+  left: 168px;
+  right: auto;
   bottom: 14px;
-  z-index: 15;
+  z-index: 26;
   min-width: 132px;
+  max-width: 158px;
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.1);
 }
 
 .service-legend-bar.is-atlas-legend.is-collapsed {
   min-width: 78px;
-  padding: 6px 10px;
+  padding: 5px 10px;
+  border-radius: 9px;
 }
 
 .atlas-legend-head {
@@ -4252,8 +5080,135 @@ onBeforeUnmount(() => {
 
 .map-stage.is-site-picking,
 .map-stage.is-site-picking :deep(.amap-layers),
-.map-stage.is-site-picking :deep(.amap-maps) {
+.map-stage.is-site-picking :deep(.amap-maps),
+.map-stage.is-measuring,
+.map-stage.is-measuring :deep(.amap-layers),
+.map-stage.is-measuring :deep(.amap-maps) {
   cursor: crosshair !important;
+}
+
+/* ==================== Felt 空间测量悬浮状态条与地图测量标签 ==================== */
+.felt-measure-hud {
+  position: absolute;
+  top: 112px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 22;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(640px, calc(100% - 720px));
+  padding: 5px 8px 5px 6px;
+  border: 1px solid rgba(217, 27, 107, 0.24);
+  border-radius: 11px;
+  background: rgba(245, 246, 248, 0.96);
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.14);
+  backdrop-filter: blur(18px);
+  font-size: 11.5px;
+  color: #18181b;
+  font-variant-numeric: tabular-nums;
+}
+
+.felt-measure-hud.is-top-slot {
+  top: var(--nav-float-offset, 60px);
+}
+
+.fmh-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #fce7f3;
+  color: #be185d;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.fmh-badge.is-idle {
+  background: #f1f5f9;
+  color: #475569;
+}
+
+.fmh-reading {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #1f2937;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fmh-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.fmh-btn {
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid #e5e7eb;
+  border-radius: 6px;
+  background: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  color: #374151;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.fmh-btn:hover {
+  background: #f3f4f6;
+  border-color: #d1d5db;
+}
+
+.fmh-btn.is-primary {
+  background: #e11d48;
+  border-color: #e11d48;
+  color: #ffffff;
+}
+
+.fmh-btn.is-primary:hover {
+  background: #be123c;
+}
+
+:deep(.felt-measure-pin-wrap) {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  pointer-events: none;
+}
+
+:deep(.felt-measure-pin-dot) {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: #e11d48;
+  border: 2.5px solid #ffffff;
+  box-shadow: 0 2px 8px rgba(225, 29, 72, 0.45);
+}
+
+:deep(.felt-measure-pill) {
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(225, 29, 72, 0.34);
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.16);
+  font-size: 11px;
+  font-weight: 700;
+  color: #9f1239;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+:deep(.felt-measure-pill.is-draft) {
+  background: rgba(255, 241, 242, 0.94);
+  color: #be123c;
+  font-weight: 600;
 }
 
 .service-legend-swatch.is-site-existing {

@@ -90,6 +90,15 @@ test('resolveAmapDisplayConfig switches Amap JS API 2.0 styles, features, road-n
     is3DMode: false,
   })
   assert.equal(fallback.option.id, DEFAULT_BASEMAP_STYLE)
+
+  const atlasDark = resolveAmapDisplayConfig('light', {
+    basemapVisible: true,
+    roadNetVisible: true,
+    is3DMode: false,
+    darkTheme: true,
+  })
+  assert.equal(atlasDark.mapStyle, 'amap://styles/dark')
+  assert.equal(atlasDark.isDarkBasemap, true)
 })
 
 test('getHexDemandFillStyle distinguishes missing null from known zero and interpolates heat ramp', () => {
@@ -106,4 +115,7 @@ test('getHexDemandFillStyle distinguishes missing null from known zero and inter
   assert.match(low.fillColor, /^#[0-9a-f]{6}$/)
   assert.equal(high.fillColor, '#f97316')
   assert.ok(high.fillOpacity > low.fillOpacity)
+
+  const darkHigh = getHexDemandFillStyle(88, { darkTheme: true })
+  assert.equal(darkHigh.fillColor, '#10e8a0')
 })

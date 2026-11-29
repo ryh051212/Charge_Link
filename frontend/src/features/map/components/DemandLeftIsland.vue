@@ -56,13 +56,13 @@ const emit = defineEmits([
   'retry-stations',
 ])
 
-// 统一的 Atlas × Felt 现代冷色编辑调色板（取代旧版杂色彩虹，与电光蓝主色和雾化玻璃和谐融合）
+// 统一的 Atlas × Felt 现代冷色编辑调色板（自动响应浅色/Atlas暗夜黑 CSS 变量切换）
 const EDITORIAL_RING_PALETTE = {
-  residential: '#2563eb', // Atlas 电光蓝
-  work: '#6366f1', // 现代靛紫
-  commercial: '#0ea5e9', // 晴空青蓝
-  public_service: '#14b8a6', // 清冽薄荷青
-  leisure: '#94a3b8', // 雾感石板蓝
+  residential: 'var(--chart-c1, #2563eb)',
+  work: 'var(--chart-c2, #6366f1)',
+  commercial: 'var(--chart-c3, #0ea5e9)',
+  public_service: 'var(--chart-c4, #14b8a6)',
+  leisure: 'var(--chart-c5, #94a3b8)',
 }
 
 const activeTab = ref('overview') // 'overview' | 'layers'
@@ -774,8 +774,8 @@ function handleHexRangeInput(event) {
         >
           <defs>
             <linearGradient id="felt-demand-area-grad" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stop-color="#2563eb" stop-opacity="0.22" />
-              <stop offset="100%" stop-color="#2563eb" stop-opacity="0.01" />
+              <stop offset="0%" style="stop-color: var(--accent, #2563eb)" stop-opacity="0.24" />
+              <stop offset="100%" style="stop-color: var(--accent, #2563eb)" stop-opacity="0.01" />
             </linearGradient>
           </defs>
 
@@ -786,8 +786,8 @@ function handleHexRangeInput(event) {
             :width="activePeriodCap.width"
             height="2.2"
             rx="1.1"
-            fill="#2563eb"
-            opacity="0.72"
+            fill="var(--accent, #2563eb)"
+            opacity="0.78"
           />
 
           <!-- 24 小时柔和微柱底律（Stripe / Felt 节律感） -->
@@ -799,7 +799,8 @@ function handleHexRangeInput(event) {
             width="6.4"
             :height="pt.barH"
             rx="2"
-            :fill="pt.hour === activeHour ? 'rgba(37, 99, 235, 0.24)' : (pt.inPeriod ? 'rgba(37, 99, 235, 0.11)' : 'rgba(148, 163, 184, 0.14)')"
+            :fill="pt.hour === activeHour ? 'var(--accent, #2563eb)' : (pt.inPeriod ? 'var(--accent, #2563eb)' : '#94a3b8')"
+            :fill-opacity="pt.hour === activeHour ? 0.34 : (pt.inPeriod ? 0.14 : 0.14)"
           />
 
           <!-- 底轴细线 -->
@@ -808,16 +809,16 @@ function handleHexRangeInput(event) {
             :y1="C_PAD_T + C_PLOT_H"
             :x2="C_PAD_L + C_PLOT_W"
             :y2="C_PAD_T + C_PLOT_H"
-            stroke="rgba(15, 23, 42, 0.09)"
+            stroke="var(--border-hairline, rgba(15, 23, 42, 0.09))"
           />
 
-          <!-- 平滑雾蓝面积与主曲线 -->
+          <!-- 平滑面积与主曲线（浅色电光蓝 ⇄ 暗夜 Atlas 霓虹薄荷青） -->
           <path v-if="curveAreaPath" :d="curveAreaPath" fill="url(#felt-demand-area-grad)" />
           <path
             v-if="curveLinePath"
             :d="curveLinePath"
             fill="none"
-            stroke="#2563eb"
+            stroke="var(--accent, #2563eb)"
             stroke-width="2"
             stroke-linecap="round"
             stroke-linejoin="round"
@@ -829,7 +830,7 @@ function handleHexRangeInput(event) {
             :cx="peakPoint.x"
             :cy="peakPoint.y"
             r="2.8"
-            fill="#0ea5e9"
+            fill="var(--station-color, #0ea5e9)"
             stroke="#ffffff"
             stroke-width="1.3"
           />
@@ -841,7 +842,7 @@ function handleHexRangeInput(event) {
             :y1="C_PAD_T"
             :x2="activePoint.x"
             :y2="C_PAD_T + C_PLOT_H"
-            stroke="#2563eb"
+            stroke="var(--accent, #2563eb)"
             stroke-width="1"
             stroke-dasharray="2 2"
             opacity="0.55"
@@ -851,14 +852,15 @@ function handleHexRangeInput(event) {
             :cx="activePoint.x"
             :cy="activePoint.y"
             r="7.5"
-            fill="rgba(37, 99, 235, 0.16)"
+            fill="var(--accent, #2563eb)"
+            fill-opacity="0.18"
           />
           <circle
             v-if="activePoint"
             :cx="activePoint.x"
             :cy="activePoint.y"
             r="3.4"
-            fill="#2563eb"
+            fill="var(--accent, #2563eb)"
             stroke="#ffffff"
             stroke-width="1.7"
           />
@@ -1057,10 +1059,10 @@ function handleHexRangeInput(event) {
 
 .left-island {
   position: absolute;
-  top: var(--nav-float-offset, 72px);
+  top: var(--nav-float-offset, 70px);
   left: 14px;
   height: auto;
-  max-height: calc(100% - 86px);
+  max-height: calc(100% - 128px);
   width: 316px;
   z-index: 20;
   display: flex;

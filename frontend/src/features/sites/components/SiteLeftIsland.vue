@@ -937,8 +937,8 @@ function scanFirstRecommendedSpace() {
           >
             <defs>
               <linearGradient id="left-load-area" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stop-color="#2563eb" stop-opacity="0.22" />
-                <stop offset="100%" stop-color="#2563eb" stop-opacity="0.01" />
+                <stop offset="0%" style="stop-color: var(--accent, #2563eb)" stop-opacity="0.24" />
+                <stop offset="100%" style="stop-color: var(--accent, #2563eb)" stop-opacity="0.01" />
               </linearGradient>
             </defs>
 
@@ -950,14 +950,15 @@ function scanFirstRecommendedSpace() {
               width="7.2"
               :height="bar.barH"
               rx="2"
-              :fill="activeHourPoint?.hour === bar.hour ? 'rgba(37, 99, 235, 0.28)' : 'rgba(37, 99, 235, 0.085)'"
+              fill="var(--accent, #2563eb)"
+              :fill-opacity="activeHourPoint?.hour === bar.hour ? 0.34 : 0.12"
             />
             <path v-if="loadCurveGeometry.areaPath" :d="loadCurveGeometry.areaPath" fill="url(#left-load-area)" />
             <path
               v-if="loadCurveGeometry.linePath"
               :d="loadCurveGeometry.linePath"
               fill="none"
-              stroke="#2563eb"
+              stroke="var(--accent, #2563eb)"
               stroke-width="1.85"
               stroke-linecap="round"
             />
@@ -968,7 +969,8 @@ function scanFirstRecommendedSpace() {
               :y1="L_PAD_T"
               :x2="activeHourPoint.x"
               :y2="loadCurveGeometry.baseY"
-              stroke="rgba(37, 99, 235, 0.34)"
+              stroke="var(--accent, #2563eb)"
+              stroke-opacity="0.4"
               stroke-width="1"
               stroke-dasharray="2 2"
             />
@@ -977,7 +979,7 @@ function scanFirstRecommendedSpace() {
               :cx="activeHourPoint.x"
               :cy="activeHourPoint.y"
               r="3.4"
-              fill="#2563eb"
+              fill="var(--accent, #2563eb)"
               stroke="#ffffff"
               stroke-width="1.5"
             />
@@ -1105,10 +1107,10 @@ function scanFirstRecommendedSpace() {
 <style scoped>
 .left-island {
   position: absolute;
-  top: var(--nav-float-offset, 72px);
+  top: var(--nav-float-offset, 70px);
   left: 14px;
   height: auto;
-  max-height: calc(100% - 86px);
+  max-height: calc(100% - 128px);
   width: 332px;
   z-index: 20;
   display: flex;

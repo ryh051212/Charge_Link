@@ -2,9 +2,9 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { AMAP_BASEMAP_OPTIONS, DEFAULT_BASEMAP_STYLE } from '../config/basemaps.js'
 
-// 仿照高德地图右下角图层切换器：
-// - 放置于地图右下角放大（+ / -）按钮正上方；
-// - 面板展开态 panelOpen 为组件内部状态；底图风格、底图显隐与路网注记开关统一由父组件持有。
+// Felt 风格右下角底图图层切换器：
+// - 放置于右下角横向控制条左侧，展示 28×28px 圆角微缩底图；
+// - 点击向上弹出纯白底图切换浮窗，底图风格、底图显隐与路网注记开关由父组件统一持有。
 
 const props = defineProps({
   activeStyle: {
@@ -37,10 +37,6 @@ const panelOpen = ref(false)
 
 const activeOption = computed(() => (
   AMAP_BASEMAP_OPTIONS.find(item => item.id === props.activeStyle) || AMAP_BASEMAP_OPTIONS[0]
-))
-
-const triggerShortLabel = computed(() => (
-  props.basemapVisible ? activeOption.value.shortLabel : '无底图'
 ))
 
 const roadNetDisabled = computed(() => (
@@ -222,7 +218,7 @@ onBeforeUnmount(() => {
       </footer>
     </section>
 
-    <!-- 右下角触发按钮（仿高德双层缩略图卡样式，位于放大按钮正上方） -->
+    <!-- Felt 风格微缩底图方格触发按钮（嵌入右下角横向工具列，点击向上弹出纯白底图面板） -->
     <button
       type="button"
       class="switcher-trigger"
@@ -231,8 +227,8 @@ onBeforeUnmount(() => {
         'is-dark-thumb': props.basemapVisible && activeOption.isDark,
         'is-hidden-basemap': !props.basemapVisible,
       }"
-      :title="`切换地图图层（当前：${props.basemapVisible ? activeOption.label : '无底图'}）`"
-      aria-label="切换地图图层"
+      :title="`切换地图底图（当前：${props.basemapVisible ? activeOption.label : '无底图'}）`"
+      aria-label="切换地图底图"
       :aria-expanded="panelOpen"
       aria-controls="amap-basemap-drawer"
       @click="togglePanel"
@@ -262,13 +258,13 @@ onBeforeUnmount(() => {
           <path d="M0 16h38M16 0v38" stroke="#93c5fd" stroke-width="1.1" />
         </svg>
         <svg v-else viewBox="0 0 38 38" fill="none">
-          <rect width="38" height="38" fill="#eef2f6" />
-          <path d="M0 14h38M14 0v38" stroke="#ffffff" stroke-width="2.8" />
-          <path d="M-2 30 40 8" stroke="#cbd5e1" stroke-width="1.8" />
-          <polygon points="22,12 27,15 27,21 22,24 17,21 17,15" fill="#93c5fd" fill-opacity="0.6" stroke="#2563eb" stroke-width="0.9" />
+          <rect width="38" height="38" fill="#eef4ee" />
+          <path d="M0 0h16l-3 17H0V0Z" fill="#d9ead3" />
+          <path d="M22 14h16v24H18l4-24Z" fill="#c7e2c1" />
+          <path d="M0 19h38M17 0v38" stroke="#ffffff" stroke-width="2.8" />
+          <path d="M-2 31 40 9" stroke="#cbd5e1" stroke-width="1.6" />
         </svg>
       </span>
-      <span class="trigger-badge">{{ triggerShortLabel }}</span>
     </button>
   </div>
 </template>
@@ -276,40 +272,36 @@ onBeforeUnmount(() => {
 <style scoped>
 .basemap-switcher {
   position: relative;
-  display: flex;
-  align-items: flex-end;
+  display: inline-flex;
+  align-items: center;
 }
 
-/* 高德经典右下角微缩卡按钮：宽 38px，与下方缩放条右对齐并配底层叠影 */
+/* Felt 风格微缩地图方块触发器：28×28px 圆角方图，紧凑融入右下角横向条 */
 .switcher-trigger {
   position: relative;
-  width: 38px;
-  height: 38px;
+  width: 28px;
+  height: 28px;
   padding: 0;
-  border: 1.5px solid rgba(255, 255, 255, 0.96);
-  border-radius: 8px;
+  border: 1px solid rgba(15, 23, 42, 0.24);
+  border-radius: 7px;
   background: #ffffff;
-  box-shadow:
-    0 3px 10px rgba(15, 23, 42, 0.18),
-    0 0 0 1px rgba(148, 163, 184, 0.45);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.14);
   cursor: pointer;
   overflow: hidden;
-  transition: transform 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease;
+  transition: transform 0.14s ease, box-shadow 0.14s ease, border-color 0.14s ease;
 }
 
 .switcher-trigger:hover {
   transform: translateY(-1px);
   border-color: #2563eb;
-  box-shadow:
-    0 6px 14px rgba(15, 23, 42, 0.2),
-    0 0 0 1px rgba(37, 99, 235, 0.35);
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.18);
 }
 
 .switcher-trigger.is-open {
   border-color: #2563eb;
   box-shadow:
-    0 0 0 2px rgba(37, 99, 235, 0.22),
-    0 6px 16px rgba(15, 23, 42, 0.2);
+    0 0 0 2px rgba(37, 99, 235, 0.2),
+    0 4px 12px rgba(15, 23, 42, 0.18);
 }
 
 .trigger-preview {
@@ -324,39 +316,20 @@ onBeforeUnmount(() => {
   height: 100%;
 }
 
-.trigger-badge {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  padding: 1px 0 2px;
-  background: rgba(15, 23, 42, 0.62);
-  color: #ffffff;
-  font-size: 9.5px;
-  font-weight: 600;
-  line-height: 1.15;
-  text-align: center;
-  letter-spacing: 0.02em;
-}
-
-.switcher-trigger.is-open .trigger-badge {
-  background: rgba(37, 99, 235, 0.9);
-}
-
-/* 向左展开的 Felt 雾化玻璃底图抽屉面板 */
+/* 向上展开的 Felt 纯白底图选择浮窗 */
 .switcher-drawer {
   position: absolute;
-  right: calc(100% + 10px);
-  bottom: 0;
-  z-index: 25;
-  width: 344px;
+  right: 0;
+  bottom: calc(100% + 10px);
+  z-index: 30;
+  width: 336px;
   padding: 10px 12px 9px;
-  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
-  border-radius: 13px;
-  background: var(--felt-surface-strong, rgba(255, 255, 255, 0.78));
-  box-shadow: var(--felt-shadow);
-  backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
-  -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  border: 1px solid #e5e7eb;
+  border-radius: 12px;
+  background: #ffffff;
+  box-shadow:
+    0 12px 32px rgba(15, 23, 42, 0.14),
+    0 2px 6px rgba(15, 23, 42, 0.06);
 }
 
 .drawer-head {

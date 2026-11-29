@@ -16,11 +16,11 @@ import {
 // 3. 与左岛/右抽屉共享同一套 Atlas × Felt 冷色编辑调色板（#2563eb / #6366f1 / #0ea5e9 / #14b8a6 / #94a3b8），支持游标拖拽、键盘步进、分类悬停/点击锁定与定时轮播。
 
 const EDITORIAL_CATEGORY_COLORS = {
-  residential: '#2563eb',
-  work: '#6366f1',
-  commercial: '#0ea5e9',
-  public_service: '#14b8a6',
-  leisure: '#94a3b8',
+  residential: 'var(--chart-c1, #2563eb)',
+  work: 'var(--chart-c2, #6366f1)',
+  commercial: 'var(--chart-c3, #0ea5e9)',
+  public_service: 'var(--chart-c4, #14b8a6)',
+  leisure: 'var(--chart-c5, #94a3b8)',
 }
 
 const SHORT_LEGEND_LABELS = {
@@ -816,8 +816,8 @@ onBeforeUnmount(() => {
           </linearGradient>
 
           <linearGradient id="felt-compare-area-grad" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="#2563eb" stop-opacity="0.22" />
-            <stop offset="100%" stop-color="#2563eb" stop-opacity="0.02" />
+            <stop offset="0%" style="stop-color: var(--accent, #2563eb)" stop-opacity="0.24" />
+            <stop offset="100%" style="stop-color: var(--accent, #2563eb)" stop-opacity="0.02" />
           </linearGradient>
         </defs>
 

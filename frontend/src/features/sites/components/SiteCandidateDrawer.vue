@@ -731,8 +731,8 @@ const regionCoordText = computed(() => {
 <style scoped>
 .site-drawer {
   position: absolute;
-  top: var(--nav-float-offset, 72px);
-  right: 58px;
+  top: var(--nav-float-offset, 60px);
+  right: 16px;
   width: 336px;
   max-height: calc(100% - 338px);
   z-index: 22;

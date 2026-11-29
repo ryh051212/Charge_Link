@@ -1,105 +1,106 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { formatServiceTimeLabel } from '../../features/service/models/serviceNav.js'
+import { MEASURE_TOOL_OPTIONS } from '../../features/map/models/mapMeasure.js'
 
-// 顶部导航栏展示组件（纯展示层）：
-// 只负责接收父组件传入的 props 并渲染界面，用户点击或切换选项时通过 emit 通知父组件，
-// 自己不直接修改外部数据，遵守 Vue 单向数据流约定。
+// 仿 Felt × Atlas 风格极简顶部工具栏（48px 全宽贴顶 + 单色线框图标 + 悬停功能浮标 + 暗夜黑主题切换）：
+// - 左区：Charge⚡Link 极简字标 + 三模块切换；
+// - 中区：Felt 空间测量下拉菜单（Pin / Line / Polygon / Circle）+ 点击展开式「时间情景」浮窗；
+// - 右区：2D/3D 切换 + 复位全景 + Atlas 黑色系配色切换按钮（紧邻重置/主操作左侧）+ 模块专属操作。
 
-// defineProps 声明父组件必须或可选传递进来的所有数据属性及类型校验
 const props = defineProps({
-  // 当前激活模块的 key（如 'demand' / 'monitoring' / 'sites'）
   activeTab: {
     type: String,
     required: true,
   },
-  // 显示在品牌名链接上的路由路径文本（如 '#/planning/overview'）
   routeHash: {
     type: String,
     required: true,
   },
-  // 当前选中的日型值（如 'weekday'）
   dayType: {
     type: String,
     required: true,
   },
-  // 当前选中的时段值（如 'morning'）
   timePeriod: {
     type: String,
     required: true,
   },
-  // 「分析设置」按钮是否处于开启高亮状态，未传时默认为 false
   settingsOpen: {
     type: Boolean,
     default: false,
   },
-  // 导航页签配置数组（由父组件传入，保持选项字典集中管理）
   navTabs: {
     type: Array,
     required: true,
   },
-  // 日型选项数组
   dayTypeOptions: {
     type: Array,
     required: true,
   },
-  // 时段选项数组
   timePeriodOptions: {
     type: Array,
     required: true,
   },
-  // 服务监控专用：按日型与时段派生的路网情景标签（{ label, tone, note }）
   roadScenario: {
     type: Object,
     default: null,
   },
-  // 服务监控专用：右上角数据口径徽标文案（默认标明为「情景数据」，避免误读为实时监测）
   dataScopeLabel: {
     type: String,
     default: '情景数据',
   },
-  // 服务监控专用：数据口径悬停说明
   dataScopeNote: {
     type: String,
     default: '',
   },
-  // 服务监控专用：「刷新」按钮的短暂视觉反馈状态
   refreshing: {
     type: Boolean,
     default: false,
   },
-  // 新增选址专用：当前是否处于全区总览，决定顶栏按钮文案（「返回片区索引」/「回到默认片区」）
   siteIsDistrictAll: {
     type: Boolean,
     default: false,
   },
+  is3dMode: {
+    type: Boolean,
+    default: false,
+  },
+  darkTheme: {
+    type: Boolean,
+    default: false,
+  },
+  activeMeasureTool: {
+    type: String,
+    default: '',
+  },
+  measureCount: {
+    type: Number,
+    default: 0,
+  },
 })
 
-// defineEmits 声明本组件向外抛出的所有自定义事件名称
 const emit = defineEmits([
-  // 点击某个导航页签或品牌区时触发，携带目标 tab 的 key
   'select-tab',
-  // 切换日型胶囊时触发，携带选中的 value
   'change-day-type',
-  // 切换时段滑动条或节点时触发，携带选中的 value
   'change-time-period',
-  // 点击「分析设置」按钮时触发
   'toggle-settings',
-  // 点击「导出分析」按钮时触发
   'export-analysis',
-  // 点击「重置」按钮时触发
   'reset-filters',
-  // 服务监控专用：点击「刷新」按钮时触发
   'refresh-service',
-  // 新增选址专用：切换全区总览 / 默认片区
   'toggle-site-index',
-  // 新增选址专用：导出当前选址方案 JSON
   'export-site-plan',
+  'toggle-3d',
+  'reset-view',
+  'toggle-theme',
+  'select-measure-tool',
+  'clear-measurements',
 ])
 
-// 当前是否处于「服务监控」或「新增选址」模块
 const isMonitoringTab = computed(() => props.activeTab === 'monitoring')
 const isSitesTab = computed(() => props.activeTab === 'sites')
+
+const toolsMenuOpen = ref(false)
+const toolsMenuRef = ref(null)
 
 const SITE_TIME_RANGE_BY_PERIOD = {
   early_morning: '00:00-06:00',
@@ -108,26 +109,32 @@ const SITE_TIME_RANGE_BY_PERIOD = {
   night: '18:00-24:00',
 }
 
-// 当前选中时段在选项数组中的索引（0~3），用于同步横向时间滑动条位置与节点高亮
+const TAB_TOOLTIP_BY_KEY = {
+  demand: { title: '需求分析', desc: '六边形网格潜在充电需求、功能构成与 24h 负荷走势' },
+  monitoring: { title: '服务监控', desc: '247 座充电站实时负荷、单站/全区泰森与道路 TTI 监控' },
+  sites: { title: '新增选址', desc: '全区供需缺口识别、1km 缓冲区镂空扫描与建后减压评估' },
+}
+
+const activeMeasureMeta = computed(() => (
+  MEASURE_TOOL_OPTIONS.find(tool => tool.id === props.activeMeasureTool) || null
+))
+
 const activeTimeIndex = computed(() => {
   const idx = props.timePeriodOptions.findIndex(option => option.value === props.timePeriod)
   return idx >= 0 ? idx : 0
 })
 
-// 滑动条进度百分比（0% ~ 100%）
 const sliderProgressPercent = computed(() => {
   const maxIndex = Math.max(1, props.timePeriodOptions.length - 1)
   return (activeTimeIndex.value / maxIndex) * 100
 })
 
-// 监听日型胶囊点击：通知父组件切换工作日/周末
 function selectDayType(value) {
   if (value !== props.dayType) {
     emit('change-day-type', value)
   }
 }
 
-// 监听时间滑动条拖动或键盘左右切换：将索引映射回时段 value 并上报父组件
 function handleTimeSliderInput(event) {
   const idx = Number(event.target.value)
   const matched = props.timePeriodOptions[idx]
@@ -136,14 +143,12 @@ function handleTimeSliderInput(event) {
   }
 }
 
-// 点击四个时间节点中的任意一个直接跳到对应时段
 function selectTimePeriod(value) {
   if (value !== props.timePeriod) {
     emit('change-time-period', value)
   }
 }
 
-// 生成时间节点展示文本：需求分析保持简洁时段名，服务监控加代表时刻，新增选址在激活节点显示完整区间
 function getTimeNodeLabel(option) {
   if (isSitesTab.value) {
     return props.timePeriod === option.value
@@ -153,14 +158,67 @@ function getTimeNodeLabel(option) {
   if (!isMonitoringTab.value) return option.label
   return formatServiceTimeLabel(option.value, option.label, props.timePeriod === option.value)
 }
+
+function toggleToolsMenu() {
+  toolsMenuOpen.value = !toolsMenuOpen.value
+}
+
+function handleChooseMeasureTool(toolId) {
+  toolsMenuOpen.value = false
+  const nextTool = props.activeMeasureTool === toolId ? '' : toolId
+  emit('select-measure-tool', nextTool)
+}
+
+function handleClearAllMeasurements() {
+  toolsMenuOpen.value = false
+  emit('clear-measurements')
+}
+
+function handleExitMeasureTool() {
+  toolsMenuOpen.value = false
+  emit('select-measure-tool', '')
+}
+
+function handleDocClick(event) {
+  if (toolsMenuOpen.value && toolsMenuRef.value && !toolsMenuRef.value.contains(event.target)) {
+    toolsMenuOpen.value = false
+  }
+}
+
+function handleDocKeydown(event) {
+  if (event.key === 'Escape') {
+    if (toolsMenuOpen.value) toolsMenuOpen.value = false
+    return
+  }
+  // 忽略输入框内的快捷键按键，避免打断搜索检索
+  const tag = event.target?.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || event.metaKey || event.ctrlKey || event.altKey) {
+    return
+  }
+  const key = String(event.key || '').toUpperCase()
+  const matchedTool = MEASURE_TOOL_OPTIONS.find(tool => tool.shortcut === key)
+  if (matchedTool) {
+    toolsMenuOpen.value = false
+    const nextTool = props.activeMeasureTool === matchedTool.id ? '' : matchedTool.id
+    emit('select-measure-tool', nextTool)
+  }
+}
+
+onMounted(() => {
+  document.addEventListener('click', handleDocClick)
+  document.addEventListener('keydown', handleDocKeydown)
+})
+
+onBeforeUnmount(() => {
+  document.removeEventListener('click', handleDocClick)
+  document.removeEventListener('keydown', handleDocKeydown)
+})
 </script>
 
 <template>
-  <!-- 唯一的顶层 div 容器：整条顶部导航栏都包含在这个 div 内部 -->
   <div class="top-navbar">
-    <!-- 左侧区域：包裹品牌标题、分隔线、模块页签和两个下拉筛选框 -->
+    <!-- 左区：极简字标 + 三模块单色线框导航（含悬停功能介绍浮标） -->
     <div class="nav-left">
-      <!-- 品牌入口链接：极简字标 + 中置几何闪电 SVG 符号（Charge ⚡ Link） -->
       <a
         class="brand-block"
         :href="props.routeHash"
@@ -182,768 +240,1040 @@ function getTimeNodeLabel(option) {
         </span>
       </a>
 
-      <!-- 视觉分隔竖线：纯粹用于装饰分隔品牌区与导航页签，aria-hidden="true" 让读屏软件跳过 -->
-      <span class="brand-divider" aria-hidden="true"></span>
+      <span class="felt-divider" aria-hidden="true"></span>
 
-      <!-- 语义化导航标签：aria-label 给辅助工具说明这是一组模块切换导航 -->
       <nav class="nav-tabs" aria-label="分析模块导航">
-        <!-- 循环渲染每个模块按钮；:key 帮助 Vue 精准复用 DOM；:class 与 :aria-current 同步标记当前激活页签 -->
-        <button
+        <div
           v-for="tab in props.navTabs"
           :key="tab.key"
-          type="button"
-          class="nav-tab"
-          :class="{ 'is-active': props.activeTab === tab.key }"
-          :aria-current="props.activeTab === tab.key ? 'page' : undefined"
-          @click="emit('select-tab', tab.key)"
+          class="felt-tip-host"
         >
-          {{ tab.label }}
-        </button>
-      </nav>
-
-      <!-- 研究时段筛选控件组 -->
-      <div class="nav-filters" aria-label="研究时段筛选">
-        <!-- 工作日/周末横向胶囊：左右各占一半，选中一侧凸起高亮，另一侧暗淡下沉 -->
-        <div class="day-capsule" role="radiogroup" aria-label="日型选择">
           <button
-            v-for="option in props.dayTypeOptions"
+            type="button"
+            class="nav-tab"
+            :class="{ 'is-active': props.activeTab === tab.key }"
+            :aria-current="props.activeTab === tab.key ? 'page' : undefined"
+            @click="emit('select-tab', tab.key)"
+          >
+            <svg v-if="tab.key === 'demand'" class="tab-sym" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 2 13.2 5v6L8 14 2.8 11V5L8 2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+              <path d="M8 6.2v3.6M6.2 8h3.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+            </svg>
+            <svg v-else-if="tab.key === 'monitoring'" class="tab-sym" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M9.1 1.8 3.8 9.2h4l-.9 5 5.3-7.4h-4l.9-5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+            </svg>
+            <svg v-else class="tab-sym" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 1.9a4.4 4.4 0 0 0-4.4 4.4c0 3.1 4.4 7.7 4.4 7.7s4.4-4.6 4.4-7.7A4.4 4.4 0 0 0 8 1.9Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+              <circle cx="8" cy="6.3" r="1.45" stroke="currentColor" stroke-width="1.35" />
+            </svg>
+            <span>{{ tab.label }}</span>
+          </button>
+
+          <div class="felt-hover-tip" role="tooltip">
+            <strong>{{ TAB_TOOLTIP_BY_KEY[tab.key]?.title || tab.label }}</strong>
+            <span>{{ TAB_TOOLTIP_BY_KEY[tab.key]?.desc || '' }}</span>
+          </div>
+        </div>
+      </nav>
+    </div>
+
+    <!-- 中区：左置平铺「工作日/周末 + 4 节点拖拉时间滑条」 + 右置 Felt 空间测量下拉菜单 -->
+    <div class="nav-center" aria-label="研究时段与空间测量工具">
+      <!-- 1. 左侧平铺时间条件：日型切换 + 4 节点拖拉时间滑轨 -->
+      <div class="day-capsule" role="radiogroup" aria-label="日型选择">
+        <button
+          v-for="option in props.dayTypeOptions"
+          :key="option.value"
+          type="button"
+          role="radio"
+          class="day-capsule-half"
+          :class="props.dayType === option.value ? 'is-raised' : 'is-sunken'"
+          :aria-checked="props.dayType === option.value"
+          @click="selectDayType(option.value)"
+        >
+          {{ option.label }}
+        </button>
+      </div>
+
+      <div
+        class="time-slider-control"
+        :class="{ 'is-monitoring': isMonitoringTab, 'is-sites': isSitesTab }"
+        role="group"
+        aria-label="一天时段拖拉滑动条"
+      >
+        <div class="time-track-box">
+          <div class="time-track-rail" aria-hidden="true">
+            <div
+              class="time-track-fill"
+              :style="{ width: `${sliderProgressPercent}%` }"
+            ></div>
+            <span
+              v-for="(option, index) in props.timePeriodOptions"
+              :key="option.value"
+              class="time-track-tick"
+              :class="{
+                'is-active': index === activeTimeIndex,
+                'is-passed': index < activeTimeIndex,
+              }"
+              :style="{
+                left: `${props.timePeriodOptions.length > 1 ? (index / (props.timePeriodOptions.length - 1)) * 100 : 0}%`,
+              }"
+            ></span>
+          </div>
+
+          <input
+            type="range"
+            class="time-range-input"
+            aria-label="时段拖拉选择"
+            :min="0"
+            :max="Math.max(0, props.timePeriodOptions.length - 1)"
+            :step="1"
+            :value="activeTimeIndex"
+            @input="handleTimeSliderInput"
+          />
+        </div>
+
+        <div class="time-nodes">
+          <button
+            v-for="option in props.timePeriodOptions"
             :key="option.value"
             type="button"
-            role="radio"
-            class="day-capsule-half"
-            :class="props.dayType === option.value ? 'is-raised' : 'is-sunken'"
-            :aria-checked="props.dayType === option.value"
-            @click="selectDayType(option.value)"
+            class="time-node-btn"
+            :class="{ 'is-active': props.timePeriod === option.value }"
+            :aria-pressed="props.timePeriod === option.value"
+            @click="selectTimePeriod(option.value)"
           >
-            {{ option.label }}
+            <span>{{ getTimeNodeLabel(option) }}</span>
           </button>
         </div>
+      </div>
 
-        <!-- 一天时间横向滑动条：需求分析配 4 枚 SVG 图标；服务监控在激活节点加代表钟点前缀（如 09:00 · 上午） -->
-        <div
-          class="time-slider-control"
-          :class="{ 'is-monitoring': isMonitoringTab, 'is-sites': isSitesTab }"
-          role="group"
-          aria-label="一天时段滑动条"
+      <span
+        v-if="isMonitoringTab && props.roadScenario"
+        class="road-scenario-pill"
+        :class="`is-${props.roadScenario.tone}`"
+        :title="props.roadScenario.note"
+      >
+        <span class="road-scenario-dot" aria-hidden="true"></span>
+        <span>{{ props.roadScenario.label }}</span>
+      </span>
+
+      <span class="felt-divider" aria-hidden="true"></span>
+
+      <!-- 2. 右置 Felt 空间测量工具下拉（Pin / Line / Polygon / Circle） -->
+      <div
+        ref="toolsMenuRef"
+        class="felt-tools-wrap felt-tip-host"
+        :class="{ 'is-popover-open': toolsMenuOpen }"
+      >
+        <button
+          type="button"
+          class="felt-tool-trigger"
+          :class="{ 'is-open': toolsMenuOpen, 'is-measuring': Boolean(activeMeasureMeta) }"
+          :aria-expanded="toolsMenuOpen"
+          aria-haspopup="menu"
+          aria-label="空间测量工具"
+          @click="toggleToolsMenu"
         >
-          <div class="time-track-box">
-            <div class="time-track-rail" aria-hidden="true">
-              <div
-                class="time-track-fill"
-                :style="{ width: `${sliderProgressPercent}%` }"
-              ></div>
-              <span
-                v-for="(option, index) in props.timePeriodOptions"
-                :key="option.value"
-                class="time-track-tick"
-                :class="{
-                  'is-active': index === activeTimeIndex,
-                  'is-passed': index < activeTimeIndex,
-                }"
-                :style="{
-                  left: `${props.timePeriodOptions.length > 1 ? (index / (props.timePeriodOptions.length - 1)) * 100 : 0}%`,
-                }"
-              ></span>
-            </div>
+          <svg v-if="props.activeMeasureTool === 'pin'" class="felt-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <path d="M9 2.2a4.6 4.6 0 0 0-4.6 4.6c0 3.3 4.6 8.2 4.6 8.2s4.6-4.9 4.6-8.2A4.6 4.6 0 0 0 9 2.2Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" />
+            <circle cx="9" cy="6.8" r="1.5" stroke="currentColor" stroke-width="1.35" />
+          </svg>
+          <svg v-else-if="props.activeMeasureTool === 'line'" class="felt-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <path d="M3.6 14.4 14.4 3.6" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" />
+          </svg>
+          <svg v-else-if="props.activeMeasureTool === 'polygon'" class="felt-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <path d="M9 2.6 14.8 6.8 12.6 14.2H5.4L3.2 6.8 9 2.6Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" />
+          </svg>
+          <svg v-else-if="props.activeMeasureTool === 'circle'" class="felt-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <circle cx="9" cy="9" r="5.8" stroke="currentColor" stroke-width="1.45" />
+          </svg>
+          <svg v-else class="felt-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <path d="M12.7 2.8a1.9 1.9 0 0 1 2.7 2.7L6.7 14.2 3 15.2l1-3.7 8.7-8.7Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" />
+          </svg>
+          <svg class="felt-caret" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
 
-            <input
-              type="range"
-              class="time-range-input"
-              aria-label="时段选择"
-              :min="0"
-              :max="Math.max(0, props.timePeriodOptions.length - 1)"
-              :step="1"
-              :value="activeTimeIndex"
-              @input="handleTimeSliderInput"
-            />
-          </div>
-
-          <div class="time-nodes">
-            <button
-              v-for="option in props.timePeriodOptions"
-              :key="option.value"
-              type="button"
-              class="time-node-btn"
-              :class="[
-                `is-${option.value}`,
-                { 'is-active': props.timePeriod === option.value },
-              ]"
-              :aria-pressed="props.timePeriod === option.value"
-              :title="`切换到${option.label}`"
-              @click="selectTimePeriod(option.value)"
-            >
-              <!-- 需求分析模式保留 4 枚时段图标；服务监控与新增选址省略图标留足时间标签宽度 -->
-              <template v-if="!isMonitoringTab && !isSitesTab">
-                <!-- 凌晨：弯月与微星 -->
-                <svg
-                  v-if="option.value === 'early_morning'"
-                  class="time-node-icon"
-                  viewBox="0 0 16 16"
-                  fill="none"
-                  aria-hidden="true"
-                >
-                  <path
-                    d="M10.4 2.6a5.4 5.4 0 1 0 3.2 9.4A4.5 4.5 0 0 1 10.4 2.6Z"
-                    stroke="currentColor"
-                    stroke-width="1.35"
-                    stroke-linejoin="round"
-                  />
-                  <circle cx="12.6" cy="4.2" r="0.9" fill="currentColor" />
-                </svg>
-
-                <!-- 上午：地平线日出 -->
-                <svg
-                  v-else-if="option.value === 'morning'"
-                  class="time-node-icon"
-                  viewBox="0 0 16 16"
-                  fill="none"
-                  aria-hidden="true"
-                >
-                  <path
-                    d="M2.2 11.8h11.6M4.4 11.8a3.6 3.6 0 0 1 7.2 0"
-                    stroke="currentColor"
-                    stroke-width="1.35"
-                    stroke-linecap="round"
-                  />
-                  <path
-                    d="M8 3.2v2M4.3 5.2l1.3 1.3M11.7 5.2l-1.3 1.3"
-                    stroke="currentColor"
-                    stroke-width="1.3"
-                    stroke-linecap="round"
-                  />
-                </svg>
-
-                <!-- 下午：烈日全阳 -->
-                <svg
-                  v-else-if="option.value === 'afternoon'"
-                  class="time-node-icon"
-                  viewBox="0 0 16 16"
-                  fill="none"
-                  aria-hidden="true"
-                >
-                  <circle cx="8" cy="8" r="2.9" stroke="currentColor" stroke-width="1.35" />
-                  <path
-                    d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M3.6 12.4l1.1-1.1M11.3 4.7l1.1-1.1"
-                    stroke="currentColor"
-                    stroke-width="1.25"
-                    stroke-linecap="round"
-                  />
-                </svg>
-
-                <!-- 夜间：夜月双星 -->
-                <svg
-                  v-else
-                  class="time-node-icon"
-                  viewBox="0 0 16 16"
-                  fill="none"
-                  aria-hidden="true"
-                >
-                  <path
-                    d="M9.6 2.5a5.1 5.1 0 1 0 3.9 8.4 4.2 4.2 0 0 1-3.9-8.4Z"
-                    stroke="currentColor"
-                    stroke-width="1.35"
-                    stroke-linejoin="round"
-                  />
-                  <path
-                    d="M12.4 3.2v2.2M11.3 4.3h2.2"
-                    stroke="currentColor"
-                    stroke-width="1.2"
-                    stroke-linecap="round"
-                  />
-                </svg>
-              </template>
-
-              <span class="time-node-label">{{ getTimeNodeLabel(option) }}</span>
-            </button>
-          </div>
+        <div class="felt-hover-tip" role="tooltip">
+          <strong>空间测量工具</strong>
+          <span>{{ activeMeasureMeta ? `当前：${activeMeasureMeta.englishLabel}（点击切换或退出）` : 'Pin / Line / Polygon / Circle 地图量算' }}</span>
         </div>
 
-        <!-- 服务监控专用：分时路网情景状态胶囊（如「● 路网早高峰」），随日型与时段实时联动 -->
-        <span
-          v-if="isMonitoringTab && props.roadScenario"
-          class="road-scenario-pill"
-          :class="`is-${props.roadScenario.tone}`"
-          :title="props.roadScenario.note"
-        >
-          <span class="road-scenario-dot" aria-hidden="true"></span>
-          <span>{{ props.roadScenario.label }}</span>
-        </span>
+        <div v-if="toolsMenuOpen" class="felt-dropdown-menu" role="menu" aria-label="Felt 空间测量工具">
+          <div class="fdm-section-label">ANNOTATIONS</div>
+
+          <button
+            v-for="tool in MEASURE_TOOL_OPTIONS"
+            :key="tool.id"
+            type="button"
+            role="menuitem"
+            class="fdm-item"
+            :class="{ 'is-selected': props.activeMeasureTool === tool.id }"
+            @click="handleChooseMeasureTool(tool.id)"
+          >
+            <span class="fdm-left">
+              <svg v-if="tool.id === 'pin'" class="fdm-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M8 1.9a4.2 4.2 0 0 0-4.2 4.2c0 3 4.2 7.5 4.2 7.5s4.2-4.5 4.2-7.5A4.2 4.2 0 0 0 8 1.9Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                <circle cx="8" cy="6.1" r="1.4" stroke="currentColor" stroke-width="1.3" />
+              </svg>
+              <svg v-else-if="tool.id === 'line'" class="fdm-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M3.2 12.8 12.8 3.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              </svg>
+              <svg v-else-if="tool.id === 'polygon'" class="fdm-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M8 2.2 13.4 6.1 11.4 13H4.6L2.6 6.1 8 2.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+              </svg>
+              <svg v-else class="fdm-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <circle cx="8" cy="8" r="5.3" stroke="currentColor" stroke-width="1.35" />
+              </svg>
+              <span class="fdm-label">{{ tool.englishLabel }}</span>
+            </span>
+            <span class="fdm-kbd" :class="{ 'is-active': props.activeMeasureTool === tool.id }">
+              {{ tool.shortcut }}
+            </span>
+          </button>
+
+          <div class="fdm-sep" aria-hidden="true"></div>
+
+          <button
+            v-if="props.activeMeasureTool"
+            type="button"
+            role="menuitem"
+            class="fdm-item"
+            @click="handleExitMeasureTool"
+          >
+            <span class="fdm-left">
+              <svg class="fdm-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+              </svg>
+              <span>Exit</span>
+            </span>
+            <span class="fdm-kbd">Esc</span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="fdm-item"
+            :class="{ 'is-disabled': props.measureCount === 0 }"
+            :disabled="props.measureCount === 0"
+            @click="handleClearAllMeasurements"
+          >
+            <span class="fdm-left">
+              <svg class="fdm-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M3.2 4.5h9.6M6.2 4.5V3.1h3.6v1.4M5 4.5l.6 8.3h4.8l.6-8.3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <span>Clear{{ props.measureCount > 0 ? ` (${props.measureCount})` : '' }}</span>
+            </span>
+            <span class="fdm-kbd">Del</span>
+          </button>
+        </div>
       </div>
     </div>
 
-    <!-- 右侧操作按钮组：按模块切换服务监控专属控件，保持需求分析原有按钮不变 -->
-    <div v-if="isMonitoringTab" class="nav-actions is-monitoring">
-      <!-- 刷新按钮：用于触发服务监控数据与情景视图重载 -->
-      <button
-        type="button"
-        class="nav-action-btn is-refresh-btn"
-        :disabled="props.refreshing"
-        @click="emit('refresh-service')"
-      >
-        <svg
-          class="btn-icon refresh-icon"
-          :class="{ 'is-spinning': props.refreshing }"
-          viewBox="0 0 16 16"
-          fill="none"
-          aria-hidden="true"
+    <!-- 右区：单色图标工具 + Atlas 黑色系配色切换（固定位于主操作左侧） + 主操作按钮 -->
+    <div class="nav-right">
+      <!-- 2D / 3D 顶栏同步快捷按钮 -->
+      <div class="felt-tip-host is-right">
+        <button
+          type="button"
+          class="felt-icon-btn"
+          :class="{ 'is-active': props.is3dMode }"
+          :aria-pressed="props.is3dMode"
+          aria-label="切换 2D 或 3D 城市视图"
+          @click="emit('toggle-3d')"
         >
-          <path
-            d="M13.2 8a5.2 5.2 0 1 1-1.4-3.5"
-            stroke="currentColor"
-            stroke-width="1.4"
-            stroke-linecap="round"
-          />
-          <path
-            d="M13.4 2.8v2.6h-2.6"
-            stroke="currentColor"
-            stroke-width="1.4"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          />
-        </svg>
-        <span>刷新</span>
-      </button>
+          <svg class="felt-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <path d="M9 2.3 15 5.8v6.4L9 15.7 3 12.2V5.8L9 2.3Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" />
+            <path d="M3 5.8 9 9.2l6-3.4M9 9.2v6.5" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+          </svg>
+        </button>
+        <div class="felt-hover-tip" role="tooltip">
+          <strong>{{ props.is3dMode ? '切回 2D 平面地图' : '切换 3D 城市实景模型' }}</strong>
+          <span>{{ props.is3dMode ? '当前为 3D 城市沙盘，点击同步坐标返回高德 2D' : '展示全城 37,071 栋建筑与实时车辆充电状态' }}</span>
+        </div>
+      </div>
 
-      <!-- 数据口径标识胶囊：显式注明情景参数性质，避免与实时运营监测混淆 -->
-      <span
-        class="data-scope-pill"
-        :title="props.dataScopeNote || props.dataScopeLabel"
-      >
-        {{ props.dataScopeLabel }}
-      </span>
-    </div>
+      <!-- 复位魏都区全景 -->
+      <div class="felt-tip-host is-right">
+        <button
+          type="button"
+          class="felt-icon-btn"
+          aria-label="复位魏都区全景视角"
+          @click="emit('reset-view')"
+        >
+          <svg class="felt-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <circle cx="9" cy="9" r="6.2" stroke="currentColor" stroke-width="1.4" />
+            <ellipse cx="9" cy="9" rx="2.9" ry="6.2" stroke="currentColor" stroke-width="1.25" />
+            <path d="M3 6.8h12M3 11.2h12" stroke="currentColor" stroke-width="1.2" />
+          </svg>
+        </button>
+        <div class="felt-hover-tip" role="tooltip">
+          <strong>复位魏都区全景</strong>
+          <span>重置地图居中并贴合许昌魏都区研究边界</span>
+        </div>
+      </div>
 
-    <div v-else-if="isSitesTab" class="nav-actions is-sites">
-      <button
-        type="button"
-        class="nav-action-btn"
-        @click="emit('toggle-site-index')"
-      >
-        重置视图
-      </button>
+      <span class="felt-divider" aria-hidden="true"></span>
 
-      <button
-        type="button"
-        class="nav-action-btn is-primary-export"
-        @click="emit('export-site-plan')"
-      >
-        导出选址方案
-      </button>
-    </div>
+      <!-- 配色主题切换按钮（固定位于重置/主操作左侧：仿 Atlas 黑曜石深色系 ⇄ 纯净浅色系） -->
+      <div class="felt-tip-host is-right">
+        <button
+          type="button"
+          class="felt-icon-btn is-theme-toggle"
+          :class="{ 'is-dark-active': props.darkTheme }"
+          :aria-pressed="props.darkTheme"
+          :aria-label="props.darkTheme ? '切换为浅色主题' : '切换为 Atlas 黑色系主题'"
+          @click="emit('toggle-theme')"
+        >
+          <svg v-if="props.darkTheme" class="felt-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <circle cx="9" cy="9" r="3.4" stroke="currentColor" stroke-width="1.45" />
+            <path
+              d="M9 2.2v1.6M9 14.2v1.6M2.2 9h1.6M14.2 9h1.6M4.2 4.2l1.1 1.1M12.7 12.7l1.1 1.1M13.8 4.2l-1.1 1.1M5.3 12.7l-1.1 1.1"
+              stroke="currentColor"
+              stroke-width="1.4"
+              stroke-linecap="round"
+            />
+          </svg>
+          <svg v-else class="felt-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <path
+              d="M14.4 10.6A5.8 5.8 0 0 1 7.4 3.6a5.8 5.8 0 1 0 7 7Z"
+              stroke="currentColor"
+              stroke-width="1.45"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
+        <div class="felt-hover-tip" role="tooltip">
+          <strong>{{ props.darkTheme ? '切回纯净浅色系' : '切换 Atlas 暗夜黑配色' }}</strong>
+          <span>{{ props.darkTheme ? '当前：Atlas 暗夜黑，点击恢复 Felt 纯白界面与素雅地图' : '开启国外 Atlas 风格黑曜石深色面板与暗黑 2D/3D 底图' }}</span>
+        </div>
+      </div>
 
-    <div v-else class="nav-actions">
-      <!-- 分析设置按钮：点击触发 toggle-settings，通过 is-active 类与 aria-pressed 表示开关状态 -->
-      <button
-        type="button"
-        class="nav-action-btn"
-        :class="{ 'is-active': props.settingsOpen }"
-        :aria-pressed="props.settingsOpen"
-        @click="emit('toggle-settings')"
-      >
-        <!-- 内联 SVG 齿轮图标：线条颜色继承当前按钮文字颜色（currentColor） -->
-        <svg class="btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-          <!-- 齿轮中心圆环 -->
-          <circle cx="8" cy="8" r="2.2" stroke="currentColor" stroke-width="1.3" />
-          <!-- 齿轮四周 8 个方向齿纹 -->
-          <path
-            d="M8 1.8v1.4M8 12.8v1.4M3.6 3.6l1 1M11.4 11.4l1 1M1.8 8h1.4M12.8 8h1.4M3.6 12.4l1-1M11.4 4.6l1-1"
-            stroke="currentColor"
-            stroke-width="1.3"
-            stroke-linecap="round"
-          />
-        </svg>
-        <!-- 按钮文字 -->
-        <span>分析设置</span>
-      </button>
+      <!-- 按当前模块展示右侧专属主操作按钮 -->
+      <template v-if="isMonitoringTab">
+        <div class="felt-tip-host is-right">
+          <button
+            type="button"
+            class="felt-done-btn"
+            :disabled="props.refreshing"
+            @click="emit('refresh-service')"
+          >
+            <svg
+              class="btn-icon refresh-icon"
+              :class="{ 'is-spinning': props.refreshing }"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path d="M13.2 8a5.2 5.2 0 1 1-1.4-3.5" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" />
+              <path d="M13.4 2.8v2.6h-2.6" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>刷新</span>
+          </button>
+          <div class="felt-hover-tip" role="tooltip">
+            <strong>刷新服务监控数据</strong>
+            <span>重新加载站点状态、路网 TTI 与泰森服务区情景</span>
+          </div>
+        </div>
 
-      <!-- 导出分析按钮：点击触发 export-analysis 事件通知父组件 -->
-      <button
-        type="button"
-        class="nav-action-btn"
-        @click="emit('export-analysis')"
-      >
-        导出分析
-      </button>
+        <div class="felt-tip-host is-right">
+          <span class="felt-outline-pill">{{ props.dataScopeLabel }}</span>
+          <div class="felt-hover-tip" role="tooltip">
+            <strong>当前数据口径</strong>
+            <span>{{ props.dataScopeNote || '分时情景仿真数据，10 分钟纯车程基线' }}</span>
+          </div>
+        </div>
+      </template>
 
-      <!-- 重置按钮：点击触发 reset-filters 事件将所有导航与筛选复位 -->
-      <button
-        type="button"
-        class="nav-action-btn"
-        @click="emit('reset-filters')"
-      >
-        重置
-      </button>
+      <template v-else-if="isSitesTab">
+        <div class="felt-tip-host is-right">
+          <button
+            type="button"
+            class="felt-text-btn"
+            @click="emit('toggle-site-index')"
+          >
+            重置视图
+          </button>
+          <div class="felt-hover-tip" role="tooltip">
+            <strong>重置选址视图</strong>
+            <span>恢复全区供需缺口总览并收起当前候选点抽屉</span>
+          </div>
+        </div>
+
+        <div class="felt-tip-host is-right">
+          <button
+            type="button"
+            class="felt-done-btn"
+            @click="emit('export-site-plan')"
+          >
+            导出方案
+          </button>
+          <div class="felt-hover-tip" role="tooltip">
+            <strong>导出选址方案 JSON</strong>
+            <span>保存当前候选站点参数、10 分钟覆盖与减压评估结果</span>
+          </div>
+        </div>
+      </template>
+
+      <template v-else>
+        <div class="felt-tip-host is-right">
+          <button
+            type="button"
+            class="felt-done-btn"
+            @click="emit('reset-filters')"
+          >
+            重置
+          </button>
+          <div class="felt-hover-tip" role="tooltip">
+            <strong>重置全部筛选</strong>
+            <span>恢复默认工作日·上午情景，并清除选中网格与测量结果</span>
+          </div>
+        </div>
+      </template>
     </div>
   </div>
 </template>
 
-<!-- scoped 让下方样式只对当前组件生效，编译时会自动加上类似 data-v-xxx 的属性选择器 -->
 <style scoped>
-/* Felt 风格悬浮雾化顶部导航栏：浮于全屏地图画布上方，地图底色与道路纹理轻柔透出 */
+/* ==================== Felt × Atlas 一体化悬浮磨砂玻璃导航栏 ==================== */
 .top-navbar {
   position: fixed;
   top: 10px;
   left: 14px;
   right: 14px;
-  z-index: 40;
+  z-index: 36;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  height: 50px;
-  padding: 0 16px;
+  gap: 12px;
+  height: 48px;
+  padding: 0 12px 0 14px;
   border-radius: 14px;
-  background: var(--felt-surface, rgba(252, 253, 255, 0.72));
-  backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
-  -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
-  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
+  background: var(--felt-surface-strong, rgba(244, 245, 248, 0.88));
+  border: 1px solid var(--felt-border, rgba(24, 24, 27, 0.095));
+  backdrop-filter: var(--felt-blur, blur(22px) saturate(145%));
+  -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(145%));
   box-shadow: var(--felt-shadow);
+  transition: background-color 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
 }
 
-/* 左侧容器：品牌 + 分割线 + 页签 + 筛选框 */
+.felt-divider {
+  width: 1px;
+  height: 20px;
+  background: var(--border-hairline, rgba(24, 24, 27, 0.1));
+  flex-shrink: 0;
+}
+
+/* ==================== 悬停功能说明浮标（Felt Hover Tooltip） ==================== */
+.felt-tip-host {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.felt-hover-tip {
+  position: absolute;
+  top: calc(100% + 9px);
+  left: 50%;
+  transform: translate(-50%, -4px);
+  z-index: 70;
+  width: max-content;
+  max-width: 248px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(17, 24, 39, 0.96);
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.14s ease 0.12s, transform 0.14s ease 0.12s, visibility 0.14s ease 0.12s;
+}
+
+.felt-tip-host.is-right .felt-hover-tip {
+  left: auto;
+  right: 0;
+  transform: translateY(-4px);
+}
+
+.felt-tip-host.is-popover-open > .felt-hover-tip {
+  display: none !important;
+}
+
+.felt-tip-host:not(.is-popover-open):hover > .felt-hover-tip {
+  opacity: 1;
+  visibility: visible;
+  transform: translate(-50%, 0);
+}
+
+.felt-tip-host.is-right:not(.is-popover-open):hover > .felt-hover-tip {
+  transform: translateY(0);
+}
+
+.felt-hover-tip strong {
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: #f9fafb;
+  white-space: nowrap;
+}
+
+.felt-hover-tip span {
+  font-size: 10.5px;
+  font-weight: 400;
+  line-height: 1.4;
+  color: #cbd5e1;
+}
+
+/* ==================== 左区：品牌与三模块单色图标页签 ==================== */
 .nav-left {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 10px;
   min-width: 0;
+  flex-shrink: 0;
 }
 
-/* 品牌标识区：极简平直字标 + 中置几何闪电符号（无冗余外框） */
 .brand-block {
   display: inline-flex;
   align-items: center;
+  padding: 4px 2px;
   text-decoration: none;
   flex-shrink: 0;
-  padding: 2px 0;
 }
 
 .brand-wordmark {
   display: inline-flex;
   align-items: center;
   font-family: var(--font-display);
-  font-size: 16.5px;
+  font-size: 15.5px;
   line-height: 1;
-  letter-spacing: -0.025em;
+  letter-spacing: -0.028em;
   user-select: none;
 }
 
 .brand-charge {
-  font-weight: 700;
-  color: #0f172a;
+  font-weight: 800;
+  color: #111827;
 }
 
 .brand-bolt {
-  width: 11px;
-  height: 15px;
+  width: 10.5px;
+  height: 14px;
   margin: 0 1.5px;
-  color: var(--accent, #2563eb);
+  color: #2563eb;
   flex-shrink: 0;
-  display: inline-block;
   transform: translateY(0.5px);
-  transition: transform 0.16s var(--ease-out, ease), color 0.16s var(--ease-out, ease);
-}
-
-.brand-block:hover .brand-bolt {
-  color: #1d4ed8;
-  transform: translateY(0.5px) scale(1.1);
 }
 
 .brand-link {
   font-weight: 500;
-  color: #334155;
+  color: #6b7280;
 }
 
-/* 品牌与模块导航之间的竖直分割线 */
-.brand-divider {
-  width: 1px;
-  height: 20px;
-  background: var(--border-hairline, rgba(15, 23, 42, 0.09));
-  flex-shrink: 0;
-}
-
-/* 模块页签容器 */
 .nav-tabs {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
 }
 
-/* 单个模块页签按钮：采用 Noto Sans SC / Segoe UI Variable Display，清晰字重与克制悬停底 */
 .nav-tab {
-  position: relative;
-  height: 36px;
-  padding: 0 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
   border: none;
-  border-radius: var(--radius-tag, 6px);
+  border-radius: 8px;
   background: transparent;
-  font-family: 'Segoe UI Variable Display', 'Noto Sans SC', var(--font-sans);
-  font-size: 13.5px;
+  font-size: 12px;
   font-weight: 500;
-  letter-spacing: 0.01em;
-  color: #475569;
+  color: var(--text-secondary, #52525b);
   cursor: pointer;
   white-space: nowrap;
-  transition: color 0.16s var(--ease-out, ease), background-color 0.16s var(--ease-out, ease);
+  transition: background-color 0.14s ease, color 0.14s ease;
 }
 
 .nav-tab:hover {
-  color: #0f172a;
-  background: rgba(15, 23, 42, 0.045);
+  background: rgba(24, 24, 27, 0.055);
+  color: var(--text-primary, #18181b);
 }
 
-/* 当前激活页签：深墨黑加粗 + 底部 2.5px Atlas 电光蓝圆角指示条 */
 .nav-tab.is-active {
-  font-weight: 700;
-  color: #0f172a;
+  background: rgba(255, 255, 255, 0.72);
+  color: var(--text-primary, #18181b);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(24, 24, 27, 0.06);
 }
 
-.nav-tab.is-active::after {
-  content: '';
-  position: absolute;
-  left: 11px;
-  right: 11px;
-  bottom: 2px;
-  height: 2.5px;
-  border-radius: 999px;
-  background: var(--accent, #2563eb);
+.tab-sym {
+  width: 14.5px;
+  height: 14.5px;
+  flex-shrink: 0;
+  color: currentColor;
 }
 
-/* 日型分段控件与时间滑动条包裹容器 */
-.nav-filters {
+.nav-tab.is-active .tab-sym {
+  color: #2563eb;
+}
+
+/* ==================== 中区：Felt 测量下拉 + 点击展开式时间情景 ==================== */
+.nav-center {
   display: flex;
   align-items: center;
-  gap: 12px;
-  margin-left: 4px;
+  justify-content: center;
+  gap: 10px;
+  min-width: 0;
 }
 
-/* 工作日 / 周末横向分段控件：去掉拟物凹槽与缩放变形，改为平整 8px 分段器 */
-.day-capsule {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  align-items: center;
-  width: 112px;
-  height: 34px;
-  padding: 2px;
-  border: 1px solid var(--felt-border-subtle, rgba(15, 23, 42, 0.07));
-  border-radius: var(--radius-control, 8px);
-  background: rgba(15, 23, 42, 0.045);
+.felt-tools-wrap {
+  position: relative;
   flex-shrink: 0;
 }
 
-.day-capsule-half {
+.felt-tool-trigger {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
+  gap: 3px;
   height: 28px;
-  padding: 0 8px;
-  border: none;
-  border-radius: var(--radius-tag, 6px);
-  font-size: 12px;
-  white-space: nowrap;
-  cursor: pointer;
-  transition:
-    background-color 0.16s var(--ease-out, ease),
-    color 0.16s var(--ease-out, ease),
-    box-shadow 0.16s var(--ease-out, ease);
-}
-
-.day-capsule-half.is-raised {
-  background: rgba(255, 255, 255, 0.86);
-  font-weight: 600;
-  color: var(--text-primary, #111827);
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
-}
-
-.day-capsule-half.is-sunken {
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: 8px;
   background: transparent;
+  color: var(--text-primary, #18181b);
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.felt-tool-trigger:hover,
+.felt-tool-trigger.is-open {
+  background: rgba(24, 24, 27, 0.06);
+}
+
+.felt-tool-trigger.is-measuring {
+  background: #fce7f3;
+  border-color: #f9a8d4;
+  color: #be185d;
+}
+
+.felt-active-tool-tag {
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.felt-ico {
+  width: 17px;
+  height: 17px;
+  flex-shrink: 0;
+}
+
+.felt-caret {
+  width: 11px;
+  height: 11px;
+  color: #6b7280;
+}
+
+/* 仿 Felt 图 3 与最新截图的纯白分组测量下拉菜单 */
+.felt-dropdown-menu {
+  position: absolute;
+  top: calc(100% + 7px);
+  left: 0;
+  z-index: 60;
+  width: 192px;
+  padding: 6px 0;
+  border: 1px solid var(--border-hairline, #e2e4e8);
+  border-radius: 12px;
+  background: var(--surface-card, #f7f8fa);
+  box-shadow: var(--shadow-popover);
+  display: flex;
+  flex-direction: column;
+}
+
+.fdm-section-label {
+  padding: 6px 14px 5px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: #6b7280;
+  text-transform: uppercase;
+}
+
+.fdm-item {
+  width: 100%;
+  height: 36px;
+  padding: 0 14px;
+  border: none;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
   font-weight: 500;
-  color: var(--text-muted, #6b7487);
-  box-shadow: none;
+  color: #111827;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
 }
 
-.day-capsule-half.is-sunken:hover {
-  color: var(--text-secondary, #4b5565);
+.fdm-item:hover:not(:disabled) {
+  background: #fce7f3;
 }
 
-/* 一天四时段横向滑动条容器：与日型分段器等高 36px，共用 8px 圆角 */
+.fdm-item.is-selected {
+  background: #fce7f3;
+  color: #9d174d;
+  font-weight: 600;
+}
+
+.fdm-item.is-disabled,
+.fdm-item:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.fdm-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.fdm-item-text {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+}
+
+.fdm-label {
+  white-space: nowrap;
+}
+
+.fdm-sub {
+  font-size: 11px;
+  font-weight: 400;
+  color: #9ca3af;
+}
+
+.fdm-ico {
+  width: 15.5px;
+  height: 15.5px;
+  color: currentColor;
+  flex-shrink: 0;
+}
+
+.fdm-kbd {
+  font-size: 11px;
+  font-weight: 600;
+  color: #9ca3af;
+  font-variant-numeric: tabular-nums;
+}
+
+.fdm-kbd.is-active {
+  color: #be185d;
+}
+
+.fdm-sep {
+  height: 1px;
+  margin: 5px 12px;
+  background: #f1f5f9;
+}
+
+/* ==================== 中区平铺时间滑轨与日型胶囊 ==================== */
 .time-slider-control {
   display: flex;
   flex-direction: column;
-  justify-content: center;
-  gap: 2px;
-  width: clamp(204px, 20vw, 240px);
-  height: 34px;
-  padding: 2px 4px;
-  border: 1px solid var(--felt-border-subtle, rgba(15, 23, 42, 0.07));
-  border-radius: var(--radius-control, 8px);
-  background: rgba(255, 255, 255, 0.42);
+  gap: 1px;
+  width: 236px;
   flex-shrink: 0;
 }
 
-/* 轨道内缩左右各 12.5%，使 4 个刻度点精确对齐下方 4 列节点正中心 */
+.time-slider-control.is-monitoring {
+  width: 256px;
+}
+
+.time-slider-control.is-sites {
+  width: 274px;
+}
+
 .time-track-box {
   position: relative;
-  height: 10px;
-  margin: 0 12.5%;
-  display: flex;
-  align-items: center;
+  height: 14px;
+  margin: 0 14px;
 }
 
 .time-track-rail {
   position: absolute;
+  top: 50%;
   left: 0;
   right: 0;
-  top: 50%;
-  height: 2px;
-  border-radius: 1px;
-  background: rgba(15, 23, 42, 0.14);
+  height: 2.5px;
+  border-radius: 999px;
+  background: var(--border-strong, rgba(24, 24, 27, 0.14));
   transform: translateY(-50%);
-  pointer-events: none;
 }
 
-/* 去掉彩虹三色渐变，统一使用单主色深青色表示时间轴推进 */
 .time-track-fill {
   position: absolute;
-  left: 0;
   top: 0;
-  height: 100%;
-  border-radius: 1px;
-  background: var(--accent, #0f766e);
-  transition: width 0.18s var(--ease-out, ease);
+  bottom: 0;
+  left: 0;
+  border-radius: 999px;
+  background: var(--accent, #2563eb);
+  transition: width 0.16s ease;
 }
 
 .time-track-tick {
   position: absolute;
   top: 50%;
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
-  background: #ffffff;
-  border: 1.5px solid #94a3b8;
+  background: var(--surface-card, #ffffff);
+  border: 1.5px solid var(--border-strong, #a1a1aa);
   transform: translate(-50%, -50%);
-  transition: transform 0.15s var(--ease-out, ease), border-color 0.15s var(--ease-out, ease);
+  transition: border-color 0.16s ease, background-color 0.16s ease, transform 0.16s ease;
 }
 
 .time-track-tick.is-passed {
-  border-color: var(--accent, #0f766e);
+  border-color: var(--accent, #2563eb);
+  background: var(--accent, #2563eb);
 }
 
 .time-track-tick.is-active {
-  width: 8px;
-  height: 8px;
-  border-color: var(--accent, #2563eb);
-  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.18);
+  width: 10px;
+  height: 10px;
+  border: 2.5px solid var(--accent, #2563eb);
+  background: var(--surface-card, #ffffff);
+  box-shadow: 0 0 0 3px var(--accent-soft, rgba(37, 99, 235, 0.18));
 }
 
 .time-range-input {
-  position: relative;
-  z-index: 2;
-  width: 100%;
-  height: 10px;
+  position: absolute;
+  inset: -4px -8px;
+  width: calc(100% + 16px);
+  height: calc(100% + 8px);
   margin: 0;
-  appearance: none;
-  -webkit-appearance: none;
-  background: transparent;
+  opacity: 0;
   cursor: pointer;
-}
-
-.time-range-input::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: var(--accent, #0f766e);
-  border: 1.5px solid #ffffff;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.24);
-  cursor: grab;
-}
-
-.time-range-input::-moz-range-thumb {
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: var(--accent, #0f766e);
-  border: 1.5px solid #ffffff;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.24);
-  cursor: grab;
 }
 
 .time-nodes {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  align-items: center;
+  gap: 2px;
 }
 
 .time-node-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 3px;
-  height: 18px;
-  padding: 0 2px;
+  padding: 0;
   border: none;
-  border-radius: 4px;
   background: transparent;
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 500;
-  color: var(--text-muted, #6b7487);
+  line-height: 1.2;
+  color: var(--text-muted, #71717a);
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 0.15s var(--ease-out, ease), color 0.15s var(--ease-out, ease);
+  text-align: center;
+  transition: color 0.14s ease;
 }
 
 .time-node-btn:hover {
-  background: rgba(15, 23, 42, 0.05);
-  color: var(--text-primary, #111827);
+  color: var(--text-primary, #18181b);
 }
 
 .time-node-btn.is-active {
-  background: rgba(255, 255, 255, 0.86);
-  font-weight: 600;
   color: var(--accent, #2563eb);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.07);
+  font-weight: 700;
 }
 
-.time-node-icon {
-  width: 12px;
-  height: 12px;
+.day-capsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 28px;
+  padding: 2px;
+  border-radius: 8px;
+  background: rgba(24, 24, 27, 0.06);
   flex-shrink: 0;
 }
 
-.time-node-label {
-  line-height: 1;
+.day-capsule-half {
+  min-width: 48px;
+  height: 24px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
 }
 
-/* 服务监控与新增选址模式的时间滑动条：微扩宽度容纳代表时刻或时间区间 */
-.time-slider-control.is-monitoring {
-  width: clamp(232px, 20.5vw, 272px);
-}
-
-.time-slider-control.is-sites {
-  width: clamp(268px, 23vw, 316px);
-}
-
-.time-slider-control.is-monitoring .time-node-btn.is-active,
-.time-slider-control.is-sites .time-node-btn.is-active {
-  padding: 0 4px;
-  font-variant-numeric: tabular-nums;
-}
-
-.nav-action-btn.is-primary-export {
-  border-color: rgba(37, 99, 235, 0.28);
-  background: #eff6ff;
-  color: #1d4ed8;
+.day-capsule-half.is-raised {
+  background: rgba(255, 255, 255, 0.88);
+  color: var(--text-primary, #18181b);
   font-weight: 600;
+  box-shadow: 0 1px 2px rgba(24, 24, 27, 0.08);
 }
 
-.nav-action-btn.is-primary-export:hover {
-  background: #dbeafe;
+.day-capsule-half.is-sunken {
+  background: transparent;
+  color: var(--text-muted, #71717a);
 }
 
-/* 服务监控：分时路网情景状态读数（去掉花哨彩色胶囊底，改用中性底 + 6px 语义圆点） */
+.day-capsule-half.is-sunken:hover {
+  color: var(--text-primary, #18181b);
+}
+
 .road-scenario-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 10px;
-  border-radius: var(--radius-tag, 6px);
-  border: 1px solid var(--felt-border-subtle, rgba(15, 23, 42, 0.08));
-  background: rgba(255, 255, 255, 0.52);
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--text-secondary, #4b5565);
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid #e5e7eb;
+  background: #f9fafb;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #374151;
   white-space: nowrap;
   flex-shrink: 0;
-  cursor: help;
 }
 
 .road-scenario-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--status-warn, #d97706);
-  flex-shrink: 0;
 }
 
-.road-scenario-pill.is-steady .road-scenario-dot {
-  background: var(--accent, #0f766e);
+.road-scenario-pill.is-smooth {
+  background: #ecfdf5;
+  border-color: #a7f3d0;
+  color: #047857;
 }
+.road-scenario-pill.is-smooth .road-scenario-dot { background: #10b981; }
 
-.road-scenario-pill.is-clear .road-scenario-dot {
-  background: #10b981;
+.road-scenario-pill.is-slow {
+  background: #fffbeb;
+  border-color: #fde68a;
+  color: #b45309;
 }
+.road-scenario-pill.is-slow .road-scenario-dot { background: #f59e0b; }
 
-/* 键盘 Tab 聚焦轮廓 */
-.day-capsule-half:focus-visible,
-.time-node-btn:focus-visible,
-.time-range-input:focus-visible,
-.nav-tab:focus-visible,
-.nav-action-btn:focus-visible {
-  outline: 2px solid var(--accent, #0f766e);
-  outline-offset: 2px;
+.road-scenario-pill.is-congested {
+  background: #fef2f2;
+  border-color: #fecaca;
+  color: #b91c1c;
 }
+.road-scenario-pill.is-congested .road-scenario-dot { background: #ef4444; }
 
-/* 右侧操作按钮组容器 */
-.nav-actions {
+/* ==================== 右区：单色图标 + 配色切换 + 白底细框主按钮 ==================== */
+.nav-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-shrink: 0;
 }
 
-/* 右侧按钮通用样式（分析设置 / 导出分析 / 重置 / 刷新） */
-.nav-action-btn {
+.felt-icon-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 31px;
-  padding: 0 11px;
-  border: 1px solid rgba(15, 23, 42, 0.1);
-  border-radius: var(--radius-tag, 6px);
-  background: rgba(255, 255, 255, 0.56);
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--text-secondary, #4b5565);
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-primary, #18181b);
   cursor: pointer;
-  white-space: nowrap;
-  transition:
-    background-color 0.15s var(--ease-out, ease),
-    border-color 0.15s var(--ease-out, ease),
-    color 0.15s var(--ease-out, ease);
+  transition: background-color 0.14s ease, color 0.14s ease;
 }
 
-.nav-action-btn:hover {
-  background: rgba(255, 255, 255, 0.86);
-  border-color: rgba(15, 23, 42, 0.2);
-  color: var(--text-primary, #111827);
+.felt-icon-btn:hover {
+  background: rgba(24, 24, 27, 0.06);
 }
 
-.nav-action-btn:disabled {
-  cursor: wait;
-  opacity: 0.72;
+.felt-icon-btn.is-active {
+  background: var(--accent-soft, #e8effc);
+  color: var(--accent, #2563eb);
 }
 
-.nav-action-btn.is-active {
-  background: var(--accent-soft, rgba(15, 118, 110, 0.08));
-  border-color: var(--accent, #0f766e);
-  color: var(--accent, #0f766e);
+.felt-icon-btn.is-theme-toggle.is-dark-active {
+  background: rgba(217, 27, 107, 0.16);
+  color: #f472b6;
 }
 
-/* 服务监控最右侧数据口径标签：改为安静的 6px 细框元信息读数 */
-.data-scope-pill {
+.felt-text-btn {
   display: inline-flex;
   align-items: center;
+  gap: 4px;
   height: 28px;
   padding: 0 8px;
-  border: 1px solid var(--felt-border-subtle, rgba(15, 23, 42, 0.08));
-  border-radius: var(--radius-tag, 6px);
-  background: rgba(255, 255, 255, 0.48);
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--text-muted, #6b7487);
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary, #18181b);
+  cursor: pointer;
   white-space: nowrap;
-  cursor: help;
+  transition: background-color 0.14s ease;
+}
+
+.felt-text-btn:hover:not(:disabled) {
+  background: rgba(24, 24, 27, 0.06);
+}
+
+.felt-done-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 11px;
+  border: 1px solid var(--border-strong, rgba(24, 24, 27, 0.14));
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.78);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary, #18181b);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.felt-done-btn:hover:not(:disabled) {
+  background: #ffffff;
+  border-color: rgba(24, 24, 27, 0.24);
+}
+
+.felt-done-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.felt-outline-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--border-hairline, rgba(24, 24, 27, 0.1));
+  border-radius: 7px;
+  background: rgba(24, 24, 27, 0.04);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary, #52525b);
+  white-space: nowrap;
 }
 
 .btn-icon {
@@ -953,123 +1283,12 @@ function getTimeNodeLabel(option) {
 }
 
 .refresh-icon.is-spinning {
-  animation: spin-refresh 0.45s linear infinite;
+  animation: nav-spin 0.45s linear infinite;
 }
 
-@keyframes spin-refresh {
-  from {
-    transform: rotate(0deg);
-  }
+@keyframes nav-spin {
   to {
     transform: rotate(360deg);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .refresh-icon.is-spinning {
-    animation: none;
-  }
-}
-
-/* 较宽桌面断点（1121~1480px，覆盖 1280×800 与 1440×900） */
-@media (max-width: 1480px) {
-  .top-navbar {
-    gap: 12px;
-  }
-
-  .nav-left {
-    gap: 12px;
-  }
-
-  .nav-tabs {
-    gap: 2px;
-  }
-
-  .nav-filters {
-    gap: 8px;
-  }
-
-  .day-capsule {
-    width: 104px;
-  }
-
-  .day-capsule-half {
-    padding: 0 6px;
-  }
-
-  .time-slider-control.is-monitoring {
-    width: 236px;
-  }
-
-  .road-scenario-pill {
-    padding: 0 8px;
-    font-size: 11.5px;
-  }
-}
-
-/* 桌面窗口缩窄（920~1120px）时紧凑收敛间距 */
-@media (max-width: 1120px) {
-  .top-navbar {
-    gap: 8px;
-    padding: 0 16px;
-  }
-
-  .nav-left {
-    gap: 8px;
-  }
-
-  .brand-name {
-    font-size: 15px;
-  }
-
-  .nav-tab {
-    padding: 0 8px;
-    font-size: 12.5px;
-  }
-
-  .nav-filters {
-    gap: 6px;
-  }
-
-  .day-capsule {
-    width: 96px;
-  }
-
-  .day-capsule-half {
-    padding: 0 4px;
-    font-size: 11px;
-  }
-
-  .time-slider-control {
-    width: 184px;
-  }
-
-  .time-slider-control.is-monitoring {
-    width: 212px;
-  }
-
-  .time-node-btn {
-    font-size: 10.5px;
-    gap: 2px;
-  }
-
-  .road-scenario-pill {
-    padding: 0 6px;
-    font-size: 11px;
-  }
-
-  .nav-actions {
-    gap: 6px;
-  }
-
-  .nav-action-btn {
-    padding: 0 8px;
-    font-size: 12px;
-  }
-
-  .data-scope-pill {
-    padding: 0 6px;
-    font-size: 11px;
   }
 }
 </style>

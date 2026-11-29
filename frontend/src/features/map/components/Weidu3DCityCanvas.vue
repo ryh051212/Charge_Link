@@ -67,10 +67,15 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  darkMode: {
+    type: Boolean,
+    default: false,
+  },
 })
 
 const emit = defineEmits([
   'bearing-change',
+  'zoom-change',
   'select-station',
   'select-grid-at',
   'pick-site-point',
@@ -808,7 +813,15 @@ function ensureMapInitialized(startCamera = null) {
     emit('bearing-change', map.getBearing())
   })
 
+  map.on('zoom', () => {
+    if (!map) return
+    emit('zoom-change', map.getZoom())
+  })
+
   map.on('moveend', () => {
+    if (map) {
+      emit('zoom-change', map.getZoom())
+    }
     syncFloatingStationMarkers()
   })
 
@@ -819,6 +832,8 @@ function ensureMapInitialized(startCamera = null) {
   map.on('load', () => {
     ready.value = true
     loading.value = false
+    emit('zoom-change', map.getZoom())
+    apply3DThemePalette()
     syncDynamicSources()
 
     if (pendingCameraTarget) {
@@ -1014,6 +1029,7 @@ watch(
     if (isActive) {
       if (initialized && ready.value) {
         map?.resize?.()
+        apply3DThemePalette()
         startPulseLoop()
         syncFloatingStationMarkers()
       }
@@ -1022,6 +1038,133 @@ watch(
       clearFloatingStationMarkers()
       hoveredStation.value = null
     }
+  },
+)
+
+// 动态切换 3D 城市场景的浅灰建筑白模 ⇄ Atlas 纯炭灰暗黑城市（保持红偏紫充电站与薄荷绿需求热力高对比凸显）
+function apply3DThemePalette() {
+  if (!map || !ready.value) return
+  const dark = Boolean(props.darkMode)
+  if (map.getLayer('bg')) {
+    map.setPaintProperty('bg', 'background-color', dark ? '#0c0c0e' : '#f1f4f8')
+  }
+  if (map.getLayer('landuse-fill')) {
+    map.setPaintProperty('landuse-fill', 'fill-color', dark
+      ? [
+          'match', ['get', 'kind'],
+          'park', '#13221c',
+          'forest', '#111f19',
+          'green', '#13221c',
+          'school', '#161619',
+          'commercial', '#1a191d',
+          '#141417',
+        ]
+      : [
+          'match', ['get', 'kind'],
+          'park', '#dff0e2',
+          'forest', '#d2e8d7',
+          'green', '#dff0e2',
+          'school', '#eaedf6',
+          'commercial', '#f3efee',
+          '#ebeff5',
+        ])
+  }
+  if (map.getLayer('water-fill')) {
+    map.setPaintProperty('water-fill', 'fill-color', dark ? '#111e24' : '#b5dff5')
+  }
+  if (map.getLayer('water-line')) {
+    map.setPaintProperty('water-line', 'line-color', dark ? '#1f4b57' : '#6ab8e6')
+  }
+  if (map.getLayer('demand-hex-fill')) {
+    map.setPaintProperty('demand-hex-fill', 'fill-color', dark
+      ? [
+          'case',
+          ['==', ['get', 'demandIndex'], null], 'rgba(39, 39, 42, 0.2)',
+          ['interpolate', ['linear'], ['coalesce', ['get', 'demandIndex'], 0],
+            0, '#102e26',
+            30, '#0f5641',
+            55, '#0e8a62',
+            78, '#10b981',
+            100, '#10e8a0',
+          ],
+        ]
+      : [
+          'case',
+          ['==', ['get', 'demandIndex'], null], 'rgba(148, 163, 184, 0.14)',
+          ['interpolate', ['linear'], ['coalesce', ['get', 'demandIndex'], 0],
+            0, '#a7f3d0',
+            30, '#6ee7b7',
+            55, '#fde047',
+            78, '#fb923c',
+            100, '#f97316',
+          ],
+        ])
+  }
+  if (map.getLayer('roads-casing')) {
+    map.setPaintProperty('roads-casing', 'line-color', dark ? '#0a0a0c' : '#cbd5e1')
+  }
+  if (map.getLayer('roads-main')) {
+    map.setPaintProperty('roads-main', 'line-color', dark
+      ? ['match', ['get', 'cls'], ['trunk', 'primary', 'secondary'], '#2b2b30', '#1e1e22']
+      : ['match', ['get', 'cls'], ['trunk', 'primary', 'secondary'], '#ffffff', '#f8fafc'])
+  }
+  if (map.getLayer('weidu-mask-fill')) {
+    map.setPaintProperty('weidu-mask-fill', 'fill-color', dark ? '#070709' : '#e2e8f0')
+  }
+  if (map.getLayer('weidu-boundary-line')) {
+    map.setPaintProperty('weidu-boundary-line', 'line-color', dark ? '#71717a' : '#334155')
+  }
+  if (map.getLayer('road-labels')) {
+    map.setPaintProperty('road-labels', 'text-color', dark ? '#a1a1aa' : '#475569')
+    map.setPaintProperty('road-labels', 'text-halo-color', dark ? '#0c0c0e' : '#ffffff')
+  }
+  if (map.getLayer('water-labels')) {
+    map.setPaintProperty('water-labels', 'text-color', dark ? '#10e8a0' : '#0369a1')
+    map.setPaintProperty('water-labels', 'text-halo-color', dark ? '#0c0c0e' : '#f0f9ff')
+  }
+  if (map.getLayer('city-buildings-3d')) {
+    map.setPaintProperty('city-buildings-3d', 'fill-extrusion-color', dark
+      ? [
+          'interpolate', ['linear'], ['coalesce', ['get', 'h'], 10],
+          4, '#1a1a1e',
+          16, '#232328',
+          30, '#2c2c33',
+          56, '#383842',
+        ]
+      : [
+          'interpolate', ['linear'], ['coalesce', ['get', 'h'], 10],
+          4, '#d7dee7',
+          16, '#e2e8f0',
+          30, '#ebeff5',
+          56, '#f4f7fb',
+        ])
+  }
+  if (map.getLayer('hero-landmarks-3d')) {
+    map.setPaintProperty('hero-landmarks-3d', 'fill-extrusion-color', dark
+      ? [
+          'interpolate', ['linear'], ['coalesce', ['get', 'height'], 18],
+          6, '#26262c',
+          24, '#32323a',
+          48, '#40404a',
+        ]
+      : [
+          'interpolate', ['linear'], ['coalesce', ['get', 'height'], 18],
+          6, '#cdd6e2',
+          24, '#dde4ee',
+          48, '#edf2f7',
+        ])
+  }
+  if (map.getLayer('stations-point-dot')) {
+    map.setPaintProperty('stations-point-dot', 'circle-color', dark
+      ? '#d91b6b'
+      : ['coalesce', ['get', 'color'], '#2563eb'])
+  }
+}
+
+watch(
+  () => props.darkMode,
+  () => {
+    apply3DThemePalette()
   },
 )
 
@@ -1067,7 +1210,7 @@ defineExpose({
     <!-- 首次加载 37,071 栋浅灰 3D 城市资产时的轻量状态提示 -->
     <div v-if="props.active && loading" class="city3d-loading-pill" role="status">
       <span class="city3d-spinner" aria-hidden="true"></span>
-      <span>正在切换至魏都区浅灰 3D 实景模型…</span>
+      <span>{{ props.darkMode ? '正在切换至魏都区暗夜 3D 实景模型…' : '正在切换至魏都区浅灰 3D 实景模型…' }}</span>
     </div>
 
     <!-- 顶部居中轻量实时在充车辆态势徽标（不遮挡已有左右浮岛，支持一键近景飞览在充站） -->

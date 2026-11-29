@@ -10,11 +10,11 @@ import {
 // 2. 与左侧 DemandLeftIsland 保持统一的 Atlas × Felt 冷色调色板与雾化玻璃层级，并支持左边缘调宽。
 
 const EDITORIAL_CATEGORY_COLORS = {
-  residential: '#2563eb',
-  work: '#6366f1',
-  commercial: '#0ea5e9',
-  public_service: '#14b8a6',
-  leisure: '#94a3b8',
+  residential: 'var(--chart-c1, #2563eb)',
+  work: 'var(--chart-c2, #6366f1)',
+  commercial: 'var(--chart-c3, #0ea5e9)',
+  public_service: 'var(--chart-c4, #14b8a6)',
+  leisure: 'var(--chart-c5, #94a3b8)',
 }
 
 const props = defineProps({
@@ -422,8 +422,8 @@ const periodLabel = computed(() => (
 <style scoped>
 .grid-drawer {
   position: absolute;
-  top: var(--nav-float-offset, 72px);
-  right: 58px;
+  top: var(--nav-float-offset, 60px);
+  right: 16px;
   height: auto;
   max-height: calc(100% - 226px);
   width: 336px;

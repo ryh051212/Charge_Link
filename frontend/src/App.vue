@@ -94,6 +94,59 @@ const DEFAULT_STATE = {
   timePeriod: 'morning',
 }
 
+// 全局配色主题（light 纯净 Felt 浅色 ⇄ dark 仿国外 Atlas 黑曜石深色系）
+const THEME_STORAGE_KEY = 'chargelink_theme'
+function readInitialTheme() {
+  try {
+    return window.localStorage.getItem(THEME_STORAGE_KEY) === 'dark' ? 'dark' : 'light'
+  } catch {
+    return 'light'
+  }
+}
+const uiTheme = ref(readInitialTheme())
+const isDarkTheme = computed(() => uiTheme.value === 'dark')
+
+watch(
+  uiTheme,
+  (nextTheme) => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.dataset.theme = nextTheme
+    }
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, nextTheme)
+    } catch {
+      // 忽略无痕/受限存储异常
+    }
+  },
+  { immediate: true },
+)
+
+function toggleTheme() {
+  uiTheme.value = uiTheme.value === 'dark' ? 'light' : 'dark'
+}
+
+// 仿 Felt 空间测量工具状态（由顶栏选择，与主地图画布双向同步）
+const activeMeasureTool = ref('')
+const measureCount = ref(0)
+
+function handleSelectMeasureTool(toolId) {
+  activeMeasureTool.value = toolId || ''
+}
+
+function handleClearMeasurements() {
+  demandMapRef.value?.clearMeasurements?.()
+}
+
+function handleMeasureStateChange(payload) {
+  if (!payload) return
+  if (typeof payload.activeTool === 'string') {
+    activeMeasureTool.value = payload.activeTool
+  }
+  if (Number.isFinite(payload.count)) {
+    measureCount.value = payload.count
+  }
+}
+
 // 当前激活的导航模块 key（由 App.vue 统一持有，遵循单向数据流，后续供地图/图表共同读取）
 const activeTab = ref(DEFAULT_STATE.tab)
 // 当前选中的日型（默认工作日）
@@ -1279,8 +1332,10 @@ function resetFilters() {
   serviceActiveHour.value = getTimePeriodHourRange(DEFAULT_STATE.timePeriod).defaultHour
   // 关闭设置按钮的激活态
   settingsOpen.value = false
-  // 同步清空地图选中的网格高亮
+  // 同步清空地图选中的网格高亮与测量标注
   selectedGrid.value = null
+  activeMeasureTool.value = ''
+  demandMapRef.value?.clearMeasurements?.()
 }
 
 // 生命周期钩子：组件首次挂载到页面 DOM 后执行
@@ -1333,6 +1388,10 @@ onBeforeUnmount(() => {
     :data-scope-note="SERVICE_DATA_SCOPE.note"
     :refreshing="serviceRefreshing"
     :site-is-district-all="siteActiveZoneId === DISTRICT_ALL_ZONE_ID"
+    :is3d-mode="serviceMapContext.is3DMode"
+    :dark-theme="isDarkTheme"
+    :active-measure-tool="activeMeasureTool"
+    :measure-count="measureCount"
     @select-tab="selectTab"
     @change-day-type="changeDayType"
     @change-time-period="changeTimePeriod"
@@ -1342,6 +1401,11 @@ onBeforeUnmount(() => {
     @reset-filters="resetFilters"
     @toggle-site-index="handleToggleSiteIndex"
     @export-site-plan="handleExportSitePlan"
+    @toggle-3d="handleToggleService3D"
+    @reset-view="() => demandMapRef?.resetDistrictView?.()"
+    @toggle-theme="toggleTheme"
+    @select-measure-tool="handleSelectMeasureTool"
+    @clear-measurements="handleClearMeasurements"
   />
 
   <!-- 全应用 Atlas 全屏地图画布工作区：需求分析、服务监控与新增选址共享同一个 DemandMapCard 实例零重载，左右悬浮岛与底部时间轴随页签无缝切换 -->
@@ -1358,6 +1422,8 @@ onBeforeUnmount(() => {
         :refresh-trigger="serviceRefreshCount"
         :selected-grid="selectedGrid"
         :site-selection-context="siteMapPayload"
+        :dark-theme="isDarkTheme"
+        :active-measure-tool="activeMeasureTool"
         @select-grid="selectGrid"
         @panel-context-change="handlePanelContextChange"
         @service-map-context="handleServiceMapContext"
@@ -1368,6 +1434,7 @@ onBeforeUnmount(() => {
         @select-site-zone="handleSelectSiteZone"
         @pick-site-point="handlePickSitePoint"
         @scan-blank-spot="handleScanBlankSpot"
+        @measure-state-change="handleMeasureStateChange"
       />
 
       <!-- 服务监控全屏悬浮层：Atlas 左侧悬浮岛 + 按需滑出右侧单站抽屉 + 底部可展开 24h 时间轴 -->
