@@ -7,6 +7,12 @@ fastapi==0.141.1
 # [standard] 附带 watchfiles，--reload 热重载更高效
 uvicorn[standard]==0.54.0
 
+# ---- 数据库与本机配置（B6 PostgreSQL） ----
+# PostgreSQL 官方常用驱动（Windows 预编译 wheel，免本地 C 编译）
+psycopg2-binary==2.9.13
+# 读取 backend/.env.local 中的本机数据库账号密码，避免把敏感配置写进代码或提交到 Git
+python-dotenv==1.2.3
+
 # ---- 测试 ----
 pytest==8.4.2
 # FastAPI 的 TestClient 依赖 httpx 在进程内模拟 HTTP 请求

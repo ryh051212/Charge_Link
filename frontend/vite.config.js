@@ -176,6 +176,7 @@ const FASTAPI_PROXY_ROUTES = {
   '/api/service-voronoi': FASTAPI_ORIGIN,
   '/api/coverage': FASTAPI_ORIGIN,
   '/api/siting': FASTAPI_ORIGIN,
+  '/api/plans': FASTAPI_ORIGIN,
   '/api/site-selection': {
     target: FASTAPI_ORIGIN,
     bypass(req) {

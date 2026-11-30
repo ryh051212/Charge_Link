@@ -46,6 +46,7 @@ import SiteCandidateDrawer from './features/sites/components/SiteCandidateDrawer
 import SiteBottomDock from './features/sites/components/SiteBottomDock.vue'
 import SiteStationConfigModal from './features/sites/components/SiteStationConfigModal.vue'
 import SiteLocal3DModal from './features/sites/components/SiteLocal3DModal.vue'
+import SitePlansModal from './features/sites/components/SitePlansModal.vue'
 // 导入服务监控顶栏情景参数模型（固定 10 分钟车程基线、分时路网情景、数据口径常量）
 import {
   DEFAULT_TRAVEL_TIME_MIN,
@@ -199,6 +200,7 @@ const siteActivePlanKey = ref('')
 const siteSelectedCandidateId = ref('')
 const siteDrawerOpen = ref(false)
 const site3dPreviewOpen = ref(false)
+const sitePlansModalOpen = ref(false)
 const siteDrawerRef = ref(null)
 const sitePickMode = ref(false)
 const siteSearchRadiusM = ref(1000)
@@ -415,6 +417,24 @@ const siteActivePlanSpatialImpact = computed(() => {
     selectedCandidateIds: plan?.selectedIds || [],
     travelLimitMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
   })
+})
+
+// 方案库弹窗草稿：把当前地图情景、预算、已选候选点与覆盖率（0..1）打包透传给 SitePlansModal
+const siteCurrentPlanDraft = computed(() => {
+  const rawPct = siteActivePlanSpatialImpact.value?.afterCoveragePct
+  const coverageRate = Number.isFinite(rawPct)
+    ? Math.max(0, Math.min(1, Number((rawPct / 100).toFixed(4))))
+    : null
+  return {
+    scenario: `${dayType.value}_${timePeriod.value}`,
+    scenarioLabel: siteScenarioTag.value,
+    thresholdMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
+    maxStations: siteMaxStations.value,
+    selectedCandidateIds: Array.isArray(siteActivePlan.value?.selectedIds)
+      ? siteActivePlan.value.selectedIds
+      : [],
+    coverageRate,
+  }
 })
 
 // 底部看板专用：聚焦「建设所在六边形及周边可影响局域」（不按全区稀释），量化真实局部减压幅度与 8 方位主减压方向
@@ -1400,6 +1420,7 @@ onBeforeUnmount(() => {
     @export-analysis="exportAnalysis"
     @reset-filters="resetFilters"
     @toggle-site-index="handleToggleSiteIndex"
+    @open-site-plans="sitePlansModalOpen = true"
     @export-site-plan="handleExportSitePlan"
     @toggle-3d="handleToggleService3D"
     @reset-view="() => demandMapRef?.resetDistrictView?.()"
@@ -1592,6 +1613,12 @@ onBeforeUnmount(() => {
           :radius-m="siteSearchRadiusM"
           @close="site3dPreviewOpen = false"
           @select-station-tier="handleSelectStationTier"
+        />
+
+        <SitePlansModal
+          :open="sitePlansModalOpen"
+          :current-draft="siteCurrentPlanDraft"
+          @close="sitePlansModalOpen = false"
         />
       </template>
 

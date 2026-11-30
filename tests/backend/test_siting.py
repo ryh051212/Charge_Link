@@ -1,5 +1,4 @@
 """B5 新增选址贪心测试：验证手算样例、并集去重、确定性并列、提前停止与 HTTP 422 校验。"""
-import pytest
 from fastapi.testclient import TestClient
 
 from backend.main import app
@@ -13,11 +12,12 @@ client = TestClient(app)
 
 
 def test_hand_calculated_3_grids_2_candidates_stops_early_when_no_gain():
-    # 手算教学样例（3 网格 2 候选，10 分钟阈值，预算 2 站）：
-    # G1(50, 基线15分未覆盖)、G2(30, 基线12分未覆盖)、G3(20, 基线8分已覆盖)
-    # C1 可覆盖 G1/G2/G3 -> 新增 G1+G2 = 80（G3 已覆盖不重复算）
-    # C2 可覆盖 G2/G3    -> 新增 G2 = 30
-    # 第 1 轮选 C1 后全区已 100% 覆盖；第 2 轮 C2 增益掉为 0 -> 提前停止，只建 1 站
+    """手算 3 格 2 候选样例：验证既有站覆盖不重复记功，且无正增益时提前停止。
+
+    - 基线：G1(50 未覆盖)、G2(30 未覆盖)、G3(20 已被既有站覆盖) -> 基线覆盖率 20/100 = 0.2
+    - 第 1 轮：C1 新增 G1+G2=80（G3 不重复算），C2 新增 G2=30 -> 选 C1，覆盖率达 1.0
+    - 第 2 轮：C2 剩余边际增益为 0 -> 即使预算有 2 站也触发 no_positive_gain 提前停止，只建 1 站
+    """
     grids = [
         SitingGridInput(grid_id="G1", demand=50, baseline_travel_minutes=15.0),
         SitingGridInput(grid_id="G2", demand=30, baseline_travel_minutes=12.0),
@@ -43,9 +43,11 @@ def test_hand_calculated_3_grids_2_candidates_stops_early_when_no_gain():
 
 
 def test_second_round_marginal_gain_deduplicates_overlap():
-    # G1(50)、G2(30)、G3(40) 均未被既有站覆盖（总需求 120）
-    # 第 1 轮：C1 覆盖 G1+G2=80，C2 覆盖 G2+G3=70 -> 选 C1
-    # 第 2 轮：G2 已被 C1 覆盖，所以 C2 的边际增益从 70 降为 40（只剩 G3），绝不把 G2 重复算两次
+    """多轮并集去重测试：确认第 2 轮会自动扣掉第 1 轮已覆盖的重叠网格 G2。
+
+    - 第 1 轮：C1 覆盖 G1+G2=80，C2 覆盖 G2+G3=70 -> 选 C1
+    - 第 2 轮：G2 已被 C1 吃掉，C2 的边际增益必须从 70 降到 40（仅剩 G3），总新增需求为 120 而非 150
+    """
     grids = [
         SitingGridInput(grid_id="G1", demand=50, baseline_travel_minutes=None),
         SitingGridInput(grid_id="G2", demand=30, baseline_travel_minutes=18.0),
@@ -67,7 +69,8 @@ def test_second_round_marginal_gain_deduplicates_overlap():
 
 
 def test_deterministic_tie_breaking_by_grid_count_then_id():
-    # 边际增益同为 40：C_more 覆盖 2 格(G1+G2)，C_one 覆盖 1 格(G3) -> 优先选 C_more
+    """确定性并列测试：防止同分时依赖输入顺序或随机结果，确保任意次复算一致。"""
+    # 场景 1：边际增益同为 40，B_more 覆盖 2 格(G1+G2)，A_one 覆盖 1 格(G3) -> 新增格数多者胜出
     grids = [
         SitingGridInput(grid_id="G1", demand=20, baseline_travel_minutes=None),
         SitingGridInput(grid_id="G2", demand=20, baseline_travel_minutes=None),
@@ -80,7 +83,7 @@ def test_deterministic_tie_breaking_by_grid_count_then_id():
     res1 = solve_greedy_max_coverage(grids, candidates, max_stations=1, threshold_minutes=10.0)
     assert res1["selected_candidate_ids"] == ["B_more"]
 
-    # 增益和新增格数都完全相同时：按 candidate_id 字典序升序选 A
+    # 场景 2：增益与新增格数均完全相同（各 30 需求、1 格）-> 按 candidate_id 字典序升序选 A
     same_grids = [
         SitingGridInput(grid_id="G1", demand=30, baseline_travel_minutes=None),
         SitingGridInput(grid_id="G2", demand=30, baseline_travel_minutes=None),
@@ -94,6 +97,7 @@ def test_deterministic_tie_breaking_by_grid_count_then_id():
 
 
 def test_post_greedy_siting_api_returns_200():
+    """接口冒烟：验证 POST /api/siting/greedy 正常返回 200 与约定的近似方法标记。"""
     body = {
         "threshold_minutes": 10,
         "max_stations": 2,
@@ -120,6 +124,7 @@ def test_post_greedy_siting_api_returns_200():
 
 
 def test_greedy_siting_api_rejects_get_and_invalid_payload():
+    """边界与校验测试：GET 应返 405，预算越界、负阈值与字典内负耗时均应被 Pydantic 拦下返 422。"""
     assert client.get("/api/siting/greedy").status_code == 405
 
     invalid_cases = [

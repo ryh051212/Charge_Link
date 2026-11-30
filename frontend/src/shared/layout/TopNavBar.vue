@@ -88,6 +88,7 @@ const emit = defineEmits([
   'reset-filters',
   'refresh-service',
   'toggle-site-index',
+  'open-site-plans',
   'export-site-plan',
   'toggle-3d',
   'reset-view',
@@ -599,6 +600,20 @@ onBeforeUnmount(() => {
           <div class="felt-hover-tip" role="tooltip">
             <strong>重置选址视图</strong>
             <span>恢复全区供需缺口总览并收起当前候选点抽屉</span>
+          </div>
+        </div>
+
+        <div class="felt-tip-host is-right">
+          <button
+            type="button"
+            class="felt-text-btn"
+            @click="emit('open-site-plans')"
+          >
+            方案库
+          </button>
+          <div class="felt-hover-tip" role="tooltip">
+            <strong>PostgreSQL 选址方案库</strong>
+            <span>保存当前方案到数据库，支持按情景检索、修改备注与删除</span>
           </div>
         </div>
 

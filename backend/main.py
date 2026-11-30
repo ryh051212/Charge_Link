@@ -1,6 +1,10 @@
-"""ChargeLink 学习版 FastAPI 后端入口。
+"""ChargeLink 学习版 FastAPI 后端入口（接口层）。
 
-已接入接口（B1–B5）：
+职责划分：
+- 本文件只负责“收发 HTTP 请求、用 Pydantic 校验入参、按契约返回状态码与 JSON/GeoJSON”；
+- 文件路径白名单放在 backend/paths.py，业务算法放在 backend/coverage.py 与 backend/siting.py。
+
+已接入接口（B1–B6）：
 - GET  /api/health                       服务存活检查（B1）
 - GET  /api/boundary                     魏都区研究边界 GeoJSON（B2）
 - GET  /api/pois                         五类高德 POI 点位 GeoJSON（B3）
@@ -12,38 +16,59 @@
 - GET  /api/site-selection?scenario=     L01 10 分钟新增选址情景 JSON（B3）
 - POST /api/coverage                     按车程阈值计算需求覆盖率与缺口（B4）
 - POST /api/siting/greedy                最大覆盖贪心逐轮选址与前后对比（B5）
+- POST/GET/PATCH/DELETE /api/plans       PostgreSQL 选址方案持久化完整 CRUD 与分页筛选（B6–B7）
+- GET  /api/stations/nearby              PostGIS 空间半径查询附近充电站（B8）
 
 3D 城市场景与实时选址评估接口暂时保留在 frontend/vite.config.js 中间件，后续按专题推进。
-启动（仓库根目录）：npm run dev:backend
+启动方式（仓库根目录）：npm run dev:backend，打开 http://127.0.0.1:8000/docs 可在线调试。
 """
-from fastapi import FastAPI
+from fastapi import FastAPI, Query
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator
 
 from backend.coverage import GridCoverageInput, calculate_demand_coverage
+from backend.db import DatabaseUnavailableError, get_db_connection
 from backend.paths import (
     ASSET_FILES,
     resolve_asset_file,
     resolve_scenario_asset_key,
 )
+from backend.plans import create_plan, delete_plan, get_plan, list_plans, update_plan
 from backend.siting import (
     SitingCandidateInput,
     SitingGridInput,
     solve_greedy_max_coverage,
 )
+from backend.spatial import find_nearby_stations
 
+# 统一响应头 Content-Type 常量，避免在多个路由里重复手写或拼错
 GEOJSON_MEDIA_TYPE = "application/geo+json; charset=utf-8"
 JSON_MEDIA_TYPE = "application/json; charset=utf-8"
 
+# 创建 FastAPI 应用实例；uvicorn 启动时加载的就是这个 app 对象（backend.main:app）
 app = FastAPI(title="ChargeLink Backend", version="0.1.0")
 
 
-def serve_controlled_asset(asset_key: str, media_type: str) -> Response:
-    """统一读取白名单资产文件并返回 HTTP 响应。
+@app.exception_handler(DatabaseUnavailableError)
+def handle_database_unavailable(_request, exc: DatabaseUnavailableError) -> JSONResponse:
+    """统一异常处理：数据库未配置或无法连接时返回 HTTP 503，避免暴露 500 堆栈给前端。"""
+    return JSONResponse(status_code=503, content={"error": str(exc)})
 
-    错误响应统一返回 {"error": "..."}，与前端 mapData.js 的错误解析契约保持一致。
+
+# =====================================================================
+# 一、公共只读资产读取辅助函数（供 8 个只读数据接口复用）
+# =====================================================================
+
+def serve_controlled_asset(asset_key: str, media_type: str) -> Response:
+    """按白名单键名读取受控文件并返回 HTTP 响应。
+
+    设计细节：
+    - 报错时显式返回 JSONResponse(..., content={"error": "..."}) 而非默认 HTTPException，
+      因为前端 mapData.js 约定从 payload.error 读取中文错误提示，这样前端无需改动一行代码。
+    - 成功时直接透传文件 UTF-8 原文，省去“先反序列化再重新序列化”的开销并保留原始坐标精度。
     """
     file_path = resolve_asset_file(asset_key)
+    # 提前返回分支 1：白名单未命中或硬盘文件缺失 -> 返回 404
     if file_path is None or not file_path.is_file():
         missing_name = ASSET_FILES.get(asset_key, asset_key)
         return JSONResponse(
@@ -51,6 +76,7 @@ def serve_controlled_asset(asset_key: str, media_type: str) -> Response:
             content={"error": f"未找到受控资产文件：{missing_name}"},
         )
 
+    # 提前返回分支 2：文件存在但读盘失败（如权限不足、IO 错误）-> 捕获异常返回 500
     try:
         content = file_path.read_text(encoding="utf-8")
     except OSError as exc:
@@ -59,12 +85,17 @@ def serve_controlled_asset(asset_key: str, media_type: str) -> Response:
             content={"error": f"读取受控资产失败：{exc}"},
         )
 
+    # 正常分支：返回 200 及对应的 GeoJSON / JSON 媒体类型
     return Response(content=content, status_code=200, media_type=media_type)
 
 
+# =====================================================================
+# 二、基础存活检查与只读数据接口（GET）
+# =====================================================================
+
 @app.get("/api/health")
 def read_health() -> dict[str, str]:
-    """返回服务存活状态；不读取任何数据文件，因此能单独判断后端进程是否在线。"""
+    """返回服务存活状态；不读取任何外部文件，用来单独判断后端进程是否在线。"""
     return {"status": "ok", "service": "chargelink-backend"}
 
 
@@ -88,7 +119,7 @@ def read_stations() -> Response:
 
 @app.get("/api/stations-dedup")
 def read_stations_dedup() -> Response:
-    """读取 S08 物理去重后的充电站 GeoJSON。"""
+    """读取 S08 物理去重与楼内地库识别后的实体充电站 GeoJSON。"""
     return serve_controlled_asset("stationsDedup", GEOJSON_MEDIA_TYPE)
 
 
@@ -106,35 +137,45 @@ def read_station_service_annotations() -> Response:
 
 @app.get("/api/service-voronoi")
 def read_service_voronoi(scenario: str = "weekday_morning") -> Response:
-    """按日型×时段情景读取 S07 10 分钟路网泰森分区 JSON；非法情景安全回退到 weekday_morning。"""
+    """按查询参数 ?scenario=... 读取 S07 10 分钟路网泰森分区 JSON。
+
+    不传或传入非法情景名时，通过白名单安全回退到 weekday_morning。
+    """
     asset_key = resolve_scenario_asset_key("serviceVoronoi", scenario, "weekday_morning")
     return serve_controlled_asset(asset_key, JSON_MEDIA_TYPE)
 
 
 @app.get("/api/site-selection")
 def read_site_selection(scenario: str = "weekday_night") -> Response:
-    """按日型×时段情景读取 L01 10 分钟新增选址情景 JSON；非法情景安全回退到 weekday_night。"""
+    """按查询参数 ?scenario=... 读取 L01 10 分钟新增选址情景 JSON。
+
+    不传或传入非法情景名时，通过白名单安全回退到 weekday_night。
+    """
     asset_key = resolve_scenario_asset_key("siteSelection", scenario, "weekday_night")
     return serve_controlled_asset(asset_key, JSON_MEDIA_TYPE)
 
+
+# =====================================================================
+# 三、需求覆盖率计算接口（POST /api/coverage）
+# =====================================================================
 
 class GridCoverageItem(BaseModel):
     """POST /api/coverage 请求体中的单个网格项。"""
 
     grid_id: str = Field(min_length=1, description="网格编号，如 G1、H150")
-    demand: float | None = Field(default=None, ge=0, description="需求指数；缺失传 null，非负")
+    demand: float | None = Field(default=None, ge=0, description="需求指数；缺失传 null，不能为负")
     travel_minutes: float | None = Field(default=None, ge=0, description="到最近站耗时（分钟）；不可达传 null")
 
 
 class CoverageRequest(BaseModel):
-    """POST /api/coverage 请求体模型：由 Pydantic 自动校验字段类型与取值范围。"""
+    """POST /api/coverage 请求体模型：进入路由前由 Pydantic 自动做类型与范围校验，不合规返 422。"""
 
     threshold_minutes: float = Field(default=10.0, gt=0, description="覆盖判定车程阈值（分钟），默认 10")
     grids: list[GridCoverageItem] = Field(description="待统计覆盖率的网格列表")
 
 
 class CoverageResponse(BaseModel):
-    """POST /api/coverage 响应体模型：固定输出字段结构，便于前后端与文档对齐。"""
+    """POST /api/coverage 响应体模型：固定输出结构并自动生成 /docs 接口文档。"""
 
     threshold_minutes: float
     total_valid_demand: float
@@ -149,7 +190,10 @@ class CoverageResponse(BaseModel):
 
 @app.post("/api/coverage", response_model=CoverageResponse)
 def compute_coverage(payload: CoverageRequest) -> CoverageResponse:
-    """按给定阈值统计有效需求覆盖率与未覆盖缺口（路由只管收发 HTTP，计算在 backend/coverage.py）。"""
+    """按给定阈值统计有效需求覆盖率与未覆盖缺口。
+
+    路由本身不写计算公式：只把 Pydantic 请求对象转换成纯数据列表，交给 backend/coverage.py 计算。
+    """
     grid_inputs = [
         GridCoverageInput(
             grid_id=item.grid_id,
@@ -165,11 +209,15 @@ def compute_coverage(payload: CoverageRequest) -> CoverageResponse:
     return CoverageResponse(**result)
 
 
+# =====================================================================
+# 四、新增选址最大覆盖贪心接口（POST /api/siting/greedy）
+# =====================================================================
+
 class SitingGridItem(BaseModel):
     """POST /api/siting/greedy 请求体中的单个网格基线项。"""
 
     grid_id: str = Field(min_length=1, description="网格编号，如 G1、H150")
-    demand: float | None = Field(default=None, ge=0, description="需求指数；缺失传 null，非负")
+    demand: float | None = Field(default=None, ge=0, description="需求指数；缺失传 null，不能为负")
     baseline_travel_minutes: float | None = Field(
         default=None, ge=0, description="既有充电站到该网格的最短耗时（分钟）；不可达传 null"
     )
@@ -189,6 +237,7 @@ class SitingCandidateItem(BaseModel):
     def validate_non_negative_minutes(
         cls, value: dict[str, float | None]
     ) -> dict[str, float | None]:
+        """自定义字段校验：普通 Field(ge=0) 管不到字典内部的值，这里手动拦截负数耗时并返回 422。"""
         for grid_id, minutes in value.items():
             if minutes is not None and minutes < 0:
                 raise ValueError(f"到网格 {grid_id} 的耗时不能为负数")
@@ -205,7 +254,7 @@ class GreedySitingRequest(BaseModel):
 
 
 class CandidateRoundScore(BaseModel):
-    """单轮中每个剩余候选点的边际贡献明细。"""
+    """单轮中单个剩余候选点的边际贡献明细。"""
 
     candidate_id: str
     marginal_gain: float
@@ -213,7 +262,7 @@ class CandidateRoundScore(BaseModel):
 
 
 class GreedyRoundDetail(BaseModel):
-    """贪心算法单轮选点结果。"""
+    """贪心算法单轮选点结果，用来解释每轮“为什么选它、选完后还剩多少缺口”。"""
 
     round: int
     selected_candidate_id: str
@@ -226,7 +275,7 @@ class GreedyRoundDetail(BaseModel):
 
 
 class GreedySitingResponse(BaseModel):
-    """POST /api/siting/greedy 响应体模型：含前后对比、逐轮贡献与停止原因。"""
+    """POST /api/siting/greedy 响应体模型：含建站前后同口径对比、逐轮明细与停止原因。"""
 
     method: str
     threshold_minutes: float
@@ -247,7 +296,7 @@ class GreedySitingResponse(BaseModel):
 
 @app.post("/api/siting/greedy", response_model=GreedySitingResponse)
 def compute_greedy_siting(payload: GreedySitingRequest) -> GreedySitingResponse:
-    """执行最大覆盖贪心近似选址，输出逐轮边际贡献与前后覆盖对比。"""
+    """执行最大覆盖贪心近似选址，计算过程委托给纯算法模块 backend/siting.py。"""
     grid_inputs = [
         SitingGridInput(
             grid_id=item.grid_id,
@@ -270,3 +319,209 @@ def compute_greedy_siting(payload: GreedySitingRequest) -> GreedySitingResponse:
         threshold_minutes=payload.threshold_minutes,
     )
     return GreedySitingResponse(**result)
+
+
+# =====================================================================
+# 五、选址方案持久化接口（B6：PostgreSQL 增删改查 CRUD）
+# =====================================================================
+
+class PlanCreateRequest(BaseModel):
+    """POST /api/plans 请求体：校验要存入 PostgreSQL 的选址方案信息。"""
+
+    name: str = Field(min_length=1, max_length=100, description="方案名称，如：工作日夜间3站补盲方案")
+    scenario: str = Field(default="weekday_night", min_length=1, max_length=50, description="所属情景键")
+    threshold_minutes: float = Field(default=10.0, gt=0, description="车程阈值（分钟），默认 10")
+    max_stations: int = Field(default=5, ge=1, le=20, description="预算最多新增站数（1..20）")
+    selected_candidate_ids: list[str] = Field(default_factory=list, description="选中的候选点编号列表")
+    coverage_rate: float | None = Field(default=None, ge=0, le=1, description="最终需求覆盖率（0..1）；未计算传 null")
+    note: str = Field(default="", max_length=500, description="人工备注")
+
+
+class PlanResponse(BaseModel):
+    """单条选址方案的返回结构（含数据库自动生成的 id 与创建时间）。"""
+
+    id: int
+    name: str
+    scenario: str
+    threshold_minutes: float
+    max_stations: int
+    selected_candidate_ids: list[str]
+    coverage_rate: float | None
+    note: str
+    created_at: str
+
+
+class PlanListResponse(BaseModel):
+    """方案列表返回结构：含当前页数据、满足筛选条件的真实总数与分页参数。"""
+
+    items: list[PlanResponse]
+    total: int
+    limit: int
+    offset: int
+
+
+class PlanUpdateRequest(BaseModel):
+    """PATCH /api/plans/{plan_id} 局部更新请求体：所有字段均可选，只更新实际传入的字段。"""
+
+    name: str | None = Field(default=None, min_length=1, max_length=100, description="新方案名称")
+    scenario: str | None = Field(default=None, min_length=1, max_length=50, description="新情景键")
+    threshold_minutes: float | None = Field(default=None, gt=0, description="新车程阈值（分钟）")
+    max_stations: int | None = Field(default=None, ge=1, le=20, description="新预算站数（1..20）")
+    selected_candidate_ids: list[str] | None = Field(default=None, description="新选中的候选点列表")
+    coverage_rate: float | None = Field(default=None, ge=0, le=1, description="新覆盖率（0..1）；传 null 可清空")
+    note: str | None = Field(default=None, max_length=500, description="新备注")
+
+
+class PlanDeleteResponse(BaseModel):
+    """删除方案成功时的返回结构。"""
+
+    deleted: bool
+    id: int
+
+
+@app.post("/api/plans", response_model=PlanResponse, status_code=201)
+def create_siting_plan(payload: PlanCreateRequest) -> PlanResponse:
+    """保存一条新的选址方案到 PostgreSQL，创建成功返回 HTTP 201 Created。"""
+    with get_db_connection() as conn:
+        saved = create_plan(
+            conn,
+            name=payload.name.strip(),
+            scenario=payload.scenario.strip(),
+            threshold_minutes=payload.threshold_minutes,
+            max_stations=payload.max_stations,
+            selected_candidate_ids=payload.selected_candidate_ids,
+            coverage_rate=payload.coverage_rate,
+            note=payload.note.strip(),
+        )
+    return PlanResponse(**saved)
+
+
+@app.get("/api/plans", response_model=PlanListResponse)
+def read_siting_plans(
+    scenario: str | None = Query(default=None, description="按情景精确筛选，如 weekday_night"),
+    keyword: str | None = Query(default=None, description="按方案名称或备注模糊搜索"),
+    limit: int = Query(default=20, ge=1, le=100, description="每页最多返回条数（1..100）"),
+    offset: int = Query(default=0, ge=0, description="跳过前面多少条记录，用于分页"),
+) -> PlanListResponse:
+    """按情景与关键词分页查询已保存的选址方案（按创建时间倒序）。"""
+    with get_db_connection() as conn:
+        items, total = list_plans(
+            conn,
+            scenario=scenario,
+            keyword=keyword,
+            limit=limit,
+            offset=offset,
+        )
+    return PlanListResponse(
+        items=[PlanResponse(**item) for item in items],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.get("/api/plans/{plan_id}", response_model=PlanResponse)
+def read_siting_plan_detail(plan_id: int) -> Response | PlanResponse:
+    """按路径参数 plan_id 查询单条方案详情；不存在时返回 HTTP 404。"""
+    with get_db_connection() as conn:
+        found = get_plan(conn, plan_id)
+    if found is None:
+        return JSONResponse(status_code=404, content={"error": f"未找到选址方案：{plan_id}"})
+    return PlanResponse(**found)
+
+
+@app.patch("/api/plans/{plan_id}", response_model=PlanResponse)
+def patch_siting_plan(plan_id: int, payload: PlanUpdateRequest) -> Response | PlanResponse:
+    """局部更新单条方案（PATCH）：仅修改请求体中显式传入的字段，未传字段保持原值不变。
+
+    关键技巧：model_dump(exclude_unset=True) 会精确区分“客户端没传这个字段”和“客户端显式传了 null”。
+    """
+    updates = payload.model_dump(exclude_unset=True)
+    # 防止客户端把非空字符串字段（name / scenario / note）显式传成 null 破坏数据库 NOT NULL 约束
+    for non_null_field in ("name", "scenario", "threshold_minutes", "max_stations", "selected_candidate_ids", "note"):
+        if non_null_field in updates and updates[non_null_field] is None:
+            return JSONResponse(
+                status_code=422,
+                content={"error": f"字段 {non_null_field} 不能为空值 null"},
+            )
+    for text_field in ("name", "scenario", "note"):
+        if text_field in updates and isinstance(updates[text_field], str):
+            updates[text_field] = updates[text_field].strip()
+
+    with get_db_connection() as conn:
+        updated = update_plan(conn, plan_id, updates)
+    if updated is None:
+        return JSONResponse(status_code=404, content={"error": f"未找到选址方案：{plan_id}"})
+    return PlanResponse(**updated)
+
+
+@app.delete("/api/plans/{plan_id}", response_model=PlanDeleteResponse)
+def remove_siting_plan(plan_id: int) -> Response | PlanDeleteResponse:
+    """按路径参数 plan_id 删除单条方案；记录不存在时返回 HTTP 404。"""
+    with get_db_connection() as conn:
+        deleted = delete_plan(conn, plan_id)
+    if not deleted:
+        return JSONResponse(status_code=404, content={"error": f"未找到选址方案：{plan_id}"})
+    return PlanDeleteResponse(deleted=True, id=plan_id)
+
+
+# =====================================================================
+# 六、PostGIS 空间查询接口（B8：按球面米距查询附近充电站）
+# =====================================================================
+
+class NearbyStationItem(BaseModel):
+    """附近充电站单条结果（含 PostGIS 算出的球面直线距离，单位：米）。"""
+
+    station_id: str
+    name: str
+    address: str | None
+    charge_type: str | None
+    gun_count: int | None
+    max_gun_power_kw: float | None
+    public_access: bool | None
+    inside_boundary: bool | None
+    lng: float
+    lat: float
+    distance_m: float
+
+
+class NearbyStationsResponse(BaseModel):
+    """GET /api/stations/nearby 响应结构：回显查询中心与半径，便于前端和学习者核对。"""
+
+    query_lng: float
+    query_lat: float
+    radius_m: float
+    public_only: bool
+    total: int
+    items: list[NearbyStationItem]
+
+
+@app.get("/api/stations/nearby", response_model=NearbyStationsResponse)
+def read_nearby_stations(
+    lng: float = Query(ge=-180, le=180, description="查询中心经度（WGS84，例如许昌魏都区约 113.826）"),
+    lat: float = Query(ge=-90, le=90, description="查询中心纬度（WGS84，例如许昌魏都区约 34.028）"),
+    radius_m: float = Query(default=1000.0, ge=50, le=20000, description="搜索半径（米，50..20000），默认 1000"),
+    limit: int = Query(default=20, ge=1, le=100, description="最多返回站点数（1..100），默认 20"),
+    public_only: bool = Query(default=False, description="是否仅返回公开可用的充电站"),
+) -> NearbyStationsResponse:
+    """使用 PostGIS ST_DWithin + ST_Distance 查询某点指定半径内的最近充电站。
+
+    注意：此距离为地球球面直线距离（米），不等同于道路驾车距离或 10 分钟车程。
+    """
+    with get_db_connection() as conn:
+        items = find_nearby_stations(
+            conn,
+            lng=lng,
+            lat=lat,
+            radius_m=radius_m,
+            limit=limit,
+            public_only=public_only,
+        )
+    return NearbyStationsResponse(
+        query_lng=lng,
+        query_lat=lat,
+        radius_m=radius_m,
+        public_only=public_only,
+        total=len(items),
+        items=[NearbyStationItem(**item) for item in items],
+    )
