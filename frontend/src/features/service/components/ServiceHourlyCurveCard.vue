@@ -80,10 +80,10 @@ const {
   resetSize,
 } = useResizableCard({
   cardRef,
-  baseWidth: 780,
-  baseHeight: 238,
+  baseWidth: 680,
+  baseHeight: 218,
   minHeight: 192,
-  maxHeight: 360,
+  maxHeight: 344,
   invertY: true,
 })
 
@@ -565,9 +565,17 @@ onBeforeUnmount(() => {
 
     <header class="curve-header">
       <div class="header-left">
-        <h2 class="curve-title">24 小时服务监控</h2>
+        <h2 class="curve-title">24h 监控</h2>
 
-        <!-- 真正点亮的「单站 / 全区」范围切换 -->
+        <span
+          v-if="analytics.effectiveScope === 'station' && shortStationLabel"
+          class="station-name-chip"
+          :title="props.selectedStation?.name"
+        >
+          {{ shortStationLabel }}
+        </span>
+
+        <!-- 紧凑「单站 / 全区」范围切换（站名独立截断芯片，不再撑爆顶栏） -->
         <div class="seg-group" role="group" aria-label="统计范围">
           <button
             type="button"
@@ -577,7 +585,7 @@ onBeforeUnmount(() => {
             :title="props.selectedStation ? `查看 ${props.selectedStation.name} 单站 24h 曲线` : '在地图或左侧栏选中站点后启用单站视角'"
             @click="scopeMode = 'station'"
           >
-            单站{{ shortStationLabel ? ` · ${shortStationLabel.slice(0, 6)}` : '' }}
+            单站
           </button>
           <button
             type="button"
@@ -588,8 +596,10 @@ onBeforeUnmount(() => {
             全区
           </button>
         </div>
+      </div>
 
-        <!-- 三态指标切换：负荷率 / 排队时长 / 分时电价（带线性图标） -->
+      <div class="header-right">
+        <!-- 三态指标切换：负荷 / 排队 / 电价 -->
         <div class="seg-group" role="tablist" aria-label="24 小时分析指标">
           <button
             type="button"
@@ -597,12 +607,13 @@ onBeforeUnmount(() => {
             class="seg-btn"
             :class="{ 'is-active': metricMode === 'load' }"
             :aria-selected="metricMode === 'load'"
+            title="24 小时负荷率走势"
             @click="metricMode = 'load'"
           >
             <svg class="ctrl-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
               <path d="M2.2 10.6V6.8M5.4 10.6V4.2M8.6 10.6V5.6M11.8 10.6V2.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
             </svg>
-            <span>负荷率</span>
+            <span>负荷</span>
           </button>
           <button
             type="button"
@@ -610,12 +621,13 @@ onBeforeUnmount(() => {
             class="seg-btn"
             :class="{ 'is-active': metricMode === 'queue' }"
             :aria-selected="metricMode === 'queue'"
+            title="24 小时预估排队时长"
             @click="metricMode = 'queue'"
           >
             <svg class="ctrl-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
               <path d="M4.2 2h5.6M4.2 12h5.6M4.8 2v2c0 1.2 2.2 2.2 2.2 3s-2.2 1.8-2.2 3v2M9.2 2v2c0 1.2-2.2 2.2-2.2 3s2.2 1.8 2.2 3v2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
             </svg>
-            <span>排队时长</span>
+            <span>排队</span>
           </button>
           <button
             type="button"
@@ -624,17 +636,16 @@ onBeforeUnmount(() => {
             :class="{ 'is-active': metricMode === 'price' }"
             :aria-selected="metricMode === 'price'"
             :disabled="!analytics.hasPriceData"
+            title="24 小时分时电价"
             @click="metricMode = 'price'"
           >
             <svg class="ctrl-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
               <path d="M4.2 2.5 7 6.3 9.8 2.5M4.2 7.2h5.6M4.2 9.4h5.6M7 6.3v5.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
             </svg>
-            <span>分时电价</span>
+            <span>电价</span>
           </button>
         </div>
-      </div>
 
-      <div class="header-right">
         <button
           v-if="metricMode === 'load'"
           type="button"
@@ -647,34 +658,36 @@ onBeforeUnmount(() => {
             <path d="M2 9.5 5.2 6l2.8 2.4L12 3.8" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
             <path d="M2 11.4 5.5 9.2 9 10.6 12 8.2" stroke="currentColor" stroke-width="1.15" stroke-dasharray="2 2" stroke-linecap="round" />
           </svg>
-          <span>对比{{ analytics.compareDayTypeLabel }}</span>
+          <span>{{ analytics.compareDayTypeLabel }}对比</span>
         </button>
+
+        <span class="header-divider" aria-hidden="true"></span>
 
         <button
           type="button"
-          class="play-btn"
+          class="icon-ctrl-btn play-btn"
           :class="{ 'is-playing': playing }"
+          :title="playing ? '暂停 24 小时轮播' : '播放 24 小时演进'"
+          :aria-label="playing ? '暂停轮播' : '播放演进'"
           @click="togglePlayback"
         >
           <svg v-if="playing" class="ctrl-sym" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-            <path d="M4 2.5v7M8 2.5v7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+            <path d="M4 2.5v7M8 2.5v7" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" />
           </svg>
           <svg v-else class="ctrl-sym" viewBox="0 0 12 12" fill="none" aria-hidden="true">
             <path d="M3.4 2.2 9.5 6l-6.1 3.8V2.2Z" fill="currentColor" />
           </svg>
-          <span>{{ playing ? '暂停' : '播放' }}</span>
         </button>
 
         <button
           type="button"
-          class="collapse-dock-btn"
+          class="icon-ctrl-btn collapse-dock-btn"
           title="收起为底部悬浮时间轴"
           aria-label="收起 24 小时分析面板"
           @click="expanded = false"
         >
-          <span>收起</span>
-          <svg viewBox="0 0 12 12" fill="none" aria-hidden="true">
-            <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+          <svg class="ctrl-sym" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
         </button>
       </div>
@@ -1070,35 +1083,62 @@ onBeforeUnmount(() => {
   height: 11px;
 }
 
-/* ===== 形态 B：展开的 24 小时决策分析面板（严格避让左侧悬浮岛、右侧单站抽屉与右下角图例） ===== */
+/* ===== 形态 B：无白框原地舒展 24 小时决策分析轻雾层（与底部胶囊同轴，自然融入底图） ===== */
 .service-curve-card {
   position: absolute;
-  left: 344px;
-  right: 204px;
+  left: 50%;
   bottom: 14px;
-  height: 238px;
+  transform: translateX(-50%);
+  width: min(680px, calc(100% - 420px));
+  min-width: 460px;
+  height: 218px;
   z-index: 23;
-  border-radius: 14px;
-  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
-  background: var(--felt-surface-strong, rgba(252, 253, 255, 0.78));
-  backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
-  -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
-  box-shadow: var(--felt-shadow);
-  padding: 6px 14px 10px;
+  border-radius: 16px;
+  border: none;
+  background: linear-gradient(
+    180deg,
+    rgba(242, 244, 247, 0.56) 0%,
+    rgba(238, 240, 244, 0.84) 38%,
+    rgba(235, 237, 241, 0.9) 100%
+  );
+  backdrop-filter: blur(18px) saturate(130%);
+  -webkit-backdrop-filter: blur(18px) saturate(130%);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.08);
+  padding: 5px 14px 9px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
   overflow: hidden;
-  transition: right 0.16s ease;
+  transition: left 0.18s ease, width 0.18s ease;
+  animation: service-dock-unfold 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes service-dock-unfold {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 10px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .service-curve-card {
+    animation: none;
+  }
 }
 
 .service-curve-card.has-right-drawer {
-  right: 408px;
+  left: calc(50% - 10px);
+  width: min(620px, calc(100% - 716px));
+  min-width: 440px;
 }
 
 .service-curve-card.is-resizing {
   user-select: none;
-  border-color: rgba(37, 99, 235, 0.4);
+  box-shadow: 0 12px 32px rgba(37, 99, 235, 0.14);
 }
 
 .top-resize-strip {
@@ -1127,48 +1167,76 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
+  min-width: 0;
   flex-shrink: 0;
 }
 
-.header-left,
-.header-right {
+.header-left {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  flex: 1 1 auto;
   min-width: 0;
+  overflow: hidden;
+}
+
+.header-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
 }
 
 .curve-title {
   margin: 0;
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--text-primary, #111827);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--text-primary, #18181b);
   white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.station-name-chip {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 118px;
+  padding: 1.5px 7px;
+  border-radius: 6px;
+  background: rgba(24, 24, 27, 0.055);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-secondary, #52525b);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .seg-group {
   display: inline-flex;
   padding: 2px;
   border-radius: 7px;
-  background: #f1f5f9;
-  gap: 2px;
+  background: rgba(24, 24, 27, 0.055);
+  gap: 1.5px;
+  flex-shrink: 0;
 }
 
 .seg-btn {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 22px;
-  padding: 0 8px;
+  gap: 3.5px;
+  height: 21px;
+  padding: 0 7px;
   border: none;
   border-radius: 5px;
   background: transparent;
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 500;
-  color: var(--text-secondary, #4b5565);
+  color: var(--text-secondary, #52525b);
   white-space: nowrap;
   cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
 }
 
 .ctrl-sym {
@@ -1179,51 +1247,75 @@ onBeforeUnmount(() => {
 }
 
 .seg-btn:disabled {
-  opacity: 0.45;
+  opacity: 0.42;
   cursor: not-allowed;
 }
 
 .seg-btn.is-active {
-  background: #ffffff;
-  color: #2563eb;
+  background: rgba(24, 24, 27, 0.095);
+  color: var(--text-primary, #18181b);
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
 }
 
-.compare-toggle,
-.play-btn,
-.collapse-dock-btn {
-  height: 24px;
+.compare-toggle {
+  height: 25px;
   padding: 0 8px;
-  border-radius: 6px;
-  border: 1px solid rgba(15, 23, 42, 0.1);
-  background: #ffffff;
-  font-size: 10.5px;
+  border-radius: 7px;
+  border: none;
+  background: rgba(24, 24, 27, 0.055);
+  font-size: 10px;
   font-weight: 500;
-  color: var(--text-secondary, #4b5565);
+  color: var(--text-secondary, #52525b);
   display: inline-flex;
   align-items: center;
   gap: 4px;
   white-space: nowrap;
   cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.compare-toggle:hover {
+  background: rgba(24, 24, 27, 0.1);
+  color: var(--text-primary, #18181b);
 }
 
 .compare-toggle.is-active {
-  background: #eff6ff;
-  border-color: rgba(37, 99, 235, 0.35);
+  background: rgba(37, 99, 235, 0.12);
   color: #1d4ed8;
   font-weight: 600;
 }
 
-.play-btn.is-playing {
-  background: #fffbeb;
-  border-color: rgba(217, 119, 6, 0.35);
-  color: #b45309;
+.header-divider {
+  width: 1px;
+  height: 14px;
+  background: rgba(24, 24, 27, 0.1);
+  flex-shrink: 0;
 }
 
-.collapse-dock-btn svg {
-  width: 11px;
-  height: 11px;
+.icon-ctrl-btn {
+  width: 25px;
+  height: 25px;
+  padding: 0;
+  border: none;
+  border-radius: 7px;
+  background: rgba(24, 24, 27, 0.055);
+  color: var(--text-secondary, #52525b);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.icon-ctrl-btn:hover {
+  background: rgba(24, 24, 27, 0.11);
+  color: var(--text-primary, #18181b);
+}
+
+.play-btn.is-playing {
+  background: rgba(217, 119, 6, 0.16);
+  color: #b45309;
 }
 
 .chart-stage {

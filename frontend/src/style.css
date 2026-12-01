@@ -306,6 +306,65 @@ textarea {
   border-color: rgba(255, 255, 255, 0.16) !important;
 }
 
+/* Atlas 暗夜黑：仿 Google 头像与账号信息弹窗 */
+:root[data-theme="dark"] .top-navbar .google-avatar-btn:hover {
+  background: rgba(255, 255, 255, 0.1) !important;
+}
+
+:root[data-theme="dark"] .top-navbar .google-avatar-btn.is-open {
+  background: rgba(16, 232, 160, 0.18) !important;
+  box-shadow: 0 0 0 2px rgba(16, 232, 160, 0.42) !important;
+}
+
+:root[data-theme="dark"] .top-navbar .google-avatar-circle,
+:root[data-theme="dark"] .top-navbar .gac-avatar-lg {
+  background: linear-gradient(135deg, #d91b6b 0%, #9333ea 100%) !important;
+  box-shadow: 0 4px 14px rgba(217, 27, 107, 0.35) !important;
+}
+
+:root[data-theme="dark"] .top-navbar .google-account-card {
+  background: #1c1c20 !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.72) !important;
+}
+
+:root[data-theme="dark"] .top-navbar .gac-identity,
+:root[data-theme="dark"] .top-navbar .gac-session-meta {
+  color: #a1a1aa !important;
+}
+
+:root[data-theme="dark"] .top-navbar .gac-greeting {
+  color: #f4f4f5 !important;
+}
+
+:root[data-theme="dark"] .top-navbar .gac-online-dot {
+  background: #10e8a0 !important;
+  border-color: #1c1c20 !important;
+}
+
+:root[data-theme="dark"] .top-navbar .gac-close-btn {
+  color: #a1a1aa !important;
+}
+
+:root[data-theme="dark"] .top-navbar .gac-close-btn:hover {
+  background: rgba(255, 255, 255, 0.1) !important;
+  color: #f4f4f5 !important;
+}
+
+:root[data-theme="dark"] .top-navbar .gac-action-sheet {
+  background: #242429 !important;
+  border-color: rgba(255, 255, 255, 0.09) !important;
+}
+
+:root[data-theme="dark"] .top-navbar .gac-signout-btn {
+  color: #f4f4f5 !important;
+}
+
+:root[data-theme="dark"] .top-navbar .gac-signout-btn:hover:not(:disabled) {
+  background: rgba(244, 63, 94, 0.16) !important;
+  color: #fda4af !important;
+}
+
 /* ==================== Atlas 暗夜黑：画布、悬浮岛、右抽屉与底栏全面炭灰化 ==================== */
 :root[data-theme="dark"] .map-stage,
 :root[data-theme="dark"] .map-canvas {
@@ -317,12 +376,55 @@ textarea {
 :root[data-theme="dark"] .station-drawer,
 :root[data-theme="dark"] .site-drawer,
 :root[data-theme="dark"] .floating-time-dock,
-:root[data-theme="dark"] .demand-curve-card,
-:root[data-theme="dark"] .service-curve-card,
 :root[data-theme="dark"] .site-dock-card {
   color: #f4f4f5;
   background: rgba(22, 22, 25, 0.88) !important;
   border-color: rgba(255, 255, 255, 0.095) !important;
+}
+
+/* 底部 24h 时间曲线展开态：暗夜下同样保持无边框轻雾渐变，消除突兀框线 */
+:root[data-theme="dark"] .demand-curve-card,
+:root[data-theme="dark"] .service-curve-card {
+  color: #f4f4f5;
+  border: none !important;
+  background: linear-gradient(
+    180deg,
+    rgba(16, 16, 19, 0.56) 0%,
+    rgba(18, 18, 21, 0.86) 38%,
+    rgba(18, 18, 21, 0.93) 100%
+  ) !important;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.46) !important;
+}
+
+:root[data-theme="dark"] .service-curve-card .curve-title,
+:root[data-theme="dark"] .demand-curve-card .curve-title {
+  color: #f4f4f5 !important;
+}
+
+:root[data-theme="dark"] .service-curve-card .station-name-chip,
+:root[data-theme="dark"] .service-curve-card .seg-group,
+:root[data-theme="dark"] .service-curve-card .compare-toggle,
+:root[data-theme="dark"] .service-curve-card .icon-ctrl-btn {
+  background: rgba(255, 255, 255, 0.07) !important;
+  color: #d4d4d8 !important;
+}
+
+:root[data-theme="dark"] .service-curve-card .seg-btn {
+  color: #a1a1aa !important;
+}
+
+:root[data-theme="dark"] .service-curve-card .seg-btn.is-active {
+  background: rgba(16, 232, 160, 0.18) !important;
+  color: #10e8a0 !important;
+}
+
+:root[data-theme="dark"] .service-curve-card .compare-toggle.is-active {
+  background: rgba(16, 232, 160, 0.18) !important;
+  color: #10e8a0 !important;
+}
+
+:root[data-theme="dark"] .service-curve-card .header-divider {
+  background: rgba(255, 255, 255, 0.12) !important;
 }
 
 /* 三页所有主标题、核心数字、百分比、状态计数、告警名与负荷值（彻底消除暗底暗字） */
@@ -411,7 +513,6 @@ textarea {
 :root[data-theme="dark"] .left-island .es-strip,
 :root[data-theme="dark"] .left-island .tool-pill-btn,
 :root[data-theme="dark"] .left-island .le-spec-pill,
-:root[data-theme="dark"] .grid-drawer .demand-hero,
 :root[data-theme="dark"] .grid-drawer .hero-card,
 :root[data-theme="dark"] .grid-drawer .station-row,
 :root[data-theme="dark"] .grid-drawer .kpi-cell,
@@ -445,7 +546,38 @@ textarea {
   color: #f4f4f5 !important;
 }
 
-:root[data-theme="dark"] .grid-drawer .rank-pill,
+:root[data-theme="dark"] .grid-drawer .demand-hero {
+  background: transparent !important;
+  border: none !important;
+}
+
+:root[data-theme="dark"] .grid-drawer .hex-chip,
+:root[data-theme="dark"] .grid-drawer .rank-pill {
+  background: rgba(255, 255, 255, 0.08) !important;
+  border-color: rgba(255, 255, 255, 0.1) !important;
+  color: #e4e4e7 !important;
+}
+
+:root[data-theme="dark"] .grid-drawer .hero-bar {
+  background: rgba(255, 255, 255, 0.12) !important;
+}
+
+:root[data-theme="dark"] .grid-drawer .hero-bar-fill {
+  background: #10e8a0 !important;
+}
+
+:root[data-theme="dark"] .grid-drawer .hero-mean-mark {
+  background: rgba(244, 244, 245, 0.56) !important;
+}
+
+:root[data-theme="dark"] .grid-drawer .hero-diff.is-above {
+  color: #10e8a0 !important;
+}
+
+:root[data-theme="dark"] .grid-drawer .metric-content dd {
+  color: #f4f4f5 !important;
+}
+
 :root[data-theme="dark"] .left-island .context-pill {
   background: rgba(16, 232, 160, 0.14) !important;
   border-color: rgba(16, 232, 160, 0.3) !important;
@@ -724,6 +856,32 @@ textarea {
   background: rgba(22, 22, 25, 0.96) !important;
   border-color: rgba(217, 27, 107, 0.56) !important;
   color: #fbcfe8 !important;
+}
+
+/* Atlas 暗夜黑：顶部导航栏下方报错轻弹窗 */
+:root[data-theme="dark"] .map-error-banner {
+  background: rgba(34, 18, 22, 0.94) !important;
+  border-color: rgba(244, 63, 94, 0.38) !important;
+  color: #fecdd3 !important;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.56) !important;
+}
+
+:root[data-theme="dark"] .map-error-banner .banner-alert-ico {
+  color: #fb7185 !important;
+}
+
+:root[data-theme="dark"] .map-error-banner .banner-close-btn {
+  background: rgba(244, 63, 94, 0.18) !important;
+  color: #fecdd3 !important;
+}
+
+:root[data-theme="dark"] .map-error-banner .banner-close-btn:hover {
+  background: rgba(244, 63, 94, 0.34) !important;
+  color: #ffffff !important;
+}
+
+:root[data-theme="dark"] .map-error-banner .banner-progress {
+  background: rgba(251, 113, 133, 0.65) !important;
 }
 
 /* 3D 实景模式暗黑炭灰浮标与状态牌 */

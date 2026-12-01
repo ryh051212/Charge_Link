@@ -10,6 +10,7 @@ import {
   HEX_SIDE_MAX_M,
   HEX_SIDE_MIN_M,
   hexAreaKm2,
+  isPointInsideBoundaryGeoJSON,
 } from '../../frontend/src/features/map/models/hexGrid.js'
 
 test('clampHexSideLength constrains values inside 500-800m bounds', () => {
@@ -83,4 +84,14 @@ test('findHexGridSummaryAtLngLat locates containing hex cell and returns null ou
   assert.equal(findHexGridSummaryAtLngLat(grid500, [116.4, 39.9]), null)
   assert.equal(findHexGridSummaryAtLngLat(grid500, null), null)
   assert.equal(findHexGridSummaryAtLngLat(null, [113.852, 34.035]), null)
+})
+
+test('isPointInsideBoundaryGeoJSON distinguishes inside study area from outside points', () => {
+  const boundaryPath = 'D:/jstrae/项目学习/Cl资产整理/02_研究区基础数据/boundary/weidu_boundary.geojson'
+  const boundary = JSON.parse(fs.readFileSync(boundaryPath, 'utf8'))
+
+  assert.equal(isPointInsideBoundaryGeoJSON(boundary, [113.852, 34.035]), true)
+  assert.equal(isPointInsideBoundaryGeoJSON(boundary, [116.4, 39.9]), false)
+  assert.equal(isPointInsideBoundaryGeoJSON(boundary, null), false)
+  assert.equal(isPointInsideBoundaryGeoJSON(null, [113.852, 34.035]), false)
 })

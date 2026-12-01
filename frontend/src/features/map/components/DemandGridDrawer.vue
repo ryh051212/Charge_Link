@@ -97,6 +97,13 @@ const districtMean = computed(() => {
   return typeof val === 'number' && Number.isFinite(val) ? val : null
 })
 
+const diffFromMeanTone = computed(() => {
+  if (demandIndex.value == null || districtMean.value == null) return 'neutral'
+  const delta = demandIndex.value - districtMean.value
+  if (Math.abs(delta) < 0.2) return 'neutral'
+  return delta > 0 ? 'above' : 'below'
+})
+
 const diffFromMeanText = computed(() => {
   if (demandIndex.value == null || districtMean.value == null) return '正在计算全区均值对照'
   const delta = demandIndex.value - districtMean.value
@@ -234,7 +241,7 @@ const periodLabel = computed(() => (
             {{ demandIndex != null ? demandIndex.toFixed(1) : '—' }}
             <small>/ 100</small>
           </strong>
-          <span class="hero-diff">{{ diffFromMeanText }}</span>
+          <span class="hero-diff" :class="`is-${diffFromMeanTone}`">{{ diffFromMeanText }}</span>
         </div>
 
         <div class="hero-bar" aria-hidden="true">
@@ -487,11 +494,11 @@ const periodLabel = computed(() => (
   align-items: center;
   gap: 4px;
   height: 22px;
-  padding: 0 8px;
+  padding: 0 7.5px;
   border-radius: 6px;
-  background: #eff6ff;
-  border: 1px solid rgba(37, 99, 235, 0.22);
-  color: #1d4ed8;
+  background: rgba(24, 24, 27, 0.06);
+  border: 1px solid rgba(24, 24, 27, 0.08);
+  color: var(--text-primary, #18181b);
   font-size: 12px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
@@ -550,13 +557,10 @@ const periodLabel = computed(() => (
 }
 
 .demand-hero {
-  padding: 9px 11px;
-  border-radius: 10px;
-  border: 1px solid rgba(37, 99, 235, 0.18);
-  background: rgba(239, 246, 255, 0.7);
+  padding: 2px 0 4px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
 .hero-top,
@@ -570,76 +574,85 @@ const periodLabel = computed(() => (
 .hero-caption {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  font-size: 10px;
-  font-weight: 600;
-  color: #1d4ed8;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary, #52525b);
 }
 
 .mini-sym {
   width: 11px;
   height: 11px;
+  color: var(--text-muted, #71717a);
 }
 
 .rank-pill {
-  padding: 1px 6px;
+  padding: 1.5px 6px;
   border-radius: 5px;
-  background: rgba(37, 99, 235, 0.12);
-  color: #1d4ed8;
-  font-size: 9.5px;
-  font-weight: 600;
+  background: rgba(24, 24, 27, 0.055);
+  color: var(--text-secondary, #52525b);
+  font-size: 10px;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
 
 .hero-score {
-  font-size: 20px;
+  font-size: 24px;
   font-weight: 700;
-  color: #2563eb;
+  letter-spacing: -0.03em;
+  color: var(--text-primary, #18181b);
   font-variant-numeric: tabular-nums;
-  line-height: 1.1;
+  line-height: 1.05;
 }
 
 .hero-score small {
-  font-size: 10.5px;
+  margin-left: 2px;
+  font-size: 11px;
   font-weight: 500;
-  color: #64748b;
+  color: var(--text-muted, #71717a);
 }
 
 .hero-diff {
-  font-size: 10px;
+  font-size: 10.5px;
   font-weight: 500;
-  color: #475569;
+  color: var(--text-secondary, #52525b);
   font-variant-numeric: tabular-nums;
+}
+
+.hero-diff.is-above {
+  color: var(--accent, #2563eb);
 }
 
 .hero-bar {
   position: relative;
-  height: 5px;
+  height: 4px;
   border-radius: 999px;
-  background: rgba(37, 99, 235, 0.14);
+  background: rgba(24, 24, 27, 0.085);
 }
 
 .hero-bar-fill {
   display: block;
   height: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, #6ee7b7 0%, #fde047 52%, #fb923c 82%, #f97316 100%);
+  background: var(--accent, #2563eb);
+  transition: width 0.22s ease;
 }
 
 .hero-mean-mark {
   position: absolute;
-  top: -2px;
+  top: -2.5px;
   width: 1.5px;
   height: 9px;
-  background: rgba(15, 23, 42, 0.4);
+  border-radius: 1px;
+  background: rgba(24, 24, 27, 0.42);
 }
 
 .drawer-section {
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  padding-top: 9px;
-  border-top: 1px solid rgba(15, 23, 42, 0.06);
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--felt-border-subtle, rgba(24, 24, 27, 0.065));
 }
 
 .section-head {
@@ -656,18 +669,18 @@ const periodLabel = computed(() => (
   gap: 5px;
   font-size: 11.5px;
   font-weight: 600;
-  color: var(--text-primary, #111827);
+  color: var(--text-primary, #18181b);
 }
 
 .sec-sym {
-  width: 13px;
-  height: 13px;
-  color: #2563eb;
+  width: 12.5px;
+  height: 12.5px;
+  color: var(--text-muted, #71717a);
 }
 
 .section-meta {
   font-size: 10px;
-  color: var(--text-muted, #6b7487);
+  color: var(--text-muted, #71717a);
   font-variant-numeric: tabular-nums;
 }
 
@@ -675,43 +688,51 @@ const periodLabel = computed(() => (
   margin: 0;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 7px 10px;
+  gap: 10px 14px;
 }
 
 .metric-item {
   min-width: 0;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 7px;
 }
 
 .metric-sym {
-  width: 24px;
-  height: 24px;
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
   flex-shrink: 0;
-  border-radius: 6px;
-  background: #f1f5f9;
-  color: #475569;
+  color: var(--text-muted, #71717a);
   display: inline-flex;
   align-items: center;
   justify-content: center;
 }
 
 .metric-sym svg {
-  width: 13px;
-  height: 13px;
+  width: 14px;
+  height: 14px;
+}
+
+.metric-content {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1.5px;
 }
 
 .metric-content dt {
-  font-size: 9.5px;
-  color: var(--text-muted, #6b7487);
+  font-size: 10px;
+  line-height: 1.25;
+  color: var(--text-muted, #71717a);
 }
 
 .metric-content dd {
   margin: 0;
-  font-size: 11px;
+  font-size: 12px;
+  line-height: 1.3;
   font-weight: 600;
-  color: var(--text-primary, #111827);
+  color: var(--text-primary, #18181b);
   font-variant-numeric: tabular-nums;
 }
 

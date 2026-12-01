@@ -38,6 +38,7 @@ import {
   HEX_SIDE_MAX_M,
   HEX_SIDE_MIN_M,
   HEX_SIDE_STEP_M,
+  isPointInsideBoundaryGeoJSON,
 } from '../models/hexGrid.js'
 // 导入 POI 5 类字典与统计工具
 import {
@@ -160,6 +161,8 @@ const emit = defineEmits([
   'toggle-site-pick-mode',
   // 通知父组件同步空间测量模式与已标注条目数量
   'measure-state-change',
+  // 用户点击研究范围以外的地图区域时通知父组件收起右侧详情抽屉
+  'click-outside-study-area',
 ])
 
 const MAP_MODES = [
@@ -407,13 +410,48 @@ const legendSelectedSummary = computed(() => (
   hexGridVisible.value && props.selectedGrid ? props.selectedGrid : null
 ))
 
+const ERROR_TOAST_DURATION_MS = 5000
+
 const activeErrorMessage = computed(() => (
   boundaryError.value || mapError.value || poiError.value || stationsError.value || locationError.value
 ))
 
-const canDismissError = computed(() => (
-  !boundaryError.value && !mapError.value && !poiError.value && !stationsError.value && !!locationError.value
-))
+const visibleErrorMessage = ref('')
+const errorToastVersion = ref(0)
+let errorToastTimer = null
+
+function clearErrorToastTimer() {
+  if (errorToastTimer !== null) {
+    window.clearTimeout(errorToastTimer)
+    errorToastTimer = null
+  }
+}
+
+function dismissErrorBanner() {
+  clearErrorToastTimer()
+  visibleErrorMessage.value = ''
+  // 若当前展示的是定位提示，同步清空定位错误态，避免后续重复触发被相同文案抑制
+  if (locationError.value && !boundaryError.value && !mapError.value && !poiError.value && !stationsError.value) {
+    dismissLocationError()
+  }
+}
+
+watch(
+  activeErrorMessage,
+  nextMessage => {
+    clearErrorToastTimer()
+    if (!nextMessage) {
+      visibleErrorMessage.value = ''
+      return
+    }
+    visibleErrorMessage.value = nextMessage
+    errorToastVersion.value += 1
+    errorToastTimer = window.setTimeout(() => {
+      dismissErrorBanner()
+    }, ERROR_TOAST_DURATION_MS)
+  },
+  { immediate: true },
+)
 
 // 【计算流水线 ①：点落网格空间索引】
 const spatialGridIndex = computed(() => {
@@ -1410,16 +1448,39 @@ function handle3DSelectStation(stationId) {
     selectedServiceStationId.value = matched.id
     syncSelectedServiceHalo(matched)
   }
-  weidu3dRef.value?.flyToLocation?.({ lng: matched.lng, lat: matched.lat, zoom: 18.2, pitch: 62 })
 }
 
 function handle3DSelectGridAt({ lng, lat }) {
+  if (!Number.isFinite(lng) || !Number.isFinite(lat)) return
+  if (isMonitoringTab.value) {
+    if (rawBoundaryWgs84 && !isPointInsideBoundaryGeoJSON(rawBoundaryWgs84, [lng, lat]) && selectedServiceStationId.value) {
+      clearSelectedServiceStation()
+    }
+    return
+  }
   if (!rawHexGridWgs84.value) return
-  const located = findHexGridSummaryAtLngLat(rawHexGridWgs84.value, lng, lat)
-  if (!located) return
+  const located = findHexGridSummaryAtLngLat(rawHexGridWgs84.value, [lng, lat])
+  if (!located) {
+    if (props.selectedGrid) {
+      userHasManuallyChangedGrid = true
+      calloutOpen.value = false
+      emit('select-grid', null)
+    }
+    return
+  }
   userHasManuallyChangedGrid = true
   calloutOpen.value = true
   emit('select-grid', located)
+}
+
+// 统一处理 2D 与 3D 新增选址点击：点击研究区外时直接收起右侧详情抽屉，不触发区外扫描
+function handleSitePointPick({ lng, lat }) {
+  if (!Number.isFinite(lng) || !Number.isFinite(lat)) return
+  if (rawBoundaryWgs84 && !isPointInsideBoundaryGeoJSON(rawBoundaryWgs84, [lng, lat])) {
+    emit('click-outside-study-area')
+    return
+  }
+  emit('pick-site-point', { lng, lat })
 }
 
 function handle3DBearingChange(bearing) {
@@ -1464,6 +1525,7 @@ function clearHexGridOverlays() {
 }
 
 let lastHexClickTimestamp = 0
+let lastStationClickTimestamp = 0
 
 function handleHexPolygonClick(gridId) {
   if (props.activeMeasureTool) return
@@ -1481,35 +1543,45 @@ function handleHexPolygonClick(gridId) {
   emit('select-grid', summary)
 }
 
-// 地图底板点击：若开启 Felt 测量工具则优先采集量测点；否则执行选址扫缓冲或六边形选中
+// 地图底板点击：优先处理测量工具；各模块点击研究范围外时自动清空当前选中对象并隐藏右侧抽屉
 function handleMapClick(event) {
-  if (props.activeMeasureTool) {
-    if (!event?.lnglat) return
-    const lng = typeof event.lnglat.getLng === 'function' ? event.lnglat.getLng() : event.lnglat.lng
-    const lat = typeof event.lnglat.getLat === 'function' ? event.lnglat.getLat() : event.lnglat.lat
-    if (!Number.isFinite(lng) || !Number.isFinite(lat)) return
-    handleMeasureClick(fromMapCoordinate([lng, lat], 'street'))
-    return
-  }
-  if (isSitesTab.value) {
-    if (!event?.lnglat) return
-    const lng = typeof event.lnglat.getLng === 'function' ? event.lnglat.getLng() : event.lnglat.lng
-    const lat = typeof event.lnglat.getLat === 'function' ? event.lnglat.getLat() : event.lnglat.lat
-    if (!Number.isFinite(lng) || !Number.isFinite(lat)) return
-    const [wgsLng, wgsLat] = fromMapCoordinate([lng, lat], 'street')
-    emit('pick-site-point', { lng: wgsLng, lat: wgsLat })
-    return
-  }
-  if (!hexGridVisible.value || !rawHexGridWgs84.value || !event?.lnglat) return
-  const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
-  if (now - lastHexClickTimestamp < 80) return
+  if (!event?.lnglat) return
   const lng = typeof event.lnglat.getLng === 'function' ? event.lnglat.getLng() : event.lnglat.lng
   const lat = typeof event.lnglat.getLat === 'function' ? event.lnglat.getLat() : event.lnglat.lat
   if (!Number.isFinite(lng) || !Number.isFinite(lat)) return
   const wgs84Point = fromMapCoordinate([lng, lat], 'street')
-  const hit = findHexGridSummaryAtLngLat(rawHexGridWgs84.value, wgs84Point)
+
+  if (props.activeMeasureTool) {
+    handleMeasureClick(wgs84Point)
+    return
+  }
+  if (isSitesTab.value) {
+    handleSitePointPick({ lng: wgs84Point[0], lat: wgs84Point[1] })
+    return
+  }
+
+  const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
+  if (isMonitoringTab.value) {
+    if (now - lastStationClickTimestamp < 80) return
+    if (rawBoundaryWgs84 && !isPointInsideBoundaryGeoJSON(rawBoundaryWgs84, wgs84Point) && selectedServiceStationId.value) {
+      clearSelectedServiceStation()
+    }
+    return
+  }
+
+  if (now - lastHexClickTimestamp < 80) return
+  const hit = (hexGridVisible.value && rawHexGridWgs84.value)
+    ? findHexGridSummaryAtLngLat(rawHexGridWgs84.value, wgs84Point)
+    : null
   if (hit?.gridId) {
     handleHexPolygonClick(hit.gridId)
+    return
+  }
+  // 点击非研究范围或无六边形覆盖的空白地图时，自动收起右侧网格详情抽屉（含左侧调宽手柄）
+  if (props.selectedGrid) {
+    userHasManuallyChangedGrid = true
+    calloutOpen.value = false
+    emit('select-grid', null)
   }
 }
 
@@ -1922,6 +1994,7 @@ function syncStationMarkerStyles() {
 function handleStationMarkerClick(stationId) {
   if (props.activeMeasureTool) return
   if (!isMonitoringTab.value || !stationId) return
+  lastStationClickTimestamp = typeof performance !== 'undefined' ? performance.now() : Date.now()
   selectedServiceStationId.value = stationId
   const metrics = extractStationVoronoiMetrics(serviceVoronoiPayload.value, stationId)
   if (metrics?.hasVoronoiRegion || metrics?.hasServiceArea) {
@@ -3424,6 +3497,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   isUnmounted = true
   mapMounted.value = false
+  clearErrorToastTimer()
   document.removeEventListener('click', handleHelpMenuOutsideClick)
   document.removeEventListener('keydown', handleHelpMenuKeydown)
   if (projectionRafId !== null) {
@@ -3524,7 +3598,7 @@ onBeforeUnmount(() => {
         @zoom-change="handle3DZoomChange"
         @select-station="handle3DSelectStation"
         @select-grid-at="handle3DSelectGridAt"
-        @pick-site-point="coords => emit('pick-site-point', coords)"
+        @pick-site-point="handleSitePointPick"
         @place-site-in-buffer="coords => emit('place-site-in-buffer', coords)"
         @select-site-candidate="id => emit('select-site-candidate', id)"
       />
@@ -3945,7 +4019,7 @@ onBeforeUnmount(() => {
           type="button"
           class="felt-map-pill-btn"
           :class="{ 'is-active': is3DMode }"
-          :title="is3DMode ? '当前处于浅灰 3D 城市模型，点击切回 2D 平面地图' : '切换至浅灰 3D 城市实景模型（含实时充电站车辆与选址缓冲区）'"
+          :title="is3DMode ? '点击切回 2D 平面地图' : '切换至 3D 城市模型，查看充电车位与室内站点'"
           :aria-label="is3DMode ? '切回 2D 平面地图' : '切换至 3D 城市模型'"
           :aria-pressed="is3DMode"
           @click="toggle3DMode"
@@ -4079,17 +4153,28 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div v-if="activeErrorMessage" class="map-error-banner" role="alert">
-        <span>{{ activeErrorMessage }}</span>
+      <div
+        v-if="visibleErrorMessage"
+        :key="`err-toast-${errorToastVersion}`"
+        class="map-error-banner"
+        role="alert"
+      >
+        <svg class="banner-alert-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <circle cx="8" cy="8" r="6.2" stroke="currentColor" stroke-width="1.4" />
+          <path d="M8 4.8v3.8" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" />
+          <circle cx="8" cy="11.1" r="0.8" fill="currentColor" />
+        </svg>
+        <span class="banner-msg">{{ visibleErrorMessage }}</span>
         <button
-          v-if="canDismissError"
           type="button"
           class="banner-close-btn"
-          aria-label="关闭提示"
-          @click="dismissLocationError"
+          aria-label="关闭报错提示"
+          title="关闭"
+          @click="dismissErrorBanner"
         >
           ×
         </button>
+        <span class="banner-progress" aria-hidden="true"></span>
       </div>
     </div>
   </section>
@@ -4644,39 +4729,103 @@ onBeforeUnmount(() => {
 }
 
 .map-error-banner {
-  position: absolute;
-  left: 12px;
-  right: 58px;
-  bottom: 14px;
-  z-index: 8;
-  display: flex;
+  position: fixed;
+  top: 62px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 55;
+  max-width: min(520px, calc(100vw - 48px));
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 8px 12px;
-  border: 1px solid #fecaca;
-  border-radius: 8px;
-  background: rgba(254, 242, 242, 0.96);
+  gap: 8px;
+  padding: 8px 10px 9px 12px;
+  border: 1px solid rgba(220, 38, 38, 0.22);
+  border-radius: 12px;
+  background: rgba(254, 242, 242, 0.94);
+  backdrop-filter: blur(16px) saturate(140%);
+  -webkit-backdrop-filter: blur(16px) saturate(140%);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(220, 38, 38, 0.08);
   color: #b91c1c;
   font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  overflow: hidden;
+  animation: map-toast-in 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.banner-alert-ico {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  color: #dc2626;
+}
+
+.banner-msg {
+  min-width: 0;
 }
 
 .banner-close-btn {
   flex-shrink: 0;
-  width: 18px;
-  height: 18px;
+  width: 20px;
+  height: 20px;
   padding: 0;
   border: none;
   border-radius: 50%;
-  background: rgba(185, 28, 28, 0.12);
+  background: rgba(185, 28, 28, 0.1);
   color: #991b1b;
-  font-size: 13px;
+  font-size: 14px;
   line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
 }
 
 .banner-close-btn:hover {
-  background: rgba(185, 28, 28, 0.22);
+  background: rgba(185, 28, 28, 0.2);
+  color: #7f1d1d;
+}
+
+.banner-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: rgba(220, 38, 38, 0.45);
+  transform-origin: left center;
+  animation: map-toast-countdown 5s linear forwards;
+}
+
+@keyframes map-toast-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -8px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+@keyframes map-toast-countdown {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .map-error-banner {
+    animation: none;
+  }
+
+  .banner-progress {
+    display: none;
+  }
 }
 
 :global(.user-location-dot) {

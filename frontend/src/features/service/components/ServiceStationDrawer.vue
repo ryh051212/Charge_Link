@@ -1,13 +1,12 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
-  buildService24hAnalytics,
   buildServiceLiveStatusSnapshot,
 } from '../models/serviceLiveStatus.js'
 
 // Atlas × Felt 右侧按需滑出「单站详情抽屉」：
-// 1. 仅在选中充电站时出现，集中呈现单站全部维度（排队 Hero、2×2 基础参数、交直流枪位与 24h 开闭条、泰森服务区、单站 24h 微图与入口导视），彻底零重复；
-// 2. 停靠于右侧工具条内侧（right: 58px），不遮挡右上/右下高德控件与底部悬浮时间轴；
+// 1. 仅在选中充电站时出现，集中呈现单站核心维度（排队 Hero、2×2 基础参数、交直流枪位、泰森服务区与入口导视），彻底零重复；
+// 2. 停靠于右侧工具条内侧，不遮挡右上/右下地图控件与底部悬浮时间轴；
 // 3. 支持拖拽左边缘自定义抽屉宽度（双击复位）。
 
 const PERIOD_LABELS = {
@@ -209,88 +208,6 @@ const travelBarWidth = computed(() => {
   return `${Math.min(100, Math.max(10, (mins / 10) * 100)).toFixed(1)}%`
 })
 
-// 单站 24h 微图（单站实线 vs 全区虚线 + 闭站灰带）
-const miniAnalytics = computed(() => buildService24hAnalytics({
-  dayType: props.dayType,
-  scope: 'station',
-  selectedStation: props.station,
-  stations: props.stations,
-  stationRoadAnnotations: props.stationRoadAnnotations,
-}))
-
-const SPARK_W = 296
-const SPARK_H = 54
-const SPARK_PAD_X = 6
-const SPARK_PAD_Y = 7
-
-function sparkX(hour) {
-  return SPARK_PAD_X + ((hour + 0.5) / 24) * (SPARK_W - SPARK_PAD_X * 2)
-}
-
-function sparkY(pct) {
-  const clamped = Math.max(0, Math.min(100, pct))
-  return SPARK_PAD_Y + (1 - clamped / 100) * (SPARK_H - SPARK_PAD_Y * 2)
-}
-
-const districtSparkPath = computed(() => (
-  miniAnalytics.value.hours
-    .map((h, idx) => `${idx === 0 ? 'M' : 'L'} ${sparkX(h.hour).toFixed(1)} ${sparkY(h.districtLoadPct).toFixed(1)}`)
-    .join(' ')
-))
-
-const stationSparkSegments = computed(() => {
-  const paths = []
-  let current = []
-  for (const h of miniAnalytics.value.hours) {
-    if (h.isOpen && h.loadPct != null) {
-      current.push(`${current.length === 0 ? 'M' : 'L'} ${sparkX(h.hour).toFixed(1)} ${sparkY(h.loadPct).toFixed(1)}`)
-    } else if (current.length > 0) {
-      paths.push(current.join(' '))
-      current = []
-    }
-  }
-  if (current.length > 0) paths.push(current.join(' '))
-  return paths
-})
-
-const closedSparkBands = computed(() => {
-  const colW = (SPARK_W - SPARK_PAD_X * 2) / 24
-  return miniAnalytics.value.hours
-    .filter(h => !h.isOpen)
-    .map(h => ({
-      hour: h.hour,
-      x: SPARK_PAD_X + h.hour * colW,
-      width: colW,
-    }))
-})
-
-const activeSparkDot = computed(() => {
-  const h = miniAnalytics.value.hours[props.activeHour] || miniAnalytics.value.hours[0]
-  if (!h) return null
-  const val = h.loadPct ?? h.districtLoadPct
-  return {
-    x: sparkX(h.hour),
-    y: sparkY(val),
-    isOpen: h.isOpen,
-  }
-})
-
-function handleSparkClick(event) {
-  const svg = event.currentTarget
-  if (!svg) return
-  const rect = svg.getBoundingClientRect()
-  if (rect.width <= 0) return
-  const ratio = Math.max(0, Math.min(0.999, (event.clientX - rect.left) / rect.width))
-  emit('change-hour', Math.floor(ratio * 24))
-}
-
-function getHourSlotTitle(hour, openState) {
-  const clock = `${String(hour).padStart(2, '0')}:00`
-  if (openState === true) return `${clock} · 营业时段（点击切换时刻）`
-  if (openState === false) return `${clock} · 非营业/闭站（点击切换时刻）`
-  return `${clock} · 营业状态未知`
-}
-
 // 将交/直流枪位行数据规整为清晰的双列卡视图模型（避免固定 6/4 槽位图标误导真实枪数）
 function buildBayCardModel(row, kind) {
   const total = typeof row?.gunCount === 'number' && Number.isFinite(row.gunCount) ? row.gunCount : 0
@@ -330,13 +247,6 @@ function buildBayCardModel(row, kind) {
 
 const dcBay = computed(() => buildBayCardModel(snapshot.value.dcRow, 'dc'))
 const acBay = computed(() => buildBayCardModel(snapshot.value.acRow, 'ac'))
-
-const currentOpenStatusText = computed(() => {
-  const state = snapshot.value.openingMask?.hours?.[props.activeHour]
-  if (props.station.statusKey === 'unavailable' || state === false) return '闭站'
-  if (state === true) return '营业中'
-  return '状态未知'
-})
 
 const entryPreviewRoadLabel = computed(() => (
   props.station.address ? String(props.station.address).trim() : '文峰中路 / 建安大道辅路南侧'
@@ -585,44 +495,6 @@ const entryPreviewRoadLabel = computed(() => (
             </div>
           </div>
         </div>
-
-        <!-- 连续 24h 营业时间轴（点击任意小时切换时刻） -->
-        <div class="hours-timeline-block">
-          <div class="hours-timeline-head">
-            <span class="hours-timeline-title">
-              营业时段
-              <small>{{ snapshot.openingHoursLabel }}</small>
-            </span>
-            <span class="hours-now-pill" :class="{ 'is-closed': currentOpenStatusText === '闭站' }">
-              {{ snapshot.currentLabel }} · {{ currentOpenStatusText }}
-            </span>
-          </div>
-
-          <div class="hours-ribbon" role="group" aria-label="24 小时营业时段，点击切换时刻">
-            <button
-              v-for="(openState, hour) in snapshot.openingMask.hours"
-              :key="`hour-${hour}`"
-              type="button"
-              class="hour-seg"
-              :class="{
-                'is-open': openState === true,
-                'is-closed': openState === false,
-                'is-unknown': openState === null,
-                'is-active': hour === props.activeHour,
-              }"
-              :title="getHourSlotTitle(hour, openState)"
-              @click="emit('change-hour', hour)"
-            ></button>
-          </div>
-
-          <div class="hours-axis" aria-hidden="true">
-            <span>00:00</span>
-            <span>06:00</span>
-            <span>12:00</span>
-            <span>18:00</span>
-            <span>24:00</span>
-          </div>
-        </div>
       </section>
 
       <!-- 4. 泰森服务区（道路耗时模式自动折叠，非道路耗时自动展开，支持手动点击切换） -->
@@ -739,85 +611,6 @@ const entryPreviewRoadLabel = computed(() => (
           </ul>
         </template>
         </template>
-      </section>
-
-      <!-- 5. 单站 vs 全区 24h 负荷微图 -->
-      <section class="drawer-section">
-        <div class="section-head">
-          <h3 class="section-title">
-            <svg class="sec-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-              <path d="M1.8 9.8 4.8 6.4 7.4 8.2 12.2 3.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-            <span>单站 24h 负荷走势</span>
-          </h3>
-          <button
-            type="button"
-            class="expand-24h-link"
-            @click="emit('open-full-24h')"
-          >
-            展开完整分析 ↗
-          </button>
-        </div>
-
-        <div class="spark-card">
-          <svg
-            class="spark-svg"
-            :viewBox="`0 0 ${SPARK_W} ${SPARK_H}`"
-            role="img"
-            aria-label="单站与全区 24 小时负荷对比微图，点击可切换时刻"
-            @click="handleSparkClick"
-          >
-            <rect
-              v-for="band in closedSparkBands"
-              :key="`closed-${band.hour}`"
-              :x="band.x"
-              y="2"
-              :width="band.width"
-              :height="SPARK_H - 4"
-              fill="rgba(148, 163, 184, 0.16)"
-            />
-            <line
-              :x1="SPARK_PAD_X"
-              :x2="SPARK_W - SPARK_PAD_X"
-              :y1="sparkY(85)"
-              :y2="sparkY(85)"
-              stroke="rgba(220, 38, 38, 0.36)"
-              stroke-width="1"
-              stroke-dasharray="3 2"
-            />
-            <path
-              :d="districtSparkPath"
-              fill="none"
-              stroke="#94a3b8"
-              stroke-width="1.2"
-              stroke-dasharray="3 2.5"
-            />
-            <path
-              v-for="(seg, idx) in stationSparkSegments"
-              :key="`seg-${idx}`"
-              :d="seg"
-              fill="none"
-              stroke="#2563eb"
-              stroke-width="1.8"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-            <circle
-              v-if="activeSparkDot"
-              :cx="activeSparkDot.x"
-              :cy="activeSparkDot.y"
-              r="3.2"
-              :fill="activeSparkDot.isOpen ? '#d97706' : '#94a3b8'"
-              stroke="#ffffff"
-              stroke-width="1.4"
-            />
-          </svg>
-          <div class="spark-legend">
-            <span><i class="spark-line is-station"></i>本站</span>
-            <span><i class="spark-line is-district"></i>全区均值</span>
-            <span class="spark-hint">点击曲线切时刻</span>
-          </div>
-        </div>
       </section>
     </div>
 
@@ -1549,115 +1342,6 @@ const entryPreviewRoadLabel = computed(() => (
   color: #cbd5e1;
 }
 
-/* 连续 24h 营业时间轴 */
-.hours-timeline-block {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding-top: 2px;
-}
-
-.hours-timeline-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.hours-timeline-title {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 5px;
-  font-size: 10px;
-  font-weight: 600;
-  color: #475569;
-}
-
-.hours-timeline-title small {
-  font-size: 9.5px;
-  font-weight: 500;
-  color: #94a3b8;
-  font-variant-numeric: tabular-nums;
-}
-
-.hours-now-pill {
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: rgba(37, 99, 235, 0.1);
-  color: #2563eb;
-  font-size: 9.5px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.hours-now-pill.is-closed {
-  background: rgba(15, 23, 42, 0.07);
-  color: #64748b;
-}
-
-.hours-ribbon {
-  display: grid;
-  grid-template-columns: repeat(24, minmax(0, 1fr));
-  gap: 1px;
-  padding: 2px;
-  border-radius: 999px;
-  background: rgba(15, 23, 42, 0.055);
-}
-
-.hour-seg {
-  position: relative;
-  height: 7px;
-  padding: 0;
-  border: none;
-  border-radius: 2px;
-  cursor: pointer;
-  transition: transform 0.12s ease, background-color 0.12s ease;
-}
-
-.hour-seg:first-child {
-  border-top-left-radius: 999px;
-  border-bottom-left-radius: 999px;
-}
-
-.hour-seg:last-child {
-  border-top-right-radius: 999px;
-  border-bottom-right-radius: 999px;
-}
-
-.hour-seg.is-open {
-  background: rgba(37, 99, 235, 0.34);
-}
-
-.hour-seg.is-open:hover {
-  background: rgba(37, 99, 235, 0.65);
-}
-
-.hour-seg.is-closed {
-  background: rgba(148, 163, 184, 0.24);
-}
-
-.hour-seg.is-unknown {
-  background: rgba(203, 213, 225, 0.38);
-}
-
-.hour-seg.is-active {
-  background: #2563eb;
-  border-radius: 999px;
-  transform: scaleY(1.38);
-  z-index: 2;
-  box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.95), 0 1px 4px rgba(37, 99, 235, 0.45);
-}
-
-.hours-axis {
-  display: flex;
-  justify-content: space-between;
-  font-size: 8.8px;
-  color: #94a3b8;
-  font-variant-numeric: tabular-nums;
-  padding: 0 1px;
-}
-
 /* 4. 泰森服务区 */
 .empty-note {
   font-size: 10.5px;
@@ -1794,72 +1478,6 @@ const entryPreviewRoadLabel = computed(() => (
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-/* 5. 单站 24h 微图 */
-.expand-24h-link {
-  border: none;
-  background: transparent;
-  padding: 0;
-  font-size: 10px;
-  font-weight: 600;
-  color: #2563eb;
-  cursor: pointer;
-}
-
-.expand-24h-link:hover {
-  text-decoration: underline;
-}
-
-.spark-card {
-  padding: 6px 8px 5px;
-  border-radius: 9px;
-  border: 1px solid rgba(15, 23, 42, 0.07);
-  background: #f8fafc;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.spark-svg {
-  width: 100%;
-  height: 54px;
-  display: block;
-  cursor: pointer;
-}
-
-.spark-legend {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  font-size: 9.5px;
-  color: var(--text-muted, #6b7487);
-}
-
-.spark-legend span {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.spark-line {
-  width: 12px;
-  height: 2px;
-  display: inline-block;
-}
-
-.spark-line.is-station {
-  background: #2563eb;
-}
-
-.spark-line.is-district {
-  border-top: 1.5px dashed #94a3b8;
-  height: 0;
-}
-
-.spark-hint {
-  margin-left: auto;
-  color: #94a3b8;
 }
 
 /* 入口导视占位图弹窗 */

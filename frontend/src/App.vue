@@ -47,6 +47,13 @@ import SiteBottomDock from './features/sites/components/SiteBottomDock.vue'
 import SiteStationConfigModal from './features/sites/components/SiteStationConfigModal.vue'
 import SiteLocal3DModal from './features/sites/components/SiteLocal3DModal.vue'
 import SitePlansModal from './features/sites/components/SitePlansModal.vue'
+import LoginView from './features/auth/components/LoginView.vue'
+import {
+  checkAuth,
+  LOGIN_ROUTE_HASH,
+  logout as logoutAuth,
+  resolveAuthGuardTarget,
+} from './features/auth/api/authApi.js'
 // 导入服务监控顶栏情景参数模型（固定 10 分钟车程基线、分时路网情景、数据口径常量）
 import {
   DEFAULT_TRAVEL_TIME_MIN,
@@ -201,6 +208,13 @@ const siteSelectedCandidateId = ref('')
 const siteDrawerOpen = ref(false)
 const site3dPreviewOpen = ref(false)
 const sitePlansModalOpen = ref(false)
+// 登录门禁与路由守卫状态：checking（校验中） | unauthenticated（拦截进 #/login） | authenticated（放行）
+const authState = ref('checking')
+const authUser = ref(null)
+const authNotice = ref('')
+const pendingTargetHash = ref('')
+const loggingOut = ref(false)
+let authCheckController = null
 const siteDrawerRef = ref(null)
 const sitePickMode = ref(false)
 const siteSearchRadiusM = ref(1000)
@@ -1139,16 +1153,107 @@ const currentRoadScenario = computed(() => (
   resolveRoadTrafficScenario(dayType.value, timePeriod.value)
 ))
 
-// 从浏览器地址栏同步激活页签（用于初次打开带 hash 的链接，或用户点浏览器前进/后退）
+// 从浏览器地址栏同步激活页签与登录路由守卫（用于初次打开带 hash 的链接，或用户手动修改 URL / 前进后退）
 function syncHashFromUrl() {
-  // 读取当前浏览器 URL 中的 hash 部分（包含开头的 '#'）
   const hash = window.location.hash
-  // 如果地址栏没有 hash，直接提前返回，保持现有默认状态
-  if (!hash) return
-  // 查找配置中是否有与该 hash 完全匹配的模块
+  const validHashes = NAV_TABS.map(tab => tab.hash)
+
+  // 未登录前一律由路由守卫拦回 #/login，但先记住用户本来想访问的业务路由
+  if (authState.value !== 'authenticated') {
+    const decision = resolveAuthGuardTarget({
+      authenticated: false,
+      currentHash: hash,
+      defaultHash: NAV_TABS[0].hash,
+      pendingHash: pendingTargetHash.value,
+      validHashes,
+    })
+    pendingTargetHash.value = decision.pendingHash
+    if (decision.redirectHash && window.location.hash !== decision.redirectHash) {
+      window.history.replaceState(null, '', decision.redirectHash)
+    }
+    return
+  }
+
+  // 已登录若停留在 #/login，则自动放行跳回目标页或默认页
+  if (hash === LOGIN_ROUTE_HASH || !hash) {
+    const decision = resolveAuthGuardTarget({
+      authenticated: true,
+      currentHash: hash,
+      defaultHash: currentRouteHash.value,
+      pendingHash: pendingTargetHash.value,
+      validHashes,
+    })
+    pendingTargetHash.value = ''
+    const targetHash = decision.redirectHash || currentRouteHash.value
+    const matchedTarget = NAV_TABS.find(tab => tab.hash === targetHash)
+    if (matchedTarget) activeTab.value = matchedTarget.key
+    if (window.location.hash !== targetHash) {
+      window.history.replaceState(null, '', targetHash)
+    }
+    return
+  }
+
   const matched = NAV_TABS.find(tab => tab.hash === hash)
-  // 只有命中合法模块才更新 activeTab；未知 hash 会被安全忽略，不会污染状态
   if (matched) activeTab.value = matched.key
+}
+
+// 首次挂载校验会话：命中 Cookie 放行并进入目标页，否则拦截跳至 #/login
+async function verifySessionOnBoot() {
+  authCheckController?.abort()
+  const controller = new AbortController()
+  authCheckController = controller
+
+  try {
+    const status = await checkAuth({ signal: controller.signal })
+    if (controller.signal.aborted) return
+
+    if (status.authenticated) {
+      authUser.value = status.user
+      authNotice.value = ''
+      authState.value = 'authenticated'
+      syncHashFromUrl()
+    } else {
+      authUser.value = null
+      authNotice.value = status.message || '身份认证信息未提供，请先登录'
+      authState.value = 'unauthenticated'
+      syncHashFromUrl()
+    }
+  } catch (error) {
+    if (error?.name === 'AbortError') return
+    authUser.value = null
+    authNotice.value = error?.message || '无法连接登录服务，请先运行 npm run dev:backend'
+    authState.value = 'unauthenticated'
+    syncHashFromUrl()
+  }
+}
+
+// 登录成功回调：刷新状态并跳转到用户原本想去的页签
+function handleLoginSuccess(user) {
+  authUser.value = user || { username: 'admin' }
+  authNotice.value = ''
+  authState.value = 'authenticated'
+  syncHashFromUrl()
+}
+
+// 退出登录：清理后端会话与 Cookie，并由路由守卫切回 #/login
+async function handleLogout() {
+  if (loggingOut.value) return
+  loggingOut.value = true
+  try {
+    await logoutAuth()
+  } catch {
+    // 即使后端已重启离线，前端仍切回登录页防止卡死
+  } finally {
+    loggingOut.value = false
+    sitePlansModalOpen.value = false
+    authUser.value = null
+    authNotice.value = '已安全退出登录'
+    authState.value = 'unauthenticated'
+    pendingTargetHash.value = currentRouteHash.value
+    if (window.location.hash !== LOGIN_ROUTE_HASH) {
+      window.history.replaceState(null, '', LOGIN_ROUTE_HASH)
+    }
+  }
 }
 
 // 切换当前导航模块（响应子组件 TopNavBar 触发的 select-tab 事件）
@@ -1192,6 +1297,19 @@ function changeServiceHour(nextHour) {
 // 清除服务监控地图当前选中的站点（切回全区情景汇总）
 function clearServiceStation() {
   demandMapRef.value?.clearServiceStation?.()
+}
+
+// 点击非研究范围地图区域时，收起右侧详情抽屉（含左缘调宽手柄）
+function handleClickOutsideStudyArea() {
+  if (activeTab.value === 'sites') {
+    siteDrawerOpen.value = false
+    return
+  }
+  if (activeTab.value === 'monitoring') {
+    clearServiceStation()
+    return
+  }
+  selectedGrid.value = null
 }
 
 // 点击「监控告警」中的站点项：在服务监控地图中选中高亮并飞至该站点，同时同步左上角「情景实况」
@@ -1360,13 +1478,10 @@ function resetFilters() {
 
 // 生命周期钩子：组件首次挂载到页面 DOM 后执行
 onMounted(() => {
-  // 如果用户带了 #/monitoring/stations 这类网址进来，先把 activeTab 对齐到地址栏
+  // 先记录用户初始带进来的业务 hash，再由路由守卫调用 GET /api/check-auth 校验登录态
   syncHashFromUrl()
-  // 如果地址栏原本没有 hash，用 replaceState 补全默认 hash（不新增一条历史记录）
-  if (!window.location.hash) {
-    window.history.replaceState(null, '', currentRouteHash.value)
-  }
-  // 监听浏览器的 hashchange（pushState 不会触发它，但用户点浏览器的前进/后退或手动改 URL 会触发）
+  verifySessionOnBoot()
+  // 监听浏览器的 hashchange（防止未登录时手动修改 URL 绕过路由守卫）
   window.addEventListener('hashchange', syncHashFromUrl)
   window.addEventListener('keydown', handleSiteKeydown)
 })
@@ -1376,6 +1491,8 @@ onBeforeUnmount(() => {
   // 移除挂载时注册的全局事件监听，防止内存泄漏或卸载后误触发回调
   window.removeEventListener('hashchange', syncHashFromUrl)
   window.removeEventListener('keydown', handleSiteKeydown)
+  authCheckController?.abort()
+  authCheckController = null
   // 清理服务监控刷新按钮可能尚未触发的定时器，避免组件卸载后悬空回调
   if (serviceRefreshTimer !== null) {
     window.clearTimeout(serviceRefreshTimer)
@@ -1393,6 +1510,20 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
+  <!-- 路由守卫分支 1：首次挂载校验 Cookie 会话中，暂不挂载重型地图组件 -->
+  <div v-if="authState === 'checking'" class="auth-checking-shell" role="status">
+    正在校验登录状态…
+  </div>
+
+  <!-- 路由守卫分支 2：未登录统一拦截展示 #/login 登录页 -->
+  <LoginView
+    v-else-if="authState === 'unauthenticated'"
+    :initial-message="authNotice"
+    @login-success="handleLoginSuccess"
+  />
+
+  <!-- 路由守卫分支 3：认证通过后才挂载顶栏与全屏地图工作区 -->
+  <template v-else>
   <!-- 顶部全局导航栏：在需求分析与服务监控之间按模块切换专属情景控件 -->
   <TopNavBar
     :active-tab="activeTab"
@@ -1412,6 +1543,8 @@ onBeforeUnmount(() => {
     :dark-theme="isDarkTheme"
     :active-measure-tool="activeMeasureTool"
     :measure-count="measureCount"
+    :auth-user="authUser"
+    :logging-out="loggingOut"
     @select-tab="selectTab"
     @change-day-type="changeDayType"
     @change-time-period="changeTimePeriod"
@@ -1427,6 +1560,7 @@ onBeforeUnmount(() => {
     @toggle-theme="toggleTheme"
     @select-measure-tool="handleSelectMeasureTool"
     @clear-measurements="handleClearMeasurements"
+    @logout="handleLogout"
   />
 
   <!-- 全应用 Atlas 全屏地图画布工作区：需求分析、服务监控与新增选址共享同一个 DemandMapCard 实例零重载，左右悬浮岛与底部时间轴随页签无缝切换 -->
@@ -1456,6 +1590,7 @@ onBeforeUnmount(() => {
         @pick-site-point="handlePickSitePoint"
         @scan-blank-spot="handleScanBlankSpot"
         @measure-state-change="handleMeasureStateChange"
+        @click-outside-study-area="handleClickOutsideStudyArea"
       />
 
       <!-- 服务监控全屏悬浮层：Atlas 左侧悬浮岛 + 按需滑出右侧单站抽屉 + 底部可展开 24h 时间轴 -->
@@ -1669,9 +1804,22 @@ onBeforeUnmount(() => {
       </template>
     </section>
   </main>
+  </template>
 </template>
 
 <style scoped>
+.auth-checking-shell {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #f1f5f9;
+  color: #475569;
+  font-size: 13px;
+  font-weight: 500;
+}
+
 /* 全应用 Felt 全屏地图工作区：地图画布 100vw × 100vh 铺底，雾化导航栏与悬浮岛全部浮于画布上方 */
 .workspace-shell {
   position: absolute;

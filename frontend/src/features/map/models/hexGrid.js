@@ -361,3 +361,24 @@ export function findHexGridSummaryAtLngLat(hexGridWgs84, lngLat) {
   }
   return null
 }
+
+// 判断 WGS84 坐标点是否位于研究区行政边界 GeoJSON（Polygon / MultiPolygon / FeatureCollection）内
+export function isPointInsideBoundaryGeoJSON(boundaryGeojson, lngLat) {
+  if (!boundaryGeojson || !Array.isArray(lngLat) || lngLat.length < 2) {
+    return false
+  }
+  const lng = Number(lngLat[0])
+  const lat = Number(lngLat[1])
+  if (!Number.isFinite(lng) || !Number.isFinite(lat)) {
+    return false
+  }
+
+  const point = [lng, lat]
+  const polygons = extractPolygonList(boundaryGeojson)
+  for (const rings of polygons) {
+    if (pointInPolygonRings(point, rings)) {
+      return true
+    }
+  }
+  return false
+}

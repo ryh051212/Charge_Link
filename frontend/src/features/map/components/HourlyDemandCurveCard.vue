@@ -82,10 +82,10 @@ const {
   resetSize,
 } = useResizableCard({
   cardRef,
-  baseWidth: 760,
-  baseHeight: 256,
-  minHeight: 214,
-  maxHeight: 376,
+  baseWidth: 680,
+  baseHeight: 218,
+  minHeight: 192,
+  maxHeight: 344,
   invertY: true,
 })
 
@@ -1217,35 +1217,62 @@ onBeforeUnmount(() => {
   height: 11px;
 }
 
-/* ===== 形态 B：Atlas × Felt 展开态 24h 需求曲线悬浮面板 ===== */
+/* ===== 形态 B：无白框原地舒展 24h 需求曲线轻雾层（与底部胶囊同轴，不突兀） ===== */
 .demand-curve-card {
   position: absolute;
-  left: 344px;
-  right: 204px;
+  left: 50%;
   bottom: 14px;
-  height: 256px;
+  transform: translateX(-50%);
+  width: min(680px, calc(100% - 420px));
+  min-width: 460px;
+  height: 218px;
   z-index: 23;
   border-radius: 16px;
-  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
-  background: var(--felt-surface-strong, rgba(252, 253, 255, 0.78));
-  backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
-  -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
-  box-shadow: var(--felt-shadow);
-  padding: 5px 15px 10px;
+  border: none;
+  background: linear-gradient(
+    180deg,
+    rgba(242, 244, 247, 0.56) 0%,
+    rgba(238, 240, 244, 0.84) 38%,
+    rgba(235, 237, 241, 0.9) 100%
+  );
+  backdrop-filter: blur(18px) saturate(130%);
+  -webkit-backdrop-filter: blur(18px) saturate(130%);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.08);
+  padding: 4px 14px 9px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
   overflow: hidden;
-  transition: right 0.16s ease;
+  transition: left 0.18s ease, width 0.18s ease;
+  animation: demand-dock-unfold 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes demand-dock-unfold {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 10px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .demand-curve-card {
+    animation: none;
+  }
 }
 
 .demand-curve-card.has-right-drawer {
-  right: 408px;
+  left: calc(50% - 10px);
+  width: min(620px, calc(100% - 716px));
+  min-width: 440px;
 }
 
 .demand-curve-card.is-resizing {
   user-select: none;
-  border-color: rgba(37, 99, 235, 0.38);
+  box-shadow: 0 12px 32px rgba(37, 99, 235, 0.14);
 }
 
 .top-resize-strip {
@@ -1335,33 +1362,31 @@ onBeforeUnmount(() => {
 }
 
 .mini-seg-btn.is-active {
-  background: rgba(255, 255, 255, 0.92);
-  color: #2563eb;
+  background: rgba(24, 24, 27, 0.09);
+  color: var(--text-primary, #18181b);
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
 }
 
 .head-ctrl-btn {
   height: 24px;
   padding: 0 8px;
   border-radius: 7px;
-  border: 1px solid rgba(15, 23, 42, 0.085);
-  background: var(--felt-card, rgba(255, 255, 255, 0.56));
+  border: none;
+  background: rgba(24, 24, 27, 0.055);
   font-size: 10.5px;
   font-weight: 500;
-  color: #475569;
+  color: var(--text-secondary, #52525b);
   display: inline-flex;
   align-items: center;
   gap: 4px;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  transition: background-color 0.14s ease, color 0.14s ease;
 }
 
 .head-ctrl-btn:hover {
-  background: rgba(255, 255, 255, 0.9);
-  border-color: rgba(37, 99, 235, 0.28);
-  color: #0f172a;
+  background: rgba(24, 24, 27, 0.1);
+  color: var(--text-primary, #18181b);
 }
 
 .head-ctrl-btn.is-playing {
@@ -1624,26 +1649,24 @@ onBeforeUnmount(() => {
   gap: 4.5px;
   padding: 2.5px 7.5px;
   border-radius: 999px;
-  border: 1px solid rgba(15, 23, 42, 0.075);
-  background: var(--felt-card, rgba(255, 255, 255, 0.56));
+  border: none;
+  background: rgba(24, 24, 27, 0.05);
   font-size: 10px;
-  color: #334155;
+  color: var(--text-secondary, #52525b);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease, transform 0.14s ease;
+  transition: background-color 0.14s ease, opacity 0.14s ease, transform 0.14s ease;
 }
 
 .cat-chip-btn:hover,
 .cat-chip-btn.is-active {
-  background: rgba(255, 255, 255, 0.94);
-  border-color: rgba(37, 99, 235, 0.34);
+  background: rgba(24, 24, 27, 0.1);
   transform: translateY(-0.5px);
 }
 
 .cat-chip-btn.is-pinned {
-  background: rgba(239, 246, 255, 0.92);
-  border-color: rgba(37, 99, 235, 0.45);
+  background: rgba(37, 99, 235, 0.13);
 }
 
 .cat-chip-btn.is-dimmed {

@@ -4,8 +4,9 @@
 - 本文件只负责“收发 HTTP 请求、用 Pydantic 校验入参、按契约返回状态码与 JSON/GeoJSON”；
 - 文件路径白名单放在 backend/paths.py，业务算法放在 backend/coverage.py 与 backend/siting.py。
 
-已接入接口（B1–B6）：
+已接入接口（B1–B10）：
 - GET  /api/health                       服务存活检查（B1）
+- POST /api/login /check-auth /logout    Cookie Session 登录门禁与身份校验（B10）
 - GET  /api/boundary                     魏都区研究边界 GeoJSON（B2）
 - GET  /api/pois                         五类高德 POI 点位 GeoJSON（B3）
 - GET  /api/stations                     S04 247 座充电站 GeoJSON（B3）
@@ -16,16 +17,27 @@
 - GET  /api/site-selection?scenario=     L01 10 分钟新增选址情景 JSON（B3）
 - POST /api/coverage                     按车程阈值计算需求覆盖率与缺口（B4）
 - POST /api/siting/greedy                最大覆盖贪心逐轮选址与前后对比（B5）
-- POST/GET/PATCH/DELETE /api/plans       PostgreSQL 选址方案持久化完整 CRUD 与分页筛选（B6–B7）
+- POST/GET/PATCH/DELETE /api/plans       PostgreSQL 选址方案持久化完整 CRUD（写操作受登录门禁保护）（B6–B7/B10）
 - GET  /api/stations/nearby              PostGIS 空间半径查询附近充电站（B8）
 
 3D 城市场景与实时选址评估接口暂时保留在 frontend/vite.config.js 中间件，后续按专题推进。
 启动方式（仓库根目录）：npm run dev:backend，打开 http://127.0.0.1:8000/docs 可在线调试。
 """
-from fastapi import FastAPI, Query
+from fastapi import Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator
 
+from backend.auth import (
+    AuthConfigError,
+    AuthUnauthorizedError,
+    COOKIE_NAME,
+    clear_session_cookie,
+    read_session,
+    require_auth,
+    revoke_session,
+    set_session_cookie,
+    verify_and_create_session,
+)
 from backend.coverage import GridCoverageInput, calculate_demand_coverage
 from backend.db import DatabaseUnavailableError, get_db_connection
 from backend.paths import (
@@ -53,6 +65,22 @@ app = FastAPI(title="ChargeLink Backend", version="0.1.0")
 def handle_database_unavailable(_request, exc: DatabaseUnavailableError) -> JSONResponse:
     """统一异常处理：数据库未配置或无法连接时返回 HTTP 503，避免暴露 500 堆栈给前端。"""
     return JSONResponse(status_code=503, content={"error": str(exc)})
+
+
+@app.exception_handler(AuthConfigError)
+def handle_auth_config_error(_request, exc: AuthConfigError) -> JSONResponse:
+    """统一异常处理：管理员账号尚未在 .env.local 配置时返回 HTTP 503 清晰中文提示。"""
+    return JSONResponse(status_code=503, content={"error": str(exc)})
+
+
+@app.exception_handler(AuthUnauthorizedError)
+def handle_auth_unauthorized(_request, exc: AuthUnauthorizedError) -> JSONResponse:
+    """统一异常处理：未登录或账号密码错误时返回 HTTP 401，并附上 no-store 响应头防止浏览器缓存。"""
+    return JSONResponse(
+        status_code=401,
+        content={"error": str(exc)},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 # =====================================================================
@@ -97,6 +125,79 @@ def serve_controlled_asset(asset_key: str, media_type: str) -> Response:
 def read_health() -> dict[str, str]:
     """返回服务存活状态；不读取任何外部文件，用来单独判断后端进程是否在线。"""
     return {"status": "ok", "service": "chargelink-backend"}
+
+
+# =====================================================================
+# 二（B）、身份登录、会话检查与退出登录（B10：Cookie Session 门禁）
+# =====================================================================
+
+class LoginRequest(BaseModel):
+    """POST /api/login 请求体：校验用户名与密码非空。"""
+
+    username: str = Field(min_length=1, max_length=64, description="管理员用户名")
+    password: str = Field(min_length=1, max_length=256, description="登录密码")
+
+
+class AuthUserInfo(BaseModel):
+    """当前已登录用户信息（绝不返回密码或内部摘要）。"""
+
+    username: str
+    expires_at: str
+
+
+class AuthStatusResponse(BaseModel):
+    """GET /api/check-auth 与 POST /api/login 成功时的统一返回格式。"""
+
+    authenticated: bool
+    user: AuthUserInfo
+
+
+@app.post("/api/login", response_model=AuthStatusResponse)
+def login(payload: LoginRequest, request: Request, response: Response) -> AuthStatusResponse:
+    """核对管理员账号密码并下发 HttpOnly 会话 Cookie。"""
+    response.headers["Cache-Control"] = "no-store"
+    token, session_data = verify_and_create_session(payload.username, payload.password)
+    set_session_cookie(request, response, token)
+    return AuthStatusResponse(
+        authenticated=True,
+        user=AuthUserInfo(
+            username=session_data["username"],
+            expires_at=session_data["expires_at"],
+        ),
+    )
+
+
+@app.get("/api/check-auth", response_model=AuthStatusResponse)
+def check_auth(request: Request, response: Response) -> Response | AuthStatusResponse:
+    """前端路由守卫专用接口：检查当前 Cookie 是否有效；未登录返回 HTTP 401 并顺手清理过期 Cookie。"""
+    response.headers["Cache-Control"] = "no-store"
+    session_data = read_session(request)
+    if session_data is None:
+        resp = JSONResponse(
+            status_code=401,
+            content={"error": "身份认证信息未提供或已失效，请先登录"},
+            headers={"Cache-Control": "no-store"},
+        )
+        if request.cookies.get(COOKIE_NAME):
+            clear_session_cookie(request, resp)
+        return resp
+
+    return AuthStatusResponse(
+        authenticated=True,
+        user=AuthUserInfo(
+            username=session_data["username"],
+            expires_at=session_data["expires_at"],
+        ),
+    )
+
+
+@app.post("/api/logout")
+def logout(request: Request, response: Response) -> dict[str, bool]:
+    """退出登录：删除服务端会话记录并通知浏览器清空 Cookie。"""
+    response.headers["Cache-Control"] = "no-store"
+    revoke_session(request)
+    clear_session_cookie(request, response)
+    return {"logged_out": True}
 
 
 @app.get("/api/boundary")
@@ -380,8 +481,11 @@ class PlanDeleteResponse(BaseModel):
 
 
 @app.post("/api/plans", response_model=PlanResponse, status_code=201)
-def create_siting_plan(payload: PlanCreateRequest) -> PlanResponse:
-    """保存一条新的选址方案到 PostgreSQL，创建成功返回 HTTP 201 Created。"""
+def create_siting_plan(
+    payload: PlanCreateRequest,
+    _session: dict = Depends(require_auth),
+) -> PlanResponse:
+    """保存一条新的选址方案到 PostgreSQL（受登录门禁保护），创建成功返回 HTTP 201 Created。"""
     with get_db_connection() as conn:
         saved = create_plan(
             conn,
@@ -431,8 +535,12 @@ def read_siting_plan_detail(plan_id: int) -> Response | PlanResponse:
 
 
 @app.patch("/api/plans/{plan_id}", response_model=PlanResponse)
-def patch_siting_plan(plan_id: int, payload: PlanUpdateRequest) -> Response | PlanResponse:
-    """局部更新单条方案（PATCH）：仅修改请求体中显式传入的字段，未传字段保持原值不变。
+def patch_siting_plan(
+    plan_id: int,
+    payload: PlanUpdateRequest,
+    _session: dict = Depends(require_auth),
+) -> Response | PlanResponse:
+    """局部更新单条方案（PATCH，受登录门禁保护）：仅修改请求体中显式传入的字段，未传字段保持原值不变。
 
     关键技巧：model_dump(exclude_unset=True) 会精确区分“客户端没传这个字段”和“客户端显式传了 null”。
     """
@@ -456,8 +564,11 @@ def patch_siting_plan(plan_id: int, payload: PlanUpdateRequest) -> Response | Pl
 
 
 @app.delete("/api/plans/{plan_id}", response_model=PlanDeleteResponse)
-def remove_siting_plan(plan_id: int) -> Response | PlanDeleteResponse:
-    """按路径参数 plan_id 删除单条方案；记录不存在时返回 HTTP 404。"""
+def remove_siting_plan(
+    plan_id: int,
+    _session: dict = Depends(require_auth),
+) -> Response | PlanDeleteResponse:
+    """按路径参数 plan_id 删除单条方案（受登录门禁保护）；记录不存在时返回 HTTP 404。"""
     with get_db_connection() as conn:
         deleted = delete_plan(conn, plan_id)
     if not deleted:

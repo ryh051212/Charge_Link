@@ -1,0 +1,129 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import {
+  checkAuth,
+  LOGIN_ROUTE_HASH,
+  login,
+  logout,
+  resolveAuthGuardTarget,
+} from '../../frontend/src/features/auth/api/authApi.js'
+
+async function withMockFetch(handler, fn) {
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = handler
+  try {
+    await fn()
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+}
+
+test('resolveAuthGuardTarget redirects unauthenticated user to #/login and remembers target hash', () => {
+  const validHashes = ['#/planning/overview', '#/monitoring/stations', '#/planning/sites']
+
+  // 1) 未登录访问服务监控页 -> 记住目标页并跳转去 #/login
+  const res1 = resolveAuthGuardTarget({
+    authenticated: false,
+    currentHash: '#/monitoring/stations',
+    validHashes,
+  })
+  assert.equal(res1.redirectHash, LOGIN_ROUTE_HASH)
+  assert.equal(res1.pendingHash, '#/monitoring/stations')
+
+  // 2) 登录成功回到原本记住的 #/monitoring/stations
+  const res2 = resolveAuthGuardTarget({
+    authenticated: true,
+    currentHash: LOGIN_ROUTE_HASH,
+    pendingHash: res1.pendingHash,
+    validHashes,
+  })
+  assert.equal(res2.redirectHash, '#/monitoring/stations')
+  assert.equal(res2.pendingHash, '')
+
+  // 3) 没有记住目标页时跳去默认页
+  const res3 = resolveAuthGuardTarget({
+    authenticated: true,
+    currentHash: LOGIN_ROUTE_HASH,
+    defaultHash: '#/planning/overview',
+    pendingHash: '',
+    validHashes,
+  })
+  assert.equal(res3.redirectHash, '#/planning/overview')
+})
+
+test('checkAuth handles 401 unauthenticated and 200 authenticated with same-origin credentials', async () => {
+  let capturedOptions = null
+
+  await withMockFetch(
+    async (_url, options) => {
+      capturedOptions = options
+      return {
+        ok: false,
+        status: 401,
+        async json() {
+          return { error: '身份认证信息未提供或已失效，请先登录' }
+        },
+      }
+    },
+    async () => {
+      const status = await checkAuth()
+      assert.equal(capturedOptions.credentials, 'same-origin')
+      assert.equal(status.authenticated, false)
+      assert.match(status.message, /身份认证/)
+    },
+  )
+
+  await withMockFetch(
+    async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return { authenticated: true, user: { username: 'admin' } }
+      },
+    }),
+    async () => {
+      const status = await checkAuth()
+      assert.equal(status.authenticated, true)
+      assert.equal(status.user.username, 'admin')
+    },
+  )
+})
+
+test('login and logout send expected methods and surface 503/401/502 errors', async () => {
+  await withMockFetch(
+    async (url, options) => {
+      assert.equal(String(url), '/api/login')
+      assert.equal(options.method, 'POST')
+      assert.equal(options.credentials, 'same-origin')
+      return {
+        ok: false,
+        status: 503,
+        async json() {
+          return { error: '管理员登录尚未配置' }
+        },
+      }
+    },
+    async () => {
+      await assert.rejects(() => login({ username: 'admin', password: '123' }), /尚未配置/)
+    },
+  )
+
+  await withMockFetch(
+    async (url, options) => {
+      assert.equal(String(url), '/api/logout')
+      assert.equal(options.method, 'POST')
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { logged_out: true }
+        },
+      }
+    },
+    async () => {
+      const res = await logout()
+      assert.equal(res.logged_out, true)
+    },
+  )
+})

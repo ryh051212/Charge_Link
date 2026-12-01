@@ -3,10 +3,10 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { formatServiceTimeLabel } from '../../features/service/models/serviceNav.js'
 import { MEASURE_TOOL_OPTIONS } from '../../features/map/models/mapMeasure.js'
 
-// 仿 Felt × Atlas 风格极简顶部工具栏（48px 全宽贴顶 + 单色线框图标 + 悬停功能浮标 + 暗夜黑主题切换）：
+// 仿 Felt × Atlas 风格一体化悬浮磨砂顶部导航栏（48px 悬浮圆角 + 单色线框图标 + 悬停功能浮标 + 暗夜黑主题切换）：
 // - 左区：Charge⚡Link 极简字标 + 三模块切换；
-// - 中区：Felt 空间测量下拉菜单（Pin / Line / Polygon / Circle）+ 点击展开式「时间情景」浮窗；
-// - 右区：2D/3D 切换 + 复位全景 + Atlas 黑色系配色切换按钮（紧邻重置/主操作左侧）+ 模块专属操作。
+// - 中区：左置平铺「工作日/周末」与 4 节点拖拉时间滑轨 + 右置纯图标 Felt 空间测量下拉菜单（Pin / Line / Polygon / Circle）；
+// - 右区：2D/3D 切换 + 复位全景 + Atlas 暗夜黑配色切换 + 模块专属操作（需求页重置为刷新图标按钮）+ 仿 Google 圆形登录头像与账号弹窗（退出账号收拢其内）。
 
 const props = defineProps({
   activeTab: {
@@ -77,6 +77,14 @@ const props = defineProps({
     type: Number,
     default: 0,
   },
+  authUser: {
+    type: Object,
+    default: null,
+  },
+  loggingOut: {
+    type: Boolean,
+    default: false,
+  },
 })
 
 const emit = defineEmits([
@@ -95,6 +103,7 @@ const emit = defineEmits([
   'toggle-theme',
   'select-measure-tool',
   'clear-measurements',
+  'logout',
 ])
 
 const isMonitoringTab = computed(() => props.activeTab === 'monitoring')
@@ -102,6 +111,25 @@ const isSitesTab = computed(() => props.activeTab === 'sites')
 
 const toolsMenuOpen = ref(false)
 const toolsMenuRef = ref(null)
+const userMenuOpen = ref(false)
+const userMenuRef = ref(null)
+const resettingSpin = ref(false)
+let resetSpinTimer = null
+
+const userInitial = computed(() => {
+  const name = String(props.authUser?.username || 'A').trim()
+  return (name.slice(0, 1) || 'A').toUpperCase()
+})
+
+const sessionExpiryLabel = computed(() => {
+  const raw = props.authUser?.expires_at
+  if (!raw) return 'HttpOnly Cookie 会话已生效'
+  const date = new Date(raw)
+  if (Number.isNaN(date.getTime())) return 'HttpOnly Cookie 会话已生效'
+  const hh = String(date.getHours()).padStart(2, '0')
+  const mm = String(date.getMinutes()).padStart(2, '0')
+  return `会话有效至 ${hh}:${mm}`
+})
 
 const SITE_TIME_RANGE_BY_PERIOD = {
   early_morning: '00:00-06:00',
@@ -162,6 +190,34 @@ function getTimeNodeLabel(option) {
 
 function toggleToolsMenu() {
   toolsMenuOpen.value = !toolsMenuOpen.value
+  if (toolsMenuOpen.value) {
+    userMenuOpen.value = false
+  }
+}
+
+function toggleUserMenu() {
+  userMenuOpen.value = !userMenuOpen.value
+  if (userMenuOpen.value) {
+    toolsMenuOpen.value = false
+  }
+}
+
+function handleLogoutClick() {
+  if (props.loggingOut) return
+  userMenuOpen.value = false
+  emit('logout')
+}
+
+function handleResetClick() {
+  resettingSpin.value = true
+  if (resetSpinTimer !== null) {
+    window.clearTimeout(resetSpinTimer)
+  }
+  resetSpinTimer = window.setTimeout(() => {
+    resettingSpin.value = false
+    resetSpinTimer = null
+  }, 420)
+  emit('reset-filters')
 }
 
 function handleChooseMeasureTool(toolId) {
@@ -184,11 +240,15 @@ function handleDocClick(event) {
   if (toolsMenuOpen.value && toolsMenuRef.value && !toolsMenuRef.value.contains(event.target)) {
     toolsMenuOpen.value = false
   }
+  if (userMenuOpen.value && userMenuRef.value && !userMenuRef.value.contains(event.target)) {
+    userMenuOpen.value = false
+  }
 }
 
 function handleDocKeydown(event) {
   if (event.key === 'Escape') {
     if (toolsMenuOpen.value) toolsMenuOpen.value = false
+    if (userMenuOpen.value) userMenuOpen.value = false
     return
   }
   // 忽略输入框内的快捷键按键，避免打断搜索检索
@@ -200,6 +260,7 @@ function handleDocKeydown(event) {
   const matchedTool = MEASURE_TOOL_OPTIONS.find(tool => tool.shortcut === key)
   if (matchedTool) {
     toolsMenuOpen.value = false
+    userMenuOpen.value = false
     const nextTool = props.activeMeasureTool === matchedTool.id ? '' : matchedTool.id
     emit('select-measure-tool', nextTool)
   }
@@ -213,6 +274,10 @@ onMounted(() => {
 onBeforeUnmount(() => {
   document.removeEventListener('click', handleDocClick)
   document.removeEventListener('keydown', handleDocKeydown)
+  if (resetSpinTimer !== null) {
+    window.clearTimeout(resetSpinTimer)
+    resetSpinTimer = null
+  }
 })
 </script>
 
@@ -636,14 +701,96 @@ onBeforeUnmount(() => {
         <div class="felt-tip-host is-right">
           <button
             type="button"
-            class="felt-done-btn"
-            @click="emit('reset-filters')"
+            class="felt-icon-btn"
+            aria-label="重置全部筛选与测量"
+            @click="handleResetClick"
           >
-            重置
+            <svg
+              class="felt-ico refresh-icon"
+              :class="{ 'is-spinning': resettingSpin }"
+              viewBox="0 0 18 18"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path d="M14.6 9a5.6 5.6 0 1 1-1.5-3.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              <path d="M14.8 3.2v2.9h-2.9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
           </button>
           <div class="felt-hover-tip" role="tooltip">
             <strong>重置全部筛选</strong>
             <span>恢复默认工作日·上午情景，并清除选中网格与测量结果</span>
+          </div>
+        </div>
+      </template>
+
+      <!-- 仿 Google 风格已登录用户头像（纯圆形头像按钮，点击弹出账号信息卡，将退出账号收拢其中） -->
+      <template v-if="props.authUser">
+        <span class="felt-divider" aria-hidden="true"></span>
+        <div
+          ref="userMenuRef"
+          class="google-user-wrap felt-tip-host is-right"
+          :class="{ 'is-popover-open': userMenuOpen }"
+        >
+          <button
+            type="button"
+            class="google-avatar-btn"
+            :class="{ 'is-open': userMenuOpen }"
+            :aria-expanded="userMenuOpen"
+            aria-haspopup="dialog"
+            :aria-label="`账号菜单：${props.authUser.username}`"
+            @click="toggleUserMenu"
+          >
+            <span class="google-avatar-circle">{{ userInitial }}</span>
+          </button>
+
+          <div class="felt-hover-tip" role="tooltip">
+            <strong>ChargeLink 账号</strong>
+            <span>{{ props.authUser.username }} · 点击查看账号与退出登录</span>
+          </div>
+
+          <div
+            v-if="userMenuOpen"
+            class="google-account-card"
+            role="dialog"
+            aria-label="当前登录账号信息"
+          >
+            <div class="gac-top-bar">
+              <span class="gac-identity">{{ props.authUser.username }} · ChargeLink</span>
+              <button
+                type="button"
+                class="gac-close-btn"
+                aria-label="关闭账号面板"
+                @click="userMenuOpen = false"
+              >
+                <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                </svg>
+              </button>
+            </div>
+
+            <div class="gac-profile">
+              <div class="gac-avatar-lg" aria-hidden="true">
+                <span>{{ userInitial }}</span>
+                <span class="gac-online-dot"></span>
+              </div>
+              <strong class="gac-greeting">你好，{{ props.authUser.username }}！</strong>
+              <span class="gac-session-meta">{{ sessionExpiryLabel }}</span>
+            </div>
+
+            <div class="gac-action-sheet">
+              <button
+                type="button"
+                class="gac-signout-btn"
+                :disabled="props.loggingOut"
+                @click="handleLogoutClick"
+              >
+                <svg class="gac-signout-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+                  <path d="M7.5 3.2H4.8A1.8 1.8 0 0 0 3 5v8a1.8 1.8 0 0 0 1.8 1.8h2.7" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" />
+                  <path d="M11.6 12.2 14.8 9l-3.2-3.2M14.5 9H7.2" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span>{{ props.loggingOut ? '正在退出账号…' : '退出账号' }}</span>
+              </button>
+            </div>
           </div>
         </div>
       </template>
@@ -655,7 +802,7 @@ onBeforeUnmount(() => {
 /* ==================== Felt × Atlas 一体化悬浮磨砂玻璃导航栏 ==================== */
 .top-navbar {
   position: fixed;
-  top: 10px;
+  top: 5px;
   left: 14px;
   right: 14px;
   z-index: 36;
@@ -1289,6 +1436,207 @@ onBeforeUnmount(() => {
   font-weight: 600;
   color: var(--text-secondary, #52525b);
   white-space: nowrap;
+}
+
+/* ==================== 仿 Google 登录头像按钮与账号弹窗卡片 ==================== */
+.google-user-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.google-avatar-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 2px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  cursor: pointer;
+  transition: background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.google-avatar-btn:hover {
+  background: rgba(24, 24, 27, 0.08);
+}
+
+.google-avatar-btn.is-open {
+  background: rgba(37, 99, 235, 0.14);
+  box-shadow: 0 0 0 2px var(--accent-border, rgba(37, 99, 235, 0.3));
+}
+
+.google-avatar-circle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #2563eb 0%, #4f46e5 100%);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  user-select: none;
+  box-shadow: 0 1px 3px rgba(37, 99, 235, 0.28);
+}
+
+.google-account-card {
+  position: absolute;
+  top: calc(100% + 10px);
+  right: 0;
+  z-index: 65;
+  width: 268px;
+  padding: 12px 14px 14px;
+  border-radius: 20px;
+  border: 1px solid var(--border-hairline, rgba(24, 24, 27, 0.1));
+  background: var(--surface-card, #eef0f4);
+  box-shadow:
+    0 14px 36px rgba(15, 23, 42, 0.16),
+    0 2px 8px rgba(15, 23, 42, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.gac-top-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 24px;
+}
+
+.gac-identity {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary, #52525b);
+  max-width: 196px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gac-close-btn {
+  position: absolute;
+  right: -2px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-muted, #71717a);
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.gac-close-btn:hover {
+  background: rgba(24, 24, 27, 0.07);
+  color: var(--text-primary, #18181b);
+}
+
+.gac-close-btn svg {
+  width: 14px;
+  height: 14px;
+}
+
+.gac-profile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 0 4px;
+}
+
+.gac-avatar-lg {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 56px;
+  height: 56px;
+  margin-bottom: 4px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #2563eb 0%, #4f46e5 100%);
+  color: #ffffff;
+  font-size: 23px;
+  font-weight: 700;
+  user-select: none;
+  box-shadow: 0 6px 16px rgba(37, 99, 235, 0.26);
+}
+
+.gac-online-dot {
+  position: absolute;
+  right: 1px;
+  bottom: 1px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: #10b981;
+  border: 2.5px solid var(--surface-card, #eef0f4);
+}
+
+.gac-greeting {
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--text-primary, #18181b);
+}
+
+.gac-session-meta {
+  font-size: 11px;
+  color: var(--text-muted, #71717a);
+  font-variant-numeric: tabular-nums;
+}
+
+.gac-action-sheet {
+  padding: 4px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.82);
+  border: 1px solid var(--border-hairline, rgba(24, 24, 27, 0.07));
+}
+
+.gac-signout-btn {
+  width: 100%;
+  height: 38px;
+  padding: 0 14px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary, #18181b);
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.gac-signout-btn:hover:not(:disabled) {
+  background: rgba(220, 38, 38, 0.08);
+  color: #dc2626;
+}
+
+.gac-signout-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.gac-signout-ico {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
 }
 
 .btn-icon {

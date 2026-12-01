@@ -167,6 +167,9 @@ function chargelinkAssetApiPlugin() {
 const FASTAPI_ORIGIN = 'http://127.0.0.1:8000'
 const FASTAPI_PROXY_ROUTES = {
   '/api/health': FASTAPI_ORIGIN,
+  '/api/login': FASTAPI_ORIGIN,
+  '/api/check-auth': FASTAPI_ORIGIN,
+  '/api/logout': FASTAPI_ORIGIN,
   '/api/boundary': FASTAPI_ORIGIN,
   '/api/pois': FASTAPI_ORIGIN,
   '/api/stations': FASTAPI_ORIGIN,

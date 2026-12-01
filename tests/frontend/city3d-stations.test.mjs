@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import test from 'node:test'
 import { resolveAssetFile } from '../../scripts/lib/source-paths.mjs'
+import { buildStationModelPlacements } from '../../frontend/src/features/map/models/city3dPlacement.js'
 import {
   buildLiveChargingStations3D,
   buildSiteBuffer3DGeoJSON,
@@ -96,11 +97,73 @@ test('buildLiveChargingStations3D 区分露天光伏雨棚与楼内地库屋顶�
   assert.ok(result.liveVehicles.features.some(f => f.properties.stationId === 'st_outdoor' && f.properties.part === 'ev_soc_track'))
   assert.ok(result.chargePulse.features.some(f => f.properties.stationId === 'st_outdoor' && f.properties.part === 'ev_soc_fill'))
   assert.ok(result.chargePulse.features.some(f => f.properties.stationId === 'st_outdoor' && f.properties.part === 'charge_beam'))
-  // 楼内地库站全部构件均在所属建筑屋顶（>= 27.9m）以上，严防穿墙
+  // 未打开剖视时屋顶只显示状态提示，地库的车位和车辆不绘制。
   const indoorStructs = result.stationStructures.features.filter(f => f.properties.stationId === 'st_indoor')
-  assert.ok(indoorStructs.length >= 4)
+  assert.equal(indoorStructs.length, 3)
   assert.ok(indoorStructs.some(f => f.properties.part === 'indoor_gauge_fill'))
   assert.ok(indoorStructs.every(f => f.properties.base >= 27.9))
+  assert.ok(result.liveVehicles.features.every(f => f.properties.stationId !== 'st_indoor'))
+})
+
+test('按道路轴线排布露天站，室内站绑定实际建筑轮廓和地标组', () => {
+  const outdoor = { id: 'outdoor', coordinates: [113.83, 34.03], dcGuns: 5 }
+  const indoor = { id: 'indoor', coordinates: [113.832, 34.03], dcGuns: 8 }
+  const ring = [[113.8318, 34.0297], [113.8322, 34.0297], [113.8322, 34.0303], [113.8318, 34.0303], [113.8318, 34.0297]]
+  const polygon = { type: 'Polygon', coordinates: [ring] }
+  const { placements, indoorHits } = buildStationModelPlacements({
+    stations: [outdoor, indoor],
+    buildings: { features: [{ properties: { id: 0, h: 21, n: '测试车库' }, geometry: polygon }] },
+    landmarks: { features: [{ properties: { key: 'test', base: 20, height: 28 }, geometry: polygon }] },
+    roads: { features: [{ geometry: { type: 'LineString', coordinates: [[113.829, 34.0295], [113.831, 34.0295]] } }] },
+  })
+  assert.equal(placements.get('outdoor').headingRad, 0)
+  assert.deepEqual(placements.get('outdoor').center, outdoor.coordinates)
+  assert.equal(placements.get('indoor').indoor, true)
+  assert.deepEqual(placements.get('indoor').hostIds, [0])
+  assert.equal(placements.get('indoor').landmarkKey, 'test')
+  assert.equal(placements.get('indoor').roofHeight, 28)
+  assert.deepEqual(indoorHits.features.map(feature => feature.properties.stationId), ['indoor', 'indoor'])
+})
+
+test('远景保留站点概况，剖视分页保留真实枪数、车位编号与可点选车辆状态', () => {
+  const station = {
+    id: 'garage',
+    name: '测试地库',
+    coordinates: [113.83, 34.03],
+    dcGuns: 12,
+    acGuns: 7,
+    dcGunRatedKw: 120,
+    acGunRatedKw: 7,
+    placementType: 'underground_or_indoor',
+    hostBuildingHeightM: 26,
+    publicAccess: true,
+    openingHours: '00:00-24:00',
+  }
+  const parameters = { stations: [station], detailBounds: [], activeHour: 18 }
+  const overview = buildLiveChargingStations3D(parameters)
+  assert.equal(overview.stationPoints.features[0].properties.totalGuns, 19)
+  assert.equal(overview.details.length, 0)
+  assert.equal(overview.bayLabels.features.length, 0)
+
+  const viewed = { ...parameters, cutawayStationId: 'garage' }
+  const first = buildLiveChargingStations3D(viewed)
+  const second = buildLiveChargingStations3D({ ...viewed, focusedDetail: { stationId: 'garage', page: 1 } })
+  assert.equal(second.bayLabels.features[0].properties.label, '13')
+  const bays = [...first.details, ...second.details].filter(item => item.bayNumber)
+  assert.deepEqual(bays.map(bay => bay.bayNumber), Array.from({ length: 19 }, (_, i) => i + 1))
+  assert.equal(bays.filter(item => item.bayState === 'charging').length, overview.summary.totalChargingVehicles)
+  assert.ok(bays.slice(0, 12).every(item => item.ratedPowerKw === 120))
+  assert.ok(bays.slice(12).every(item => item.ratedPowerKw === 7))
+  assert.ok(first.stationStructures.features.every(feature => !feature.properties.part.startsWith('indoor_')))
+  for (const feature of first.liveVehicles.features.filter(feature => feature.properties.part === 'ev_body')) {
+    const item = first.details.find(detail => detail.itemId === feature.properties.itemId)
+    assert.equal(item.bayState, 'charging')
+    assert.ok(item.socPercent >= 35 && item.socPercent <= 92)
+  }
+
+  const closed = buildLiveChargingStations3D({ ...viewed, stations: [{ ...station, publicAccess: false }] })
+  assert.ok(closed.details.length > 0)
+  assert.ok(closed.details.every(item => item.bayState === 'closed' && item.socPercent === null))
 })
 
 test('S08 物理去重归档资产满足无近距重复且完整区分露天与地库', () => {
