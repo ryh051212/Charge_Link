@@ -1,9 +1,15 @@
 <script setup>
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   DAY_TYPE_LABELS,
   TIME_PERIOD_LABELS,
 } from '../models/gridDemand.js'
+import { POI_CATEGORIES } from '../models/poiLayers.js'
+import {
+  BUILDING_COLOR_MODES,
+  BUILDING_PRESET_COLORS,
+  createDefault3DConfig,
+} from '../models/map3dStyle.js'
 
 // Atlas × Felt 风格「需求分析」右侧按需滑出网格详情抽屉（336px，自适应内容高度）：
 // 1. 仅在选中六边形网格时于右侧滑出（不遮挡地图与右下角图例），集中呈现需求指数 Hero、核心 KPI、格内充电站清单与五类功能占比条；
@@ -20,7 +26,7 @@ const EDITORIAL_CATEGORY_COLORS = {
 const props = defineProps({
   selectedGrid: {
     type: Object,
-    required: true,
+    default: null,
   },
   gridDetail: {
     type: Object,
@@ -38,9 +44,39 @@ const props = defineProps({
     type: String,
     default: 'morning',
   },
+  is3dMode: {
+    type: Boolean,
+    default: false,
+  },
+  activeTab: {
+    type: String,
+    default: 'demand',
+  },
+  map3dConfig: {
+    type: Object,
+    default: () => createDefault3DConfig(),
+  },
 })
 
-const emit = defineEmits(['close', 'focus-station'])
+const emit = defineEmits(['close', 'focus-station', 'update-3d-config', 'reset-3d-config'])
+
+// 进入 3D 时默认展示「3D 设计」Tab，并与「格内信息」共用同一个右侧侧边栏
+const activeSubTab = ref(props.is3dMode ? 'design3d' : 'grid')
+
+watch(
+  () => props.is3dMode,
+  (in3D) => {
+    activeSubTab.value = in3D ? 'design3d' : 'grid'
+  },
+)
+
+const showSubTabBar = computed(() => props.is3dMode && props.activeTab === 'demand')
+const isShowing3DTab = computed(() => props.is3dMode && (activeSubTab.value === 'design3d' || props.activeTab !== 'demand'))
+const resolved3DConfig = computed(() => ({ ...createDefault3DConfig(), ...(props.map3dConfig || {}) }))
+
+function patch3DConfig(patch) {
+  emit('update-3d-config', patch)
+}
 
 // 左边缘调宽
 const customWidth = ref(null)
@@ -199,31 +235,183 @@ const periodLabel = computed(() => (
 
     <header class="drawer-head">
       <div class="drawer-identity">
-        <div class="drawer-title-row">
-          <span class="hex-chip">
-            <svg viewBox="0 0 14 14" fill="none" aria-hidden="true">
-              <path d="M7 1.6 12 4.5v5L7 12.4 2 9.5v-5L7 1.6Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
-            </svg>
-            <span>{{ props.selectedGrid.gridId }}</span>
-          </span>
-          <span class="dom-badge">{{ props.gridDetail?.dominantZone?.label || '功能均衡区' }}</span>
-        </div>
-        <p class="drawer-sub">
-          {{ periodLabel }} · {{ rankText }}
-        </p>
+        <template v-if="isShowing3DTab">
+          <div class="drawer-title-row">
+            <span class="hex-chip is-3d">3D 设计</span>
+            <span class="dom-badge">{{ props.activeTab === 'demand' ? '建筑融合' : '建筑外观' }}</span>
+          </div>
+          <p class="drawer-sub">
+            {{ props.activeTab === 'demand' ? '建筑鲜明度表需求大小，地面扇形表功能占比' : '调节全城 3D 建筑物着色样式' }}
+          </p>
+        </template>
+        <template v-else-if="props.selectedGrid">
+          <div class="drawer-title-row">
+            <span class="hex-chip">
+              <svg viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                <path d="M7 1.6 12 4.5v5L7 12.4 2 9.5v-5L7 1.6Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+              </svg>
+              <span>{{ props.selectedGrid.gridId }}</span>
+            </span>
+            <span class="dom-badge">{{ props.gridDetail?.dominantZone?.label || '功能均衡区' }}</span>
+          </div>
+          <p class="drawer-sub">
+            {{ periodLabel }} · {{ rankText }}
+          </p>
+        </template>
+        <template v-else>
+          <div class="drawer-title-row">
+            <span class="hex-chip">格内信息</span>
+          </div>
+          <p class="drawer-sub">未选中六边形网格</p>
+        </template>
       </div>
       <button
         type="button"
         class="drawer-close-btn"
-        aria-label="关闭网格详情抽屉"
-        title="关闭详情"
+        aria-label="关闭右侧侧边栏"
+        title="关闭"
         @click="emit('close')"
       >
         ×
       </button>
     </header>
 
-    <div class="drawer-scroll">
+    <!-- 进入 3D 界面时，在同一个侧边栏顶部提供极简 Tab 切换：3D 设计 | 格内信息 -->
+    <div v-if="showSubTabBar" class="drawer-tab-bar" role="tablist" aria-label="右侧侧边栏切换">
+      <button
+        type="button"
+        role="tab"
+        class="drawer-tab-btn"
+        :class="{ 'is-active': activeSubTab === 'design3d' }"
+        :aria-selected="activeSubTab === 'design3d'"
+        @click="activeSubTab = 'design3d'"
+      >
+        3D 设计
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="drawer-tab-btn"
+        :class="{ 'is-active': activeSubTab === 'grid' }"
+        :aria-selected="activeSubTab === 'grid'"
+        @click="activeSubTab = 'grid'"
+      >
+        格内信息
+        <span v-if="props.selectedGrid?.gridId" class="tab-grid-tag">{{ props.selectedGrid.gridId }}</span>
+      </button>
+    </div>
+
+    <!-- Tab A：极简 3D 设计面板 -->
+    <div v-if="isShowing3DTab" class="drawer-scroll design3d-scroll">
+      <section class="design3d-card">
+        <div class="design3d-head">
+          <h3 class="section-title">建筑物配色</h3>
+          <label class="design3d-toggle">
+            <input
+              type="checkbox"
+              :checked="resolved3DConfig.buildingsVisible"
+              @change="patch3DConfig({ buildingsVisible: $event.target.checked })"
+            />
+            <span>显示</span>
+          </label>
+        </div>
+
+        <div class="design3d-seg" role="radiogroup" aria-label="建筑物配色模式">
+          <button
+            v-for="mode in BUILDING_COLOR_MODES"
+            :key="mode.id"
+            type="button"
+            class="design3d-seg-btn"
+            :class="{ 'is-active': resolved3DConfig.buildingColorMode === mode.id }"
+            :disabled="!resolved3DConfig.buildingsVisible"
+            @click="patch3DConfig({ buildingColorMode: mode.id })"
+          >
+            {{ mode.label }}
+          </button>
+        </div>
+
+        <p v-if="resolved3DConfig.buildingColorMode === 'dominant_zone'" class="design3d-note">
+          色相表示主导功能区，高需求片区建筑鲜亮、低需求保持素灰
+        </p>
+
+        <div
+          v-if="resolved3DConfig.buildingColorMode === 'custom' && resolved3DConfig.buildingsVisible"
+          class="design3d-color-row"
+        >
+          <div class="design3d-swatches">
+            <button
+              v-for="preset in BUILDING_PRESET_COLORS"
+              :key="preset.id"
+              type="button"
+              class="design3d-swatch"
+              :class="{ 'is-active': resolved3DConfig.buildingCustomColor.toLowerCase() === preset.color.toLowerCase() }"
+              :style="{ backgroundColor: preset.color }"
+              :title="preset.label"
+              :aria-label="`建筑颜色：${preset.label}`"
+              @click="patch3DConfig({ buildingCustomColor: preset.color })"
+            />
+          </div>
+          <label class="design3d-picker" title="自定义建筑颜色">
+            <input
+              type="color"
+              :value="resolved3DConfig.buildingCustomColor"
+              @input="patch3DConfig({ buildingCustomColor: $event.target.value })"
+            />
+            <span>{{ resolved3DConfig.buildingCustomColor }}</span>
+          </label>
+        </div>
+      </section>
+
+      <section v-if="props.activeTab === 'demand'" class="design3d-card">
+        <div class="design3d-head">
+          <h3 class="section-title">地面功能饼盘</h3>
+          <label class="design3d-toggle">
+            <input
+              type="checkbox"
+              :checked="resolved3DConfig.groundSectorsVisible"
+              @change="patch3DConfig({ groundSectorsVisible: $event.target.checked })"
+            />
+            <span>显示</span>
+          </label>
+        </div>
+
+        <p class="design3d-note">铺于建筑底座下方：圆盘越大需求越高，扇形角度为功能区占比</p>
+
+        <label class="design3d-slider">
+          <span>柔和度</span>
+          <input
+            type="range"
+            min="0.14"
+            max="0.54"
+            step="0.02"
+            :disabled="!resolved3DConfig.groundSectorsVisible"
+            :value="resolved3DConfig.groundSectorsOpacity"
+            @input="patch3DConfig({ groundSectorsOpacity: Number($event.target.value) })"
+          />
+          <strong>{{ Math.round(resolved3DConfig.groundSectorsOpacity * 100) }}%</strong>
+        </label>
+
+        <div class="design3d-legend" aria-label="功能区配色图例">
+          <span v-for="cat in POI_CATEGORIES" :key="cat.id" class="design3d-legend-item">
+            <span class="design3d-dot" :style="{ backgroundColor: cat.color }" />
+            <span>{{ cat.label }}</span>
+          </span>
+        </div>
+      </section>
+
+      <div class="design3d-footer">
+        <button type="button" class="design3d-reset-btn" @click="emit('reset-3d-config')">
+          恢复默认样式
+        </button>
+      </div>
+    </div>
+
+    <!-- Tab B：原有格内信息详情 -->
+    <div v-else-if="!props.selectedGrid" class="drawer-scroll drawer-empty-state">
+      <p>点击地图上的六边形或需求柱，即可查看该网格的详细需求与功能构成。</p>
+    </div>
+
+    <div v-else class="drawer-scroll">
       <!-- 1. 相对需求指数 Hero -->
       <section class="demand-hero">
         <div class="hero-top">
@@ -903,5 +1091,263 @@ const periodLabel = computed(() => (
   font-weight: 600;
   color: #64748b;
   font-variant-numeric: tabular-nums;
+}
+
+/* 3D 设计与格内信息共用侧边栏 Tab 与极简控件样式 */
+.hex-chip.is-3d {
+  background: rgba(37, 99, 235, 0.12);
+  color: #1d4ed8;
+}
+
+.drawer-tab-bar {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  margin: 0 14px 10px;
+  padding: 3px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.055);
+}
+
+.drawer-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  font-size: 12px;
+  font-weight: 600;
+  color: #475569;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.drawer-tab-btn:hover {
+  color: #0f172a;
+}
+
+.drawer-tab-btn.is-active {
+  background: #ffffff;
+  color: #2563eb;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.09);
+}
+
+.tab-grid-tag {
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(37, 99, 235, 0.1);
+  color: #2563eb;
+  font-size: 10px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.design3d-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.design3d-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(15, 23, 42, 0.07);
+  background: var(--felt-card, rgba(255, 255, 255, 0.64));
+}
+
+.design3d-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.design3d-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #475569;
+  cursor: pointer;
+}
+
+.design3d-toggle input {
+  accent-color: #2563eb;
+}
+
+.design3d-seg {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+}
+
+.design3d-seg-btn {
+  height: 30px;
+  padding: 0 6px;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.85);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #475569;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.design3d-seg-btn:hover:not(:disabled) {
+  border-color: rgba(37, 99, 235, 0.4);
+  color: #2563eb;
+}
+
+.design3d-seg-btn.is-active {
+  border-color: #2563eb;
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.design3d-seg-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.design3d-color-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(248, 250, 252, 0.9);
+  border: 1px solid rgba(15, 23, 42, 0.06);
+}
+
+.design3d-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.design3d-swatch {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1.5px solid rgba(15, 23, 42, 0.18);
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+.design3d-swatch.is-active {
+  outline: 2px solid #2563eb;
+  outline-offset: 1px;
+}
+
+.design3d-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #475569;
+  cursor: pointer;
+}
+
+.design3d-picker input {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.design3d-note {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: #64748b;
+}
+
+.design3d-slider {
+  display: grid;
+  grid-template-columns: 56px 1fr 34px;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: #334155;
+}
+
+.design3d-slider input[type='range'] {
+  width: 100%;
+  accent-color: #2563eb;
+  cursor: pointer;
+}
+
+.design3d-slider strong {
+  text-align: right;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: #0f172a;
+}
+
+.design3d-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding-top: 4px;
+}
+
+.design3d-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: #475569;
+}
+
+.design3d-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.design3d-footer {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.design3d-reset-btn {
+  padding: 4px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #64748b;
+  cursor: pointer;
+}
+
+.design3d-reset-btn:hover {
+  background: rgba(15, 23, 42, 0.05);
+  color: #2563eb;
+}
+
+.drawer-empty-state {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 160px;
+  text-align: center;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #64748b;
 }
 </style>

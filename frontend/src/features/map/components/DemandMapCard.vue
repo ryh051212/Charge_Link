@@ -33,7 +33,6 @@ import {
   clampHexSideLength,
   extractGridFeatureSummary,
   findHexGridSummaryAtLngLat,
-  generateWeiduHexGrid,
   HEX_SIDE_DEFAULT_M,
   HEX_SIDE_MAX_M,
   HEX_SIDE_MIN_M,
@@ -47,17 +46,22 @@ import {
 } from '../models/poiLayers.js'
 // 导入网格需求指数与格内要素统计模型
 import {
-  buildGridDemandSnapshot,
   buildTopDemandGrids,
   getGridDemandDetail,
-  spatialIndexPointsToHexGrid,
 } from '../models/gridDemand.js'
+import { useDemandGrids } from '../composables/useDemandGrids.js'
 // 导入浏览器定位与标记管理组合式函数
 import { useMapLocation } from '../composables/useMapLocation.js'
 // 导入仿高德右下角底图图层切换器子组件
 import MapBasemapSwitcher from './MapBasemapSwitcher.vue'
 // 导入全画布浅灰 3D 城市空间沙盘组件（点击 3D 时无缝切换，含实时充电站车辆与选址缓冲区/待建设区）
 import Weidu3DCityCanvas from './Weidu3DCityCanvas.vue'
+// 导入 3D 建筑融合着色与地面功能区扇形拼盘计算模型
+import {
+  buildHexZoneSectorsGeoJSON,
+  createDefault3DConfig,
+  enrichHexGridFor3D,
+} from '../models/map3dStyle.js'
 // 导入服务监控纯数据模型（单站详情已升级为右侧 Atlas 悬浮抽屉，与需求分析共享同一个高德地图实例）
 import { formatStationShortTitle } from '../../service/models/serviceLiveStatus.js'
 import {
@@ -140,6 +144,11 @@ const props = defineProps({
   activeMeasureTool: {
     type: String,
     default: '',
+  },
+  // 右侧 3D 设计侧边栏下发的建筑配色与需求功能柱配置
+  map3dConfig: {
+    type: Object,
+    default: () => createDefault3DConfig(),
   },
 })
 
@@ -234,7 +243,6 @@ const stationsVisible = ref(true)
 const stationTotalCount = ref(0)
 
 // 【状态区 7：原始 WGS84 空间要素缓存】
-const rawHexGridWgs84 = shallowRef(null)
 const rawPoisWgs84 = shallowRef(null)
 const rawStationsWgs84 = shallowRef(null)
 const rawDedupStationsWgs84 = shallowRef(null)
@@ -453,20 +461,20 @@ watch(
   { immediate: true },
 )
 
-// 【计算流水线 ①：点落网格空间索引】
-const spatialGridIndex = computed(() => {
-  if (!rawHexGridWgs84.value) return null
-  return spatialIndexPointsToHexGrid(
-    rawHexGridWgs84.value,
-    rawPoisWgs84.value,
-    rawStationsWgs84.value,
-  )
-})
-
-// 【计算流水线 ②：全区需求与车主规模快照】
-const demandSnapshot = computed(() => {
-  if (!spatialGridIndex.value) return null
-  return buildGridDemandSnapshot(spatialGridIndex.value, props.dayType, props.timePeriod)
+// 需求图可调整展示边长，选址始终使用和 L01 路网耗时对应的分析网格。
+const {
+  displayGrid: rawHexGridWgs84,
+  displayIndex: spatialGridIndex,
+  displayDemand: demandSnapshot,
+  siteGrid,
+  siteAnalysis,
+} = useDemandGrids({
+  boundary: rawBoundaryGeojson,
+  displaySideM: hexSideLengthM,
+  pois: rawPoisWgs84,
+  stations: rawStationsWgs84,
+  dayType: () => props.dayType,
+  timePeriod: () => props.timePeriod,
 })
 
 // 【计算流水线 ③：当前选中格详情】
@@ -474,26 +482,24 @@ const selectedGridDetail = computed(() => (
   getGridDemandDetail(demandSnapshot.value, props.selectedGrid?.gridId)
 ))
 
-// 为 3D 实景城市底面合成带实时需求指数的六边形 GeoJSON
-const enrichedHexGridFor3D = computed(() => {
-  const raw = rawHexGridWgs84.value
-  if (!raw?.features?.length) return null
-  const byId = demandSnapshot.value?.byGridId || {}
-  return {
-    type: 'FeatureCollection',
-    features: raw.features.map(feat => {
-      const gid = feat?.properties?.gridId
-      const metric = gid ? byId[gid] : null
-      return {
-        ...feat,
-        properties: {
-          ...feat.properties,
-          demandIndex: typeof metric?.demandIndex === 'number' ? metric.demandIndex : null,
-        },
-      }
-    }),
-  }
-})
+// 为 3D 实景城市底面合成带实时需求指数与建筑需求融合着色的六边形 GeoJSON
+const enrichedHexGridFor3D = computed(() => (
+  enrichHexGridFor3D(
+    rawHexGridWgs84.value,
+    demandSnapshot.value,
+    props.map3dConfig,
+    { darkMode: Boolean(props.darkTheme) },
+  )
+))
+
+// 为每个六边形地面生成柔和的功能区扇形拼盘 GeoJSON（半径表需求大小，扇形表五类功能占比）
+const hexZoneSectorsFor3D = computed(() => (
+  buildHexZoneSectorsGeoJSON(
+    rawHexGridWgs84.value,
+    demandSnapshot.value,
+    props.selectedGrid?.gridId || '',
+  )
+))
 
 // 为 3D 实景城市底面输出当前生效的服务监控 10 分钟泰森 GeoJSON
 const activeVoronoiFor3D = computed(() => {
@@ -535,6 +541,7 @@ const topDemandGrids = computed(() => (
 const panelContext = computed(() => ({
   gridDetail: selectedGridDetail.value,
   demandSnapshot: demandSnapshot.value,
+  siteAnalysis: siteAnalysis.value,
   topDemandGrids: topDemandGrids.value,
   hexGridStats: hexGridStats.value,
   activeMode: activeMode.value,
@@ -1587,13 +1594,8 @@ function handleMapClick(event) {
 
 // 根据研究区边界与安全边长生成 WGS84 六边形网格，转为 GCJ-02 并用高德 Polygon 渲染
 function rebuildHexGrid() {
-  if (!map || !AMapRef || !rawBoundaryWgs84) return
-
-  const clampedSide = clampHexSideLength(hexSideLengthM.value)
-  hexSideLengthM.value = clampedSide
-
-  const hexGridWgs84 = generateWeiduHexGrid(rawBoundaryWgs84, clampedSide)
-  rawHexGridWgs84.value = hexGridWgs84
+  const hexGridWgs84 = rawHexGridWgs84.value
+  if (!map || !AMapRef || !hexGridWgs84) return
 
   clearHexGridOverlays()
 
@@ -2398,20 +2400,14 @@ function clearSiteSelectionOverlays() {
   siteReliefHoverMarker = null
 }
 
-function getStandard500mHexFeatureMap() {
-  let sourceFC = rawHexGridWgs84.value
-  if (!sourceFC || hexSideLengthM.value !== HEX_SIDE_DEFAULT_M) {
-    if (rawBoundaryWgs84) {
-      sourceFC = generateWeiduHexGrid(rawBoundaryWgs84, HEX_SIDE_DEFAULT_M)
-    }
-  }
+const siteHexFeaturesById = computed(() => {
   const byId = new Map()
-  for (const feat of sourceFC?.features || []) {
+  for (const feat of siteGrid.value?.features || []) {
     const gid = feat?.properties?.gridId
     if (gid) byId.set(String(gid), feat)
   }
   return byId
-}
+})
 
 function buildSiteHexLabelHtml(gridId, state, mode, compactMode = false) {
   if (!state) return ''
@@ -2456,7 +2452,7 @@ function syncSiteSelectionOverlays({ fitView = false } = {}) {
   const gapAnalysis = ctx?.gapAnalysis || null
   if (!zone || !activePlan?.evaluation?.gridStates) return
 
-  const hexById = getStandard500mHexFeatureMap()
+  const hexById = siteHexFeaturesById.value
   if (hexById.size === 0) return
 
   const gridStates = activePlan.evaluation.gridStates
@@ -2986,7 +2982,7 @@ watch(
 )
 
 watch(
-  [() => props.siteSelectionContext, siteActiveMode, isSitesTab, rawHexGridWgs84, mapLoaded],
+  [() => props.siteSelectionContext, siteActiveMode, isSitesTab, siteGrid, mapLoaded],
   ([ctx, , sitesTab]) => {
     if (!sitesTab) {
       clearSiteSelectionOverlays()
@@ -3519,7 +3515,6 @@ onBeforeUnmount(() => {
   voronoiCacheByScenario.clear()
   rawBoundaryWgs84 = null
   rawBoundaryGeojson.value = null
-  rawHexGridWgs84.value = null
   rawPoisWgs84.value = null
   rawStationsWgs84.value = null
   rawRoadSpeedsWgs84.value = null
@@ -3591,9 +3586,11 @@ onBeforeUnmount(() => {
         :stations="dedupStationsFor3D"
         :selected-station-id="selectedServiceStationId"
         :hex-grid-geojson="enrichedHexGridFor3D"
+        :demand-zone-sectors-geojson="hexZoneSectorsFor3D"
         :selected-grid-id="props.selectedGrid?.gridId || ''"
         :voronoi-geojson="activeVoronoiFor3D"
         :site-selection-context="props.siteSelectionContext"
+        :map3d-config="props.map3dConfig"
         @bearing-change="handle3DBearingChange"
         @zoom-change="handle3DZoomChange"
         @select-station="handle3DSelectStation"

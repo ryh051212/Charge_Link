@@ -18,6 +18,7 @@ import {
   fetchSiteSelectionScenario,
 } from './features/map/api/mapData.js'
 import { pointInPolygonRings } from './features/map/models/hexGrid.js'
+import { createDefault3DConfig } from './features/map/models/map3dStyle.js'
 import {
   buildCandidateImpactSummary,
   buildComparisonPlans,
@@ -267,11 +268,13 @@ const siteActiveZone = computed(() => (
   siteScenarioData.value ? buildDistrictAllZone(siteScenarioData.value) : null
 ))
 
+const siteAnalysis = computed(() => gridPanelContext.value?.siteAnalysis || null)
+
 const siteGapAnalysis = computed(() => {
   const data = siteScenarioData.value
   const zone = siteActiveZone.value
   if (!data || !zone) return null
-  const hexFeatures = gridPanelContext.value?.rawHexGridWgs84?.features || []
+  const hexFeatures = siteAnalysis.value?.hexGrid?.features || []
   const hexFeaturesById = new Map()
   for (const feat of hexFeatures) {
     const gid = feat?.properties?.gridId
@@ -280,7 +283,7 @@ const siteGapAnalysis = computed(() => {
   return buildDistrictDemandServiceGap({
     gridIds: zone.gridIds || [],
     gridBaselines: data.gridBaselines || {},
-    demandSnapshot: gridPanelContext.value?.demandSnapshot || null,
+    demandSnapshot: siteAnalysis.value?.demandSnapshot || null,
     hexFeaturesById,
   })
 })
@@ -295,7 +298,7 @@ const siteZoneCandidates = computed(() => {
   const custom = siteCustomCandidates.value
   return enrichCandidatesWithPlanningSignals({
     candidates: [...custom, ...preset],
-    demandSnapshot: gridPanelContext.value?.demandSnapshot || null,
+    demandSnapshot: siteAnalysis.value?.demandSnapshot || null,
     gridBaselines: data.gridBaselines || {},
     checklistByCandidateId: siteChecklistByCandidateId.value,
     zoneGridIds: zone.gridIds || [],
@@ -312,7 +315,7 @@ const siteMergedTravelMinutes = computed(() => ({
 const siteDemandByGridId = computed(() => {
   const zone = siteActiveZone.value
   if (!zone) return {}
-  return buildGridDemandValueMap(zone.gridIds, gridPanelContext.value?.demandSnapshot || null)
+  return buildGridDemandValueMap(zone.gridIds, siteAnalysis.value?.demandSnapshot || null)
 })
 
 const siteOptimalRanking = computed(() => {
@@ -407,7 +410,7 @@ const sitePostImpact = computed(() => {
     gridBaselines: data.gridBaselines,
     candidateTravelMinutes: siteMergedTravelMinutes.value,
     demandByGridId: siteDemandByGridId.value,
-    demandSnapshot: gridPanelContext.value?.demandSnapshot || null,
+    demandSnapshot: siteAnalysis.value?.demandSnapshot || null,
     stations: serviceMapContext.value?.stations || [],
     roadSpeedsGeojson: serviceMapContext.value?.rawRoadSpeeds || null,
     dayType: dayType.value,
@@ -427,27 +430,45 @@ const siteActivePlanSpatialImpact = computed(() => {
     gridBaselines: data.gridBaselines,
     candidateTravelMinutes: siteMergedTravelMinutes.value,
     demandByGridId: siteDemandByGridId.value,
-    demandSnapshot: gridPanelContext.value?.demandSnapshot || null,
+    demandSnapshot: siteAnalysis.value?.demandSnapshot || null,
     selectedCandidateIds: plan?.selectedIds || [],
     travelLimitMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
   })
 })
 
-// 方案库弹窗草稿：把当前地图情景、预算、已选候选点与覆盖率（0..1）打包透传给 SitePlansModal
+// 方案库弹窗草稿：把当前地图情景、预算、已选候选点、覆盖率（0..1）与轻量快照打包透传给 SitePlansModal
 const siteCurrentPlanDraft = computed(() => {
   const rawPct = siteActivePlanSpatialImpact.value?.afterCoveragePct
   const coverageRate = Number.isFinite(rawPct)
     ? Math.max(0, Math.min(1, Number((rawPct / 100).toFixed(4))))
     : null
+  const selectedIds = Array.isArray(siteActivePlan.value?.selectedIds)
+    ? siteActivePlan.value.selectedIds
+    : []
+  const allCandidates = siteZoneCandidates.value || []
+  const snapshotCandidates = selectedIds
+    .map(id => allCandidates.find(c => c && c.id === id))
+    .filter(Boolean)
+    .map(cand => ({
+      id: cand.id,
+      name: cand.name || cand.shortName || cand.id,
+      coordinates: Array.isArray(cand.coordinates) ? cand.coordinates : null,
+      isCustom: cand.sourceType === 'custom_map_pick' || String(cand.id).startsWith('custom_'),
+      searchRadiusM: cand.searchRadiusM || siteSearchRadiusM.value,
+      stationConfig: cand.stationConfig || siteStationConfig.value,
+    }))
+
   return {
     scenario: `${dayType.value}_${timePeriod.value}`,
     scenarioLabel: siteScenarioTag.value,
     thresholdMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
     maxStations: siteMaxStations.value,
-    selectedCandidateIds: Array.isArray(siteActivePlan.value?.selectedIds)
-      ? siteActivePlan.value.selectedIds
-      : [],
+    selectedCandidateIds: selectedIds,
     coverageRate,
+    snapshot: {
+      stationConfig: siteStationConfig.value,
+      candidates: snapshotCandidates,
+    },
   }
 })
 
@@ -468,7 +489,7 @@ const siteLocalHexImpact = computed(() => {
   return computeLocalHexImpact({
     anchorCandidate,
     planCandidates,
-    hexGridGeojson: gridPanelContext.value?.rawHexGridWgs84 || null,
+    hexGridGeojson: siteAnalysis.value?.hexGrid || null,
     spatialImpact: spatial,
     stations: serviceMapContext.value?.stations || [],
     stationConfig: siteStationConfig.value,
@@ -652,6 +673,141 @@ function handleResetSitePlan() {
   siteSelectedCandidateId.value = siteActiveZone.value?.candidateIds?.[0] || ''
   siteActivePlanKey.value = ''
   siteDrawerOpen.value = false
+}
+
+// A1：从 PostgreSQL 方案库一键回显已保存方案到当前地图工作区
+async function handleApplySavedPlan(plan) {
+  if (!plan) return
+  sitePlansModalOpen.value = false
+
+  // 1. 解析并切换情景（如 weekday_night -> dayType='weekday', timePeriod='night'）
+  const [nextDay, ...restPeriod] = String(plan.scenario || '').split('_')
+  const nextPeriod = restPeriod.join('_')
+  const validDays = new Set(['weekday', 'weekend'])
+  const validPeriods = new Set(['early_morning', 'morning', 'afternoon', 'night'])
+  let scenarioChanged = false
+  if (validDays.has(nextDay) && nextDay !== dayType.value) {
+    dayType.value = nextDay
+    scenarioChanged = true
+  }
+  if (validPeriods.has(nextPeriod) && nextPeriod !== timePeriod.value) {
+    timePeriod.value = nextPeriod
+    scenarioChanged = true
+  }
+  if (scenarioChanged) {
+    await loadSiteSelectionData()
+  }
+
+  // 2. 还原预算与站型配置
+  if (Number.isFinite(Number(plan.max_stations))) {
+    handleChangeSiteMaxStations(Number(plan.max_stations))
+  }
+  const snap = plan.snapshot && typeof plan.snapshot === 'object' ? plan.snapshot : {}
+  if (snap.stationConfig && typeof snap.stationConfig === 'object') {
+    siteStationConfig.value = computeStationConfigMetrics(snap.stationConfig)
+  }
+
+  // 3. 若快照里包含自定义坐标落点，调用选址评估接口把它重新落回地图
+  const snapCandidates = Array.isArray(snap.candidates) ? snap.candidates : []
+  const customSnap = snapCandidates.find(
+    c => c?.isCustom && Array.isArray(c.coordinates) && c.coordinates.length >= 2,
+  )
+  if (customSnap) {
+    const [lng, lat] = customSnap.coordinates
+    const radiusM = customSnap.searchRadiusM || siteSearchRadiusM.value
+    const cfg = customSnap.stationConfig || siteStationConfig.value
+    const scenarioKey = `${dayType.value}_${timePeriod.value}`
+    sitePickHint.value = `正在恢复方案「${plan.name}」的自定义站点…`
+    try {
+      const result = await evaluateSiteSelectionPoint({
+        lng,
+        lat,
+        radiusM,
+        stationClearanceM: siteStationClearanceM.value,
+        maxLandPricePerM2: siteMaxLandPricePerM2.value,
+        pinExact: true,
+        stationConfig: cfg,
+        scenarioKey,
+      })
+      const restoredId = String(customSnap.id || `custom_P1_${Date.now()}`)
+      const restoredCandidate = {
+        id: restoredId,
+        code: 'P1',
+        zoneId: result.zoneId || DISTRICT_ALL_ZONE_ID,
+        zoneCode: '魏都全区',
+        rawId: restoredId,
+        name: customSnap.name || `${result.snappedRoadName || '片区道路'}（回显落点）`,
+        shortName: `回显 · ${customSnap.name || restoredId}`,
+        address: `${result.snappedRoadName || '片区道路'}旁回显站点（${Number(lng).toFixed(4)}°E, ${Number(lat).toFixed(4)}°N）`,
+        sourceType: 'custom_map_pick',
+        sourceLabel: '方案回显站点',
+        gridId: result.gridId || null,
+        clickCoordinates: [lng, lat],
+        coordinates: result.coordinates || [lng, lat],
+        searchRadiusM: radiusM,
+        stationClearanceM: siteStationClearanceM.value,
+        stationConfig: result.stationConfig || cfg,
+        landUseContext: result.landUseContext || '综合用地',
+        estimatedLandPricePerM2: result.estimatedLandPricePerM2 ?? null,
+        landPriceTier: result.landPriceTier || null,
+        estimatedLandCostWan: result.estimatedLandCostWan ?? null,
+        estimatedTotalCostWan: result.estimatedTotalCostWan ?? null,
+        costPerformanceLabel: result.costPerformanceLabel || null,
+        costPerformanceScore: result.costPerformanceScore ?? null,
+        snapDistM: result.snapDistM,
+        snappedRoadName: result.snappedRoadName,
+        feasible: result.feasible !== false,
+        blockReasons: result.blockReasons || [],
+        feasibilityChecks: result.checks || [],
+        nearbyParking: result.nearbyParking || null,
+        nearestExistingStation: result.nearestExistingStation || null,
+        defaultChecklist: {
+          parking: result.nearbyParking ? 'passed' : 'pending',
+          land: 'pending',
+          roadAccess: result.feasible !== false ? 'passed' : 'blocked',
+          power: 'pending',
+        },
+      }
+      siteCustomCandidates.value = [restoredCandidate]
+      siteCustomTravelMinutesById.value = { [restoredId]: result.travelMinutes || {} }
+      siteSelectedCandidateId.value = restoredId
+      siteSelectedContourRegion.value = null
+      siteDrawerOpen.value = true
+      siteActivePlanKey.value = `only_${restoredId}`
+      sitePickHint.value = `已从方案库恢复「${plan.name}」`
+      demandMapRef.value?.focusSiteCandidate?.(restoredCandidate)
+      return
+    } catch (error) {
+      sitePickError.value = error?.message || '恢复自定义点位失败，已尝试切换至预设方案'
+    }
+  }
+
+  // 4. 预设候选点回显：匹配对应的对比方案并聚焦第一个选中站点
+  const targetIds = Array.isArray(plan.selected_candidate_ids) ? plan.selected_candidate_ids : []
+  const matchedPlan = siteComparisonPlans.value.find(p => (
+    p.selectedIds.length === targetIds.length
+    && p.selectedIds.every((id, idx) => id === targetIds[idx])
+  )) || (targetIds.length === 1
+    ? siteComparisonPlans.value.find(p => p.key === `only_${targetIds[0]}`)
+    : null)
+
+  if (matchedPlan) {
+    siteActivePlanKey.value = matchedPlan.key
+  } else if (targetIds.length === 0) {
+    siteActivePlanKey.value = 'baseline'
+  }
+
+  const firstId = targetIds[0]
+  if (firstId) {
+    const cand = siteZoneCandidates.value.find(c => c.id === firstId)
+    if (cand) {
+      siteSelectedCandidateId.value = cand.id
+      siteSelectedContourRegion.value = null
+      siteDrawerOpen.value = true
+      demandMapRef.value?.focusSiteCandidate?.(cand)
+    }
+  }
+  sitePickHint.value = `已从方案库加载「${plan.name}」`
 }
 
 function handleClearSiteBuffer() {
@@ -1379,7 +1535,42 @@ function handleTogglePoiCategory(categoryId) {
 }
 
 function handleCloseDemandDrawer() {
+  demand3DDrawerOpen.value = false
   selectedGrid.value = null
+}
+
+// 3D 模式设计与右侧抽屉联动：进入 3D 界面默认打开右侧 3D 设计侧边栏
+const map3DConfig = ref(createDefault3DConfig())
+const demand3DDrawerOpen = ref(false)
+
+watch(
+  () => Boolean(serviceMapContext.value?.is3DMode),
+  (in3D) => {
+    demand3DDrawerOpen.value = in3D
+  },
+)
+
+const showDemandRightDrawer = computed(() => (
+  Boolean(selectedGrid.value) || (Boolean(serviceMapContext.value?.is3DMode) && demand3DDrawerOpen.value)
+))
+
+const showStandalone3DDesignDrawer = computed(() => {
+  if (activeTab.value === 'demand') return false
+  if (!serviceMapContext.value?.is3DMode || !demand3DDrawerOpen.value) return false
+  if (activeTab.value === 'monitoring' && serviceMapContext.value?.selectedStation) return false
+  if (activeTab.value === 'sites' && siteShowRightDrawer.value) return false
+  return true
+})
+
+function handleUpdate3DConfig(patch) {
+  map3DConfig.value = {
+    ...map3DConfig.value,
+    ...patch,
+  }
+}
+
+function handleReset3DConfig() {
+  map3DConfig.value = createDefault3DConfig()
 }
 
 function handleOpenFull24hGridView() {
@@ -1579,6 +1770,7 @@ onBeforeUnmount(() => {
         :site-selection-context="siteMapPayload"
         :dark-theme="isDarkTheme"
         :active-measure-tool="activeMeasureTool"
+        :map3d-config="map3DConfig"
         @select-grid="selectGrid"
         @panel-context-change="handlePanelContextChange"
         @service-map-context="handleServiceMapContext"
@@ -1654,7 +1846,7 @@ onBeforeUnmount(() => {
       <template v-else-if="activeTab === 'sites'">
         <SiteLeftIsland
           :boundary-geojson="serviceMapContext.boundaryGeojson"
-          :hex-grid-geojson="gridPanelContext.rawHexGridWgs84"
+          :hex-grid-geojson="siteAnalysis?.hexGrid"
           :stations="serviceMapContext.stations"
           :buffer-candidate="siteBufferCandidate"
           :has-placed-site="siteCustomCandidates.length > 0"
@@ -1716,7 +1908,7 @@ onBeforeUnmount(() => {
           :spatial-impact="siteActivePlanSpatialImpact"
           :local-impact="siteLocalHexImpact"
           :boundary-geojson="serviceMapContext.boundaryGeojson"
-          :hex-grid-geojson="gridPanelContext.rawHexGridWgs84"
+          :hex-grid-geojson="siteAnalysis?.hexGrid"
           :stations="serviceMapContext.stations"
           :candidates="siteZoneCandidates"
           :relieved-stations="sitePostImpact?.relief?.relievedStations || []"
@@ -1754,6 +1946,7 @@ onBeforeUnmount(() => {
           :open="sitePlansModalOpen"
           :current-draft="siteCurrentPlanDraft"
           @close="sitePlansModalOpen = false"
+          @apply-plan="handleApplySavedPlan"
         />
       </template>
 
@@ -1781,14 +1974,19 @@ onBeforeUnmount(() => {
         />
 
         <DemandGridDrawer
-          v-if="selectedGrid"
+          v-if="showDemandRightDrawer"
           :selected-grid="selectedGrid"
           :grid-detail="gridPanelContext.gridDetail || null"
           :demand-snapshot="gridPanelContext.demandSnapshot || null"
           :day-type="dayType"
           :time-period="timePeriod"
+          :is3d-mode="Boolean(serviceMapContext.is3DMode)"
+          :active-tab="activeTab"
+          :map3d-config="map3DConfig"
           @close="handleCloseDemandDrawer"
           @focus-station="handleFocusStation"
+          @update-3d-config="handleUpdate3DConfig"
+          @reset-3d-config="handleReset3DConfig"
         />
 
         <HourlyDemandCurveCard
@@ -1797,11 +1995,23 @@ onBeforeUnmount(() => {
           :time-period="timePeriod"
           :selected-grid="selectedGrid"
           :grid-detail="gridPanelContext.gridDetail || null"
-          :has-right-drawer="Boolean(selectedGrid)"
+          :has-right-drawer="showDemandRightDrawer"
           @change-time-period="changeTimePeriod"
           @change-day-type="changeDayType"
         />
       </template>
+
+      <!-- 非需求分析页签进入 3D 且未打开专属抽屉时，在右侧复用同一套极简 3D 设计侧边栏 -->
+      <DemandGridDrawer
+        v-if="showStandalone3DDesignDrawer"
+        :selected-grid="null"
+        :is3d-mode="true"
+        :active-tab="activeTab"
+        :map3d-config="map3DConfig"
+        @close="demand3DDrawerOpen = false"
+        @update-3d-config="handleUpdate3DConfig"
+        @reset-3d-config="handleReset3DConfig"
+      />
     </section>
   </main>
   </template>

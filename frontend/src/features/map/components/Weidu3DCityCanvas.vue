@@ -10,6 +10,11 @@ import {
   STATION_3D_POWER_BANDS,
 } from '../models/city3dStations.js'
 import { buildStationModelPlacements, STATION_BAYS_PER_PAGE, STATION_DETAIL_ZOOM } from '../models/city3dPlacement.js'
+import {
+  buildMapLibreBuildingColorExpression,
+  createDefault3DConfig,
+  tagBuildingsWithHexGridId,
+} from '../models/map3dStyle.js'
 import { WEIDU_CENTER_WGS84 } from '../config/basemaps.js'
 
 // MapLibre GL v6 将渲染 Worker 拆分为独立 ESM 文件，在 Vite 预构建与生产打包下显式指定其静态 URL
@@ -45,6 +50,10 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  demandZoneSectorsGeojson: {
+    type: Object,
+    default: null,
+  },
   selectedGridId: {
     type: String,
     default: '',
@@ -64,6 +73,10 @@ const props = defineProps({
   darkMode: {
     type: Boolean,
     default: false,
+  },
+  map3dConfig: {
+    type: Object,
+    default: () => createDefault3DConfig(),
   },
 })
 
@@ -92,6 +105,7 @@ let initialized = false
 let pulseRafId = null
 let pendingCameraTarget = null
 let floatingStationMarkers = []
+let lastTaggedBuildingsKey = ''
 
 const EMPTY_FC = { type: 'FeatureCollection', features: [] }
 
@@ -205,6 +219,12 @@ const demandHexOverlayGeoJSON = computed(() => {
   return props.hexGridGeojson
 })
 
+// 需求分析六边形地面功能区扇形拼盘（仅需求页显示，零柱体铺在建筑下方）
+const demandZoneSectorsOverlayGeoJSON = computed(() => {
+  if (props.activeTab !== 'demand' || !props.demandZoneSectorsGeojson?.features?.length) return EMPTY_FC
+  return props.demandZoneSectorsGeojson
+})
+
 // 服务监控泰森多边形底面（仅服务监控页显示）
 const monitoringVoronoiGeoJSON = computed(() => {
   if (props.activeTab !== 'monitoring' || !props.voronoiGeojson?.features?.length) return EMPTY_FC
@@ -233,6 +253,7 @@ function buildWeiduLightGrey3DStyle() {
       buildings: { type: 'geojson', data: '/api/city3d/layer?name=buildings', tolerance: 0.45 },
       hero_3d: { type: 'geojson', data: '/api/city3d/layer?name=landmarks' },
       demand_hex: { type: 'geojson', data: demandHexOverlayGeoJSON.value },
+      demand_zone_sectors: { type: 'geojson', data: demandZoneSectorsOverlayGeoJSON.value },
       voronoi_overlay: { type: 'geojson', data: monitoringVoronoiGeoJSON.value },
       site_buffer_fill: { type: 'geojson', data: siteBuffer3D.value.bufferFill },
       site_buffer_wall: { type: 'geojson', data: siteBuffer3D.value.bufferWall },
@@ -299,6 +320,32 @@ function buildWeiduLightGrey3DStyle() {
             ],
           ],
           'fill-opacity': 0.28,
+        },
+      },
+      // 需求分析地面功能区柔和扇形拼盘（半径映射需求大小，扇形角度映射五类功能占比，位于建筑下方零穿模）
+      {
+        id: 'demand-zone-sectors-fill',
+        type: 'fill',
+        source: 'demand_zone_sectors',
+        layout: {
+          visibility: 'none',
+        },
+        paint: {
+          'fill-color': ['coalesce', ['get', 'color'], '#94a3b8'],
+          'fill-opacity': 0.28,
+        },
+      },
+      {
+        id: 'demand-zone-sectors-outline',
+        type: 'line',
+        source: 'demand_zone_sectors',
+        layout: {
+          visibility: 'none',
+        },
+        paint: {
+          'line-color': 'rgba(255, 255, 255, 0.72)',
+          'line-width': 0.8,
+          'line-opacity': 0.65,
         },
       },
       {
@@ -698,6 +745,7 @@ function syncDynamicSources() {
   updateGeoJSONSource('site_buildable_3d', siteBuffer3D.value.buildableZones)
   updateGeoJSONSource('site_relief_lines', siteReliefLinesGeoJSON.value)
   updateGeoJSONSource('demand_hex', demandHexOverlayGeoJSON.value)
+  updateGeoJSONSource('demand_zone_sectors', demandZoneSectorsOverlayGeoJSON.value)
   updateGeoJSONSource('voronoi_overlay', monitoringVoronoiGeoJSON.value)
 
   if (map.getLayer('demand-hex-line')) {
@@ -1088,6 +1136,7 @@ function ensureMapInitialized(startCamera = null) {
     apply3DThemePalette()
     updateDetailBounds()
     syncDynamicSources()
+    sync3DVisualConfig()
     syncChargingSources()
     syncFloatingStationMarkers()
     void loadStationPlacement()
@@ -1346,6 +1395,7 @@ function apply3DThemePalette() {
       ? '#d91b6b'
       : ['coalesce', ['get', 'color'], '#2563eb'])
   }
+  sync3DVisualConfig()
 }
 
 watch(
@@ -1360,6 +1410,65 @@ watch(
   () => {
     syncDynamicSources()
   },
+)
+
+function sync3DVisualConfig() {
+  if (!map || !ready.value) return
+  const cfg = { ...createDefault3DConfig(), ...(props.map3dConfig || {}) }
+
+  // 1. 为全城建筑打上所属六边形 gridId（仅在建筑数据和六边形网格就绪或网格变更时执行一次）
+  if (placementGeometry.value?.buildings && props.hexGridGeojson?.features?.length) {
+    const firstFeat = props.hexGridGeojson.features[0]?.properties || {}
+    const tagKey = `${props.hexGridGeojson.features.length}_${firstFeat.sideLengthM || ''}`
+    if (lastTaggedBuildingsKey !== tagKey) {
+      const tagged = tagBuildingsWithHexGridId(placementGeometry.value.buildings, props.hexGridGeojson)
+      updateGeoJSONSource('buildings', tagged)
+      lastTaggedBuildingsKey = tagKey
+    }
+  }
+
+  // 2. 更新 3D 建筑物图层显隐与融合配色（功能分区按需求显色 / 白模 / 自定义色）
+  if (map.getLayer('city-buildings-3d')) {
+    map.setLayoutProperty('city-buildings-3d', 'visibility', cfg.buildingsVisible ? 'visible' : 'none')
+    const colorExpr = buildMapLibreBuildingColorExpression(
+      props.hexGridGeojson,
+      cfg.buildingColorMode,
+      cfg.buildingCustomColor,
+      { darkMode: Boolean(props.darkMode) },
+    )
+    map.setPaintProperty('city-buildings-3d', 'fill-extrusion-color', colorExpr)
+  }
+
+  // 3. 更新需求分析地面功能区柔和扇形拼盘（位于建筑底座下方，零穿模零遮挡）
+  const showSectors = props.activeTab === 'demand'
+    && Boolean(cfg.groundSectorsVisible)
+    && Boolean(demandZoneSectorsOverlayGeoJSON.value?.features?.length)
+  updateGeoJSONSource('demand_zone_sectors', demandZoneSectorsOverlayGeoJSON.value)
+
+  const sectorOpacity = Math.max(0.12, Math.min(0.6, Number(cfg.groundSectorsOpacity) || 0.28))
+  if (map.getLayer('demand-zone-sectors-fill')) {
+    map.setLayoutProperty('demand-zone-sectors-fill', 'visibility', showSectors ? 'visible' : 'none')
+    map.setPaintProperty('demand-zone-sectors-fill', 'fill-opacity', sectorOpacity)
+  }
+  if (map.getLayer('demand-zone-sectors-outline')) {
+    map.setLayoutProperty('demand-zone-sectors-outline', 'visibility', showSectors ? 'visible' : 'none')
+    map.setPaintProperty(
+      'demand-zone-sectors-outline',
+      'line-color',
+      props.darkMode ? 'rgba(15, 23, 42, 0.5)' : 'rgba(255, 255, 255, 0.78)',
+    )
+  }
+  if (map.getLayer('demand-hex-fill')) {
+    map.setPaintProperty('demand-hex-fill', 'fill-opacity', showSectors ? 0.05 : 0.26)
+  }
+}
+
+watch(
+  [() => props.map3dConfig, () => props.hexGridGeojson, demandZoneSectorsOverlayGeoJSON, () => props.activeTab, placementGeometry],
+  () => {
+    sync3DVisualConfig()
+  },
+  { deep: true },
 )
 
 watch(liveStations3D, syncChargingSources)

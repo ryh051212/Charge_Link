@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import test from 'node:test'
+import { ref } from 'vue'
 import { SCENARIO_DEFINITIONS } from '../../scripts/lib/road-speed-model.mjs'
 import { ASSET_FILES, resolveAssetFile } from '../../scripts/lib/source-paths.mjs'
 import { evaluateCustomSitePoint } from '../../scripts/lib/site-selection-router.mjs'
@@ -8,6 +9,67 @@ import {
   evaluateSiteSelectionPoint,
   fetchSiteSelectionScenario,
 } from '../../frontend/src/features/map/api/mapData.js'
+import { useDemandGrids } from '../../frontend/src/features/map/composables/useDemandGrids.js'
+import {
+  buildGridDemandValueMap,
+  enrichCandidatesWithPlanningSignals,
+  rankOptimalCandidates,
+  solveGreedyMaxCoverage,
+} from '../../frontend/src/features/sites/models/siteSelection.js'
+
+test('changing the demand map from 500m to 800m preserves the L01 site ranking and selection order', () => {
+  const readAsset = key => JSON.parse(fs.readFileSync(resolveAssetFile(key), 'utf8'))
+  const displaySideM = ref(500)
+  const dayType = ref('weekday')
+  const timePeriod = ref('morning')
+  const pois = ref(null)
+  const { displayGrid, displayDemand, siteAnalysis } = useDemandGrids({
+    boundary: readAsset('boundary'),
+    displaySideM,
+    pois,
+    stations: readAsset('stations'),
+    dayType,
+    timePeriod,
+  })
+  const { candidates, gridBaselines, candidateTravelMinutes } = readAsset('siteSelection_weekday_morning')
+  const zoneGridIds = Object.keys(gridBaselines)
+  const firstGridId = zoneGridIds[0]
+  assert.equal(buildGridDemandValueMap([firstGridId], siteAnalysis.value.demandSnapshot)[firstGridId], null)
+  pois.value = readAsset('pois')
+
+  function evaluateCurrentSites() {
+    const { demandSnapshot } = siteAnalysis.value
+    const demandByGridId = buildGridDemandValueMap(zoneGridIds, demandSnapshot)
+    const inputs = {
+      candidates: enrichCandidatesWithPlanningSignals({ candidates, demandSnapshot, gridBaselines, zoneGridIds }),
+      zoneGridIds,
+      gridBaselines,
+      candidateTravelMinutes,
+      demandByGridId,
+      maxStations: 2,
+      travelLimitMinutes: 10,
+    }
+    return { demandByGridId, ranking: rankOptimalCandidates(inputs), result: solveGreedyMaxCoverage(inputs) }
+  }
+
+  const analysis500m = siteAnalysis.value
+  assert.strictEqual(displayGrid.value, analysis500m.hexGrid)
+  assert.strictEqual(displayDemand.value, analysis500m.demandSnapshot)
+  assert.equal(analysis500m.hexGrid.features.length, zoneGridIds.length)
+  const before = evaluateCurrentSites()
+  assert.equal(before.result.evaluation.demandBasis, 'estimated_demand')
+  assert.deepEqual(before.result.selectedIds, ['zone_center_B', 'zone_north_A'])
+
+  displaySideM.value = 800
+  assert.equal(displayGrid.value.metadata.sideLengthM, 800)
+  assert.equal(displayDemand.value.totalGridCount, 79)
+  assert.strictEqual(siteAnalysis.value, analysis500m)
+  assert.deepEqual(evaluateCurrentSites(), before)
+
+  timePeriod.value = 'night'
+  assert.strictEqual(siteAnalysis.value.hexGrid, analysis500m.hexGrid)
+  assert.equal(siteAnalysis.value.demandSnapshot.timePeriod, 'night')
+})
 
 test('source-paths registers all 8 L01 site-selection scenarios and rejects unknown keys', () => {
   assert.ok(ASSET_FILES.siteSelectionIndex)
