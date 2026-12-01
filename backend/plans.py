@@ -22,8 +22,11 @@ CREATE TABLE IF NOT EXISTS siting_plans (
     selected_candidate_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
     coverage_rate DOUBLE PRECISION,
     note TEXT NOT NULL DEFAULT '',
+    snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE siting_plans
+    ADD COLUMN IF NOT EXISTS snapshot JSONB NOT NULL DEFAULT '{}'::jsonb;
 CREATE INDEX IF NOT EXISTS idx_siting_plans_scenario_created
     ON siting_plans (scenario, created_at DESC);
 """
@@ -38,6 +41,7 @@ _PLAN_COLUMNS = (
     "selected_candidate_ids",
     "coverage_rate",
     "note",
+    "snapshot",
     "created_at",
 )
 
@@ -51,17 +55,31 @@ _UPDATABLE_COLUMNS = frozenset(
         "selected_candidate_ids",
         "coverage_rate",
         "note",
+        "snapshot",
     }
 )
 
 
 def _row_to_plan_dict(row: tuple) -> dict:
     """把数据库返回的一行元组转换成前端易读的普通字典。"""
-    plan_id, name, scenario, threshold_min, max_stations, selected_ids, coverage_rate, note, created_at = row
+    (
+        plan_id,
+        name,
+        scenario,
+        threshold_min,
+        max_stations,
+        selected_ids,
+        coverage_rate,
+        note,
+        snapshot,
+        created_at,
+    ) = row
 
-    # psycopg2 读取 JSONB 时通常已自动解成 Python list；若遇到字符串则兜底解析一次
+    # psycopg2 读取 JSONB 时通常已自动解成 Python list/dict；若遇到字符串则兜底解析一次
     if isinstance(selected_ids, str):
         selected_ids = json.loads(selected_ids)
+    if isinstance(snapshot, str):
+        snapshot = json.loads(snapshot)
 
     # TIMESTAMPTZ 转成标准 ISO 8601 字符串，便于 JSON 序列化与前端展示
     created_at_str = created_at.isoformat() if hasattr(created_at, "isoformat") else str(created_at)
@@ -75,6 +93,7 @@ def _row_to_plan_dict(row: tuple) -> dict:
         "selected_candidate_ids": list(selected_ids or []),
         "coverage_rate": float(coverage_rate) if coverage_rate is not None else None,
         "note": note,
+        "snapshot": dict(snapshot or {}),
         "created_at": created_at_str,
     }
 
@@ -95,15 +114,16 @@ def create_plan(
     selected_candidate_ids: list[str],
     coverage_rate: float | None,
     note: str = "",
+    snapshot: dict | None = None,
 ) -> dict:
     """新增一条选址方案（Create），利用 RETURNING 直接拿回数据库生成的自增 id 和时间。"""
     ensure_plans_table(conn)
     sql = f"""
     INSERT INTO siting_plans (
         name, scenario, threshold_minutes, max_stations,
-        selected_candidate_ids, coverage_rate, note
+        selected_candidate_ids, coverage_rate, note, snapshot
     )
-    VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s)
+    VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb)
     RETURNING {', '.join(_PLAN_COLUMNS)};
     """
     params = (
@@ -114,6 +134,7 @@ def create_plan(
         json.dumps(selected_candidate_ids, ensure_ascii=False),
         coverage_rate,
         note,
+        json.dumps(snapshot or {}, ensure_ascii=False),
     )
     with conn.cursor() as cur:
         cur.execute(sql, params)
@@ -203,6 +224,9 @@ def update_plan(conn, plan_id: int, updates: dict) -> dict | None:
         if col == "selected_candidate_ids":
             set_clauses.append("selected_candidate_ids = %s::jsonb")
             params.append(json.dumps(value, ensure_ascii=False))
+        elif col == "snapshot":
+            set_clauses.append("snapshot = %s::jsonb")
+            params.append(json.dumps(value or {}, ensure_ascii=False))
         else:
             set_clauses.append(f"{col} = %s")
             params.append(value)

@@ -90,7 +90,18 @@ def test_plans_write_endpoints_require_valid_session_cookie(monkeypatch):
             if text.startswith("CREATE TABLE"):
                 return
             if text.startswith("INSERT INTO siting_plans"):
-                row = (1, params[0], params[1], params[2], params[3], json.loads(params[4]), params[5], params[6], datetime.now(timezone.utc))
+                row = (
+                    1,
+                    params[0],
+                    params[1],
+                    params[2],
+                    params[3],
+                    json.loads(params[4]),
+                    params[5],
+                    params[6],
+                    json.loads(params[7]),
+                    datetime.now(timezone.utc),
+                )
                 rows[1] = row
                 self._one = row
 

@@ -4,7 +4,7 @@
 
 ## 当前状态与目录分工
 
-截至 2026-12-01，已完成前端 Vue 3 + Vite（JavaScript）需求分析、服务监控与新增选址三模块（Atlas × Felt 悬浮岛 + 高德 JS API 2.0 / 3D 魏都城市沙盘双引擎 + `#/login` 登录门禁与路由守卫）、代码质量检查入口（前端 `73` 项单元测试），以及 **Python / FastAPI + PostgreSQL/PostGIS 后端 B1–B10（`backend/main.py` 健康检查与 Cookie Session 鉴权接口 `/api/login` / `/api/check-auth` / `/api/logout`、全部 8 个只读业务数据接口、`POST /api/coverage`、`POST /api/siting/greedy`、PostgreSQL 选址方案完整 CRUD `/api/plans` 与写保护、PostGIS 空间半径查询 `GET /api/stations/nearby`、`backend/auth.py` 会话存储与 PBKDF2 口令校验、`backend/paths.py` 白名单、`backend/coverage.py` / `backend/siting.py` 纯计算层、`backend/db.py` / `backend/plans.py` / `backend/spatial.py` / `backend/import_stations.py` 数据库与空间层、`frontend/vite.config.js` 开发代理与 `bypass` 放行及 `tests/backend/` 49 项 pytest 测试）**；3D 城市场景与实时选址评估接口暂保留在 Vite 中间件。AI 辅助产物、学习笔记与质量检查报告统一外置到项目外的 `D:\jstrae\项目学习\ChargeLink_AI`。详细分支、课题与过关条件见 [项目学习路线](docs/项目学习路线.md)。
+截至 2026-12-01，已完成前端 Vue 3 + Vite（JavaScript）需求分析、服务监控与新增选址三模块（Atlas × Felt 悬浮岛 + 高德 JS API 2.0 / 3D 魏都城市沙盘双引擎 + `#/login` 登录门禁与路由守卫）、代码质量检查入口（前端 `81` 项测试），以及 **Python / FastAPI + PostgreSQL/PostGIS 后端 B1–B10（`backend/main.py` 健康检查与 Cookie Session 鉴权接口 `/api/login` / `/api/check-auth` / `/api/logout`、全部 8 个只读业务数据接口、`POST /api/coverage`、`POST /api/siting/greedy`、PostgreSQL 选址方案完整 CRUD `/api/plans` 与写保护、PostGIS 空间半径查询 `GET /api/stations/nearby`、`backend/auth.py` 会话存储与 PBKDF2 口令校验、`backend/paths.py` 白名单、`backend/coverage.py` / `backend/siting.py` 纯计算层、`backend/db.py` / `backend/plans.py` / `backend/spatial.py` / `backend/import_stations.py` 数据库与空间层、`frontend/vite.config.js` 开发代理与 `bypass` 放行及 `tests/backend/` 49 项 pytest 测试）**；3D 城市场景与实时选址评估接口暂保留在 Vite 中间件。AI 辅助产物、学习笔记与质量检查报告统一外置到项目外的 `D:\jstrae\项目学习\ChargeLink_AI`。详细分支、课题与过关条件见 [项目学习路线](docs/项目学习路线.md)。
 
 | 位置 | 职责 | 当前处理方式 |
 | --- | --- | --- |
@@ -32,7 +32,7 @@
    复用模块一的需求，明确哪些需求在研究阈值内能到达站点
 ↓
 ⑤ 新增选址分析 → 候选来源 → 约束核查 → 逐轮新增覆盖 → 前后比较
-   复用前两模块结果，解释每个选址点的边际贡献
+   按统一的 500 米边长分析网格关联需求权重与 L01 路网耗时，解释每个选址点的边际贡献
 ↓
 ⑥ 三模块联动与复算 → 保存参数、数据版本和结果 → 解释整个过程
 ```
@@ -119,6 +119,26 @@ README 是项目当前说明的统一入口。改了已有功能，要直接更�
 
 当前已完成根 `package.json`（workspaces）、`frontend/` Vue 3 + Vite（JavaScript）需求分析/服务监控/新增选址三模块桌面前端（含 `#/login` 登录门禁与 `App.vue` 路由守卫）、`backend/` FastAPI + PostgreSQL/PostGIS 后端（B1–B10：`GET /api/health`、`POST /api/login`、`GET /api/check-auth`、`POST /api/logout`、8 个只读业务数据接口、`POST /api/coverage`、`POST /api/siting/greedy`、`POST/GET/PATCH/DELETE /api/plans` 完整 CRUD 与写鉴权、PostGIS 空间入库与 `GET /api/stations/nearby`、Vite 开发代理与 `bypass` 放行），以及 `tests/frontend/` 前端单元测试与 `tests/backend/` 后端 pytest 测试（`npm run test:backend`，并已并入 `npm run quality`）。
 
+
+### 需求图调网格与新增选址
+
+```text
+① 在需求分析的「图层参数」调节边长 → DemandLeftIsland.vue 发出 change-hex-side
+   → App.vue 的 handleChangeHexSide 调用 DemandMapCard.vue 的 setHexSideLength
+↓
+② useDemandGrids.js 依据研究区边界、当前展示边长、POI、站点和时段生成展示网格及需求快照
+   ├─ 展示边长为 500 米 → 复用 500 米分析网格和需求快照
+   └─ 展示边长大于 500 米 → 重画需求网格并重算需求页指标
+   POI 尚未就绪时，需求值保持未知，沿用现有覆盖评估规则
+↓
+③ 切到「新增选址」 → App.vue 的 loadSiteSelectionData 异步读取当前情景 `/api/site-selection`
+   ├─ 成功 → 用 500 米分析网格的需求快照关联 L01 网格编号，计算候选排序、逐轮选站和建前建后差异
+   └─ 失败 → 记录情景加载错误
+↓
+④ 选址主图、缺口位置和局域对比共用 500 米几何 → 返回需求分析时仍显示用户调过的边长
+```
+
+L01 的 500 米网格和页面展示网格都用同一份 WGS84 研究区边界。选址权重沿用现有分时需求指数。桌面 Chrome 使用真实业务数据接口和模拟登录状态，在工作日上午、10 分钟车程、最多新增 2 站的条件下，把需求图从 500 米（182 格）调到 800 米（79 格）。选址两次都使用 182 个分析格，完整候选排序一致，选中顺序均为中心片区 B → 北部片区 A，逐轮增益均为 14.8 → 0.7 个需求指数点。相关回归在 `tests/frontend/site-selection-data.test.mjs`。
 
 ### 三维充电站近景与室内剖视
 
@@ -278,3 +298,5 @@ README 是项目当前说明的统一入口。改了已有功能，要直接更�
 | 2026-12-01 | 服务监控单站抽屉精简（删除营业时段条与 24h 微图）及底部 24h 监控面板顶栏防重叠重设计 | 1）清理 `frontend/src/features/service/components/ServiceStationDrawer.vue` 中的「营业时段 24h 色带」与「单站 24h 负荷走势微图」及其对应计算属性、事件处理与冗余样式，消除与底部 24h 分析面板的重复展示；2）重构 `frontend/src/features/service/components/ServiceHourlyCurveCard.vue` 展开态顶栏为防挤压双区布局：左区为 `24h 监控` + 弹性截断站名微标（`.station-name-chip`）+ 紧凑 `单站/全区` 分段；右区为短词 `负荷/排队/电价` 三态分段 + `周末/工作日对比` + `25×25px` 纯图标播放与收起按钮，彻底消除窄态叠字；3）在 `frontend/src/style.css` 同步暗夜黑顶栏芯片与按钮配色 | 运行 `npm run quality` 4/4 全通过（项目结构、Vite 生产构建、前端测试 `74/74`、后端测试 `49/49`）；桌面端登录后视觉手感待实机核对 | 已验证（结构、构建与 123 项单测；待桌面登录后视觉核对） |
 | 2026-12-01 | 地图报错提示迁移至顶部导航栏正下方轻弹窗（5 秒自动消失 + 支持提前 `×` 关闭） | 将 `frontend/src/features/map/components/DemandMapCard.vue` 中原先贴底易被比例尺与图例遮挡的 `.map-error-banner` 迁移为顶部导航栏正下方居中悬浮轻弹窗（`position: fixed; top: 62px; z-index: 55`），对定位超时、边界/POI/站点与地图初始化等全部报错统一接入 5 秒自动消失定时器（含 2px 底部倒计时微条、`prefers-reduced-motion` 保护与 `onBeforeUnmount` 清理）及随时可点的 `×` 提前关闭按钮（不破坏左侧图层面板的重试状态），并在 `frontend/src/style.css` 补充 Atlas 暗夜黑适配样式 | 运行 `npm run quality` 4/4 全通过（项目结构、Vite 生产构建、前端测试 `74/74`、后端测试 `49/49`）；桌面端实机触发定位超时/接口异常后的弹显与倒计时退场待实机确认 | 已验证（结构、构建与 123 项单测；待桌面实机核对） |
 | 2026-12-01 | 三维充电站车位排布与建筑剖视 | 新增 city3dPlacement.js，按道路或建筑边沿统一排布。city3dStations.js 输出分级模型、逐位编号与时段读数。Weidu3DCityCanvas.vue 接入逐车点选、车位分页、正俯视、屋顶悬停剖视及复原。 | npm run quality 4/4 通过，结构检查 163 项、前端 76 项、后端 49 项。1440×900 Chrome 核对京能得瑞站车身点击、分页和缩远清理，以及金汇广场负一层建筑悬停、车位读取、切换时段、移开和手动还原、2D 回切，无页面错误。 | 已验证 |
+| 2026-12-01 | 修复需求图调整网格后选址权重错配 | `useDemandGrids.js` 固定选址分析网格为 500 米，`DemandMapCard.vue` 提供选址几何和需求快照，`App.vue` 将两者用于候选、缺口和影响评估 | `npm run quality` 4/4 通过，前端 81 项、后端 49 项。真实资产回归和桌面 Chrome 都验证 500 → 800 米后完整候选排序、推荐顺序和逐轮增益一致 | 已验证 |
+| 2026-12-01 | 后端 A1：方案库一键回显到地图（`snapshot JSONB`）与 JSON / CSV 报告导出 | 1）扩展 `backend/plans.py`（幂等 `ADD COLUMN IF NOT EXISTS snapshot JSONB NOT NULL DEFAULT '{}'::jsonb`、加入 `_PLAN_COLUMNS` 与 `_UPDATABLE_COLUMNS`）与 `backend/main.py`（`PlanCreateRequest` / `PlanResponse` / `PlanUpdateRequest` 新增 `snapshot` 字段），向后兼容无快照旧记录；2）新增纯前端导出工具 `frontend/src/features/sites/models/planExport.js`（`serializePlanToJson`、`serializePlanToCsv` 含 `\uFEFF` UTF-8 BOM 与双引号转义、`downloadPlanReport`）；3）更新 `SitePlansModal.vue`（保存时透传 `snapshot`，列表行新增「加载到地图」「JSON」「CSV」按钮）与 `App.vue`（`siteCurrentPlanDraft` 打包站点坐标/站型快照，新增 `handleApplySavedPlan` 切换情景、恢复预算/站型及重算自定义点位或定位预设候选）；4）更新 `tests/backend/test_plans.py`、`tests/backend/test_auth.py` 并新增 `tests/frontend/plan-export.test.mjs`；学习笔记写入 `ChargeLink_AI/learning/2026-12-01-a1-plan-restore-and-export.md` | `npm run quality` 4/4 全通过（项目结构、Vite 生产构建、前端测试、后端 `50/50` 测试）；浏览器点击「加载到地图」与下载报告待本地页面交互核对 | 已验证（构建与全部单测） |

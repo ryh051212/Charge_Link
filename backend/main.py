@@ -23,6 +23,8 @@
 3D 城市场景与实时选址评估接口暂时保留在 frontend/vite.config.js 中间件，后续按专题推进。
 启动方式（仓库根目录）：npm run dev:backend，打开 http://127.0.0.1:8000/docs 可在线调试。
 """
+from typing import Any
+
 from fastapi import Depends, FastAPI, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator
@@ -436,6 +438,7 @@ class PlanCreateRequest(BaseModel):
     selected_candidate_ids: list[str] = Field(default_factory=list, description="选中的候选点编号列表")
     coverage_rate: float | None = Field(default=None, ge=0, le=1, description="最终需求覆盖率（0..1）；未计算传 null")
     note: str = Field(default="", max_length=500, description="人工备注")
+    snapshot: dict[str, Any] = Field(default_factory=dict, description="方案地图快照（自定义站点坐标、站型配置等）")
 
 
 class PlanResponse(BaseModel):
@@ -449,6 +452,7 @@ class PlanResponse(BaseModel):
     selected_candidate_ids: list[str]
     coverage_rate: float | None
     note: str
+    snapshot: dict[str, Any] = Field(default_factory=dict)
     created_at: str
 
 
@@ -471,6 +475,7 @@ class PlanUpdateRequest(BaseModel):
     selected_candidate_ids: list[str] | None = Field(default=None, description="新选中的候选点列表")
     coverage_rate: float | None = Field(default=None, ge=0, le=1, description="新覆盖率（0..1）；传 null 可清空")
     note: str | None = Field(default=None, max_length=500, description="新备注")
+    snapshot: dict[str, Any] | None = Field(default=None, description="新地图快照")
 
 
 class PlanDeleteResponse(BaseModel):
@@ -496,6 +501,7 @@ def create_siting_plan(
             selected_candidate_ids=payload.selected_candidate_ids,
             coverage_rate=payload.coverage_rate,
             note=payload.note.strip(),
+            snapshot=payload.snapshot,
         )
     return PlanResponse(**saved)
 

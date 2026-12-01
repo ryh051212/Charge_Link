@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { createPlan, deletePlan, fetchPlans, patchPlan } from '../api/plansApi.js'
+import { downloadPlanReport } from '../models/planExport.js'
 
 // Atlas × Felt 风格「选址方案库」弹窗：
 // 直接联调 FastAPI + PostgreSQL 的 4 个 CRUD 接口：
@@ -21,7 +22,7 @@ const props = defineProps({
   },
 })
 
-const emit = defineEmits(['close'])
+const emit = defineEmits(['close', 'apply-plan'])
 
 // 8 个标准情景选项（用于列表按情景筛选与可读中文显示）
 const SCENARIO_OPTIONS = [
@@ -75,6 +76,7 @@ const currentDraftSummary = computed(() => {
     maxStations: Number.isFinite(d.maxStations) ? d.maxStations : 5,
     selectedCandidateIds: selectedIds,
     coverageRate: Number.isFinite(rate) ? rate : null,
+    snapshot: d.snapshot && typeof d.snapshot === 'object' ? d.snapshot : {},
   }
 })
 
@@ -160,6 +162,7 @@ async function handleCreatePlan() {
       selected_candidate_ids: s.selectedCandidateIds,
       coverage_rate: s.coverageRate,
       note: formNote.value.trim(),
+      snapshot: s.snapshot,
     })
     successMessage.value = `已保存至 PostgreSQL（方案 #${saved.id}：${saved.name}）`
     formNote.value = ''
@@ -445,6 +448,30 @@ onBeforeUnmount(() => {
               </div>
 
               <div class="plan-actions">
+                <button
+                  type="button"
+                  class="plans-mini-btn is-confirm"
+                  :disabled="busyPlanId === plan.id"
+                  @click="emit('apply-plan', plan)"
+                >
+                  加载到地图
+                </button>
+                <button
+                  type="button"
+                  class="plans-mini-btn"
+                  :disabled="busyPlanId === plan.id"
+                  @click="downloadPlanReport(plan, 'json')"
+                >
+                  JSON
+                </button>
+                <button
+                  type="button"
+                  class="plans-mini-btn"
+                  :disabled="busyPlanId === plan.id"
+                  @click="downloadPlanReport(plan, 'csv')"
+                >
+                  CSV
+                </button>
                 <button
                   type="button"
                   class="plans-mini-btn"

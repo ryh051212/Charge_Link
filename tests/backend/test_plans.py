@@ -29,7 +29,8 @@ _COL_INDEX = {
     "selected_candidate_ids": 5,
     "coverage_rate": 6,
     "note": 7,
-    "created_at": 8,
+    "snapshot": 8,
+    "created_at": 9,
 }
 
 
@@ -72,7 +73,7 @@ class _FakeCursor:
             return
 
         if normalized.startswith("INSERT INTO siting_plans"):
-            name, scenario, threshold_min, max_stations, selected_json, coverage_rate, note = params
+            name, scenario, threshold_min, max_stations, selected_json, coverage_rate, note, snapshot_json = params
             self._store["next_id"] += 1
             new_id = self._store["next_id"]
             row = (
@@ -84,6 +85,7 @@ class _FakeCursor:
                 json.loads(selected_json),
                 coverage_rate,
                 note,
+                json.loads(snapshot_json),
                 datetime(2026, 11, 29, 12, 0, new_id, tzinfo=timezone.utc),
             )
             self._store["rows"][new_id] = row
@@ -105,7 +107,7 @@ class _FakeCursor:
             filter_params = params[:-2]
             limit, offset = params[-2], params[-1]
             matched = self._filter_rows(normalized, filter_params)
-            ordered = sorted(matched, key=lambda r: (r[8], r[0]), reverse=True)
+            ordered = sorted(matched, key=lambda r: (r[9], r[0]), reverse=True)
             self._many = ordered[offset : offset + limit]
             return
 
@@ -121,7 +123,7 @@ class _FakeCursor:
             for idx, expr in enumerate(assignments):
                 col = expr.split("=", 1)[0].strip()
                 val = params[idx]
-                if col == "selected_candidate_ids":
+                if col in ("selected_candidate_ids", "snapshot"):
                     val = json.loads(val)
                 mutable[_COL_INDEX[col]] = val
             updated_row = tuple(mutable)
@@ -367,3 +369,45 @@ def test_plans_api_returns_503_when_database_unavailable(monkeypatch):
     assert response.status_code == 503
     assert "error" in response.json()
     assert "DB_PASSWORD" in response.json()["error"]
+
+
+def test_plans_api_persists_and_returns_snapshot(monkeypatch):
+    """A1：保存与读取包含自定义站点坐标、站型配置的 snapshot JSONB，且缺省兼容 {}。"""
+    _install_fake_db(monkeypatch)
+
+    # 1. 不传 snapshot 时默认返回空字典 {}（向后兼容旧前端）
+    minimal_res = client.post("/api/plans", json={"name": "旧版轻量方案"})
+    assert minimal_res.status_code == 201
+    assert minimal_res.json()["snapshot"] == {}
+
+    # 2. 传入完整 snapshot 时，经由 POST 写入再经由 GET 读回，坐标与站型配置应完整保留
+    snapshot_payload = {
+        "stationConfig": {"tier": "fast", "gunCount": 12, "gunPowerKw": 180},
+        "candidates": [
+            {
+                "id": "custom_1",
+                "name": "自定义点位 #1",
+                "coordinates": [113.8123, 34.0312],
+                "isCustom": True,
+                "searchRadiusM": 1000,
+            }
+        ],
+    }
+    full_res = client.post(
+        "/api/plans",
+        json={
+            "name": "含快照方案",
+            "scenario": "weekday_night",
+            "selected_candidate_ids": ["custom_1"],
+            "coverage_rate": 0.842,
+            "snapshot": snapshot_payload,
+        },
+    )
+    assert full_res.status_code == 201
+    created = full_res.json()
+    assert created["snapshot"] == snapshot_payload
+
+    detail_res = client.get(f"/api/plans/{created['id']}")
+    assert detail_res.status_code == 200
+    assert detail_res.json()["snapshot"]["candidates"][0]["coordinates"] == [113.8123, 34.0312]
+    assert detail_res.json()["snapshot"]["stationConfig"]["gunCount"] == 12
