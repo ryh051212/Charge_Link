@@ -1541,6 +1541,7 @@ function handleCloseDemandDrawer() {
 
 // 3D 模式设计与右侧抽屉联动：进入 3D 界面默认打开右侧 3D 设计侧边栏
 const map3DConfig = ref(createDefault3DConfig())
+const current3DPitch = ref(56)
 const demand3DDrawerOpen = ref(false)
 
 watch(
@@ -1563,14 +1564,29 @@ const showStandalone3DDesignDrawer = computed(() => {
 })
 
 function handleUpdate3DConfig(patch) {
+  const prev = map3DConfig.value
   map3DConfig.value = {
-    ...map3DConfig.value,
+    ...prev,
     ...patch,
+    modelLayers: patch?.modelLayers
+      ? { ...(prev.modelLayers || {}), ...patch.modelLayers }
+      : prev.modelLayers,
   }
+}
+
+function handleUpdate3DPitch(pitchVal) {
+  current3DPitch.value = Math.max(20, Math.min(72, Number(pitchVal) || 56))
+  demandMapRef.value?.set3DPitch?.(current3DPitch.value)
+}
+
+function handleApply3DCameraPreset(preset) {
+  demandMapRef.value?.apply3DCameraPreset?.(preset)
 }
 
 function handleReset3DConfig() {
   map3DConfig.value = createDefault3DConfig()
+  current3DPitch.value = 56
+  demandMapRef.value?.set3DPitch?.(56)
 }
 
 function handleOpenFull24hGridView() {
@@ -1783,6 +1799,7 @@ onBeforeUnmount(() => {
         @scan-blank-spot="handleScanBlankSpot"
         @measure-state-change="handleMeasureStateChange"
         @click-outside-study-area="handleClickOutsideStudyArea"
+        @3d-pitch-change="pitch => { current3DPitch = pitch }"
       />
 
       <!-- 服务监控全屏悬浮层：Atlas 左侧悬浮岛 + 按需滑出右侧单站抽屉 + 底部可展开 24h 时间轴 -->
@@ -1983,9 +2000,12 @@ onBeforeUnmount(() => {
           :is3d-mode="Boolean(serviceMapContext.is3DMode)"
           :active-tab="activeTab"
           :map3d-config="map3DConfig"
+          :pitch3d="current3DPitch"
           @close="handleCloseDemandDrawer"
           @focus-station="handleFocusStation"
           @update-3d-config="handleUpdate3DConfig"
+          @update-3d-pitch="handleUpdate3DPitch"
+          @apply-3d-preset="handleApply3DCameraPreset"
           @reset-3d-config="handleReset3DConfig"
         />
 
@@ -2008,8 +2028,11 @@ onBeforeUnmount(() => {
         :is3d-mode="true"
         :active-tab="activeTab"
         :map3d-config="map3DConfig"
+        :pitch3d="current3DPitch"
         @close="demand3DDrawerOpen = false"
         @update-3d-config="handleUpdate3DConfig"
+        @update-3d-pitch="handleUpdate3DPitch"
+        @apply-3d-preset="handleApply3DCameraPreset"
         @reset-3d-config="handleReset3DConfig"
       />
     </section>

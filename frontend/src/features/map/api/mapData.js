@@ -264,3 +264,53 @@ export async function fetchLocalCity3DScene({
   }
   return data
 }
+
+// A2：调用后端 PostGIS 空间索引接口 GET /api/stations/nearby，按真实地球球面距离返回指定半径内的最近充电站
+export async function fetchNearbyStations({
+  lng,
+  lat,
+  radiusM = 1500,
+  limit = 5,
+  publicOnly = false,
+  signal,
+} = {}) {
+  const safeRadius = Math.max(50, Math.min(20000, Math.round(Number(radiusM) || 1500)))
+  const safeLimit = Math.max(1, Math.min(100, Math.round(Number(limit) || 5)))
+  const params = new URLSearchParams({
+    lng: String(lng),
+    lat: String(lat),
+    radius_m: String(safeRadius),
+    limit: String(safeLimit),
+    public_only: publicOnly ? 'true' : 'false',
+  })
+
+  const response = await fetch(`/api/stations/nearby?${params.toString()}`, {
+    method: 'GET',
+    signal,
+    headers: { Accept: 'application/json' },
+  })
+
+  if (!response.ok) {
+    if (response.status === 502) {
+      throw new Error('PostGIS 附近站查询失败：无法连接 Python 后端（HTTP 502）')
+    }
+    let detail = `HTTP ${response.status}`
+    try {
+      const payload = await response.json()
+      if (typeof payload?.error === 'string' && payload.error.trim()) {
+        detail = payload.error.trim()
+      } else if (typeof payload?.detail === 'string' && payload.detail.trim()) {
+        detail = payload.detail.trim()
+      }
+    } catch {
+      // 保留状态码提示
+    }
+    throw new Error(`PostGIS 附近站查询失败（${detail}）`)
+  }
+
+  const data = await response.json()
+  if (!data || !Array.isArray(data.items) || typeof data.total !== 'number') {
+    throw new Error('附近充电站响应格式无效：缺少 items 或 total 字段')
+  }
+  return data
+}

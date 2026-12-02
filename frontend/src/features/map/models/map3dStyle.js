@@ -1,9 +1,10 @@
-// 3D 建筑融合着色与地面功能区扇形拼盘计算模块（纯 JS，零 Vue/DOM 及第三方依赖）
+// 3D 城市建模外观、建筑分区着色与地面功能饼盘高亮计算模块（纯 JS，零 Vue/DOM 及第三方依赖）
 import { POI_CATEGORIES } from './poiLayers.js'
 
 export const BUILDING_COLOR_MODES = [
-  { id: 'dominant_zone', label: '功能分区', description: '色相表示主导功能区，鲜明度随需求大小渐变' },
-  { id: 'default', label: '白模', description: '高雅浅灰雕塑质感建筑白模' },
+  { id: 'building_fz', label: '建模分区', description: '按建模文件每栋建筑实测功能分区 (fz) 精准着色' },
+  { id: 'dominant_zone', label: '需求融色', description: '色相表主导功能区，鲜明度随网格需求大小渐变' },
+  { id: 'default', label: '素雅白模', description: '高雅浅灰/暗夜雕塑质感白模' },
   { id: 'custom', label: '自定义色', description: '统一使用自定义建筑颜色' },
 ]
 
@@ -16,21 +17,79 @@ export const BUILDING_PRESET_COLORS = [
   { id: 'teal', label: '青碧', color: '#0d9488' },
 ]
 
+// 对应 08_魏都区3D城市建模 资产文件的可视化图层清单
+export const CITY3D_MODEL_LAYER_ITEMS = [
+  { key: 'buildings', label: '实测建筑', meta: '37,071 栋' },
+  { key: 'landmarks', label: '特色地标', meta: '14 座精模' },
+  { key: 'roads', label: '矢量路网', meta: '2,253 路' },
+  { key: 'roadLabels', label: '道路注记', meta: '97 路名' },
+  { key: 'water', label: '河湖水系', meta: '86 水体' },
+  { key: 'landuse', label: '绿地用地', meta: '408 地块' },
+  { key: 'maskBoundary', label: '边界遮罩', meta: '魏都范围' },
+  { key: 'stations3D', label: '3D 充电站', meta: '实时车位' },
+]
+
+// 建模文件 buildings_all.geojson 的 fz 字段到 5 类功能区及配色的映射
+export const BUILDING_FZ_TO_CATEGORY = {
+  residential: 'residential',
+  work_ind: 'work',
+  commercial: 'commercial',
+  leisure_park: 'leisure',
+  public_edu: 'public_service',
+  parking_hub: 'public_service',
+}
+
+const BUILDING_FZ_COLORS = {
+  residential: '#8b7ce0',
+  work_ind: '#4a8cd4',
+  commercial: '#ea9540',
+  leisure_park: '#28ab90',
+  public_edu: '#d86f94',
+  parking_hub: '#38bdf8',
+}
+
 const CATEGORY_COLOR_MAP = new Map(
   POI_CATEGORIES.map(cat => [cat.id, cat]),
 )
 
 const METERS_PER_DEG_LAT = 111320
-const LIGHT_BASE_BUILDING_RGB = [220, 227, 237] // #dce3ed 素雅建筑浅灰
-const DARK_BASE_BUILDING_RGB = [37, 40, 50]     // #252832 暗夜建筑炭灰
+const LIGHT_BASE_BUILDING_RGB = [220, 227, 237] // #dce3ed
+const DARK_BASE_BUILDING_RGB = [37, 40, 50]     // #252832
 
 export function createDefault3DConfig() {
   return {
-    buildingsVisible: true,
     buildingColorMode: 'dominant_zone',
     buildingCustomColor: '#94a3b8',
+    buildingHeightFactor: 1.0,
+    buildingOpacity: 0.92,
+    landmarkOriginalColor: true,
     groundSectorsVisible: true,
     groundSectorsOpacity: 0.28,
+    groundSectorsScale: 1.0,
+    highlightedZoneId: '',
+    sunAzimuth: 195,
+    modelLayers: {
+      buildings: true,
+      landmarks: true,
+      roads: true,
+      roadLabels: true,
+      water: true,
+      landuse: true,
+      maskBoundary: true,
+      stations3D: true,
+    },
+  }
+}
+
+export function merge3DConfig(rawConfig = {}) {
+  const defaults = createDefault3DConfig()
+  return {
+    ...defaults,
+    ...(rawConfig || {}),
+    modelLayers: {
+      ...defaults.modelLayers,
+      ...(rawConfig?.modelLayers || {}),
+    },
   }
 }
 
@@ -84,8 +143,11 @@ function getDominantCategoryRgb(detail) {
   return colorStr ? hexToRgb(colorStr) : null
 }
 
-// 计算建筑融合着色：色相由主导功能区决定，鲜明度由需求大小调制（高需求鲜亮、低需求素雅浅灰）
-export function computeDemandFusedBuildingColor(detail, { darkMode = false } = {}) {
+// 计算建筑需求融合着色：色相由主导功能区决定，鲜明度由需求大小调制；支持单功能区聚焦高亮
+export function computeDemandFusedBuildingColor(
+  detail,
+  { darkMode = false, highlightedZoneId = '' } = {},
+) {
   const baseRgb = darkMode ? DARK_BASE_BUILDING_RGB : LIGHT_BASE_BUILDING_RGB
   const demandIndex = typeof detail?.demandIndex === 'number' && Number.isFinite(detail.demandIndex)
     ? detail.demandIndex
@@ -94,12 +156,26 @@ export function computeDemandFusedBuildingColor(detail, { darkMode = false } = {
     return rgbToHex(baseRgb)
   }
 
+  const domId = detail?.dominantZone?.id || ''
+  if (highlightedZoneId) {
+    // 聚焦某功能区时，根据该功能区在格内的占比点亮建筑，其余淡化为素雅底色
+    const breakdown = Array.isArray(detail?.categoryBreakdown) ? detail.categoryBreakdown : []
+    const matched = breakdown.find(item => item?.id === highlightedZoneId)
+    const share = typeof matched?.sharePercent === 'number' ? matched.sharePercent / 100 : 0
+    if (share <= 0 && domId !== highlightedZoneId) {
+      return rgbToHex(baseRgb)
+    }
+    const targetHex = CATEGORY_COLOR_MAP.get(highlightedZoneId)?.color
+    if (!targetHex) return rgbToHex(baseRgb)
+    const intensity = Math.max(0.32, Math.min(0.98, 0.28 + share * 0.7))
+    return rgbToHex(lerpRgb(baseRgb, hexToRgb(targetHex), intensity))
+  }
+
   const domRgb = getDominantCategoryRgb(detail)
   if (!domRgb) {
     return rgbToHex(baseRgb)
   }
 
-  // 非线性提亮曲线：低需求柔和微染（~20%），中高需求清晰显色（~65%-96%）
   const norm = Math.max(0, Math.min(1, demandIndex / 100))
   const intensity = 0.18 + Math.pow(norm, 0.78) * 0.78
   const targetRgb = darkMode ? lightenRgb(domRgb, 0.08) : domRgb
@@ -124,7 +200,7 @@ function extractFeatureCenter(feature) {
   return [sumLng / count, sumLat / count]
 }
 
-// 生成从 startAngle 到 endAngle 的光滑扇形多边形（含投影经度修正，保证视觉为正圆扇形）
+// 生成从 startAngle 到 endAngle 的光滑扇形多边形（含投影经度修正）
 export function buildGroundSectorRing(centerLng, centerLat, radiusM, startAngle, endAngle) {
   const cosLat = Math.max(0.2, Math.cos((centerLat * Math.PI) / 180))
   const dLat = radiusM / METERS_PER_DEG_LAT
@@ -152,13 +228,17 @@ export function buildGroundSectorRing(centerLng, centerLat, radiusM, startAngle,
   return ring
 }
 
-// 为每个六边形地面生成柔和扇形拼盘 GeoJSON：圆盘半径映射需求大小，扇形角度映射五类功能区占比
+// 为每个六边形地面生成柔和扇形拼盘与选中饼盘发光外环
 export function buildHexZoneSectorsGeoJSON(
   hexGridWgs84,
   demandSnapshot,
   selectedGridId = '',
+  { scale = 1.0, highlightedZoneId = '' } = {},
 ) {
-  const empty = { type: 'FeatureCollection', features: [] }
+  const empty = {
+    sectors: { type: 'FeatureCollection', features: [] },
+    selectedHalo: { type: 'FeatureCollection', features: [] },
+  }
   if (!Array.isArray(hexGridWgs84?.features) || hexGridWgs84.features.length === 0) {
     return empty
   }
@@ -168,9 +248,12 @@ export function buildHexZoneSectorsGeoJSON(
     : null
   const byId = demandSnapshot?.byGridId || {}
   const sideLengthM = Number(hexGridWgs84?.metadata?.sideLengthM) || 600
-  const maxRadiusM = sideLengthM * 0.72
+  const safeScale = Math.max(0.55, Math.min(1.45, Number(scale) || 1.0))
+  const maxRadiusM = sideLengthM * 0.84
 
-  const features = []
+  const sectorFeatures = []
+  const haloFeatures = []
+
   for (const hexFeat of hexGridWgs84.features) {
     const gridId = hexFeat?.properties?.gridId
     if (!gridId) continue
@@ -182,14 +265,12 @@ export function buildHexZoneSectorsGeoJSON(
       ? detail.demandIndex
       : null
 
-    // 严格区分 null 缺失与 0 已知零值：缺失或零需求不绘制彩色功能扇形
     if (demandIndex === null || demandIndex <= 0) continue
 
     const isSelected = Boolean(selectedGridId && gridId === selectedGridId)
     const norm = Math.max(0, Math.min(1, demandIndex / 100))
-    // 需求越大，地面功能饼盘越舒展（半径在 32% ~ 72% 边长间平滑过渡）
-    const radiusM = sideLengthM * (0.32 + Math.pow(norm, 0.7) * 0.4)
-    const finalRadiusM = Math.min(maxRadiusM, isSelected ? radiusM * 1.06 : radiusM)
+    const rawRadiusM = sideLengthM * (0.3 + Math.pow(norm, 0.7) * 0.38) * safeScale
+    const finalRadiusM = Math.min(maxRadiusM, isSelected ? rawRadiusM * 1.08 : rawRadiusM)
 
     const breakdown = Array.isArray(detail?.categoryBreakdown) ? detail.categoryBreakdown : []
     const activeSegments = []
@@ -213,7 +294,15 @@ export function buildHexZoneSectorsGeoJSON(
 
     if (activeSegments.length === 0 || totalWeight <= 0) continue
 
-    // 从正上方（12 点钟方向）顺时针切分扇形
+    if (isSelected) {
+      const haloRing = buildGroundSectorRing(center[0], center[1], finalRadiusM * 1.04, 0, Math.PI * 2)
+      haloFeatures.push({
+        type: 'Feature',
+        properties: { gridId, demandIndex },
+        geometry: { type: 'Polygon', coordinates: [haloRing] },
+      })
+    }
+
     let angleCursor = Math.PI / 2
     for (let i = 0; i < activeSegments.length; i++) {
       const seg = activeSegments[i]
@@ -224,7 +313,14 @@ export function buildHexZoneSectorsGeoJSON(
         : angleCursor - sweep
       const ring = buildGroundSectorRing(center[0], center[1], finalRadiusM, nextAngle, angleCursor)
 
-      features.push({
+      const isZoneHit = Boolean(highlightedZoneId && seg.id === highlightedZoneId)
+      const isZoneDimmed = Boolean(highlightedZoneId && seg.id !== highlightedZoneId)
+      const baseColor = seg.color
+      const displayColor = isZoneHit
+        ? rgbToHex(lightenRgb(hexToRgb(baseColor), 0.12))
+        : (isSelected ? rgbToHex(lightenRgb(hexToRgb(baseColor), 0.08)) : baseColor)
+
+      sectorFeatures.push({
         type: 'Feature',
         properties: {
           gridId,
@@ -232,8 +328,10 @@ export function buildHexZoneSectorsGeoJSON(
           categoryLabel: seg.label,
           sharePercent: Number((ratio * 100).toFixed(1)),
           demandIndex,
-          color: seg.color,
+          color: displayColor,
           isSelected,
+          isZoneHit,
+          isZoneDimmed,
         },
         geometry: { type: 'Polygon', coordinates: [ring] },
       })
@@ -241,7 +339,10 @@ export function buildHexZoneSectorsGeoJSON(
     }
   }
 
-  return { type: 'FeatureCollection', features }
+  return {
+    sectors: { type: 'FeatureCollection', features: sectorFeatures },
+    selectedHalo: { type: 'FeatureCollection', features: haloFeatures },
+  }
 }
 
 // 为 MapLibre GL 3D 沙盘合成带实时需求指数与建筑需求融合着色的六边形 GeoJSON
@@ -254,7 +355,7 @@ export function enrichHexGridFor3D(
   if (!Array.isArray(hexGridWgs84?.features) || hexGridWgs84.features.length === 0) {
     return null
   }
-  const merged = { ...createDefault3DConfig(), ...config }
+  const merged = merge3DConfig(config)
   const detailsMap = demandSnapshot?.detailsByGridId instanceof Map
     ? demandSnapshot.detailsByGridId
     : null
@@ -271,7 +372,10 @@ export function enrichHexGridFor3D(
         : null
 
       const buildingColor = merged.buildingColorMode === 'dominant_zone'
-        ? computeDemandFusedBuildingColor(detail, { darkMode })
+        ? computeDemandFusedBuildingColor(detail, {
+            darkMode,
+            highlightedZoneId: merged.highlightedZoneId,
+          })
         : fallbackColor
 
       return {
@@ -291,7 +395,7 @@ export function buildMapLibreBuildingColorExpression(
   enrichedHexGeojson,
   mode = 'default',
   customColor = '#94a3b8',
-  { darkMode = false } = {},
+  { darkMode = false, highlightedZoneId = '' } = {},
 ) {
   const fallbackColor = rgbToHex(darkMode ? DARK_BASE_BUILDING_RGB : LIGHT_BASE_BUILDING_RGB)
 
@@ -323,6 +427,25 @@ export function buildMapLibreBuildingColorExpression(
       24, rgbToHex(baseRgb),
       56, lighter,
     ]
+  }
+
+  // 直接按 08_魏都区3D城市建模/buildings_all.geojson 每栋建筑实测 fz 字段逐栋着色
+  if (mode === 'building_fz') {
+    const dimColor = darkMode ? '#1e2028' : '#dde3ec'
+    const expr = ['match', ['coalesce', ['get', 'fz'], '']]
+    for (const [fzKey, hexColor] of Object.entries(BUILDING_FZ_COLORS)) {
+      const mappedCat = BUILDING_FZ_TO_CATEGORY[fzKey]
+      if (highlightedZoneId && mappedCat !== highlightedZoneId) {
+        expr.push(fzKey, dimColor)
+      } else {
+        const finalHex = highlightedZoneId
+          ? rgbToHex(lightenRgb(hexToRgb(hexColor), 0.08))
+          : (darkMode ? hexColor : rgbToHex(lerpRgb(LIGHT_BASE_BUILDING_RGB, hexToRgb(hexColor), 0.72)))
+        expr.push(fzKey, finalHex)
+      }
+    }
+    expr.push(fallbackColor)
+    return expr
   }
 
   const features = Array.isArray(enrichedHexGeojson?.features) ? enrichedHexGeojson.features : []
@@ -418,4 +541,65 @@ export function tagBuildingsWithHexGridId(buildingsGeojson, hexGridWgs84) {
     ...buildingsGeojson,
     features: taggedFeatures,
   }
+}
+
+// 约束 3D 大倾角下的 MapLibre getBounds 远地平线发散，使其精准反映眼前真实 3D 街区视野框
+export function clamp3DViewportBounds(rawBounds, centerLngLat, zoom = 15) {
+  if (!Array.isArray(rawBounds) || rawBounds.length < 4) return null
+  const [rawW, rawS, rawE, rawN] = rawBounds.map(Number)
+  if (![rawW, rawS, rawE, rawN].every(Number.isFinite)) return null
+
+  const cLng = Number(centerLngLat?.[0])
+  const cLat = Number(centerLngLat?.[1])
+  if (!Number.isFinite(cLng) || !Number.isFinite(cLat)) {
+    return [rawW, rawS, rawE, rawN]
+  }
+
+  // 按当前缩放层级限制单侧最大半跨度（度），避免 60° 俯仰角远端地平线把整个城市全包进来
+  const safeZoom = Math.max(11, Math.min(20, Number(zoom) || 15))
+  const maxHalfLat = Math.max(0.0025, Math.min(0.065, 0.045 / Math.pow(2, Math.max(0, safeZoom - 12.2))))
+  const maxHalfLng = maxHalfLat * 1.25
+
+  const west = Math.max(rawW, cLng - maxHalfLng)
+  const east = Math.min(rawE, cLng + maxHalfLng)
+  const south = Math.max(rawS, cLat - maxHalfLat)
+  const north = Math.min(rawN, cLat + maxHalfLat)
+  if (west >= east || south >= north) {
+    return [cLng - maxHalfLng, cLat - maxHalfLat, cLng + maxHalfLng, cLat + maxHalfLat]
+  }
+  return [
+    Number(west.toFixed(6)),
+    Number(south.toFixed(6)),
+    Number(east.toFixed(6)),
+    Number(north.toFixed(6)),
+  ]
+}
+
+// 筛选当前 3D 视野范围内的充电站，并单独提取当前选中的充电站
+export function filterStationsInViewport(stations, bounds, selectedStationId = '') {
+  const list = Array.isArray(stations) ? stations : []
+  const hasBounds = Array.isArray(bounds) && bounds.length >= 4 && bounds.every(Number.isFinite)
+  const [west, south, east, north] = hasBounds ? bounds : [-180, -90, 180, 90]
+  const selId = selectedStationId ? String(selectedStationId) : ''
+
+  const inViewStations = []
+  let selectedStation = null
+
+  for (const st of list) {
+    const lng = Number(st?.lng ?? st?.coordinates?.[0])
+    const lat = Number(st?.lat ?? st?.coordinates?.[1])
+    if (!Number.isFinite(lng) || !Number.isFinite(lat)) continue
+
+    const idStr = String(st?.id ?? st?.stationId ?? '')
+    const isSelected = Boolean(selId && idStr === selId)
+    if (isSelected) {
+      selectedStation = { ...st, id: idStr, lng, lat }
+    }
+
+    if (!hasBounds || (lng >= west && lng <= east && lat >= south && lat <= north)) {
+      inViewStations.push({ ...st, id: idStr, lng, lat, isSelected })
+    }
+  }
+
+  return { inViewStations, selectedStation }
 }

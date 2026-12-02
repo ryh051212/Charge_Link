@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 // 导入受控边界、POI 点位、充电站点、路网速度与 10 分钟泰森分区数据请求函数
 import {
+  fetchNearbyStations,
   fetchServiceVoronoi,
   fetchStationRoadAnnotations,
   fetchWeiduBoundary,
@@ -56,11 +57,14 @@ import { useMapLocation } from '../composables/useMapLocation.js'
 import MapBasemapSwitcher from './MapBasemapSwitcher.vue'
 // 导入全画布浅灰 3D 城市空间沙盘组件（点击 3D 时无缝切换，含实时充电站车辆与选址缓冲区/待建设区）
 import Weidu3DCityCanvas from './Weidu3DCityCanvas.vue'
+// 导入 3D 模式下的谷歌地图风格 2D 参考小地图（带视野扇形锥与点击飞跃跳转）
+import Mini2DReferenceMap from './Mini2DReferenceMap.vue'
 // 导入 3D 建筑融合着色与地面功能区扇形拼盘计算模型
 import {
   buildHexZoneSectorsGeoJSON,
   createDefault3DConfig,
   enrichHexGridFor3D,
+  filterStationsInViewport,
 } from '../models/map3dStyle.js'
 // 导入服务监控纯数据模型（单站详情已升级为右侧 Atlas 悬浮抽屉，与需求分析共享同一个高德地图实例）
 import { formatStationShortTitle } from '../../service/models/serviceLiveStatus.js'
@@ -172,6 +176,8 @@ const emit = defineEmits([
   'measure-state-change',
   // 用户点击研究范围以外的地图区域时通知父组件收起右侧详情抽屉
   'click-outside-study-area',
+  // 同步 3D 沙盘实时俯仰角给右侧 3D 设计侧边栏
+  '3d-pitch-change',
 ])
 
 const MAP_MODES = [
@@ -211,6 +217,17 @@ const basemapVisible = ref(true)
 const basemapStyle = ref(DEFAULT_BASEMAP_STYLE)
 const roadNetVisible = ref(true)
 const is3DMode = ref(false)
+const selected3DStationId = ref('')
+const viewportBounds2D = ref(null)
+const viewportStationsOpen = ref(false)
+let selected2DStationHighlightMarker = null
+const camera3DState = ref({
+  lng: WEIDU_CENTER_WGS84[0],
+  lat: WEIDU_CENTER_WGS84[1],
+  zoom: 15.2,
+  bearing: -14,
+  bounds: null,
+})
 const activeBasemapLabel = computed(() => (
   AMAP_BASEMAP_OPTIONS.find(item => item.id === basemapStyle.value)?.label || '素雅规划'
 ))
@@ -492,12 +509,16 @@ const enrichedHexGridFor3D = computed(() => (
   )
 ))
 
-// 为每个六边形地面生成柔和的功能区扇形拼盘 GeoJSON（半径表需求大小，扇形表五类功能占比）
+// 为每个六边形地面生成柔和的功能区扇形拼盘与选中饼盘发光外环
 const hexZoneSectorsFor3D = computed(() => (
   buildHexZoneSectorsGeoJSON(
     rawHexGridWgs84.value,
     demandSnapshot.value,
     props.selectedGrid?.gridId || '',
+    {
+      scale: props.map3dConfig?.groundSectorsScale ?? 1.0,
+      highlightedZoneId: props.map3dConfig?.highlightedZoneId || '',
+    },
   )
 ))
 
@@ -762,6 +783,16 @@ function syncViewState() {
     const res = Number(map.getResolution())
     currentResolutionM.value = Number.isFinite(res) && res > 0 ? res : null
   }
+  const b = map.getBounds?.()
+  const sw = b?.getSouthWest?.()
+  const ne = b?.getNorthEast?.()
+  if (sw && ne) {
+    const [west, south] = fromMapCoordinate([sw.getLng(), sw.getLat()], currentBasemapId.value)
+    const [east, north] = fromMapCoordinate([ne.getLng(), ne.getLat()], currentBasemapId.value)
+    if ([west, south, east, north].every(Number.isFinite)) {
+      viewportBounds2D.value = [west, south, east, north]
+    }
+  }
 }
 
 // 仿 Felt 风格动态比例尺：统一支持 2D 高德地图与 3D MapLibre 实景模型，输出缩放级 + 半程/全程刻度与像素宽度
@@ -940,10 +971,81 @@ function clearMeasureOverlaysOnly() {
   measureOverlays = []
 }
 
+let postgisNearbyController = null
+const postgisNearbyState = ref({
+  open: false,
+  loading: false,
+  error: '',
+  radiusM: 1500,
+  items: [],
+})
+
+function resetPostgisNearbyState() {
+  postgisNearbyController?.abort()
+  postgisNearbyController = null
+  postgisNearbyState.value = {
+    open: false,
+    loading: false,
+    error: '',
+    radiusM: 1500,
+    items: [],
+  }
+}
+
+async function queryPostgisNearbyStations(wgsCoord, radiusM = 1500) {
+  if (!Array.isArray(wgsCoord) || wgsCoord.length < 2) return
+  postgisNearbyController?.abort()
+  const controller = new AbortController()
+  postgisNearbyController = controller
+
+  const safeRadius = Math.max(50, Math.min(20000, Math.round(Number(radiusM) || 1500)))
+  postgisNearbyState.value = {
+    open: true,
+    loading: true,
+    error: '',
+    radiusM: safeRadius,
+    items: [],
+  }
+
+  try {
+    const res = await fetchNearbyStations({
+      lng: wgsCoord[0],
+      lat: wgsCoord[1],
+      radiusM: safeRadius,
+      limit: 5,
+      signal: controller.signal,
+    })
+    if (controller.signal.aborted || isUnmounted) return
+    postgisNearbyState.value = {
+      open: true,
+      loading: false,
+      error: '',
+      radiusM: res.radius_m || safeRadius,
+      items: res.items || [],
+    }
+  } catch (error) {
+    if (error?.name === 'AbortError' || isUnmounted) return
+    postgisNearbyState.value = {
+      open: true,
+      loading: false,
+      error: error?.message || 'PostGIS 空间检索失败',
+      radiusM: safeRadius,
+      items: [],
+    }
+  }
+}
+
+function focusPostgisStation(item) {
+  if (!map || !item || !Number.isFinite(item.lng) || !Number.isFinite(item.lat)) return
+  const gcj = toMapCoordinate([item.lng, item.lat], currentBasemapId.value)
+  map.setZoomAndCenter(16.2, gcj, false, 360)
+}
+
 function clearMeasurements() {
   completedMeasurements.value = []
   draftMeasurePoints.value = []
   measureCursorWgs84.value = null
+  resetPostgisNearbyState()
   clearMeasureOverlaysOnly()
   emitMeasureCount()
 }
@@ -1198,6 +1300,7 @@ function handleMeasureClick(wgsCoord) {
     ]
     rebuildMeasureOverlays()
     emitMeasureCount()
+    queryPostgisNearbyStations(wgsCoord, 1500)
     return
   }
 
@@ -1223,6 +1326,7 @@ function handleMeasureClick(wgsCoord) {
     measureCursorWgs84.value = null
     rebuildMeasureOverlays()
     emitMeasureCount()
+    queryPostgisNearbyStations(center, m.radiusM)
     return
   }
 
@@ -1419,6 +1523,12 @@ function toggle3DMode() {
       }
     }
 
+    camera3DState.value = {
+      lng: targetLng,
+      lat: targetLat,
+      zoom: targetZoom,
+      bearing: -14,
+    }
     weidu3dRef.value?.enterFrom2DCamera?.({
       lng: targetLng,
       lat: targetLat,
@@ -1444,16 +1554,114 @@ function toggle3DMode() {
     map.setRotation(0, true)
     currentBearing.value = 0
     syncViewState()
+    const activeSel = effective3DStationId.value ? findStationByAnyId(effective3DStationId.value) : null
+    sync2DSelectedStationHighlight(activeSel)
   }
 }
 
-// 3D 沙盘交互回调：同步联动 ChargeLink 既有的站点详情抽屉、六边形选中、选址扫缓冲与落点建站
+// 3D 与 2D 参考小地图共享当前高亮充电站 ID（全页签通用，服务监控页优先联动 selectedServiceStationId）
+const effective3DStationId = computed(() => (
+  isMonitoringTab.value
+    ? (selectedServiceStationId.value || selected3DStationId.value || '')
+    : (selected3DStationId.value || selectedServiceStationId.value || '')
+))
+
+// 从去重站表或 247 全站表里按 ID 查找站点（保证 3D/2D 点选与回切都能命中）
+function findStationByAnyId(stationId) {
+  const sid = String(stationId || '')
+  if (!sid) return null
+  return dedupStationsFor3D.value.find(s => String(s.id ?? s.stationId ?? '') === sid)
+    || serviceStationSummary.value.stations.find(s => String(s.id) === sid)
+    || null
+}
+
+// 2D 主地图全页签通用选中站高亮标记（脉冲环 + 站名标签，切回 2D 立刻看清位置）
+function sync2DSelectedStationHighlight(station) {
+  if (!map || !AMapRef) return
+  if (selected2DStationHighlightMarker) {
+    map.remove(selected2DStationHighlightMarker)
+    selected2DStationHighlightMarker = null
+  }
+  if (!station || !Number.isFinite(Number(station.lng)) || !Number.isFinite(Number(station.lat))) return
+
+  const safeName = String(station.name || station.title || '选中充电站')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+  const gcjPos = toMapCoordinate([Number(station.lng), Number(station.lat)], currentBasemapId.value)
+  selected2DStationHighlightMarker = new AMapRef.Marker({
+    position: gcjPos,
+    content: `
+      <div class="amap-2d-selected-pin">
+        <span class="amap-2d-selected-label">${safeName}</span>
+        <span class="amap-2d-selected-ring"></span>
+        <span class="amap-2d-selected-core"></span>
+      </div>
+    `,
+    offset: new AMapRef.Pixel(0, 0),
+    anchor: 'bottom-center',
+    zIndex: 135,
+    bubble: true,
+  })
+  map.add(selected2DStationHighlightMarker)
+}
+
+// 计算当前 2D 主地图视野范围内的充电站，按距视野中心从近到远排序（已选站置顶）
+const viewport2DStationsState = computed(() => {
+  const { inViewStations, selectedStation } = filterStationsInViewport(
+    dedupStationsFor3D.value,
+    viewportBounds2D.value,
+    effective3DStationId.value,
+  )
+  let cLng = WEIDU_CENTER_WGS84[0]
+  let cLat = WEIDU_CENTER_WGS84[1]
+  if (Array.isArray(viewportBounds2D.value) && viewportBounds2D.value.length >= 4) {
+    cLng = (viewportBounds2D.value[0] + viewportBounds2D.value[2]) / 2
+    cLat = (viewportBounds2D.value[1] + viewportBounds2D.value[3]) / 2
+  }
+  const sorted = [...inViewStations].sort((a, b) => {
+    if (a.isSelected !== b.isSelected) return a.isSelected ? -1 : 1
+    const da = (a.lng - cLng) ** 2 + (a.lat - cLat) ** 2
+    const db = (b.lng - cLng) ** 2 + (b.lat - cLat) ** 2
+    return da - db
+  })
+  return {
+    inViewStations: sorted,
+    selectedStation,
+  }
+})
+
+function selectAndFocus2DStation(station) {
+  if (!station || !map) return
+  const sid = String(station.id ?? station.stationId ?? '')
+  if (sid) {
+    selected3DStationId.value = sid
+    if (isMonitoringTab.value) {
+      const matched = serviceStationSummary.value.stations.find(s => String(s.id) === sid)
+      if (matched) {
+        selectedServiceStationId.value = matched.id
+        syncSelectedServiceHalo(matched)
+      }
+    }
+  }
+  sync2DSelectedStationHighlight(station)
+  const gcj = toMapCoordinate([Number(station.lng), Number(station.lat)], currentBasemapId.value)
+  map.setZoomAndCenter(Math.max(map.getZoom(), 15.8), gcj, false, 360)
+}
+
+// 3D 沙盘交互回调：同步联动 ChargeLink 既有的站点详情抽屉、2D 主图与参考小地图高亮、六边形选中、选址扫缓冲与落点建站
 function handle3DSelectStation(stationId) {
-  const matched = serviceStationSummary.value.stations.find(s => String(s.id) === String(stationId))
-  if (!matched) return
-  if (isMonitoringTab.value) {
-    selectedServiceStationId.value = matched.id
-    syncSelectedServiceHalo(matched)
+  const targetId = String(stationId || '')
+  if (!targetId) return
+  selected3DStationId.value = targetId
+  const matchedAny = findStationByAnyId(targetId)
+  if (matchedAny) {
+    sync2DSelectedStationHighlight(matchedAny)
+  }
+  const matchedService = serviceStationSummary.value.stations.find(s => String(s.id) === targetId)
+  if (matchedService && isMonitoringTab.value) {
+    selectedServiceStationId.value = matchedService.id
+    syncSelectedServiceHalo(matchedService)
   }
 }
 
@@ -1500,6 +1708,38 @@ function handle3DZoomChange(zoom) {
   if (is3DMode.value && Number.isFinite(zoom)) {
     currentZoom.value = zoom
   }
+}
+
+function handle3DCameraChange(cam) {
+  if (!cam || !Number.isFinite(cam.lng) || !Number.isFinite(cam.lat)) return
+  camera3DState.value = {
+    lng: cam.lng,
+    lat: cam.lat,
+    zoom: Number.isFinite(cam.zoom) ? cam.zoom : camera3DState.value.zoom,
+    bearing: Number.isFinite(cam.bearing) ? cam.bearing : camera3DState.value.bearing,
+    bounds: Array.isArray(cam.bounds) && cam.bounds.length >= 4 ? cam.bounds : camera3DState.value.bounds,
+  }
+}
+
+function handleMini2DJumpTo({ lng, lat }) {
+  if (!Number.isFinite(lng) || !Number.isFinite(lat)) return
+  weidu3dRef.value?.jumpToFrom2DMiniMap?.({ lng, lat })
+}
+
+function handleMini2DSelectStation(station) {
+  if (!station) return
+  const sid = String(station.id ?? station.stationId ?? '')
+  if (sid) {
+    selected3DStationId.value = sid
+    if (isMonitoringTab.value) {
+      const matched = serviceStationSummary.value.stations.find(s => String(s.id) === sid)
+      if (matched) {
+        selectedServiceStationId.value = matched.id
+        syncSelectedServiceHalo(matched)
+      }
+    }
+  }
+  weidu3dRef.value?.focusStationFrom2D?.(station)
 }
 
 function toggleHexGridVisibility() {
@@ -3348,6 +3588,14 @@ function setVoronoiMode(modeKey) {
   voronoiMode.value = modeKey
 }
 
+function set3DPitch(pitchVal) {
+  weidu3dRef.value?.setPitch?.(pitchVal)
+}
+
+function apply3DCameraPreset(preset) {
+  weidu3dRef.value?.applyCameraPreset?.(preset)
+}
+
 defineExpose({
   focusGrid,
   focusStation,
@@ -3368,6 +3616,8 @@ defineExpose({
   toggleServiceStatusVisibility,
   selectBasemapStyle,
   toggle3DMode,
+  set3DPitch,
+  apply3DCameraPreset,
   resetDistrictView,
   clearMeasurements,
   clearServiceStation: clearSelectedServiceStation,
@@ -3458,6 +3708,7 @@ onMounted(async () => {
     map.on('rotatechange', scheduleSelectedGridProjection)
     map.on('pitchchange', scheduleSelectedGridProjection)
     map.on('moveend', syncViewState)
+    syncViewState()
     map.on('click', handleMapClick)
     map.on('mousemove', handleMeasureMouseMove)
     map.on('dblclick', handleMeasureDblClick)
@@ -3501,6 +3752,11 @@ onBeforeUnmount(() => {
     projectionRafId = null
   }
   locationAbortController.abort()
+  postgisNearbyController?.abort()
+  if (map && selected2DStationHighlightMarker) {
+    map.remove(selected2DStationHighlightMarker)
+    selected2DStationHighlightMarker = null
+  }
   disposeLocation()
   boundaryAbortController?.abort()
   boundaryAbortController = null
@@ -3584,7 +3840,7 @@ onBeforeUnmount(() => {
         :day-type="props.dayType"
         :active-hour="props.activeHour"
         :stations="dedupStationsFor3D"
-        :selected-station-id="selectedServiceStationId"
+        :selected-station-id="effective3DStationId"
         :hex-grid-geojson="enrichedHexGridFor3D"
         :demand-zone-sectors-geojson="hexZoneSectorsFor3D"
         :selected-grid-id="props.selectedGrid?.gridId || ''"
@@ -3592,12 +3848,27 @@ onBeforeUnmount(() => {
         :site-selection-context="props.siteSelectionContext"
         :map3d-config="props.map3dConfig"
         @bearing-change="handle3DBearingChange"
+        @pitch-change="pitch => emit('3d-pitch-change', pitch)"
         @zoom-change="handle3DZoomChange"
+        @camera-change="handle3DCameraChange"
         @select-station="handle3DSelectStation"
         @select-grid-at="handle3DSelectGridAt"
         @pick-site-point="handleSitePointPick"
         @place-site-in-buffer="coords => emit('place-site-in-buffer', coords)"
         @select-site-candidate="id => emit('select-site-candidate', id)"
+      />
+
+      <!-- 3D 模式专属 2D 参考小地图（停靠右下角工具栏正上方，展示视野内充电站、3D 选站双向高亮与点击抛物线飞跃跳转） -->
+      <Mini2DReferenceMap
+        v-if="is3DMode"
+        :camera="camera3DState"
+        :boundary-wgs84="rawBoundaryGeojson"
+        :stations="dedupStationsFor3D"
+        :selected-station-id="effective3DStationId"
+        :dark-theme="props.darkTheme"
+        @jump-to="handleMini2DJumpTo"
+        @select-station="handleMini2DSelectStation"
+        @switch-to-2d="toggle3DMode"
       />
 
       <!-- 全应用 Atlas 顶部居中悬浮视图切换胶囊 -->
@@ -3757,6 +4028,56 @@ onBeforeUnmount(() => {
           </button>
         </div>
       </div>
+
+      <!-- A2：PostGIS 空间半径检索结果卡片（Pin 标点 / Circle 测圈时实时调用 GET /api/stations/nearby） -->
+      <aside
+        v-if="!is3DMode && postgisNearbyState.open"
+        class="postgis-nearby-card"
+        :class="{ 'is-top-slot': !isMonitoringTab && !isSitesTab }"
+        aria-label="PostGIS 附近充电站空间检索"
+      >
+        <div class="pnc-head">
+          <span class="pnc-title">
+            PostGIS 空间检索 · {{ Math.round(postgisNearbyState.radiusM) }}m 内最近 {{ postgisNearbyState.items.length }} 站
+          </span>
+          <button
+            type="button"
+            class="pnc-close"
+            aria-label="关闭 PostGIS 附近站卡片"
+            @click="resetPostgisNearbyState"
+          >
+            ×
+          </button>
+        </div>
+
+        <p v-if="postgisNearbyState.loading" class="pnc-hint">
+          正在执行 ST_DWithin / ST_Distance 球面空间查询…
+        </p>
+        <p v-else-if="postgisNearbyState.error" class="pnc-hint is-error">
+          {{ postgisNearbyState.error }}
+        </p>
+        <p v-else-if="postgisNearbyState.items.length === 0" class="pnc-hint">
+          该半径范围内暂无入库充电站（可在测量中放大测圈半径）
+        </p>
+        <ul v-else class="pnc-list">
+          <li
+            v-for="item in postgisNearbyState.items"
+            :key="item.station_id"
+            class="pnc-item"
+            @click="focusPostgisStation(item)"
+          >
+            <div class="pnc-item-main">
+              <strong class="pnc-name">{{ item.name }}</strong>
+              <span class="pnc-meta">
+                {{ item.gun_count != null ? `${item.gun_count} 枪` : '枪数未知' }}
+                <template v-if="item.max_gun_power_kw"> · {{ item.max_gun_power_kw }}kW</template>
+                · {{ item.public_access === true ? '公开可用' : item.public_access === false ? '非公开' : '待核' }}
+              </span>
+            </div>
+            <span class="pnc-dist">{{ item.distance_m.toFixed(1) }} m</span>
+          </li>
+        </ul>
+      </aside>
 
       <!-- 服务监控模式：点击任意路段弹出速度规划与致堵依据 -->
       <aside v-if="isMonitoringTab && selectedRoadDetail" class="road-inspect-pill" aria-label="选中路段运行详情">
@@ -3997,6 +4318,58 @@ onBeforeUnmount(() => {
           <span class="felt-scale-seg is-second"></span>
         </div>
         <div class="felt-scale-credit">ChargeLink · 许昌魏都区</div>
+      </div>
+
+      <!-- 2D 主地图视野范围内充电站胶囊与列表（支持点击定位与 3D 选站高亮联动） -->
+      <div
+        v-if="!is3DMode && dedupStationsFor3D.length > 0"
+        class="viewport-stations-wrap"
+        :class="{ 'is-open': viewportStationsOpen }"
+      >
+        <div v-if="viewportStationsOpen" class="viewport-stations-popover" role="region" aria-label="2D 视野内充电站列表">
+          <div class="vsp-head">
+            <span class="vsp-title">2D 视野内充电站（{{ viewport2DStationsState.inViewStations.length }}）</span>
+            <button
+              type="button"
+              class="vsp-close"
+              aria-label="收起视野充电站列表"
+              @click="viewportStationsOpen = false"
+            >
+              ×
+            </button>
+          </div>
+          <p v-if="viewport2DStationsState.inViewStations.length === 0" class="vsp-empty">
+            当前视野范围内暂无充电站，可缩小或平移地图查看
+          </p>
+          <ul v-else class="vsp-list">
+            <li
+              v-for="st in viewport2DStationsState.inViewStations.slice(0, 14)"
+              :key="st.id"
+              class="vsp-item"
+              :class="{ 'is-selected': st.isSelected }"
+              @click="selectAndFocus2DStation(st)"
+            >
+              <span class="vsp-dot" :class="{ 'is-selected': st.isSelected }"></span>
+              <span class="vsp-name">{{ st.name || st.title }}</span>
+              <span class="vsp-meta">
+                {{ st.totalGuns ?? st.gunCount ?? '—' }}枪
+              </span>
+            </li>
+          </ul>
+        </div>
+
+        <button
+          type="button"
+          class="viewport-stations-pill"
+          :class="{ 'has-selected': Boolean(viewport2DStationsState.selectedStation) }"
+          @click="viewportStationsOpen = !viewportStationsOpen"
+        >
+          <span class="vsp-pill-dot" :class="{ 'is-selected': Boolean(viewport2DStationsState.selectedStation) }"></span>
+          <span>视野内 {{ viewport2DStationsState.inViewStations.length }} 站</span>
+          <span v-if="viewport2DStationsState.selectedStation" class="vsp-pill-sel">
+            · {{ viewport2DStationsState.selectedStation.name }}
+          </span>
+        </button>
       </div>
 
       <!-- 仿 Felt 风格右下角横向地图控制条：微缩底图 + 3D 切换 + (旋转时正北复位) + 蓝纸飞机定位 + 横向 − / + + 悬浮纯白圆 ? 菜单 -->
@@ -5318,6 +5691,343 @@ onBeforeUnmount(() => {
 
 .fmh-btn.is-primary:hover {
   background: #be123c;
+}
+
+.postgis-nearby-card {
+  position: absolute;
+  top: 152px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 21;
+  width: min(400px, calc(100% - 720px));
+  min-width: 280px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.12);
+  color: #0f172a;
+}
+
+.postgis-nearby-card.is-top-slot {
+  top: calc(var(--nav-float-offset, 60px) + 40px);
+}
+
+.pnc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.pnc-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #1d4ed8;
+}
+
+.pnc-close {
+  border: none;
+  background: transparent;
+  color: #64748b;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.pnc-hint {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  color: #475569;
+}
+
+.pnc-hint.is-error {
+  color: #b91c1c;
+}
+
+.pnc-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pnc-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 7px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+
+.pnc-item:hover {
+  background: rgba(37, 99, 235, 0.08);
+}
+
+.pnc-item-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.pnc-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: #0f172a;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pnc-meta {
+  font-size: 10.5px;
+  color: #64748b;
+}
+
+.pnc-dist {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: #2563eb;
+}
+
+:global(body.theme-dark) .postgis-nearby-card {
+  background: rgba(24, 26, 32, 0.92);
+  border-color: rgba(148, 163, 184, 0.22);
+  color: #e2e8f0;
+}
+
+:global(body.theme-dark) .pnc-title,
+:global(body.theme-dark) .pnc-dist {
+  color: #10e8a0;
+}
+
+:global(body.theme-dark) .pnc-name {
+  color: #f8fafc;
+}
+
+:global(body.theme-dark) .pnc-meta,
+:global(body.theme-dark) .pnc-hint {
+  color: #94a3b8;
+}
+
+/* ==================== 2D 通用选中站脉冲高亮与视野内充电站胶囊 ==================== */
+:deep(.amap-2d-selected-pin) {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  pointer-events: none;
+}
+
+:deep(.amap-2d-selected-label) {
+  margin-bottom: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #f59e0b;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(245, 158, 11, 0.35);
+}
+
+:deep(.amap-2d-selected-core) {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #f59e0b;
+  border: 2.5px solid #ffffff;
+  box-shadow: 0 2px 10px rgba(245, 158, 11, 0.55);
+}
+
+:deep(.amap-2d-selected-ring) {
+  position: absolute;
+  bottom: -6px;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 2px solid rgba(245, 158, 11, 0.72);
+  animation: amap2dPulse 1.6s ease-out infinite;
+}
+
+@keyframes amap2dPulse {
+  0% { transform: scale(0.75); opacity: 0.9; }
+  100% { transform: scale(1.75); opacity: 0; }
+}
+
+.viewport-stations-wrap {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 22;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.viewport-stations-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.1);
+  color: #0f172a;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  max-width: 320px;
+}
+
+.viewport-stations-pill.has-selected {
+  border-color: rgba(245, 158, 11, 0.55);
+}
+
+.vsp-pill-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #2563eb;
+  flex-shrink: 0;
+}
+
+.vsp-pill-dot.is-selected {
+  background: #f59e0b;
+}
+
+.vsp-pill-sel {
+  color: #b45309;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.viewport-stations-popover {
+  width: 280px;
+  max-height: 260px;
+  overflow-y: auto;
+  padding: 10px;
+  border-radius: 12px;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  background: rgba(255, 255, 255, 0.95);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.15);
+}
+
+.vsp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.vsp-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.vsp-close {
+  border: none;
+  background: transparent;
+  color: #64748b;
+  font-size: 15px;
+  cursor: pointer;
+}
+
+.vsp-empty {
+  margin: 4px 0;
+  font-size: 11.5px;
+  color: #64748b;
+}
+
+.vsp-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.vsp-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 7px;
+  border-radius: 7px;
+  cursor: pointer;
+  font-size: 11.5px;
+  color: #0f172a;
+}
+
+.vsp-item:hover {
+  background: rgba(37, 99, 235, 0.08);
+}
+
+.vsp-item.is-selected {
+  background: rgba(245, 158, 11, 0.14);
+  font-weight: 700;
+}
+
+.vsp-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #2563eb;
+  flex-shrink: 0;
+}
+
+.vsp-dot.is-selected {
+  background: #f59e0b;
+}
+
+.vsp-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vsp-meta {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+}
+
+:global(body.theme-dark) .viewport-stations-pill,
+:global(body.theme-dark) .viewport-stations-popover {
+  background: rgba(24, 26, 32, 0.92);
+  border-color: rgba(148, 163, 184, 0.24);
+  color: #e2e8f0;
+}
+
+:global(body.theme-dark) .vsp-title,
+:global(body.theme-dark) .vsp-item {
+  color: #f8fafc;
+}
+
+:global(body.theme-dark) .vsp-pill-sel {
+  color: #fbbf24;
 }
 
 :deep(.felt-measure-pin-wrap) {

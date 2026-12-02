@@ -12,7 +12,9 @@ import {
 import { buildStationModelPlacements, STATION_BAYS_PER_PAGE, STATION_DETAIL_ZOOM } from '../models/city3dPlacement.js'
 import {
   buildMapLibreBuildingColorExpression,
+  clamp3DViewportBounds,
   createDefault3DConfig,
+  merge3DConfig,
   tagBuildingsWithHexGridId,
 } from '../models/map3dStyle.js'
 import { WEIDU_CENTER_WGS84 } from '../config/basemaps.js'
@@ -82,7 +84,9 @@ const props = defineProps({
 
 const emit = defineEmits([
   'bearing-change',
+  'pitch-change',
   'zoom-change',
+  'camera-change',
   'select-station',
   'select-grid-at',
   'pick-site-point',
@@ -103,6 +107,7 @@ const detailBounds = shallowRef([])
 let map = null
 let initialized = false
 let pulseRafId = null
+let cameraEmitRafId = null
 let pendingCameraTarget = null
 let floatingStationMarkers = []
 let lastTaggedBuildingsKey = ''
@@ -219,10 +224,18 @@ const demandHexOverlayGeoJSON = computed(() => {
   return props.hexGridGeojson
 })
 
-// 需求分析六边形地面功能区扇形拼盘（仅需求页显示，零柱体铺在建筑下方）
-const demandZoneSectorsOverlayGeoJSON = computed(() => {
-  if (props.activeTab !== 'demand' || !props.demandZoneSectorsGeojson?.features?.length) return EMPTY_FC
-  return props.demandZoneSectorsGeojson
+// 需求分析六边形地面功能区扇形拼盘与选中饼盘发光外环（仅需求页显示）
+const demandZoneSectorsOverlay = computed(() => {
+  if (props.activeTab !== 'demand' || !props.demandZoneSectorsGeojson) {
+    return { sectors: EMPTY_FC, selectedHalo: EMPTY_FC }
+  }
+  if (props.demandZoneSectorsGeojson.sectors) {
+    return {
+      sectors: props.demandZoneSectorsGeojson.sectors || EMPTY_FC,
+      selectedHalo: props.demandZoneSectorsGeojson.selectedHalo || EMPTY_FC,
+    }
+  }
+  return { sectors: props.demandZoneSectorsGeojson, selectedHalo: EMPTY_FC }
 })
 
 // 服务监控泰森多边形底面（仅服务监控页显示）
@@ -253,7 +266,8 @@ function buildWeiduLightGrey3DStyle() {
       buildings: { type: 'geojson', data: '/api/city3d/layer?name=buildings', tolerance: 0.45 },
       hero_3d: { type: 'geojson', data: '/api/city3d/layer?name=landmarks' },
       demand_hex: { type: 'geojson', data: demandHexOverlayGeoJSON.value },
-      demand_zone_sectors: { type: 'geojson', data: demandZoneSectorsOverlayGeoJSON.value },
+      demand_zone_sectors: { type: 'geojson', data: demandZoneSectorsOverlay.value.sectors },
+      demand_zone_selected_halo: { type: 'geojson', data: demandZoneSectorsOverlay.value.selectedHalo },
       voronoi_overlay: { type: 'geojson', data: monitoringVoronoiGeoJSON.value },
       site_buffer_fill: { type: 'geojson', data: siteBuffer3D.value.bufferFill },
       site_buffer_wall: { type: 'geojson', data: siteBuffer3D.value.bufferWall },
@@ -336,6 +350,19 @@ function buildWeiduLightGrey3DStyle() {
         },
       },
       {
+        id: 'demand-zone-sectors-selected-fill',
+        type: 'fill',
+        source: 'demand_zone_sectors',
+        filter: ['==', ['get', 'isSelected'], true],
+        layout: {
+          visibility: 'none',
+        },
+        paint: {
+          'fill-color': ['coalesce', ['get', 'color'], '#2563eb'],
+          'fill-opacity': 0.72,
+        },
+      },
+      {
         id: 'demand-zone-sectors-outline',
         type: 'line',
         source: 'demand_zone_sectors',
@@ -346,6 +373,33 @@ function buildWeiduLightGrey3DStyle() {
           'line-color': 'rgba(255, 255, 255, 0.72)',
           'line-width': 0.8,
           'line-opacity': 0.65,
+        },
+      },
+      {
+        id: 'demand-zone-sectors-selected-glow',
+        type: 'line',
+        source: 'demand_zone_selected_halo',
+        layout: {
+          visibility: 'none',
+        },
+        paint: {
+          'line-color': '#2563eb',
+          'line-width': 7,
+          'line-blur': 4,
+          'line-opacity': 0.36,
+        },
+      },
+      {
+        id: 'demand-zone-sectors-selected-halo',
+        type: 'line',
+        source: 'demand_zone_selected_halo',
+        layout: {
+          visibility: 'none',
+        },
+        paint: {
+          'line-color': '#2563eb',
+          'line-width': 2.8,
+          'line-opacity': 0.96,
         },
       },
       {
@@ -659,7 +713,7 @@ function buildWeiduLightGrey3DStyle() {
           'icon-ignore-placement': true,
         },
       },
-      // 中远景充电站发光状态环与点标。
+      // 中远景充电站发光状态环与点标（选中态统一琥珀橙高亮反馈）。
       {
         id: 'stations-point-halo',
         type: 'circle',
@@ -667,12 +721,14 @@ function buildWeiduLightGrey3DStyle() {
         paint: {
           'circle-radius': [
             'interpolate', ['linear'], ['zoom'],
-            11.5, ['case', ['get', 'isProposed'], 11, 5.5],
-            14.5, ['case', ['get', 'isProposed'], 16, ['case', ['get', 'isSelected'], 14, 9.5]],
-            16.5, ['case', ['get', 'isProposed'], 12, 4],
+            11.5, ['case', ['get', 'isProposed'], 11, ['case', ['get', 'isSelected'], 13, 5.5]],
+            14.5, ['case', ['get', 'isProposed'], 16, ['case', ['get', 'isSelected'], 18, 9.5]],
+            16.5, ['case', ['get', 'isProposed'], 12, ['case', ['get', 'isSelected'], 16, 4]],
           ],
-          'circle-color': ['get', 'color'],
-          'circle-opacity': ['interpolate', ['linear'], ['zoom'], 12, 0.28, 15.5, 0.22, 16.8, 0.04],
+          'circle-color': ['case', ['get', 'isSelected'], '#f59e0b', ['get', 'color']],
+          'circle-opacity': ['interpolate', ['linear'], ['zoom'], 12, ['case', ['get', 'isSelected'], 0.45, 0.28], 15.5, ['case', ['get', 'isSelected'], 0.45, 0.22], 16.8, ['case', ['get', 'isSelected'], 0.36, 0.04]],
+          'circle-stroke-width': ['case', ['get', 'isSelected'], 2.2, 0],
+          'circle-stroke-color': '#f59e0b',
         },
       },
       {
@@ -682,15 +738,15 @@ function buildWeiduLightGrey3DStyle() {
         paint: {
           'circle-radius': [
             'interpolate', ['linear'], ['zoom'],
-            11.5, ['case', ['get', 'isProposed'], 6.5, 3.2],
-            14.8, ['case', ['get', 'isProposed'], 8, ['case', ['get', 'isSelected'], 7, 5]],
-            16.8, ['case', ['get', 'isProposed'], 5, 2],
+            11.5, ['case', ['get', 'isProposed'], 6.5, ['case', ['get', 'isSelected'], 6.5, 3.2]],
+            14.8, ['case', ['get', 'isProposed'], 8, ['case', ['get', 'isSelected'], 8.2, 5]],
+            16.8, ['case', ['get', 'isProposed'], 5, ['case', ['get', 'isSelected'], 6.4, 2]],
           ],
-          'circle-color': ['get', 'color'],
-          'circle-stroke-width': 1.8,
+          'circle-color': ['case', ['get', 'isSelected'], '#f59e0b', ['get', 'color']],
+          'circle-stroke-width': ['case', ['get', 'isSelected'], 2.6, 1.8],
           'circle-stroke-color': '#ffffff',
-          'circle-opacity': ['interpolate', ['linear'], ['zoom'], 12, 0.96, 15.6, 0.9, 16.8, 0.15],
-          'circle-stroke-opacity': ['interpolate', ['linear'], ['zoom'], 12, 0.96, 15.6, 0.9, 16.8, 0.15],
+          'circle-opacity': ['interpolate', ['linear'], ['zoom'], 12, 0.96, 15.6, 0.92, 16.8, ['case', ['get', 'isSelected'], 0.94, 0.15]],
+          'circle-stroke-opacity': ['interpolate', ['linear'], ['zoom'], 12, 0.96, 15.6, 0.92, 16.8, ['case', ['get', 'isSelected'], 0.94, 0.15]],
         },
       },
     ],
@@ -745,7 +801,8 @@ function syncDynamicSources() {
   updateGeoJSONSource('site_buildable_3d', siteBuffer3D.value.buildableZones)
   updateGeoJSONSource('site_relief_lines', siteReliefLinesGeoJSON.value)
   updateGeoJSONSource('demand_hex', demandHexOverlayGeoJSON.value)
-  updateGeoJSONSource('demand_zone_sectors', demandZoneSectorsOverlayGeoJSON.value)
+  updateGeoJSONSource('demand_zone_sectors', demandZoneSectorsOverlay.value.sectors)
+  updateGeoJSONSource('demand_zone_selected_halo', demandZoneSectorsOverlay.value.selectedHalo)
   updateGeoJSONSource('voronoi_overlay', monitoringVoronoiGeoJSON.value)
 
   if (map.getLayer('demand-hex-line')) {
@@ -817,7 +874,7 @@ function highlightSelectedBay() {
   ])
 }
 
-const stationHitLayers = ['stations-vehicles-3d', 'stations-pulse-3d', 'stations-structures-3d', 'station-bay-numbers', 'stations-point-dot']
+const stationHitLayers = ['stations-vehicles-3d', 'stations-pulse-3d', 'stations-structures-3d', 'station-bay-numbers', 'stations-point-dot', 'stations-point-halo']
 const bayBoardLabels = { charging: '充电中', free: '空闲', closed: '停用', queue: '排队等候' }
 
 function getStationHits(point) {
@@ -930,6 +987,7 @@ function clearFloatingStationMarkers() {
 function syncFloatingStationMarkers() {
   clearFloatingStationMarkers()
   if (!props.active || !map || !ready.value) return
+  if (props.map3dConfig?.modelLayers?.stations3D === false) return
   const zoom = map.getZoom()
   if (zoom < 14.2) return
 
@@ -1107,9 +1165,43 @@ function ensureMapInitialized(startCamera = null) {
 
   map.scrollZoom.setWheelZoomRate(1 / 190)
 
+  function emitCameraSnapshot() {
+    if (!map) return
+    const c = map.getCenter()
+    const zoom = map.getZoom()
+    const b = map.getBounds?.()
+    const rawBounds = b ? [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()] : null
+    const bounds = clamp3DViewportBounds(rawBounds, [c.lng, c.lat], zoom)
+    emit('camera-change', {
+      lng: c.lng,
+      lat: c.lat,
+      zoom,
+      pitch: map.getPitch(),
+      bearing: map.getBearing(),
+      bounds,
+    })
+  }
+
+  function scheduleCameraEmit() {
+    if (cameraEmitRafId !== null) return
+    cameraEmitRafId = window.requestAnimationFrame(() => {
+      cameraEmitRafId = null
+      emitCameraSnapshot()
+    })
+  }
+
+  map.on('move', scheduleCameraEmit)
+
   map.on('rotate', () => {
     if (!map) return
     emit('bearing-change', map.getBearing())
+    scheduleCameraEmit()
+  })
+
+  map.on('pitch', () => {
+    if (!map) return
+    emit('pitch-change', map.getPitch())
+    scheduleCameraEmit()
   })
 
   map.on('zoom', () => {
@@ -1120,6 +1212,7 @@ function ensureMapInitialized(startCamera = null) {
   map.on('moveend', () => {
     if (map) {
       emit('zoom-change', map.getZoom())
+      emitCameraSnapshot()
     }
     updateDetailBounds()
     syncFloatingStationMarkers()
@@ -1133,6 +1226,8 @@ function ensureMapInitialized(startCamera = null) {
     ready.value = true
     loading.value = false
     emit('zoom-change', map.getZoom())
+    emit('pitch-change', map.getPitch())
+    emitCameraSnapshot()
     apply3DThemePalette()
     updateDetailBounds()
     syncDynamicSources()
@@ -1391,9 +1486,11 @@ function apply3DThemePalette() {
         ])
   }
   if (map.getLayer('stations-point-dot')) {
-    map.setPaintProperty('stations-point-dot', 'circle-color', dark
-      ? '#d91b6b'
-      : ['coalesce', ['get', 'color'], '#2563eb'])
+    map.setPaintProperty('stations-point-dot', 'circle-color', [
+      'case',
+      ['get', 'isSelected'], '#f59e0b',
+      dark ? '#d91b6b' : ['coalesce', ['get', 'color'], '#2563eb'],
+    ])
   }
   sync3DVisualConfig()
 }
@@ -1412,9 +1509,21 @@ watch(
   },
 )
 
+function setLayerGroupVisibility(layerIds, visible) {
+  if (!map) return
+  const value = visible ? 'visible' : 'none'
+  for (const id of layerIds) {
+    if (map.getLayer(id)) {
+      map.setLayoutProperty(id, 'visibility', value)
+    }
+  }
+}
+
 function sync3DVisualConfig() {
   if (!map || !ready.value) return
-  const cfg = { ...createDefault3DConfig(), ...(props.map3dConfig || {}) }
+  const cfg = merge3DConfig(props.map3dConfig)
+  const ml = cfg.modelLayers
+  const dark = Boolean(props.darkMode)
 
   // 1. 为全城建筑打上所属六边形 gridId（仅在建筑数据和六边形网格就绪或网格变更时执行一次）
   if (placementGeometry.value?.buildings && props.hexGridGeojson?.features?.length) {
@@ -1427,35 +1536,133 @@ function sync3DVisualConfig() {
     }
   }
 
-  // 2. 更新 3D 建筑物图层显隐与融合配色（功能分区按需求显色 / 白模 / 自定义色）
+  // 2. 同步 08_魏都区3D城市建模 全套建模文件图层开关
+  setLayerGroupVisibility(['city-buildings-3d'], Boolean(ml.buildings))
+  setLayerGroupVisibility(['hero-landmarks-3d'], Boolean(ml.landmarks))
+  setLayerGroupVisibility(['roads-casing', 'roads-main', 'rail-line'], Boolean(ml.roads))
+  setLayerGroupVisibility(['road-labels'], Boolean(ml.roadLabels))
+  setLayerGroupVisibility(['water-fill', 'water-line', 'water-labels'], Boolean(ml.water))
+  setLayerGroupVisibility(['landuse-fill'], Boolean(ml.landuse))
+  setLayerGroupVisibility(['weidu-mask-fill', 'weidu-boundary-glow', 'weidu-boundary-line'], Boolean(ml.maskBoundary))
+  setLayerGroupVisibility(
+    ['stations-structures-3d', 'stations-vehicles-3d', 'stations-pulse-3d', 'station-bay-numbers', 'stations-point-halo', 'stations-point-dot'],
+    Boolean(ml.stations3D),
+  )
+  syncFloatingStationMarkers()
+
+  // 3. 更新全城 3D 建筑外观（建模分区 fz / 需求融色 / 素雅白模 / 自定义色 + 楼高倍率 + 透明度）
   if (map.getLayer('city-buildings-3d')) {
-    map.setLayoutProperty('city-buildings-3d', 'visibility', cfg.buildingsVisible ? 'visible' : 'none')
+    const heightFactor = Math.max(0.4, Math.min(2.6, Number(cfg.buildingHeightFactor) || 1.0))
+    const opacity = Math.max(0.2, Math.min(1, Number(cfg.buildingOpacity) || 0.92))
+    map.setPaintProperty('city-buildings-3d', 'fill-extrusion-height', [
+      '*',
+      ['coalesce', ['get', 'h'], 10],
+      heightFactor,
+    ])
+    map.setPaintProperty('city-buildings-3d', 'fill-extrusion-opacity', opacity)
     const colorExpr = buildMapLibreBuildingColorExpression(
       props.hexGridGeojson,
       cfg.buildingColorMode,
       cfg.buildingCustomColor,
-      { darkMode: Boolean(props.darkMode) },
+      { darkMode: dark, highlightedZoneId: cfg.highlightedZoneId },
     )
     map.setPaintProperty('city-buildings-3d', 'fill-extrusion-color', colorExpr)
   }
 
-  // 3. 更新需求分析地面功能区柔和扇形拼盘（位于建筑底座下方，零穿模零遮挡）
+  // 4. 更新 14 座魏都区特色分层地标外观（支持建模原色 / 随主题银灰）
+  if (map.getLayer('hero-landmarks-3d')) {
+    const heightFactor = Math.max(0.4, Math.min(2.6, Number(cfg.buildingHeightFactor) || 1.0))
+    map.setPaintProperty('hero-landmarks-3d', 'fill-extrusion-height', [
+      '*',
+      ['coalesce', ['get', 'height'], 18],
+      heightFactor,
+    ])
+    map.setPaintProperty('hero-landmarks-3d', 'fill-extrusion-base', [
+      '*',
+      ['coalesce', ['get', 'base'], 0],
+      heightFactor,
+    ])
+    if (cfg.landmarkOriginalColor) {
+      map.setPaintProperty('hero-landmarks-3d', 'fill-extrusion-color', [
+        'coalesce', ['get', 'color'], dark ? '#383d4a' : '#dde4ee',
+      ])
+    } else {
+      map.setPaintProperty(
+        'hero-landmarks-3d',
+        'fill-extrusion-color',
+        dark
+          ? ['interpolate', ['linear'], ['coalesce', ['get', 'height'], 18], 6, '#26262c', 24, '#32323a', 48, '#40404a']
+          : ['interpolate', ['linear'], ['coalesce', ['get', 'height'], 18], 6, '#cdd6e2', 24, '#dde4ee', 48, '#edf2f7'],
+      )
+    }
+  }
+
+  // 5. 更新日照光照方向
+  const azimuth = Math.max(0, Math.min(360, Number(cfg.sunAzimuth) || 195))
+  if (typeof map.setLight === 'function') {
+    map.setLight({
+      anchor: 'viewport',
+      color: dark ? '#dce8ff' : '#fffdf7',
+      intensity: dark ? 0.5 : 0.48,
+      position: [1.35, azimuth, 38],
+    })
+  }
+
+  // 6. 更新需求分析地面功能区饼盘、点击单饼盘高亮与点击功能区色标全城高亮
+  const sectorsData = demandZoneSectorsOverlay.value.sectors
+  const haloData = demandZoneSectorsOverlay.value.selectedHalo
   const showSectors = props.activeTab === 'demand'
     && Boolean(cfg.groundSectorsVisible)
-    && Boolean(demandZoneSectorsOverlayGeoJSON.value?.features?.length)
-  updateGeoJSONSource('demand_zone_sectors', demandZoneSectorsOverlayGeoJSON.value)
+    && Boolean(sectorsData?.features?.length)
 
-  const sectorOpacity = Math.max(0.12, Math.min(0.6, Number(cfg.groundSectorsOpacity) || 0.28))
-  if (map.getLayer('demand-zone-sectors-fill')) {
-    map.setLayoutProperty('demand-zone-sectors-fill', 'visibility', showSectors ? 'visible' : 'none')
-    map.setPaintProperty('demand-zone-sectors-fill', 'fill-opacity', sectorOpacity)
+  updateGeoJSONSource('demand_zone_sectors', sectorsData)
+  updateGeoJSONSource('demand_zone_selected_halo', haloData)
+
+  const baseOpacity = Math.max(0.12, Math.min(0.65, Number(cfg.groundSectorsOpacity) || 0.28))
+  const hasZoneFocus = Boolean(cfg.highlightedZoneId)
+
+  setLayerGroupVisibility(
+    [
+      'demand-zone-sectors-fill',
+      'demand-zone-sectors-selected-fill',
+      'demand-zone-sectors-outline',
+      'demand-zone-sectors-selected-glow',
+      'demand-zone-sectors-selected-halo',
+    ],
+    showSectors,
+  )
+
+  if (showSectors && map.getLayer('demand-zone-sectors-fill')) {
+    map.setPaintProperty(
+      'demand-zone-sectors-fill',
+      'fill-opacity',
+      hasZoneFocus
+        ? [
+            'case',
+            ['==', ['get', 'isZoneHit'], true], Math.min(0.88, baseOpacity + 0.52),
+            0.08,
+          ]
+        : baseOpacity,
+    )
   }
-  if (map.getLayer('demand-zone-sectors-outline')) {
-    map.setLayoutProperty('demand-zone-sectors-outline', 'visibility', showSectors ? 'visible' : 'none')
+  if (showSectors && map.getLayer('demand-zone-sectors-selected-fill')) {
+    map.setPaintProperty(
+      'demand-zone-sectors-selected-fill',
+      'fill-opacity',
+      hasZoneFocus
+        ? [
+            'case',
+            ['==', ['get', 'isZoneHit'], true], 0.9,
+            0.22,
+          ]
+        : Math.min(0.84, baseOpacity + 0.44),
+    )
+  }
+  if (showSectors && map.getLayer('demand-zone-sectors-outline')) {
     map.setPaintProperty(
       'demand-zone-sectors-outline',
       'line-color',
-      props.darkMode ? 'rgba(15, 23, 42, 0.5)' : 'rgba(255, 255, 255, 0.78)',
+      dark ? 'rgba(15, 23, 42, 0.52)' : 'rgba(255, 255, 255, 0.82)',
     )
   }
   if (map.getLayer('demand-hex-fill')) {
@@ -1463,8 +1670,73 @@ function sync3DVisualConfig() {
   }
 }
 
+function jumpToFrom2DMiniMap({ lng, lat } = {}) {
+  if (!Number.isFinite(lng) || !Number.isFinite(lat)) return
+  if (!map || !ready.value) {
+    pendingCameraTarget = { lng, lat, zoom: 15.8, pitch: 56, bearing: -14 }
+    if (!initialized) ensureMapInitialized({ lng, lat, zoom: 15.8 })
+    return
+  }
+  const cur = map.getCenter()
+  const approxMeters = Math.hypot((lng - cur.lng) * 92000, (lat - cur.lat) * 111320)
+  const targetZoom = Math.max(15.2, Math.min(16.8, map.getZoom() < 14.2 ? 15.8 : map.getZoom()))
+  const targetPitch = Math.max(46, map.getPitch())
+
+  // 参考谷歌地图 2D→3D 跳转：近距离平滑滑行，跨街区采用先拉升再俯冲落地的抛物线 flyTo
+  if (approxMeters < 650) {
+    map.easeTo({
+      center: [lng, lat],
+      zoom: targetZoom,
+      pitch: targetPitch,
+      duration: 650,
+      essential: true,
+    })
+    return
+  }
+
+  map.flyTo({
+    center: [lng, lat],
+    zoom: targetZoom,
+    pitch: targetPitch,
+    curve: 1.42,
+    speed: 1.28,
+    minZoom: 12.6,
+    essential: true,
+  })
+}
+
+function setPitch(pitchVal) {
+  if (!map) return
+  const safe = Math.max(20, Math.min(75, Number(pitchVal) || 56))
+  map.setPitch(safe)
+}
+
+function applyCameraPreset(preset) {
+  if (!map) return
+  if (preset === 'overview') {
+    map.easeTo({
+      center: WEIDU_CENTER_WGS84,
+      zoom: 12.6,
+      pitch: 50,
+      bearing: -16,
+      duration: 600,
+    })
+    return
+  }
+  if (preset === 'north') {
+    map.easeTo({ bearing: 0, duration: 450 })
+    return
+  }
+  map.easeTo({
+    zoom: 15.6,
+    pitch: 58,
+    bearing: -16,
+    duration: 600,
+  })
+}
+
 watch(
-  [() => props.map3dConfig, () => props.hexGridGeojson, demandZoneSectorsOverlayGeoJSON, () => props.activeTab, placementGeometry],
+  [() => props.map3dConfig, () => props.hexGridGeojson, demandZoneSectorsOverlay, () => props.activeTab, placementGeometry],
   () => {
     sync3DVisualConfig()
   },
@@ -1483,6 +1755,10 @@ watch(() => props.activeTab, closeStationDetail)
 
 onBeforeUnmount(() => {
   stopPulseLoop()
+  if (cameraEmitRafId !== null) {
+    window.cancelAnimationFrame(cameraEmitRafId)
+    cameraEmitRafId = null
+  }
   clearFloatingStationMarkers()
   if (map) {
     map.remove()
@@ -1492,11 +1768,29 @@ onBeforeUnmount(() => {
   ready.value = false
 })
 
+function focusStationFrom2D(station) {
+  if (!station) return
+  const id = String(station.id ?? station.stationId ?? '')
+  const lng = Number(station.lng ?? station.coordinates?.[0])
+  const lat = Number(station.lat ?? station.coordinates?.[1])
+  if (Number.isFinite(lng) && Number.isFinite(lat)) {
+    jumpToFrom2DMiniMap({ lng, lat })
+  }
+  if (id && stationPointsById.value.has(id)) {
+    focusedDetail.value = { stationId: id, page: 0 }
+    selectedItemId.value = ''
+  }
+}
+
 defineExpose({
   enterFrom2DCamera,
   easeToFlatForExit,
   getCameraState,
   flyToLocation,
+  jumpToFrom2DMiniMap,
+  focusStationFrom2D,
+  setPitch,
+  applyCameraPreset,
   resetNorth,
   resetDistrict,
   zoomIn,
