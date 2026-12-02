@@ -12,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend import main as main_module
+from backend.routers import spatial as spatial_router
 from backend.paths import resolve_asset_file
 from backend.spatial import import_stations_from_geojson, parse_station_features
 
@@ -131,7 +132,7 @@ def _install_fake_spatial_db(monkeypatch) -> dict:
     def _fake_connect():
         yield _FakeSpatialConnection(store)
 
-    monkeypatch.setattr(main_module, "get_db_connection", _fake_connect)
+    monkeypatch.setattr(spatial_router, "get_db_connection", _fake_connect)
     return store
 
 

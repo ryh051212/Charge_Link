@@ -2,6 +2,7 @@
 from fastapi.testclient import TestClient
 
 from backend import main as main_module
+from backend.routers import siting as siting_router
 from backend.site_eval import SiteEvaluationError
 
 client = TestClient(main_module.app)
@@ -19,7 +20,7 @@ def test_evaluate_site_selection_point_forwards_params_and_handles_error(monkeyp
             "checks": [],
         }
 
-    monkeypatch.setattr(main_module, "evaluate_site_point", _fake_eval)
+    monkeypatch.setattr(siting_router, "evaluate_site_point", _fake_eval)
 
     ok = client.get(
         "/api/site-selection/evaluate-point",
@@ -43,7 +44,7 @@ def test_evaluate_site_selection_point_forwards_params_and_handles_error(monkeyp
     def _fail_eval(_params):
         raise SiteEvaluationError("测试点位超出研究区")
 
-    monkeypatch.setattr(main_module, "evaluate_site_point", _fail_eval)
+    monkeypatch.setattr(siting_router, "evaluate_site_point", _fail_eval)
     err = client.get("/api/site-selection/evaluate-point", params={"lng": 113.826, "lat": 34.028})
     assert err.status_code == 400
     assert "超出研究区" in err.json()["error"]

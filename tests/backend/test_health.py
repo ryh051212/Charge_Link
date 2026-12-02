@@ -2,6 +2,7 @@
 from fastapi.testclient import TestClient
 
 from backend import main as main_module
+from backend.routers import data as data_router
 
 client = TestClient(main_module.app)
 
@@ -10,7 +11,7 @@ def test_health_returns_ok_when_db_and_assets_ready(tmp_path, monkeypatch):
     """环境与数据库均就绪时，返回 status='ok' 与完整数据库统计。"""
     monkeypatch.setenv("CHARGELINK_ASSET_ROOT", str(tmp_path))
     monkeypatch.setattr(
-        main_module,
+        data_router,
         "probe_database_health",
         lambda: {
             "connected": True,
@@ -35,7 +36,7 @@ def test_health_returns_degraded_when_database_unavailable(tmp_path, monkeypatch
     """数据库未启动或未配置密码时，优雅返回 status='degraded' 与具体原因，不崩 500。"""
     monkeypatch.setenv("CHARGELINK_ASSET_ROOT", str(tmp_path))
     monkeypatch.setattr(
-        main_module,
+        data_router,
         "probe_database_health",
         lambda: {
             "connected": False,

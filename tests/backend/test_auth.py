@@ -6,6 +6,7 @@ import json
 from fastapi.testclient import TestClient
 
 from backend import main as main_module
+from backend.routers import plans as plans_router
 from backend.auth import (
     COOKIE_NAME,
     clear_all_sessions_for_test,
@@ -122,7 +123,7 @@ def test_plans_write_endpoints_require_valid_session_cookie(monkeypatch):
     def _fake_db():
         yield _Conn()
 
-    monkeypatch.setattr(main_module, "get_db_connection", _fake_db)
+    monkeypatch.setattr(plans_router, "get_db_connection", _fake_db)
 
     client = TestClient(main_module.app)
 
