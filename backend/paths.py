@@ -38,6 +38,29 @@ ASSET_FILES: dict[str, str] = {
     "roadSpeeds": "99_新数据待整理/魏都区路网速度与拥堵情景_S06_20261124/weidu_roads_speed_scenarios.geojson",
     # S06 247 座充电站分时路网服务能力标注 JSON
     "stationRoadAnnotations": "99_新数据待整理/魏都区路网速度与拥堵情景_S06_20261124/station_service_road_annotations.json",
+    # 08 许昌市魏都区 3D 城市建模归档资产（WGS84）
+    "city3dBuildings": "08_魏都区3D城市建模/buildings_all.geojson",
+    "city3dLandmarks": "08_魏都区3D城市建模/hero_landmarks_3d.geojson",
+    "city3dRoads": "08_魏都区3D城市建模/roads.geojson",
+    "city3dRoadLabels": "08_魏都区3D城市建模/road_labels.geojson",
+    "city3dWater": "08_魏都区3D城市建模/water.geojson",
+    "city3dWaterLabels": "08_魏都区3D城市建模/water_labels.geojson",
+    "city3dLanduse": "08_魏都区3D城市建模/landuse.geojson",
+    "city3dBoundary": "08_魏都区3D城市建模/boundary.geojson",
+    "city3dMask": "08_魏都区3D城市建模/weidu_mask.geojson",
+}
+
+# 3D 城市模型静态图层查询参数白名单：?name= -> ASSET_FILES 键名
+CITY3D_LAYER_KEYS: dict[str, str] = {
+    "buildings": "city3dBuildings",
+    "landmarks": "city3dLandmarks",
+    "roads": "city3dRoads",
+    "road_labels": "city3dRoadLabels",
+    "water": "city3dWater",
+    "water_labels": "city3dWaterLabels",
+    "landuse": "city3dLanduse",
+    "boundary": "city3dBoundary",
+    "mask": "city3dMask",
 }
 
 # 用循环把 S07（10 分钟路网泰森）和 L01（10 分钟新增选址）各 8 个情景文件批量登记进白名单，

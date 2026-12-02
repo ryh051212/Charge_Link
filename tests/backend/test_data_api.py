@@ -167,3 +167,30 @@ def test_resolve_scenario_asset_key_strips_whitespace_and_rejects_unknown():
     assert resolve_scenario_asset_key("siteSelection", "../secret", "weekday_night") == (
         "siteSelection_weekday_night"
     )
+
+
+def test_city3d_layer_whitelist_and_cache_header(tmp_path, monkeypatch):
+    """B11：验证 /api/city3d/layer 白名单读取、1 小时缓存头与未知图层 404 拦截。"""
+    monkeypatch.setenv("CHARGELINK_ASSET_ROOT", str(tmp_path))
+
+    # 未知图层或路径穿越字符一律返回 404
+    bad_resp = client.get("/api/city3d/layer", params={"name": "../../etc/passwd"})
+    assert bad_resp.status_code == 404
+    assert "未知的 3D 图层" in bad_resp.json()["error"]
+
+    # 写入受控 buildings 图层后应返回 200 GeoJSON + 1 小时缓存头
+    _write_asset(tmp_path, "city3dBuildings", {"type": "FeatureCollection", "features": []})
+    ok_resp = client.get("/api/city3d/layer", params={"name": "buildings"})
+    assert ok_resp.status_code == 200
+    assert ok_resp.headers["content-type"] == "application/geo+json; charset=utf-8"
+    assert ok_resp.headers.get("cache-control") == "public, max-age=3600"
+    assert ok_resp.json()["type"] == "FeatureCollection"
+
+
+def test_city3d_glyphs_returns_empty_pbf():
+    """B11：验证 /api/city3d/glyphs/ 返回 200 空 PBF 与 24 小时缓存头。"""
+    resp = client.get("/api/city3d/glyphs/Noto%20Sans%20Regular/0-255.pbf")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "application/x-protobuf"
+    assert resp.headers.get("cache-control") == "public, max-age=86400"
+    assert resp.content == b""

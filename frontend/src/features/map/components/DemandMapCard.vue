@@ -787,8 +787,8 @@ function syncViewState() {
   const sw = b?.getSouthWest?.()
   const ne = b?.getNorthEast?.()
   if (sw && ne) {
-    const [west, south] = fromMapCoordinate([sw.getLng(), sw.getLat()], currentBasemapId.value)
-    const [east, north] = fromMapCoordinate([ne.getLng(), ne.getLat()], currentBasemapId.value)
+    const [west, south] = fromMapCoordinate([sw.getLng(), sw.getLat()], 'street')
+    const [east, north] = fromMapCoordinate([ne.getLng(), ne.getLat()], 'street')
     if ([west, south, east, north].every(Number.isFinite)) {
       viewportBounds2D.value = [west, south, east, north]
     }
@@ -1037,7 +1037,7 @@ async function queryPostgisNearbyStations(wgsCoord, radiusM = 1500) {
 
 function focusPostgisStation(item) {
   if (!map || !item || !Number.isFinite(item.lng) || !Number.isFinite(item.lat)) return
-  const gcj = toMapCoordinate([item.lng, item.lat], currentBasemapId.value)
+  const gcj = toMapCoordinate([item.lng, item.lat], 'street')
   map.setZoomAndCenter(16.2, gcj, false, 360)
 }
 
@@ -1588,7 +1588,7 @@ function sync2DSelectedStationHighlight(station) {
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
-  const gcjPos = toMapCoordinate([Number(station.lng), Number(station.lat)], currentBasemapId.value)
+  const gcjPos = toMapCoordinate([Number(station.lng), Number(station.lat)], 'street')
   selected2DStationHighlightMarker = new AMapRef.Marker({
     position: gcjPos,
     content: `
@@ -1645,7 +1645,7 @@ function selectAndFocus2DStation(station) {
     }
   }
   sync2DSelectedStationHighlight(station)
-  const gcj = toMapCoordinate([Number(station.lng), Number(station.lat)], currentBasemapId.value)
+  const gcj = toMapCoordinate([Number(station.lng), Number(station.lat)], 'street')
   map.setZoomAndCenter(Math.max(map.getZoom(), 15.8), gcj, false, 360)
 }
 

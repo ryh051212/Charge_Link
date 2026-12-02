@@ -26,8 +26,10 @@
 from typing import Any
 
 from fastapi import Depends, FastAPI, Query, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from backend.auth import (
     AuthConfigError,
@@ -41,12 +43,16 @@ from backend.auth import (
     verify_and_create_session,
 )
 from backend.coverage import GridCoverageInput, calculate_demand_coverage
+from backend.city3d_clip import clip_local_city3d_scene
 from backend.db import DatabaseUnavailableError, get_db_connection
 from backend.paths import (
     ASSET_FILES,
+    CITY3D_LAYER_KEYS,
+    PROJECT_ROOT,
     resolve_asset_file,
     resolve_scenario_asset_key,
 )
+from backend.site_eval import SiteEvaluationError, evaluate_site_point
 from backend.plans import create_plan, delete_plan, get_plan, list_plans, update_plan
 from backend.siting import (
     SitingCandidateInput,
@@ -256,6 +262,43 @@ def read_site_selection(scenario: str = "weekday_night") -> Response:
     """
     asset_key = resolve_scenario_asset_key("siteSelection", scenario, "weekday_night")
     return serve_controlled_asset(asset_key, JSON_MEDIA_TYPE)
+
+
+@app.get("/api/city3d/layer")
+def read_city3d_layer(name: str = Query(default="", description="3D 图层白名单名称")) -> Response:
+    """读取 08_魏都区3D城市建模静态图层 GeoJSON；未知图层返回 404，命中则附带 1 小时缓存头。"""
+    asset_key = CITY3D_LAYER_KEYS.get(name.strip())
+    if not asset_key:
+        return JSONResponse(
+            status_code=404,
+            content={"error": f"未知的 3D 图层：{name or '(空)'}"},
+        )
+    resp = serve_controlled_asset(asset_key, GEOJSON_MEDIA_TYPE)
+    if resp.status_code == 200:
+        resp.headers["Cache-Control"] = "public, max-age=3600"
+    return resp
+
+
+@app.get("/api/city3d/glyphs/{font_path:path}")
+def read_city3d_glyphs(font_path: str) -> Response:
+    """MapLibre 中文注记已由本地栅格化，返回合法空 PBF 兜底零星 ASCII 字符以避免 404。"""
+    _ = font_path
+    return Response(
+        content=b"",
+        status_code=200,
+        media_type="application/x-protobuf",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+@app.get("/api/city3d/local-scene")
+def read_local_city3d_scene(
+    lng: float = Query(ge=-180, le=180, description="选址中心经度（WGS84）"),
+    lat: float = Query(ge=-90, le=90, description="选址中心纬度（WGS84）"),
+    radiusM: float = Query(default=1000.0, description="局部裁剪半径（米，自动约束至 400..1600）"),
+) -> dict[str, Any]:
+    """B12：按坐标与半径裁剪魏都区 1km 局部 3D 建筑、地标、路网与水系，返回轻量场景与统计。"""
+    return clip_local_city3d_scene(lng=lng, lat=lat, radius_m=radiusM)
 
 
 # =====================================================================
@@ -642,3 +685,117 @@ def read_nearby_stations(
         total=len(items),
         items=[NearbyStationItem(**item) for item in items],
     )
+
+
+# =====================================================================
+# 七、新增选址实时评估（B13：迁移最后 1 个 Vite 中间件接口）
+# =====================================================================
+
+def _parse_bool_flag(raw: str | None, default: bool) -> bool:
+    if raw is None:
+        return default
+    cleaned = raw.strip().lower()
+    if cleaned in ("1", "true"):
+        return True
+    if cleaned in ("0", "false"):
+        return False
+    return default
+
+
+@app.get("/api/site-selection/evaluate-point")
+def evaluate_site_selection_point(
+    lng: float = Query(ge=-180, le=180, description="点击位置经度（WGS84）"),
+    lat: float = Query(ge=-90, le=90, description="点击位置纬度（WGS84）"),
+    scenario: str = Query(default="weekday_morning", description="情景键"),
+    radiusM: float | None = Query(default=None, description="搜索半径（米）"),
+    roadCorridorM: float | None = Query(default=None, description="道路接入走廊（米）"),
+    stationClearanceM: float | None = Query(default=None, description="既有站避让半径（米）"),
+    maxLandPricePerM2: float | None = Query(default=None, description="最高参考地价（元/㎡）"),
+    excludeBuildings: str | None = Query(default=None),
+    onlyFitArea: str | None = Query(default=None),
+    requireParkingOnly: str | None = Query(default=None),
+    avoidCongestedRoads: str | None = Query(default=None),
+    pinExact: str | None = Query(default=None),
+    tier: str | None = Query(default=None),
+    gunCount: int | None = Query(default=None),
+    gunPowerKw: float | None = Query(default=None),
+) -> Response:
+    """B13：实时评估选址缓冲范围与精确落点可建性，复用经全测验证的选址路由引擎。"""
+    station_config = None
+    if tier is not None or gunCount is not None or gunPowerKw is not None:
+        station_config = {
+            **({"tier": tier} if tier is not None else {}),
+            **({"gunCount": gunCount} if gunCount is not None else {}),
+            **({"gunPowerKw": gunPowerKw} if gunPowerKw is not None else {}),
+        }
+
+    eval_params: dict[str, Any] = {
+        "lng": lng,
+        "lat": lat,
+        "scenarioKey": scenario or "weekday_morning",
+        "excludeBuildings": _parse_bool_flag(excludeBuildings, True),
+        "onlyFitArea": _parse_bool_flag(onlyFitArea, True),
+        "requireParkingOnly": _parse_bool_flag(requireParkingOnly, False),
+        "avoidCongestedRoads": _parse_bool_flag(avoidCongestedRoads, False),
+        "pinExact": _parse_bool_flag(pinExact, False),
+    }
+    if radiusM is not None:
+        eval_params["radiusM"] = radiusM
+    if roadCorridorM is not None:
+        eval_params["roadCorridorM"] = roadCorridorM
+    if stationClearanceM is not None:
+        eval_params["stationClearanceM"] = stationClearanceM
+    if maxLandPricePerM2 is not None:
+        eval_params["maxLandPricePerM2"] = maxLandPricePerM2
+    if station_config is not None:
+        eval_params["stationConfig"] = station_config
+
+    try:
+        result = evaluate_site_point(eval_params)
+        return JSONResponse(status_code=200, content=result)
+    except SiteEvaluationError as exc:
+        return JSONResponse(status_code=400, content={"error": str(exc)})
+
+
+# =====================================================================
+# 八、生产静态构建托管（B13：脱离 Vite 开发服务器单进程运行 frontend/dist）
+# =====================================================================
+
+FRONTEND_DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
+_DIST_ASSETS_DIR = FRONTEND_DIST_DIR / "assets"
+if _DIST_ASSETS_DIR.is_dir():
+    app.mount("/assets", StaticFiles(directory=_DIST_ASSETS_DIR), name="frontend-assets")
+
+
+@app.get("/", include_in_schema=False)
+def serve_frontend_index() -> Response:
+    """单进程生产模式首页：返回 npm run build 产出的 frontend/dist/index.html。"""
+    index_file = FRONTEND_DIST_DIR / "index.html"
+    if not index_file.is_file():
+        return JSONResponse(
+            status_code=404,
+            content={"error": "尚未生成前端生产包，请先在仓库根目录运行 npm run build"},
+        )
+    return FileResponse(index_file)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def handle_http_exception(request: Request, exc: StarletteHTTPException) -> Response:
+    """生产静态托管兜底：非 /api/* 的 404 请求回退到 frontend/dist/index.html，同时严格保留 405 与 /api/* 404。"""
+    if exc.status_code == 404:
+        req_path = request.url.path
+        if req_path == "/api" or req_path.startswith("/api/"):
+            return JSONResponse(status_code=404, content={"error": f"接口不存在：{req_path}"})
+
+        rel_path = req_path.lstrip("/")
+        if rel_path:
+            candidate = (FRONTEND_DIST_DIR / rel_path).resolve()
+            if candidate.is_file() and candidate.is_relative_to(FRONTEND_DIST_DIR.resolve()):
+                return FileResponse(candidate)
+
+        index_file = FRONTEND_DIST_DIR / "index.html"
+        if index_file.is_file():
+            return FileResponse(index_file)
+        return JSONResponse(status_code=404, content={"error": "页面不存在"})
+
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
