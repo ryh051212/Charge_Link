@@ -60,6 +60,7 @@ const props = defineProps({
     type: String,
     default: '',
   },
+  demandGridOrigin: { type: Object, default: null },
   voronoiGeojson: {
     type: Object,
     default: null,
@@ -110,9 +111,27 @@ let pulseRafId = null
 let cameraEmitRafId = null
 let pendingCameraTarget = null
 let floatingStationMarkers = []
+let gridOriginMarker = null
 let lastTaggedBuildingsKey = ''
 
 const EMPTY_FC = { type: 'FeatureCollection', features: [] }
+
+function syncGridOriginMarker() {
+  const grid = props.demandGridOrigin
+  if (!map || !grid) {
+    gridOriginMarker?.remove()
+    gridOriginMarker = null
+    return
+  }
+
+  if (!gridOriginMarker) {
+    const element = document.createElement('div')
+    element.className = 'city-grid-origin-marker'
+    element.setAttribute('aria-hidden', 'true')
+    gridOriginMarker = new Marker({ element })
+  }
+  gridOriginMarker.setLngLat([grid.centerLng, grid.centerLat]).addTo(map)
+}
 
 // 当前拟建新站（优先展示用户已落点的自选 P1，其次高亮候选站）
 const proposedStationTarget = computed(() => {
@@ -188,6 +207,7 @@ const siteBuffer3D = computed(() => {
   return buildSiteBuffer3DGeoJSON({
     bufferZone: ctx?.bufferZone || ctx?.bufferCandidate || null,
     selectedContourRegionId: ctx?.selectedContourRegion?.regionId || ctx?.selectedContourRegionId || '',
+    districtBuildable: ctx?.showDistrictBuildable ? ctx?.districtBuildable : null,
   })
 })
 
@@ -1216,6 +1236,7 @@ function ensureMapInitialized(startCamera = null) {
     }
     updateDetailBounds()
     syncFloatingStationMarkers()
+    syncGridOriginMarker()
   })
 
   map.on('error', () => {
@@ -1751,6 +1772,7 @@ watch(stationPlacements, placement => {
 watch([cutawayStationId, stationPlacements], syncCutaway)
 watch([selectedItemId, focusedDetail], highlightSelectedBay)
 watch(() => props.activeTab, closeStationDetail)
+watch(() => props.demandGridOrigin, syncGridOriginMarker)
 
 
 onBeforeUnmount(() => {
@@ -1760,6 +1782,8 @@ onBeforeUnmount(() => {
     cameraEmitRafId = null
   }
   clearFloatingStationMarkers()
+  gridOriginMarker?.remove()
+  gridOriginMarker = null
   if (map) {
     map.remove()
     map = null
@@ -1893,6 +1917,14 @@ defineExpose({
 </template>
 
 <style scoped>
+:global(.city-grid-origin-marker) {
+  width: 24px;
+  height: 24px;
+  border: 3px solid #6d28d9;
+  border-radius: 50%;
+  background: rgba(167, 139, 250, 0.36);
+  pointer-events: none;
+}
 .weidu-3d-stage {
   position: absolute;
   inset: 0;

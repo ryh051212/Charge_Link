@@ -18,7 +18,6 @@ from threading import Lock
 import time
 
 from dotenv import load_dotenv
-from fastapi import Request, Response
 
 from backend.db import DatabaseUnavailableError, get_db_connection
 
@@ -91,40 +90,6 @@ def _cleanup_expired_locked(now: float) -> None:
     expired_keys = [key for key, item in _sessions.items() if item["expires"] <= now]
     for key in expired_keys:
         del _sessions[key]
-
-
-def _is_secure_cookie(request: Request) -> bool:
-    """本机 HTTP 开发时允许明文 Cookie，HTTPS 线上部署自动启用 Secure 属性。"""
-    env_flag = os.environ.get("AUTH_COOKIE_SECURE", "").strip().lower()
-    if env_flag in ("1", "true"):
-        return True
-    if env_flag in ("0", "false"):
-        return False
-    return request.url.scheme == "https"
-
-
-def set_session_cookie(request: Request, response: Response, token: str) -> None:
-    """向浏览器下发 HttpOnly + SameSite=Lax 会话 Cookie。"""
-    response.set_cookie(
-        key=COOKIE_NAME,
-        value=token,
-        max_age=SESSION_SECONDS,
-        path=COOKIE_PATH,
-        httponly=True,
-        samesite="lax",
-        secure=_is_secure_cookie(request),
-    )
-
-
-def clear_session_cookie(request: Request, response: Response) -> None:
-    """通知浏览器删除会话 Cookie。"""
-    response.delete_cookie(
-        key=COOKIE_NAME,
-        path=COOKIE_PATH,
-        httponly=True,
-        samesite="lax",
-        secure=_is_secure_cookie(request),
-    )
 
 
 def _should_use_db_sessions() -> bool:
@@ -240,9 +205,8 @@ def verify_and_create_session(username: str, password: str) -> tuple[str, dict]:
     return token, session_data
 
 
-def read_session(request: Request) -> dict | None:
-    """从请求 Cookie 中读取并验证当前会话；不存在或已过期返回 None。"""
-    token = request.cookies.get(COOKIE_NAME, "")
+def read_session_by_token(token: str) -> dict | None:
+    """按原始 session token 读取并验证会话；不存在、格式非法或已过期返回 None。"""
     if not token or len(token) > 256:
         return None
 
@@ -257,24 +221,14 @@ def read_session(request: Request) -> dict | None:
         return _sessions.get(token_hash)
 
 
-def revoke_session(request: Request) -> None:
-    """退出登录：从服务端会话账本中移除当前 Cookie 对应的记录。"""
-    token = request.cookies.get(COOKIE_NAME, "")
+def revoke_session_by_token(token: str) -> None:
+    """按原始 session token 吊销服务端会话记录。"""
     if not token:
         return
     token_hash = _hash_token(token)
     _revoke_session_db(token_hash)
     with _lock:
         _sessions.pop(token_hash, None)
-
-
-def require_auth(request: Request, response: Response) -> dict:
-    """FastAPI 依赖注入门禁：未登录或会话失效时拦截返回 401，已登录返回用户信息。"""
-    response.headers["Cache-Control"] = "no-store"
-    session = read_session(request)
-    if session is None:
-        raise AuthUnauthorizedError("身份认证信息未提供或已失效，请先登录")
-    return session
 
 
 def clear_all_sessions_for_test() -> None:

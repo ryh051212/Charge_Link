@@ -15,7 +15,11 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
-  // 从 App.vue 透传的当前地图选址草稿：{ scenario, scenarioLabel, thresholdMinutes, maxStations, selectedCandidateIds, coverageRate }
+  planStatus: {
+    type: Object,
+    required: true,
+  },
+  // 未产生当前方案时草稿为 null，已存方案仍可查询和打开。
   currentDraft: {
     type: Object,
     default: null,
@@ -64,20 +68,9 @@ const successMessage = ref('')
 // 列表请求的取消控制器：切换筛选、翻页或关闭弹窗时取消旧请求，防止迟到响应覆盖新状态
 let listController = null
 
-const currentDraftSummary = computed(() => {
-  const d = props.currentDraft || {}
-  const scenarioKey = d.scenario || 'weekday_night'
-  const selectedIds = Array.isArray(d.selectedCandidateIds) ? d.selectedCandidateIds : []
-  const rate = d.coverageRate
-  return {
-    scenario: scenarioKey,
-    scenarioLabel: d.scenarioLabel || SCENARIO_LABEL_MAP[scenarioKey] || scenarioKey,
-    thresholdMinutes: Number.isFinite(d.thresholdMinutes) ? d.thresholdMinutes : 10,
-    maxStations: Number.isFinite(d.maxStations) ? d.maxStations : 5,
-    selectedCandidateIds: selectedIds,
-    coverageRate: Number.isFinite(rate) ? rate : null,
-    snapshot: d.snapshot && typeof d.snapshot === 'object' ? d.snapshot : {},
-  }
+const suggestedPlanName = computed(() => {
+  const draft = props.currentDraft
+  return draft ? `${draft.scenarioLabel} · ${props.planStatus.label}` : ''
 })
 
 const currentPage = computed(() => Math.floor(offset.value / PAGE_SIZE) + 1)
@@ -99,14 +92,6 @@ function formatCreatedAt(isoText) {
     minute: '2-digit',
     hour12: false,
   })
-}
-
-function defaultSuggestedName() {
-  const s = currentDraftSummary.value
-  const candTag = s.selectedCandidateIds.length
-    ? `${s.selectedCandidateIds.length}站(${s.selectedCandidateIds.slice(0, 3).join('+')})`
-    : `预算${s.maxStations}站`
-  return `${s.scenarioLabel} · ${candTag}`
 }
 
 // 从 FastAPI + PostgreSQL 加载方案列表
@@ -142,6 +127,8 @@ async function loadPlansList() {
 
 // 点击「保存到数据库」：发 POST /api/plans，成功后回到第 1 页并刷新列表
 async function handleCreatePlan() {
+  const draft = props.currentDraft
+  if (!draft || saving.value) return
   const trimmedName = formName.value.trim()
   if (!trimmedName) {
     errorMessage.value = '请先填写方案名称'
@@ -153,16 +140,15 @@ async function handleCreatePlan() {
   successMessage.value = ''
 
   try {
-    const s = currentDraftSummary.value
     const saved = await createPlan({
       name: trimmedName,
-      scenario: s.scenario,
-      threshold_minutes: s.thresholdMinutes,
-      max_stations: s.maxStations,
-      selected_candidate_ids: s.selectedCandidateIds,
-      coverage_rate: s.coverageRate,
+      scenario: draft.scenario,
+      threshold_minutes: draft.thresholdMinutes,
+      max_stations: draft.maxStations,
+      selected_candidate_ids: draft.selectedCandidateIds,
+      coverage_rate: draft.coverageRate,
       note: formNote.value.trim(),
-      snapshot: s.snapshot,
+      snapshot: draft.snapshot,
     })
     successMessage.value = `已保存至 PostgreSQL（方案 #${saved.id}：${saved.name}）`
     formNote.value = ''
@@ -244,7 +230,7 @@ watch(
   () => props.open,
   isOpen => {
     if (isOpen) {
-      formName.value = defaultSuggestedName()
+      formName.value = suggestedPlanName.value
       formNote.value = ''
       errorMessage.value = ''
       successMessage.value = ''
@@ -257,8 +243,15 @@ watch(
   },
 )
 
+watch(suggestedPlanName, (suggestedName, previousName) => {
+  if (props.open && (!formName.value || formName.value === previousName)) {
+    formName.value = suggestedName
+  }
+})
+
 function handleKeydown(event) {
   if (props.open && event.key === 'Escape') {
+    event.preventDefault()
     event.stopPropagation()
     emit('close')
   }
@@ -291,10 +284,7 @@ onBeforeUnmount(() => {
         <!-- 弹窗标题栏 -->
         <header class="plans-modal-head">
           <div>
-            <h2 id="plans-modal-title" class="plans-modal-title">PostgreSQL 选址方案库</h2>
-            <p class="plans-modal-sub">
-              直接对接 FastAPI /api/plans（POST 保存 · GET 筛选分页 · PATCH 改备注 · DELETE 删除）
-            </p>
+            <h2 id="plans-modal-title" class="plans-modal-title">选址方案库</h2>
           </div>
           <button
             type="button"
@@ -316,41 +306,46 @@ onBeforeUnmount(() => {
 
         <!-- 上半区：保存当前地图方案到数据库 -->
         <section class="plans-save-box" aria-label="保存当前选址方案">
-          <div class="save-meta-row">
-            <span class="meta-chip">{{ currentDraftSummary.scenarioLabel }}</span>
-            <span class="meta-chip">车程阈值 {{ currentDraftSummary.thresholdMinutes }} 分钟</span>
-            <span class="meta-chip">预算 {{ currentDraftSummary.maxStations }} 站</span>
-            <span class="meta-chip">覆盖率 {{ formatCoveragePct(currentDraftSummary.coverageRate) }}</span>
-            <span class="meta-chip">
-              候选：{{ currentDraftSummary.selectedCandidateIds.length ? currentDraftSummary.selectedCandidateIds.join(', ') : '未选定（仅基线）' }}
-            </span>
+          <div class="save-plan-context" role="status">
+            <span>{{ props.currentDraft ? '待保存方案' : '当前选址' }}</span>
+            <strong>{{ props.planStatus.label }}</strong>
           </div>
+          <template v-if="props.currentDraft">
+            <div class="save-meta-row">
+              <span class="meta-chip">{{ props.currentDraft.scenarioLabel }}</span>
+              <span class="meta-chip">车程阈值 {{ props.currentDraft.thresholdMinutes }} 分钟</span>
+              <span class="meta-chip">新增上限 {{ props.currentDraft.maxStations }} 站</span>
+              <span class="meta-chip">需求覆盖率 {{ formatCoveragePct(props.currentDraft.coverageRate) }}</span>
+              <span class="meta-chip">拟新增 {{ props.currentDraft.selectedCandidateIds.length }} 站</span>
+            </div>
 
-          <form class="save-form-row" @submit.prevent="handleCreatePlan">
-            <input
-              v-model="formName"
-              type="text"
-              class="plans-input is-name"
-              maxlength="100"
-              placeholder="输入方案名称，如：工作日夜间西区补盲"
-              aria-label="方案名称"
-            />
-            <input
-              v-model="formNote"
-              type="text"
-              class="plans-input is-note"
-              maxlength="500"
-              placeholder="备注（可选，如：优先靠近居民区）"
-              aria-label="方案备注"
-            />
-            <button
-              type="submit"
-              class="plans-primary-btn"
-              :disabled="saving"
-            >
-              {{ saving ? '保存中…' : '保存到数据库' }}
-            </button>
-          </form>
+            <form class="save-form-row" @submit.prevent="handleCreatePlan">
+              <input
+                v-model="formName"
+                type="text"
+                class="plans-input is-name"
+                maxlength="100"
+                placeholder="输入方案名称，如：工作日夜间西区补盲"
+                aria-label="方案名称"
+              />
+              <input
+                v-model="formNote"
+                type="text"
+                class="plans-input is-note"
+                maxlength="500"
+                placeholder="备注（可选，如：优先靠近居民区）"
+                aria-label="方案备注"
+              />
+              <button
+                type="submit"
+                class="plans-primary-btn"
+                :disabled="saving"
+              >
+                {{ saving ? '保存中…' : '保存到数据库' }}
+              </button>
+            </form>
+          </template>
+          <p v-else class="save-plan-note">当前选址有结果后即可保存。</p>
         </section>
 
         <!-- 下半区：筛选搜索 + 已保存方案列表 + 分页 -->
@@ -394,7 +389,7 @@ onBeforeUnmount(() => {
           </div>
 
           <div v-else-if="items.length === 0" class="list-empty-state">
-            当前没有匹配的已保存方案；可以在上方点击「保存到数据库」写入第一条记录。
+            没有匹配的已保存方案。
           </div>
 
           <ul v-else class="plans-list">
@@ -560,12 +555,6 @@ onBeforeUnmount(() => {
   color: #0f172a;
 }
 
-.plans-modal-sub {
-  margin: 3px 0 0;
-  font-size: 12px;
-  color: #475569;
-}
-
 .plans-close-btn {
   width: 30px;
   height: 30px;
@@ -616,6 +605,20 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.save-plan-context {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.save-plan-context strong { font-size: 14px; }
+
+.save-plan-note {
+  margin: 0;
+  font-size: 12px;
 }
 
 .meta-chip {
@@ -900,7 +903,6 @@ onBeforeUnmount(() => {
   color: #f8fafc;
 }
 
-:global(body.theme-dark) .plans-modal-sub,
 :global(body.theme-dark) .plan-sub-line,
 :global(body.theme-dark) .plan-note-line,
 :global(body.theme-dark) .pager-info {

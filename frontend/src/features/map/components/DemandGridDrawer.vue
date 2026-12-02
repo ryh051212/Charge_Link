@@ -67,6 +67,7 @@ const props = defineProps({
 const emit = defineEmits([
   'close',
   'focus-station',
+  'open-grid-analysis',
   'update-3d-config',
   'update-3d-pitch',
   'apply-3d-preset',
@@ -75,6 +76,12 @@ const emit = defineEmits([
 
 // 进入 3D 时默认展示「3D 设计」Tab，并与「格内信息」共用同一个右侧侧边栏
 const activeSubTab = ref(props.is3dMode ? 'design3d' : 'grid')
+
+function openGridDetails() {
+  activeSubTab.value = 'grid'
+}
+
+defineExpose({ openGridDetails })
 
 watch(
   () => props.is3dMode,
@@ -579,6 +586,16 @@ const periodLabel = computed(() => (
     </div>
 
     <div v-else class="drawer-scroll">
+      <div
+        v-if="Number.isFinite(props.selectedGrid.centerLng) && Number.isFinite(props.selectedGrid.centerLat)"
+        class="grid-analysis-links"
+        role="group"
+        aria-label="沿用此需求网格的位置"
+      >
+        <button type="button" @click="emit('open-grid-analysis', 'monitoring')">查看本格服务</button>
+        <button type="button" @click="emit('open-grid-analysis', 'sites')">以此格为中心选址</button>
+      </div>
+
       <!-- 1. 相对需求指数 Hero -->
       <section class="demand-hero">
         <div class="hero-top">
@@ -782,6 +799,27 @@ const periodLabel = computed(() => (
 </template>
 
 <style scoped>
+.grid-analysis-links {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.grid-analysis-links button {
+  min-height: 30px;
+  padding: 4px 6px;
+  color: var(--accent, #2563eb);
+  border: 1px solid var(--felt-border, rgba(37, 99, 235, 0.2));
+  border-radius: 7px;
+  background: var(--felt-surface, #eff6ff);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.grid-analysis-links button:hover {
+  background: rgba(37, 99, 235, 0.14);
+}
 .grid-drawer {
   position: absolute;
   top: var(--nav-float-offset, 60px);

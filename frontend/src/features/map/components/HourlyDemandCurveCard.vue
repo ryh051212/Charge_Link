@@ -6,7 +6,6 @@ import {
   getDistrictHourlyDemandCurve,
   getGridHourlyDemandCurve,
   getTimePeriodHourRange,
-  hourToTimePeriod,
   TIME_PERIOD_LABELS,
 } from '../models/gridDemand.js'
 
@@ -40,6 +39,7 @@ const props = defineProps({
     type: String,
     default: 'morning',
   },
+  activeHour: { type: Number, required: true },
   selectedGrid: {
     type: Object,
     default: null,
@@ -54,7 +54,7 @@ const props = defineProps({
   },
 })
 
-const emit = defineEmits(['change-time-period', 'change-day-type'])
+const emit = defineEmits(['change-hour', 'change-day-type'])
 
 const cardRef = ref(null)
 const stageRef = ref(null)
@@ -65,7 +65,7 @@ const stageHeight = ref(120)
 const expanded = ref(false)
 const chartScope = ref(props.selectedGrid ? 'grid' : 'district')
 const viewMode = ref('stacked') // 'stacked' | 'compare'
-const selectedHour = ref(getTimePeriodHourRange(props.timePeriod).defaultHour)
+const selectedHour = computed(() => props.activeHour)
 const hoveredHour = ref(null)
 const hoveredCategoryId = ref('')
 const pinnedCategoryId = ref('')
@@ -98,15 +98,6 @@ watch(
 
 const hasGridCurveData = computed(() => Boolean(props.selectedGrid && props.gridDetail?.poisLoaded))
 const isGridMode = computed(() => chartScope.value === 'grid' && hasGridCurveData.value)
-
-watch(
-  () => props.timePeriod,
-  nextPeriod => {
-    if (hourToTimePeriod(selectedHour.value) !== nextPeriod) {
-      selectedHour.value = getTimePeriodHourRange(nextPeriod).defaultHour
-    }
-  },
-)
 
 const curveData = computed(() => (
   isGridMode.value
@@ -427,12 +418,7 @@ function resolveHourFromPointerEvent(event) {
 }
 
 function commitHourSelection(nextHour) {
-  const safeHour = Math.max(0, Math.min(23, Math.round(nextHour)))
-  selectedHour.value = safeHour
-  const nextPeriod = hourToTimePeriod(safeHour)
-  if (nextPeriod !== props.timePeriod) {
-    emit('change-time-period', nextPeriod)
-  }
+  emit('change-hour', nextHour)
 }
 
 function stopPlayback() {

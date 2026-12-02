@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   AMAP_BASEMAP_OPTIONS,
   DEFAULT_BASEMAP_STYLE,
+  getDemandHeatLegendGradient,
   getHexDemandFillStyle,
   resolveAmapDisplayConfig,
 } from '../../frontend/src/features/map/config/basemaps.js'
@@ -118,4 +119,15 @@ test('getHexDemandFillStyle distinguishes missing null from known zero and inter
 
   const darkHigh = getHexDemandFillStyle(88, { darkTheme: true })
   assert.equal(darkHigh.fillColor, '#10e8a0')
+})
+
+test('demand legend uses the map colors at their actual index stops in both themes', () => {
+  for (const darkTheme of [false, true]) {
+    const gradient = getDemandHeatLegendGradient({ darkTheme })
+    for (const index of [0.1, 15, 35, 60, 85]) {
+      const { fillColor } = getHexDemandFillStyle(index, { darkTheme })
+      assert.ok(gradient.includes(`${fillColor} ${index}%`))
+    }
+  }
+  assert.notEqual(getDemandHeatLegendGradient(), getDemandHeatLegendGradient({ darkTheme: true }))
 })

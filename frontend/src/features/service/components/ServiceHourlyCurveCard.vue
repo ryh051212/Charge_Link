@@ -4,7 +4,6 @@ import { useResizableCard } from '../composables/useResizableCard.js'
 import {
   buildNextHourForecast,
   getTimePeriodHourRange,
-  hourToTimePeriod,
 } from '../models/serviceHourlyCurve.js'
 import {
   buildService24hAnalytics,
@@ -48,7 +47,7 @@ const props = defineProps({
   },
 })
 
-const emit = defineEmits(['change-time-period', 'change-hour', 'change-day-type'])
+const emit = defineEmits(['change-hour', 'change-day-type'])
 
 const cardRef = ref(null)
 const stageRef = ref(null)
@@ -61,11 +60,11 @@ const scopeMode = ref('district') // 'district' | 'station'
 const metricMode = ref('load') // 'load' | 'queue' | 'price'
 const showCompareDay = ref(false)
 
-const selectedHour = ref(
+const selectedHour = computed(() => (
   props.activeHour != null
     ? Math.max(0, Math.min(23, Math.floor(props.activeHour)))
-    : getTimePeriodHourRange(props.timePeriod).defaultHour,
-)
+    : getTimePeriodHourRange(props.timePeriod).defaultHour
+))
 const hoveredHour = ref(null)
 const dragging = ref(false)
 const playing = ref(false)
@@ -98,26 +97,6 @@ watch(
     }
   },
   { immediate: true },
-)
-
-watch(
-  () => props.activeHour,
-  nextHour => {
-    if (nextHour == null || !Number.isFinite(nextHour)) return
-    const clamped = Math.max(0, Math.min(23, Math.floor(nextHour)))
-    if (clamped !== selectedHour.value) {
-      selectedHour.value = clamped
-    }
-  },
-)
-
-watch(
-  () => props.timePeriod,
-  nextPeriod => {
-    if (hourToTimePeriod(selectedHour.value) !== nextPeriod) {
-      selectedHour.value = getTimePeriodHourRange(nextPeriod).defaultHour
-    }
-  },
 )
 
 const analytics = computed(() => buildService24hAnalytics({
@@ -313,26 +292,25 @@ const roadRibbonCells = computed(() => {
   }))
 })
 
+function formatScenarioLoad(item) {
+  if (item?.isOpen === false) return '闭站'
+  if (item?.loadPct == null) return '负荷待补'
+  return `估算负荷 ${item.loadPct.toFixed(1)}%`
+}
+
 const activeReadoutText = computed(() => {
   const item = activeItem.value
   if (!item) return ''
   if (!item.isOpen) return `${item.label} · 非营业闭站`
-  const loadText = item.loadPct != null ? `负荷 ${item.loadPct.toFixed(1)}%` : '负荷未知'
   const queueText = item.queueMinutes === 0
-    ? '无需排队'
-    : (item.queueMinutes != null ? `排队约 ${item.queueMinutes} 分` : '')
+    ? '预计无需排队'
+    : (item.queueMinutes != null ? `预计排队 ${item.queueMinutes} 分` : '')
   const priceText = item.priceYuan != null ? `${item.priceYuan.toFixed(2)} 元/度` : ''
-  return [item.label, loadText, queueText, priceText].filter(Boolean).join(' · ')
+  return [item.label, formatScenarioLoad(item), queueText, priceText].filter(Boolean).join(' · ')
 })
 
 function commitHour(nextHour) {
-  const safeHour = Math.max(0, Math.min(23, Math.floor(Number(nextHour) || 0)))
-  selectedHour.value = safeHour
-  emit('change-hour', safeHour)
-  const mappedPeriod = hourToTimePeriod(safeHour)
-  if (mappedPeriod !== props.timePeriod) {
-    emit('change-time-period', mappedPeriod)
-  }
+  emit('change-hour', nextHour)
 }
 
 function resolveHourFromClientX(clientX) {
@@ -502,7 +480,7 @@ onBeforeUnmount(() => {
             'is-closed': !item.isOpen,
             'is-exceed': item.isOpen && item.loadPct != null && item.loadPct >= 85,
           }"
-          :title="`${item.label} · ${item.isOpen ? `负荷 ${item.loadPct}%` : '非营业闭站'}`"
+          :title="`${item.label} · ${formatScenarioLoad(item)}`"
           @click="commitHour(item.hour)"
         >
           <span
@@ -523,9 +501,7 @@ onBeforeUnmount(() => {
 
     <div class="dock-readout">
       <strong class="dock-clock">{{ activeItem?.label || '09:00' }}</strong>
-      <span class="dock-load">
-        {{ activeItem?.isOpen && activeItem?.loadPct != null ? `${activeItem.loadPct.toFixed(1)}%` : '闭站' }}
-      </span>
+      <span class="dock-load">{{ formatScenarioLoad(activeItem) }}</span>
       <span v-if="forecast" class="dock-next">→ +1h {{ forecast.nextLoadPct }}%</span>
     </div>
 
@@ -565,7 +541,7 @@ onBeforeUnmount(() => {
 
     <header class="curve-header">
       <div class="header-left">
-        <h2 class="curve-title">24h 监控</h2>
+        <h2 class="curve-title">24h 情景</h2>
 
         <span
           v-if="analytics.effectiveScope === 'station' && shortStationLabel"
@@ -607,7 +583,7 @@ onBeforeUnmount(() => {
             class="seg-btn"
             :class="{ 'is-active': metricMode === 'load' }"
             :aria-selected="metricMode === 'load'"
-            title="24 小时负荷率走势"
+            title="24 小时估算负荷走势"
             @click="metricMode = 'load'"
           >
             <svg class="ctrl-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">

@@ -1,21 +1,20 @@
 // 服务监控顶栏情景参数模型（纯数据与纯函数，无 DOM 副作用）：
-// 集中管理固定研究车程阈值、代表时刻前缀与分时路网情景标签，供 TopNavBar 与后续服务分析模块共享。
+// 集中管理研究车程阈值、分时路网标签与数据口径。
+
+import { getTimePeriodHourRange, TIME_PERIOD_LABELS } from '../../map/models/gridDemand.js'
 
 // 固定研究车程阈值（分钟）：遵循项目学习约定，当前版本固定为 10 分钟研究情景基线，非地方强制标准
 export const DEFAULT_TRAVEL_TIME_MIN = 10
 
-// 四时段代表钟点：仅在「服务监控」激活节点前展示（如「09:00 · 上午」），保持非激活节点简洁不拥挤
-export const TIME_PERIOD_CLOCK_MAP = {
-  early_morning: '02:00',
-  morning: '09:00',
-  afternoon: '15:00',
-  night: '20:00',
-}
-
 // 数据口径徽标常量：显式标明服务监控使用研究情景参数，避免将模型/情景误读为实时遥测
 export const SERVICE_DATA_SCOPE = {
-  label: '情景数据',
-  note: '当前服务监控使用研究情景参数（固定 10 分钟车程与分时路况假设），非实时设备遥测或实时路况。',
+  label: '情景估算',
+  note: '负荷、枪位占用、排队和路况按所选情景估算。服务区仅计车程，排队时间单独估算。',
+}
+
+export function formatServiceAreaCoverage(coveragePct, travelTimeMinutes = DEFAULT_TRAVEL_TIME_MIN) {
+  const value = Number.isFinite(coveragePct) ? `${coveragePct}%` : '—'
+  return `${travelTimeMinutes} 分钟车程面积覆盖 ${value}`
 }
 
 // 按「日型 × 时段」映射的研究情景路况字典：
@@ -75,13 +74,13 @@ const ROAD_SCENARIO_TABLE = {
   },
 }
 
-// 格式化服务监控时间滑动条的节点文案：激活节点带代表时刻前缀（如「09:00 · 上午」），其余保持简短
-export function formatServiceTimeLabel(periodValue, periodLabel, isActive) {
-  const safeLabel = typeof periodLabel === 'string' ? periodLabel : ''
-  if (!isActive) return safeLabel
-  const clock = TIME_PERIOD_CLOCK_MAP[periodValue]
-  if (!clock) return safeLabel
-  return `${clock} · ${safeLabel}`
+// 路网与选址按整段情景计算，节点显示时段范围以区别于曲线选中的单个小时。
+export function formatAnalysisPeriodLabel(periodValue, periodLabel, isActive) {
+  if (!isActive || !Object.hasOwn(TIME_PERIOD_LABELS, periodValue)) return periodLabel
+  const { startHour, endHour } = getTimePeriodHourRange(periodValue)
+  const start = String(startHour).padStart(2, '0')
+  const end = String(endHour + 1).padStart(2, '0')
+  return `${periodLabel} ${start}:00–${end}:00`
 }
 
 // 根据日型与时段解析当前路网情景状态胶囊内容；未知输入回退至工作日上午情景，避免界面出现空标签

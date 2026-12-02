@@ -6,7 +6,6 @@ import {
   getDistrictHourlyDemandCurve,
   getGridHourlyDemandCurve,
   getTimePeriodHourRange,
-  hourToTimePeriod,
   TIME_PERIOD_LABELS,
 } from '../models/gridDemand.js'
 import {
@@ -29,6 +28,7 @@ const props = defineProps({
     type: String,
     default: 'morning',
   },
+  activeHour: { type: Number, required: true },
   selectedGrid: {
     type: Object,
     default: null,
@@ -40,7 +40,7 @@ const props = defineProps({
 })
 
 const emit = defineEmits([
-  'change-time-period',
+  'change-hour',
   'focus-grid',
   'select-search-suggestion',
   'open-full-24h',
@@ -132,6 +132,7 @@ const ctx = computed(() => props.panelContext || {})
 const gridDetail = computed(() => ctx.value.gridDetail || null)
 const demandSnapshot = computed(() => ctx.value.demandSnapshot || null)
 const hexGridStats = computed(() => ctx.value.hexGridStats || null)
+const topDemandGrids = computed(() => (ctx.value.topDemandGrids || []).slice(0, 3))
 
 const dayTypeLabel = computed(() => DAY_TYPE_LABELS[props.dayType] || '工作日')
 const timePeriodLabel = computed(() => TIME_PERIOD_LABELS[props.timePeriod] || '上午')
@@ -308,7 +309,7 @@ const curveData = computed(() => (
 const activeHour = computed(() => (
   hoveredHour.value != null
     ? hoveredHour.value
-    : getTimePeriodHourRange(props.timePeriod).defaultHour
+    : props.activeHour
 ))
 
 const activeHourData = computed(() => (
@@ -417,11 +418,7 @@ function handleCurveLeave() {
 
 function handleCurveClick(event) {
   const h = resolveHourFromPointer(event)
-  if (h == null) return
-  const period = hourToTimePeriod(h)
-  if (period && period !== props.timePeriod) {
-    emit('change-time-period', period)
-  }
+  if (h != null) emit('change-hour', h)
 }
 
 function handleHexRangeInput(event) {
@@ -555,6 +552,31 @@ function handleHexRangeInput(event) {
           </button>
         </div>
       </div>
+
+      <section class="hot-grid-section" aria-labelledby="hot-grid-heading">
+        <h3 id="hot-grid-heading" class="block-title">高需求网格</h3>
+        <ol v-if="topDemandGrids.length" class="hot-grid-list">
+          <li v-for="item in topDemandGrids" :key="item.gridId">
+            <button
+              type="button"
+              class="hot-grid-btn"
+              :aria-current="item.gridId === props.selectedGrid?.gridId ? 'true' : undefined"
+              :aria-label="`定位 ${item.gridId}，相对需求指数 ${item.demandIndex.toFixed(1)}`"
+              @click="emit('focus-grid', item.gridSummary)"
+            >
+              <span>{{ item.gridId }}</span>
+              <strong>{{ item.demandIndex.toFixed(1) }}</strong>
+            </button>
+          </li>
+        </ol>
+        <div v-else-if="ctx.poiError" class="hot-grid-status">
+          需求数据暂不可用
+          <button type="button" class="hot-grid-retry" @click="emit('retry-pois')">重试</button>
+        </div>
+        <p v-else class="hot-grid-status" role="status">
+          {{ demandSnapshot?.poisLoaded ? '当前情景暂无可排序网格' : '正在计算需求指数…' }}
+        </p>
+      </section>
 
       <!-- 板块 1：地区数据背景（Atlas × Felt 196px 圆头大圆环） -->
       <section class="editorial-block" aria-label="地区数据背景">
@@ -767,7 +789,7 @@ function handleHexRangeInput(event) {
           class="editorial-curve-svg"
           :viewBox="`0 0 ${CURVE_W} ${CURVE_H}`"
           role="img"
-          aria-label="24 小时充电需求走势曲线，悬停查看每小时读数，点击切换全页时段"
+          aria-label="24 小时充电需求走势曲线，悬停查看读数，点击选定小时和对应时段"
           @pointermove="handleCurveMove"
           @pointerleave="handleCurveLeave"
           @click="handleCurveClick"
@@ -1219,6 +1241,61 @@ function handleHexRangeInput(event) {
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.hot-grid-section {
+  display: grid;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.hot-grid-list {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.hot-grid-btn {
+  display: flex;
+  width: 100%;
+  min-height: 34px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 4px 6px;
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.10));
+  border-radius: 8px;
+  background: var(--felt-card, rgba(255, 255, 255, 0.6));
+  color: var(--text-primary, #0f172a);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.hot-grid-btn strong { color: var(--accent, #2563eb); }
+.hot-grid-btn:hover,
+.hot-grid-btn[aria-current="true"] {
+  border-color: var(--accent, #2563eb);
+  background: var(--accent-soft, rgba(37, 99, 235, 0.10));
+}
+
+.hot-grid-status {
+  margin: 0;
+  color: var(--text-muted, #64748b);
+  font-size: 11px;
+}
+
+.hot-grid-retry {
+  margin-left: 5px;
+  padding: 0 2px;
+  color: var(--accent, #2563eb);
+  border: 0;
+  background: transparent;
+  text-decoration: underline;
+  cursor: pointer;
 }
 
 .search-wrap {

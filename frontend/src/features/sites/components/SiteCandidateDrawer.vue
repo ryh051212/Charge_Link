@@ -202,6 +202,34 @@ function cycleDimension(dimKey) {
   })
 }
 
+function formatLandUseLabel(raw) {
+  if (!raw) return '综合用地'
+  if (typeof raw === 'object') {
+    return raw.label || raw.name || '综合用地'
+  }
+  const text = String(raw).trim()
+  if (text.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(text)
+      return parsed?.label || parsed?.name || '综合用地'
+    } catch {
+      return '综合用地'
+    }
+  }
+  return text || '综合用地'
+}
+
+const regionLandUseLabel = computed(() => formatLandUseLabel(props.contourRegion?.landUseContext))
+const candidateLandUseLabel = computed(() => formatLandUseLabel(candidate.value?.landUseContext))
+
+const candidateNearestStation = computed(() => {
+  const c = candidate.value
+  if (!c) return { name: '', distM: null }
+  const name = c.nearestExistingStation?.name || c.nearestStationName || ''
+  const distM = c.nearestExistingStation?.distM ?? c.nearestStationDistM ?? null
+  return { name, distM }
+})
+
 const activeStationConfig = computed(() => (
   props.stationConfig || props.postImpact?.stationConfig || candidate.value?.stationConfig || {
     tier: 'standard',
@@ -317,7 +345,7 @@ const regionCoordText = computed(() => {
           </div>
           <div class="as-cell">
             <span>周边用地</span>
-            <strong>{{ props.contourRegion.landUseContext || '综合用地' }}</strong>
+            <strong>{{ regionLandUseLabel }}</strong>
           </div>
         </div>
 
@@ -526,7 +554,7 @@ const regionCoordText = computed(() => {
           <div class="detail-list">
             <div class="detail-row">
               <span class="detail-k">周边功能用地</span>
-              <span class="detail-v">{{ candidate.landUseContext || '综合用地' }} · {{ candidate.costPerformanceLabel || '性价比适中' }}</span>
+              <span class="detail-v">{{ candidateLandUseLabel }} · {{ candidate.costPerformanceLabel || '性价比适中' }}</span>
             </div>
             <div class="detail-row">
               <span class="detail-k">最近接入道路</span>
@@ -538,8 +566,8 @@ const regionCoordText = computed(() => {
             <div class="detail-row">
               <span class="detail-k">最近既有站</span>
               <span class="detail-v">
-                {{ candidate.nearestExistingStation?.name || '—' }}
-                <template v-if="candidate.nearestExistingStation?.distM != null">（{{ candidate.nearestExistingStation.distM }}m）</template>
+                {{ candidateNearestStation.name || '周边暂无紧邻既有站' }}
+                <template v-if="candidateNearestStation.distM != null">（{{ candidateNearestStation.distM }}m）</template>
               </span>
             </div>
           </div>

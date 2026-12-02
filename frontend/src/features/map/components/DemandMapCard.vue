@@ -23,6 +23,7 @@ import {
   DEFAULT_BASEMAP_STYLE,
   DEFAULT_MAP_ZOOM,
   fromMapCoordinate,
+  getDemandHeatLegendGradient,
   getHexDemandFillStyle,
   resolveAmapDisplayConfig,
   toMapCoordinate,
@@ -48,7 +49,9 @@ import {
 // 导入网格需求指数与格内要素统计模型
 import {
   buildTopDemandGrids,
+  DAY_TYPE_LABELS,
   getGridDemandDetail,
+  TIME_PERIOD_LABELS,
 } from '../models/gridDemand.js'
 import { useDemandGrids } from '../composables/useDemandGrids.js'
 // 导入浏览器定位与标记管理组合式函数
@@ -82,9 +85,11 @@ import {
   extractStationVoronoiMetrics,
   isServiceStationMarkerVisible,
   pickDefaultSingleVoronoiStationId,
+  pointInGeoJSONGeometry,
   ROAD_CONGESTION_STATUS,
   SERVICE_VORONOI_MODES,
 } from '../../service/models/serviceRoadNetwork.js'
+import { formatServiceAreaCoverage } from '../../service/models/serviceNav.js'
 // 导入仿 Felt 风格空间测量纯计算模型（标点 / 直线测距 / 多边形测面积 / 半径测圈）
 import {
   computeCircleMetrics,
@@ -121,6 +126,7 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  demandGridOrigin: { type: Object, default: null },
   // 服务监控专用：当前聚焦小时（0~23）、顶栏研究车程阈值（分钟）与刷新序号
   activeHour: {
     type: Number,
@@ -159,6 +165,9 @@ const props = defineProps({
 const emit = defineEmits([
   // 通知父组件更新当前选中六边形（传入摘要对象或 null）
   'select-grid',
+  'return-to-demand-grid',
+  'clear-demand-grid-origin',
+  'scan-around-demand-grid',
   // 将网格需求快照、格内站点、加载状态等同步给左侧网格信息面板
   'panel-context-change',
   // 服务监控模式：将站点供给分类计数与当前选中站点同步给父组件
@@ -168,6 +177,7 @@ const emit = defineEmits([
   'place-site-in-buffer',
   'select-contour-region',
   'change-site-contour-view-mode',
+  'change-site-map-mode',
   'select-site-zone',
   'pick-site-point',
   'scan-blank-spot',
@@ -187,8 +197,17 @@ const MAP_MODES = [
 
 const isMonitoringTab = computed(() => props.activeTab === 'monitoring')
 const isSitesTab = computed(() => props.activeTab === 'sites')
+const isDemandTab = computed(() => props.activeTab === 'demand')
+const activeGridOrigin = computed(() => (
+  isMonitoringTab.value || isSitesTab.value ? props.demandGridOrigin : null
+))
 const serviceActiveMode = ref('partition')
 const siteActiveMode = ref('demand_gap')
+const siteShowRoads = ref(false)
+const siteDisplayedMode = computed(() => {
+  if (siteActiveMode.value === 'coverage_gain' && !props.siteSelectionContext?.activePlan) return 'demand_gap'
+  return siteActiveMode.value
+})
 const selectedServiceStationId = ref('')
 
 // 魏都区核心商圈默认 3D 观察点（未选中网格且当前视野过远时推进到这里展示高德全城 3D 建筑）
@@ -275,6 +294,7 @@ const serviceLegendCollapsed = ref(true)
 // 【状态区 8：非响应式高德地图实例、图层引用与并发控制】
 let AMapRef = null
 let map = null
+let gridOriginMarker = null
 let satelliteLayer = null
 let roadNetLayer = null
 let buildings3DLayer = null
@@ -352,10 +372,12 @@ class AmapLocationMarkerAdapter {
 // 兼容 useMapLocation 的轻量地图飞行适配器
 function getLocationMapAdapter() {
   if (!map) return null
+  const isManualLocation = pendingManualLocate
   return {
     rawMap: map,
     flyTo({ center, zoom }) {
       if (!map || !Array.isArray(center)) return
+      if (!isManualLocation && (activeGridOrigin.value || userHasManuallyChangedGrid)) return
       map.setZoomAndCenter(zoom ?? 15, center, false, 600)
     },
   }
@@ -367,6 +389,8 @@ function createUserLocationElement() {
   dot.title = '当前定位位置（WGS84 → GCJ-02）'
   return dot
 }
+
+const ERROR_TOAST_DURATION_MS = 5000
 
 const {
   locating,
@@ -397,17 +421,18 @@ const {
   },
   onInitialFailed: () => {
     pendingManualLocate = false
-    if (!isSitesTab.value) {
+    if (!isSitesTab.value && !activeGridOrigin.value && !userHasManuallyChangedGrid) {
       fitDistrictBounds({ immediate: true })
     }
   },
 })
 
-watch(locationError, value => {
-  if (value) {
-    pendingManualLocate = false
-  }
-})
+watch(locationError, (message, _previous, onCleanup) => {
+  if (!message) return
+  pendingManualLocate = false
+  const timer = window.setTimeout(dismissLocationError, ERROR_TOAST_DURATION_MS)
+  onCleanup(() => window.clearTimeout(timer))
+}, { flush: 'sync' })
 
 function handleLocateClick() {
   pendingManualLocate = true
@@ -435,10 +460,8 @@ const legendSelectedSummary = computed(() => (
   hexGridVisible.value && props.selectedGrid ? props.selectedGrid : null
 ))
 
-const ERROR_TOAST_DURATION_MS = 5000
-
 const activeErrorMessage = computed(() => (
-  boundaryError.value || mapError.value || poiError.value || stationsError.value || locationError.value
+  boundaryError.value || mapError.value || poiError.value || stationsError.value
 ))
 
 const visibleErrorMessage = ref('')
@@ -455,10 +478,6 @@ function clearErrorToastTimer() {
 function dismissErrorBanner() {
   clearErrorToastTimer()
   visibleErrorMessage.value = ''
-  // 若当前展示的是定位提示，同步清空定位错误态，避免后续重复触发被相同文案抑制
-  if (locationError.value && !boundaryError.value && !mapError.value && !poiError.value && !stationsError.value) {
-    dismissLocationError()
-  }
 }
 
 watch(
@@ -498,6 +517,11 @@ const {
 const selectedGridDetail = computed(() => (
   getGridDemandDetail(demandSnapshot.value, props.selectedGrid?.gridId)
 ))
+
+// 2D 网格的需求色阶与 3D 的建筑、扇形着色含义不同。
+const showDemandScale = computed(() => isDemandTab.value && hexGridVisible.value && !is3DMode.value)
+const demandScaleGradient = computed(() => getDemandHeatLegendGradient({ darkTheme: props.darkTheme }))
+const demandScaleScenario = computed(() => `${DAY_TYPE_LABELS[props.dayType]} · ${TIME_PERIOD_LABELS[props.timePeriod]}`)
 
 // 为 3D 实景城市底面合成带实时需求指数与建筑需求融合着色的六边形 GeoJSON
 const enrichedHexGridFor3D = computed(() => (
@@ -643,13 +667,32 @@ const activeSingleVoronoiSummary = computed(() => {
   )
   const name = st?.name || vorFeat?.properties?.stationName || '选中站点'
   return {
-    stationId: sid,
     name,
+    areaLabel: metrics?.hasVoronoiRegion ? '分区面积' : '可达面积',
     areaKm2: metrics?.hasVoronoiRegion ? metrics.voronoiAreaKm2 : (metrics?.serviceAreaKm2 ?? null),
   }
 })
 
 const voronoiMeta = computed(() => serviceVoronoiPayload.value?.metadata || null)
+
+const gridOriginInStudyArea = computed(() => {
+  const grid = activeGridOrigin.value
+  const boundary = rawBoundaryGeojson.value
+  if (!grid || !boundary) return null
+  return isPointInsideBoundaryGeoJSON(boundary, [grid.centerLng, grid.centerLat])
+})
+
+const gridOriginServiceText = computed(() => {
+  const grid = activeGridOrigin.value
+  if (!grid) return ''
+  if (gridOriginInStudyArea.value === false) return '格中心位于研究区外'
+  if (!isMonitoringTab.value) return ''
+  const features = serviceVoronoiPayload.value?.voronoi?.features
+  if (!Array.isArray(features)) return '格中心的服务区暂未就绪'
+  const area = features.find(feature => pointInGeoJSONGeometry(grid.centerLng, grid.centerLat, feature.geometry))
+  if (!area) return '格中心在车程服务区外'
+  return `格中心所在服务区 · ${formatStationShortTitle(area.properties?.stationName) || '可达站点'}`
+})
 
 const selectedRoadDetail = computed(() => {
   if (!isMonitoringTab.value || !selectedRoadOsmId.value || !rawRoadSpeedsWgs84.value) return null
@@ -657,17 +700,6 @@ const selectedRoadDetail = computed(() => {
     f => String(f?.properties?.osmId) === selectedRoadOsmId.value,
   )
   return feat ? extractRoadFeatureScenarioView(feat, props.dayType, props.timePeriod) : null
-})
-
-const serviceModeNote = computed(() => {
-  if (!isMonitoringTab.value) return ''
-  if (serviceActiveMode.value === 'travel_time') {
-    return `道路耗时（${props.travelTimeMinutes} 分钟基线）：按高德 TTI 着色，点击路段查速度与致堵依据。`
-  }
-  if (serviceActiveMode.value === 'trend') {
-    return '运行趋势视图：点击站点查分时电价、可用率与 10 分钟路网能力标注。'
-  }
-  return ''
 })
 
 watch(
@@ -1894,7 +1926,7 @@ function rebuildHexGrid() {
     areaKm2PerCell: hexGridWgs84.metadata.areaKm2PerCell,
   }
 
-  if (props.selectedGrid && props.selectedGrid.sideLengthM !== clampedSide) {
+  if (props.selectedGrid && props.selectedGrid.sideLengthM !== hexGridStats.value.sideLengthM) {
     emit('select-grid', null)
   }
 
@@ -2000,7 +2032,7 @@ async function loadWeiduBoundary() {
     }
 
     boundaryBoundsGcj02 = computeGeoJSONBounds(displayGcj02GeoJSON)
-    if (boundaryBoundsGcj02 && !locating.value && !userLocationWgs84.value) {
+    if (boundaryBoundsGcj02 && !activeGridOrigin.value && !locating.value && !userLocationWgs84.value) {
       fitDistrictBounds({ immediate: false })
     }
 
@@ -2268,12 +2300,14 @@ function clearRoadOverlays() {
 
 function syncRoadNetworkStyles() {
   if (!roadOverlayGroup) return
-  if (!isMonitoringTab.value || serviceActiveMode.value === 'partition') {
+  const showInMonitoring = isMonitoringTab.value && serviceActiveMode.value !== 'partition'
+  const showInSites = isSitesTab.value && siteShowRoads.value
+  if (!showInMonitoring && !showInSites) {
     roadOverlayGroup.hide()
     return
   }
   roadOverlayGroup.show()
-  const isTravelMode = serviceActiveMode.value === 'travel_time'
+  const isTravelMode = showInSites || serviceActiveMode.value === 'travel_time'
   const selectedId = selectedRoadOsmId.value
 
   for (const item of roadPolylineItems) {
@@ -2444,6 +2478,9 @@ function rebuildVoronoiPolygonsIfReady() {
 
 async function loadServiceVoronoiData({ force = false } = {}) {
   const scenarioKey = buildRoadScenarioKey(props.dayType, props.timePeriod)
+  // 切到已缓存的情景时也要取消旧请求，避免迟到的面积与图层覆盖当前选择。
+  voronoiAbortController?.abort()
+  voronoiAbortController = null
   if (force) {
     voronoiCacheByScenario.delete(scenarioKey)
   }
@@ -2455,7 +2492,8 @@ async function loadServiceVoronoiData({ force = false } = {}) {
     return
   }
 
-  voronoiAbortController?.abort()
+  serviceVoronoiPayload.value = null
+  clearVoronoiOverlays()
   const controller = new AbortController()
   voronoiAbortController = controller
 
@@ -2466,8 +2504,10 @@ async function loadServiceVoronoiData({ force = false } = {}) {
     serviceVoronoiPayload.value = payload
     rebuildVoronoiPolygonsIfReady()
   } catch (error) {
-    if (error?.name === 'AbortError') return
+    if (controller.signal.aborted || error?.name === 'AbortError') return
     console.warn('[ChargeLink] 加载 10 分钟路网泰森分区失败：', error?.message)
+  } finally {
+    if (voronoiAbortController === controller) voronoiAbortController = null
   }
 }
 
@@ -2582,15 +2622,19 @@ function focusRoad(roadSummary) {
 }
 
 watch(
-  [() => props.dayType, () => props.timePeriod, serviceActiveMode, isMonitoringTab],
+  [() => props.dayType, () => props.timePeriod],
   () => {
     syncRoadNetworkStyles()
-    syncVoronoiVisibility()
     if (isMonitoringTab.value) {
       void loadServiceVoronoiData()
     }
   },
 )
+
+watch(serviceActiveMode, () => {
+  syncRoadNetworkStyles()
+  syncVoronoiVisibility()
+})
 
 watch(
   [voronoiMode, selectedServiceStationId, activeSingleVoronoiId],
@@ -2616,6 +2660,14 @@ let siteReliefHoverMarker = null
 let lastFittedSiteZoneId = ''
 let lastFittedCustomId = ''
 let savedSiteBasemapState = null
+
+function toggleSiteRoads() {
+  siteShowRoads.value = !siteShowRoads.value
+  if (siteShowRoads.value && !rawRoadSpeedsWgs84.value) {
+    void loadServiceRoadData()
+  }
+  syncRoadNetworkStyles()
+}
 
 function clearSiteSelectionOverlays() {
   if (map) {
@@ -2690,21 +2742,22 @@ function syncSiteSelectionOverlays({ fitView = false } = {}) {
   const zone = ctx?.zone
   const activePlan = ctx?.activePlan
   const gapAnalysis = ctx?.gapAnalysis || null
-  if (!zone || !activePlan?.evaluation?.gridStates) return
+  if (!zone) return
 
   const hexById = siteHexFeaturesById.value
   if (hexById.size === 0) return
 
-  const gridStates = activePlan.evaluation.gridStates
+  const gridStates = activePlan?.evaluation?.gridStates || {}
   const gridGapById = gapAnalysis?.gridGapById || {}
-  const mode = siteActiveMode.value
+  const mode = siteDisplayedMode.value
   const gapTierFilter = ctx.activeGapTierFilter || 'all'
   const contourViewMode = ctx.contourViewMode || 'vector'
   const isRealView = contourViewMode === 'satellite' || contourViewMode === 'terrain3d'
   const hasBuffer = Boolean(ctx.hasSavedRange)
+  const hasDistrictBuildable = mode === 'blank_spots' && Boolean(ctx.districtBuildable?.buildableGeometry)
   const bufferKey = ctx.bufferFitKey || ''
 
-  // 1. 全魏都区 182 格连续空间：不按片区切分；激活 Atlas 缓冲区时自动柔化退居背景，突出橙圈与蓝块
+  // 1. 全魏都区 182 格连续空间：不按片区切分；激活 Atlas 缓冲区或全区可建空间时柔化退居背景，突出可建蓝区
   const allGridIds = zone.gridIds || []
   const hideHex = hasBuffer && isRealView
   for (const gid of hideHex ? [] : allGridIds) {
@@ -2727,7 +2780,9 @@ function syncSiteSelectionOverlays({ fitView = false } = {}) {
         palette = SITE_HEX_COLORS.existing_covered
       }
     } else if (mode === 'blank_spots') {
-      if (gapTier === 'critical_blank') {
+      if (hasDistrictBuildable) {
+        palette = { fill: '#e2e8f0', fillOpacity: 0.05, stroke: '#94a3b8', strokeWidth: 0.7 }
+      } else if (gapTier === 'critical_blank') {
         palette = { fill: '#f97316', fillOpacity: 0.52, stroke: '#c2410c', strokeWidth: 1.35 }
       } else if (gapTier === 'underserved') {
         palette = { fill: '#fbbf24', fillOpacity: 0.36, stroke: '#b45309', strokeWidth: 1.1 }
@@ -2748,7 +2803,7 @@ function syncSiteSelectionOverlays({ fitView = false } = {}) {
     const effectiveFillOpacity = hasBuffer
       ? Math.min(palette.fillOpacity, mode === 'coverage_gain' ? 0.22 : 0.05)
       : palette.fillOpacity
-    const effectiveStrokeOpacity = hasBuffer ? 0.2 : 0.88
+    const effectiveStrokeOpacity = hasBuffer || hasDistrictBuildable ? 0.24 : 0.88
 
     const polygon = new AMapRef.Polygon({
       path: gcjRing,
@@ -2795,14 +2850,13 @@ function syncSiteSelectionOverlays({ fitView = false } = {}) {
     }
   }
 
-  // 3. 覆盖收益模式或方案内候选用点标记（避免在缓冲扫描视图堆砌无关标签）
-  const selectedIdsSet = new Set(activePlan.selectedIds || [])
+  // 3. 候选点标记（所有选址视图均展示，点击直接 flyTo 聚焦并打开右侧详情）
+  const selectedIdsSet = new Set(activePlan?.selectedIds || [])
   for (const cand of ctx.candidates || []) {
     if (!Array.isArray(cand.coordinates) || cand.coordinates.length < 2) continue
     const isCustom = cand.sourceType === 'custom_map_pick'
     const isInPlan = selectedIdsSet.has(cand.id)
     const isFocused = cand.id === ctx.selectedCandidateId
-    if (!isCustom && mode !== 'coverage_gain' && !(ctx.drawerOpen && isFocused)) continue
 
     const ver = evaluateCandidateVerification(cand, ctx.checklistByCandidateId?.[cand.id])
     const isInfeasible = cand.feasible === false
@@ -2824,6 +2878,7 @@ function syncSiteSelectionOverlays({ fitView = false } = {}) {
         bubble: false,
       })
       centerDot.on('click', () => {
+        focusSiteCandidate(cand)
         emit('select-site-candidate', cand.id)
       })
       siteCandidateMarkers.push(centerDot)
@@ -2859,9 +2914,61 @@ function syncSiteSelectionOverlays({ fitView = false } = {}) {
       bubble: false,
     })
     marker.on('click', () => {
+      focusSiteCandidate(cand)
       emit('select-site-candidate', cand.id)
     })
     siteCandidateMarkers.push(marker)
+  }
+
+  // 3.5. 「可建空间」模式：在整个魏都区地图上直接绘出所有满足当前约束的可建区域（点击蓝区即发起局部 1km 精细踏勘）
+  if (hasDistrictBuildable) {
+    const gcjDistrictGeom = toMapGeoJSON(
+      { type: 'Feature', properties: {}, geometry: ctx.districtBuildable.buildableGeometry },
+      'street',
+    )?.geometry
+    const districtPolyGroups = gcjDistrictGeom?.type === 'MultiPolygon'
+      ? gcjDistrictGeom.coordinates
+      : (gcjDistrictGeom?.type === 'Polygon' ? [gcjDistrictGeom.coordinates] : [])
+
+    const fillAlpha = hasBuffer ? 0.14 : 0.36
+    const strokeAlpha = hasBuffer ? 0.35 : 0.88
+    for (const rings of districtPolyGroups) {
+      if (!Array.isArray(rings) || rings.length === 0) continue
+      const districtPoly = new AMapRef.Polygon({
+        path: rings,
+        fillColor: '#60a5fa',
+        fillOpacity: fillAlpha,
+        strokeColor: '#2563eb',
+        strokeWeight: hasBuffer ? 1.0 : 1.5,
+        strokeOpacity: strokeAlpha,
+        zIndex: hasBuffer ? 42 : 46,
+        cursor: 'crosshair',
+        bubble: true,
+      })
+      districtPoly.on('mouseover', () => {
+        districtPoly.setOptions({
+          fillColor: '#3b82f6',
+          fillOpacity: Math.min(0.62, fillAlpha + 0.14),
+          strokeColor: '#1d4ed8',
+        })
+      })
+      districtPoly.on('mouseout', () => {
+        districtPoly.setOptions({
+          fillColor: '#60a5fa',
+          fillOpacity: fillAlpha,
+          strokeColor: '#2563eb',
+        })
+      })
+      districtPoly.on('click', (event) => {
+        const lng = event?.lnglat?.getLng?.() ?? event?.lnglat?.lng
+        const lat = event?.lnglat?.getLat?.() ?? event?.lnglat?.lat
+        if (Number.isFinite(lng) && Number.isFinite(lat)) {
+          const [wgsLng, wgsLat] = fromMapCoordinate([lng, lat], 'street')
+          emit('pick-site-point', { lng: wgsLng, lat: wgsLat })
+        }
+      })
+      siteBuildableOverlays.push(districtPoly)
+    }
   }
 
   // 4. 仿 Atlas 风电站选址缓冲区：暖橙实线圆环 + 淡杏橙半透明缓冲底面 + 矢车菊蓝光滑有机可建空地（点击蓝区自由落点，不自动固定站点）
@@ -2983,7 +3090,7 @@ function syncSiteSelectionOverlays({ fitView = false } = {}) {
   const reliefOrigin = Array.isArray(ctx.relievedSourceCoords) && ctx.relievedSourceCoords.length >= 2
     ? toMapCoordinate(ctx.relievedSourceCoords, 'street')
     : null
-  const showReliefOnMap = Boolean((ctx.drawerOpen || siteActiveMode.value === 'coverage_gain') && relievedList.length > 0 && reliefOrigin)
+  const showReliefOnMap = Boolean((ctx.drawerOpen || mode === 'coverage_gain') && relievedList.length > 0 && reliefOrigin)
 
   function escapeTooltipText(val) {
     return String(val ?? '')
@@ -3114,9 +3221,41 @@ function syncSiteSelectionOverlays({ fitView = false } = {}) {
   const shouldFit = fitView || lastFittedSiteZoneId !== 'weidu_all'
   if (shouldFit && siteZonePolygons.length) {
     lastFittedSiteZoneId = 'weidu_all'
-    map.setFitView(siteZonePolygons, false, [60, 76, 344, 96], 13.0)
+    if (!activeGridOrigin.value) map.setFitView(siteZonePolygons, false, [60, 76, 344, 96], 13.0)
   }
 }
+
+function clearGridOriginMarker() {
+  if (map && gridOriginMarker) map.remove(gridOriginMarker)
+  gridOriginMarker = null
+}
+
+function focusGridOrigin() {
+  const grid = activeGridOrigin.value
+  if (!grid || !map) return
+  const { centerLng: lng, centerLat: lat } = grid
+  map.setZoomAndCenter(15.4, toMapCoordinate([lng, lat], 'street'), false, 420)
+  if (is3DMode.value) weidu3dRef.value?.flyToLocation?.({ lng, lat, zoom: 15.8 })
+}
+
+watch([activeGridOrigin, () => props.activeTab, mapLoaded], () => {
+  clearGridOriginMarker()
+  const grid = activeGridOrigin.value
+  if (!grid || !map || !AMapRef || !mapLoaded.value) return
+  gridOriginMarker = new AMapRef.CircleMarker({
+    center: toMapCoordinate([grid.centerLng, grid.centerLat], 'street'),
+    radius: 12,
+    strokeColor: '#6d28d9',
+    strokeWeight: 3,
+    strokeOpacity: 1,
+    fillColor: '#a78bfa',
+    fillOpacity: 0.28,
+    zIndex: 132,
+    bubble: true,
+  })
+  map.add(gridOriginMarker)
+  focusGridOrigin()
+}, { flush: 'post' })
 
 let siteCompareFocusMarker = null
 let siteCompareFocusTimer = null
@@ -3274,6 +3413,8 @@ watch(isMonitoringTab, nextMonitoring => {
     void loadServiceRoadData()
     void loadServiceVoronoiData()
   } else {
+    voronoiAbortController?.abort()
+    voronoiAbortController = null
     hexGridVisible.value = savedDemandHexVisible
     if (!isSitesTab.value) {
       for (const polygon of hexPolygonsById.values()) {
@@ -3554,9 +3695,10 @@ function focusStation(station) {
   )
 }
 
-function focusGrid(gridSummary) {
+function focusGrid(gridSummary, { showGrid = false } = {}) {
   if (!gridSummary) return
   userHasManuallyChangedGrid = true
+  if (showGrid && !hexGridVisible.value) toggleHexGridVisibility()
   calloutOpen.value = true
   emit('select-grid', gridSummary)
   if (typeof gridSummary.centerLng !== 'number' || typeof gridSummary.centerLat !== 'number') return
@@ -3791,6 +3933,7 @@ onBeforeUnmount(() => {
     clearHexGridOverlays()
     clearSiteSelectionOverlays()
     clearSiteCompareFocusMarker()
+    clearGridOriginMarker()
     clearPoiOverlays()
     clearRoadOverlays()
     clearVoronoiOverlays()
@@ -3844,6 +3987,7 @@ onBeforeUnmount(() => {
         :hex-grid-geojson="enrichedHexGridFor3D"
         :demand-zone-sectors-geojson="hexZoneSectorsFor3D"
         :selected-grid-id="props.selectedGrid?.gridId || ''"
+        :demand-grid-origin="activeGridOrigin"
         :voronoi-geojson="activeVoronoiFor3D"
         :site-selection-context="props.siteSelectionContext"
         :map3d-config="props.map3dConfig"
@@ -3880,31 +4024,24 @@ onBeforeUnmount(() => {
       >
         <div class="voronoi-seg-group" role="tablist" aria-label="视图模式">
           <button
+            v-for="mode in SERVICE_VORONOI_MODES"
+            :key="mode.key"
             type="button"
             role="tab"
             class="voronoi-seg-btn"
-            :class="{ 'is-active': serviceActiveMode === 'partition' && voronoiMode === 'single' }"
-            :aria-selected="serviceActiveMode === 'partition' && voronoiMode === 'single'"
-            @click="setVoronoiMode('single')"
+            :class="{ 'is-active': serviceActiveMode === 'partition' && voronoiMode === mode.key }"
+            :aria-selected="serviceActiveMode === 'partition' && voronoiMode === mode.key"
+            :title="mode.note"
+            @click="setVoronoiMode(mode.key)"
           >
-            <svg class="pill-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+            <svg v-if="mode.key === 'single'" class="pill-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
               <path d="M7 1.8 11.8 4.6v4.8L7 12.2 2.2 9.4V4.6L7 1.8Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
               <circle cx="7" cy="7" r="1.4" fill="currentColor" />
             </svg>
-            <span>单站泰森</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            class="voronoi-seg-btn"
-            :class="{ 'is-active': serviceActiveMode === 'partition' && voronoiMode === 'voronoi' }"
-            :aria-selected="serviceActiveMode === 'partition' && voronoiMode === 'voronoi'"
-            @click="setVoronoiMode('voronoi')"
-          >
-            <svg class="pill-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+            <svg v-else class="pill-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
               <path d="M2 2.8h10v8.4H2V2.8ZM7 2.8l-1.2 4.2 3.4 4.2M2 7.8l3.8-.8 6.2-.6" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" />
             </svg>
-            <span>全区泰森</span>
+            <span>{{ mode.label }}</span>
           </button>
           <button
             type="button"
@@ -3921,18 +4058,23 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <span
-          v-if="serviceActiveMode === 'partition' && voronoiMode === 'single' && activeSingleVoronoiSummary"
-          class="voronoi-meta-stat"
-        >
-          {{ formatStationShortTitle(activeSingleVoronoiSummary.name) }} ·
-          {{ activeSingleVoronoiSummary.areaKm2 != null ? `${activeSingleVoronoiSummary.areaKm2} km²` : '10分可达' }}
-        </span>
-        <span v-else-if="serviceActiveMode === 'partition' && voronoiMeta" class="voronoi-meta-stat">
-          {{ voronoiMeta.availableStationCount }}站 · 覆盖{{ voronoiMeta.coveredAreaPct }}%
-        </span>
+        <template v-if="serviceActiveMode === 'partition'">
+          <span v-if="!voronoiMeta" class="voronoi-meta-stat" role="status">当前情景服务区暂未就绪</span>
+          <span
+            v-else-if="voronoiMode === 'voronoi'"
+            class="voronoi-meta-stat"
+            title="以研究区面积为分母。统计在车程阈值内可到达任一可用站的区域。"
+          >
+            {{ formatServiceAreaCoverage(voronoiMeta.coveredAreaPct, props.travelTimeMinutes) }}
+          </span>
+          <span v-else-if="activeSingleVoronoiSummary" class="voronoi-meta-stat" :title="activeSingleVoronoiSummary.name">
+            {{ formatStationShortTitle(activeSingleVoronoiSummary.name) }} ·
+            {{ activeSingleVoronoiSummary.areaKm2 != null ? `${activeSingleVoronoiSummary.areaLabel} ${activeSingleVoronoiSummary.areaKm2} km²` : '本站暂无服务区' }}
+          </span>
+          <span v-else class="voronoi-meta-stat">点击站点查看服务区</span>
+        </template>
         <span v-else-if="serviceActiveMode === 'travel_time'" class="voronoi-meta-stat">
-          10分钟路网 TTI · 点击路段查详情
+          点击路段查看情景速度
         </span>
       </div>
 
@@ -3949,9 +4091,10 @@ onBeforeUnmount(() => {
             type="button"
             role="tab"
             class="voronoi-seg-btn"
-            :class="{ 'is-active': siteActiveMode === mode.key }"
-            :aria-selected="siteActiveMode === mode.key"
-            @click="siteActiveMode = mode.key"
+            :class="{ 'is-active': siteDisplayedMode === mode.key }"
+            :aria-selected="siteDisplayedMode === mode.key"
+            :disabled="mode.key === 'coverage_gain' && !props.siteSelectionContext?.activePlan"
+            @click="() => { siteActiveMode = mode.key; emit('change-site-map-mode', mode.key) }"
           >
             <span>{{ mode.label }}</span>
           </button>
@@ -3976,16 +4119,76 @@ onBeforeUnmount(() => {
         <span v-else-if="props.siteSelectionContext?.pickingLoading" class="voronoi-meta-stat is-picking">
           正在扫描 {{ props.siteSelectionContext?.searchRadiusM || 1000 }}m 缓冲可建区…
         </span>
+        <span
+          v-else-if="siteDisplayedMode === 'blank_spots' && props.siteSelectionContext?.districtBuildableLoading"
+          class="voronoi-meta-stat is-picking"
+        >
+          正在绘制全区可建空间…
+        </span>
+        <span
+          v-else-if="siteDisplayedMode === 'blank_spots' && props.siteSelectionContext?.districtBuildable"
+          class="voronoi-meta-stat is-buildable-ok"
+        >
+          全区可建 {{ props.siteSelectionContext.districtBuildable.buildableRegionCount }} 片 · {{ props.siteSelectionContext.districtBuildable.buildableAreaKm2 }} km²（{{ props.siteSelectionContext.districtBuildable.buildableSharePct }}%）· 点击蓝区踏勘
+        </span>
+        <span
+          v-else-if="siteDisplayedMode === 'blank_spots' && props.siteSelectionContext?.districtBuildableError"
+          class="voronoi-meta-stat"
+        >
+          {{ props.siteSelectionContext.districtBuildableError }}
+        </span>
         <span v-else class="voronoi-meta-stat">
           魏都全区 · 点击任意空白处生成缓冲区
         </span>
+
+        <span class="pill-divider" aria-hidden="true"></span>
+        <button
+          type="button"
+          class="voronoi-seg-btn"
+          :class="{ 'is-active': siteShowRoads }"
+          :aria-pressed="siteShowRoads"
+          title="在新增选址地图上叠加分时道路拥堵情况"
+          @click="toggleSiteRoads"
+        >
+          <span>道路情况</span>
+        </button>
+      </div>
+
+      <div v-else-if="showDemandScale" class="atlas-top-pill demand-scale-guide" role="group" aria-label="需求指数读图指南">
+        <strong>相对需求指数</strong>
+        <template v-if="demandSnapshot?.poisLoaded">
+          <span>低</span>
+          <span class="demand-heat-bar" :style="{ background: demandScaleGradient }" aria-hidden="true"></span>
+          <span>高</span>
+        </template>
+        <span v-else role="status">{{ poiError ? '暂不可用' : '计算中…' }}</span>
+        <span class="demand-scale-scenario">{{ demandScaleScenario }}</span>
+      </div>
+
+      <div v-if="activeGridOrigin" class="atlas-top-pill grid-origin-pill" role="group" aria-label="跨模块需求网格定位">
+        <strong class="grid-origin-label">需求格 {{ activeGridOrigin.gridId }}<template v-if="activeGridOrigin.sideLengthM"> · {{ activeGridOrigin.sideLengthM }} m</template></strong>
+        <span v-if="gridOriginServiceText" class="grid-origin-summary" role="status" :title="gridOriginServiceText">{{ gridOriginServiceText }}</span>
+        <button type="button" class="voronoi-seg-btn" @click="focusGridOrigin">定位</button>
+        <button
+          v-if="isSitesTab"
+          type="button"
+          class="voronoi-seg-btn is-active"
+          :disabled="gridOriginInStudyArea !== true || props.siteSelectionContext?.pickingLoading"
+          @click="emit('scan-around-demand-grid')"
+        >按格中心圈选</button>
+        <button type="button" class="voronoi-seg-btn" @click="emit('return-to-demand-grid')">回需求详情</button>
+        <button type="button" class="voronoi-seg-btn grid-origin-close" aria-label="清除网格定位" @click="emit('clear-demand-grid-origin')">×</button>
       </div>
 
       <!-- 仿 Felt 顶部悬浮空间测量状态条（仅在 2D 激活测量或存在测量标注时出现，位于顶部居中） -->
       <div
         v-if="!is3DMode && (props.activeMeasureTool || completedMeasurements.length > 0)"
         class="felt-measure-hud"
-        :class="{ 'is-top-slot': !isMonitoringTab && !isSitesTab }"
+        :class="{
+          'is-top-slot': isDemandTab && !showDemandScale,
+          'is-after-grid-origin': activeGridOrigin,
+          'is-after-demand-scale': showDemandScale,
+        }"
         role="status"
         aria-label="空间测量状态与操作"
       >
@@ -4080,7 +4283,7 @@ onBeforeUnmount(() => {
       </aside>
 
       <!-- 服务监控模式：点击任意路段弹出速度规划与致堵依据 -->
-      <aside v-if="isMonitoringTab && selectedRoadDetail" class="road-inspect-pill" aria-label="选中路段运行详情">
+      <aside v-if="isMonitoringTab && selectedRoadDetail" class="road-inspect-pill" aria-label="选中路段情景详情">
         <div class="road-inspect-head">
           <div class="road-inspect-titles">
             <strong class="road-inspect-name">{{ selectedRoadDetail.name }}</strong>
@@ -4106,8 +4309,8 @@ onBeforeUnmount(() => {
           </button>
         </div>
         <div class="road-inspect-metrics">
-          <span>自由流 {{ selectedRoadDetail.freeFlowKmh }} → 当前 {{ selectedRoadDetail.speedKmh }} km/h</span>
-          <span>TTI {{ selectedRoadDetail.tti.toFixed(2) }}</span>
+          <span>畅通 {{ selectedRoadDetail.freeFlowKmh }} → 情景 {{ selectedRoadDetail.speedKmh }} km/h</span>
+          <span title="TTI 为情景车程与畅通车程的比值">TTI {{ selectedRoadDetail.tti.toFixed(2) }}</span>
         </div>
         <div v-if="selectedRoadDetail.reasons.length" class="road-inspect-reasons">
           {{ selectedRoadDetail.reasons.join(' · ') }}
@@ -4155,7 +4358,7 @@ onBeforeUnmount(() => {
               @click="toggleServiceStatusVisibility('available')"
             >
               <span class="service-legend-dot" :style="{ backgroundColor: props.darkTheme ? '#d91b6b' : SERVICE_STATION_STATUS.available.color }"></span>
-              <span>可用 ({{ serviceStationSummary.counts.available }})</span>
+              <span>公开可用 ({{ serviceStationSummary.counts.available }})</span>
             </button>
             <button
               type="button"
@@ -4165,7 +4368,7 @@ onBeforeUnmount(() => {
               @click="toggleServiceStatusVisibility('unavailable')"
             >
               <span class="service-legend-dot" :style="{ backgroundColor: SERVICE_STATION_STATUS.unavailable.color }"></span>
-              <span>停运 ({{ serviceStationSummary.counts.unavailable }})</span>
+              <span>停运 / 非公开 ({{ serviceStationSummary.counts.unavailable }})</span>
             </button>
             <button
               type="button"
@@ -4175,30 +4378,30 @@ onBeforeUnmount(() => {
               @click="toggleServiceStatusVisibility('review')"
             >
               <span class="service-legend-dot" :style="{ backgroundColor: SERVICE_STATION_STATUS.review.color }"></span>
-              <span>区外 ({{ serviceStationSummary.counts.review }})</span>
+              <span>区外 / 待核 ({{ serviceStationSummary.counts.review }})</span>
             </button>
           </div>
 
           <span class="service-legend-divider" aria-hidden="true"></span>
 
           <div v-if="serviceActiveMode === 'partition' && voronoiMode === 'single'" class="service-legend-section">
-            <span class="service-legend-title">10分纯车程</span>
+            <span class="service-legend-title">{{ props.travelTimeMinutes }} 分钟 · 仅计车程</span>
             <span class="service-legend-entry">
               <span class="service-legend-swatch is-voronoi-single"></span>
-              <span>单站泰森多边形</span>
+              <span>单站服务区</span>
             </span>
           </div>
 
           <div v-else-if="serviceActiveMode === 'partition' && voronoiMode === 'voronoi'" class="service-legend-section">
-            <span class="service-legend-title">10分纯车程</span>
+            <span class="service-legend-title">{{ props.travelTimeMinutes }} 分钟 · 仅计车程</span>
             <span class="service-legend-entry">
               <span class="service-legend-swatch is-voronoi"></span>
-              <span>全区泰森分区</span>
+              <span>全区服务分区</span>
             </span>
           </div>
 
           <div v-else class="service-legend-section">
-            <span class="service-legend-title">路况（TTI）</span>
+            <span class="service-legend-title">情景路况（TTI）</span>
             <span class="service-legend-entry">
               <span class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.smooth.color }"></span>
               <span>畅通</span>
@@ -4215,7 +4418,7 @@ onBeforeUnmount(() => {
         </template>
 
         <template v-else-if="!serviceLegendCollapsed && isSitesTab">
-          <div v-if="siteActiveMode === 'coverage_gain'" class="service-legend-section">
+          <div v-if="siteDisplayedMode === 'coverage_gain'" class="service-legend-section">
             <span class="service-legend-title">10分覆盖状态</span>
             <span class="service-legend-entry">
               <span class="service-legend-swatch is-site-existing"></span>
@@ -4274,21 +4477,28 @@ onBeforeUnmount(() => {
               <span class="rl-item"><i class="rl-line is-mild"></i>轻</span>
             </div>
           </div>
+
+          <template v-if="siteShowRoads">
+            <span class="service-legend-divider" aria-hidden="true"></span>
+            <div class="service-legend-section">
+              <span class="service-legend-title">情景路况（TTI）</span>
+              <span class="service-legend-entry">
+                <span class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.smooth.color }"></span>
+                <span>畅通</span>
+              </span>
+              <span class="service-legend-entry">
+                <span class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.slow.color }"></span>
+                <span>缓行</span>
+              </span>
+              <span class="service-legend-entry">
+                <span class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.congested.color }"></span>
+                <span>拥堵</span>
+              </span>
+            </div>
+          </template>
         </template>
 
         <template v-else-if="!serviceLegendCollapsed">
-          <div class="service-legend-section">
-            <span class="service-legend-title">需求指数</span>
-            <div class="demand-heat-bar" aria-hidden="true"></div>
-            <div class="demand-heat-scale">
-              <span>低</span>
-              <span>中</span>
-              <span>高</span>
-            </div>
-          </div>
-
-          <span class="service-legend-divider" aria-hidden="true"></span>
-
           <div class="service-legend-section">
             <span v-if="boundaryVisible" class="service-legend-entry">
               <span class="service-legend-swatch is-boundary-swatch"></span>
@@ -4408,24 +4618,32 @@ onBeforeUnmount(() => {
           <span class="compass-arrow" :style="compassStyle" aria-hidden="true">N↑</span>
         </button>
 
-        <button
-          type="button"
-          class="felt-map-icon-btn is-locate"
-          :class="{ 'is-active': !!userLocationWgs84 && !locationError, 'is-locating': locating }"
-          :disabled="locating"
-          :title="locating ? '正在获取当前位置…' : '定位到我当前所在位置'"
-          aria-label="定位当前位置"
-          @click="handleLocateClick"
-        >
-          <svg class="felt-locate-svg" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-            <path
-              d="M17.2 2.8 9.9 17.1 8.3 11.7 2.9 10.1 17.2 2.8Z"
-              stroke="currentColor"
-              stroke-width="1.75"
-              stroke-linejoin="round"
-            />
-          </svg>
-        </button>
+        <div class="felt-location-control">
+          <button
+            type="button"
+            class="felt-map-icon-btn is-locate"
+            :class="{ 'is-active': !!userLocationWgs84 && !locationError, 'is-locating': locating }"
+            :disabled="locating"
+            :title="locating ? '正在获取当前位置…' : '定位到我当前所在位置'"
+            aria-label="定位当前位置"
+            :aria-describedby="locationError ? 'map-location-feedback' : undefined"
+            @click="handleLocateClick"
+          >
+            <svg class="felt-locate-svg" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path
+                d="M17.2 2.8 9.9 17.1 8.3 11.7 2.9 10.1 17.2 2.8Z"
+                stroke="currentColor"
+                stroke-width="1.75"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+
+          <div v-if="locationError" class="location-error-notice">
+            <span id="map-location-feedback" role="status">{{ locationError }}</span>
+            <button type="button" class="banner-close-btn" aria-label="关闭定位提示" @click="dismissLocationError">×</button>
+          </div>
+        </div>
 
         <button
           type="button"
@@ -4879,6 +5097,27 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 3px;
+}
+
+.felt-location-control { position: relative; display: inline-flex; }
+
+.location-error-notice {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 10px);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: max-content;
+  max-width: 272px;
+  padding: 7px 8px 7px 10px;
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.12));
+  border-radius: 9px;
+  background: var(--surface-card, #fff);
+  box-shadow: var(--felt-shadow);
+  color: var(--text-primary, #0f172a);
+  font-size: 11px;
+  line-height: 1.4;
 }
 
 .felt-map-pill-btn {
@@ -5353,6 +5592,28 @@ onBeforeUnmount(() => {
   -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
 }
 
+.grid-origin-pill {
+  top: calc(var(--nav-float-offset, 72px) + 42px);
+  gap: 4px;
+  padding: 4px 5px 4px 9px;
+  font-size: 11px;
+  color: var(--text-primary, #111827);
+}
+
+.grid-origin-label { white-space: nowrap; color: var(--accent, #2563eb); }
+
+.grid-origin-summary {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.grid-origin-pill .voronoi-seg-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.grid-origin-close { font-size: 14px; padding-inline: 7px; }
+.felt-measure-hud.is-after-grid-origin { top: calc(var(--nav-float-offset, 72px) + 84px); }
+.felt-measure-hud.is-after-demand-scale { top: calc(var(--nav-float-offset, 72px) + 38px); }
+
 .service-legend-section {
   display: flex;
   flex-direction: column;
@@ -5570,19 +5831,24 @@ onBeforeUnmount(() => {
   border: 1.8px solid #334155;
 }
 
-.demand-heat-bar {
-  width: 100%;
-  height: 6px;
-  border-radius: 999px;
-  background: linear-gradient(90deg, #a7f3d0 0%, #6ee7b7 25%, #fde047 52%, #fb923c 78%, #f97316 100%);
+.demand-scale-guide {
+  min-height: 32px;
+  padding: 5px 10px;
+  font-size: 11px;
+  white-space: nowrap;
+  color: var(--text-primary, #0f172a);
 }
 
-.demand-heat-scale {
-  width: 100%;
-  display: flex;
-  justify-content: space-between;
-  font-size: 9.5px;
-  color: #64748b;
+.demand-heat-bar {
+  width: 92px;
+  height: 7px;
+  border-radius: 999px;
+}
+
+.demand-scale-scenario {
+  padding-left: 8px;
+  border-left: 1px solid var(--felt-border, rgba(15, 23, 42, 0.12));
+  color: var(--text-muted, #64748b);
 }
 
 /* ==================== 新增选址 Atlas 地图标记与图例样式 ==================== */

@@ -1972,3 +1972,266 @@ export function evaluateCustomSitePoint({
     travelMinutes: bestProbeResult?.travelMinutes || {},
   }
 }
+
+function buildPolygonSpatialBuckets(polys, cellSizeM = 300) {
+  const buckets = new Map()
+  for (const poly of polys || []) {
+    if (!poly) continue
+    const minCx = Math.floor(poly.minX / cellSizeM)
+    const maxCx = Math.floor(poly.maxX / cellSizeM)
+    const minCy = Math.floor(poly.minY / cellSizeM)
+    const maxCy = Math.floor(poly.maxY / cellSizeM)
+    for (let cx = minCx; cx <= maxCx; cx += 1) {
+      for (let cy = minCy; cy <= maxCy; cy += 1) {
+        const key = `${cx}:${cy}`
+        let list = buckets.get(key)
+        if (!list) {
+          list = []
+          buckets.set(key, list)
+        }
+        list.push(poly)
+      }
+    }
+  }
+  return { cellSize: cellSizeM, buckets }
+}
+
+function queryPolygonBuckets(index, x, y, padM = 80) {
+  const minCx = Math.floor((x - padM) / index.cellSize)
+  const maxCx = Math.floor((x + padM) / index.cellSize)
+  const minCy = Math.floor((y - padM) / index.cellSize)
+  const maxCy = Math.floor((y + padM) / index.cellSize)
+  const seen = new Set()
+  const out = []
+  for (let cx = minCx; cx <= maxCx; cx += 1) {
+    for (let cy = minCy; cy <= maxCy; cy += 1) {
+      const list = index.buckets.get(`${cx}:${cy}`)
+      if (!list) continue
+      for (const poly of list) {
+        if (seen.has(poly)) continue
+        seen.add(poly)
+        out.push(poly)
+      }
+    }
+  }
+  return out
+}
+
+const districtBuildableCache = new Map()
+
+// 全魏都区可建空间总览：复用与单点扫描一致的遥感建筑/水体/安全红线/既有站避让/路网走廊约束，
+// 一次性提取全区连续光滑可建轮廓，供「可建空间」模式一键高亮整个地图的可建区域。
+export function evaluateDistrictBuildableOverview({
+  scenario = 'weekday_morning',
+  stationClearanceM = DEFAULT_STATION_CLEARANCE_M,
+  roadCorridorM = BUILDABLE_ROAD_CORRIDOR_M,
+  stationTier = 'medium',
+  excludeBuildings = true,
+  avoidCongestedRoads = false,
+} = {}) {
+  const router = getSiteSelectionRouter()
+  const safeScenario = typeof scenario === 'string' && scenario.trim() ? scenario.trim() : 'weekday_morning'
+  const safeStationClearanceM = Math.max(
+    MIN_EXISTING_STATION_CLEARANCE_M,
+    Math.min(MAX_STATION_CLEARANCE_M, Math.round(Number(stationClearanceM) || DEFAULT_STATION_CLEARANCE_M)),
+  )
+  const safeRoadCorridorM = Math.max(
+    MIN_ROAD_CORRIDOR_M,
+    Math.min(MAX_ROAD_CORRIDOR_M, Math.round(Number(roadCorridorM) || BUILDABLE_ROAD_CORRIDOR_M)),
+  )
+  const safeExcludeBuildings = Boolean(excludeBuildings)
+  const safeAvoidCongestedRoads = Boolean(avoidCongestedRoads)
+  const normalizedStationConfig = normalizeStationConfig({ tier: stationTier })
+  const buildingSetbackM = normalizedStationConfig.buildingSetbackM ?? 6
+  const excludeResidentialZones = Boolean(normalizedStationConfig.excludeResidentialZones)
+
+  const cacheKey = [
+    safeScenario,
+    safeStationClearanceM,
+    safeRoadCorridorM,
+    normalizedStationConfig.tier,
+    safeExcludeBuildings ? 1 : 0,
+    safeAvoidCongestedRoads ? 1 : 0,
+  ].join('|')
+  if (districtBuildableCache.has(cacheKey)) {
+    return districtBuildableCache.get(cacheKey)
+  }
+
+  if (!router.buildingBucketIndex) {
+    router.buildingBucketIndex = buildPolygonSpatialBuckets(router.buildingPolys, 300)
+    router.waterBucketIndex = buildPolygonSpatialBuckets(router.waterPolys, 400)
+    router.residentialBucketIndex = buildPolygonSpatialBuckets(router.residentialPolys, 350)
+    router.restrictedBucketIndex = buildPolygonSpatialBuckets(router.restrictedLandusePolys, 350)
+    router.stationGridIndex = new SpatialGrid(600)
+    for (const st of router.availableBaseStations || []) {
+      const [sx, sy] = toMeters(st.coordsWgs84)
+      router.stationGridIndex.insertPoint(sx, sy, { st, x: sx, y: sy })
+    }
+  }
+
+  const boundaryPolys = indexGeoJsonPolygonsMetric(router.boundaryGeoJSON)
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  for (const bp of boundaryPolys) {
+    if (bp.minX < minX) minX = bp.minX
+    if (bp.minY < minY) minY = bp.minY
+    if (bp.maxX > maxX) maxX = bp.maxX
+    if (bp.maxY > maxY) maxY = bp.maxY
+  }
+
+  const step = 90
+  minX -= step * 2
+  minY -= step * 2
+  maxX += step * 2
+  maxY += step * 2
+  const cols = Math.ceil((maxX - minX) / step)
+  const rows = Math.ceil((maxY - minY) / step)
+  const sdfField = new Float32Array(cols * rows)
+
+  let insideBoundaryCells = 0
+  let buildableCells = 0
+
+  for (let r = 0; r < rows; r += 1) {
+    const py = minY + (r + 0.5) * step
+    for (let c = 0; c < cols; c += 1) {
+      const px = minX + (c + 0.5) * step
+      const idx = r * cols + c
+      const ptWgs = fromMeters([px, py])
+      if (!isPointInsideBoundary(ptWgs, router.boundaryGeoJSON)) {
+        sdfField[idx] = 220
+        continue
+      }
+      insideBoundaryCells += 1
+
+      let dBuilding = -200
+      if (safeExcludeBuildings) {
+        const bCandidates = queryPolygonBuckets(router.buildingBucketIndex, px, py, buildingSetbackM + step)
+        let minSd = Infinity
+        for (let i = 0; i < bCandidates.length; i += 1) {
+          const sd = signedDistanceToMetricPolygon(px, py, bCandidates[i], buildingSetbackM + step)
+          if (sd < minSd) minSd = sd
+        }
+        if (Number.isFinite(minSd)) dBuilding = buildingSetbackM - minSd
+      }
+
+      let dWater = -200
+      if (safeExcludeBuildings) {
+        const wCandidates = queryPolygonBuckets(router.waterBucketIndex, px, py, WATER_SETBACK_M + step)
+        let minWd = Infinity
+        for (let i = 0; i < wCandidates.length; i += 1) {
+          const sd = signedDistanceToMetricPolygon(px, py, wCandidates[i], WATER_SETBACK_M + step)
+          if (sd < minWd) minWd = sd
+        }
+        if (Number.isFinite(minWd)) dWater = WATER_SETBACK_M - minWd
+      }
+
+      let dResidential = -200
+      if (safeExcludeBuildings && excludeResidentialZones) {
+        const resCandidates = queryPolygonBuckets(router.residentialBucketIndex, px, py, RESIDENTIAL_SETBACK_M + step)
+        let minRd = Infinity
+        for (let i = 0; i < resCandidates.length; i += 1) {
+          const sd = signedDistanceToMetricPolygon(px, py, resCandidates[i], RESIDENTIAL_SETBACK_M + step)
+          if (sd < minRd) minRd = sd
+        }
+        if (Number.isFinite(minRd)) dResidential = RESIDENTIAL_SETBACK_M - minRd
+      }
+
+      let dHazard = -200
+      if (safeExcludeBuildings) {
+        const rstCandidates = queryPolygonBuckets(router.restrictedBucketIndex, px, py, RESTRICTED_LANDUSE_SETBACK_M + step)
+        for (let i = 0; i < rstCandidates.length; i += 1) {
+          const sd = signedDistanceToMetricPolygon(px, py, rstCandidates[i], RESTRICTED_LANDUSE_SETBACK_M + step)
+          if (RESTRICTED_LANDUSE_SETBACK_M - sd > dHazard) dHazard = RESTRICTED_LANDUSE_SETBACK_M - sd
+        }
+        for (let i = 0; i < (router.fuelHazardPoints || []).length; i += 1) {
+          const fp = router.fuelHazardPoints[i]
+          const val = FUEL_STATION_SETBACK_M - Math.hypot(px - fp.x, py - fp.y)
+          if (val > dHazard) dHazard = val
+        }
+      }
+
+      let dStation = -200
+      const stHits = router.stationGridIndex.queryRadius(px, py, safeStationClearanceM + step)
+      for (let i = 0; i < stHits.length; i += 1) {
+        const val = safeStationClearanceM - Math.hypot(px - stHits[i].x, py - stHits[i].y)
+        if (val > dStation) dStation = val
+      }
+
+      let minNormalRoadDist = Infinity
+      let nearestRoadTti = 1
+      const segHits = router.segGrid.queryRadius(px, py, safeRoadCorridorM + 260)
+      for (let i = 0; i < segHits.length; i += 1) {
+        const seg = segHits[i].item
+        let hasNormal = false
+        let maxTti = 1
+        for (const eIdx of seg.edgeIndices) {
+          const edge = router.routableEdges[eIdx]
+          const hw = edge?.highway || ''
+          if (hw !== 'motorway' && hw !== 'motorway_link') {
+            hasNormal = true
+            const tti = edge?.ttiByScenario?.[safeScenario] ?? 1
+            if (tti > maxTti) maxTti = tti
+          }
+        }
+        if (!hasNormal) continue
+        const d = pointToSegmentInfo(px, py, seg.ax, seg.ay, seg.bx, seg.by).dist
+        if (d < minNormalRoadDist) {
+          minNormalRoadDist = d
+          nearestRoadTti = maxTti
+        }
+      }
+      const dRoad = Number.isFinite(minNormalRoadDist) ? minNormalRoadDist - safeRoadCorridorM : 220
+      const dCongestion = safeAvoidCongestedRoads && nearestRoadTti >= 1.85 ? 60 : -120
+
+      const sdf = Math.max(-90, dBuilding, dWater, dResidential, dHazard, dStation, dRoad, dCongestion)
+      sdfField[idx] = sdf
+      if (sdf <= 0) buildableCells += 1
+    }
+  }
+
+  const cornerToLngLat = (gc, gr) => {
+    const x = minX + gc * step
+    const y = minY + gr * step
+    const [outLng, outLat] = fromMeters([x, y])
+    return [roundTo(outLng, 6), roundTo(outLat, 6)]
+  }
+  const buildableGeometry = buildableCells >= 2
+    ? buildSmoothIsochroneGeometry(sdfField, cols, rows, 0, cornerToLngLat, {
+      outsideFallback: 220,
+      smoothIterations: 1,
+      epsilon: 0.28,
+      minRingArea: 0.08,
+    })
+    : null
+
+  const polyList = !buildableGeometry
+    ? []
+    : (buildableGeometry.type === 'MultiPolygon'
+      ? buildableGeometry.coordinates
+      : (buildableGeometry.type === 'Polygon' ? [buildableGeometry.coordinates] : []))
+  let totalAreaM2 = 0
+  for (const rings of polyList) {
+    totalAreaM2 += computePolygonRingsAreaM2(rings)
+  }
+
+  const cellAreaKm2 = (step * step) / 1_000_000
+  const districtAreaKm2 = roundTo(insideBoundaryCells * cellAreaKm2, 2)
+  const buildableAreaKm2 = roundTo(totalAreaM2 / 1_000_000, 2)
+  const buildableSharePct = districtAreaKm2 > 0
+    ? roundTo(Math.min(100, (buildableAreaKm2 / districtAreaKm2) * 100), 1)
+    : 0
+
+  const result = {
+    scenarioKey: safeScenario,
+    stepM: step,
+    districtAreaKm2,
+    buildableAreaKm2,
+    buildableSharePct,
+    buildableRegionCount: polyList.length,
+    buildableGeometry,
+  }
+  districtBuildableCache.set(cacheKey, result)
+  return result
+}

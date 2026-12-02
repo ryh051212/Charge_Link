@@ -44,10 +44,10 @@ export const ROAD_CONGESTION_STATUS = {
   },
 }
 
-// 服务分区子图层模式：不计排队时间、仅保留单站泰森与全区泰森切换
+// 地图快捷栏和图层面板共用名称，说明里保留路网泰森的专业口径。
 export const SERVICE_VORONOI_MODES = [
-  { key: 'single', label: '单站泰森' },
-  { key: 'voronoi', label: '全区泰森' },
+  { key: 'single', label: '单站服务区', note: '优先显示本站的路网泰森分区，也可查看本站可达范围。' },
+  { key: 'voronoi', label: '全区服务分区', note: '路网泰森分区按情景车程将可达区域分配给更近的可用站。' },
 ]
 
 // 10 分钟可重叠覆盖深度图例（按同时可达可用站数分层，与光滑重叠面一致）

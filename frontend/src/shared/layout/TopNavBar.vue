@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { formatServiceTimeLabel } from '../../features/service/models/serviceNav.js'
+import { formatAnalysisPeriodLabel } from '../../features/service/models/serviceNav.js'
 import { MEASURE_TOOL_OPTIONS } from '../../features/map/models/mapMeasure.js'
 
 // 仿 Felt × Atlas 风格一体化悬浮磨砂顶部导航栏（48px 悬浮圆角 + 单色线框图标 + 悬停功能浮标 + 暗夜黑主题切换）：
@@ -47,7 +47,7 @@ const props = defineProps({
   },
   dataScopeLabel: {
     type: String,
-    default: '情景数据',
+    default: '情景估算',
   },
   dataScopeNote: {
     type: String,
@@ -58,6 +58,10 @@ const props = defineProps({
     default: false,
   },
   siteIsDistrictAll: {
+    type: Boolean,
+    default: false,
+  },
+  sitePlanReady: {
     type: Boolean,
     default: false,
   },
@@ -131,16 +135,9 @@ const sessionExpiryLabel = computed(() => {
   return `会话有效至 ${hh}:${mm}`
 })
 
-const SITE_TIME_RANGE_BY_PERIOD = {
-  early_morning: '00:00-06:00',
-  morning: '06:00-12:00',
-  afternoon: '12:00-18:00',
-  night: '18:00-24:00',
-}
-
 const TAB_TOOLTIP_BY_KEY = {
   demand: { title: '需求分析', desc: '六边形网格潜在充电需求、功能构成与 24h 负荷走势' },
-  monitoring: { title: '服务监控', desc: '247 座充电站实时负荷、单站/全区泰森与道路 TTI 监控' },
+  monitoring: { title: '服务监控', desc: '查看充电站估算负荷、车程服务区与分时路况' },
   sites: { title: '新增选址', desc: '全区供需缺口识别、1km 缓冲区镂空扫描与建后减压评估' },
 }
 
@@ -179,13 +176,8 @@ function selectTimePeriod(value) {
 }
 
 function getTimeNodeLabel(option) {
-  if (isSitesTab.value) {
-    return props.timePeriod === option.value
-      ? `${option.label} ${SITE_TIME_RANGE_BY_PERIOD[option.value] || ''}`.trim()
-      : option.label
-  }
-  if (!isMonitoringTab.value) return option.label
-  return formatServiceTimeLabel(option.value, option.label, props.timePeriod === option.value)
+  if (!isSitesTab.value && !isMonitoringTab.value) return option.label
+  return formatAnalysisPeriodLabel(option.value, option.label, props.timePeriod === option.value)
 }
 
 function toggleToolsMenu() {
@@ -557,7 +549,7 @@ onBeforeUnmount(() => {
         </button>
         <div class="felt-hover-tip" role="tooltip">
           <strong>{{ props.is3dMode ? '切回 2D 平面地图' : '切换 3D 城市实景模型' }}</strong>
-          <span>{{ props.is3dMode ? '当前为 3D 城市沙盘，点击同步坐标返回高德 2D' : '展示全城 37,071 栋建筑与实时车辆充电状态' }}</span>
+          <span>{{ props.is3dMode ? '当前为 3D 城市沙盘，点击同步坐标返回高德 2D' : '查看城市建筑和情景充电状态' }}</span>
         </div>
       </div>
 
@@ -640,7 +632,7 @@ onBeforeUnmount(() => {
           </button>
           <div class="felt-hover-tip" role="tooltip">
             <strong>刷新服务监控数据</strong>
-            <span>重新加载站点状态、路网 TTI 与泰森服务区情景</span>
+            <span>重新加载当前情景的站点资料、路况与服务区</span>
           </div>
         </div>
 
@@ -648,7 +640,7 @@ onBeforeUnmount(() => {
           <span class="felt-outline-pill">{{ props.dataScopeLabel }}</span>
           <div class="felt-hover-tip" role="tooltip">
             <strong>当前数据口径</strong>
-            <span>{{ props.dataScopeNote || '分时情景仿真数据，10 分钟纯车程基线' }}</span>
+            <span>{{ props.dataScopeNote || '按日型与时段查看情景估算' }}</span>
           </div>
         </div>
       </template>
@@ -686,13 +678,14 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="felt-done-btn"
+            :disabled="!props.sitePlanReady"
             @click="emit('export-site-plan')"
           >
             导出方案
           </button>
           <div class="felt-hover-tip" role="tooltip">
             <strong>导出选址方案 JSON</strong>
-            <span>保存当前候选站点参数、10 分钟覆盖与减压评估结果</span>
+            <span>{{ props.sitePlanReady ? '保存当前候选站点参数、10 分钟覆盖与减压评估结果' : '当前选址有结果后即可导出' }}</span>
           </div>
         </div>
       </template>
@@ -1233,6 +1226,9 @@ onBeforeUnmount(() => {
 }
 
 .time-node-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
   padding: 0;
   border: none;
   background: transparent;
@@ -1253,6 +1249,14 @@ onBeforeUnmount(() => {
 .time-node-btn.is-active {
   color: var(--accent, #2563eb);
   font-weight: 700;
+}
+
+.time-slider-control:is(.is-monitoring, .is-sites) .time-node-btn:first-child.is-active {
+  justify-content: flex-start;
+}
+
+.time-slider-control:is(.is-monitoring, .is-sites) .time-node-btn:last-child.is-active {
+  justify-content: flex-end;
 }
 
 .day-capsule {

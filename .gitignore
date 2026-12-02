@@ -56,5 +56,9 @@ __pycache__/
 .planner-qa.local/
 /.tmp/
 /tmp/
-docs/learning/
+docs/learning/*
+!docs/learning/2026-12-02-新增选址当前方案.md
+!docs/learning/2026-12-02-服务监控情景与面积覆盖.md
+!docs/learning/2026-12-02-需求网格跨模块分析.md
+!docs/learning/2026-12-02-需求首屏读图与热点定位.md
 *.ai.md

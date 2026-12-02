@@ -3,6 +3,8 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   buildServiceLiveStatusSnapshot,
 } from '../models/serviceLiveStatus.js'
+import { DEFAULT_TRAVEL_TIME_MIN } from '../models/serviceNav.js'
+import stationEntranceGuideImg from '../../../assets/station-entrance-guide.jpg'
 
 // Atlas × Felt 右侧按需滑出「单站详情抽屉」：
 // 1. 仅在选中充电站时出现，集中呈现单站核心维度（排队 Hero、2×2 基础参数、交直流枪位、泰森服务区与入口导视），彻底零重复；
@@ -205,7 +207,7 @@ const coverageBarWidth = computed(() => {
 const travelBarWidth = computed(() => {
   const mins = props.voronoiAnalysis?.avgTravelMin
   if (typeof mins !== 'number' || !Number.isFinite(mins) || mins <= 0) return '0%'
-  return `${Math.min(100, Math.max(10, (mins / 10) * 100)).toFixed(1)}%`
+  return `${Math.min(100, Math.max(10, (mins / DEFAULT_TRAVEL_TIME_MIN) * 100)).toFixed(1)}%`
 })
 
 // 将交/直流枪位行数据规整为清晰的双列卡视图模型（避免固定 6/4 槽位图标误导真实枪数）
@@ -300,7 +302,7 @@ const entryPreviewRoadLabel = computed(() => (
     </header>
 
     <div class="drawer-scroll">
-      <!-- 1. 排队时长与实时负荷 Hero 区 -->
+      <!-- 排队时长与负荷使用同一时刻的情景估算 -->
       <section class="queue-hero" :class="`is-${queueInfo.level}`" :style="{ '--hero-accent': accentColor }">
         <div class="queue-top-row">
           <span class="queue-caption">
@@ -315,17 +317,17 @@ const entryPreviewRoadLabel = computed(() => (
             </svg>
             <span>预估排队 · {{ snapshot.currentLabel }}</span>
           </span>
-          <span class="queue-pill" :class="`is-${queueInfo.level}`">{{ queueInfo.label }}</span>
+          <span class="queue-pill" :class="`is-${queueInfo.level}`">{{ queueInfo.estimatedMinutes === 0 ? '低负荷情景' : queueInfo.label }}</span>
         </div>
 
         <div class="queue-main-row">
-          <strong class="queue-duration">{{ queueInfo.displayValue }}</strong>
+          <strong class="queue-duration">{{ queueInfo.estimatedMinutes === 0 ? '预计无需排队' : queueInfo.displayValue }}</strong>
           <span v-if="snapshot.currentLoadPct !== null" class="queue-load-text">
             <svg class="mini-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
               <path d="M2.2 9.8a5.2 5.2 0 1 1 9.6 0" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
               <path d="M7 9.4 9.6 6.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
             </svg>
-            <span>负荷 {{ snapshot.currentLoadPct.toFixed(1) }}%</span>
+            <span>估算负荷 {{ snapshot.currentLoadPct.toFixed(1) }}%</span>
           </span>
         </div>
 
@@ -385,7 +387,7 @@ const entryPreviewRoadLabel = computed(() => (
               </svg>
             </span>
             <div class="metric-content">
-              <dt>设备可用率</dt>
+              <dt title="站点资料中的设备可用率">资料可用率</dt>
               <dd>{{ formatAvailability(props.station.availabilityRate) }}</dd>
             </div>
           </div>
@@ -410,7 +412,7 @@ const entryPreviewRoadLabel = computed(() => (
         </div>
       </section>
 
-      <!-- 3. 快慢充枪位实况（双列可用率卡 + 连续 24h 营业时间轴） -->
+      <!-- 3. 快慢充枪位占用估算 -->
       <section class="drawer-section">
         <div class="section-head">
           <h3 class="section-title">
@@ -418,12 +420,12 @@ const entryPreviewRoadLabel = computed(() => (
               <rect x="2.8" y="2.2" width="6.6" height="9.6" rx="1.5" stroke="currentColor" stroke-width="1.25" />
               <path d="M9.4 4.8h1.3a1 1 0 0 1 1 1v3.2a1 1 0 0 1-1 1H9.4M5.4 5.2h1.6M6.2 4.4v3.2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
             </svg>
-            <span>枪位实况</span>
+            <span>估算枪位占用</span>
           </h3>
           <span class="section-accent">{{ snapshot.chargingSummary.headlineText }}</span>
         </div>
 
-        <!-- 快充 DC / 慢充 AC 双列实况卡 -->
+        <!-- 快充与慢充分别展示枪位估算 -->
         <div class="bay-card-grid">
           <!-- 快充 DC -->
           <div class="bay-card is-dc" :class="{ 'is-empty': !dcBay.configured, 'is-closed': dcBay.isClosed }">
@@ -503,7 +505,7 @@ const entryPreviewRoadLabel = computed(() => (
           type="button"
           class="section-head section-head-toggle"
           :aria-expanded="!voronoiCollapsed"
-          :title="voronoiCollapsed ? '点击展开泰森服务区详情' : '点击折叠泰森服务区'"
+          :title="voronoiCollapsed ? '展开车程服务区详情' : '折叠车程服务区详情'"
           @click="voronoiCollapsed = !voronoiCollapsed"
         >
           <h3 class="section-title">
@@ -511,7 +513,7 @@ const entryPreviewRoadLabel = computed(() => (
               <path d="M7 1.6 12 4.5v5L7 12.4 2 9.5v-5L7 1.6Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
               <circle cx="7" cy="7" r="1.4" fill="currentColor" />
             </svg>
-            <span>泰森服务区</span>
+            <span>{{ DEFAULT_TRAVEL_TIME_MIN }} 分钟车程服务区</span>
           </h3>
           <span class="section-head-right">
             <span v-if="!voronoiCollapsed && props.voronoiAnalysis?.poiTotalCount != null" class="section-meta">
@@ -534,10 +536,10 @@ const entryPreviewRoadLabel = computed(() => (
 
         <template v-if="!voronoiCollapsed">
           <div v-if="!props.voronoiAnalysis" class="empty-note">
-            正在加载该站 10 分钟泰森服务区…
+            当前情景服务区暂未就绪。
           </div>
           <div v-else-if="props.voronoiAnalysis.scope === 'none'" class="empty-note">
-            该站当前未划定 10 分钟泰森服务区（{{ props.voronoiAnalysis.statusReason || props.voronoiAnalysis.statusLabel }}）。
+            本情景下该站暂无车程服务区（{{ props.voronoiAnalysis.statusReason || props.voronoiAnalysis.statusLabel }}）。
           </div>
           <template v-else>
           <div class="voronoi-tiles">
@@ -546,7 +548,7 @@ const entryPreviewRoadLabel = computed(() => (
                 <svg class="v-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
                   <path d="M7 1.8 11.8 4.6v4.8L7 12.2 2.2 9.4V4.6L7 1.8Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
                 </svg>
-                <span>泰森面积</span>
+                <span title="路网泰森分区中分配给本站的面积">分区面积</span>
               </span>
               <div class="v-val-line">
                 <strong>{{ props.voronoiAnalysis.voronoiAreaKm2 ?? '—' }}</strong>
@@ -564,7 +566,7 @@ const entryPreviewRoadLabel = computed(() => (
                   <circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.2" stroke-dasharray="2.4 1.6" />
                   <circle cx="7" cy="7" r="2" stroke="currentColor" stroke-width="1.2" />
                 </svg>
-                <span>10分覆盖</span>
+                <span title="能在车程阈值内抵达本站的面积，可与其他站重叠">可达面积</span>
               </span>
               <div class="v-val-line">
                 <strong>{{ props.voronoiAnalysis.serviceAreaKm2 ?? '—' }}</strong>
@@ -572,7 +574,7 @@ const entryPreviewRoadLabel = computed(() => (
               </div>
               <div class="v-bar"><span :style="{ width: coverageBarWidth }"></span></div>
               <span class="v-sub">
-                {{ props.voronoiAnalysis.serviceCoveragePct != null ? `覆盖 ${props.voronoiAnalysis.serviceCoveragePct}%` : '10分可达' }}
+                {{ props.voronoiAnalysis.serviceCoveragePct != null ? `占全区 ${props.voronoiAnalysis.serviceCoveragePct}%` : '暂无可达面积' }}
               </span>
             </div>
 
@@ -582,14 +584,14 @@ const entryPreviewRoadLabel = computed(() => (
                   <circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.2" />
                   <path d="M7 4.4V7l1.9 1.2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
                 </svg>
-                <span>平均车程</span>
+                <span>估算均程</span>
               </span>
               <div class="v-val-line">
                 <strong>{{ props.voronoiAnalysis.avgTravelMin ?? '—' }}</strong>
                 <span v-if="props.voronoiAnalysis.avgTravelMin != null">分</span>
               </div>
               <div class="v-bar"><span :style="{ width: travelBarWidth }"></span></div>
-              <span class="v-sub">纯道路耗时</span>
+              <span class="v-sub">仅计车程</span>
             </div>
           </div>
 
@@ -643,34 +645,14 @@ const entryPreviewRoadLabel = computed(() => (
           </header>
 
           <div class="entry-image-stage">
-            <svg class="entry-diagram-svg" viewBox="0 0 600 300" role="img" :aria-label="`${props.station.name} 入口动线示意图`">
-              <rect x="0" y="0" width="600" height="300" fill="#f1f5f9" />
-              <rect x="16" y="14" width="568" height="190" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2" />
-              <rect x="32" y="28" width="320" height="78" rx="6" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2" />
-              <text x="44" y="47" fill="#2563eb" font-size="11.5" font-weight="600">快充 DC 车位区（{{ snapshot.dcRow.specLabel }}）</text>
-              <g transform="translate(44, 56)">
-                <g v-for="idx in 6" :key="`b-dc-${idx}`" :transform="`translate(${(idx - 1) * 48}, 0)`">
-                  <rect x="0" y="0" width="40" height="40" rx="4" fill="#ffffff" stroke="#3b82f6" stroke-width="1.2" />
-                  <text x="20" y="25" text-anchor="middle" fill="#2563eb" font-size="10" font-weight="600">DC{{ idx }}</text>
-                </g>
-              </g>
-              <rect x="368" y="28" width="198" height="78" rx="6" fill="#fffbeb" stroke="#fde68a" stroke-width="1.2" />
-              <text x="380" y="47" fill="#b45309" font-size="11.5" font-weight="600">慢充 AC 车位区（{{ snapshot.acRow.specLabel }}）</text>
-              <g transform="translate(380, 56)">
-                <g v-for="idx in 4" :key="`b-ac-${idx}`" :transform="`translate(${(idx - 1) * 44}, 0)`">
-                  <rect x="0" y="0" width="36" height="40" rx="4" fill="#ffffff" stroke="#d97706" stroke-width="1.2" />
-                  <text x="18" y="25" text-anchor="middle" fill="#b45309" font-size="10" font-weight="600">AC{{ idx }}</text>
-                </g>
-              </g>
-              <rect x="0" y="224" width="600" height="64" fill="#334155" />
-              <line x1="16" y1="256" x2="584" y2="256" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="12 10" />
-              <text x="24" y="245" fill="#e2e8f0" font-size="11.5" font-weight="600">{{ entryPreviewRoadLabel }}（辅路右转进站）</text>
-              <path d="M 196 270 L 264 270 Q 294 270 294 236 L 294 142 L 188 142" fill="none" stroke="#3b82f6" stroke-width="3" stroke-dasharray="6 4" stroke-linecap="round" />
-              <polygon points="182,142 192,136 192,148" fill="#3b82f6" />
-              <rect x="200" y="186" width="188" height="36" rx="8" fill="#fff7ed" stroke="#ea580c" stroke-width="1.8" />
-              <text x="294" y="208" text-anchor="middle" fill="#9a3412" font-size="11.5" font-weight="600">充电站主入口 · 24h 自动道闸</text>
-            </svg>
-            <span class="entry-placeholder-watermark">占位示意图 · 后续可替换为站点街景实拍图</span>
+            <img
+              class="entry-photo-img"
+              :src="stationEntranceGuideImg"
+              :alt="`${props.station.name} 充电站入口实景导视`"
+            />
+            <span class="entry-photo-badge">
+              实景入口导视 · {{ entryPreviewRoadLabel }}
+            </span>
           </div>
         </div>
       </div>
@@ -1176,7 +1158,7 @@ const entryPreviewRoadLabel = computed(() => (
   background: rgba(37, 99, 235, 0.12);
 }
 
-/* 3. 枪位实况：双列精准可用率卡 + 连续 24h 营业时间轴 */
+/* 3. 枪位占用估算与营业时间轴 */
 .bay-card-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1541,22 +1523,26 @@ const entryPreviewRoadLabel = computed(() => (
   background: #f8fafc;
 }
 
-.entry-diagram-svg {
+.entry-photo-img {
   display: block;
   width: 100%;
-  height: auto;
+  max-height: 360px;
+  object-fit: cover;
   border-radius: 8px;
   border: 1px solid rgba(15, 23, 42, 0.1);
 }
 
-.entry-placeholder-watermark {
+.entry-photo-badge {
   position: absolute;
   right: 24px;
   bottom: 22px;
-  padding: 3px 8px;
-  border-radius: 4px;
-  background: rgba(15, 23, 42, 0.72);
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.76);
+  backdrop-filter: blur(6px);
   color: #f8fafc;
-  font-size: 10px;
+  font-size: 11px;
+  font-weight: 500;
+  pointer-events: none;
 }
 </style>

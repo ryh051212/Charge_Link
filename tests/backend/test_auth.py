@@ -6,7 +6,13 @@ import json
 from fastapi.testclient import TestClient
 
 from backend import main as main_module
-from backend.auth import COOKIE_NAME, clear_all_sessions_for_test
+from backend.auth import (
+    COOKIE_NAME,
+    clear_all_sessions_for_test,
+    read_session_by_token,
+    revoke_session_by_token,
+    verify_and_create_session,
+)
 
 
 def test_login_returns_503_when_admin_password_not_configured(monkeypatch):
@@ -130,3 +136,21 @@ def test_plans_write_endpoints_require_valid_session_cookie(monkeypatch):
     created = client.post("/api/plans", json={"name": "登录后合法方案"})
     assert created.status_code == 201
     assert created.json()["name"] == "登录后合法方案"
+
+
+def test_auth_service_functions_work_without_http_request(monkeypatch):
+    """验证业务层脱离 FastAPI Request/Response 后仍可独立签发、校验与吊销会话。"""
+    clear_all_sessions_for_test()
+    monkeypatch.setenv("ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("ADMIN_PASSWORD", "charge2026")
+
+    token, created_session = verify_and_create_session("admin", "charge2026")
+    assert created_session["username"] == "admin"
+
+    loaded = read_session_by_token(token)
+    assert loaded is not None
+    assert loaded["username"] == "admin"
+
+    revoke_session_by_token(token)
+    assert read_session_by_token(token) is None
+    assert read_session_by_token("") is None

@@ -15,6 +15,7 @@ import HourlyDemandCurveCard from './features/map/components/HourlyDemandCurveCa
 // 导入新增选址 L01 情景接口、纯算法模型与 Atlas 悬浮组件
 import {
   evaluateSiteSelectionPoint,
+  fetchDistrictBuildableOverview,
   fetchSiteSelectionScenario,
 } from './features/map/api/mapData.js'
 import { pointInPolygonRings } from './features/map/models/hexGrid.js'
@@ -37,6 +38,11 @@ import {
   solveGreedyMaxCoverage,
   STATION_TIER_OPTIONS,
 } from './features/sites/models/siteSelection.js'
+import {
+  buildGreedySitingPayload,
+  mergeRemoteGreedyResult,
+  solveGreedySitingRemote,
+} from './features/sites/api/sitingApi.js'
 import {
   buildSitePostConstructionImpact,
   computeLocalHexImpact,
@@ -162,8 +168,8 @@ const activeTab = ref(DEFAULT_STATE.tab)
 const dayType = ref(DEFAULT_STATE.dayType)
 // 当前选中的时段（默认上午）
 const timePeriod = ref(DEFAULT_STATE.timePeriod)
-// 服务监控专用：当前聚焦小时（0~23），在左上角开闭时段方格、底部 24h 曲线与顶栏时段之间双向同步
-const serviceActiveHour = ref(getTimePeriodHourRange(DEFAULT_STATE.timePeriod).defaultHour)
+// 需求与服务曲线共用已选小时，顶栏继续控制分四段的地图情景。
+const analysisHour = ref(getTimePeriodHourRange(DEFAULT_STATE.timePeriod).defaultHour)
 // 服务监控专用：点击「刷新」按钮递增的序号，供后续 S1–S4 面板监听重算或重载数据
 const serviceRefreshCount = ref(0)
 // 服务监控专用：「刷新」按钮的短暂视觉反馈状态与对应定时器句柄
@@ -173,8 +179,10 @@ let serviceRefreshTimer = null
 const settingsOpen = ref(false)
 // 【① 跨组件核心状态】当前在地图（点击/自动定位）、搜索框或 Top 5 榜单中选中的六边形网格摘要（未选中时为 null），由 App.vue 统一持有
 const selectedGrid = ref(null)
+const demandGridOrigin = ref(null)
 // 【② 子组件实例引用】持有 DemandMapCard 与 24 小时分析面板实例
 const demandMapRef = ref(null)
+const demandGridDrawerRef = ref(null)
 const demandCurveRef = ref(null)
 const serviceCurveRef = ref(null)
 // 【③ 左侧面板实时上下文】接收 DemandMapCard 算好后上抛的快照、选中格详情、Top 5 榜单及加载/错误状态，再下发给 GridInfoPanel
@@ -225,7 +233,8 @@ const siteStationConfig = ref(computeStationConfigMetrics({ tier: 'standard', gu
 const siteActiveGapTierFilter = ref('all')
 const siteActiveBlankSpotGridId = ref('')
 const siteBufferFitKey = ref('')
-const sitePickingLoading = ref(false)
+const sitePickOperation = ref('')
+const sitePickingLoading = computed(() => Boolean(sitePickOperation.value))
 const sitePickError = ref('')
 const sitePickHint = ref('')
 const sitePendingPickCoords = ref(null)
@@ -234,9 +243,14 @@ const siteContourViewMode = ref('vector') // 默认规划底图（仿 Atlas 清�
 const siteBufferZone = ref(null) // 第一步生成的探索缓冲区（暖橙圆环 + 蓝色可建空地，不自动固定站点）
 const siteCustomCandidates = ref([]) // 第二步用户在蓝色可建空地内亲手落点的新增站点 P1
 const siteCustomTravelMinutesById = ref({})
+const siteMapMode = ref('demand_gap')
+const siteDistrictBuildable = ref(null)
+const siteDistrictBuildableLoading = ref(false)
+const siteDistrictBuildableError = ref('')
 let siteFetchController = null
 let siteFetchSeq = 0
 let sitePickController = null
+let siteDistrictBuildableController = null
 
 const DAY_LABEL_MAP = { weekday: '工作日', weekend: '周末' }
 const PERIOD_LABEL_MAP = {
@@ -333,7 +347,7 @@ const siteOptimalRanking = computed(() => {
   })
 })
 
-const siteGreedyResult = computed(() => {
+const siteGreedyLocalResult = computed(() => {
   const data = siteScenarioData.value
   const zone = siteActiveZone.value
   if (!data || !zone) return null
@@ -348,6 +362,51 @@ const siteGreedyResult = computed(() => {
     travelLimitMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
   })
 })
+
+// 后端 POST /api/siting/greedy 求解结果（本地计算 0ms 瞬时预览，后端返回后自动对齐并接管）
+const siteRemoteGreedyResult = ref(null)
+let greedySitingController = null
+
+async function syncGreedySitingWithBackend(localSnapshot) {
+  greedySitingController?.abort()
+  greedySitingController = null
+  siteRemoteGreedyResult.value = null
+
+  const data = siteScenarioData.value
+  const zone = siteActiveZone.value
+  if (!data || !zone || !localSnapshot) return
+
+  const controller = new AbortController()
+  greedySitingController = controller
+  try {
+    const payload = buildGreedySitingPayload({
+      zoneGridIds: zone.gridIds,
+      candidates: siteZoneCandidates.value,
+      checklistByCandidateId: siteChecklistByCandidateId.value,
+      gridBaselines: data.gridBaselines,
+      candidateTravelMinutes: siteMergedTravelMinutes.value,
+      demandByGridId: siteDemandByGridId.value,
+      maxStations: siteMaxStations.value,
+      travelLimitMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
+    })
+    const remote = await solveGreedySitingRemote(payload, { signal: controller.signal })
+    if (controller.signal.aborted) return
+    siteRemoteGreedyResult.value = mergeRemoteGreedyResult(localSnapshot, remote)
+  } catch (error) {
+    if (error?.name === 'AbortError') return
+    // 后端离线时静默保留本地求解结果，不阻塞页面交互
+  }
+}
+
+watch(
+  siteGreedyLocalResult,
+  (nextLocal) => {
+    void syncGreedySitingWithBackend(nextLocal)
+  },
+  { immediate: true },
+)
+
+const siteGreedyResult = computed(() => siteRemoteGreedyResult.value || siteGreedyLocalResult.value)
 
 const siteComparisonPlans = computed(() => {
   const data = siteScenarioData.value
@@ -374,6 +433,51 @@ const siteActivePlan = computed(() => {
   return firstEligibleSingle || plans[1] || plans[0]
 })
 
+const sitePlanCandidates = computed(() => (
+  (siteActivePlan.value?.selectedIds || [])
+    .map(id => siteZoneCandidates.value.find(candidate => candidate.id === id))
+    .filter(Boolean)
+))
+
+// 三处界面共用当前方案标识。圈选和落点评估期间保留底层对比选项，暂时收起结果和待保存草稿。
+const sitePlanStatus = computed(() => {
+  if (sitePickOperation.value === 'scan') {
+    return { label: '正在圈选', message: '正在筛查圈内可选空地。', hasResult: false }
+  }
+  if (sitePickOperation.value === 'place') {
+    return { label: '正在评估自选 P1', message: '正在计算该落点的选址结果。', hasResult: false }
+  }
+  if (siteBufferZone.value && siteCustomCandidates.value.length === 0) {
+    if (siteBufferZone.value.feasible === false) {
+      return { label: '圈选 · 暂无可选落点', message: '可调整参数或重新圈选。', hasResult: false }
+    }
+    return { label: '圈选 · 等待落点', message: '请在地图蓝色区域内选择新站位置。', hasResult: false }
+  }
+  if (siteLoading.value) {
+    return { label: '正在加载选址情景', hasResult: false }
+  }
+  if (siteError.value || !siteActivePlan.value) {
+    return { label: '暂无选址结果', message: siteError.value, hasResult: false }
+  }
+
+  const placed = siteCustomCandidates.value[0]
+  if (siteBufferZone.value && placed?.feasible === false) {
+    return { label: '自选 P1 · 待调整', message: '可查看右侧详情，或在蓝色区域内重新选点。', hasResult: false }
+  }
+
+  const candidates = sitePlanCandidates.value
+  let label = '现状基线'
+  if (candidates.length === 1) {
+    const [candidate] = candidates
+    const source = candidate.sourceType === 'custom_map_pick' ? '自选' : '预设'
+    label = `${source} ${candidate.code}`
+    if (candidate.gridId) label += ` · ${candidate.gridId}`
+  } else if (candidates.length > 1) {
+    label = `组合方案 ${siteActivePlan.value.label}`
+  }
+  return { label, hasResult: true }
+})
+
 const siteSelectedCandidate = computed(() => {
   const list = siteZoneCandidates.value
   if (list.length === 0) return null
@@ -397,14 +501,13 @@ const siteSelectedCandidateImpact = computed(() => {
   })
 })
 
-// 新增选址「建后四维综合影响评估」：联合 L01 空间覆盖/公平性、S04+M/M/c/K 周边老站减压、24h 负荷/配电投资与 S06 路网 TTI/双碳估算
-const sitePostImpact = computed(() => {
+// 单站详情和单站方案共用同一套测算，分别传入正在查看的候选点、方案选中的候选点。
+function buildCandidatePostImpact(candidate) {
   const data = siteScenarioData.value
   const zone = siteActiveZone.value
-  const cand = siteSelectedCandidate.value
-  if (!data || !zone || !cand || cand.feasible === false) return null
+  if (!data || !zone || !candidate || candidate.feasible === false) return null
   return buildSitePostConstructionImpact({
-    candidate: cand,
+    candidate,
     stationConfig: siteStationConfig.value,
     zoneGridIds: zone.gridIds,
     gridBaselines: data.gridBaselines,
@@ -417,10 +520,20 @@ const sitePostImpact = computed(() => {
     timePeriod: timePeriod.value,
     travelLimitMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
   })
+}
+
+const sitePostImpact = computed(() => buildCandidatePostImpact(siteSelectedCandidate.value))
+
+const sitePlanSingleImpact = computed(() => {
+  if (!sitePlanStatus.value.hasResult || sitePlanCandidates.value.length !== 1) return null
+  const [candidate] = sitePlanCandidates.value
+  if (candidate.id === siteSelectedCandidate.value?.id) return sitePostImpact.value
+  return buildCandidatePostImpact(candidate)
 })
 
 // 底部看板专用：按当前激活建设方案（现状 / 仅建 P1 / 仅建 A / 组合）实时计算空间覆盖与公平性对比
 const siteActivePlanSpatialImpact = computed(() => {
+  if (!sitePlanStatus.value.hasResult) return null
   const data = siteScenarioData.value
   const zone = siteActiveZone.value
   const plan = siteActivePlan.value
@@ -438,17 +551,13 @@ const siteActivePlanSpatialImpact = computed(() => {
 
 // 方案库弹窗草稿：把当前地图情景、预算、已选候选点、覆盖率（0..1）与轻量快照打包透传给 SitePlansModal
 const siteCurrentPlanDraft = computed(() => {
+  if (!sitePlanStatus.value.hasResult) return null
   const rawPct = siteActivePlanSpatialImpact.value?.afterCoveragePct
   const coverageRate = Number.isFinite(rawPct)
     ? Math.max(0, Math.min(1, Number((rawPct / 100).toFixed(4))))
     : null
-  const selectedIds = Array.isArray(siteActivePlan.value?.selectedIds)
-    ? siteActivePlan.value.selectedIds
-    : []
-  const allCandidates = siteZoneCandidates.value || []
-  const snapshotCandidates = selectedIds
-    .map(id => allCandidates.find(c => c && c.id === id))
-    .filter(Boolean)
+  const selectedIds = siteActivePlan.value.selectedIds
+  const snapshotCandidates = sitePlanCandidates.value
     .map(cand => ({
       id: cand.id,
       name: cand.name || cand.shortName || cand.id,
@@ -474,11 +583,9 @@ const siteCurrentPlanDraft = computed(() => {
 
 // 底部看板专用：聚焦「建设所在六边形及周边可影响局域」（不按全区稀释），量化真实局部减压幅度与 8 方位主减压方向
 const siteLocalHexImpact = computed(() => {
-  const plan = siteActivePlan.value
+  if (!sitePlanStatus.value.hasResult) return null
   const spatial = siteActivePlanSpatialImpact.value
-  const allCandidates = siteZoneCandidates.value || []
-  const selectedIds = Array.isArray(plan?.selectedIds) ? plan.selectedIds : []
-  const planCandidates = allCandidates.filter(c => c && selectedIds.includes(c.id))
+  const planCandidates = sitePlanCandidates.value
   const currentCand = siteSelectedCandidate.value
   const anchorCandidate = planCandidates.find(c => c.id === currentCand?.id)
     || planCandidates[0]
@@ -493,7 +600,7 @@ const siteLocalHexImpact = computed(() => {
     spatialImpact: spatial,
     stations: serviceMapContext.value?.stations || [],
     stationConfig: siteStationConfig.value,
-    relief: sitePostImpact.value?.relief || null,
+    relief: sitePlanSingleImpact.value?.relief || null,
   })
 })
 
@@ -524,19 +631,69 @@ const siteMapPayload = computed(() => ({
   candidates: siteZoneCandidates.value,
   bestCandidateId: siteOptimalRanking.value.bestCandidateId || '',
   checklistByCandidateId: siteChecklistByCandidateId.value,
-  activePlan: siteActivePlan.value,
+  activePlan: sitePlanStatus.value.hasResult ? siteActivePlan.value : null,
   selectedCandidateId: siteSelectedCandidate.value?.id || '',
   selectedContourRegion: siteSelectedContourRegion.value,
   drawerOpen: siteShowRightDrawer.value,
-  relievedStations: sitePostImpact.value?.relief?.relievedStations || [],
-  relievedSourceCoords: siteSelectedCandidate.value?.coordinates || null,
+  relievedStations: sitePlanSingleImpact.value?.relief?.relievedStations || [],
+  relievedSourceCoords: sitePlanCandidates.value[0]?.coordinates || null,
   pickMode: sitePickMode.value,
   hasSavedRange: siteHasSavedRange.value,
   contourViewMode: siteContourViewMode.value,
   searchRadiusM: siteSearchRadiusM.value,
   pickingLoading: sitePickingLoading.value,
   pickError: sitePickError.value,
+  districtBuildable: siteDistrictBuildable.value,
+  districtBuildableLoading: siteDistrictBuildableLoading.value,
+  districtBuildableError: siteDistrictBuildableError.value,
+  showDistrictBuildable: siteMapMode.value === 'blank_spots',
 }))
+
+async function loadDistrictBuildableOverview() {
+  if (activeTab.value !== 'sites' || siteMapMode.value !== 'blank_spots') return
+  siteDistrictBuildableController?.abort()
+  const controller = new AbortController()
+  siteDistrictBuildableController = controller
+  siteDistrictBuildableLoading.value = true
+  siteDistrictBuildableError.value = ''
+
+  try {
+    const data = await fetchDistrictBuildableOverview({
+      scenarioKey: `${dayType.value}_${timePeriod.value}`,
+      stationClearanceM: siteStationClearanceM.value,
+      stationTier: siteStationConfig.value?.tier || 'standard',
+      excludeBuildings: true,
+      avoidCongestedRoads: false,
+      signal: controller.signal,
+    })
+    if (controller.signal.aborted) return
+    siteDistrictBuildable.value = data
+  } catch (error) {
+    if (controller.signal.aborted) return
+    siteDistrictBuildableError.value = error?.message || '全区可建空间加载失败'
+  } finally {
+    if (!controller.signal.aborted) {
+      siteDistrictBuildableLoading.value = false
+    }
+  }
+}
+
+watch(
+  [
+    activeTab,
+    siteMapMode,
+    dayType,
+    timePeriod,
+    () => siteStationConfig.value?.tier || 'standard',
+    siteStationClearanceM,
+  ],
+  ([tab, mode]) => {
+    if (tab === 'sites' && mode === 'blank_spots') {
+      void loadDistrictBuildableOverview()
+    }
+  },
+  { immediate: true },
+)
 
 async function refreshCustomCandidatesForScenario(scenarioKey) {
   if (siteCustomCandidates.value.length === 0) return
@@ -652,19 +809,11 @@ function handleGenerateSitePlan() {
 }
 
 function handleResetSitePlan() {
+  handleClearSiteBuffer()
   siteChecklistByCandidateId.value = {}
-  siteBufferZone.value = null
-  siteCustomCandidates.value = []
-  siteCustomTravelMinutesById.value = {}
-  siteSelectedContourRegion.value = null
-  sitePendingPickCoords.value = null
-  siteContourViewMode.value = 'vector'
   sitePickMode.value = false
-  sitePickError.value = ''
-  sitePickHint.value = ''
   siteActiveGapTierFilter.value = 'all'
   siteActiveBlankSpotGridId.value = ''
-  siteBufferFitKey.value = ''
   siteSearchRadiusM.value = 1000
   siteStationClearanceM.value = DEFAULT_SITE_STATION_CLEARANCE_M
   siteMaxLandPricePerM2.value = null
@@ -672,13 +821,15 @@ function handleResetSitePlan() {
   siteMaxStations.value = 2
   siteSelectedCandidateId.value = siteActiveZone.value?.candidateIds?.[0] || ''
   siteActivePlanKey.value = ''
-  siteDrawerOpen.value = false
 }
 
 // A1：从 PostgreSQL 方案库一键回显已保存方案到当前地图工作区
 async function handleApplySavedPlan(plan) {
   if (!plan) return
   sitePlansModalOpen.value = false
+  if (sitePickingLoading.value || (siteBufferZone.value && !siteCustomCandidates.value[0]?.feasible)) {
+    handleClearSiteBuffer()
+  }
 
   // 1. 解析并切换情景（如 weekday_night -> dayType='weekday', timePeriod='night'）
   const [nextDay, ...restPeriod] = String(plan.scenario || '').split('_')
@@ -691,7 +842,7 @@ async function handleApplySavedPlan(plan) {
     scenarioChanged = true
   }
   if (validPeriods.has(nextPeriod) && nextPeriod !== timePeriod.value) {
-    timePeriod.value = nextPeriod
+    changeTimePeriod(nextPeriod)
     scenarioChanged = true
   }
   if (scenarioChanged) {
@@ -811,6 +962,9 @@ async function handleApplySavedPlan(plan) {
 }
 
 function handleClearSiteBuffer() {
+  sitePickController?.abort()
+  sitePickController = null
+  sitePickOperation.value = ''
   siteBufferZone.value = null
   siteCustomCandidates.value = []
   siteCustomTravelMinutesById.value = {}
@@ -948,7 +1102,7 @@ async function handlePlaceSiteInBuffer({ lng, lat, region = null }) {
   sitePickController?.abort()
   const controller = new AbortController()
   sitePickController = controller
-  sitePickingLoading.value = true
+  sitePickOperation.value = 'place'
   sitePickError.value = ''
   sitePickHint.value = ''
 
@@ -965,6 +1119,7 @@ async function handlePlaceSiteInBuffer({ lng, lat, region = null }) {
       scenarioKey,
       signal: controller.signal,
     })
+    if (controller.signal.aborted) return
 
     const buf = siteBufferZone.value
     const code = 'P1'
@@ -1033,10 +1188,13 @@ async function handlePlaceSiteInBuffer({ lng, lat, region = null }) {
       siteActivePlanKey.value = `only_${candidateId}`
     }
   } catch (error) {
-    if (error?.name === 'AbortError') return
+    if (controller.signal.aborted || error?.name === 'AbortError') return
     sitePickError.value = error?.message || '自选空地落点评估失败，请重试'
   } finally {
-    sitePickingLoading.value = false
+    if (sitePickController === controller) {
+      sitePickController = null
+      sitePickOperation.value = ''
+    }
   }
 }
 
@@ -1062,7 +1220,7 @@ async function runAtlasBufferScan({ lng, lat, refit = true, preservePlacedPin = 
   sitePickController?.abort()
   const controller = new AbortController()
   sitePickController = controller
-  sitePickingLoading.value = true
+  sitePickOperation.value = 'scan'
   sitePickError.value = ''
   sitePickHint.value = ''
 
@@ -1079,6 +1237,7 @@ async function runAtlasBufferScan({ lng, lat, refit = true, preservePlacedPin = 
       scenarioKey,
       signal: controller.signal,
     })
+    if (controller.signal.aborted) return
 
     const nextBuffer = {
       id: `buffer_${Date.now()}`,
@@ -1136,10 +1295,13 @@ async function runAtlasBufferScan({ lng, lat, refit = true, preservePlacedPin = 
         : `半径 ${nextBuffer.searchRadiusM}m 内暂无满足条件的可建空地，请调整参数或点击其他区域`
     }
   } catch (error) {
-    if (error?.name === 'AbortError') return
+    if (controller.signal.aborted || error?.name === 'AbortError') return
     sitePickError.value = error?.message || '缓冲区可建性扫描失败，请重试'
   } finally {
-    sitePickingLoading.value = false
+    if (sitePickController === controller) {
+      sitePickController = null
+      sitePickOperation.value = ''
+    }
   }
 }
 
@@ -1180,8 +1342,10 @@ function handleChangeSiteContourViewMode(nextMode) {
 function handleSiteKeydown(event) {
   if (
     event.key === 'Escape'
+    && !event.defaultPrevented
     && activeTab.value === 'sites'
     && !site3dPreviewOpen.value
+    && !sitePlansModalOpen.value
     && !sitePendingPickCoords.value
     && siteHasSavedRange.value
   ) {
@@ -1225,6 +1389,8 @@ function handleSelectSiteCandidate(candidateId) {
   siteSelectedCandidateId.value = candidateId
   siteSelectedContourRegion.value = null
   siteDrawerOpen.value = true
+  const cand = siteZoneCandidates.value.find(c => c.id === candidateId)
+  if (cand) demandMapRef.value?.focusSiteCandidate?.(cand)
 }
 
 function handleFocusSiteCandidate(candidate) {
@@ -1259,6 +1425,7 @@ function handleUpdateSiteChecklist({ candidateId, dimensionKey, nextStatus }) {
 }
 
 function handleExportSitePlan() {
+  if (!sitePlanStatus.value.hasResult) return
   const payload = buildSiteExportPayload({
     scenarioMetadata: siteScenarioData.value?.metadata,
     zone: siteActiveZone.value,
@@ -1289,6 +1456,9 @@ watch(
     if (nextTab === 'sites') {
       void loadSiteSelectionData()
     } else {
+      if (nextTab === 'demand' && !siteScenarioData.value) {
+        void loadSiteSelectionData()
+      }
       sitePendingPickCoords.value = null
       site3dPreviewOpen.value = false
       siteContourViewMode.value = 'vector'
@@ -1402,6 +1572,7 @@ async function handleLogout() {
   } finally {
     loggingOut.value = false
     sitePlansModalOpen.value = false
+    demandGridOrigin.value = null
     authUser.value = null
     authNotice.value = '已安全退出登录'
     authState.value = 'unauthenticated'
@@ -1435,19 +1606,15 @@ function changeDayType(nextDayType) {
 // 更新时段筛选状态（响应子组件 change-time-period 事件）
 function changeTimePeriod(nextPeriod) {
   timePeriod.value = nextPeriod
-  if (hourToTimePeriod(serviceActiveHour.value) !== nextPeriod) {
-    serviceActiveHour.value = getTimePeriodHourRange(nextPeriod).defaultHour
+  if (hourToTimePeriod(analysisHour.value) !== nextPeriod) {
+    analysisHour.value = getTimePeriodHourRange(nextPeriod).defaultHour
   }
 }
 
-// 同步服务监控精确小时（响应左上角开闭时段方格点击或底部 24h 曲线游标）
-function changeServiceHour(nextHour) {
-  const safeHour = Math.max(0, Math.min(23, Math.floor(Number(nextHour) || 0)))
-  serviceActiveHour.value = safeHour
-  const nextPeriod = hourToTimePeriod(safeHour)
-  if (nextPeriod !== timePeriod.value) {
-    timePeriod.value = nextPeriod
-  }
+function changeAnalysisHour(nextHour) {
+  if (!Number.isFinite(nextHour)) return
+  analysisHour.value = Math.max(0, Math.min(23, Math.floor(nextHour)))
+  timePeriod.value = hourToTimePeriod(analysisHour.value)
 }
 
 // 清除服务监控地图当前选中的站点（切回全区情景汇总）
@@ -1465,7 +1632,7 @@ function handleClickOutsideStudyArea() {
     clearServiceStation()
     return
   }
-  selectedGrid.value = null
+  selectGrid(null)
 }
 
 // 点击「监控告警」中的站点项：在服务监控地图中选中高亮并飞至该站点，同时同步左上角「情景实况」
@@ -1536,7 +1703,7 @@ function handleTogglePoiCategory(categoryId) {
 
 function handleCloseDemandDrawer() {
   demand3DDrawerOpen.value = false
-  selectedGrid.value = null
+  selectGrid(null)
 }
 
 // 3D 模式设计与右侧抽屉联动：进入 3D 界面默认打开右侧 3D 设计侧边栏
@@ -1627,7 +1794,31 @@ function toggleSettings() {
 // 1. 触发来源：地图点击、搜索联想选中、Top 5 定位、取消按钮或改网格边长清理
 // 2. 执行效果：写入 selectedGrid 后，Vue 自动把新的 :selected-grid 同步给 DemandMapCard（高亮+弹窗）和 GridInfoPanel（四卡详情）
 function selectGrid(gridInfo) {
+  if (demandGridOrigin.value !== gridInfo) demandGridOrigin.value = null
   selectedGrid.value = gridInfo || null
+}
+
+function openDemandGridAnalysis(nextTab) {
+  const grid = selectedGrid.value
+  if (!Number.isFinite(grid?.centerLng) || !Number.isFinite(grid?.centerLat)) return
+  if (nextTab !== 'monitoring' && nextTab !== 'sites') return
+
+  demandGridOrigin.value = grid
+  selectTab(nextTab)
+  if (nextTab === 'monitoring') demandMapRef.value?.setVoronoiMode('voronoi')
+}
+
+function returnToDemandGrid() {
+  const grid = demandGridOrigin.value
+  if (!grid) return
+  selectTab('demand')
+  demandMapRef.value?.focusGrid(grid)
+}
+
+function scanAroundDemandGrid() {
+  const grid = demandGridOrigin.value
+  if (activeTab.value !== 'sites' || !grid) return
+  void runAtlasBufferScan({ lng: grid.centerLng, lat: grid.centerLat })
 }
 
 // 【步骤 B：接收空间计算结果】响应 DemandMapCard 的 panel-context-change 事件，把打包好的上下文存入 gridPanelContext 供左侧 GridInfoPanel 渲染
@@ -1640,9 +1831,11 @@ function handleFocusStation(station) {
   demandMapRef.value?.focusStation(station)
 }
 
-// 【步骤 C2：左下角 Top 5 点击 → 选中并飞行】调用 DemandMapCard 暴露的 focusGrid，选中该高需求网格并飞往其中心
-function handleFocusGrid(gridSummary) {
-  demandMapRef.value?.focusGrid(gridSummary)
+// 热点定位恢复网格显示，选中后打开格内信息页。
+async function handleFocusGrid(gridSummary) {
+  demandMapRef.value?.focusGrid(gridSummary, { showGrid: true })
+  await nextTick()
+  demandGridDrawerRef.value?.openGridDetails()
 }
 
 // 【步骤 C3：左侧错误「重试」→ 重拉 POI】调用 DemandMapCard 暴露的 retryPois 重新请求 /api/pois
@@ -1674,11 +1867,11 @@ function resetFilters() {
   dayType.value = DEFAULT_STATE.dayType
   // 恢复默认时段与服务监控聚焦小时
   timePeriod.value = DEFAULT_STATE.timePeriod
-  serviceActiveHour.value = getTimePeriodHourRange(DEFAULT_STATE.timePeriod).defaultHour
+  analysisHour.value = getTimePeriodHourRange(DEFAULT_STATE.timePeriod).defaultHour
   // 关闭设置按钮的激活态
   settingsOpen.value = false
   // 同步清空地图选中的网格高亮与测量标注
-  selectedGrid.value = null
+  selectGrid(null)
   activeMeasureTool.value = ''
   demandMapRef.value?.clearMeasurements?.()
 }
@@ -1700,6 +1893,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleSiteKeydown)
   authCheckController?.abort()
   authCheckController = null
+  greedySitingController?.abort()
+  greedySitingController = null
   // 清理服务监控刷新按钮可能尚未触发的定时器，避免组件卸载后悬空回调
   if (serviceRefreshTimer !== null) {
     window.clearTimeout(serviceRefreshTimer)
@@ -1712,6 +1907,10 @@ onBeforeUnmount(() => {
   if (sitePickController) {
     sitePickController.abort()
     sitePickController = null
+  }
+  if (siteDistrictBuildableController) {
+    siteDistrictBuildableController.abort()
+    siteDistrictBuildableController = null
   }
 })
 </script>
@@ -1746,6 +1945,7 @@ onBeforeUnmount(() => {
     :data-scope-note="SERVICE_DATA_SCOPE.note"
     :refreshing="serviceRefreshing"
     :site-is-district-all="siteActiveZoneId === DISTRICT_ALL_ZONE_ID"
+    :site-plan-ready="sitePlanStatus.hasResult"
     :is3d-mode="serviceMapContext.is3DMode"
     :dark-theme="isDarkTheme"
     :active-measure-tool="activeMeasureTool"
@@ -1779,21 +1979,26 @@ onBeforeUnmount(() => {
         :active-tab="activeTab"
         :day-type="dayType"
         :time-period="timePeriod"
-        :active-hour="serviceActiveHour"
+        :active-hour="analysisHour"
         :travel-time-minutes="DEFAULT_TRAVEL_TIME_MIN"
         :refresh-trigger="serviceRefreshCount"
         :selected-grid="selectedGrid"
+        :demand-grid-origin="demandGridOrigin"
         :site-selection-context="siteMapPayload"
         :dark-theme="isDarkTheme"
         :active-measure-tool="activeMeasureTool"
         :map3d-config="map3DConfig"
         @select-grid="selectGrid"
+        @return-to-demand-grid="returnToDemandGrid"
+        @clear-demand-grid-origin="demandGridOrigin = null"
+        @scan-around-demand-grid="scanAroundDemandGrid"
         @panel-context-change="handlePanelContextChange"
         @service-map-context="handleServiceMapContext"
         @select-site-candidate="handleSelectSiteCandidate"
         @place-site-in-buffer="handlePlaceSiteInBuffer"
         @select-contour-region="handleSelectContourRegion"
         @change-site-contour-view-mode="handleChangeSiteContourViewMode"
+        @change-site-map-mode="mode => { siteMapMode = mode }"
         @select-site-zone="handleSelectSiteZone"
         @pick-site-point="handlePickSitePoint"
         @scan-blank-spot="handleScanBlankSpot"
@@ -1809,7 +2014,7 @@ onBeforeUnmount(() => {
           :selected-station-id="serviceMapContext.selectedStation?.id || ''"
           :day-type="dayType"
           :time-period="timePeriod"
-          :active-hour="serviceActiveHour"
+          :active-hour="analysisHour"
           :loading="serviceMapContext.loading"
           :error="serviceMapContext.error"
           :station-road-annotations="serviceMapContext.stationRoadAnnotations"
@@ -1835,12 +2040,12 @@ onBeforeUnmount(() => {
           :stations="serviceMapContext.stations"
           :day-type="dayType"
           :time-period="timePeriod"
-          :active-hour="serviceActiveHour"
+          :active-hour="analysisHour"
           :service-map-mode="serviceMapContext.serviceMapMode"
           :voronoi-analysis="serviceMapContext.stationVoronoiAnalysis"
           :station-road-annotations="serviceMapContext.stationRoadAnnotations"
           @close="clearServiceStation"
-          @change-hour="changeServiceHour"
+          @change-hour="changeAnalysisHour"
           @open-full-24h="handleOpenFull24hStationView"
         />
 
@@ -1848,13 +2053,12 @@ onBeforeUnmount(() => {
           ref="serviceCurveRef"
           :day-type="dayType"
           :time-period="timePeriod"
-          :active-hour="serviceActiveHour"
+          :active-hour="analysisHour"
           :selected-station="serviceMapContext.selectedStation"
           :stations="serviceMapContext.stations"
           :station-road-annotations="serviceMapContext.stationRoadAnnotations"
           :has-right-drawer="Boolean(serviceMapContext.selectedStation)"
-          @change-hour="changeServiceHour"
-          @change-time-period="changeTimePeriod"
+          @change-hour="changeAnalysisHour"
           @change-day-type="changeDayType"
         />
       </template>
@@ -1862,12 +2066,12 @@ onBeforeUnmount(() => {
       <!-- 新增选址全屏悬浮层：可建空间筛选左岛 + 精简效益与踏勘右抽屉 + 底部空间覆盖与公平性看板 -->
       <template v-else-if="activeTab === 'sites'">
         <SiteLeftIsland
+          :plan-status="sitePlanStatus"
           :boundary-geojson="serviceMapContext.boundaryGeojson"
           :hex-grid-geojson="siteAnalysis?.hexGrid"
           :stations="serviceMapContext.stations"
           :buffer-candidate="siteBufferCandidate"
-          :has-placed-site="siteCustomCandidates.length > 0"
-          :placed-site-coords="siteCustomCandidates[0]?.coordinates || null"
+          :impact-source-coords="sitePlanCandidates[0]?.coordinates || null"
           :buffer-scanning="sitePickingLoading"
           :buffer-error="sitePickError"
           :buffer-hint="sitePickHint"
@@ -1877,8 +2081,8 @@ onBeforeUnmount(() => {
           :candidates="siteZoneCandidates"
           :selected-candidate-id="siteSelectedCandidate?.id || ''"
           :best-candidate-id="siteOptimalRanking.bestCandidateId || ''"
-          :post-impact="sitePostImpact"
-          :spatial-impact="sitePostImpact?.spatial || siteActivePlanSpatialImpact"
+          :post-impact="sitePlanSingleImpact"
+          :spatial-impact="siteActivePlanSpatialImpact"
           :loading="siteLoading"
           @scan-point="handlePickSitePoint"
           @clear-buffer="handleClearSiteBuffer"
@@ -1918,18 +2122,14 @@ onBeforeUnmount(() => {
         />
 
         <SiteBottomDock
-          zone-code="魏都全区"
-          :scenario-summary="siteScenarioSummary"
+          :plan-status="sitePlanStatus"
           :plans="siteComparisonPlans"
           :active-plan="siteActivePlan"
-          :spatial-impact="siteActivePlanSpatialImpact"
           :local-impact="siteLocalHexImpact"
           :boundary-geojson="serviceMapContext.boundaryGeojson"
           :hex-grid-geojson="siteAnalysis?.hexGrid"
           :stations="serviceMapContext.stations"
           :candidates="siteZoneCandidates"
-          :relieved-stations="sitePostImpact?.relief?.relievedStations || []"
-          :selected-candidate-id="siteSelectedCandidate?.id || ''"
           :max-stations="siteMaxStations"
           :has-right-drawer="siteShowRightDrawer"
           @select-plan="key => { siteActivePlanKey = key }"
@@ -1961,6 +2161,7 @@ onBeforeUnmount(() => {
 
         <SitePlansModal
           :open="sitePlansModalOpen"
+          :plan-status="sitePlanStatus"
           :current-draft="siteCurrentPlanDraft"
           @close="sitePlansModalOpen = false"
           @apply-plan="handleApplySavedPlan"
@@ -1972,9 +2173,10 @@ onBeforeUnmount(() => {
         <DemandLeftIsland
           :day-type="dayType"
           :time-period="timePeriod"
+          :active-hour="analysisHour"
           :selected-grid="selectedGrid"
           :panel-context="gridPanelContext"
-          @change-time-period="changeTimePeriod"
+          @change-hour="changeAnalysisHour"
           @focus-grid="handleFocusGrid"
           @select-search-suggestion="handleSelectSearchSuggestion"
           @open-full-24h="handleOpenFull24hGridView"
@@ -1992,6 +2194,7 @@ onBeforeUnmount(() => {
 
         <DemandGridDrawer
           v-if="showDemandRightDrawer"
+          ref="demandGridDrawerRef"
           :selected-grid="selectedGrid"
           :grid-detail="gridPanelContext.gridDetail || null"
           :demand-snapshot="gridPanelContext.demandSnapshot || null"
@@ -2003,6 +2206,7 @@ onBeforeUnmount(() => {
           :pitch3d="current3DPitch"
           @close="handleCloseDemandDrawer"
           @focus-station="handleFocusStation"
+          @open-grid-analysis="openDemandGridAnalysis"
           @update-3d-config="handleUpdate3DConfig"
           @update-3d-pitch="handleUpdate3DPitch"
           @apply-3d-preset="handleApply3DCameraPreset"
@@ -2013,10 +2217,11 @@ onBeforeUnmount(() => {
           ref="demandCurveRef"
           :day-type="dayType"
           :time-period="timePeriod"
+          :active-hour="analysisHour"
           :selected-grid="selectedGrid"
           :grid-detail="gridPanelContext.gridDetail || null"
           :has-right-drawer="showDemandRightDrawer"
-          @change-time-period="changeTimePeriod"
+          @change-hour="changeAnalysisHour"
           @change-day-type="changeDayType"
         />
       </template>

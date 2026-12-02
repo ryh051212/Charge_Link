@@ -13,23 +13,15 @@ import { useResizableCard } from '../../service/composables/useResizableCard.js'
 //    - Tab 2「数据变化」：四张聚焦当前六边形与影响圈的定量变化卡（所在格充电压力 / 局域供给扩容 / 影响圈平均车程 / 主减压方向与老站分流）。
 
 const props = defineProps({
-  zoneCode: {
-    type: String,
-    default: '魏都全区',
-  },
-  scenarioSummary: {
-    type: String,
-    default: '工作日上午',
+  planStatus: {
+    type: Object,
+    required: true,
   },
   plans: {
     type: Array,
     default: () => [],
   },
   activePlan: {
-    type: Object,
-    default: null,
-  },
-  spatialImpact: {
     type: Object,
     default: null,
   },
@@ -52,14 +44,6 @@ const props = defineProps({
   candidates: {
     type: Array,
     default: () => [],
-  },
-  relievedStations: {
-    type: Array,
-    default: () => [],
-  },
-  selectedCandidateId: {
-    type: String,
-    default: '',
   },
   maxStations: {
     type: Number,
@@ -467,15 +451,20 @@ function handleClickMapBlank(event) {
 </script>
 
 <template>
+  <section v-if="!props.planStatus.hasResult" class="floating-site-dock is-pending" aria-label="选址局域影响进度">
+    <div class="dock-pending" role="status">
+      <strong class="dock-plan-context">{{ props.planStatus.label }}</strong>
+      <span v-if="props.planStatus.message">{{ props.planStatus.message }}</span>
+    </div>
+  </section>
+
   <!-- 形态 A（默认）：48px 居中 Felt 雾化悬浮局部影响胶囊 -->
   <section
-    v-if="!expanded"
+    v-else-if="!expanded"
     class="floating-site-dock"
     aria-label="新增选址局域影响摘要悬浮条"
   >
-    <span class="dock-zone-pill">
-      {{ local ? `${local.anchorGridId} 影响圈` : props.zoneCode }}
-    </span>
+    <strong class="dock-plan-context" :title="props.planStatus.label">{{ props.planStatus.label }}</strong>
 
     <div class="dock-plan-pills" role="tablist" aria-label="快捷切换建设方案">
       <button
@@ -638,6 +627,11 @@ function handleClickMapBlank(event) {
         </button>
       </div>
     </header>
+
+    <div class="dock-context-line">
+      <strong class="dock-plan-context">{{ props.planStatus.label }}</strong>
+      <span v-if="local">{{ local.radiusKm }} km 影响圈</span>
+    </div>
 
     <!-- Tab 1：局域放大双联对比地图（左：本区需求/服务分布，右：减压热区与主减压方向向量） -->
     <div v-if="activeViewTab === 'maps'" class="dual-maps-grid">
@@ -1021,7 +1015,7 @@ function handleClickMapBlank(event) {
 
     <footer class="dock-foot">
       <span class="foot-plan">
-        聚焦 <strong>{{ local?.anchorGridId || '—' }}</strong>（{{ props.activePlan?.label || '现状' }}）
+        聚焦 <strong>{{ local?.anchorGridId || '—' }}</strong>
         <template v-if="localSummary && hasAddedStations">
           · 减压 <strong>-{{ localSummary.anchorReliefPct.toFixed(0) }}%</strong> · 主方向 {{ localSummary.primaryDirectionText }}
         </template>
@@ -1056,7 +1050,7 @@ function handleClickMapBlank(event) {
   gap: 9px;
 }
 
-.dock-zone-pill {
+.dock-plan-context {
   padding: 3px 8px;
   border-radius: 7px;
   background: rgba(37, 99, 235, 0.1);
@@ -1066,6 +1060,23 @@ function handleClickMapBlank(event) {
   white-space: nowrap;
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
+}
+
+.floating-site-dock.is-pending { min-width: 0; }
+
+.dock-pending,
+.dock-context-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-muted, #475569);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+:global(body.theme-dark) .dock-plan-context {
+  background: rgba(96, 165, 250, 0.13);
+  color: #bfdbfe;
 }
 
 .dock-plan-pills {
@@ -1169,7 +1180,7 @@ function handleClickMapBlank(event) {
 }
 
 .site-dock-card.is-data-tab {
-  height: 236px;
+  height: 260px;
 }
 
 .site-dock-card.has-right-drawer {
@@ -1643,6 +1654,8 @@ function handleClickMapBlank(event) {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .sp-card {
@@ -1879,7 +1892,7 @@ function handleClickMapBlank(event) {
   }
 
   .site-dock-card.is-data-tab {
-    height: 208px;
+    height: 232px;
   }
 }
 </style>

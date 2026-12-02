@@ -201,4 +201,16 @@ test('buildSiteBuffer3DGeoJSON 准确构建暖橙 3D 缓冲光幕与矢车菊蓝
   assert.equal(res.buildableZones.features.length, 1)
   assert.equal(res.buildableZones.features[0].properties.isSelected, true)
   assert.equal(res.buildableZones.features[0].properties.height, 4.2)
+
+  const districtRes = buildSiteBuffer3DGeoJSON({
+    districtBuildable: {
+      buildableGeometry: {
+        type: 'Polygon',
+        coordinates: [[[113.84, 34.03], [113.85, 34.03], [113.85, 34.04], [113.84, 34.04], [113.84, 34.03]]],
+      },
+    },
+  })
+  assert.equal(districtRes.bufferFill.features.length, 0)
+  assert.equal(districtRes.buildableZones.features.length, 1)
+  assert.equal(districtRes.buildableZones.features[0].properties.label, '全区可建区 1')
 })

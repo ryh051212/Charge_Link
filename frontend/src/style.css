@@ -704,10 +704,6 @@ textarea {
   color: #f4f4f5 !important;
 }
 
-:root[data-theme="dark"] .service-legend-bar .demand-heat-bar {
-  background: linear-gradient(90deg, #0d241c 0%, #0f4c3a 28%, #0d8560 56%, #10b981 80%, #10e8a0 100%) !important;
-}
-
 :root[data-theme="dark"] .switcher-drawer {
   background: #18181b !important;
   border-color: rgba(255, 255, 255, 0.12) !important;
@@ -870,12 +866,12 @@ textarea {
   color: #fb7185 !important;
 }
 
-:root[data-theme="dark"] .map-error-banner .banner-close-btn {
+:root[data-theme="dark"] :is(.map-error-banner, .location-error-notice) .banner-close-btn {
   background: rgba(244, 63, 94, 0.18) !important;
   color: #fecdd3 !important;
 }
 
-:root[data-theme="dark"] .map-error-banner .banner-close-btn:hover {
+:root[data-theme="dark"] :is(.map-error-banner, .location-error-notice) .banner-close-btn:hover {
   background: rgba(244, 63, 94, 0.34) !important;
   color: #ffffff !important;
 }

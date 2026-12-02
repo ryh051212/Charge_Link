@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useResizableCard } from '../composables/useResizableCard.js'
 import { buildServiceLiveStatusSnapshot } from '../models/serviceLiveStatus.js'
+import stationEntranceGuideImg from '../../../assets/station-entrance-guide.jpg'
 
 // 左上角「实时实况 / 情景实况」卡片（默认放大舒展版式，支持右下角手柄自由拖拽调节宽高、双击复位）：
 // 1. 顶部纯白细线标题栏：站名 · 实时实况 + 复合状态徽标（在服 · 高负荷 / 平稳 / 闭站）+ 单站关闭 ×；
@@ -291,7 +292,7 @@ function getGunSlotTitle(typeLabel, row, slot) {
               <div class="entry-modal-title-row">
                 <span class="entry-modal-dot" aria-hidden="true"></span>
                 <h3 class="entry-modal-title">{{ entryPreviewStationName }}</h3>
-                <span class="entry-modal-tag">入口位置导视（占位图）</span>
+                <span class="entry-modal-tag">充电站入口导视</span>
               </div>
               <p class="entry-modal-subtitle">
                 入口道路：{{ entryPreviewRoadLabel }} · 营业时间：{{ snapshot.openingHoursLabel }}
@@ -309,110 +310,15 @@ function getGunSlotTitle(typeLabel, row, slot) {
             </button>
           </header>
 
-          <!-- 入口清晰位置平面+街景导视占位图 -->
+          <!-- 充电站入口实景导视图 -->
           <div class="entry-image-stage">
-            <svg
-              class="entry-diagram-svg"
-              viewBox="0 0 600 320"
-              role="img"
-              :aria-label="`${entryPreviewStationName} 入口与进站动线示意图`"
-            >
-              <!-- 背景画布与场地网格 -->
-              <rect x="0" y="0" width="600" height="320" fill="#f1f5f9" />
-              <rect x="16" y="16" width="568" height="202" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2" />
-
-              <!-- 站内停车区地面纹理与分区 -->
-              <rect x="32" y="30" width="320" height="84" rx="6" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1.2" />
-              <text x="44" y="49" fill="#0f766e" font-size="11.5" font-weight="600">
-                快充 DC 车位区（{{ snapshot.dcRow.specLabel }}）
-              </text>
-
-              <!-- 6 个快充车位格 -->
-              <g transform="translate(44, 58)">
-                <g v-for="idx in 6" :key="`bay-dc-${idx}`" :transform="`translate(${(idx - 1) * 48}, 0)`">
-                  <rect x="0" y="0" width="40" height="44" rx="4" fill="#ffffff" stroke="#0d9488" stroke-width="1.2" />
-                  <rect x="12" y="4" width="16" height="6" rx="2" fill="#0f766e" />
-                  <text x="20" y="29" text-anchor="middle" fill="#0f766e" font-size="10" font-family="monospace" font-weight="600">
-                    DC{{ idx }}
-                  </text>
-                </g>
-              </g>
-
-              <!-- 慢充 AC 车位区 -->
-              <rect x="368" y="30" width="198" height="84" rx="6" fill="#fffbeb" stroke="#fde68a" stroke-width="1.2" />
-              <text x="380" y="49" fill="#b45309" font-size="11.5" font-weight="600">
-                慢充 AC 车位区（{{ snapshot.acRow.specLabel }}）
-              </text>
-              <g transform="translate(380, 58)">
-                <g v-for="idx in 4" :key="`bay-ac-${idx}`" :transform="`translate(${(idx - 1) * 44}, 0)`">
-                  <rect x="0" y="0" width="36" height="44" rx="4" fill="#ffffff" stroke="#d97706" stroke-width="1.2" />
-                  <rect x="10" y="4" width="16" height="6" rx="2" fill="#d97706" />
-                  <text x="18" y="29" text-anchor="middle" fill="#b45309" font-size="10" font-family="monospace" font-weight="600">
-                    AC{{ idx }}
-                  </text>
-                </g>
-              </g>
-
-              <!-- 站内行车通道 -->
-              <rect x="32" y="128" width="534" height="44" rx="6" fill="#f8fafc" stroke="#e2e8f0" stroke-dasharray="4 3" />
-              <text x="386" y="154" fill="#64748b" font-size="11" font-weight="500">
-                站内单向引导通道（限速 5 km/h）
-              </text>
-
-              <!-- 围墙与主出入口道闸缺口 -->
-              <line x1="16" y1="218" x2="196" y2="218" stroke="#475569" stroke-width="4" stroke-linecap="round" />
-              <line x1="392" y1="218" x2="584" y2="218" stroke="#475569" stroke-width="4" stroke-linecap="round" />
-
-              <!-- 底部市政主干道 -->
-              <rect x="0" y="238" width="600" height="68" fill="#334155" />
-              <line x1="16" y1="272" x2="584" y2="272" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="12 10" />
-              <text x="24" y="259" fill="#e2e8f0" font-size="11.5" font-weight="600">
-                {{ entryPreviewRoadLabel }}（主干道辅路 → 右转进站）
-              </text>
-              <text x="24" y="292" fill="#94a3b8" font-size="11">
-                来车方向 ──► 距路口约 45m
-              </text>
-
-              <!-- 进站引导轨迹线（避开所有文字，从下方车道右转穿过入口道闸进入充电区） -->
-              <path
-                d="M 196 287 L 264 287 Q 294 287 294 252 L 294 150 L 188 150"
-                fill="none"
-                stroke="#0d9488"
-                stroke-width="3"
-                stroke-dasharray="6 4"
-                stroke-linecap="round"
-              />
-              <polygon points="182,150 192,144 192,156" fill="#0d9488" />
-
-              <!-- 醒目「主入口位置」高亮标注框与道闸门柱 -->
-              <rect x="200" y="198" width="188" height="38" rx="8" fill="#fff7ed" stroke="#ea580c" stroke-width="1.8" />
-              <circle cx="216" cy="217" r="4.5" fill="#ea580c" />
-              <text x="228" y="213" fill="#9a3412" font-size="11.5" font-weight="600">
-                充电站主入口
-              </text>
-              <text x="228" y="228" fill="#c2410c" font-size="10">
-                24h 自动道闸 · 限高 2.4m
-              </text>
-
-              <!-- 入口上方悬浮定位气泡 -->
-              <g transform="translate(230, 164)">
-                <rect x="0" y="0" width="128" height="24" rx="12" fill="#ea580c" />
-                <text x="64" y="16" text-anchor="middle" fill="#ffffff" font-size="11" font-weight="600">
-                  ▼ 车辆清晰入口位置
-                </text>
-              </g>
-
-              <!-- 右上角指北针 -->
-              <g transform="translate(546, 182)">
-                <circle cx="14" cy="14" r="13" fill="#ffffff" stroke="#cbd5e1" />
-                <text x="14" y="18" text-anchor="middle" fill="#0f172a" font-size="10" font-weight="600">
-                  N↑
-                </text>
-              </g>
-            </svg>
-
-            <span class="entry-placeholder-watermark">
-              占位示意图 · 后续可替换为站点街景实拍图
+            <img
+              class="entry-photo-img"
+              :src="stationEntranceGuideImg"
+              :alt="`${entryPreviewStationName} 充电站入口实景导视`"
+            />
+            <span class="entry-photo-badge">
+              实景入口导视 · {{ entryPreviewRoadLabel }}
             </span>
           </div>
 
@@ -949,24 +855,26 @@ function getGunSlotTitle(typeLabel, row, slot) {
   background: #f8fafc;
 }
 
-.entry-diagram-svg {
+.entry-photo-img {
   display: block;
   width: 100%;
-  height: auto;
+  max-height: 360px;
+  object-fit: cover;
   border-radius: 8px;
   border: 1px solid rgba(15, 23, 42, 0.1);
 }
 
-.entry-placeholder-watermark {
+.entry-photo-badge {
   position: absolute;
   right: 26px;
   bottom: 20px;
-  padding: 3px 8px;
-  border-radius: 4px;
-  background: rgba(15, 23, 42, 0.72);
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.76);
+  backdrop-filter: blur(6px);
   color: #f8fafc;
-  font-size: 10.5px;
-  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
   pointer-events: none;
 }
 

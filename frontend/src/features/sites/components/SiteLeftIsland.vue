@@ -9,12 +9,12 @@ import { NATIONAL_SITE_MANDATORY_RULES } from '../models/siteSelection.js'
 //    空间筛选与站型精细参数统一收敛至右侧抽屉 Tab 2「可建与参数」，点击负荷卡规格胶囊或顶部「参数」可一键直达。
 
 const props = defineProps({
+  planStatus: { type: Object, required: true },
   boundaryGeojson: { type: Object, default: null },
   hexGridGeojson: { type: Object, default: null },
   stations: { type: Array, default: () => [] },
   bufferCandidate: { type: Object, default: null },
-  hasPlacedSite: { type: Boolean, default: false },
-  placedSiteCoords: { type: Array, default: null },
+  impactSourceCoords: { type: Array, default: null },
   bufferScanning: { type: Boolean, default: false },
   bufferError: { type: String, default: '' },
   bufferHint: { type: String, default: '' },
@@ -118,7 +118,7 @@ const inlineSummary = computed(() => {
       },
       {
         value: `${((props.bufferCandidate?.buildableAreaKm2 || 0) * 100).toFixed(1)}万㎡`,
-        label: '可建净面积',
+        label: '圈内初筛面积',
         tone: 'is-blue',
       },
       {
@@ -133,7 +133,7 @@ const inlineSummary = computed(() => {
   const highDemandCount = all.filter(c => filteredCandidateIdSet.value.has(c.id) && c.isHighDemandLowSupply).length
   const highValueCount = all.filter(c => filteredCandidateIdSet.value.has(c.id) && c.isHighValueLandPrice).length
   return [
-    { value: `${matchedCount}`, label: matchedCount < all.length ? `/${all.length} 可建` : '处可建', tone: 'is-blue' },
+    { value: `${matchedCount}`, label: matchedCount < all.length ? `/${all.length} 初筛通过` : '初筛候选', tone: 'is-blue' },
     { value: `${highDemandCount}`, label: '高需提示', tone: 'is-indigo' },
     { value: `${highValueCount}`, label: '高性价比', tone: 'is-emerald' },
   ]
@@ -328,7 +328,7 @@ const miniDemandHexes = computed(() => {
 
 // 微缩图上的老站分流微连线（颜色与主图 3 级影响强度完全一致）
 const miniReliefRays = computed(() => {
-  const originCoords = props.placedSiteCoords
+  const originCoords = props.impactSourceCoords
   const relieved = props.postImpact?.relief?.relievedStations || []
   if (!Array.isArray(originCoords) || originCoords.length < 2 || relieved.length === 0) return []
   const { project } = miniProjection.value
@@ -353,14 +353,13 @@ const miniReliefRays = computed(() => {
 
 const miniDemandSummaryText = computed(() => {
   const s = props.spatialImpact
-  if (!s || !hasDemandDelta.value) {
-    return '橙红=高需求压力 · 点击地图生成缓冲'
-  }
+  if (!s) return hasActiveBuffer.value ? '圈选范围 · 初筛预览' : ''
+  if (!hasDemandDelta.value) return '现状需求压力'
   if (demandCompareMode.value === 'before') {
-    return `建前现状：盲区 ${s.baselineBlindCount} 格 · 均程 ${s.beforeAvgMinutes ?? '—'} 分`
+    return `建前现状 · 盲区 ${s.baselineBlindCount} 格 · 均程 ${s.beforeAvgMinutes ?? '—'} 分`
   }
   const blindPart = s.newlyCoveredGridCount > 0 ? ` · 补盲 ${s.newlyCoveredGridCount} 格` : ''
-  return `建后改善：惠及 ${s.improvedGridCount} 格${blindPart}`
+  return `建后改善 · 惠及 ${s.improvedGridCount} 格${blindPart}`
 })
 
 const contextStationDots = computed(() => {
@@ -606,8 +605,12 @@ function scanFirstRecommendedSpace() {
       </header>
 
       <div class="island-body">
-        <!-- 单行极简指标条 -->
-        <div class="editorial-stat-strip" aria-label="可建空间概览">
+        <div class="island-plan-context" role="status">
+          <span>{{ props.planStatus.hasResult ? '当前方案' : '选址进度' }}</span>
+          <strong>{{ props.planStatus.label }}</strong>
+        </div>
+
+        <div v-if="!props.bufferScanning" class="editorial-stat-strip" aria-label="候选空间初筛概览">
           <div v-for="(item, idx) in inlineSummary" :key="idx" class="es-item">
             <strong class="es-val" :class="item.tone">{{ item.value }}</strong>
             <span class="es-lab">{{ item.label }}</span>
@@ -655,7 +658,9 @@ function scanFirstRecommendedSpace() {
         </div>
 
         <p v-if="props.bufferError" class="inline-error">{{ props.bufferError }}</p>
-        <p v-else-if="props.bufferHint" class="inline-hint">{{ props.bufferHint }}</p>
+        <p v-else-if="props.bufferHint || props.planStatus.message" class="inline-hint">
+          {{ props.bufferHint || props.planStatus.message }}
+        </p>
 
         <!-- 缩小版魏都区交互式需求变化与可建空间导览地图 -->
         <div class="minimap-stage" aria-label="魏都区需求变化与可建空间微缩地图">
@@ -877,29 +882,14 @@ function scanFirstRecommendedSpace() {
         </div>
 
         <div class="minimap-legend" aria-hidden="true">
-          <span><i class="ml-dot is-hot"></i>高压需求</span>
-          <span><i class="ml-dot is-cool"></i>需求改善</span>
-          <span><i class="ml-dot is-blind-clear"></i>盲区清零</span>
+          <span v-if="props.spatialImpact"><i class="ml-dot is-hot"></i>高压需求</span>
+          <span v-if="hasDemandDelta"><i class="ml-dot is-cool"></i>需求改善</span>
+          <span v-if="hasDemandDelta"><i class="ml-dot is-blind-clear"></i>盲区清零</span>
           <span><i class="ml-dot is-best"></i>候选点</span>
         </div>
 
-        <!-- 缓冲区已生成但尚未在蓝色空地落点时，显示轻引导；落点或选中候选后展示优化版 24h 负荷与配电图 -->
         <section
-          v-if="hasActiveBuffer && !props.hasPlacedSite"
-          class="await-place-card"
-          aria-label="等待在蓝色可建空地选择落点"
-        >
-          <div class="ap-head">
-            <span class="ap-dot" aria-hidden="true"></span>
-            <strong>请在蓝色可建空地内点击选点</strong>
-          </div>
-          <p class="ap-sub">
-            已在地图生成 {{ rawBufferRegions.length }} 处扣除建筑、水体与居住区后的可建空地；点击任意蓝色区域即可自由放置新站并查看 24h 负荷与周边载体。
-          </p>
-        </section>
-
-        <section
-          v-else-if="loadEcon && stationSpec"
+          v-if="loadEcon && stationSpec"
           class="load-econ-panel"
           aria-label="新站 24 小时预测负荷与配电投资"
         >
@@ -1025,7 +1015,7 @@ function scanFirstRecommendedSpace() {
             <div class="le-invest-head">
               <span>静态投资 <strong>{{ loadEcon.totalInvestWan }} 万</strong></span>
               <span class="le-payback">
-                回本 {{ loadEcon.paybackYears != null ? `${loadEcon.paybackYears} 年` : '—' }}
+                情景估算回本 {{ loadEcon.paybackYears != null ? `${loadEcon.paybackYears} 年` : '—' }}
               </span>
             </div>
             <div class="le-invest-bar" aria-hidden="true">
@@ -1422,39 +1412,22 @@ function scanFirstRecommendedSpace() {
 .ml-dot.is-blind-clear { background: #10b981; }
 .ml-dot.is-best { background: #2563eb; }
 
-.await-place-card {
-  margin-top: 2px;
-  padding: 12px 13px;
-  border-radius: 12px;
-  border: 1px dashed rgba(37, 99, 235, 0.34);
-  background: rgba(239, 246, 255, 0.56);
+.island-plan-context {
   display: flex;
-  flex-direction: column;
-  gap: 5px;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: rgba(37, 99, 235, 0.09);
+  font-size: 11px;
+  color: #1d4ed8;
 }
 
-.ap-head {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 11.6px;
-  color: #1e3a8a;
-}
+.island-plan-context strong { font-size: 12px; }
 
-.ap-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: #2563eb;
-  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.18);
-  flex-shrink: 0;
-}
-
-.ap-sub {
-  margin: 0;
-  font-size: 10.5px;
-  line-height: 1.5;
-  color: #475569;
+:global(body.theme-dark) .island-plan-context {
+  background: rgba(96, 165, 250, 0.13);
+  color: #bfdbfe;
 }
 
 /* 优化版「24h 负荷与配电/投资」图表区（宽裕留白与发丝线，绝不拥挤） */

@@ -65,13 +65,12 @@ def _ensure_worker() -> subprocess.Popen[str]:
     return _proc
 
 
-def evaluate_site_point(params: dict[str, Any]) -> dict[str, Any]:
-    """向常驻选址评估工作进程发送一条请求并返回计算结果。"""
+def _call_worker(payload_obj: dict[str, Any]) -> dict[str, Any]:
     global _req_seq
     with _lock:
         _req_seq += 1
         req_id = _req_seq
-        payload = json.dumps({"id": req_id, "params": params}, ensure_ascii=False)
+        payload = json.dumps({"id": req_id, **payload_obj}, ensure_ascii=False)
 
         for attempt in range(2):
             proc = _ensure_worker()
@@ -94,3 +93,13 @@ def evaluate_site_point(params: dict[str, Any]) -> dict[str, Any]:
             return resp["result"]
 
     raise SiteEvaluationError("选点评估服务不可用")
+
+
+def evaluate_site_point(params: dict[str, Any]) -> dict[str, Any]:
+    """向常驻选址评估工作进程发送单点评估请求并返回计算结果。"""
+    return _call_worker({"params": params})
+
+
+def evaluate_district_buildable(params: dict[str, Any]) -> dict[str, Any]:
+    """向常驻选址评估工作进程发送全区可建空间轮廓请求并返回 GeoJSON 汇总。"""
+    return _call_worker({"action": "district_buildable", "params": params})

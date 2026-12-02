@@ -526,6 +526,7 @@ export function buildLiveChargingStations3D({
 export function buildSiteBuffer3DGeoJSON({
   bufferZone = null,
   selectedContourRegionId = '',
+  districtBuildable = null,
 } = {}) {
   const bufferFillFeatures = []
   const bufferWallFeatures = []
@@ -580,8 +581,9 @@ export function buildSiteBuffer3DGeoJSON({
     addedFromRegions += 1
   }
 
-  if (addedFromRegions === 0 && bufferZone?.buildableGeometry) {
-    const raw = bufferZone.buildableGeometry
+  const fallbackGeom = bufferZone?.buildableGeometry || districtBuildable?.buildableGeometry || null
+  if (addedFromRegions === 0 && fallbackGeom) {
+    const raw = fallbackGeom
     const rawFeatures = raw.type === 'FeatureCollection'
       ? (raw.features || [])
       : (raw.type === 'Feature' ? [raw] : [{ type: 'Feature', properties: {}, geometry: raw }])
@@ -592,7 +594,7 @@ export function buildSiteBuffer3DGeoJSON({
         type: 'Feature',
         properties: {
           regionId: `buildable_${i + 1}`,
-          label: `待建设区 ${i + 1}`,
+          label: bufferZone?.buildableGeometry ? `待建设区 ${i + 1}` : `全区可建区 ${i + 1}`,
           isSelected: false,
           base: 0,
           height: 2.2,

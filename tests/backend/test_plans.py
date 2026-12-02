@@ -13,8 +13,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend import main as main_module
-from backend.auth import require_auth
 from backend.db import DatabaseUnavailableError, load_db_config
+from backend.main import require_auth
 from backend.plans import update_plan
 
 client = TestClient(main_module.app)

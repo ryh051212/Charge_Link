@@ -16,7 +16,7 @@ import {
   SERVICE_VORONOI_MODES,
 } from '../models/serviceRoadNetwork.js'
 import { SERVICE_MAP_MODES, SERVICE_STATION_STATUS } from '../models/serviceMap.js'
-import { DEFAULT_TRAVEL_TIME_MIN } from '../models/serviceNav.js'
+import { DEFAULT_TRAVEL_TIME_MIN, formatServiceAreaCoverage } from '../models/serviceNav.js'
 import { AMAP_BASEMAP_OPTIONS } from '../../map/config/basemaps.js'
 
 // Atlas × Felt 风格「服务监控」左侧悬浮岛（316px，全通透雾化玻璃画布）：
@@ -613,19 +613,19 @@ function openFilteredSites(filterKey) {
       </div>
     </header>
 
-    <!-- Tab 1: 全区总览（无套娃 Felt 流体结构：实时态势条 + 210° 半圆供给仪表 + 极简色条告警 + 路网态势） -->
+    <!-- 全区总览按当前情景显示估算负荷、供给与告警 -->
     <div v-if="activeTab === 'overview'" class="overview-flow">
       <!-- 顶部单行发丝线态势摘要条 -->
-      <div class="telemetry-strip" aria-label="全区运行关键指标">
+      <div class="telemetry-strip" aria-label="全区情景关键指标">
         <div class="telemetry-cell">
-          <span class="telemetry-label">全区负荷</span>
+          <span class="telemetry-label">全区估算负荷</span>
           <strong class="telemetry-val" :class="`is-${districtLoadTone}`">
             {{ districtSnapshot.currentLoadPct != null ? `${districtSnapshot.currentLoadPct.toFixed(1)}%` : '—' }}
           </strong>
         </div>
         <span class="telemetry-sep" aria-hidden="true"></span>
         <div class="telemetry-cell">
-          <span class="telemetry-label">路网均速</span>
+          <span class="telemetry-label">情景路网均速</span>
           <strong class="telemetry-val">
             {{ roadSummary.loaded && roadSummary.avgSpeedKmh != null ? roadSummary.avgSpeedKmh : '—' }}
             <small v-if="roadSummary.loaded && roadSummary.avgSpeedKmh != null">km/h</small>
@@ -665,7 +665,7 @@ function openFilteredSites(filterKey) {
             class="gauge-svg"
             viewBox="0 0 232 128"
             role="img"
-            :aria-label="`全区 ${overview.total} 座充电站供给分布，当前在服 ${overview.inServiceCount} 座`"
+            :aria-label="`全区 ${overview.total} 座充电站供给分布，情景在服 ${overview.inServiceCount} 座`"
           >
             <!-- 外圈精密刻度虚线弧 -->
             <path
@@ -714,7 +714,7 @@ function openFilteredSites(filterKey) {
               <span class="gauge-sub">占全区 {{ hoveredGaugeSegment.sharePct }}%</span>
             </template>
             <template v-else>
-              <span class="gauge-kicker">当前在服占比</span>
+              <span class="gauge-kicker">情景在服占比</span>
               <strong class="gauge-num">
                 {{ overview.inServiceSharePct != null ? overview.inServiceSharePct.toFixed(1) : '—' }}<small v-if="overview.inServiceSharePct != null">%</small>
               </strong>
@@ -941,14 +941,14 @@ function openFilteredSites(filterKey) {
     <!-- Tab 2: 站点清单（精简态势条 + 雾面检索/筛选 + 高信息密度极简行列表） -->
     <div v-else-if="activeTab === 'sites'" class="sites-panel">
       <!-- 紧凑内联态势摘要，避免与全区总览重复套卡，把空间留给站点清单 -->
-      <div class="sites-summary-bar" aria-label="站点清单实时概览">
+      <div class="sites-summary-bar" aria-label="站点清单情景概览">
         <span class="summary-chip">
           <span class="summary-label">在服</span>
           <strong class="summary-num is-accent">{{ overview.inServiceCount }}</strong>
         </span>
         <span class="summary-dot" aria-hidden="true"></span>
         <span class="summary-chip">
-          <span class="summary-label">负荷</span>
+          <span class="summary-label">估算负荷</span>
           <strong class="summary-num" :class="`is-${districtLoadTone}`">
             {{ districtSnapshot.currentLoadPct != null ? `${districtSnapshot.currentLoadPct.toFixed(1)}%` : '—' }}
           </strong>
@@ -1051,8 +1051,9 @@ function openFilteredSites(filterKey) {
               <span class="site-status-dot" :class="`is-${item.loadTone}`" aria-hidden="true"></span>
               <strong class="site-name" :title="item.fullName">{{ item.shortName }}</strong>
             </span>
-            <span class="site-metric" :class="`is-${item.loadTone}`">
-              {{ item.loadPct != null ? `${item.loadPct.toFixed(0)}%` : '闭站' }}
+            <span class="site-metric" :class="`is-${item.loadTone}`" :title="item.isOpen ? '站点估算负荷' : '情景闭站'">
+              <template v-if="!item.isOpen">闭站</template>
+              <template v-else>{{ item.loadPct != null ? `${item.loadPct.toFixed(0)}%` : '—' }}</template>
             </span>
           </div>
 
@@ -1103,7 +1104,7 @@ function openFilteredSites(filterKey) {
       <section class="island-section">
         <div class="section-head">
           <h3 class="section-title">主分析图层</h3>
-          <span class="section-meta">10 分钟车程基线</span>
+          <span class="section-meta">{{ DEFAULT_TRAVEL_TIME_MIN }} 分钟 · 仅计车程</span>
         </div>
 
         <div class="mode-grid" role="tablist" aria-label="服务地图主视图">
@@ -1123,7 +1124,7 @@ function openFilteredSites(filterKey) {
 
         <div v-if="props.serviceMapMode === 'partition'" class="layer-inline-box">
           <div class="inline-row">
-            <span class="inline-label">泰森分区模式</span>
+            <span class="inline-label">显示范围</span>
             <div class="mini-seg">
               <button
                 v-for="item in SERVICE_VORONOI_MODES"
@@ -1131,15 +1132,19 @@ function openFilteredSites(filterKey) {
                 type="button"
                 class="mini-seg-btn"
                 :class="{ 'is-active': props.voronoiMode === item.key }"
+                :aria-pressed="props.voronoiMode === item.key"
+                :title="item.note"
                 @click="emit('change-voronoi-mode', item.key)"
               >
                 {{ item.label }}
               </button>
             </div>
           </div>
-          <p v-if="props.voronoiMeta" class="inline-note">
-            覆盖 {{ props.voronoiMeta.availableStationCount }} 座可用站 · 纯车程覆盖 {{ props.voronoiMeta.coveredAreaPct }}%
+          <p v-if="!props.voronoiMeta" class="inline-note">当前情景服务区暂未就绪。</p>
+          <p v-else-if="props.voronoiMode === 'voronoi'" class="inline-note">
+            {{ formatServiceAreaCoverage(props.voronoiMeta.coveredAreaPct) }} · {{ props.voronoiMeta.availableStationCount }} 座可用站
           </p>
+          <p v-else class="inline-note">点击地图上的充电站查看本站服务区。</p>
         </div>
 
         <div v-else-if="roadSummary.loaded" class="layer-inline-box">

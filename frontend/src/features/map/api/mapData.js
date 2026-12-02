@@ -227,6 +227,42 @@ export async function evaluateSiteSelectionPoint({
   return data
 }
 
+// 获取全魏都区满足当前约束条件的可建设空间光滑轮廓 GeoJSON（供「可建空间」模式直接展示全图可建区域）
+export async function fetchDistrictBuildableOverview({
+  scenarioKey = 'weekday_morning',
+  stationClearanceM = null,
+  roadCorridorM = null,
+  stationTier = 'medium',
+  excludeBuildings = true,
+  avoidCongestedRoads = false,
+  signal,
+} = {}) {
+  const params = new URLSearchParams({
+    scenario: String(scenarioKey || 'weekday_morning'),
+    stationTier: String(stationTier || 'medium'),
+    excludeBuildings: excludeBuildings === false ? '0' : '1',
+    avoidCongestedRoads: avoidCongestedRoads === true ? '1' : '0',
+  })
+  if (stationClearanceM != null) params.set('stationClearanceM', String(stationClearanceM))
+  if (roadCorridorM != null) params.set('roadCorridorM', String(roadCorridorM))
+
+  const response = await fetch(`/api/site-selection/buildable-overview?${params.toString()}`, {
+    method: 'GET',
+    signal,
+    headers: {
+      Accept: 'application/json',
+    },
+  })
+  if (!response.ok) {
+    throw new Error(`全区可建空间获取失败（HTTP ${response.status}）`)
+  }
+  const data = await response.json()
+  if (!data || typeof data.buildableAreaKm2 !== 'number') {
+    throw new Error('全区可建空间响应格式无效')
+  }
+  return data
+}
+
 // 获取选址坐标周边 1km（可调半径）魏都区实测 3D 建筑、分层地标、路网与水系局部场景（WGS84）
 export async function fetchLocalCity3DScene({
   lng,

@@ -134,6 +134,13 @@ function rgbToHex(r, g, b) {
   return `#${toHex(r)}${toHex(g)}${toHex(b)}`
 }
 
+// 图例取同一套需求色阶和数值节点，避免地图切换主题后两者颜色不一致。
+export function getDemandHeatLegendGradient({ darkTheme = false } = {}) {
+  const stops = darkTheme ? DARK_DEMAND_HEAT_STOPS : DEMAND_HEAT_STOPS
+  const colors = stops.map(({ value, rgb }) => `${rgbToHex(...rgb)} ${value}%`)
+  return `linear-gradient(90deg, ${colors.join(', ')})`
+}
+
 // 根据单格相对需求指数（0~100 或 null）计算六边形填充色与透明度；严格区分 null 缺失与 0 已知零值
 export function getHexDemandFillStyle(demandIndex, { darkTheme = false } = {}) {
   const stops = darkTheme ? DARK_DEMAND_HEAT_STOPS : DEMAND_HEAT_STOPS
