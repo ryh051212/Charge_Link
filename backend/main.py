@@ -23,6 +23,7 @@
 3D 城市场景与实时选址评估接口暂时保留在 frontend/vite.config.js 中间件，后续按专题推进。
 启动方式（仓库根目录）：npm run dev:backend，打开 http://127.0.0.1:8000/docs 可在线调试。
 """
+import os
 from typing import Any
 
 from fastapi import Depends, FastAPI, Query, Request
@@ -35,24 +36,28 @@ from backend.auth import (
     AuthConfigError,
     AuthUnauthorizedError,
     COOKIE_NAME,
-    clear_session_cookie,
-    read_session,
-    require_auth,
-    revoke_session,
-    set_session_cookie,
+    COOKIE_PATH,
+    SESSION_SECONDS,
+    read_session_by_token,
+    revoke_session_by_token,
     verify_and_create_session,
 )
 from backend.coverage import GridCoverageInput, calculate_demand_coverage
 from backend.city3d_clip import clip_local_city3d_scene
-from backend.db import DatabaseUnavailableError, get_db_connection
+from backend.db import DatabaseUnavailableError, get_db_connection, probe_database_health
 from backend.paths import (
     ASSET_FILES,
     CITY3D_LAYER_KEYS,
     PROJECT_ROOT,
+    asset_root,
     resolve_asset_file,
     resolve_scenario_asset_key,
 )
-from backend.site_eval import SiteEvaluationError, evaluate_site_point
+from backend.site_eval import (
+    SiteEvaluationError,
+    evaluate_district_buildable,
+    evaluate_site_point,
+)
 from backend.plans import create_plan, delete_plan, get_plan, list_plans, update_plan
 from backend.siting import (
     SitingCandidateInput,
@@ -130,14 +135,73 @@ def serve_controlled_asset(asset_key: str, media_type: str) -> Response:
 # =====================================================================
 
 @app.get("/api/health")
-def read_health() -> dict[str, str]:
-    """返回服务存活状态；不读取任何外部文件，用来单独判断后端进程是否在线。"""
-    return {"status": "ok", "service": "chargelink-backend"}
+def read_health() -> dict[str, Any]:
+    """只读返回服务存活、静态资产目录、前端构建包与 PostgreSQL/PostGIS 就绪状态。"""
+    asset_ready = asset_root().is_dir()
+    dist_ready = (FRONTEND_DIST_DIR / "index.html").is_file()
+    db_status = probe_database_health()
+    overall_status = "ok" if (asset_ready and db_status.get("connected")) else "degraded"
+    return {
+        "status": overall_status,
+        "service": "chargelink-backend",
+        "asset_root_ready": asset_ready,
+        "dist_ready": dist_ready,
+        "database": db_status,
+    }
 
 
 # =====================================================================
-# 二（B）、身份登录、会话检查与退出登录（B10：Cookie Session 门禁）
+# 二（B）、身份登录、会话检查与退出登录（接口层 Cookie 适配 + B10 门禁）
 # =====================================================================
+
+def _is_secure_cookie(request: Request) -> bool:
+    """本机 HTTP 开发时允许明文 Cookie，HTTPS 线上部署自动启用 Secure 属性。"""
+    env_flag = os.environ.get("AUTH_COOKIE_SECURE", "").strip().lower()
+    if env_flag in ("1", "true"):
+        return True
+    if env_flag in ("0", "false"):
+        return False
+    return request.url.scheme == "https"
+
+
+def set_session_cookie(request: Request, response: Response, token: str) -> None:
+    """向浏览器下发 HttpOnly + SameSite=Lax 会话 Cookie。"""
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=token,
+        max_age=SESSION_SECONDS,
+        path=COOKIE_PATH,
+        httponly=True,
+        samesite="lax",
+        secure=_is_secure_cookie(request),
+    )
+
+
+def clear_session_cookie(request: Request, response: Response) -> None:
+    """通知浏览器删除会话 Cookie。"""
+    response.delete_cookie(
+        key=COOKIE_NAME,
+        path=COOKIE_PATH,
+        httponly=True,
+        samesite="lax",
+        secure=_is_secure_cookie(request),
+    )
+
+
+def read_session_from_request(request: Request) -> dict | None:
+    """接口层辅助函数：从 HTTP Cookie 提取 token，交由业务层校验会话。"""
+    token = request.cookies.get(COOKIE_NAME, "")
+    return read_session_by_token(token)
+
+
+def require_auth(request: Request, response: Response) -> dict:
+    """FastAPI 依赖注入门禁：未登录或会话失效时拦截返回 401，已登录返回用户信息。"""
+    response.headers["Cache-Control"] = "no-store"
+    session = read_session_from_request(request)
+    if session is None:
+        raise AuthUnauthorizedError("身份认证信息未提供或已失效，请先登录")
+    return session
+
 
 class LoginRequest(BaseModel):
     """POST /api/login 请求体：校验用户名与密码非空。"""
@@ -179,7 +243,7 @@ def login(payload: LoginRequest, request: Request, response: Response) -> AuthSt
 def check_auth(request: Request, response: Response) -> Response | AuthStatusResponse:
     """前端路由守卫专用接口：检查当前 Cookie 是否有效；未登录返回 HTTP 401 并顺手清理过期 Cookie。"""
     response.headers["Cache-Control"] = "no-store"
-    session_data = read_session(request)
+    session_data = read_session_from_request(request)
     if session_data is None:
         resp = JSONResponse(
             status_code=401,
@@ -203,7 +267,7 @@ def check_auth(request: Request, response: Response) -> Response | AuthStatusRes
 def logout(request: Request, response: Response) -> dict[str, bool]:
     """退出登录：删除服务端会话记录并通知浏览器清空 Cookie。"""
     response.headers["Cache-Control"] = "no-store"
-    revoke_session(request)
+    revoke_session_by_token(request.cookies.get(COOKIE_NAME, ""))
     clear_session_cookie(request, response)
     return {"logged_out": True}
 
@@ -752,6 +816,34 @@ def evaluate_site_selection_point(
 
     try:
         result = evaluate_site_point(eval_params)
+        return JSONResponse(status_code=200, content=result)
+    except SiteEvaluationError as exc:
+        return JSONResponse(status_code=400, content={"error": str(exc)})
+
+
+@app.get("/api/site-selection/buildable-overview")
+def get_site_selection_buildable_overview(
+    scenario: str = Query(default="weekday_morning", description="情景键"),
+    stationClearanceM: float | None = Query(default=None, description="既有站避让半径（米）"),
+    roadCorridorM: float | None = Query(default=None, description="道路走廊半径（米）"),
+    stationTier: str = Query(default="medium", description="站型等级"),
+    excludeBuildings: bool = Query(default=True, description="是否扣除建筑与水体"),
+    avoidCongestedRoads: bool = Query(default=False, description="是否避开拥堵路段"),
+) -> JSONResponse:
+    """返回全魏都区满足当前空间约束的可建设区域光滑轮廓 GeoJSON。"""
+    eval_params: dict[str, Any] = {
+        "scenario": scenario,
+        "stationTier": stationTier,
+        "excludeBuildings": excludeBuildings,
+        "avoidCongestedRoads": avoidCongestedRoads,
+    }
+    if stationClearanceM is not None:
+        eval_params["stationClearanceM"] = stationClearanceM
+    if roadCorridorM is not None:
+        eval_params["roadCorridorM"] = roadCorridorM
+
+    try:
+        result = evaluate_district_buildable(eval_params)
         return JSONResponse(status_code=200, content=result)
     except SiteEvaluationError as exc:
         return JSONResponse(status_code=400, content={"error": str(exc)})

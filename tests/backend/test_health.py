@@ -1,34 +1,67 @@
-"""B1 健康检查接口测试。
-
-使用 FastAPI 自带的 TestClient 在进程内模拟 HTTP 请求，无需提前启动 uvicorn 端口，
-单次运行只需零点几秒。
-"""
+"""B1 / B16 健康检查接口测试（含数据库与环境就绪探活）。"""
 from fastapi.testclient import TestClient
 
-from backend.main import app
+from backend import main as main_module
 
-# 创建内存测试客户端，直接对接 FastAPI 应用实例
-client = TestClient(app)
+client = TestClient(main_module.app)
 
 
-def test_health_returns_ok_json():
-    """验证正常 GET 请求返回 200、JSON 响应头与约定字段。"""
+def test_health_returns_ok_when_db_and_assets_ready(tmp_path, monkeypatch):
+    """环境与数据库均就绪时，返回 status='ok' 与完整数据库统计。"""
+    monkeypatch.setenv("CHARGELINK_ASSET_ROOT", str(tmp_path))
+    monkeypatch.setattr(
+        main_module,
+        "probe_database_health",
+        lambda: {
+            "connected": True,
+            "postgis_ready": True,
+            "postgis_version": "3.5",
+            "stations_count": 247,
+            "plans_count": 3,
+        },
+    )
+
     response = client.get("/api/health")
-
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("application/json")
-    assert response.json() == {"status": "ok", "service": "chargelink-backend"}
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["service"] == "chargelink-backend"
+    assert body["asset_root_ready"] is True
+    assert body["database"]["stations_count"] == 247
+
+
+def test_health_returns_degraded_when_database_unavailable(tmp_path, monkeypatch):
+    """数据库未启动或未配置密码时，优雅返回 status='degraded' 与具体原因，不崩 500。"""
+    monkeypatch.setenv("CHARGELINK_ASSET_ROOT", str(tmp_path))
+    monkeypatch.setattr(
+        main_module,
+        "probe_database_health",
+        lambda: {
+            "connected": False,
+            "postgis_ready": False,
+            "postgis_version": None,
+            "stations_count": 0,
+            "plans_count": 0,
+            "error": "未配置 DB_PASSWORD",
+        },
+    )
+
+    response = client.get("/api/health")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "degraded"
+    assert body["database"]["connected"] is False
+    assert "DB_PASSWORD" in body["database"]["error"]
 
 
 def test_health_rejects_post():
     """验证未注册的 HTTP 方法（POST）会被 FastAPI 自动拦截返回 405，不静默放行。"""
     response = client.post("/api/health")
-
     assert response.status_code == 405
 
 
 def test_unknown_api_returns_404():
     """验证访问不存在的路由时返回标准 404。"""
     response = client.get("/api/not-exist")
-
     assert response.status_code == 404

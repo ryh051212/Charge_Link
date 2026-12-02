@@ -145,3 +145,60 @@ def get_db_connection():
                 conn.close()
             except Exception:
                 pass
+
+
+def probe_database_health() -> dict[str, object]:
+    """只读探测 PostgreSQL / PostGIS 连通性与核心业务表行数，绝不建表或改写数据。"""
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1;")
+                cur.execute("SELECT to_regclass('public.charging_stations'), to_regclass('public.siting_plans');")
+                stations_reg, plans_reg = cur.fetchone()
+
+                postgis_ready = False
+                postgis_version = None
+                try:
+                    cur.execute("SELECT PostGIS_Version();")
+                    row = cur.fetchone()
+                    if row and row[0]:
+                        postgis_ready = True
+                        postgis_version = str(row[0])
+                except psycopg2.Error:
+                    conn.rollback()
+
+                stations_count = 0
+                if stations_reg is not None:
+                    cur.execute("SELECT COUNT(*) FROM charging_stations;")
+                    stations_count = int(cur.fetchone()[0])
+
+                plans_count = 0
+                if plans_reg is not None:
+                    cur.execute("SELECT COUNT(*) FROM siting_plans;")
+                    plans_count = int(cur.fetchone()[0])
+
+        return {
+            "connected": True,
+            "postgis_ready": postgis_ready,
+            "postgis_version": postgis_version,
+            "stations_count": stations_count,
+            "plans_count": plans_count,
+        }
+    except DatabaseUnavailableError as exc:
+        return {
+            "connected": False,
+            "postgis_ready": False,
+            "postgis_version": None,
+            "stations_count": 0,
+            "plans_count": 0,
+            "error": str(exc),
+        }
+    except psycopg2.Error as exc:
+        return {
+            "connected": False,
+            "postgis_ready": False,
+            "postgis_version": None,
+            "stations_count": 0,
+            "plans_count": 0,
+            "error": f"数据库探活查询失败：{exc}",
+        }
