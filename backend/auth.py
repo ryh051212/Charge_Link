@@ -20,6 +20,8 @@ import time
 from dotenv import load_dotenv
 from fastapi import Request, Response
 
+from backend.db import DatabaseUnavailableError, get_db_connection
+
 # 优先读取 backend/.env.local 中的本机账号密码配置（不覆盖系统已显式设置的环境变量）
 _BACKEND_DIR = Path(__file__).resolve().parent
 load_dotenv(_BACKEND_DIR / ".env.local", override=False)
@@ -28,6 +30,17 @@ COOKIE_NAME = "chargelink_session"
 COOKIE_PATH = "/api"
 SESSION_SECONDS = 8 * 60 * 60  # 登录有效期默认 8 小时
 PASSWORD_ITERATIONS = 120_000
+
+CREATE_SESSIONS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS user_sessions (
+    token_hash VARCHAR(64) PRIMARY KEY,
+    username VARCHAR(100) NOT NULL,
+    expires_epoch DOUBLE PRECISION NOT NULL,
+    expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_user_sessions_expires
+    ON user_sessions (expires_epoch);
+"""
 
 # 服务端内存会话账本：token_hash -> {"username": str, "expires": float}
 _sessions: dict[str, dict] = {}
@@ -114,6 +127,89 @@ def clear_session_cookie(request: Request, response: Response) -> None:
     )
 
 
+def _should_use_db_sessions() -> bool:
+    """运行 pytest 时默认隔离在内存，真实服务运行且数据库可用时持久化到 PostgreSQL。"""
+    if os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("AUTH_USE_DB_IN_TEST") != "1":
+        return False
+    return True
+
+
+def _persist_session_db(token_hash: str, session_data: dict, now: float) -> bool:
+    """尝试写入 PostgreSQL user_sessions 表；数据库不可用时返回 False 降级内存。"""
+    if not _should_use_db_sessions():
+        return False
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(CREATE_SESSIONS_TABLE_SQL)
+                cur.execute("DELETE FROM user_sessions WHERE expires_epoch <= %s;", (now,))
+                cur.execute(
+                    """
+                    INSERT INTO user_sessions (token_hash, username, expires_epoch, expires_at)
+                    VALUES (%s, %s, %s, %s)
+                    ON CONFLICT (token_hash) DO UPDATE SET
+                        username = EXCLUDED.username,
+                        expires_epoch = EXCLUDED.expires_epoch,
+                        expires_at = EXCLUDED.expires_at;
+                    """,
+                    (
+                        token_hash,
+                        session_data["username"],
+                        session_data["expires"],
+                        session_data["expires_at"],
+                    ),
+                )
+        return True
+    except DatabaseUnavailableError:
+        return False
+
+
+def _read_session_db(token_hash: str, now: float) -> tuple[bool, dict | None]:
+    """尝试从 PostgreSQL 读取有效会话；返回 (是否成功走库, 会话字典或 None)。"""
+    if not _should_use_db_sessions():
+        return False, None
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(CREATE_SESSIONS_TABLE_SQL)
+                cur.execute(
+                    """
+                    SELECT username, expires_epoch, expires_at
+                    FROM user_sessions
+                    WHERE token_hash = %s;
+                    """,
+                    (token_hash,),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    return True, None
+                username, expires_epoch, expires_at = row
+                if float(expires_epoch) <= now:
+                    cur.execute("DELETE FROM user_sessions WHERE token_hash = %s;", (token_hash,))
+                    return True, None
+                return True, {
+                    "username": username,
+                    "expires": float(expires_epoch),
+                    "expires_at": expires_at,
+                }
+    except DatabaseUnavailableError:
+        return False, None
+
+
+def _revoke_session_db(token_hash: str) -> bool:
+    """尝试从 PostgreSQL 删除会话；数据库不可用时返回 False。"""
+    if not _should_use_db_sessions():
+        return False
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(CREATE_SESSIONS_TABLE_SQL)
+                cur.execute("DELETE FROM user_sessions WHERE token_hash = %s;", (token_hash,))
+        return True
+    except DatabaseUnavailableError:
+        return False
+
+
 def verify_and_create_session(username: str, password: str) -> tuple[str, dict]:
     """核对账号密码并签发新的服务端会话，返回 (原始 token, 会话信息字典)。"""
     expected_user, salt, expected_digest = _load_configured_credentials()
@@ -134,10 +230,12 @@ def verify_and_create_session(username: str, password: str) -> tuple[str, dict]:
         "expires": expires_at,
         "expires_at": datetime.fromtimestamp(expires_at, timezone.utc).isoformat(),
     }
+    token_hash = _hash_token(token)
 
-    with _lock:
-        _cleanup_expired_locked(now)
-        _sessions[_hash_token(token)] = session_data
+    if not _persist_session_db(token_hash, session_data, now):
+        with _lock:
+            _cleanup_expired_locked(now)
+            _sessions[token_hash] = session_data
 
     return token, session_data
 
@@ -149,9 +247,14 @@ def read_session(request: Request) -> dict | None:
         return None
 
     now = time.time()
+    token_hash = _hash_token(token)
+    used_db, db_session = _read_session_db(token_hash, now)
+    if used_db:
+        return db_session
+
     with _lock:
         _cleanup_expired_locked(now)
-        return _sessions.get(_hash_token(token))
+        return _sessions.get(token_hash)
 
 
 def revoke_session(request: Request) -> None:
@@ -159,8 +262,10 @@ def revoke_session(request: Request) -> None:
     token = request.cookies.get(COOKIE_NAME, "")
     if not token:
         return
+    token_hash = _hash_token(token)
+    _revoke_session_db(token_hash)
     with _lock:
-        _sessions.pop(_hash_token(token), None)
+        _sessions.pop(token_hash, None)
 
 
 def require_auth(request: Request, response: Response) -> dict:

@@ -79,7 +79,7 @@
 | 前端工程与顶部导航栏 | `package.json`、`frontend/package.json`、`frontend/vite.config.js`、`frontend/index.html`、`frontend/src/main.js`、`frontend/src/App.vue`、`frontend/src/style.css`、`frontend/src/shared/layout/TopNavBar.vue`、`frontend/src/features/service/models/serviceNav.js` | 已升级为 **Felt × Atlas 风格一体化悬浮磨砂顶部导航栏（`top: 5px; left/right: 14px; height: 48px; border-radius: 14px`）+ 底部横向地图控制条与统一动态比例尺**：左区集成 `Charge⚡Link` 字标与三模块切换；中区左置直接平铺的「工作日 / 周末」与 4 节点拖拉时间滑轨，右置纯图标 `[✎ ⌄]`（`Pin / Line / Polygon / Circle` 空间测量菜单）；右区集成 3D/复位、浅色中性灰 ⇄ Atlas 炭灰暗黑一键配色切换、需求页纯图标旋转刷新重置按钮（`↻`）与仿 Google 圆形登录头像（点击弹出账号信息卡，将当前用户名、会话有效时间与「退出账号」收拢其中），全按钮配备悬停功能说明浮标 |
 | 应用登录与会话（B10） | `backend/auth.py`、`frontend/src/features/auth/api/authApi.js`、[`LoginView.vue`](frontend/src/features/auth/components/LoginView.vue)、`frontend/src/App.vue`、`frontend/src/shared/layout/TopNavBar.vue`、`tests/backend/test_auth.py`、`tests/frontend/auth-api.test.mjs` | 已接入 Cookie Session + `#/login` 路由守卫：`POST /api/login`（PBKDF2 校验 + 签发 `HttpOnly` Cookie）、`GET /api/check-auth`（校验会话）、`POST /api/logout`（撤销会话并清 Cookie）；未登录访问主页面跳转 `#/login` 且不挂载地图，`POST/PATCH/DELETE /api/plans` 受 `Depends(require_auth)` 保护（未登录返 `401`，未配密码返 `503`） |
 | 地图、图层与地点详情 | `frontend/src/features/map/config/amapLoader.js`、`frontend/src/features/map/config/basemaps.js`、`frontend/src/features/map/models/hexGrid.js`、`frontend/src/features/map/models/poiLayers.js`、`frontend/src/features/map/models/gridDemand.js`、`frontend/src/features/map/models/city3dStations.js`、`frontend/src/features/map/models/city3dPlacement.js`、`frontend/src/features/map/api/mapData.js`、`frontend/src/features/map/composables/useMapLocation.js`、`frontend/src/features/map/components/Weidu3DCityCanvas.vue`、`frontend/src/features/map/components/DemandLeftIsland.vue`、`frontend/src/features/map/components/DemandGridDrawer.vue`、`frontend/src/features/map/components/OwnerScalePieChart.vue`、`frontend/src/features/map/components/DistrictDemandRadarCard.vue`、`frontend/src/features/map/components/HourlyDemandCurveCard.vue`、`frontend/src/features/map/components/MapBasemapSwitcher.vue`、`frontend/src/features/map/components/DemandMapCard.vue` | 已升级为 **Atlas × Felt 雾化悬浮岛架构 + 高德地图 JS API 2.0（2D）⇄ 全画布浅灰 3D 魏都城市空间沙盘（MapLibre GL v6.19）无缝双引擎**：2D 模式为 100% 全屏高德底图 + 魏都区石墨灰行政边界 + `500–800 m` 可调六边形网格 + `247` 处充电站点与 `1,993` 条五类 POI；点击右缘 **`3D`** 按钮即承接当前精确坐标与缩放平滑仰起切入 `Weidu3DCityCanvas.vue`（全城 `37,071` 栋实测建筑与 `14` 处分层地标统一优化为浅灰建筑白模色阶、白底双层路网与原生离线中文路名、水系与绿地），；站点使用去重数据，远景显示轮廓和时段状态，近景逐车位排布并支持点击查询。室内站按所属建筑打开悬停剖视。同时在 3D 模型上立体呈现**新增选址暖橙 3D 缓冲光幕与矢车菊蓝 3D 待建设台地**（支持在 3D 内直接点击蓝区落点建站或点击站点联动详情抽屉），点击 **`2D`** 即回平并同步坐标无缝切回高德平面地图 |
-| 服务监控（模块二） | `frontend/src/features/service/models/serviceNav.js`、`frontend/src/features/service/models/serviceHourlyCurve.js`、`frontend/src/features/service/models/serviceMap.js`、`frontend/src/features/service/models/serviceLiveStatus.js`、`frontend/src/features/service/models/serviceMonitoringSummary.js`、`frontend/src/features/service/models/serviceRoadNetwork.js`、`frontend/src/features/service/composables/useResizableCard.js`、`frontend/src/features/service/components/ServiceLeftIsland.vue`、`frontend/src/features/service/components/ServiceStationDrawer.vue`、`frontend/src/features/service/components/ServiceHourlyCurveCard.vue`（与需求分析共享 `frontend/src/features/map/components/DemandMapCard.vue`） | 已完成 **Atlas × Felt 雾化悬浮岛架构**重构、**S06 多源融合路网速度及服务能力标注**与 **S07 纯道路耗时（不计排队）单站/全区 10 分钟泰森分区**接入：保留双模式顶栏（`09:00 · 上午`、分时路网情景、刷新与「情景数据」标签；固定 `10 分钟` 车程基线），主工作区为 **100% 全屏高德地图画布** + 顶部居中 Atlas 快捷模式胶囊（`单站泰森 / 全区泰森 / 道路耗时`）+ 右下角 Atlas 可折叠雾化 `图例` 浮卡；左侧悬浮岛 `ServiceLeftIsland.vue`（`316px` Felt 雾化玻璃单容器，支持一键收起与右边缘拖宽，**「全区总览 / 图层视图」随内容自适应高度、「站点清单」定高顺畅滚动**）按「`全区总览`（默认激活：顶部发丝线 3 指标态势条 + 210° 敞口圆头分段供给仪表弧与 2×2 无框明细 + 无框发丝线三段式告警列表［左柔色图标徽标 / 中对象名与状态副标 / 右对齐核心读数］ + 6px 胶囊分段条与 3 列发丝线比例/路段量级 S06 路网态势）/ `站点清单`（顶部紧凑单行态势条 + 雾面检索与四态分段筛选 + 带微负荷进度条的轻盈站点清单）/ `图层视图`（泰森模式、路网瓶颈、站点显隐、底图与 3D 建筑）」三分段组织；右侧按需滑出单站详情抽屉 `ServiceStationDrawer.vue`（`336px`，支持左边缘拖宽，零重复集中展示预估排队 Hero、2×2 符号化基础参数与入口导视、交直流双列精准枪位可用率卡、紫罗兰单站泰森 / 8 色粉彩全区泰森服务区指标与 2×2 涵盖地标芯片）；底部双形态 `ServiceHourlyCurveCard.vue` 默认收起为 `52px` 居中悬浮时间轴播放条（24h 微柱滑轨 + `3px` 路网 TTI 拥堵色带），展开后为居中原地舒展的无白框轻雾层，顶栏采用精简双区防重叠布局（左侧 `24h 监控` + 可截断站名微标 + `单站/全区`；右侧 `负荷/排队/电价` + `周末/工作日对比` + 纯图标播放/收起）并提供真正联动的**「单站 vs 全区」双曲线对照（含闭站灰带）、`负荷率 / 排队时长 / 分时电价` 三态切换、`工作日 vs 周末` 紫色对比虚线及可一键跳转的「错峰 / 高峰」决策标签**；需求与服务能力差异的综合缺口分析留至模块三「新增选址」统一承接 |
+| 服务监控（模块二） | `frontend/src/features/service/models/serviceNav.js`、`frontend/src/features/service/models/serviceHourlyCurve.js`、`frontend/src/features/service/models/serviceMap.js`、`frontend/src/features/service/models/serviceLiveStatus.js`、`frontend/src/features/service/models/serviceMonitoringSummary.js`、`frontend/src/features/service/models/serviceRoadNetwork.js`、`frontend/src/features/service/composables/useResizableCard.js`、`frontend/src/features/service/components/ServiceLeftIsland.vue`、`frontend/src/features/service/components/ServiceStationDrawer.vue`、`frontend/src/features/service/components/ServiceHourlyCurveCard.vue`（与需求分析共享 `frontend/src/features/map/components/DemandMapCard.vue`） | 已完成 **Atlas × Felt 雾化悬浮岛架构**重构、**S06 多源融合路网速度及服务能力标注**与 **S07 纯道路耗时（不计排队）单站/全区 10 分钟泰森分区**接入：保留双模式顶栏（`上午 06:00–12:00`、分时路网情景、刷新与「情景估算」标签；固定 `10 分钟` 车程基线），主工作区为 **100% 全屏高德地图画布** + 顶部居中 Atlas 快捷模式胶囊（`单站服务区 / 全区服务分区 / 道路耗时`）+ 右下角 Atlas 可折叠雾化 `图例` 浮卡；左侧悬浮岛 `ServiceLeftIsland.vue`（`316px` Felt 雾化玻璃单容器，支持一键收起与右边缘拖宽，**「全区总览 / 图层视图」随内容自适应高度、「站点清单」定高顺畅滚动**）按「`全区总览`（默认激活：顶部发丝线 3 指标态势条 + 210° 敞口圆头分段供给仪表弧与 2×2 无框明细 + 无框发丝线三段式告警列表［左柔色图标徽标 / 中对象名与状态副标 / 右对齐核心读数］ + 6px 胶囊分段条与 3 列发丝线比例/路段量级 S06 路网态势）/ `站点清单`（顶部紧凑单行态势条 + 雾面检索与四态分段筛选 + 带微负荷进度条的轻盈站点清单）/ `图层视图`（服务区范围、路网瓶颈、站点显隐、底图与 3D 建筑）」三分段组织；右侧按需滑出单站详情抽屉 `ServiceStationDrawer.vue`（`336px`，支持左边缘拖宽，零重复集中展示预估排队 Hero、2×2 符号化基础参数与入口导视、交直流估算枪位占用、本站分区面积与可达面积指标、2×2 涵盖地标芯片）；底部双形态 `ServiceHourlyCurveCard.vue` 默认收起为 `52px` 居中悬浮时间轴播放条（24h 微柱滑轨 + `3px` 路网 TTI 拥堵色带），展开后为居中原地舒展的无白框轻雾层，顶栏采用精简双区防重叠布局（左侧 `24h 情景` + 可截断站名微标 + `单站/全区`；右侧 `负荷/排队/电价` + `周末/工作日对比` + 纯图标播放/收起）并提供真正联动的**「单站 vs 全区」双曲线对照（含闭站灰带）、`负荷率 / 排队时长 / 分时电价` 三态切换、`工作日 vs 周末` 紫色对比虚线及可一键跳转的「错峰 / 高峰」决策标签**；需求与服务能力差异的综合缺口分析留至模块三「新增选址」统一承接 |
 | 新增选址（模块三） | `scripts/lib/source-paths.mjs`、`scripts/data/build-site-selection-scenarios.mjs`、`scripts/lib/site-selection-router.mjs`、`scripts/lib/city3d-local-clip.mjs`、`frontend/src/features/sites/api/plansApi.js`、`frontend/src/features/sites/models/siteSelection.js`、`frontend/src/features/sites/models/sitePostImpact.js`、`frontend/src/features/sites/models/site3dPreview.js`、`frontend/src/features/sites/components/SiteLeftIsland.vue`、`frontend/src/features/sites/components/SiteCandidateDrawer.vue`、`frontend/src/features/sites/components/SiteBottomDock.vue`、`frontend/src/features/sites/components/SiteStationConfigModal.vue`、`frontend/src/features/sites/components/SiteLocal3DModal.vue`、`frontend/src/features/sites/components/SitePlansModal.vue`（共享 `frontend/src/features/map/components/DemandMapCard.vue`） | 已升级为 **左岛导览与 24h 负荷测算 + 右抽屉「地区情况 / 可建与参数」双页 + 底栏局域六边形减压对比 + 局部 1km 3D 实景踏勘沙盘 + 顶栏「方案库」PostgreSQL 持久化弹窗** 的一体化选址闭环：后端 `site-selection-router.mjs` 联合 S05 建筑（`1,194` 栋）、水体（`55` 处）与 OSM 真实用地/安全红线 `weidu-siting-context.geojson`（`91` 处居住区、`11` 处铁路/军事/墓园禁建区、加油站 `50m` 安全退距）及 `224` 处高德居住小区核心，对中大型站自动避让居住区内部（微型站允许社区边缘补盲）；同时 `city3d-local-clip.mjs` 接入归档资产 `08_魏都区3D城市建模`（`37,071` 栋实测建筑、`14` 处分层地标、`2,253` 条道路、`86` 条水系、`408` 块绿地），通过 `/api/city3d/local-scene` 提供 1km 半径毫秒级裁切；顶栏新增「方案库」按钮弹出 `SitePlansModal.vue`（经 `plansApi.js` 与 Vite 代理直连 FastAPI `/api/plans`），支持一键保存当前地图方案到 PostgreSQL、按情景筛选、关键词模糊搜索、分页翻页、行内 `PATCH` 改备注与 `DELETE` 删除，并针对 `502`/`503`/`422` 给出清晰中文反馈；前端在右抽屉头部与底部看板收起/展开态均提供 `3D 踏勘` 入口，点击弹出 `SiteLocal3DModal.vue`（独立离线 MapLibre GL JS WebGL 引擎，零外部瓦片依赖），在 1km 真实 3D 建筑群中按当前 `stationConfig` 参数化渲染拟建充电站多层 3D 体块（硬化地坪 / 桩岛 / 逐个充电桩柱 / 钢立柱 / 光伏雨棚 / 箱变）并叠加所在六边形与主减压方向虚线，支持实时切换站型规模（`微型便民 / 标准中型 / 大型超充`）、旋转站棚朝向（`-90°..90°`）、切换 3 套建筑设色（`功能分区 / 建筑高度 / 规划白模`）与 3 套踏勘视角（`近景站棚 / 街区环览 / 总平俯视`），以及点击任意 3D 建筑/地标查看实名与高度；底部 `SiteBottomDock.vue` 聚焦建设所在六边形及 2km 影响圈，提供「`局域方向图`（左图切换 `需求分布 / 服务分布`，右图展示建后减压梯度与 8 方位主减压方向向量，点击联动主地图飞行放大至 `16.2` 级近景）/ `数据变化`」双 Tab 看板，全浮层零重叠 |
 | 供需、时段、布局与道路规划 | `scripts/lib/road-speed-model.mjs`、`scripts/data/build-road-speed-scenarios.mjs`、`scripts/lib/voronoi-grid.mjs`、`scripts/data/build-service-voronoi-10min.mjs`、`scripts/data/build-site-selection-scenarios.mjs`、`scripts/lib/site-selection-router.mjs`（参考：`frontend/src/features/planning/`、`backend/core/`、`backend/api/`） | 已基于 `02_研究区基础数据/roads/`（2,987 条 OSM 道路、16,804 节点、28,705 有向边）融合 CJJ37-2012/道交法实施条例、许昌绿波带与商圈老城堵点资料及高德 1,993 POI/225 交通政府设施（GCJ-02→WGS84 纠偏），完成 8 情景路网速度、182 网格 10 分钟有向 OD 覆盖与 247 站服务能力标注生成（`S06_20261124`），在 `60 m` 精细采样场（`25,022` 点）上生成零锯齿 8 情景路网泰森多边形与光滑等时圈（`S07_20261124`），并基于同一纯道路有向图构建 8 情景新增选址 L01 数据（`L01_20261124`）及实时 1km 圈选 Marching Squares 可建轮廓与参考地价估算服务 |
 | 充电设施目录与双碳扩展 | 参考：`frontend/src/features/stations/`、`frontend/src/features/carbon/`、`backend/catalog/` | 后续扩展，保留旧版参考 |
@@ -139,6 +139,82 @@ README 是项目当前说明的统一入口。改了已有功能，要直接更�
 ```
 
 L01 的 500 米网格和页面展示网格都用同一份 WGS84 研究区边界。选址权重沿用现有分时需求指数。桌面 Chrome 使用真实业务数据接口和模拟登录状态，在工作日上午、10 分钟车程、最多新增 2 站的条件下，把需求图从 500 米（182 格）调到 800 米（79 格）。选址两次都使用 182 个分析格，完整候选排序一致，选中顺序均为中心片区 B → 北部片区 A，逐轮增益均为 14.8 → 0.7 个需求指数点。相关回归在 `tests/frontend/site-selection-data.test.mjs`。
+
+### 需求首屏读图与热点定位
+
+```text
+① 打开需求分析 → DemandMapCard.vue 按当前日型与时段计算需求快照
+   → 2D 地图展示相对需求指数色带，图例与网格填色共用 basemaps.js 的色阶
+↓
+② DemandLeftIsland.vue 从 topDemandGrids 显示前三格
+   ├─ 准备完成 → 标出格号和指数，切换情景后更新
+   ├─ 正在计算 → 显示等待状态
+   └─ POI 加载失败 → 提供重试入口
+↓
+③ 点击其中一格 → App.vue 的 handleFocusGrid 调用地图 focusGrid
+   → 恢复网格显示，定位并选中该格 → 打开 DemandGridDrawer.vue 的格内信息
+↓
+④ 定位失败 → 反馈显示在定位按钮旁，首屏仍可继续读图和选格
+```
+
+热点榜使用现有需求指数排序及当前展示网格，数值与详情一致。见 [首屏读图学习记录](docs/learning/2026-12-02-需求首屏读图与热点定位.md)。
+
+### 从需求网格继续分析
+
+```text
+① 在需求曲线上点选 23:00 → HourlyDemandCurveCard.vue 或 DemandLeftIsland.vue 上报小时
+   → App.vue 的 changeAnalysisHour 保留 23:00，并切到夜间 18:00–24:00 的地图情景
+↓
+② 点击网格详情的「查看本格服务」或「以此格为中心选址」
+   → openDemandGridAnalysis 保存原需求格的编号、边长和中心坐标，切换页签
+   ├─ 服务监控 → DemandMapCard.vue 打开全区分区，按格中心查询该情景下的 S07 服务区
+   └─ 新增选址 → 先定位；点击「按格中心圈选」后，scanAroundDemandGrid 才调用原缓冲评估
+↓
+③ 点击「回需求详情」 → returnToDemandGrid 恢复该格详情；两页曲线共用具体小时
+   → 清除定位或离开分析页时移除地图上的定位标记
+```
+
+定位使用需求展示网格的中心坐标，选址继续使用固定 500 米分析网格。服务分区和选址按日型与整段时段读取情景，需求和服务的曲线保留具体小时。见 [跨模块分析学习记录](docs/learning/2026-12-02-需求网格跨模块分析.md)。
+
+### 服务监控的情景估算与车程面积覆盖
+
+```text
+① 进入「服务监控」 → App.vue 把日型与路网时段交给 DemandMapCard.vue
+   → loadServiceVoronoiData 读取 /api/service-voronoi 对应的 S07 情景
+↓
+② 切换「全区服务分区」 → setVoronoiMode 切换渲染范围
+   → 地图和左栏读取 metadata.coveredAreaPct，统一显示「10 分钟车程面积覆盖」
+↓
+③ 切回「单站服务区」并选站 → ServiceStationDrawer.vue 显示分区面积、可达面积及预估排队
+   → 底部 ServiceHourlyCurveCard.vue 展开后可查看单站或全区 24 小时情景
+↓
+④ 改日型或时段 → 先取消旧请求，再读取缓存或加载新情景
+   ├─ 缓存命中 → 同步显示对应图层和读数
+   └─ 等待或失败 → 显示服务区暂未就绪，刷新可重试
+```
+
+面积覆盖以研究区面积为分母，统计车程阈值内可抵达任一可用站的区域。单站的可达面积允许与其他站重叠。负荷、枪位占用、排队和路况是分时情景估算。面积与需求的分母对比见 [服务监控学习记录](docs/learning/2026-12-02-服务监控情景与面积覆盖.md)。
+
+### 新增选址的当前方案
+
+```text
+① 进入「新增选址」 → App.vue 的 loadSiteSelectionData 加载当前日型和时段
+   → siteActivePlan 选定默认对比方案，sitePlanStatus 将「预设 A · 网格编号」传给左栏、底栏和方案库
+↓
+② 点击「圈选缓冲」或地图空白处 → runAtlasBufferScan 读取落点、半径和筛选参数，异步请求评估接口
+   ├─ 扫描中 → 三处显示「正在圈选」，暂收起方案结果、保存和导出
+   ├─ 扫描完成且有候选空地 → 显示「圈选 · 等待落点」，左栏显示圈内初筛面积
+   └─ 暂无空地或请求失败 → 提示调整参数、重新圈选或重试
+↓
+③ 点击蓝区 → handlePlaceSiteInBuffer 发起精确点位评估
+   ├─ 可用 → 当前方案切换到「自选 P1 · 网格编号」，左栏负荷与底栏减压跟随 P1
+   └─ 点位需调整 → 保留进度提示，等待重新选点
+↓
+④ 打开「方案库」 → SitePlansModal 根据 siteCurrentPlanDraft 展示待保存方案、需求覆盖率和拟新增站数
+   → 扫描或等待时仍可查询已存方案。Esc 先关闭方案库，清除缓冲时取消尚未结束的评估
+```
+
+左栏 `SiteLeftIsland.vue` 依据实际选中方案显示建前建后变化，单站方案显示该站的负荷、配电和回本估算。底栏 `SiteBottomDock.vue` 用同一方案计算局域影响。方案库显示可读名称，保存仍将候选编号及快照交给 `/api/plans`。详细示例见 [新增选址当前方案学习记录](docs/learning/2026-12-02-新增选址当前方案.md)。
 
 ### 三维充电站近景与室内剖视
 
@@ -305,3 +381,8 @@ L01 的 500 米网格和页面展示网格都用同一份 WGS84 研究区边界�
 | 2026-12-02 | 后端 B11：将 `/api/city3d/layer`（9 类 3D 城市图层）与 `/api/city3d/glyphs/` 迁入 FastAPI 并清理 Vite 静态读盘中间件 | 1）在 `backend/paths.py` 的 `ASSET_FILES` 登记 `city3dBuildings`–`city3dMask`（`08_魏都区3D城市建模/`）并新增 `CITY3D_LAYER_KEYS` 白名单映射；2）在 `backend/main.py` 新增 `GET /api/city3d/layer?name=`（白名单校验 + 404 JSON + `Cache-Control: public, max-age=3600`）与 `GET /api/city3d/glyphs/{font_path:path}`（返回 `200` 空 PBF + `application/x-protobuf` + `max-age=86400`）；3）在 `frontend/vite.config.js` 移除 `CITY3D_LAYER_KEYS`、文件读取分支与 `fs`/`source-paths.mjs` 导入，仅保留尚未迁移的 `/api/site-selection/evaluate-point` 与 `/api/city3d/local-scene`，并在 `FASTAPI_PROXY_ROUTES` 登记 `/api/city3d/layer` 与 `/api/city3d/glyphs` 代理；4）在 `tests/backend/test_data_api.py` 新增 2 条 B11 单元测试；学习笔记写入 `ChargeLink_AI/learning/2026-12-02-b11-city3d-layer-migration.md` | `npm run test:backend` 52/52 通过、`npm run check:structure`（182 项）通过、`npm run build`（80 模块，748ms）通过；3D 城市画布经 Vite 代理实机加载待本地浏览器核对 | 已验证（构建与 52 项后端单测） |
 | 2026-12-02 | 后端 B12：将 `/api/city3d/local-scene`（1km 局部 3D 裁剪与 BBox 内存索引）迁入 FastAPI 并合并 `/api/city3d` 代理 | 1）新增纯计算与裁剪模块 `backend/city3d_clip.py`（`clip_local_city3d_scene` 与 `reset_city3d_index_cache`，按 `asset_root()` 缓存 5 类 3D 要素 BBox 索引，执行 BBox 粗筛 + 距离精筛，输出与原 Node 版同口径的 `stats` 与 5 类 GeoJSON）；2）在 `backend/main.py` 新增 `GET /api/city3d/local-scene`（校验 `lng`/`lat` 并约束 `radiusM` 至 `400..1600`）；3）在 `frontend/vite.config.js` 删除 `clipLocalCity3DScene` 导入与中间件分支，并将 `/api/city3d/layer` 与 `/api/city3d/glyphs` 合并为统一前缀 `'/api/city3d': FASTAPI_ORIGIN`（此时 Vite 仅剩 `/api/site-selection/evaluate-point`）；4）新增 `tests/backend/test_city3d_clip.py`（2 条手算与 HTTP 200/422 校验单测）；学习笔记写入 `ChargeLink_AI/learning/2026-12-02-b12-city3d-local-scene.md` | `npm run test:backend` 54/54 通过、`npm run check:structure`（182 项）通过、`npm run build`（80 模块，847ms）通过；前端「3D 踏勘」弹窗经代理调 Python 裁剪待本地浏览器核对 | 已验证（构建与 54 项后端单测） |
 | 2026-12-02 | 后端 B13：迁完最后 1 个中间件接口 `/api/site-selection/evaluate-point` 并实现 FastAPI 托管 `frontend/dist` 单进程生产服务 | 1）新增常驻 Node JSONL 评估脚本 `scripts/cli/eval-site-point.mjs`（直接复用经过全测验证的 `site-selection-router.mjs`，零数值偏差）与 Python 线程安全桥接模块 `backend/site_eval.py`；2）在 `backend/main.py` 接入 `GET /api/site-selection/evaluate-point` 并挂载 `frontend/dist/assets` 静态目录、首页 `/` 与 `StarletteHTTPException` 404 SPA 兜底（严格保留 `405` 与 `/api/*` 404 JSON，不误吞接口错误）；3）彻底清空 `frontend/vite.config.js` 中全部业务中间件，收敛为极简 20 行与统一 `'/api': FASTAPI_ORIGIN` 代理；4）新增 `tests/backend/test_site_eval_and_dist.py`（2 条）；学习笔记写入 `ChargeLink_AI/learning/2026-12-02-b13-full-separation-and-dist.md` | `npm run test:backend` 56/56 通过、`npm run check:structure`（183 项）通过、`npm run build`（80 模块，796ms）通过、前端测试 88/88 通过；单进程访问 `http://127.0.0.1:8000/` 已可脱离 Vite 运行 | 已验证（构建与 144 项全栈单测） |
+| 2026-12-02 | 后端 B14：PostgreSQL 连接池复用、登录 Session 落库持久化与 `npm run start:prod` 一键生产启动 | 1）升级 `backend/db.py` 为线程安全连接池 `ThreadedConnectionPool(minconn=1, maxconn=10)`（保持 `with get_db_connection()` 契约不变，按配置签名自动重建，支持事务提交/异常回滚/归还与 `atexit` 清理）；2）升级 `backend/auth.py` 将会话账本持久化至 PostgreSQL `user_sessions` 表（支持重启不掉线、过期自动清理、退出即删，并在测试或无库环境优雅降级回内存 `_sessions`）；3）在 `package.json` 新增 `npm run start:prod`（先 `npm run build` 再单进程启动 FastAPI）；4）新增 `tests/backend/test_db_pool_and_session.py`（2 条）；学习笔记写入 `ChargeLink_AI/learning/2026-12-02-b14-pool-session-and-prod.md` | `npm run test:backend` 58/58 通过、`npm run check:structure`（186 项）通过、`npm run build`（80 模块，871ms）通过、前端测试 90/90 通过 | 已验证（构建与 148 项全栈单测） |
+| 2026-12-02 | 统一新增选址当前方案标识 | `App.vue` 向左栏、底栏和方案库提供同一方案状态。圈选等待时保留地图蓝区，收起方案数字及保存、导出入口。落点后负荷、局域影响和待保存覆盖率跟随自选 P1 | `npm run quality` 4/4 通过（183 项结构引用、生产构建、88 项前端测试、56 项后端测试）。桌面 Chrome 核对预设 A → 圈选等待 → 蓝区落点 P1 → 方案库预览，并检查切换方案、清除缓冲和 1280×800 展开底栏 | 已验证（保存预览） |
+| 2026-12-02 | 服务监控统一情景估算与车程面积覆盖口径 | 顶栏、地图、左栏、站点详情和 24 小时时间轴标明估算范围。地图与左栏共用 S07 面积覆盖文案，切换情景时取消旧服务区请求与读数 | `npm run quality` 4/4 通过（185 处结构引用、生产构建、89 项前端测试、56 项后端测试）。桌面 Chrome 核对 89.9% / 90.5%、延迟请求、单站详情、道路详情和 1280×800 布局 | 已验证 |
+| 2026-12-02 | 从需求网格联动服务与选址 | `DemandGridDrawer.vue` 提供两个继续分析入口，`App.vue` 保留来源网格和所选小时，主图和 3D 图显示格中心。服务按 S07 查询中心所在分区，选址按钮显式发起圈选 | 桌面 Chrome 核对周末 23:00、500 米 H127、800 米 H041、返回、2D/3D 定位和清除，确认发送正确中心坐标。`npm run quality` 4/4 通过（186 项结构引用、生产构建、89 项前端测试、56 项后端测试） | 已验证 |
+| 2026-12-02 | 优化需求首屏读图、热点入口与定位提示 | 2D 地图常驻同色阶需求色带，左栏复用分时排名显示前三格。点击热点恢复网格并打开详情，定位反馈贴近定位按钮 | 桌面 Chrome 核对情景换榜、点格高亮、隐藏图层恢复、3D 详情、深色 1280×800、POI 等待与失败重试、定位拒绝后快捷按钮仍可使用。`npm run quality` 4/4 通过（186 项结构引用、生产构建、90 项前端测试、56 项后端测试） | 已验证 |

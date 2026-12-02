@@ -1,19 +1,26 @@
-"""PostgreSQL 数据库连接与配置模块（B6）。
+"""PostgreSQL 数据库连接池与配置模块（B6 / 工程化加固）。
 
 为什么单独拆出 db.py：
-- 集中管理“读取 .env.local 环境变量 -> 打开连接 -> 自动提交/回滚 -> 自动关闭释放”；
-- 路由和业务 SQL 代码不需要关心密码怎么读、连接忘了关怎么办，也不会把密钥写死在代码里。
+- 集中管理“读取 .env.local 环境变量 -> 线程安全连接池复用 -> 自动提交/回滚 -> 归还连接”；
+- 路由和业务 SQL 代码不需要关心连接池生命周期、密码读取或连接泄漏问题。
 """
+import atexit
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import threading
 
 from dotenv import load_dotenv
 import psycopg2
+from psycopg2 import pool as pg_pool
 
 # 优先加载 backend/.env.local 中的本机配置（不覆盖系统已显式设置的环境变量）
 _BACKEND_DIR = Path(__file__).resolve().parent
 load_dotenv(_BACKEND_DIR / ".env.local", override=False)
+
+_pool_lock = threading.Lock()
+_connection_pool: pg_pool.ThreadedConnectionPool | None = None
+_pool_signature: tuple[str, int, str, str, str] | None = None
 
 
 class DatabaseUnavailableError(RuntimeError):
@@ -47,29 +54,94 @@ def load_db_config() -> dict[str, str | int]:
     }
 
 
+def close_db_pool() -> None:
+    """关闭并清空当前连接池（进程退出或测试重置时调用）。"""
+    global _connection_pool, _pool_signature
+    with _pool_lock:
+        if _connection_pool is not None:
+            try:
+                _connection_pool.closeall()
+            except Exception:
+                pass
+            _connection_pool = None
+            _pool_signature = None
+
+
+atexit.register(close_db_pool)
+
+
+def _get_or_create_pool(config: dict[str, str | int]) -> pg_pool.ThreadedConnectionPool:
+    """按当前配置签名获取线程安全连接池；配置变化时自动重建新池。"""
+    global _connection_pool, _pool_signature
+    sig = (
+        str(config["host"]),
+        int(config["port"]),
+        str(config["dbname"]),
+        str(config["user"]),
+        str(config["password"]),
+    )
+    with _pool_lock:
+        if _connection_pool is not None and _pool_signature == sig:
+            return _connection_pool
+
+        if _connection_pool is not None:
+            try:
+                _connection_pool.closeall()
+            except Exception:
+                pass
+            _connection_pool = None
+            _pool_signature = None
+
+        try:
+            _connection_pool = pg_pool.ThreadedConnectionPool(
+                minconn=1,
+                maxconn=10,
+                **config,
+                connect_timeout=3,
+            )
+            _pool_signature = sig
+            return _connection_pool
+        except psycopg2.Error as exc:
+            raise DatabaseUnavailableError(
+                f"无法连接 PostgreSQL（{config['host']}:{config['port']}/{config['dbname']}）：{exc}"
+            ) from exc
+
+
 @contextmanager
 def get_db_connection():
-    """以 with 上下文方式获取 PostgreSQL 连接，确保异常自动回滚、结束必关连接。
+    """以 with 上下文方式从连接池借用 PostgreSQL 连接，确保异常回滚、结束必归还。
 
     用法：
         with get_db_connection() as conn:
             ...
     """
     config = load_db_config()
+    active_pool = _get_or_create_pool(config)
     try:
-        # connect_timeout=3 避免数据库未启动时请求卡死几十秒
-        conn = psycopg2.connect(**config, connect_timeout=3)
+        conn = active_pool.getconn()
     except psycopg2.Error as exc:
-        raise DatabaseUnavailableError(f"无法连接 PostgreSQL（{config['host']}:{config['port']}/{config['dbname']}）：{exc}") from exc
+        raise DatabaseUnavailableError(
+            f"无法从连接池获取 PostgreSQL 连接（{config['host']}:{config['port']}/{config['dbname']}）：{exc}"
+        ) from exc
 
     try:
         yield conn
         # 代码块顺利走完时统一提交事务（使 INSERT / DELETE 真正落盘）
         conn.commit()
     except Exception:
-        # 只要中途出错就立刻回滚，防止数据库留下半截脏数据
-        conn.rollback()
+        # 只要中途出错就立刻回滚，防止连接带着未决事务还回池子
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         raise
     finally:
-        # 无论成功还是失败，最后一定关闭连接，防止连接数泄漏
-        conn.close()
+        # 归还连接给连接池；若连接已意外断开则通知池子销毁它
+        is_closed = bool(getattr(conn, "closed", 0))
+        try:
+            active_pool.putconn(conn, close=is_closed)
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass

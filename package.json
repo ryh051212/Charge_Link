@@ -11,6 +11,7 @@
     "build": "npm run build --workspace frontend",
     "preview": "npm run preview --workspace frontend",
     "dev:backend": "backend\\.venv\\Scripts\\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload --reload-dir backend",
+    "start:prod": "npm run build && backend\\.venv\\Scripts\\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000",
     "test:backend": "backend\\.venv\\Scripts\\python.exe -m pytest",
     "import:stations": "backend\\.venv\\Scripts\\python.exe -m backend.import_stations",
     "check:structure": "node scripts/checks/check-structure.mjs",
