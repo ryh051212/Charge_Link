@@ -142,13 +142,11 @@ const filteredCandidates = computed(() => {
 })
 
 function formatCandidateCode(cand, index) {
+  const code = String(cand.code || '').trim()
   if (cand.sourceType === 'custom_map_pick') {
-    const rawCode = String(cand.code || cand.label || '').trim()
-    return rawCode ? `自选 ${rawCode}` : `自选 P${index + 1}`
+    return code ? `自选 ${code}` : `自选 P${index + 1}`
   }
-  const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
-  const letter = index < letters.length ? letters[index] : `${index + 1}`
-  return `候选 ${letter}`
+  return code || `S${String(index + 1).padStart(2, '0')}`
 }
 
 // 若处于圈选缓冲态且存在圈内空白蓝区，优先列出蓝区供落点；否则列出候选站点卡片

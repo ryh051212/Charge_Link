@@ -318,7 +318,19 @@ export function enrichCandidatesWithPlanningSignals({
     ? zoneDemands[Math.floor(zoneDemands.length * 0.5)]
     : 12
 
+  let presetSeq = 0
+  let customSeq = 0
+
   return candidates.map(cand => {
+    let displayCode = cand.code
+    if (cand.sourceType === 'custom_map_pick') {
+      customSeq += 1
+      displayCode = cand.code || `P${customSeq}`
+    } else {
+      presetSeq += 1
+      displayCode = `S${String(presetSeq).padStart(2, '0')}`
+    }
+
     const verification = evaluateCandidateVerification(cand, checklistByCandidateId[cand.id])
     const gridDetail = cand.gridId && detailsMap ? detailsMap.get(cand.gridId) : null
     const gridBase = cand.gridId ? gridBaselines[cand.gridId] : null
@@ -361,6 +373,8 @@ export function enrichCandidatesWithPlanningSignals({
 
     return {
       ...cand,
+      rawCode: cand.code,
+      code: displayCode,
       verification,
       demandIndex,
       existingStationCount,
