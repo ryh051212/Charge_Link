@@ -70,6 +70,14 @@ const emit = defineEmits([
   'export-site-plan',
 ])
 
+const POI_SHORT_LABELS = {
+  residential: '居住',
+  work: '工作',
+  shopping: '购物',
+  leisure: '休闲',
+  public_service: '公服',
+}
+
 const openPanel = ref('') // '' | 'layers' | 'measure' | 'export'
 const railRef = ref(null)
 
@@ -182,14 +190,13 @@ onBeforeUnmount(() => {
 
       <div v-if="openPanel === 'layers'" class="rail-popover is-layers-popover" role="dialog" aria-label="图层显示设置">
         <div class="rp-head">
-          <span class="rp-title">图层显示</span>
+          <span class="rp-title">图层符号</span>
           <button type="button" class="rp-link-btn" @click="emit('reset-site-view'), openPanel = ''">
             重置视图
           </button>
         </div>
 
         <div class="rp-section">
-          <div class="rp-label">选址视图模式</div>
           <div class="rp-seg">
             <button
               type="button"
@@ -209,11 +216,7 @@ onBeforeUnmount(() => {
               新增覆盖
             </button>
           </div>
-        </div>
-
-        <div v-if="props.hasSavedRange" class="rp-section">
-          <div class="rp-label">缓冲可建区形态</div>
-          <div class="rp-seg">
+          <div v-if="props.hasSavedRange" class="rp-seg is-sub-seg">
             <button
               type="button"
               class="rp-seg-btn"
@@ -235,75 +238,177 @@ onBeforeUnmount(() => {
 
         <div class="rp-divider"></div>
 
-        <div class="rp-section">
-          <div class="rp-label">参考分析叠加</div>
+        <!-- 符号化图层列表（参考 Felt / Atlas：无边框行 + 左侧真实符号预览 + 右侧眼睛显隐） -->
+        <div class="rp-layer-list">
           <button
             type="button"
-            class="rp-toggle-row"
-            :class="{ 'is-active': props.layerState?.showDemandHex }"
+            class="rp-layer-row"
+            :class="{ 'is-on': props.layerState?.showDemandHex }"
             :aria-pressed="Boolean(props.layerState?.showDemandHex)"
             @click="emit('toggle-demand-hex')"
           >
-            <span>需求分析 · 六边形热力</span>
-            <span class="rp-switch" :class="{ 'is-on': props.layerState?.showDemandHex }" aria-hidden="true"></span>
+            <span class="rp-sym-box" aria-hidden="true">
+              <svg viewBox="0 0 18 18" width="16" height="16" fill="none">
+                <path d="M9 2.2 14.8 5.5v7L9 15.8 3.2 12.5v-7L9 2.2Z" fill="url(#sym-hex-grad)" fill-opacity="0.72" stroke="#f97316" stroke-width="1.3" stroke-linejoin="round" />
+                <defs>
+                  <linearGradient id="sym-hex-grad" x1="3" y1="3" x2="15" y2="15">
+                    <stop offset="0%" stop-color="#14b8a6" />
+                    <stop offset="100%" stop-color="#f97316" />
+                  </linearGradient>
+                </defs>
+              </svg>
+            </span>
+            <span class="rp-layer-name">需求六边形</span>
+            <span class="rp-eye" :class="{ 'is-on': props.layerState?.showDemandHex }" aria-hidden="true">
+              <svg v-if="props.layerState?.showDemandHex" viewBox="0 0 16 16" width="14" height="14" fill="none">
+                <path d="M1.8 8s2.4-4 6.2-4 6.2 4 6.2 4-2.4 4-6.2 4-6.2-4-6.2-4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                <circle cx="8" cy="8" r="1.7" fill="currentColor" />
+              </svg>
+              <svg v-else viewBox="0 0 16 16" width="14" height="14" fill="none">
+                <path d="M2.2 8s2.2-3.4 5.8-3.4c1 0 2 .3 2.8.7M13.8 8s-2.2 3.4-5.8 3.4c-1 0-2-.3-2.8-.7M2.6 13.4 13.4 2.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+              </svg>
+            </span>
           </button>
+
           <button
             type="button"
-            class="rp-toggle-row"
-            :class="{ 'is-active': props.layerState?.showServiceVoronoi }"
+            class="rp-layer-row"
+            :class="{ 'is-on': props.layerState?.showServiceVoronoi }"
             :aria-pressed="Boolean(props.layerState?.showServiceVoronoi)"
             @click="emit('toggle-service-voronoi')"
           >
-            <span>服务分析 · 10分钟泰森区</span>
-            <span class="rp-switch" :class="{ 'is-on': props.layerState?.showServiceVoronoi }" aria-hidden="true"></span>
+            <span class="rp-sym-box" aria-hidden="true">
+              <svg viewBox="0 0 18 18" width="16" height="16" fill="none">
+                <path d="M3 4.2 9.4 2.6l5.6 3.8-2.2 8.2-7.8.8L3 4.2Z" fill="#bfdbfe" fill-opacity="0.7" stroke="#475569" stroke-width="1.15" stroke-linejoin="round" />
+                <path d="M9.4 2.6 8.6 9.4 3 10.6M8.6 9.4l4.2 5.2" stroke="#475569" stroke-width="1.1" stroke-linecap="round" />
+              </svg>
+            </span>
+            <span class="rp-layer-name">10分钟泰森区</span>
+            <span class="rp-eye" :class="{ 'is-on': props.layerState?.showServiceVoronoi }" aria-hidden="true">
+              <svg v-if="props.layerState?.showServiceVoronoi" viewBox="0 0 16 16" width="14" height="14" fill="none">
+                <path d="M1.8 8s2.4-4 6.2-4 6.2 4 6.2 4-2.4 4-6.2 4-6.2-4-6.2-4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                <circle cx="8" cy="8" r="1.7" fill="currentColor" />
+              </svg>
+              <svg v-else viewBox="0 0 16 16" width="14" height="14" fill="none">
+                <path d="M2.2 8s2.2-3.4 5.8-3.4c1 0 2 .3 2.8.7M13.8 8s-2.2 3.4-5.8 3.4c-1 0-2-.3-2.8-.7M2.6 13.4 13.4 2.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+              </svg>
+            </span>
           </button>
+
           <button
             type="button"
-            class="rp-toggle-row"
-            :class="{ 'is-active': props.layerState?.showRoads }"
+            class="rp-layer-row"
+            :class="{ 'is-on': props.layerState?.showRoads }"
             :aria-pressed="Boolean(props.layerState?.showRoads)"
             @click="emit('toggle-roads')"
           >
-            <span>分时道路拥堵（TTI）</span>
-            <span class="rp-switch" :class="{ 'is-on': props.layerState?.showRoads }" aria-hidden="true"></span>
+            <span class="rp-sym-box" aria-hidden="true">
+              <svg viewBox="0 0 18 18" width="16" height="16" fill="none">
+                <path d="M3 13.5 7.5 9" stroke="#10b981" stroke-width="2.1" stroke-linecap="round" />
+                <path d="M7.5 9 11.2 5.4" stroke="#f59e0b" stroke-width="2.1" stroke-linecap="round" />
+                <path d="M11.2 5.4 15 3.6" stroke="#ef4444" stroke-width="2.1" stroke-linecap="round" />
+              </svg>
+            </span>
+            <span class="rp-layer-name">分时道路拥堵</span>
+            <span class="rp-eye" :class="{ 'is-on': props.layerState?.showRoads }" aria-hidden="true">
+              <svg v-if="props.layerState?.showRoads" viewBox="0 0 16 16" width="14" height="14" fill="none">
+                <path d="M1.8 8s2.4-4 6.2-4 6.2 4 6.2 4-2.4 4-6.2 4-6.2-4-6.2-4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                <circle cx="8" cy="8" r="1.7" fill="currentColor" />
+              </svg>
+              <svg v-else viewBox="0 0 16 16" width="14" height="14" fill="none">
+                <path d="M2.2 8s2.2-3.4 5.8-3.4c1 0 2 .3 2.8.7M13.8 8s-2.2 3.4-5.8 3.4c-1 0-2-.3-2.8-.7M2.6 13.4 13.4 2.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+              </svg>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            class="rp-layer-row"
+            :class="{ 'is-on': props.layerState?.stationsVisible }"
+            :aria-pressed="Boolean(props.layerState?.stationsVisible)"
+            @click="emit('toggle-stations')"
+          >
+            <span class="rp-sym-box" aria-hidden="true">
+              <svg viewBox="0 0 18 18" width="16" height="16" fill="none">
+                <circle cx="9" cy="9" r="5" fill="#2563eb" stroke="#ffffff" stroke-width="1.6" />
+                <circle cx="9" cy="9" r="6.4" stroke="rgba(37,99,235,0.28)" stroke-width="1" />
+              </svg>
+            </span>
+            <span class="rp-layer-name">既有充电站</span>
+            <span class="rp-layer-count">247</span>
+            <span class="rp-eye" :class="{ 'is-on': props.layerState?.stationsVisible }" aria-hidden="true">
+              <svg v-if="props.layerState?.stationsVisible" viewBox="0 0 16 16" width="14" height="14" fill="none">
+                <path d="M1.8 8s2.4-4 6.2-4 6.2 4 6.2 4-2.4 4-6.2 4-6.2-4-6.2-4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                <circle cx="8" cy="8" r="1.7" fill="currentColor" />
+              </svg>
+              <svg v-else viewBox="0 0 16 16" width="14" height="14" fill="none">
+                <path d="M2.2 8s2.2-3.4 5.8-3.4c1 0 2 .3 2.8.7M13.8 8s-2.2 3.4-5.8 3.4c-1 0-2-.3-2.8-.7M2.6 13.4 13.4 2.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+              </svg>
+            </span>
           </button>
         </div>
 
         <div class="rp-divider"></div>
 
+        <!-- POI 设施点位：总眼控 + 5 类图标符号等宽网格 -->
         <div class="rp-section">
-          <div class="rp-label">站点与 POI 要素</div>
           <button
             type="button"
-            class="rp-toggle-row"
-            :class="{ 'is-active': props.layerState?.stationsVisible }"
-            :aria-pressed="Boolean(props.layerState?.stationsVisible)"
-            @click="emit('toggle-stations')"
-          >
-            <span>既有充电站点（247座）</span>
-            <span class="rp-switch" :class="{ 'is-on': props.layerState?.stationsVisible }" aria-hidden="true"></span>
-          </button>
-          <button
-            type="button"
-            class="rp-toggle-row"
-            :class="{ 'is-active': props.layerState?.poiVisible }"
+            class="rp-layer-row is-poi-header"
+            :class="{ 'is-on': props.layerState?.poiVisible }"
             :aria-pressed="Boolean(props.layerState?.poiVisible)"
             @click="emit('toggle-poi-visible')"
           >
-            <span>POI 周边设施点位</span>
-            <span class="rp-switch" :class="{ 'is-on': props.layerState?.poiVisible }" aria-hidden="true"></span>
+            <span class="rp-sym-box" aria-hidden="true">
+              <svg viewBox="0 0 18 18" width="16" height="16" fill="none">
+                <circle cx="5.5" cy="6" r="2.1" fill="#6366f1" />
+                <circle cx="12.5" cy="6.2" r="2.1" fill="#f59e0b" />
+                <circle cx="9" cy="12.2" r="2.1" fill="#10b981" />
+              </svg>
+            </span>
+            <span class="rp-layer-name">POI 设施点位</span>
+            <span class="rp-eye" :class="{ 'is-on': props.layerState?.poiVisible }" aria-hidden="true">
+              <svg v-if="props.layerState?.poiVisible" viewBox="0 0 16 16" width="14" height="14" fill="none">
+                <path d="M1.8 8s2.4-4 6.2-4 6.2 4 6.2 4-2.4 4-6.2 4-6.2-4-6.2-4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                <circle cx="8" cy="8" r="1.7" fill="currentColor" />
+              </svg>
+              <svg v-else viewBox="0 0 16 16" width="14" height="14" fill="none">
+                <path d="M2.2 8s2.2-3.4 5.8-3.4c1 0 2 .3 2.8.7M13.8 8s-2.2 3.4-5.8 3.4c-1 0-2-.3-2.8-.7M2.6 13.4 13.4 2.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+              </svg>
+            </span>
           </button>
-          <div class="rp-poi-chips">
+
+          <div class="rp-poi-grid">
             <button
               v-for="cat in POI_CATEGORIES"
               :key="cat.id"
               type="button"
-              class="rp-poi-chip"
+              class="rp-poi-tile"
               :class="{ 'is-on': props.layerState?.poiVisible && props.layerState?.enabledPoiCategories?.includes(cat.id) }"
+              :title="cat.label"
               @click="emit('toggle-poi-category', cat.id)"
             >
-              <span class="rp-poi-dot" :style="{ background: cat.color }" aria-hidden="true"></span>
-              <span>{{ cat.label }}</span>
+              <span class="rp-poi-icon-wrap" :style="{ color: cat.color }" aria-hidden="true">
+                <svg v-if="cat.id === 'residential'" viewBox="0 0 16 16" width="13" height="13" fill="none">
+                  <path d="M2.5 7.4 8 3l5.5 4.4v5.6a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1V7.4Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                </svg>
+                <svg v-else-if="cat.id === 'work'" viewBox="0 0 16 16" width="13" height="13" fill="none">
+                  <rect x="2.5" y="5" width="11" height="8" rx="1.5" stroke="currentColor" stroke-width="1.4" />
+                  <path d="M6 5V3.6A1.1 1.1 0 0 1 7.1 2.5h1.8A1.1 1.1 0 0 1 10 3.6V5" stroke="currentColor" stroke-width="1.35" />
+                </svg>
+                <svg v-else-if="cat.id === 'shopping'" viewBox="0 0 16 16" width="13" height="13" fill="none">
+                  <path d="M3.5 5.8h9l-.7 7.2H4.2l-.7-7.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                  <path d="M6 5.8V4.4a2 2 0 1 1 4 0v1.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+                </svg>
+                <svg v-else-if="cat.id === 'leisure'" viewBox="0 0 16 16" width="13" height="13" fill="none">
+                  <circle cx="8" cy="6.2" r="3.4" stroke="currentColor" stroke-width="1.4" />
+                  <path d="M8 9.6v3.9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                </svg>
+                <svg v-else viewBox="0 0 16 16" width="13" height="13" fill="none">
+                  <path d="M2.5 6.2 8 3l5.5 3.2M4 6.5v6M8 6.5v6M12 6.5v6M2.5 13h11" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </span>
+              <span class="rp-poi-name">{{ POI_SHORT_LABELS[cat.id] || cat.label }}</span>
             </button>
           </div>
         </div>
@@ -531,7 +636,11 @@ onBeforeUnmount(() => {
 }
 
 .rail-popover.is-layers-popover {
-  width: 248px;
+  width: 242px;
+}
+
+.rp-seg.is-sub-seg {
+  margin-top: 2px;
 }
 
 .rp-divider {
@@ -539,39 +648,124 @@ onBeforeUnmount(() => {
   background: rgba(15, 23, 42, 0.07);
 }
 
-.rp-poi-chips {
+/* 符号化图层列表（无框透明行 + 符号预览 + 右侧眼睛显隐） */
+.rp-layer-list {
   display: flex;
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rp-layer-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 7px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  font-size: 12px;
+  color: var(--text-secondary, #475569);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.rp-layer-row:hover {
+  background: rgba(15, 23, 42, 0.045);
+  color: var(--text-primary, #0f172a);
+}
+
+.rp-layer-row.is-on {
+  color: var(--text-primary, #0f172a);
+  font-weight: 500;
+}
+
+.rp-sym-box {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.04);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.rp-layer-name {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rp-layer-count {
+  font-size: 10.5px;
+  color: var(--text-muted, #94a3b8);
+  font-variant-numeric: tabular-nums;
+}
+
+.rp-eye {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #94a3b8;
+  flex-shrink: 0;
+}
+
+.rp-eye.is-on {
+  color: #2563eb;
+}
+
+/* 5 类 POI 等宽紧凑网格（5 列单行，零掉行） */
+.rp-poi-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 4px;
   padding-top: 2px;
 }
 
-.rp-poi-chip {
+.rp-poi-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 6px 2px;
+  border-radius: 8px;
+  border: 1px solid rgba(15, 23, 42, 0.07);
+  background: rgba(248, 250, 252, 0.7);
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease, transform 0.12s ease;
+}
+
+.rp-poi-tile:hover {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.18);
+}
+
+.rp-poi-tile.is-on {
+  background: rgba(37, 99, 235, 0.08);
+  border-color: rgba(37, 99, 235, 0.32);
+}
+
+.rp-poi-icon-wrap {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 3px 7px;
-  border-radius: 999px;
-  border: 1px solid rgba(15, 23, 42, 0.1);
-  background: transparent;
-  font-size: 11px;
-  color: var(--text-secondary, #64748b);
-  cursor: pointer;
-  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  justify-content: center;
 }
 
-.rp-poi-chip.is-on {
-  background: rgba(37, 99, 235, 0.08);
-  border-color: rgba(37, 99, 235, 0.3);
-  color: #1d4ed8;
+.rp-poi-name {
+  font-size: 10px;
   font-weight: 500;
+  color: var(--text-secondary, #475569);
+  line-height: 1;
 }
 
-.rp-poi-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  flex-shrink: 0;
+.rp-poi-tile.is-on .rp-poi-name {
+  color: #1d4ed8;
+  font-weight: 600;
 }
 
 .rp-head {
