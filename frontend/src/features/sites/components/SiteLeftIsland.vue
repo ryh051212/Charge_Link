@@ -42,14 +42,33 @@ const emit = defineEmits([
 ])
 
 const PAGE_SIZE = 4
+const FILTER_OPTIONS = [
+  { value: 'all', label: '全部' },
+  { value: 'high_demand', label: '高需优先' },
+  { value: 'high_value', label: '高性价比' },
+]
+
 const islandWidth = ref(332)
 const standardsModalOpen = ref(false)
 const filterMode = ref('all') // 'all' | 'high_demand' | 'high_value'
+const filterMenuOpen = ref(false)
+const filterMenuRef = ref(null)
 const currentPage = ref(1)
 
+const activeFilterLabel = computed(() => (
+  FILTER_OPTIONS.find(opt => opt.value === filterMode.value)?.label || '全部'
+))
+
 function handleGlobalKeydown(event) {
-  if (event.key === 'Escape' && standardsModalOpen.value) {
-    standardsModalOpen.value = false
+  if (event.key === 'Escape') {
+    if (standardsModalOpen.value) standardsModalOpen.value = false
+    if (filterMenuOpen.value) filterMenuOpen.value = false
+  }
+}
+
+function handleGlobalClick(event) {
+  if (filterMenuOpen.value && filterMenuRef.value && !filterMenuRef.value.contains(event.target)) {
+    filterMenuOpen.value = false
   }
 }
 
@@ -77,12 +96,14 @@ function startResizeWidth(event) {
 
 onMounted(() => {
   window.addEventListener('keydown', handleGlobalKeydown)
+  document.addEventListener('click', handleGlobalClick)
 })
 
 onBeforeUnmount(() => {
   activeResizeCleanup?.()
   activeResizeCleanup = null
   window.removeEventListener('keydown', handleGlobalKeydown)
+  document.removeEventListener('click', handleGlobalClick)
 })
 
 const hasActiveBuffer = computed(() => Boolean(props.bufferCandidate))
@@ -120,6 +141,16 @@ const filteredCandidates = computed(() => {
   })
 })
 
+function formatCandidateCode(cand, index) {
+  if (cand.sourceType === 'custom_map_pick') {
+    const rawCode = String(cand.code || cand.label || '').trim()
+    return rawCode ? `自选 ${rawCode}` : `自选 P${index + 1}`
+  }
+  const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+  const letter = index < letters.length ? letters[index] : `${index + 1}`
+  return `候选 ${letter}`
+}
+
 // 若处于圈选缓冲态且存在圈内空白蓝区，优先列出蓝区供落点；否则列出候选站点卡片
 const displayItems = computed(() => {
   if (hasActiveBuffer.value && rawBufferRegions.value.length > 0) {
@@ -131,7 +162,8 @@ const displayItems = computed(() => {
       return {
         kind: 'region',
         id: region.regionId || `region-${idx}`,
-        title: `可建蓝区 ${region.label || `R${idx + 1}`}`,
+        title: `蓝区 R${idx + 1}`,
+        fullName: `可建蓝区 ${region.label || `R${idx + 1}`}（面积约 ${areaWan} 万㎡）`,
         address: `面积约 ${areaWan} 万㎡ · ${centerText}`,
         badgeText: '可落位',
         badgeTone: 'is-very-high',
@@ -141,7 +173,7 @@ const displayItems = computed(() => {
     })
   }
 
-  return filteredCandidates.value.map((cand) => {
+  return filteredCandidates.value.map((cand, index) => {
     const badge = resolveCandidateBadge(cand)
     const parts = []
     if (cand.gridId) parts.push(`网格 ${cand.gridId}`)
@@ -151,11 +183,13 @@ const displayItems = computed(() => {
     if (typeof cand.estimatedLandPricePerM2 === 'number') {
       parts.push(`¥${cand.estimatedLandPricePerM2}/㎡`)
     }
+    const fullName = cand.name || cand.label || cand.id
     return {
       kind: 'candidate',
       id: cand.id,
-      title: cand.name || cand.label || cand.id,
-      address: cand.address || parts.join(' · ') || '魏都区候选点位',
+      title: formatCandidateCode(cand, index),
+      fullName,
+      address: parts.join(' · ') || '魏都区候选点位',
       badgeText: badge.text,
       badgeTone: badge.tone,
       isSelected: props.selectedCandidateId === cand.id,
@@ -239,15 +273,39 @@ function goNextPage() {
         <span class="loc-name">{{ hasActiveBuffer ? '缓冲圈选区' : '许昌 · 魏都区' }}</span>
       </div>
 
-      <select
-        v-model="filterMode"
-        class="loc-filter-select"
-        aria-label="候选筛选条件"
-      >
-        <option value="all">全部</option>
-        <option value="high_demand">高需优先</option>
-        <option value="high_value">高性价比</option>
-      </select>
+      <div ref="filterMenuRef" class="loc-filter-wrap">
+        <button
+          type="button"
+          class="loc-filter-trigger"
+          :class="{ 'is-open': filterMenuOpen }"
+          aria-haspopup="listbox"
+          :aria-expanded="filterMenuOpen"
+          @click="filterMenuOpen = !filterMenuOpen"
+        >
+          <span>{{ activeFilterLabel }}</span>
+          <svg viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true">
+            <path d="M3 4.5 6 7.5l3-3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+
+        <div v-if="filterMenuOpen" class="loc-filter-menu" role="listbox" aria-label="候选筛选条件">
+          <button
+            v-for="opt in FILTER_OPTIONS"
+            :key="opt.value"
+            type="button"
+            role="option"
+            class="loc-filter-option"
+            :class="{ 'is-selected': filterMode === opt.value }"
+            :aria-selected="filterMode === opt.value"
+            @click="filterMode = opt.value; filterMenuOpen = false"
+          >
+            <span>{{ opt.label }}</span>
+            <svg v-if="filterMode === opt.value" viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
+              <path d="M3 7.5 5.8 10.2 11 4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+        </div>
+      </div>
 
       <span class="loc-range-tag">{{ formatRadiusLabel(props.bufferRadiusM) }} 范围</span>
     </div>
@@ -329,11 +387,12 @@ function goNextPage() {
         当前筛选条件下暂无候选站点，可切换筛选或直接在地图空白处点击圈选。
       </div>
       <ul v-else class="site-card-list" role="list">
-        <li v-for="item in pagedItems" :key="item.id">
+        <li v-for="item in pagedItems" :key="item.id" class="site-card-row">
           <button
             type="button"
             class="site-item-card"
             :class="{ 'is-selected': item.isSelected }"
+            :title="item.fullName"
             @click="handleCardClick(item)"
           >
             <div class="sic-left">
@@ -347,9 +406,16 @@ function goNextPage() {
             </div>
 
             <span class="sic-badge" :class="item.badgeTone">
-              {{ item.badgeText }}
+              <i class="sic-badge-dot" aria-hidden="true"></i>
+              <span>{{ item.badgeText }}</span>
             </span>
           </button>
+
+          <!-- Hover 浮现具体站点全称 -->
+          <div class="sic-hover-tip" role="tooltip">
+            <strong>{{ item.title }}</strong>
+            <span>{{ item.fullName }}</span>
+          </div>
         </li>
       </ul>
 
@@ -485,14 +551,75 @@ function goNextPage() {
   text-overflow: ellipsis;
 }
 
-.loc-filter-select {
+.loc-filter-wrap {
+  position: relative;
+}
+
+.loc-filter-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
   border: none;
-  background: transparent;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.045);
   font-size: 11.5px;
   font-weight: 500;
   color: var(--text-secondary, #475569);
   cursor: pointer;
-  outline: none;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.loc-filter-trigger:hover,
+.loc-filter-trigger.is-open {
+  background: rgba(15, 23, 42, 0.085);
+  color: var(--text-primary, #111827);
+}
+
+.loc-filter-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  min-width: 116px;
+  padding: 4px;
+  border-radius: 11px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.13);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.loc-filter-option {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  font-size: 12px;
+  color: var(--text-secondary, #475569);
+  text-align: left;
+  cursor: pointer;
+}
+
+.loc-filter-option:hover {
+  background: rgba(15, 23, 42, 0.05);
+  color: var(--text-primary, #111827);
+}
+
+.loc-filter-option.is-selected {
+  background: rgba(37, 99, 235, 0.08);
+  color: #1d4ed8;
+  font-weight: 600;
 }
 
 .loc-range-tag {
@@ -514,7 +641,7 @@ function goNextPage() {
   backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
   -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
   box-shadow: var(--felt-shadow, 0 12px 32px rgba(15, 23, 42, 0.09));
-  overflow: hidden;
+  overflow: visible;
 }
 
 .locations-head {
@@ -696,28 +823,86 @@ function goNextPage() {
   color: #9ca3af;
 }
 
-/* 右侧高辨识度圆角胶囊徽章 */
-.sic-badge {
-  flex-shrink: 0;
-  padding: 4px 11px;
-  border-radius: 999px;
+.site-card-row {
+  position: relative;
+}
+
+.sic-hover-tip {
+  position: absolute;
+  left: calc(100% + 10px);
+  top: 50%;
+  transform: translateY(-50%) translateX(-4px);
+  max-width: 240px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  background: rgba(255, 255, 255, 0.97);
+  backdrop-filter: blur(16px);
+  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.12);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  pointer-events: none;
+  opacity: 0;
+  z-index: 45;
+  transition: opacity 0.14s ease, transform 0.14s ease;
+}
+
+.site-card-row:hover .sic-hover-tip {
+  opacity: 1;
+  transform: translateY(-50%) translateX(0);
+}
+
+.sic-hover-tip strong {
   font-size: 11px;
   font-weight: 600;
-  color: #ffffff;
+  color: #2563eb;
+}
+
+.sic-hover-tip span {
+  font-size: 12px;
+  font-weight: 500;
+  color: #111827;
+  line-height: 1.35;
+}
+
+/* 右侧柔和微胶囊徽章（去掉刺眼高饱和色块） */
+.sic-badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 11px;
+  font-weight: 600;
   white-space: nowrap;
 }
 
+.sic-badge-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
 .sic-badge.is-very-high {
-  background: #0ea563;
+  background: rgba(16, 185, 129, 0.11);
+  border-color: rgba(16, 185, 129, 0.24);
+  color: #059669;
 }
 
 .sic-badge.is-high {
-  background: #2563eb;
+  background: rgba(37, 99, 235, 0.09);
+  border-color: rgba(37, 99, 235, 0.22);
+  color: #1d4ed8;
 }
 
 .sic-badge.is-medium {
-  background: #eab308;
-  color: #ffffff;
+  background: rgba(245, 158, 11, 0.11);
+  border-color: rgba(245, 158, 11, 0.26);
+  color: #b45309;
 }
 
 /* 底部 < Back / Next > 翻页栏 */
