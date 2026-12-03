@@ -262,6 +262,41 @@ textarea {
   color: #ffffff !important;
 }
 
+:root[data-theme="dark"] .left-island .top-location-bar,
+:root[data-theme="dark"] .left-island .locations-card {
+  border-color: rgba(255, 255, 255, 0.1) !important;
+  background: rgba(24, 24, 27, 0.88) !important;
+}
+
+:root[data-theme="dark"] .left-island .loc-name,
+:root[data-theme="dark"] .left-island .lh-title,
+:root[data-theme="dark"] .left-island .sic-title {
+  color: #f4f4f5 !important;
+}
+
+:root[data-theme="dark"] .left-island .loc-filter-select,
+:root[data-theme="dark"] .left-island .loc-range-tag,
+:root[data-theme="dark"] .left-island .lh-icon-btn,
+:root[data-theme="dark"] .left-island .sic-address {
+  color: #a1a1aa !important;
+}
+
+:root[data-theme="dark"] .left-island .site-item-card {
+  border-color: rgba(255, 255, 255, 0.08) !important;
+  background: rgba(39, 39, 42, 0.72) !important;
+}
+
+:root[data-theme="dark"] .left-island .site-item-card.is-selected {
+  border-color: #10e8a0 !important;
+  background: rgba(39, 39, 42, 0.95) !important;
+}
+
+:root[data-theme="dark"] .left-island .pager-pill-btn {
+  border-color: rgba(255, 255, 255, 0.16) !important;
+  background: rgba(39, 39, 42, 0.9) !important;
+  color: #f4f4f5 !important;
+}
+
 :root[data-theme="dark"] .top-navbar .felt-tool-trigger,
 :root[data-theme="dark"] .top-navbar .felt-icon-btn,
 :root[data-theme="dark"] .top-navbar .felt-text-btn {
