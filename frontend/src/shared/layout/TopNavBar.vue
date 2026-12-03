@@ -136,9 +136,9 @@ const sessionExpiryLabel = computed(() => {
 })
 
 const TAB_TOOLTIP_BY_KEY = {
-  demand: { title: '需求分析', desc: '六边形网格潜在充电需求、功能构成与 24h 负荷走势' },
-  monitoring: { title: '服务监控', desc: '查看充电站估算负荷、车程服务区与分时路况' },
-  sites: { title: '新增选址', desc: '全区供需缺口识别、1km 缓冲区镂空扫描与建后减压评估' },
+  demand: { title: '需求分析（参考）', desc: '六边形网格潜在充电需求、功能构成与 24h 负荷走势' },
+  monitoring: { title: '服务监控（参考）', desc: '查看充电站估算负荷、车程服务区与分时路况' },
+  sites: { title: '新增选址（核心决策）', desc: '汇总需求与服务参考，完成缓冲区扫描、3D 踏勘与建后减压评估' },
 }
 
 const activeMeasureMeta = computed(() => (
@@ -281,7 +281,7 @@ onBeforeUnmount(() => {
         class="brand-block"
         :href="props.routeHash"
         aria-label="ChargeLink 首页"
-        @click.prevent="emit('select-tab', 'demand')"
+        @click.prevent="emit('select-tab', 'sites')"
       >
         <span class="brand-wordmark">
           <span class="brand-charge">Charge</span><svg
@@ -301,37 +301,49 @@ onBeforeUnmount(() => {
       <span class="felt-divider" aria-hidden="true"></span>
 
       <nav class="nav-tabs" aria-label="分析模块导航">
-        <div
-          v-for="tab in props.navTabs"
-          :key="tab.key"
-          class="felt-tip-host"
-        >
-          <button
-            type="button"
-            class="nav-tab"
-            :class="{ 'is-active': props.activeTab === tab.key }"
-            :aria-current="props.activeTab === tab.key ? 'page' : undefined"
-            @click="emit('select-tab', tab.key)"
+        <template v-for="(tab, index) in props.navTabs" :key="tab.key">
+          <!-- 在参考诊断页签与主决策入口之间加入极简流向分隔，体现“需求与服务服务于选址” -->
+          <span
+            v-if="tab.role === 'decision' && index > 0"
+            class="nav-flow-sep"
+            aria-hidden="true"
           >
-            <svg v-if="tab.key === 'demand'" class="tab-sym" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path d="M8 2 13.2 5v6L8 14 2.8 11V5L8 2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
-              <path d="M8 6.2v3.6M6.2 8h3.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+            <svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4.5 2.5 8 6l-3.5 3.5" />
             </svg>
-            <svg v-else-if="tab.key === 'monitoring'" class="tab-sym" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path d="M9.1 1.8 3.8 9.2h4l-.9 5 5.3-7.4h-4l.9-5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
-            </svg>
-            <svg v-else class="tab-sym" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path d="M8 1.9a4.4 4.4 0 0 0-4.4 4.4c0 3.1 4.4 7.7 4.4 7.7s4.4-4.6 4.4-7.7A4.4 4.4 0 0 0 8 1.9Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
-              <circle cx="8" cy="6.3" r="1.45" stroke="currentColor" stroke-width="1.35" />
-            </svg>
-            <span>{{ tab.label }}</span>
-          </button>
+          </span>
 
-          <div class="felt-hover-tip" role="tooltip">
-            <strong>{{ TAB_TOOLTIP_BY_KEY[tab.key]?.title || tab.label }}</strong>
-            <span>{{ TAB_TOOLTIP_BY_KEY[tab.key]?.desc || '' }}</span>
+          <div class="felt-tip-host">
+            <button
+              type="button"
+              class="nav-tab"
+              :class="{
+                'is-active': props.activeTab === tab.key,
+                'is-decision': tab.role === 'decision',
+              }"
+              :aria-current="props.activeTab === tab.key ? 'page' : undefined"
+              @click="emit('select-tab', tab.key)"
+            >
+              <svg v-if="tab.key === 'demand'" class="tab-sym" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M8 2 13.2 5v6L8 14 2.8 11V5L8 2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                <path d="M8 6.2v3.6M6.2 8h3.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+              </svg>
+              <svg v-else-if="tab.key === 'monitoring'" class="tab-sym" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M9.1 1.8 3.8 9.2h4l-.9 5 5.3-7.4h-4l.9-5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+              </svg>
+              <svg v-else class="tab-sym" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M8 1.9a4.4 4.4 0 0 0-4.4 4.4c0 3.1 4.4 7.7 4.4 7.7s4.4-4.6 4.4-7.7A4.4 4.4 0 0 0 8 1.9Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                <circle cx="8" cy="6.3" r="1.45" stroke="currentColor" stroke-width="1.35" />
+              </svg>
+              <span>{{ tab.label }}</span>
+            </button>
+
+            <div class="felt-hover-tip" role="tooltip">
+              <strong>{{ TAB_TOOLTIP_BY_KEY[tab.key]?.title || tab.label }}</strong>
+              <span>{{ TAB_TOOLTIP_BY_KEY[tab.key]?.desc || '' }}</span>
+            </div>
           </div>
-        </div>
+        </template>
       </nav>
     </div>
 
@@ -937,13 +949,24 @@ onBeforeUnmount(() => {
   gap: 2px;
 }
 
+.nav-flow-sep {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 20px;
+  color: var(--text-muted, #94a3b8);
+  opacity: 0.75;
+  flex-shrink: 0;
+}
+
 .nav-tab {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   height: 28px;
   padding: 0 9px;
-  border: none;
+  border: 1px solid transparent;
   border-radius: 8px;
   background: transparent;
   font-size: 12px;
@@ -951,7 +974,7 @@ onBeforeUnmount(() => {
   color: var(--text-secondary, #52525b);
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 0.14s ease, color 0.14s ease;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
 }
 
 .nav-tab:hover {
@@ -975,6 +998,34 @@ onBeforeUnmount(() => {
 
 .nav-tab.is-active .tab-sym {
   color: #2563eb;
+}
+
+/* 主决策入口（新增选址）：保持 Felt 28px 轻巧尺寸，用克制的钴蓝层级区分参考诊断页签 */
+.nav-tab.is-decision {
+  border-color: rgba(37, 99, 235, 0.22);
+  background: rgba(37, 99, 235, 0.07);
+  color: #1d4ed8;
+  font-weight: 600;
+}
+
+.nav-tab.is-decision .tab-sym {
+  color: #2563eb;
+}
+
+.nav-tab.is-decision:hover {
+  background: rgba(37, 99, 235, 0.12);
+  border-color: rgba(37, 99, 235, 0.36);
+}
+
+.nav-tab.is-decision.is-active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.28);
+}
+
+.nav-tab.is-decision.is-active .tab-sym {
+  color: #ffffff;
 }
 
 /* ==================== 中区：Felt 测量下拉 + 点击展开式时间情景 ==================== */

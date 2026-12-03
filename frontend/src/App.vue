@@ -78,15 +78,17 @@ import {
   hourToTimePeriod,
 } from './features/service/models/serviceHourlyCurve.js'
 
-// 主导航模块字典：集中定义唯一键 key、显示文案 label、以及对应的地址栏 hash 路由
+// 主导航模块字典：区分参考诊断模块（需求分析、服务监控）与默认核心决策入口（新增选址）
 const NAV_TABS = [
-  // 默认激活项：需求分析模块
-  { key: 'demand', label: '需求分析', hash: '#/planning/overview' },
-  // 第二个模块：服务监控（对应充电站服务分析）
-  { key: 'monitoring', label: '服务监控', hash: '#/monitoring/stations' },
-  // 第三个模块：新增选址分析
-  { key: 'sites', label: '新增选址', hash: '#/planning/sites' },
+  // 参考诊断 1：需求分析模块
+  { key: 'demand', label: '需求分析', hash: '#/planning/overview', role: 'diagnostic' },
+  // 参考诊断 2：服务监控（对应充电站服务分析）
+  { key: 'monitoring', label: '服务监控', hash: '#/monitoring/stations', role: 'diagnostic' },
+  // 默认核心决策出口：新增选址分析
+  { key: 'sites', label: '新增选址', hash: '#/planning/sites', role: 'decision' },
 ]
+
+const DEFAULT_ROUTE_HASH = '#/planning/sites'
 
 // 日型筛选项字典：value 用于程序逻辑判断，label 用于界面中文展示
 const DAY_TYPE_OPTIONS = [
@@ -102,9 +104,9 @@ const TIME_OPTIONS = [
   { value: 'night', label: '夜间' },
 ]
 
-// 初始默认状态集中配置：保证页面首屏与点击「重置」按钮使用完全相同的基准值
+// 初始默认状态集中配置：登录后默认进入新增选址工作台，需求与服务作为前置参考
 const DEFAULT_STATE = {
-  tab: 'demand',
+  tab: 'sites',
   dayType: 'weekday',
   timePeriod: 'morning',
 }
@@ -1489,7 +1491,7 @@ function syncHashFromUrl() {
     const decision = resolveAuthGuardTarget({
       authenticated: false,
       currentHash: hash,
-      defaultHash: NAV_TABS[0].hash,
+      defaultHash: DEFAULT_ROUTE_HASH,
       pendingHash: pendingTargetHash.value,
       validHashes,
     })
