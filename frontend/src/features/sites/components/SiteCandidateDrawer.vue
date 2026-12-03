@@ -122,6 +122,31 @@ const candidate = computed(() => props.impact?.candidate || null)
 const isCustom = computed(() => candidate.value?.sourceType === 'custom_map_pick')
 const isBlocked = computed(() => candidate.value?.feasible === false)
 const showingRegion = computed(() => Boolean(props.contourRegion))
+const loadEcon = computed(() => props.postImpact?.loadEcon || null)
+
+const substationSummary = computed(() => {
+  const kva = loadEcon.value?.transformerKva || props.stationConfig?.transformerKva || 800
+  const peakPct = loadEcon.value?.peakTransformerLoadPct
+  const gridId = candidate.value?.gridId || '魏都片区'
+  let marginText = '裕度充足，可常规报装'
+  let marginTone = 'is-emerald'
+  if (typeof peakPct === 'number') {
+    if (peakPct >= 88) {
+      marginText = '高峰接近满载，建议专线增容'
+      marginTone = 'is-amber'
+    } else if (peakPct >= 72) {
+      marginText = '高峰负荷适中，需核查台区余量'
+      marginTone = 'is-blue'
+    }
+  }
+  return {
+    kva,
+    peakPct: typeof peakPct === 'number' ? `${peakPct}%` : '待测算',
+    feedSource: `${gridId} 10kV 公共配电网`,
+    marginText,
+    marginTone,
+  }
+})
 
 // 整合空间核验条目（优先使用实时缓冲判别 checks；预设候选自动汇总关键空间事实，供 hover 查看完整说明）
 const consolidatedChecks = computed(() => {
@@ -440,121 +465,63 @@ const regionCoordText = computed(() => {
         </button>
       </div>
 
-      <!-- Tab 1：当前选择地区的全部实况（极简发丝线 + 整合 hover 空间核验 + 周边地上/地下载体 + 4 芯片踏勘） -->
+      <!-- Tab 1：2D 聚焦地价成本与周围变电站/配电情况；载体与核验统一放进 3D 勘验 -->
       <div v-if="drawerTab === 'area'" class="drawer-scroll">
-        <!-- 1. 地区核心概览三列细栏 -->
-        <div class="area-summary-strip" aria-label="当前地区核心指标">
-          <div class="as-cell">
-            <span>所属片区</span>
-            <strong>{{ candidate.gridId || candidate.zoneCode || '魏都区' }}</strong>
-          </div>
-          <div class="as-cell">
-            <span>情景地价</span>
-            <strong class="is-emerald">
-              {{ candidate.estimatedLandPricePerM2 != null ? `¥${candidate.estimatedLandPricePerM2.toLocaleString()}` : '—' }}
-            </strong>
-          </div>
-          <div class="as-cell">
-            <span>{{ isCustom ? '可建净面积' : '距主道路' }}</span>
-            <strong class="is-blue">
-              <template v-if="isCustom">{{ ((candidate.buildableAreaKm2 || 0) * 100).toFixed(1) }} 万㎡</template>
-              <template v-else>{{ candidate.snapDistM != null ? `${candidate.snapDistM} m` : '—' }}</template>
-            </strong>
-          </div>
-        </div>
-
-        <!-- 2. 整合式「空间核验」单条（图三重构：合并 5 项为紧凑胶囊，hover 显示完整核验明细） -->
-        <section
-          v-if="consolidatedChecks.length > 0"
-          class="compact-card verify-strip-card"
-          aria-label="空间可建性核验摘要"
-          @mouseleave="hoveredCheckKey = ''"
-        >
+        <!-- 1. 地价与建站成本 -->
+        <section class="compact-card" aria-label="地价与建站成本">
           <div class="card-head-row">
-            <span class="card-title">空间核验</span>
-            <span class="verify-summary-pill" :class="checkPassStats.hasHardFail ? 'is-fail' : 'is-pass'">
-              {{ checkPassStats.hasHardFail ? '✕' : '✓' }} {{ checkPassStats.summaryText }}
-            </span>
+            <span class="card-title">地价与建站成本</span>
+            <span class="meta-tag">{{ candidate.gridId || candidate.zoneCode || '魏都区' }}</span>
           </div>
 
-          <div class="verify-pill-list">
-            <button
-              v-for="ck in consolidatedChecks"
-              :key="ck.key"
-              type="button"
-              class="verify-pill"
-              :class="[
-                ck.passed ? 'is-pass' : (ck.isSoft ? 'is-warn' : 'is-fail'),
-                { 'is-hovered': hoveredCheckKey === ck.key },
-              ]"
-              @mouseenter="hoveredCheckKey = ck.key"
-              @focus="hoveredCheckKey = ck.key"
-              @click="hoveredCheckKey = hoveredCheckKey === ck.key ? '' : ck.key"
-            >
-              <i>{{ ck.passed ? '✓' : (ck.isSoft ? '!' : '✕') }}</i>
-              <span>{{ ck.shortLabel }}</span>
-            </button>
-          </div>
-
-          <!-- 悬停任意核验胶囊即时展开完整明细（无信息丢失，零长文本堆积） -->
-          <div v-if="hoveredCheckItem" class="verify-hover-detail" role="tooltip">
-            <strong>{{ hoveredCheckItem.label }}</strong>
-            <p>{{ hoveredCheckItem.detail }}</p>
-          </div>
-          <p v-else class="verify-hover-hint">悬停上方各项查看建筑、水体、居住区与站距核验明细</p>
-        </section>
-
-        <!-- 3. 周边可用载体（450m 查勘：地上公共停车 + 地下车库/地下室） -->
-        <section v-if="props.nearbyCarriers" class="compact-card" aria-label="周边可用停车载体查勘">
-          <div class="card-head-row">
-            <span class="card-title">周边可用载体</span>
-            <span class="meta-tag">{{ props.nearbyCarriers.searchRadiusM || 450 }}m 查勘</span>
-          </div>
-          <div class="carrier-pair">
-            <div class="carrier-col">
-              <div class="carrier-col-head">
-                <span class="carrier-k">地上公共停车</span>
-                <strong class="carrier-cnt">{{ props.nearbyCarriers.surfaceCount }} 处</strong>
-              </div>
-              <p v-if="props.nearbyCarriers.surfaceParkings?.length" class="carrier-list">
-                <span
-                  v-for="p in props.nearbyCarriers.surfaceParkings.slice(0, 2)"
-                  :key="p.id"
-                  class="carrier-item"
-                  :title="`${p.name}（约 ${p.distM}m）`"
-                >
-                  {{ p.name }} <em>{{ p.distM }}m</em>
-                </span>
-              </p>
-              <p v-else class="carrier-empty">周边无现成地上场</p>
+          <div class="area-summary-strip">
+            <div class="as-cell">
+              <span>参考地价</span>
+              <strong class="is-emerald">
+                {{ candidate.estimatedLandPricePerM2 != null ? `¥${candidate.estimatedLandPricePerM2.toLocaleString()}/㎡` : '—' }}
+              </strong>
             </div>
-
-            <div class="carrier-col">
-              <div class="carrier-col-head">
-                <span class="carrier-k">地下车库/地下室</span>
-                <strong class="carrier-cnt is-indigo">{{ props.nearbyCarriers.undergroundCount }} 处</strong>
-              </div>
-              <p v-if="props.nearbyCarriers.undergroundParkings?.length" class="carrier-list">
-                <span
-                  v-for="p in props.nearbyCarriers.undergroundParkings.slice(0, 2)"
-                  :key="p.id"
-                  class="carrier-item"
-                  :title="`${p.name}（约 ${p.distM}m）`"
-                >
-                  {{ p.name }} <em>{{ p.distM }}m</em>
-                </span>
-              </p>
-              <p v-else class="carrier-empty">周边无登记地下库</p>
+            <div class="as-cell">
+              <span>情景用地成本</span>
+              <strong>{{ loadEcon?.landCostWan != null ? `${loadEcon.landCostWan} 万` : '—' }}</strong>
+            </div>
+            <div class="as-cell">
+              <span>静态总投资</span>
+              <strong class="is-blue">{{ loadEcon?.totalInvestWan != null ? `${loadEcon.totalInvestWan} 万` : '—' }}</strong>
             </div>
           </div>
-        </section>
 
-        <!-- 4. 地区接入与周边背景紧凑键值 -->
-        <section class="compact-card">
           <div class="detail-list">
             <div class="detail-row">
-              <span class="detail-k">周边功能用地</span>
-              <span class="detail-v">{{ candidateLandUseLabel }} · {{ candidate.costPerformanceLabel || '性价比适中' }}</span>
+              <span class="detail-k">设备投入估算</span>
+              <span class="detail-v">{{ loadEcon?.equipmentCostWan != null ? `${loadEcon.equipmentCostWan} 万元` : '—' }}</span>
+            </div>
+            <div class="detail-row">
+              <span class="detail-k">性价比评估</span>
+              <span class="detail-v">{{ candidate.costPerformanceLabel || '性价比适中' }}</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. 周围变电站与配电情况 -->
+        <section class="compact-card" aria-label="周围变电站与配电条件">
+          <div class="card-head-row">
+            <span class="card-title">周围变电站与配电</span>
+            <span class="meta-tag" :class="substationSummary.marginTone">{{ substationSummary.peakPct }} 峰值负载</span>
+          </div>
+
+          <div class="detail-list">
+            <div class="detail-row">
+              <span class="detail-k">拟接供电网络</span>
+              <span class="detail-v">{{ substationSummary.feedSource }}</span>
+            </div>
+            <div class="detail-row">
+              <span class="detail-k">推荐配变容量</span>
+              <span class="detail-v">{{ substationSummary.kva }} kVA（{{ props.stationConfig?.gunCount ?? 10 }} 枪）</span>
+            </div>
+            <div class="detail-row">
+              <span class="detail-k">接电裕度判断</span>
+              <span class="detail-v" :class="substationSummary.marginTone">{{ substationSummary.marginText }}</span>
             </div>
             <div class="detail-row">
               <span class="detail-k">最近接入道路</span>
@@ -573,28 +540,15 @@ const regionCoordText = computed(() => {
           </div>
         </section>
 
-        <!-- 5. 精简 4 芯片踏勘核验 -->
-        <section v-if="verification" class="compact-card" aria-label="现场踏勘核验">
-          <div class="card-head-row">
-            <span class="card-title">踏勘核验</span>
-            <span class="cc-badge" :class="`is-${verification.badgeTone}`">{{ verification.badgeLabel }}</span>
-          </div>
-          <div class="compact-check-chips">
-            <button
-              v-for="dim in CHECKLIST_DIMENSIONS"
-              :key="dim.key"
-              type="button"
-              class="cc-chip"
-              :class="`is-${CHECKLIST_STATUS_META[verification.checklist[dim.key]]?.tone || 'amber'}`"
-              :title="`点击切换「${dim.label}」状态`"
-              @click="cycleDimension(dim.key)"
-            >
-              <i class="cc-dot" aria-hidden="true"></i>
-              <span>{{ SHORT_CHECK_LABELS[dim.key] || dim.label }}</span>
-              <strong>{{ CHECKLIST_STATUS_META[verification.checklist[dim.key]]?.label === '已满足' ? '✓' : (CHECKLIST_STATUS_META[verification.checklist[dim.key]]?.label === '受限' ? '✕' : '待') }}</strong>
-            </button>
-          </div>
-        </section>
+        <!-- 3. 3D 勘验引导入口（将周边可用载体、空间/踏勘核验与电网曲线收拢于 3D 界面） -->
+        <button
+          type="button"
+          class="inspect-3d-cta"
+          @click="emit('open-3d-preview')"
+        >
+          <span>进入 3D 实地勘验（可用载体 · 核验 · 电网负荷）</span>
+          <span aria-hidden="true">→</span>
+        </button>
 
         <div class="action-row">
           <button type="button" class="primary-cta" @click="emit('apply-only-plan', candidate.id)">
@@ -1206,6 +1160,26 @@ const regionCoordText = computed(() => {
 .view-btn.is-active { background: rgba(255, 255, 255, 0.92); color: #2563eb; font-weight: 600; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08); }
 
 .action-row { display: flex; gap: 7px; }
+.inspect-3d-cta {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(37, 99, 235, 0.25);
+  background: rgba(37, 99, 235, 0.08);
+  color: #1d4ed8;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.inspect-3d-cta:hover { background: rgba(37, 99, 235, 0.14); border-color: rgba(37, 99, 235, 0.42); }
+.detail-v.is-emerald { color: #059669; font-weight: 600; }
+.detail-v.is-blue { color: #2563eb; font-weight: 600; }
+.detail-v.is-amber { color: #d97706; font-weight: 600; }
 .primary-cta { flex: 1; height: 29px; border: none; border-radius: 8px; background: #2563eb; color: #ffffff; font-size: 11px; font-weight: 600; cursor: pointer; }
 .primary-cta:hover { background: #1d4ed8; }
 .danger-cta { height: 29px; padding: 0 10px; border-radius: 8px; border: 1px solid rgba(220, 38, 38, 0.25); background: rgba(254, 242, 242, 0.8); color: #b91c1c; font-size: 11px; font-weight: 600; cursor: pointer; }

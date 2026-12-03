@@ -12,7 +12,12 @@ import {
   buildLocalRadiusCircleGeoJSON,
   buildProposedStation3DGeoJSON,
 } from '../models/site3dPreview.js'
-import { STATION_TIER_OPTIONS } from '../models/siteSelection.js'
+import {
+  CHECKLIST_DIMENSIONS,
+  CHECKLIST_STATUS_META,
+  evaluateCandidateVerification,
+  STATION_TIER_OPTIONS,
+} from '../models/siteSelection.js'
 
 // 路线 2：新增选址 1km 局部 3D 实景踏勘沙盘（MapLibre GL JS 离线 WGS84 引擎）：
 // 1. 按当前选址坐标调用 /api/city3d/local-scene，毫秒级裁剪 08_魏都区3D城市建模中周边 1km 实测建筑、14 处分层精模、道路与水系；
@@ -44,9 +49,29 @@ const props = defineProps({
     type: Number,
     default: 1000,
   },
+  postImpact: {
+    type: Object,
+    default: null,
+  },
+  checklistOverride: {
+    type: Object,
+    default: null,
+  },
+  nearbyCarriers: {
+    type: Object,
+    default: null,
+  },
+  bufferStationClearanceM: {
+    type: Number,
+    default: 500,
+  },
+  maxLandPricePerM2: {
+    type: Number,
+    default: null,
+  },
 })
 
-const emit = defineEmits(['close', 'select-station-tier'])
+const emit = defineEmits(['close', 'select-station-tier', 'update-checklist'])
 
 const mapContainerRef = ref(null)
 const loading = ref(false)
@@ -56,6 +81,168 @@ const symbologyMode = ref('fzone') // 'fzone' | 'height' | 'clay'
 const cameraPreset = ref('closeup') // 'closeup' | 'neighborhood' | 'topdown'
 const stationHeadingDeg = ref(12)
 const inspectedBuilding = ref(null)
+const hoveredCheckKey = ref('')
+const hoveredLoadHour = ref(null)
+
+const CHECK_SHORT_LABELS = {
+  boundary: '边界',
+  buildings_water: '建筑水体',
+  residential: '居住区',
+  blank_contour: '空白轮廓',
+  station_clearance: '既有站距',
+}
+
+const SHORT_DIM_LABELS = {
+  parking: '停车',
+  land: '用地',
+  roadAccess: '道路',
+  power: '配电',
+}
+
+const consolidatedChecks = computed(() => {
+  const cand = props.candidate
+  if (!cand) return []
+  const raw = cand.feasibilityChecks || []
+  if (raw.length > 0) {
+    return raw.map(ck => ({
+      key: ck.key,
+      shortLabel: CHECK_SHORT_LABELS[ck.key] || ck.label,
+      label: ck.label,
+      passed: ck.passed,
+      isSoft: Boolean(ck.isSoft),
+      detail: ck.detail,
+    }))
+  }
+  return [
+    {
+      key: 'boundary',
+      shortLabel: '边界',
+      label: '行政区划核验',
+      passed: true,
+      isSoft: false,
+      detail: `位于许昌市魏都区研究边界内（${cand.gridId || '研究网格'}）`,
+    },
+    {
+      key: 'buildings_water',
+      shortLabel: '建筑水体',
+      label: '建筑与水体避让',
+      passed: cand.feasible !== false,
+      isSoft: false,
+      detail: cand.feasible !== false ? '已避让既有建筑基底与水体红线' : '紧邻建筑或水域红线，需微调点位',
+    },
+    {
+      key: 'residential',
+      shortLabel: '居住区',
+      label: '居住区环境兼容',
+      passed: true,
+      isSoft: false,
+      detail: '与周边敏感居住区保持安全间距',
+    },
+    {
+      key: 'blank_contour',
+      shortLabel: '空白轮廓',
+      label: '土地成本参考',
+      passed: props.maxLandPricePerM2 == null || cand.estimatedLandPricePerM2 == null || cand.estimatedLandPricePerM2 <= props.maxLandPricePerM2,
+      isSoft: true,
+      detail: `参考地价 ¥${cand.estimatedLandPricePerM2 ?? '—'}/㎡（${props.maxLandPricePerM2 != null ? `≤¥${props.maxLandPricePerM2}/㎡` : '地价不限'}）`,
+    },
+    {
+      key: 'station_clearance',
+      shortLabel: '既有站距',
+      label: `既有站间距 ≥ ${props.bufferStationClearanceM}m`,
+      passed: cand.nearestStationDistanceM == null || cand.nearestStationDistanceM >= props.bufferStationClearanceM,
+      isSoft: false,
+      detail: cand.nearestStationDistanceM != null
+        ? `距最近既有站约 ${Math.round(cand.nearestStationDistanceM)}m`
+        : '满足既有充电站避让间距要求',
+    },
+  ]
+})
+
+const checkPassStats = computed(() => {
+  const list = consolidatedChecks.value
+  const passed = list.filter(c => c.passed).length
+  const hasHardFail = list.some(c => !c.passed && !c.isSoft)
+  return {
+    passed,
+    total: list.length,
+    hasHardFail,
+    summaryText: passed === list.length ? `${list.length}/${list.length} 全部通过` : `${passed}/${list.length} 项通过`,
+  }
+})
+
+const hoveredCheckItem = computed(() => (
+  consolidatedChecks.value.find(c => c.key === hoveredCheckKey.value) || null
+))
+
+const verification = computed(() => {
+  if (!props.candidate) return null
+  return evaluateCandidateVerification(props.candidate, props.checklistOverride)
+})
+
+function cycleChecklistDimension(dimKey) {
+  if (!props.candidate || !verification.value) return
+  const order = ['pending', 'passed', 'blocked']
+  const current = verification.value.checklist?.[dimKey] || 'pending'
+  const nextStatus = order[(order.indexOf(current) + 1) % order.length]
+  emit('update-checklist', {
+    candidateId: props.candidate.id,
+    dimensionKey: dimKey,
+    status: nextStatus,
+  })
+}
+
+const loadEcon = computed(() => props.postImpact?.loadEcon || null)
+const LOAD_W = 286
+const LOAD_H = 88
+const LOAD_PAD_L = 8
+const LOAD_PAD_R = 8
+const LOAD_PAD_T = 10
+const LOAD_PAD_B = 18
+
+const gridCurve = computed(() => {
+  const curve = loadEcon.value?.hourlyCurve || []
+  if (curve.length === 0) return { linePath: '', areaPath: '', points: [], peakPoint: null }
+  const maxKw = Math.max(10, ...curve.map(h => h.powerKw || 0)) * 1.15
+  const plotW = LOAD_W - LOAD_PAD_L - LOAD_PAD_R
+  const plotH = LOAD_H - LOAD_PAD_T - LOAD_PAD_B
+  const baseY = LOAD_PAD_T + plotH
+
+  const points = curve.map((h, idx) => {
+    const x = LOAD_PAD_L + (idx / Math.max(1, curve.length - 1)) * plotW
+    const y = LOAD_PAD_T + (1 - Math.min(1, (h.powerKw || 0) / maxKw)) * plotH
+    return {
+      ...h,
+      x,
+      y,
+      hourLabel: `${String(h.hour).padStart(2, '0')}:00`,
+    }
+  })
+
+  const linePath = points.map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(' ')
+  const areaPath = `${linePath} L ${points[points.length - 1].x.toFixed(1)} ${baseY.toFixed(1)} L ${points[0].x.toFixed(1)} ${baseY.toFixed(1)} Z`
+  let peakPoint = points[0]
+  for (const pt of points) {
+    if ((pt.powerKw || 0) > (peakPoint.powerKw || 0)) peakPoint = pt
+  }
+  return { linePath, areaPath, points, peakPoint }
+})
+
+const activeGridLoadPoint = computed(() => {
+  const pts = gridCurve.value.points
+  if (pts.length === 0) return null
+  if (hoveredLoadHour.value != null) {
+    return pts.find(p => p.hour === hoveredLoadHour.value) || gridCurve.value.peakPoint
+  }
+  return gridCurve.value.peakPoint
+})
+
+const activeGridLoadPct = computed(() => {
+  const pt = activeGridLoadPoint.value
+  const kva = loadEcon.value?.transformerKva || 800
+  if (!pt) return loadEcon.value?.peakTransformerLoadPct || 0
+  return Math.min(130, Math.round((pt.powerKw / Math.max(1, kva * 0.9)) * 1000) / 10)
+})
 
 let map = null
 let fetchController = null
@@ -595,9 +782,10 @@ onBeforeUnmount(() => {
           </div>
         </header>
 
-        <!-- 3D 实景主画布 + 悬浮工具卡 -->
-        <div class="stage-wrap">
-          <div ref="mapContainerRef" class="stage-canvas"></div>
+        <!-- 3D 实景主画布 + 右侧勘验核查侧栏（聚合空间核验、踏勘判别、周边可用载体与电网负荷曲线） -->
+        <div class="modal-body-grid">
+          <div class="stage-wrap">
+            <div ref="mapContainerRef" class="stage-canvas"></div>
 
           <!-- 左上悬浮：拟建站规格与朝向实时调节 -->
           <div class="floating-config-card">
@@ -679,10 +867,151 @@ onBeforeUnmount(() => {
             <span class="spinner" aria-hidden="true"></span>
             <span>正在裁剪周边 {{ props.radiusM }}m 实测 3D 建筑群…</span>
           </div>
-          <div v-else-if="errorMsg" class="stage-overlay is-error">
-            <span>{{ errorMsg }}</span>
-            <button type="button" class="retry-btn" @click="initLocal3DScene">重试</button>
+            <div v-else-if="errorMsg" class="stage-overlay is-error">
+              <span>{{ errorMsg }}</span>
+              <button type="button" class="retry-btn" @click="initLocal3DScene">重试</button>
+            </div>
           </div>
+
+          <!-- 右侧 3D 勘验核查面板 -->
+          <aside class="inspect-side-panel" aria-label="3D 实地勘验与电网核查">
+            <!-- 1. 空间核验（自动前置参考） -->
+            <section v-if="consolidatedChecks.length > 0" class="isp-card" @mouseleave="hoveredCheckKey = ''">
+              <div class="isp-head">
+                <span class="isp-title">空间核验</span>
+                <span class="isp-pill" :class="checkPassStats.hasHardFail ? 'is-fail' : 'is-pass'">
+                  {{ checkPassStats.hasHardFail ? '✕' : '✓' }} {{ checkPassStats.summaryText }}
+                </span>
+              </div>
+              <div class="isp-check-pills">
+                <button
+                  v-for="ck in consolidatedChecks"
+                  :key="ck.key"
+                  type="button"
+                  class="isp-check-pill"
+                  :class="ck.passed ? 'is-pass' : (ck.isSoft ? 'is-warn' : 'is-fail')"
+                  @mouseenter="hoveredCheckKey = ck.key"
+                  @click="hoveredCheckKey = hoveredCheckKey === ck.key ? '' : ck.key"
+                >
+                  <i>{{ ck.passed ? '✓' : (ck.isSoft ? '!' : '✕') }}</i>
+                  <span>{{ ck.shortLabel }}</span>
+                </button>
+              </div>
+              <p class="isp-check-detail">
+                {{ hoveredCheckItem ? `${hoveredCheckItem.label}：${hoveredCheckItem.detail}` : '悬停上方胶囊查看建筑、水体、居住区与站距核验明细' }}
+              </p>
+            </section>
+
+            <!-- 2. 踏勘核验（3D 现场人工前置判别） -->
+            <section v-if="verification" class="isp-card">
+              <div class="isp-head">
+                <span class="isp-title">踏勘核验</span>
+                <span class="isp-pill" :class="`is-${verification.badgeTone}`">{{ verification.badgeLabel }}</span>
+              </div>
+              <p class="isp-hint">结合左侧 3D 实景建筑与道路，点击切换核验结论（待 → ✓ → ✕）：</p>
+              <div class="isp-dim-grid">
+                <button
+                  v-for="dim in CHECKLIST_DIMENSIONS"
+                  :key="dim.key"
+                  type="button"
+                  class="isp-dim-btn"
+                  :class="`is-${CHECKLIST_STATUS_META[verification.checklist[dim.key]]?.tone || 'amber'}`"
+                  @click="cycleChecklistDimension(dim.key)"
+                >
+                  <span class="isp-dim-name">{{ SHORT_DIM_LABELS[dim.key] || dim.label }}</span>
+                  <strong class="isp-dim-state">
+                    {{ CHECKLIST_STATUS_META[verification.checklist[dim.key]]?.label === '已满足' ? '✓ 存在' : (CHECKLIST_STATUS_META[verification.checklist[dim.key]]?.label === '受限' ? '✕ 受阻' : '待核验') }}
+                  </strong>
+                </button>
+              </div>
+            </section>
+
+            <!-- 3. 周边可用载体（450m 查勘完整名称展示） -->
+            <section v-if="props.nearbyCarriers" class="isp-card">
+              <div class="isp-head">
+                <span class="isp-title">周边可用载体</span>
+                <span class="isp-meta">{{ props.nearbyCarriers.searchRadiusM || 450 }}m 查勘</span>
+              </div>
+              <div class="isp-carrier-group">
+                <div class="isp-carrier-subhead">
+                  <span>地上公共停车</span>
+                  <strong>{{ props.nearbyCarriers.surfaceCount }} 处</strong>
+                </div>
+                <ul v-if="props.nearbyCarriers.surfaceParkings?.length" class="isp-carrier-list">
+                  <li v-for="p in props.nearbyCarriers.surfaceParkings.slice(0, 3)" :key="p.id">
+                    <span class="isp-c-name">{{ p.name }}</span>
+                    <em class="isp-c-dist">{{ p.distM }}m</em>
+                  </li>
+                </ul>
+                <p v-else class="isp-empty">周边无现成地上停车场</p>
+              </div>
+
+              <div class="isp-carrier-group">
+                <div class="isp-carrier-subhead">
+                  <span>地下车库 / 地下室</span>
+                  <strong>{{ props.nearbyCarriers.undergroundCount }} 处</strong>
+                </div>
+                <ul v-if="props.nearbyCarriers.undergroundParkings?.length" class="isp-carrier-list">
+                  <li v-for="p in props.nearbyCarriers.undergroundParkings.slice(0, 3)" :key="p.id">
+                    <span class="isp-c-name">{{ p.name }}</span>
+                    <em class="isp-c-dist">{{ p.distM }}m</em>
+                  </li>
+                </ul>
+                <p v-else class="isp-empty">周边无登记地下车库</p>
+              </div>
+            </section>
+
+            <!-- 4. 24h 电网负荷曲线（配合配电核验评估） -->
+            <section v-if="loadEcon" class="isp-card">
+              <div class="isp-head">
+                <span class="isp-title">24h 电网负荷曲线</span>
+                <span class="isp-meta">{{ loadEcon.transformerKva }} kVA</span>
+              </div>
+              <div v-if="activeGridLoadPoint" class="isp-load-readout">
+                <span>{{ activeGridLoadPoint.hourLabel }} 预测负荷 <strong>{{ Math.round(activeGridLoadPoint.powerKw) }} kW</strong></span>
+                <span>配变负载 <strong>{{ activeGridLoadPct }}%</strong></span>
+              </div>
+              <svg
+                v-if="gridCurve.points.length > 0"
+                class="isp-load-svg"
+                :viewBox="`0 0 ${LOAD_W} ${LOAD_H}`"
+                role="img"
+                aria-label="24 小时电网负荷曲线"
+                @mouseleave="hoveredLoadHour = null"
+              >
+                <defs>
+                  <linearGradient id="isp-load-grad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#2563eb" stop-opacity="0.28" />
+                    <stop offset="100%" stop-color="#2563eb" stop-opacity="0.02" />
+                  </linearGradient>
+                </defs>
+                <path :d="gridCurve.areaPath" fill="url(#isp-load-grad)" />
+                <path :d="gridCurve.linePath" fill="none" stroke="#2563eb" stroke-width="1.8" stroke-linecap="round" />
+                <circle
+                  v-if="activeGridLoadPoint"
+                  :cx="activeGridLoadPoint.x"
+                  :cy="activeGridLoadPoint.y"
+                  r="3.2"
+                  fill="#2563eb"
+                  stroke="#ffffff"
+                  stroke-width="1.4"
+                />
+                <rect
+                  v-for="pt in gridCurve.points"
+                  :key="pt.hour"
+                  :x="pt.x - 5"
+                  y="4"
+                  width="10"
+                  :height="LOAD_H - 18"
+                  fill="transparent"
+                  @mouseenter="hoveredLoadHour = pt.hour"
+                />
+                <text x="6" :y="LOAD_H - 4" class="isp-axis">00:00</text>
+                <text :x="LOAD_W * 0.5" :y="LOAD_H - 4" text-anchor="middle" class="isp-axis">12:00</text>
+                <text :x="LOAD_W - 6" :y="LOAD_H - 4" text-anchor="end" class="isp-axis">23:00</text>
+              </svg>
+            </section>
+          </aside>
         </div>
 
         <footer class="modal-foot">
@@ -819,11 +1148,258 @@ onBeforeUnmount(() => {
   color: #0f172a;
 }
 
-.stage-wrap {
+.modal-body-grid {
   position: relative;
   flex: 1;
   min-height: 0;
+  display: flex;
+  align-items: stretch;
+  overflow: hidden;
+}
+
+.stage-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
   background: #eef2f7;
+}
+
+.inspect-side-panel {
+  width: 328px;
+  flex-shrink: 0;
+  border-left: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(248, 250, 252, 0.96);
+  padding: 12px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.isp-card {
+  padding: 10px 11px;
+  border-radius: 12px;
+  border: 1px solid rgba(15, 23, 42, 0.07);
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.isp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.isp-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.isp-meta {
+  font-size: 11px;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+}
+
+.isp-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.isp-pill.is-pass,
+.isp-pill.is-teal {
+  background: rgba(16, 185, 129, 0.12);
+  color: #059669;
+}
+
+.isp-pill.is-amber {
+  background: rgba(245, 158, 11, 0.14);
+  color: #b45309;
+}
+
+.isp-pill.is-fail,
+.isp-pill.is-red {
+  background: rgba(220, 38, 38, 0.12);
+  color: #dc2626;
+}
+
+.isp-check-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.isp-check-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.isp-check-pill.is-pass {
+  background: rgba(16, 185, 129, 0.1);
+  border-color: rgba(16, 185, 129, 0.24);
+  color: #047857;
+}
+
+.isp-check-pill.is-warn {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.26);
+  color: #b45309;
+}
+
+.isp-check-pill.is-fail {
+  background: rgba(220, 38, 38, 0.1);
+  border-color: rgba(220, 38, 38, 0.24);
+  color: #b91c1c;
+}
+
+.isp-check-detail,
+.isp-hint {
+  margin: 0;
+  font-size: 11px;
+  color: #64748b;
+  line-height: 1.45;
+}
+
+.isp-dim-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.isp-dim-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 9px;
+  border-radius: 9px;
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  background: #f8fafc;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+
+.isp-dim-btn.is-teal {
+  background: rgba(16, 185, 129, 0.08);
+  border-color: rgba(16, 185, 129, 0.28);
+  color: #047857;
+}
+
+.isp-dim-btn.is-amber {
+  background: rgba(245, 158, 11, 0.09);
+  border-color: rgba(245, 158, 11, 0.28);
+  color: #b45309;
+}
+
+.isp-dim-btn.is-red {
+  background: rgba(220, 38, 38, 0.08);
+  border-color: rgba(220, 38, 38, 0.28);
+  color: #b91c1c;
+}
+
+.isp-dim-name {
+  font-weight: 500;
+}
+
+.isp-dim-state {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.isp-carrier-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.isp-carrier-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: #475569;
+}
+
+.isp-carrier-subhead strong {
+  color: #2563eb;
+}
+
+.isp-carrier-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.isp-carrier-list li {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 7px;
+  border-radius: 7px;
+  background: #f8fafc;
+  font-size: 11px;
+  color: #0f172a;
+}
+
+.isp-c-name {
+  line-height: 1.35;
+  word-break: break-all;
+}
+
+.isp-c-dist {
+  font-style: normal;
+  font-weight: 600;
+  color: #64748b;
+  white-space: nowrap;
+}
+
+.isp-empty {
+  margin: 0;
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.isp-load-readout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: #475569;
+}
+
+.isp-load-readout strong {
+  color: #2563eb;
+  font-variant-numeric: tabular-nums;
+}
+
+.isp-load-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.isp-axis {
+  font-size: 9.5px;
+  fill: #94a3b8;
+  font-variant-numeric: tabular-nums;
 }
 
 .stage-canvas {

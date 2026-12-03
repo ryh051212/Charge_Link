@@ -2233,10 +2233,16 @@ onBeforeUnmount(() => {
           :candidate="site3dPreviewCandidate"
           :station-config="siteStationConfig"
           :local-impact="siteLocalHexImpact"
+          :post-impact="sitePostImpact"
+          :checklist-override="site3dPreviewCandidate ? siteChecklistByCandidateId[site3dPreviewCandidate.id] : null"
+          :nearby-carriers="siteSelectedNearbyCarriers"
+          :buffer-station-clearance-m="siteStationClearanceM"
+          :max-land-price-per-m2="siteMaxLandPricePerM2"
           :stations="serviceMapContext.stations"
           :radius-m="siteSearchRadiusM"
           @close="site3dPreviewOpen = false"
           @select-station-tier="handleSelectStationTier"
+          @update-checklist="handleUpdateSiteChecklist"
         />
 
         <SitePlansModal
