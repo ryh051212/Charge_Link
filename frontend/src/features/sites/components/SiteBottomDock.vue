@@ -67,11 +67,6 @@ const emit = defineEmits([
   'open-3d-preview',
 ])
 
-function stepBudget(delta) {
-  const next = Math.max(1, Math.min(5, props.maxStations + delta))
-  if (next !== props.maxStations) emit('change-max-stations', next)
-}
-
 const cardRef = ref(null)
 const expanded = ref(false)
 const activeViewTab = ref('maps') // 'maps' | 'data' | 'econ'
@@ -656,27 +651,6 @@ function handleClickMapBlank(event) {
       </div>
 
       <div class="head-right">
-        <div class="dock-budget-stepper" title="新增预算站数（1–5 站）">
-          <button
-            type="button"
-            class="dbs-btn"
-            :disabled="props.maxStations <= 1"
-            aria-label="减少新增预算站数"
-            @click="stepBudget(-1)"
-          >
-            −
-          </button>
-          <span class="dbs-val">{{ props.maxStations }}站</span>
-          <button
-            type="button"
-            class="dbs-btn"
-            :disabled="props.maxStations >= 5"
-            aria-label="增加新增预算站数"
-            @click="stepBudget(1)"
-          >
-            +
-          </button>
-        </div>
         <button
           type="button"
           class="dock-3d-mini-btn"
@@ -2104,40 +2078,8 @@ function handleClickMapBlank(event) {
   flex-shrink: 0;
 }
 
-.dock-budget-stepper {
-  height: 24px;
-  border-radius: 7px;
-  border: 1px solid rgba(15, 23, 42, 0.1);
-  background: rgba(255, 255, 255, 0.85);
-  display: inline-flex;
-  align-items: center;
-  overflow: hidden;
-  font-size: 10.5px;
-  font-weight: 700;
-  color: #0f172a;
-  font-variant-numeric: tabular-nums;
-}
-
-.dbs-btn {
-  width: 20px;
-  height: 100%;
-  border: none;
-  background: transparent;
-  color: #475569;
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.dbs-btn:hover:not(:disabled) { background: rgba(15, 23, 42, 0.06); color: #0f172a; }
-.dbs-btn:disabled { opacity: 0.35; cursor: not-allowed; }
-.dbs-val { padding: 0 4px; }
-
 /* 容器自适应：较窄窗口或同时开启右抽屉时自动收敛排版，彻底杜绝溢出碰撞 */
 @container sitedock (max-width: 660px) {
-  .dock-budget-stepper {
-    display: none;
-  }
-
   .spatial-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 6px;
