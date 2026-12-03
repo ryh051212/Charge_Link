@@ -214,7 +214,8 @@ textarea {
   color: #a1a1aa !important;
 }
 
-:root[data-theme="dark"] .site-tool-rail {
+:root[data-theme="dark"] .site-tool-rail,
+:root[data-theme="dark"] .service-legend-bar.is-atlas-legend.is-sites-sidebar {
   border-color: rgba(255, 255, 255, 0.1) !important;
   background: rgba(24, 24, 27, 0.82) !important;
 }

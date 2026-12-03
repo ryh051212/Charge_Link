@@ -212,7 +212,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- 3. 测量工具 -->
+    <!-- 3. 测量工具（仿 Felt 圆润真实图标：Pin / Line / Polygon / Circle） -->
     <div class="rail-item-wrap">
       <button
         type="button"
@@ -223,9 +223,24 @@ onBeforeUnmount(() => {
         aria-label="测量工具"
         @click="togglePanel('measure')"
       >
-        <svg class="rail-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-          <path d="M3.2 12.6 12.6 3.2l2.2 2.2-9.4 9.4-2.2-2.2Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" />
-          <path d="M6.4 9.4 7.8 10.8M8.8 7 10.2 8.4M11.2 4.6l1.4 1.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+        <svg v-if="props.activeMeasureTool === 'pin'" class="rail-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+          <path d="M9 2.2a4.6 4.6 0 0 0-4.6 4.6c0 3.3 4.6 8.2 4.6 8.2s4.6-4.9 4.6-8.2A4.6 4.6 0 0 0 9 2.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+          <circle cx="9" cy="6.8" r="1.5" stroke="currentColor" stroke-width="1.4" />
+        </svg>
+        <svg v-else-if="props.activeMeasureTool === 'line'" class="rail-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+          <path d="M4.2 13.8 13.8 4.2" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" />
+          <circle cx="4.2" cy="13.8" r="1.6" fill="currentColor" />
+          <circle cx="13.8" cy="4.2" r="1.6" fill="currentColor" />
+        </svg>
+        <svg v-else-if="props.activeMeasureTool === 'polygon'" class="rail-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+          <path d="M9 2.6 14.8 6.8 12.6 14.2H5.4L3.2 6.8 9 2.6Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+        </svg>
+        <svg v-else-if="props.activeMeasureTool === 'circle'" class="rail-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+          <circle cx="9" cy="9" r="5.8" stroke="currentColor" stroke-width="1.5" />
+          <circle cx="9" cy="9" r="1.3" fill="currentColor" />
+        </svg>
+        <svg v-else class="rail-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+          <path d="M12.7 2.8a1.9 1.9 0 0 1 2.7 2.7L6.7 14.2 3 15.2l1-3.7 8.7-8.7Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
         </svg>
         <span v-if="props.measureCount > 0" class="rail-dot" aria-hidden="true"></span>
       </button>
@@ -254,7 +269,24 @@ onBeforeUnmount(() => {
             :aria-checked="props.activeMeasureTool === tool.id"
             @click="handleChooseMeasure(tool.id)"
           >
-            <span>{{ tool.label }}</span>
+            <span class="rp-menu-left">
+              <svg v-if="tool.id === 'pin'" class="rp-menu-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+                <path d="M9 2.2a4.6 4.6 0 0 0-4.6 4.6c0 3.3 4.6 8.2 4.6 8.2s4.6-4.9 4.6-8.2A4.6 4.6 0 0 0 9 2.2Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" />
+                <circle cx="9" cy="6.8" r="1.45" stroke="currentColor" stroke-width="1.35" />
+              </svg>
+              <svg v-else-if="tool.id === 'line'" class="rp-menu-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+                <path d="M4.2 13.8 13.8 4.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+                <circle cx="4.2" cy="13.8" r="1.5" fill="currentColor" />
+                <circle cx="13.8" cy="4.2" r="1.5" fill="currentColor" />
+              </svg>
+              <svg v-else-if="tool.id === 'polygon'" class="rp-menu-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+                <path d="M9 2.6 14.8 6.8 12.6 14.2H5.4L3.2 6.8 9 2.6Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" />
+              </svg>
+              <svg v-else class="rp-menu-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+                <circle cx="9" cy="9" r="5.6" stroke="currentColor" stroke-width="1.45" />
+              </svg>
+              <span>{{ tool.label }}</span>
+            </span>
             <kbd class="rp-kbd">{{ tool.shortcut }}</kbd>
           </button>
         </div>
@@ -316,7 +348,7 @@ onBeforeUnmount(() => {
   z-index: 24;
   width: 44px;
   padding: 5px;
-  border-radius: 14px;
+  border-radius: 16px;
   border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.09));
   background: var(--felt-surface, rgba(252, 253, 255, 0.78));
   backdrop-filter: var(--felt-blur, blur(20px) saturate(170%));
@@ -340,7 +372,7 @@ onBeforeUnmount(() => {
   width: 34px;
   height: 34px;
   border: none;
-  border-radius: 10px;
+  border-radius: 11px;
   background: transparent;
   color: var(--text-secondary, #475569);
   display: inline-flex;
@@ -548,6 +580,20 @@ onBeforeUnmount(() => {
 .rp-menu-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+.rp-menu-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.rp-menu-ico {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  color: currentColor;
 }
 
 .rp-kbd {

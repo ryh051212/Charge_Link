@@ -4319,26 +4319,41 @@ onBeforeUnmount(() => {
         </div>
       </aside>
 
-      <!-- 右下角统一 Atlas 风格可折叠纯白图例浮卡（两页签共用，位于右侧缩放栏左侧） -->
+      <!-- 统一 Atlas / Felt 风格可折叠图例：新增选址下固定在比例尺正上方并采用 44px 侧边图标栏形态 -->
       <div
         class="service-legend-bar is-atlas-legend"
-        :class="{ 'is-collapsed': serviceLegendCollapsed }"
-        :aria-label="isMonitoringTab ? '服务监控图层图例' : '需求分析图层图例'"
+        :class="{
+          'is-collapsed': serviceLegendCollapsed,
+          'is-sites-sidebar': isSitesTab,
+        }"
+        :aria-label="isMonitoringTab ? '服务监控图层图例' : (isSitesTab ? '新增选址图层图例' : '需求分析图层图例')"
       >
         <button
           type="button"
           class="atlas-legend-head"
+          :class="{ 'is-icon-only': isSitesTab && serviceLegendCollapsed }"
+          :title="serviceLegendCollapsed ? '展开图层图例' : '收起图层图例'"
           :aria-expanded="!serviceLegendCollapsed"
           @click="serviceLegendCollapsed = !serviceLegendCollapsed"
         >
           <span class="atlas-legend-label">
-            <svg class="pill-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-              <path d="M7 2.2 12 4.9 7 7.6 2 4.9 7 2.2Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
-              <path d="M2.2 7.8 7 10.4l4.8-2.6" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+            <svg class="pill-sym" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="4.5" cy="4.5" r="1.5" fill="currentColor" />
+              <path d="M8 4.5h5" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" />
+              <circle cx="4.5" cy="8.5" r="1.5" fill="currentColor" />
+              <path d="M8 8.5h5" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" />
+              <circle cx="4.5" cy="12.5" r="1.5" fill="currentColor" />
+              <path d="M8 12.5h5" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" />
             </svg>
-            <span>图例</span>
+            <span v-if="!(isSitesTab && serviceLegendCollapsed)">图例</span>
           </span>
-          <svg class="legend-chevron" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+          <svg
+            v-if="!(isSitesTab && serviceLegendCollapsed)"
+            class="legend-chevron"
+            viewBox="0 0 12 12"
+            fill="none"
+            aria-hidden="true"
+          >
             <path
               :d="serviceLegendCollapsed ? 'M2.5 7.5 6 4l3.5 3.5' : 'M2.5 4.5 6 8l3.5-3.5'"
               stroke="currentColor"
@@ -5540,6 +5555,43 @@ onBeforeUnmount(() => {
   min-width: 78px;
   padding: 5px 10px;
   border-radius: 9px;
+}
+
+/* 新增选址下：将图例迁移到左下角比例尺正上方，采用与左侧工具栏一致的 44px 侧边栏图标触发形式 */
+.service-legend-bar.is-atlas-legend.is-sites-sidebar {
+  left: 14px;
+  bottom: 56px;
+  z-index: 24;
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.09));
+  border-radius: 14px;
+  background: var(--felt-surface, rgba(252, 253, 255, 0.82));
+  backdrop-filter: var(--felt-blur, blur(20px) saturate(170%));
+  -webkit-backdrop-filter: var(--felt-blur, blur(20px) saturate(170%));
+  box-shadow: var(--felt-shadow, 0 8px 24px rgba(15, 23, 42, 0.08));
+}
+
+.service-legend-bar.is-atlas-legend.is-sites-sidebar.is-collapsed {
+  width: 44px;
+  min-width: 44px;
+  height: 44px;
+  padding: 5px;
+  border-radius: 14px;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.atlas-legend-head.is-icon-only {
+  width: 34px;
+  height: 34px;
+  border-radius: 11px;
+  justify-content: center;
+  color: var(--text-secondary, #475569);
+}
+
+.atlas-legend-head.is-icon-only:hover {
+  background: rgba(15, 23, 42, 0.06);
+  color: var(--text-primary, #0f172a);
 }
 
 .atlas-legend-head {
