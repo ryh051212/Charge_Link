@@ -3762,6 +3762,8 @@ defineExpose({
   apply3DCameraPreset,
   resetDistrictView,
   clearMeasurements,
+  toggleSiteRoads,
+  getSiteShowRoads: () => siteShowRoads.value,
   clearServiceStation: clearSelectedServiceStation,
   retryPois: loadWeiduPois,
   retryStations: loadWeiduStations,

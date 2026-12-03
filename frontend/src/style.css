@@ -214,6 +214,53 @@ textarea {
   color: #a1a1aa !important;
 }
 
+:root[data-theme="dark"] .site-tool-rail {
+  border-color: rgba(255, 255, 255, 0.1) !important;
+  background: rgba(24, 24, 27, 0.82) !important;
+}
+
+:root[data-theme="dark"] .site-tool-rail .rail-btn {
+  color: #a1a1aa !important;
+}
+
+:root[data-theme="dark"] .site-tool-rail .rail-btn:hover {
+  background: rgba(255, 255, 255, 0.08) !important;
+  color: #f4f4f5 !important;
+}
+
+:root[data-theme="dark"] .site-tool-rail .rail-btn.is-active {
+  background: rgba(16, 232, 160, 0.16) !important;
+  color: #10e8a0 !important;
+}
+
+:root[data-theme="dark"] .site-tool-rail .rail-sep {
+  background: rgba(255, 255, 255, 0.1) !important;
+}
+
+:root[data-theme="dark"] .site-tool-rail .rail-popover {
+  border-color: rgba(255, 255, 255, 0.1) !important;
+  background: rgba(24, 24, 27, 0.96) !important;
+}
+
+:root[data-theme="dark"] .site-tool-rail .rp-title,
+:root[data-theme="dark"] .site-tool-rail .rp-toggle-row,
+:root[data-theme="dark"] .site-tool-rail .rp-menu-btn {
+  color: #f4f4f5 !important;
+}
+
+:root[data-theme="dark"] .site-tool-rail .rp-seg {
+  background: rgba(255, 255, 255, 0.08) !important;
+}
+
+:root[data-theme="dark"] .site-tool-rail .rp-seg-btn {
+  color: #a1a1aa !important;
+}
+
+:root[data-theme="dark"] .site-tool-rail .rp-seg-btn.is-active {
+  background: rgba(255, 255, 255, 0.16) !important;
+  color: #ffffff !important;
+}
+
 :root[data-theme="dark"] .top-navbar .felt-tool-trigger,
 :root[data-theme="dark"] .top-navbar .felt-icon-btn,
 :root[data-theme="dark"] .top-navbar .felt-text-btn {

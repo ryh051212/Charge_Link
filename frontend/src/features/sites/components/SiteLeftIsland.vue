@@ -9,6 +9,7 @@ import { NATIONAL_SITE_MANDATORY_RULES } from '../models/siteSelection.js'
 //    空间筛选与站型精细参数统一收敛至右侧抽屉 Tab 2「可建与参数」，点击负荷卡规格胶囊或顶部「参数」可一键直达。
 
 const props = defineProps({
+  open: { type: Boolean, default: true },
   planStatus: { type: Object, required: true },
   boundaryGeojson: { type: Object, default: null },
   hexGridGeojson: { type: Object, default: null },
@@ -30,6 +31,7 @@ const props = defineProps({
 })
 
 const emit = defineEmits([
+  'close',
   'scan-point',
   'clear-buffer',
   'select-contour-region',
@@ -38,7 +40,6 @@ const emit = defineEmits([
   'open-params-tab',
 ])
 
-const collapsed = ref(false)
 const islandWidth = ref(332)
 const standardsModalOpen = ref(false)
 const hoveredPin = ref(null)
@@ -554,55 +555,41 @@ function scanFirstRecommendedSpace() {
 
 <template>
   <aside
+    v-if="props.open"
     class="left-island"
-    :class="{ 'is-collapsed': collapsed }"
-    :style="collapsed ? undefined : { width: `${islandWidth}px` }"
+    :style="{ width: `${islandWidth}px` }"
     aria-label="新增选址遥感空白导览与负荷测算工作台"
   >
-    <button
-      v-if="collapsed"
-      type="button"
-      class="expand-fab"
-      title="展开新增选址面板"
-      @click="collapsed = false"
-    >
-      <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-        <path d="M6 3.5L10.5 8 6 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-      </svg>
-      <span>选址</span>
-    </button>
-
-    <template v-else>
-      <header class="island-head">
-        <div class="island-title-wrap">
-          <span class="island-dot" aria-hidden="true"></span>
-          <h2 class="island-title">新增选址</h2>
-          <span class="island-sub-badge">遥感空白筛选</span>
-        </div>
-        <div class="head-actions">
-          <button
-            type="button"
-            class="icon-help-btn"
-            :class="{ 'is-active': standardsModalOpen }"
-            title="国家充电站建设硬性条件（GB/T 50966-2024）"
-            aria-label="查看国家充电站建设硬性条件"
-            @click="standardsModalOpen = true"
-          >
-            ?
-          </button>
-          <button
-            type="button"
-            class="icon-collapse-btn"
-            title="收起面板以全屏看图"
-            aria-label="收起新增选址面板"
-            @click="collapsed = true"
-          >
-            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path d="M10 3.5L5.5 8 10 12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-          </button>
-        </div>
-      </header>
+    <header class="island-head">
+      <div class="island-title-wrap">
+        <span class="island-dot" aria-hidden="true"></span>
+        <h2 class="island-title">新增选址</h2>
+        <span class="island-sub-badge">遥感空白筛选</span>
+      </div>
+      <div class="head-actions">
+        <button
+          type="button"
+          class="icon-help-btn"
+          :class="{ 'is-active': standardsModalOpen }"
+          title="国家充电站建设硬性条件（GB/T 50966-2024）"
+          aria-label="查看国家充电站建设硬性条件"
+          @click="standardsModalOpen = true"
+        >
+          ?
+        </button>
+        <button
+          type="button"
+          class="icon-collapse-btn"
+          title="收起面板以全屏看图"
+          aria-label="收起新增选址面板"
+          @click="emit('close')"
+        >
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M10 3.5L5.5 8 10 12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+      </div>
+    </header>
 
       <div class="island-body">
         <div class="island-plan-context" role="status">
@@ -1037,7 +1024,6 @@ function scanFirstRecommendedSpace() {
         aria-label="拖动调整左侧面板宽度"
         @pointerdown="startResizeWidth"
       ></div>
-    </template>
 
     <!-- 国家充电站建设硬性条件规范弹窗（点击头部右侧 ? 按钮弹出） -->
     <Teleport to="body">
@@ -1098,7 +1084,7 @@ function scanFirstRecommendedSpace() {
 .left-island {
   position: absolute;
   top: var(--nav-float-offset, 70px);
-  left: 14px;
+  left: 68px;
   height: auto;
   max-height: calc(100% - 128px);
   width: 332px;

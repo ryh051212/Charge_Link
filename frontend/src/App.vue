@@ -49,6 +49,7 @@ import {
   computeSpatialCoverageAndEquity,
 } from './features/sites/models/sitePostImpact.js'
 import SiteLeftIsland from './features/sites/components/SiteLeftIsland.vue'
+import SiteLeftToolRail from './features/sites/components/SiteLeftToolRail.vue'
 import SiteCandidateDrawer from './features/sites/components/SiteCandidateDrawer.vue'
 import SiteBottomDock from './features/sites/components/SiteBottomDock.vue'
 import SiteStationConfigModal from './features/sites/components/SiteStationConfigModal.vue'
@@ -208,6 +209,8 @@ const serviceMapContext = ref({
 })
 
 // ==================== 新增选址模块状态（全区供需缺口诊断 → 空白地址发现 → 仿 Atlas 风电缓冲区扫查） ====================
+const siteLeftIslandOpen = ref(true)
+const siteShowRoads = ref(false)
 const siteScenarioData = ref(null)
 const siteLoading = ref(false)
 const siteError = ref('')
@@ -440,6 +443,16 @@ const sitePlanCandidates = computed(() => (
     .map(id => siteZoneCandidates.value.find(candidate => candidate.id === id))
     .filter(Boolean)
 ))
+
+function handleToggleSiteRoads() {
+  demandMapRef.value?.toggleSiteRoads?.()
+  const next = demandMapRef.value?.getSiteShowRoads?.()
+  if (typeof next === 'boolean') {
+    siteShowRoads.value = next
+  } else {
+    siteShowRoads.value = !siteShowRoads.value
+  }
+}
 
 // 三处界面共用当前方案标识。圈选和落点评估期间保留底层对比选项，暂时收起结果和待保存草稿。
 const sitePlanStatus = computed(() => {
@@ -2065,9 +2078,31 @@ onBeforeUnmount(() => {
         />
       </template>
 
-      <!-- 新增选址全屏悬浮层：可建空间筛选左岛 + 精简效益与踏勘右抽屉 + 底部空间覆盖与公平性看板 -->
+      <!-- 新增选址全屏悬浮层：左侧固定图标栏 + 候选站点工作台 + 右抽屉 + 底部雾化看板 -->
       <template v-else-if="activeTab === 'sites'">
+        <SiteLeftToolRail
+          :left-island-open="siteLeftIslandOpen"
+          :site-map-mode="siteMapMode"
+          :has-active-plan="Boolean(siteActivePlan)"
+          :has-saved-range="Boolean(siteBufferCandidate)"
+          :contour-view-mode="siteContourViewMode"
+          :show-roads="siteShowRoads"
+          :active-measure-tool="activeMeasureTool"
+          :measure-count="measureCount"
+          :site-plan-ready="Boolean(sitePlanStatus.hasResult)"
+          @toggle-left-island="siteLeftIslandOpen = !siteLeftIslandOpen"
+          @change-map-mode="mode => { siteMapMode = mode }"
+          @change-contour-view-mode="handleChangeSiteContourViewMode"
+          @toggle-roads="handleToggleSiteRoads"
+          @reset-site-view="handleToggleSiteIndex"
+          @select-measure-tool="handleSelectMeasureTool"
+          @clear-measurements="handleClearMeasurements"
+          @open-site-plans="sitePlansModalOpen = true"
+          @export-site-plan="handleExportSitePlan"
+        />
+
         <SiteLeftIsland
+          :open="siteLeftIslandOpen"
           :plan-status="sitePlanStatus"
           :boundary-geojson="serviceMapContext.boundaryGeojson"
           :hex-grid-geojson="siteAnalysis?.hexGrid"
@@ -2092,6 +2127,7 @@ onBeforeUnmount(() => {
           @place-in-region="({ region }) => region?.centerWgs84 && handlePlaceSiteInBuffer({ lng: region.centerWgs84[0], lat: region.centerWgs84[1], region })"
           @select-candidate="handleFocusSiteCandidate"
           @open-params-tab="handleOpenSiteParamsTab"
+          @close="siteLeftIslandOpen = false"
         />
 
         <SiteCandidateDrawer

@@ -481,10 +481,11 @@ onBeforeUnmount(() => {
         <span>{{ props.roadScenario.label }}</span>
       </span>
 
-      <span class="felt-divider" aria-hidden="true"></span>
+      <span v-if="!isSitesTab" class="felt-divider" aria-hidden="true"></span>
 
-      <!-- 2. 右置 Felt 空间测量工具下拉（Pin / Line / Polygon / Circle） -->
+      <!-- 2. 右置 Felt 空间测量工具下拉（在新增选址模式已归类到左侧固定工具栏，仅在参考视图保留） -->
       <div
+        v-if="!isSitesTab"
         ref="toolsMenuRef"
         class="felt-tools-wrap felt-tip-host"
         :class="{ 'is-popover-open': toolsMenuOpen }"
@@ -711,48 +712,7 @@ onBeforeUnmount(() => {
       </template>
 
       <template v-else-if="isSitesTab">
-        <div class="felt-tip-host is-right">
-          <button
-            type="button"
-            class="felt-text-btn"
-            @click="emit('toggle-site-index')"
-          >
-            重置视图
-          </button>
-          <div class="felt-hover-tip" role="tooltip">
-            <strong>重置选址视图</strong>
-            <span>恢复全区供需缺口总览并收起当前候选点抽屉</span>
-          </div>
-        </div>
-
-        <div class="felt-tip-host is-right">
-          <button
-            type="button"
-            class="felt-text-btn"
-            @click="emit('open-site-plans')"
-          >
-            方案库
-          </button>
-          <div class="felt-hover-tip" role="tooltip">
-            <strong>PostgreSQL 选址方案库</strong>
-            <span>保存当前方案到数据库，支持按情景检索、修改备注与删除</span>
-          </div>
-        </div>
-
-        <div class="felt-tip-host is-right">
-          <button
-            type="button"
-            class="felt-done-btn"
-            :disabled="!props.sitePlanReady"
-            @click="emit('export-site-plan')"
-          >
-            导出方案
-          </button>
-          <div class="felt-hover-tip" role="tooltip">
-            <strong>导出选址方案 JSON</strong>
-            <span>{{ props.sitePlanReady ? '保存当前候选站点参数、10 分钟覆盖与减压评估结果' : '当前选址有结果后即可导出' }}</span>
-          </div>
-        </div>
+        <!-- 新增选址模式下，重置视图 / 方案库 / 导出方案已归类至左侧固定工具栏，保持顶栏极简 -->
       </template>
 
       <template v-else>
