@@ -214,6 +214,7 @@ const siteLayerState = ref({
   showDemandHex: false,
   showServiceVoronoi: false,
   showRoads: false,
+  showSubstations: true,
   stationsVisible: true,
   poiVisible: false,
   enabledPoiCategories: [],
@@ -470,6 +471,11 @@ function handleToggleSiteServiceVoronoi() {
 
 function handleToggleSiteRoads() {
   demandMapRef.value?.toggleSiteRoads?.()
+  syncSiteLayerStateFromMap()
+}
+
+function handleToggleSiteSubstations() {
+  demandMapRef.value?.toggleSiteSubstations?.()
   syncSiteLayerStateFromMap()
 }
 
@@ -2133,6 +2139,7 @@ onBeforeUnmount(() => {
           @toggle-demand-hex="handleToggleSiteDemandHex"
           @toggle-service-voronoi="handleToggleSiteServiceVoronoi"
           @toggle-roads="handleToggleSiteRoads"
+          @toggle-substations="handleToggleSiteSubstations"
           @toggle-stations="handleToggleSiteStations"
           @toggle-poi-visible="handleToggleSitePoiVisible"
           @toggle-poi-category="handleToggleSitePoiCategory"

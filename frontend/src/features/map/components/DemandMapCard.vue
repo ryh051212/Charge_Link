@@ -10,6 +10,7 @@ import {
   fetchWeiduPois,
   fetchWeiduRoadSpeeds,
   fetchWeiduStations,
+  fetchWeiduSubstations,
 } from '../api/mapData.js'
 // 导入高德 JS API 2.0 单例加载器
 import { loadAMapSDK } from '../config/amapLoader.js'
@@ -206,6 +207,7 @@ const siteActiveMode = ref('demand_gap')
 const siteShowRoads = ref(false)
 const siteShowDemandHex = ref(false)
 const siteShowServiceVoronoi = ref(false)
+const siteShowSubstations = ref(true)
 const siteDisplayedMode = computed(() => {
   if (siteActiveMode.value === 'coverage_gain' && !props.siteSelectionContext?.activePlan) return 'demand_gap'
   return siteActiveMode.value
@@ -304,6 +306,10 @@ let boundaryPolygons = []
 let hexPolygonsById = new Map()
 let hexSummariesById = new Map()
 let stationOverlayGroup = null
+let substationOverlayGroup = null
+let substationsAbortController = null
+let substationsLoaded = false
+const substationMarkers = []
 let stationMarkerItems = []
 let selectedServiceHaloMarker = null
 let roadOverlayGroup = null
@@ -2692,11 +2698,111 @@ function toggleSiteServiceVoronoi() {
   syncVoronoiVisibility()
 }
 
+function syncSubstationsVisibility() {
+  if (!substationOverlayGroup) return
+  const shouldShow = isSitesTab.value && siteShowSubstations.value
+  if (shouldShow) substationOverlayGroup.show()
+  else substationOverlayGroup.hide()
+}
+
+async function loadWeiduSubstations() {
+  if (substationsLoaded || !map || !AMapRef) return
+  substationsAbortController?.abort()
+  const controller = new AbortController()
+  substationsAbortController = controller
+
+  try {
+    const [pointsGeo, polygonsGeo] = await Promise.all([
+      fetchWeiduSubstations({ shape: 'points', signal: controller.signal }),
+      fetchWeiduSubstations({ shape: 'polygons', signal: controller.signal }),
+    ])
+    if (isUnmounted || !map || !AMapRef) return
+
+    if (substationOverlayGroup) {
+      map.remove(substationOverlayGroup)
+      substationOverlayGroup = null
+    }
+    substationMarkers.length = 0
+
+    const gcjPolys = toMapGeoJSON(polygonsGeo)
+    const gcjPoints = toMapGeoJSON(pointsGeo)
+    const overlays = []
+
+    // 1. 变电站站区轮廓面
+    for (const feat of gcjPolys.features || []) {
+      const ring = feat?.geometry?.coordinates?.[0]
+      if (!Array.isArray(ring) || ring.length < 3) continue
+      const kv = feat?.properties?.voltage_kv_max
+      const strokeColor = kv >= 220 ? '#9333ea' : (kv >= 110 ? '#d97706' : '#0284c7')
+      const poly = new AMapRef.Polygon({
+        path: ring,
+        fillColor: strokeColor,
+        fillOpacity: 0.16,
+        strokeColor,
+        strokeWeight: 1.4,
+        strokeOpacity: 0.78,
+        zIndex: 28,
+        bubble: true,
+      })
+      overlays.push(poly)
+    }
+
+    // 2. 变电站电力节点标志（电压分级徽标 + 悬停信息提示）
+    for (const feat of gcjPoints.features || []) {
+      const coords = feat?.geometry?.coordinates
+      if (!Array.isArray(coords) || coords.length < 2) continue
+      const p = feat.properties || {}
+      const kv = p.voltage_kv_max
+      const kvLabel = kv ? `${kv}kV` : '变电站'
+      const badgeColor = kv >= 220 ? '#9333ea' : (kv >= 110 ? '#d97706' : '#0284c7')
+      const title = p.name || (p.nearest_roads_hint ? `${kvLabel}（${p.nearest_roads_hint.split('、')[0]}）` : kvLabel)
+      const areaText = p.area_m2 ? ` · 约 ${Math.round(p.area_m2)}㎡` : ''
+      const scopeText = p.inside_weidu ? '魏都区内' : `距边界 ${p.dist_to_weidu_m ?? '—'}m`
+
+      const el = document.createElement('div')
+      el.className = 'amap-substation-pin'
+      el.title = `${title} · ${kvLabel} · ${scopeText}${areaText}`
+      el.innerHTML = `<span class="sub-pin-badge" style="background:${badgeColor};">⚡ ${kvLabel}</span>`
+
+      const marker = new AMapRef.Marker({
+        position: coords,
+        content: el,
+        offset: new AMapRef.Pixel(-24, -12),
+        zIndex: 66,
+        bubble: true,
+      })
+      substationMarkers.push(marker)
+      overlays.push(marker)
+    }
+
+    if (overlays.length > 0) {
+      substationOverlayGroup = new AMapRef.OverlayGroup(overlays)
+      map.add(substationOverlayGroup)
+      syncSubstationsVisibility()
+    }
+    substationsLoaded = true
+  } catch (error) {
+    if (error?.name !== 'AbortError') {
+      // 变电站为参考图层，静默降级不阻断主选址
+      console.warn('加载魏都区变电站数据失败：', error)
+    }
+  }
+}
+
+function toggleSiteSubstations() {
+  siteShowSubstations.value = !siteShowSubstations.value
+  if (siteShowSubstations.value && !substationsLoaded) {
+    void loadWeiduSubstations()
+  }
+  syncSubstationsVisibility()
+}
+
 function getSiteLayerState() {
   return {
     showDemandHex: siteShowDemandHex.value,
     showServiceVoronoi: siteShowServiceVoronoi.value,
     showRoads: siteShowRoads.value,
+    showSubstations: siteShowSubstations.value,
     stationsVisible: stationsVisible.value,
     poiVisible: poiVisible.value,
     enabledPoiCategories: [...enabledPoiCategories.value],
@@ -3417,15 +3523,18 @@ watch(isSitesTab, nextSites => {
     }
     calloutOpen.value = false
     void loadServiceRoadData()
+    void loadWeiduSubstations()
     if (siteShowServiceVoronoi.value && !serviceVoronoiPayload.value) {
       void loadServiceVoronoiData()
     }
     syncStationMarkerStyles()
     syncRoadNetworkStyles()
     syncVoronoiVisibility()
+    syncSubstationsVisibility()
     syncSiteSelectionOverlays({ fitView: true })
   } else {
     clearSiteSelectionOverlays()
+    syncSubstationsVisibility()
     lastFittedSiteZoneId = ''
     if (!isMonitoringTab.value && hexGridVisible.value) {
       for (const polygon of hexPolygonsById.values()) {
@@ -3803,6 +3912,7 @@ defineExpose({
   toggleSiteRoads,
   toggleSiteDemandHex,
   toggleSiteServiceVoronoi,
+  toggleSiteSubstations,
   getSiteShowRoads: () => siteShowRoads.value,
   getSiteLayerState,
   clearServiceStation: clearSelectedServiceStation,
@@ -3910,6 +4020,7 @@ onMounted(async () => {
       void loadServiceVoronoiData()
     } else if (isSitesTab.value) {
       void loadServiceRoadData()
+      void loadWeiduSubstations()
     }
     rebuildRoadPolylinesIfReady()
     rebuildVoronoiPolygonsIfReady()
@@ -3988,6 +4099,12 @@ onBeforeUnmount(() => {
     if (stationOverlayGroup) {
       map.remove(stationOverlayGroup)
       stationOverlayGroup = null
+    }
+    substationsAbortController?.abort()
+    substationsAbortController = null
+    if (substationOverlayGroup) {
+      map.remove(substationOverlayGroup)
+      substationOverlayGroup = null
     }
     if (boundaryPolygons.length > 0) {
       map.remove(boundaryPolygons)
@@ -6713,5 +6830,24 @@ onBeforeUnmount(() => {
   border-color: #854d0e;
   color: #422006;
   transform: scale(1.06);
+}
+
+:global(.amap-substation-pin) {
+  pointer-events: auto;
+}
+
+:global(.amap-substation-pin .sub-pin-badge) {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1.5px solid #ffffff;
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.3;
+  white-space: nowrap;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.28);
 }
 </style>

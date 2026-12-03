@@ -34,6 +34,8 @@ export const ASSET_FILES = {
   stations: '99_新数据待整理/魏都区充电站247情景补全_S04_20261122/charging_stations_247_s04_enriched.geojson',
   // S08 物理去重与楼内/地库识别充电站集（剔除 2 换电站、合并 22 组 <=45m 同址重复/同场站点，保留原始 247 不覆盖）
   stationsDedup: '99_新数据待整理/魏都区充电站物理去重_S08_20261129/charging_stations_physical_dedup_s08.geojson',
+  substationsPoints: '99_新数据待整理/魏都区变电站数据_20261203/weidu_substations_osm_points_20261203_v01.geojson',
+  substationsPolygons: '99_新数据待整理/魏都区变电站数据_20261203/weidu_substations_osm_polygons_20261203_v01.geojson',
   // 原始 247 座高德充电地点底表（只读保留）
   stationsRaw247: '02_研究区基础数据/charging/charging_stations.geojson',
   // S04 情景配套参数与原始 276 站点参考表（按白名单只读访问）

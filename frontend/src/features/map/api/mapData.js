@@ -350,3 +350,24 @@ export async function fetchNearbyStations({
   }
   return data
 }
+
+/**
+ * 读取魏都区及周边 21 座变电站 GeoJSON（EPSG:4326）
+ * @param {{ shape?: 'points'|'polygons', signal?: AbortSignal }} [options]
+ */
+export async function fetchWeiduSubstations({ shape = 'points', signal } = {}) {
+  const safeShape = shape === 'polygons' ? 'polygons' : 'points'
+  const res = await fetch(`/api/substations?shape=${safeShape}`, {
+    method: 'GET',
+    signal,
+    headers: { Accept: 'application/json' },
+  })
+  if (!res.ok) {
+    throw new Error(`加载变电站数据失败（HTTP ${res.status}）`)
+  }
+  const geojson = await res.json()
+  if (!geojson || geojson.type !== 'FeatureCollection' || !Array.isArray(geojson.features)) {
+    throw new Error('变电站 GeoJSON 格式无效')
+  }
+  return geojson
+}

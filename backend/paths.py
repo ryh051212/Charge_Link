@@ -34,6 +34,9 @@ ASSET_FILES: dict[str, str] = {
     "stations": "99_新数据待整理/魏都区充电站247情景补全_S04_20261122/charging_stations_247_s04_enriched.geojson",
     # S08 物理去重与楼内/地库识别后的实体充电站集（用于 3D 防穿模展示）
     "stationsDedup": "99_新数据待整理/魏都区充电站物理去重_S08_20261129/charging_stations_physical_dedup_s08.geojson",
+    # 魏都区及周边 10km 变电站空间数据（OSM 21 座，EPSG:4326）
+    "substationsPoints": "99_新数据待整理/魏都区变电站数据_20261203/weidu_substations_osm_points_20261203_v01.geojson",
+    "substationsPolygons": "99_新数据待整理/魏都区变电站数据_20261203/weidu_substations_osm_polygons_20261203_v01.geojson",
     # S06 多源融合路网速度与拥堵情景 GeoJSON
     "roadSpeeds": "99_新数据待整理/魏都区路网速度与拥堵情景_S06_20261124/weidu_roads_speed_scenarios.geojson",
     # S06 247 座充电站分时路网服务能力标注 JSON

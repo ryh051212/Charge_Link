@@ -27,12 +27,13 @@ const props = defineProps({
     type: String,
     default: 'vector',
   },
-  layerState: {
+    layerState: {
     type: Object,
     default: () => ({
       showDemandHex: false,
       showServiceVoronoi: false,
       showRoads: false,
+      showSubstations: true,
       stationsVisible: true,
       poiVisible: false,
       enabledPoiCategories: [],
@@ -60,6 +61,7 @@ const emit = defineEmits([
   'toggle-demand-hex',
   'toggle-service-voronoi',
   'toggle-roads',
+  'toggle-substations',
   'toggle-stations',
   'toggle-poi-visible',
   'toggle-poi-category',
@@ -312,6 +314,32 @@ onBeforeUnmount(() => {
             <span class="rp-layer-name">分时道路拥堵</span>
             <span class="rp-eye" :class="{ 'is-on': props.layerState?.showRoads }" aria-hidden="true">
               <svg v-if="props.layerState?.showRoads" viewBox="0 0 16 16" width="14" height="14" fill="none">
+                <path d="M1.8 8s2.4-4 6.2-4 6.2 4 6.2 4-2.4 4-6.2 4-6.2-4-6.2-4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                <circle cx="8" cy="8" r="1.7" fill="currentColor" />
+              </svg>
+              <svg v-else viewBox="0 0 16 16" width="14" height="14" fill="none">
+                <path d="M2.2 8s2.2-3.4 5.8-3.4c1 0 2 .3 2.8.7M13.8 8s-2.2 3.4-5.8 3.4c-1 0-2-.3-2.8-.7M2.6 13.4 13.4 2.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+              </svg>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            class="rp-layer-row"
+            :class="{ 'is-on': props.layerState?.showSubstations }"
+            :aria-pressed="Boolean(props.layerState?.showSubstations)"
+            @click="emit('toggle-substations')"
+          >
+            <span class="rp-sym-box" aria-hidden="true">
+              <svg viewBox="0 0 18 18" width="16" height="16" fill="none">
+                <path d="M9 2.2 14.5 9 9 15.8 3.5 9 9 2.2Z" fill="rgba(147, 51, 234, 0.16)" stroke="#9333ea" stroke-width="1.35" stroke-linejoin="round" />
+                <path d="M9.6 5.4 7.2 9.2h2l-.7 3.4 2.4-3.8h-2l.7-3.4Z" fill="#9333ea" />
+              </svg>
+            </span>
+            <span class="rp-layer-name">电网变电站</span>
+            <span class="rp-layer-count">21</span>
+            <span class="rp-eye" :class="{ 'is-on': props.layerState?.showSubstations }" aria-hidden="true">
+              <svg v-if="props.layerState?.showSubstations" viewBox="0 0 16 16" width="14" height="14" fill="none">
                 <path d="M1.8 8s2.4-4 6.2-4 6.2 4 6.2 4-2.4 4-6.2 4-6.2-4-6.2-4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
                 <circle cx="8" cy="8" r="1.7" fill="currentColor" />
               </svg>

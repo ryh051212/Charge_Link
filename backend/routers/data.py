@@ -83,6 +83,13 @@ def read_stations_dedup() -> Response:
     return serve_controlled_asset("stationsDedup", GEOJSON_MEDIA_TYPE)
 
 
+@router.get("/api/substations")
+def read_substations(shape: str = Query(default="points")) -> Response:
+    """读取魏都区及周边 21 座变电站 GeoJSON（points 或 polygons）。"""
+    asset_key = "substationsPolygons" if shape == "polygons" else "substationsPoints"
+    return serve_controlled_asset(asset_key, GEOJSON_MEDIA_TYPE)
+
+
 @router.get("/api/road-speeds")
 def read_road_speeds() -> Response:
     """读取 S06 多源融合路网速度与拥堵情景 GeoJSON。"""
