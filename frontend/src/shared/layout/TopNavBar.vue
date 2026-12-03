@@ -301,35 +301,19 @@ onBeforeUnmount(() => {
       <span class="felt-divider" aria-hidden="true"></span>
 
       <nav class="nav-tabs" aria-label="分析模块导航">
-        <template v-for="(tab, index) in props.navTabs" :key="tab.key">
-          <!-- 在主决策工作台与后面的独立参考视图之间加入极细分隔线 -->
-          <span
-            v-if="index > 0 && props.navTabs[index - 1]?.role === 'decision' && tab.role !== 'decision'"
-            class="nav-group-sep"
-            aria-hidden="true"
-          ></span>
-
-          <div class="felt-tip-host">
+        <!-- 主工作台（新增选址）：独立高对比核心入口 -->
+        <template v-for="tab in props.navTabs" :key="tab.key">
+          <div v-if="tab.role === 'decision'" class="felt-tip-host">
             <button
               type="button"
-              class="nav-tab"
-              :class="{
-                'is-active': props.activeTab === tab.key,
-                'is-reference': tab.role !== 'decision',
-              }"
+              class="nav-tab nav-primary-btn"
+              :class="{ 'is-active': props.activeTab === tab.key }"
               :aria-current="props.activeTab === tab.key ? 'page' : undefined"
               @click="emit('select-tab', tab.key)"
             >
-              <svg v-if="tab.key === 'demand'" class="tab-sym" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <path d="M8 2 13.2 5v6L8 14 2.8 11V5L8 2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
-                <path d="M8 6.2v3.6M6.2 8h3.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
-              </svg>
-              <svg v-else-if="tab.key === 'monitoring'" class="tab-sym" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <path d="M9.1 1.8 3.8 9.2h4l-.9 5 5.3-7.4h-4l.9-5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
-              </svg>
-              <svg v-else class="tab-sym" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <path d="M8 1.9a4.4 4.4 0 0 0-4.4 4.4c0 3.1 4.4 7.7 4.4 7.7s4.4-4.6 4.4-7.7A4.4 4.4 0 0 0 8 1.9Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
-                <circle cx="8" cy="6.3" r="1.45" stroke="currentColor" stroke-width="1.35" />
+              <svg class="tab-sym is-primary-sym" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M8 1.9a4.4 4.4 0 0 0-4.4 4.4c0 3.1 4.4 7.7 4.4 7.7s4.4-4.6 4.4-7.7A4.4 4.4 0 0 0 8 1.9Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+                <circle cx="8" cy="6.3" r="1.45" stroke="currentColor" stroke-width="1.4" />
               </svg>
               <span>{{ tab.label }}</span>
             </button>
@@ -340,6 +324,38 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </template>
+
+        <!-- 参考视图组（需求分析、服务监控）：字号降一档、弱化背景，作为选址的辅助参考 -->
+        <div class="nav-ref-group" role="group" aria-label="参考分析视图">
+          <span class="nav-ref-label">参考</span>
+          <div
+            v-for="tab in props.navTabs.filter(item => item.role !== 'decision')"
+            :key="tab.key"
+            class="felt-tip-host"
+          >
+            <button
+              type="button"
+              class="nav-tab nav-ref-btn"
+              :class="{ 'is-active': props.activeTab === tab.key }"
+              :aria-current="props.activeTab === tab.key ? 'page' : undefined"
+              @click="emit('select-tab', tab.key)"
+            >
+              <svg v-if="tab.key === 'demand'" class="tab-sym is-ref-sym" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M8 2 13.2 5v6L8 14 2.8 11V5L8 2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                <path d="M8 6.2v3.6M6.2 8h3.6" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
+              </svg>
+              <svg v-else class="tab-sym is-ref-sym" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M9.1 1.8 3.8 9.2h4l-.9 5 5.3-7.4h-4l.9-5Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+              </svg>
+              <span>{{ tab.label }}</span>
+            </button>
+
+            <div class="felt-hover-tip" role="tooltip">
+              <strong>{{ TAB_TOOLTIP_BY_KEY[tab.key]?.title || tab.label }}</strong>
+              <span>{{ TAB_TOOLTIP_BY_KEY[tab.key]?.desc || '' }}</span>
+            </div>
+          </div>
+        </div>
       </nav>
     </div>
 
@@ -939,68 +955,104 @@ onBeforeUnmount(() => {
   color: #6b7280;
 }
 
-/* 极简分段滑槽：将核心选址工作台与参考视图统一收拢 */
+/* 双层主次导航容器：主工作台独立突出 + 参考视图收拢降阶 */
 .nav-tabs {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border-radius: 10px;
-  background: rgba(24, 24, 27, 0.045);
-}
-
-.nav-group-sep {
-  width: 1px;
-  height: 14px;
-  margin: 0 2px;
-  background: rgba(24, 24, 27, 0.12);
-  flex-shrink: 0;
+  gap: 8px;
 }
 
 .nav-tab {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 26px;
-  padding: 0 9px;
-  border: none;
-  border-radius: 8px;
+  border: 1px solid transparent;
   background: transparent;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-primary, #18181b);
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
 }
 
-/* 参考视图在未激活时文字稍淡，自然衬托首位的主工作台 */
-.nav-tab.is-reference:not(.is-active) {
-  font-weight: 500;
-  color: var(--text-muted, #71717a);
-}
-
-.nav-tab:hover {
-  background: rgba(255, 255, 255, 0.5);
+/* 主工作台按钮（新增选址）：13px 加粗，激活时炭黑实心底 + 白字 */
+.nav-primary-btn {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 9px;
+  border-color: rgba(24, 24, 27, 0.14);
+  background: rgba(255, 255, 255, 0.72);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
   color: var(--text-primary, #18181b);
 }
 
-.nav-tab.is-active {
+.nav-primary-btn:hover {
+  background: rgba(255, 255, 255, 0.96);
+  border-color: rgba(24, 24, 27, 0.24);
+}
+
+.nav-primary-btn.is-active {
+  background: #18181b;
+  border-color: #18181b;
+  color: #ffffff;
+  box-shadow: 0 2px 6px rgba(24, 24, 27, 0.18);
+}
+
+.is-primary-sym {
+  width: 14.5px;
+  height: 14.5px;
+  flex-shrink: 0;
+}
+
+/* 参考视图组：11.5px 轻文字 + 浅灰外框 */
+.nav-ref-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 3px 2px 7px;
+  border-radius: 8px;
+  background: rgba(24, 24, 27, 0.04);
+}
+
+.nav-ref-label {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-muted, #9ca3af);
+  margin-right: 3px;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.nav-ref-btn {
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--text-secondary, #6b7280);
+}
+
+.nav-ref-btn:hover {
+  background: rgba(255, 255, 255, 0.65);
+  color: var(--text-primary, #18181b);
+}
+
+.nav-ref-btn.is-active {
   background: rgba(255, 255, 255, 0.96);
   color: var(--text-primary, #18181b);
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(24, 24, 27, 0.08);
+  box-shadow: 0 1px 2px rgba(24, 24, 27, 0.07);
 }
 
-.tab-sym {
-  width: 14px;
-  height: 14px;
+.is-ref-sym {
+  width: 12.5px;
+  height: 12.5px;
   flex-shrink: 0;
-  color: currentColor;
+  opacity: 0.85;
 }
 
-.nav-tab.is-active .tab-sym {
-  color: #2563eb;
+.nav-ref-btn.is-active .is-ref-sym {
+  opacity: 1;
 }
 
 /* ==================== 中区：Felt 测量下拉 + 点击展开式时间情景 ==================== */
