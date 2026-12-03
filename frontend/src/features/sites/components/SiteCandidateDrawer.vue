@@ -126,25 +126,50 @@ const loadEcon = computed(() => props.postImpact?.loadEcon || null)
 
 const substationSummary = computed(() => {
   const kva = loadEcon.value?.transformerKva || props.stationConfig?.transformerKva || 800
-  const peakPct = loadEcon.value?.peakTransformerLoadPct
+  const peakPct = typeof loadEcon.value?.peakTransformerLoadPct === 'number'
+    ? loadEcon.value.peakTransformerLoadPct
+    : null
   const gridId = candidate.value?.gridId || '魏都片区'
   let marginText = '裕度充足，可常规报装'
   let marginTone = 'is-emerald'
-  if (typeof peakPct === 'number') {
-    if (peakPct >= 88) {
-      marginText = '高峰接近满载，建议专线增容'
+  if (peakPct !== null) {
+    if (peakPct >= 85) {
+      marginText = '高峰超 85% 警戒线，建议专线增容'
       marginTone = 'is-amber'
-    } else if (peakPct >= 72) {
-      marginText = '高峰负荷适中，需核查台区余量'
+    } else if (peakPct >= 70) {
+      marginText = '负荷适中，接近警戒需核查余量'
       marginTone = 'is-blue'
     }
   }
   return {
     kva,
-    peakPct: typeof peakPct === 'number' ? `${peakPct}%` : '待测算',
-    feedSource: `${gridId} 10kV 公共配电网`,
+    peakPctValue: peakPct ?? 0,
+    peakPct: peakPct !== null ? `${peakPct}%` : '待测算',
+    feedSource: `${gridId} 10kV`,
     marginText,
     marginTone,
+  }
+})
+
+const costVisual = computed(() => {
+  const equip = loadEcon.value?.equipmentCostWan ?? 0
+  const land = loadEcon.value?.landCostWan ?? 0
+  const total = loadEcon.value?.totalInvestWan ?? 0
+  const equipPct = total > 0 ? Math.round((equip / total) * 100) : 75
+  const landPct = Math.max(0, 100 - equipPct)
+  const price = candidate.value?.estimatedLandPricePerM2
+  // 魏都区常见参考地价区间 1200 ~ 3600 元/㎡ 映射标尺位置
+  const priceMarkerPct = typeof price === 'number'
+    ? Math.max(6, Math.min(94, Math.round(((price - 1200) / 2400) * 100)))
+    : 45
+  return {
+    equip,
+    land,
+    total,
+    equipPct,
+    landPct,
+    price,
+    priceMarkerPct,
   }
 })
 
@@ -465,92 +490,120 @@ const regionCoordText = computed(() => {
         </button>
       </div>
 
-      <!-- Tab 1：2D 聚焦地价成本与周围变电站/配电情况；载体与核验统一放进 3D 勘验 -->
+      <!-- Tab 1：2D 图形化展示地价成本与周围变电站/配电条件 -->
       <div v-if="drawerTab === 'area'" class="drawer-scroll">
-        <!-- 1. 地价与建站成本 -->
-        <section class="compact-card" aria-label="地价与建站成本">
+        <!-- 1. 地价与建站成本（图化：投资双色堆叠条 + 地价区间标尺） -->
+        <section class="compact-card visual-card" aria-label="地价与建站成本">
           <div class="card-head-row">
             <span class="card-title">地价与建站成本</span>
             <span class="meta-tag">{{ candidate.gridId || candidate.zoneCode || '魏都区' }}</span>
           </div>
 
-          <div class="area-summary-strip">
-            <div class="as-cell">
-              <span>参考地价</span>
-              <strong class="is-emerald">
-                {{ candidate.estimatedLandPricePerM2 != null ? `¥${candidate.estimatedLandPricePerM2.toLocaleString()}/㎡` : '—' }}
+          <div class="hero-metric-row">
+            <div class="hm-primary">
+              <span class="hm-label">静态总投资</span>
+              <strong class="hm-value">{{ costVisual.total || '—' }} <em>万</em></strong>
+            </div>
+            <div class="hm-secondary">
+              <span class="hm-label">参考地价</span>
+              <strong class="hm-price">
+                {{ costVisual.price != null ? `¥${costVisual.price.toLocaleString()}/㎡` : '—' }}
               </strong>
             </div>
-            <div class="as-cell">
-              <span>情景用地成本</span>
-              <strong>{{ loadEcon?.landCostWan != null ? `${loadEcon.landCostWan} 万` : '—' }}</strong>
+          </div>
+
+          <!-- 投资构成比例条 -->
+          <div class="stacked-cost-block">
+            <div class="stacked-bar" aria-hidden="true">
+              <span class="sb-equip" :style="{ width: `${costVisual.equipPct}%` }"></span>
+              <span class="sb-land" :style="{ width: `${costVisual.landPct}%` }"></span>
             </div>
-            <div class="as-cell">
-              <span>静态总投资</span>
-              <strong class="is-blue">{{ loadEcon?.totalInvestWan != null ? `${loadEcon.totalInvestWan} 万` : '—' }}</strong>
+            <div class="stacked-legend">
+              <span><i class="dot is-equip"></i>设备 {{ costVisual.equip }}万 ({{ costVisual.equipPct }}%)</span>
+              <span><i class="dot is-land"></i>用地 {{ costVisual.land }}万 ({{ costVisual.landPct }}%)</span>
             </div>
           </div>
 
-          <div class="detail-list">
-            <div class="detail-row">
-              <span class="detail-k">设备投入估算</span>
-              <span class="detail-v">{{ loadEcon?.equipmentCostWan != null ? `${loadEcon.equipmentCostWan} 万元` : '—' }}</span>
+          <!-- 地价区间标尺 -->
+          <div class="land-ruler-block">
+            <div class="lr-head">
+              <span>区域地价分位</span>
+              <span class="lr-badge">{{ candidate.costPerformanceLabel || '性价比适中' }}</span>
             </div>
-            <div class="detail-row">
-              <span class="detail-k">性价比评估</span>
-              <span class="detail-v">{{ candidate.costPerformanceLabel || '性价比适中' }}</span>
+            <div class="lr-track" aria-hidden="true">
+              <span class="lr-marker" :style="{ left: `${costVisual.priceMarkerPct}%` }"></span>
+            </div>
+            <div class="lr-ticks">
+              <span>低价 ¥1.2k</span>
+              <span>中位 ¥2.4k</span>
+              <span>高价 ¥3.6k+</span>
             </div>
           </div>
         </section>
 
-        <!-- 2. 周围变电站与配电情况 -->
-        <section class="compact-card" aria-label="周围变电站与配电条件">
+        <!-- 2. 周围变电站与配电（图化：供电拓扑微图 + 配变负载警戒条） -->
+        <section class="compact-card visual-card" aria-label="周围变电站与配电条件">
           <div class="card-head-row">
             <span class="card-title">周围变电站与配电</span>
-            <span class="meta-tag" :class="substationSummary.marginTone">{{ substationSummary.peakPct }} 峰值负载</span>
+            <span class="load-pill" :class="substationSummary.marginTone">峰值 {{ substationSummary.peakPct }}</span>
           </div>
 
-          <div class="detail-list">
-            <div class="detail-row">
-              <span class="detail-k">拟接供电网络</span>
-              <span class="detail-v">{{ substationSummary.feedSource }}</span>
+          <!-- 供电拓扑微图 -->
+          <div class="power-topo" aria-label="配电接入拓扑">
+            <div class="pt-node">
+              <span class="pt-k">10kV 配网</span>
+              <strong>{{ substationSummary.feedSource }}</strong>
             </div>
-            <div class="detail-row">
-              <span class="detail-k">推荐配变容量</span>
-              <span class="detail-v">{{ substationSummary.kva }} kVA（{{ props.stationConfig?.gunCount ?? 10 }} 枪）</span>
+            <div class="pt-link">
+              <span class="pt-dist">{{ candidate.snapDistM != null ? `${candidate.snapDistM}m` : '近接' }}</span>
+              <i class="pt-line" aria-hidden="true"></i>
             </div>
-            <div class="detail-row">
-              <span class="detail-k">接电裕度判断</span>
-              <span class="detail-v" :class="substationSummary.marginTone">{{ substationSummary.marginText }}</span>
+            <div class="pt-node is-center">
+              <span class="pt-k">拟配箱变</span>
+              <strong>{{ substationSummary.kva }} kVA</strong>
             </div>
-            <div class="detail-row">
-              <span class="detail-k">最近接入道路</span>
-              <span class="detail-v">
-                {{ candidate.snappedRoadName || '片区支路' }}
-                <template v-if="candidate.snapDistM != null">（约 {{ candidate.snapDistM }}m）</template>
-              </span>
+            <div class="pt-link is-short">
+              <i class="pt-line" aria-hidden="true"></i>
             </div>
-            <div class="detail-row">
-              <span class="detail-k">最近既有站</span>
-              <span class="detail-v">
-                {{ candidateNearestStation.name || '周边暂无紧邻既有站' }}
-                <template v-if="candidateNearestStation.distM != null">（{{ candidateNearestStation.distM }}m）</template>
+            <div class="pt-node">
+              <span class="pt-k">终端配置</span>
+              <strong>{{ props.stationConfig?.gunCount ?? 10 }} 枪</strong>
+            </div>
+          </div>
+
+          <!-- 配变负载警戒条（85% 警戒刻度线） -->
+          <div class="load-gauge-block">
+            <div class="lg-track">
+              <span
+                class="lg-fill"
+                :class="substationSummary.marginTone"
+                :style="{ width: `${Math.min(100, substationSummary.peakPctValue)}%` }"
+              ></span>
+              <span class="lg-threshold" title="85% 配变安全警戒线"></span>
+            </div>
+            <div class="lg-foot">
+              <span :class="substationSummary.marginTone">{{ substationSummary.marginText }}</span>
+              <span class="lg-station">
+                {{ candidateNearestStation.name ? `邻站 ${candidateNearestStation.distM ?? '—'}m` : '周边无紧邻既有站' }}
               </span>
             </div>
           </div>
         </section>
 
-        <!-- 3. 3D 勘验引导入口（将周边可用载体、空间/踏勘核验与电网曲线收拢于 3D 界面） -->
-        <button
-          type="button"
-          class="inspect-3d-cta"
-          @click="emit('open-3d-preview')"
-        >
-          <span>进入 3D 实地勘验（可用载体 · 核验 · 电网负荷）</span>
-          <span aria-hidden="true">→</span>
-        </button>
-
+        <!-- 3. 底部简洁并排双按钮（去掉重复的长条蓝按钮） -->
         <div class="action-row">
+          <button
+            type="button"
+            class="secondary-3d-cta"
+            title="在 3D 实景中核验周边可用载体、踏勘条件与电网负荷"
+            @click="emit('open-3d-preview')"
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+              <path d="M8 2 13.5 5v6L8 14 2.5 11V5L8 2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+              <path d="M8 8v6M8 8l5.5-3M8 8 2.5 5" stroke="currentColor" stroke-width="1.2" />
+            </svg>
+            <span>3D 实地勘验</span>
+          </button>
           <button type="button" class="primary-cta" @click="emit('apply-only-plan', candidate.id)">
             仅看建 {{ candidate.code }}
           </button>
@@ -560,7 +613,7 @@ const regionCoordText = computed(() => {
             class="danger-cta"
             @click="emit('remove-custom-candidate', candidate.id)"
           >
-            清除范围
+            清除
           </button>
         </div>
       </div>
@@ -1159,29 +1212,312 @@ const regionCoordText = computed(() => {
 .view-btn { height: 24px; border: none; border-radius: 6px; background: transparent; font-size: 10px; font-weight: 500; color: #475569; cursor: pointer; }
 .view-btn.is-active { background: rgba(255, 255, 255, 0.92); color: #2563eb; font-weight: 600; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08); }
 
-.action-row { display: flex; gap: 7px; }
-.inspect-3d-cta {
-  width: 100%;
+.visual-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hero-metric-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.hm-primary,
+.hm-secondary {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hm-secondary {
+  align-items: flex-end;
+}
+
+.hm-label {
+  font-size: 10.5px;
+  color: #64748b;
+}
+
+.hm-value {
+  font-size: 20px;
+  font-weight: 700;
+  color: #0f172a;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+
+.hm-value em {
+  font-style: normal;
+  font-size: 11px;
+  font-weight: 500;
+  color: #64748b;
+}
+
+.hm-price {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #059669;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 成本堆叠条 */
+.stacked-cost-block {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.stacked-bar {
+  height: 7px;
+  border-radius: 999px;
+  overflow: hidden;
+  display: flex;
+  gap: 2px;
+  background: rgba(15, 23, 42, 0.06);
+}
+
+.sb-equip {
+  background: #2563eb;
+  border-radius: 999px 0 0 999px;
+}
+
+.sb-land {
+  background: #10b981;
+  border-radius: 0 999px 999px 0;
+}
+
+.stacked-legend {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 9px 12px;
+  font-size: 10.5px;
+  color: #475569;
+  font-variant-numeric: tabular-nums;
+}
+
+.stacked-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.dot.is-equip { background: #2563eb; }
+.dot.is-land { background: #10b981; }
+
+/* 地价区间标尺 */
+.land-ruler-block {
+  padding-top: 6px;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.lr-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: #64748b;
+}
+
+.lr-badge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.1);
+  color: #059669;
+  font-weight: 600;
+}
+
+.lr-track {
+  position: relative;
+  height: 5px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #10b981 0%, #3b82f6 52%, #f59e0b 100%);
+  opacity: 0.78;
+}
+
+.lr-marker {
+  position: absolute;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 2.5px solid #0f172a;
+  transform: translate(-50%, -50%);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.28);
+}
+
+.lr-ticks {
+  display: flex;
+  justify-content: space-between;
+  font-size: 9.5px;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 供电拓扑微图 */
+.load-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.load-pill.is-emerald { background: rgba(16, 185, 129, 0.12); color: #059669; }
+.load-pill.is-blue { background: rgba(37, 99, 235, 0.1); color: #1d4ed8; }
+.load-pill.is-amber { background: rgba(245, 158, 11, 0.14); color: #b45309; }
+
+.power-topo {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 8px 6px;
   border-radius: 10px;
-  border: 1px solid rgba(37, 99, 235, 0.25);
-  background: rgba(37, 99, 235, 0.08);
-  color: #1d4ed8;
+  background: rgba(248, 250, 252, 0.92);
+  border: 1px solid rgba(15, 23, 42, 0.06);
+}
+
+.pt-node {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 6px;
+  border-radius: 7px;
+  background: #ffffff;
+  border: 1px solid rgba(15, 23, 42, 0.07);
+  min-width: 0;
+}
+
+.pt-node.is-center {
+  border-color: rgba(37, 99, 235, 0.25);
+  background: rgba(37, 99, 235, 0.05);
+}
+
+.pt-k {
+  font-size: 9.5px;
+  color: #64748b;
+  white-space: nowrap;
+}
+
+.pt-node strong {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #0f172a;
+  white-space: nowrap;
+}
+
+.pt-link {
+  flex: 1;
+  min-width: 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.pt-link.is-short {
+  flex: 0.45;
+  min-width: 10px;
+}
+
+.pt-dist {
+  font-size: 9px;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+}
+
+.pt-line {
+  width: 100%;
+  height: 1.5px;
+  background: rgba(37, 99, 235, 0.45);
+  position: relative;
+}
+
+/* 配变负载警戒条 */
+.load-gauge-block {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.lg-track {
+  position: relative;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.07);
+  overflow: visible;
+}
+
+.lg-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.lg-fill.is-emerald { background: #10b981; }
+.lg-fill.is-blue { background: #2563eb; }
+.lg-fill.is-amber { background: #f59e0b; }
+
+.lg-threshold {
+  position: absolute;
+  left: 85%;
+  top: -2px;
+  bottom: -2px;
+  width: 1.5px;
+  background: #ef4444;
+}
+
+.lg-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+}
+
+.lg-foot .is-emerald { color: #059669; font-weight: 500; }
+.lg-foot .is-blue { color: #1d4ed8; font-weight: 500; }
+.lg-foot .is-amber { color: #b45309; font-weight: 500; }
+
+.lg-station {
+  color: #64748b;
+  white-space: nowrap;
+}
+
+.action-row { display: flex; gap: 7px; }
+.secondary-3d-cta {
+  height: 31px;
+  padding: 0 11px;
+  border-radius: 9px;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  background: #ffffff;
+  color: #0f172a;
   font-size: 11.5px;
   font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   cursor: pointer;
-  transition: background-color 0.14s ease, border-color 0.14s ease;
+  white-space: nowrap;
 }
-.inspect-3d-cta:hover { background: rgba(37, 99, 235, 0.14); border-color: rgba(37, 99, 235, 0.42); }
-.detail-v.is-emerald { color: #059669; font-weight: 600; }
-.detail-v.is-blue { color: #2563eb; font-weight: 600; }
-.detail-v.is-amber { color: #d97706; font-weight: 600; }
-.primary-cta { flex: 1; height: 29px; border: none; border-radius: 8px; background: #2563eb; color: #ffffff; font-size: 11px; font-weight: 600; cursor: pointer; }
+.secondary-3d-cta:hover { background: #f8fafc; border-color: rgba(15, 23, 42, 0.28); }
+.primary-cta { flex: 1; height: 31px; border: none; border-radius: 9px; background: #2563eb; color: #ffffff; font-size: 11.5px; font-weight: 600; cursor: pointer; }
 .primary-cta:hover { background: #1d4ed8; }
-.danger-cta { height: 29px; padding: 0 10px; border-radius: 8px; border: 1px solid rgba(220, 38, 38, 0.25); background: rgba(254, 242, 242, 0.8); color: #b91c1c; font-size: 11px; font-weight: 600; cursor: pointer; }
+.danger-cta { height: 31px; padding: 0 10px; border-radius: 9px; border: 1px solid rgba(220, 38, 38, 0.25); background: rgba(254, 242, 242, 0.8); color: #b91c1c; font-size: 11px; font-weight: 600; cursor: pointer; }
 .danger-cta:hover { background: #fee2e2; }
 </style>
