@@ -4,6 +4,7 @@ import { Map as MapLibreMap, NavigationControl, ScaleControl, setWorkerUrl } fro
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url'
 import 'maplibre-gl/dist/maplibre-gl.css'
 import { fetchLocalCity3DScene } from '../../map/api/mapData.js'
+import Mini2DReferenceMap from '../../map/components/Mini2DReferenceMap.vue'
 
 // MapLibre GL v6 将渲染 Worker 拆分为独立 ESM 文件，在 Vite 预构建与生产打包下显式指定其真实静态 URL
 setWorkerUrl(maplibreWorkerUrl)
@@ -69,6 +70,14 @@ const props = defineProps({
     type: Number,
     default: null,
   },
+  boundaryGeojson: {
+    type: Object,
+    default: null,
+  },
+  darkTheme: {
+    type: Boolean,
+    default: false,
+  },
 })
 
 const emit = defineEmits(['close', 'select-station-tier', 'update-checklist'])
@@ -83,6 +92,24 @@ const stationHeadingDeg = ref(12)
 const inspectedBuilding = ref(null)
 const hoveredCheckKey = ref('')
 const hoveredLoadHour = ref(null)
+const miniCameraState = ref(null)
+const miniSelectedStationId = ref('')
+const inspectSidebarOpen = ref(false)
+const activeInspectSection = ref('checks')
+const inspectBodyRef = ref(null)
+
+function openInspectSection(sectionKey) {
+  if (inspectSidebarOpen.value && activeInspectSection.value === sectionKey) {
+    inspectSidebarOpen.value = false
+    return
+  }
+  activeInspectSection.value = sectionKey
+  inspectSidebarOpen.value = true
+  nextTick(() => {
+    const target = inspectBodyRef.value?.querySelector(`[data-isp-sec="${sectionKey}"]`)
+    target?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+  })
+}
 
 const CHECK_SHORT_LABELS = {
   boundary: '边界',
@@ -583,6 +610,55 @@ function updateSymbology(mode) {
   map.setPaintProperty('buildings-3d', 'fill-extrusion-color', buildBuildingColorExpression(mode))
 }
 
+const miniFocusPoint = computed(() => {
+  const c = centerCoords.value
+  if (!Array.isArray(c) || c.length < 2) return null
+  return {
+    lng: c[0],
+    lat: c[1],
+    label: props.candidate?.name || `拟建站 ${stationCode.value}`,
+  }
+})
+
+function syncMiniCameraFromMap() {
+  if (!map) return
+  const c = map.getCenter()
+  const b = map.getBounds?.()
+  const bounds = b
+    ? {
+        west: b.getWest(),
+        south: b.getSouth(),
+        east: b.getEast(),
+        north: b.getNorth(),
+      }
+    : null
+  miniCameraState.value = {
+    lng: c.lng,
+    lat: c.lat,
+    zoom: map.getZoom(),
+    bearing: map.getBearing(),
+    bounds,
+  }
+}
+
+function handleMiniMapJump({ lng, lat } = {}) {
+  if (!map || typeof lng !== 'number' || typeof lat !== 'number') return
+  map.easeTo({
+    center: [lng, lat],
+    duration: 520,
+  })
+}
+
+function handleMiniMapSelectStation(station) {
+  if (!station) return
+  miniSelectedStationId.value = String(station.id || '')
+  const lng = Number(station.lng ?? station.coordinates?.[0])
+  const lat = Number(station.lat ?? station.coordinates?.[1])
+  if (Number.isFinite(lng) && Number.isFinite(lat)) {
+    handleMiniMapJump({ lng, lat })
+  }
+}
+
 function disposeMap() {
   fetchController?.abort()
   fetchController = null
@@ -590,6 +666,8 @@ function disposeMap() {
     map.remove()
     map = null
   }
+  miniCameraState.value = null
+  miniSelectedStationId.value = ''
 }
 
 async function initLocal3DScene() {
@@ -676,6 +754,12 @@ async function initLocal3DScene() {
         if (map) map.getCanvas().style.cursor = ''
       })
     }
+
+    // 同步 3D 踏勘镜头位置、朝向与视野范围给右下角 2D 参考小地图
+    syncMiniCameraFromMap()
+    map.on('load', syncMiniCameraFromMap)
+    map.on('move', syncMiniCameraFromMap)
+    map.on('moveend', syncMiniCameraFromMap)
   } catch (error) {
     if (error?.name === 'AbortError' || seq !== fetchSeq) return
     errorMsg.value = error?.message || '局部 3D 实景加载失败'
@@ -782,8 +866,8 @@ onBeforeUnmount(() => {
           </div>
         </header>
 
-        <!-- 3D 实景主画布 + 右侧勘验核查侧栏（聚合空间核验、踏勘判别、周边可用载体与电网负荷曲线） -->
-        <div class="modal-body-grid">
+        <!-- 3D 实景主画布 + 右侧可收起悬浮侧边栏抽屉 + 右侧极细图标侧边栏 -->
+        <div class="modal-body-grid" :class="{ 'is-sidebar-open': inspectSidebarOpen }">
           <div class="stage-wrap">
             <div ref="mapContainerRef" class="stage-canvas"></div>
 
@@ -839,6 +923,21 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
+          <!-- 右下悬浮：2D 参考小地图（观察拟建站点位置、周边既有站与 3D 镜头视野，点击小地图可联动飞跃） -->
+          <Mini2DReferenceMap
+            v-if="props.open && miniCameraState"
+            class="local3d-minimap"
+            :camera="miniCameraState"
+            :boundary-wgs84="props.boundaryGeojson"
+            :stations="props.stations"
+            :selected-station-id="miniSelectedStationId"
+            :focus-point="miniFocusPoint"
+            :dark-theme="props.darkTheme"
+            :show-switch-to-2d="false"
+            @jump-to="handleMiniMapJump"
+            @select-station="handleMiniMapSelectStation"
+          />
+
           <!-- 右下悬浮：1km 实测建筑环境统计卡 -->
           <div v-if="sceneStats" class="stats-float-card">
             <div class="st-grid">
@@ -873,10 +972,30 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <!-- 右侧 3D 勘验核查面板 -->
-          <aside class="inspect-side-panel" aria-label="3D 实地勘验与电网核查">
+          <!-- 右侧可收起悬浮勘验侧边栏抽屉 -->
+          <aside
+            v-show="inspectSidebarOpen"
+            class="inspect-side-panel"
+            aria-label="3D 实地勘验与电网核查侧边栏"
+          >
+            <div class="isp-drawer-bar">
+              <strong class="isp-drawer-title">实地勘验与电网核查</strong>
+              <button
+                type="button"
+                class="isp-collapse-btn"
+                title="收起勘验侧边栏"
+                aria-label="收起勘验侧边栏"
+                @click="inspectSidebarOpen = false"
+              >
+                <svg viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                  <path d="M5.2 3.2 9 7l-3.8 3.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </button>
+            </div>
+
+            <div ref="inspectBodyRef" class="isp-scroll-body">
             <!-- 1. 空间核验（自动前置参考） -->
-            <section v-if="consolidatedChecks.length > 0" class="isp-card" @mouseleave="hoveredCheckKey = ''">
+            <section v-if="consolidatedChecks.length > 0" data-isp-sec="checks" class="isp-card" @mouseleave="hoveredCheckKey = ''">
               <div class="isp-head">
                 <span class="isp-title">空间核验</span>
                 <span class="isp-pill" :class="checkPassStats.hasHardFail ? 'is-fail' : 'is-pass'">
@@ -903,7 +1022,7 @@ onBeforeUnmount(() => {
             </section>
 
             <!-- 2. 踏勘核验（3D 现场人工前置判别） -->
-            <section v-if="verification" class="isp-card">
+            <section v-if="verification" data-isp-sec="field" class="isp-card">
               <div class="isp-head">
                 <span class="isp-title">踏勘核验</span>
                 <span class="isp-pill" :class="`is-${verification.badgeTone}`">{{ verification.badgeLabel }}</span>
@@ -927,7 +1046,7 @@ onBeforeUnmount(() => {
             </section>
 
             <!-- 3. 周边可用载体（450m 查勘完整名称展示） -->
-            <section v-if="props.nearbyCarriers" class="isp-card">
+            <section v-if="props.nearbyCarriers" data-isp-sec="carriers" class="isp-card">
               <div class="isp-head">
                 <span class="isp-title">周边可用载体</span>
                 <span class="isp-meta">{{ props.nearbyCarriers.searchRadiusM || 450 }}m 查勘</span>
@@ -938,7 +1057,13 @@ onBeforeUnmount(() => {
                   <strong>{{ props.nearbyCarriers.surfaceCount }} 处</strong>
                 </div>
                 <ul v-if="props.nearbyCarriers.surfaceParkings?.length" class="isp-carrier-list">
-                  <li v-for="p in props.nearbyCarriers.surfaceParkings.slice(0, 3)" :key="p.id">
+                  <li
+                    v-for="p in props.nearbyCarriers.surfaceParkings.slice(0, 3)"
+                    :key="p.id"
+                    class="is-clickable"
+                    :title="p.coordinates ? `点击 3D 镜头飞至：${p.name}` : p.name"
+                    @click="p.coordinates && handleMiniMapJump({ lng: p.coordinates[0], lat: p.coordinates[1] })"
+                  >
                     <span class="isp-c-name">{{ p.name }}</span>
                     <em class="isp-c-dist">{{ p.distM }}m</em>
                   </li>
@@ -952,7 +1077,13 @@ onBeforeUnmount(() => {
                   <strong>{{ props.nearbyCarriers.undergroundCount }} 处</strong>
                 </div>
                 <ul v-if="props.nearbyCarriers.undergroundParkings?.length" class="isp-carrier-list">
-                  <li v-for="p in props.nearbyCarriers.undergroundParkings.slice(0, 3)" :key="p.id">
+                  <li
+                    v-for="p in props.nearbyCarriers.undergroundParkings.slice(0, 3)"
+                    :key="p.id"
+                    class="is-clickable"
+                    :title="p.coordinates ? `点击 3D 镜头飞至：${p.name}` : p.name"
+                    @click="p.coordinates && handleMiniMapJump({ lng: p.coordinates[0], lat: p.coordinates[1] })"
+                  >
                     <span class="isp-c-name">{{ p.name }}</span>
                     <em class="isp-c-dist">{{ p.distM }}m</em>
                   </li>
@@ -962,7 +1093,7 @@ onBeforeUnmount(() => {
             </section>
 
             <!-- 4. 24h 电网负荷曲线（配合配电核验评估） -->
-            <section v-if="loadEcon" class="isp-card">
+            <section v-if="loadEcon" data-isp-sec="grid" class="isp-card">
               <div class="isp-head">
                 <span class="isp-title">24h 电网负荷曲线</span>
                 <span class="isp-meta">{{ loadEcon.transformerKva }} kVA</span>
@@ -1011,7 +1142,71 @@ onBeforeUnmount(() => {
                 <text :x="LOAD_W - 6" :y="LOAD_H - 4" text-anchor="end" class="isp-axis">23:00</text>
               </svg>
             </section>
+            </div>
           </aside>
+
+          <!-- 右侧极细图标侧边栏（默认收起抽屉还给 3D 全景，点任意图标即展开对应勘验区块） -->
+          <nav class="inspect-rail" aria-label="3D 勘验核查侧边栏开关">
+            <button
+              type="button"
+              class="inspect-rail-btn"
+              :class="{ 'is-active': inspectSidebarOpen && activeInspectSection === 'checks' }"
+              title="空间核验"
+              aria-label="空间核验"
+              @click="openInspectSection('checks')"
+            >
+              <svg viewBox="0 0 18 18" fill="none" aria-hidden="true">
+                <path d="M9 2.5 14.5 5v4.4c0 3.2-2.3 5.4-5.5 6.3-3.2-.9-5.5-3.1-5.5-6.3V5L9 2.5Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" />
+                <path d="m6.5 9.2 1.7 1.7 3.4-3.5" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <span class="ir-tip" role="tooltip">空间核验</span>
+            </button>
+
+            <button
+              type="button"
+              class="inspect-rail-btn"
+              :class="{ 'is-active': inspectSidebarOpen && activeInspectSection === 'field' }"
+              title="踏勘核验"
+              aria-label="踏勘核验"
+              @click="openInspectSection('field')"
+            >
+              <svg viewBox="0 0 18 18" fill="none" aria-hidden="true">
+                <rect x="3.2" y="2.8" width="11.6" height="12.4" rx="2.2" stroke="currentColor" stroke-width="1.45" />
+                <path d="M6.2 6.8h5.6M6.2 9.6h5.6M6.2 12.4h3.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+              </svg>
+              <span class="ir-tip" role="tooltip">踏勘核验</span>
+            </button>
+
+            <button
+              type="button"
+              class="inspect-rail-btn"
+              :class="{ 'is-active': inspectSidebarOpen && activeInspectSection === 'carriers' }"
+              title="周边可用载体"
+              aria-label="周边可用载体"
+              @click="openInspectSection('carriers')"
+            >
+              <svg viewBox="0 0 18 18" fill="none" aria-hidden="true">
+                <rect x="3" y="3" width="12" height="12" rx="2.6" stroke="currentColor" stroke-width="1.45" />
+                <path d="M7.2 12.6V5.6h2.6a2.1 2.1 0 1 1 0 4.2H7.2" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <span class="ir-tip" role="tooltip">周边载体</span>
+            </button>
+
+            <button
+              type="button"
+              class="inspect-rail-btn"
+              :class="{ 'is-active': inspectSidebarOpen && activeInspectSection === 'grid' }"
+              title="24h 电网负荷曲线"
+              aria-label="24h 电网负荷曲线"
+              @click="openInspectSection('grid')"
+            >
+              <svg viewBox="0 0 18 18" fill="none" aria-hidden="true">
+                <path d="M2.6 13.8h12.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+                <path d="m3.5 11.2 3.1-3 2.6 1.8 3.1-4.2 2.2 1.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <span class="ir-tip" role="tooltip">电网负荷</span>
+            </button>
+          </nav>
         </div>
 
         <footer class="modal-foot">
@@ -1166,15 +1361,167 @@ onBeforeUnmount(() => {
 }
 
 .inspect-side-panel {
+  position: absolute;
+  top: 12px;
+  bottom: 12px;
+  right: 64px;
+  z-index: 12;
   width: 328px;
+  border-radius: 14px;
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  background: rgba(248, 250, 252, 0.92);
+  backdrop-filter: blur(20px) saturate(165%);
+  -webkit-backdrop-filter: blur(20px) saturate(165%);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.isp-drawer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px 9px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.07);
   flex-shrink: 0;
-  border-left: 1px solid rgba(15, 23, 42, 0.08);
-  background: rgba(248, 250, 252, 0.96);
-  padding: 12px;
+}
+
+.isp-drawer-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.isp-collapse-btn {
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.05);
+  color: #475569;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.isp-collapse-btn:hover {
+  background: rgba(37, 99, 235, 0.12);
+  color: #2563eb;
+}
+
+.isp-collapse-btn svg {
+  width: 13px;
+  height: 13px;
+}
+
+.isp-scroll-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 10px 11px 12px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 10px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(15, 23, 42, 0.18) transparent;
+}
+
+.isp-scroll-body::-webkit-scrollbar {
+  width: 5px;
+}
+
+.isp-scroll-body::-webkit-scrollbar-thumb {
+  background: rgba(15, 23, 42, 0.16);
+  border-radius: 99px;
+}
+
+.isp-scroll-body::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.inspect-rail {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 14;
+  width: 42px;
+  padding: 5px;
+  border-radius: 14px;
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  background: rgba(252, 253, 255, 0.86);
+  backdrop-filter: blur(18px) saturate(165%);
+  -webkit-backdrop-filter: blur(18px) saturate(165%);
+  box-shadow: 0 8px 22px rgba(15, 23, 42, 0.1);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.inspect-rail-btn {
+  position: relative;
+  width: 32px;
+  height: 32px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: #475569;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.inspect-rail-btn:hover {
+  background: rgba(15, 23, 42, 0.06);
+  color: #0f172a;
+}
+
+.inspect-rail-btn.is-active {
+  background: rgba(37, 99, 235, 0.12);
+  color: #2563eb;
+}
+
+.inspect-rail-btn svg {
+  width: 17px;
+  height: 17px;
+}
+
+.ir-tip {
+  position: absolute;
+  right: calc(100% + 9px);
+  top: 50%;
+  transform: translateY(-50%) translateX(4px);
+  padding: 3px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.1);
+  font-size: 11px;
+  font-weight: 600;
+  color: #0f172a;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.14s ease, transform 0.14s ease;
+}
+
+.inspect-rail-btn:hover .ir-tip {
+  opacity: 1;
+  transform: translateY(-50%) translateX(0);
+}
+
+.stage-wrap :deep(.maplibregl-ctrl-top-right) {
+  right: 54px;
+  transition: right 0.18s ease;
+}
+
+.modal-body-grid.is-sidebar-open .stage-wrap :deep(.maplibregl-ctrl-top-right) {
+  right: 396px;
 }
 
 .isp-card {
@@ -1548,9 +1895,22 @@ onBeforeUnmount(() => {
   font-variant-numeric: tabular-nums;
 }
 
+.local3d-minimap {
+  right: 64px;
+  bottom: 108px;
+  width: 288px;
+  height: 162px;
+  z-index: 8;
+  transition: right 0.18s ease, width 0.22s cubic-bezier(0.22, 1, 0.36, 1), height 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.modal-body-grid.is-sidebar-open .local3d-minimap {
+  right: 404px;
+}
+
 .stats-float-card {
   position: absolute;
-  right: 14px;
+  right: 64px;
   bottom: 14px;
   z-index: 6;
   width: 288px;
@@ -1563,6 +1923,11 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  transition: right 0.18s ease;
+}
+
+.modal-body-grid.is-sidebar-open .stats-float-card {
+  right: 404px;
 }
 
 .st-grid {
@@ -1655,4 +2020,17 @@ onBeforeUnmount(() => {
   color: #64748b;
   flex-shrink: 0;
 }
+.isp-carrier-list li.is-clickable {
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.isp-carrier-list li.is-clickable:hover {
+  background: rgba(37, 99, 235, 0.1);
+}
+
+.isp-carrier-list li.is-clickable:hover .isp-c-name {
+  color: #2563eb;
+}
+
 </style>

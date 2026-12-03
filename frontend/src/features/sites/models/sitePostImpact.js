@@ -1020,7 +1020,9 @@ export function computeLocalHexImpact({
     : 0
 
   const relievedStationsTop = relievedStations.slice(0, 2).map(s => ({
+    id: s.id,
     name: s.name || s.id,
+    coordinates: Array.isArray(s.coordinates) ? s.coordinates : null,
     beforeLoadPct: s.beforeLoadPct ?? 0,
     afterLoadPct: s.afterLoadPct ?? 0,
     loadDropPct: s.loadDropPct ?? 0,

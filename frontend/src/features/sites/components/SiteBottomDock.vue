@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useResizableCard } from '../../service/composables/useResizableCard.js'
 
 // Atlas × Felt 风格「新增选址」底部双形态悬浮看板（聚焦建设所在六边形及可影响局域，不按全区稀释）：
@@ -130,6 +130,148 @@ const econSummary = computed(() => {
     roiLabel,
     roiTone,
   }
+})
+
+// Tab 3「成本与回本」交互折线图状态与数据模型（第 0~8 年累计净现金流与累计净收益）
+const hoveredEconYear = ref(null)
+const econSvgWrapRef = ref(null)
+const econChartSize = ref({ w: 780, h: 112 })
+let econResizeObserver = null
+
+function updateEconChartSize(el) {
+  if (!el) return
+  const rect = el.getBoundingClientRect()
+  const nextW = Math.max(320, Math.round(rect.width))
+  const nextH = Math.max(92, Math.round(rect.height))
+  if (nextW !== econChartSize.value.w || nextH !== econChartSize.value.h) {
+    econChartSize.value = { w: nextW, h: nextH }
+  }
+}
+
+watch(econSvgWrapRef, (el) => {
+  if (econResizeObserver) {
+    econResizeObserver.disconnect()
+    econResizeObserver = null
+  }
+  if (!el) return
+  updateEconChartSize(el)
+  if (typeof ResizeObserver !== 'undefined') {
+    econResizeObserver = new ResizeObserver(() => updateEconChartSize(el))
+    econResizeObserver.observe(el)
+  }
+})
+
+onBeforeUnmount(() => {
+  if (econResizeObserver) {
+    econResizeObserver.disconnect()
+    econResizeObserver = null
+  }
+})
+
+const econChartModel = computed(() => {
+  const s = econSummary.value
+  if (!s) return null
+
+  const years = 8
+  const annualNet = typeof s.annualNet === 'number' && Number.isFinite(s.annualNet) ? s.annualNet : 0
+  const total = typeof s.total === 'number' && Number.isFinite(s.total) ? s.total : 0
+
+  const W = econChartSize.value.w
+  const H = econChartSize.value.h
+  const padL = 48
+  const padR = 20
+  const padT = 14
+  const padB = 22
+  const plotW = Math.max(120, W - padL - padR)
+  const plotH = Math.max(48, H - padT - padB)
+
+  const rawPoints = []
+  for (let yr = 0; yr <= years; yr += 1) {
+    const cumRevenue = Math.round(yr * annualNet * 10) / 10
+    const cumNet = Math.round((cumRevenue - total) * 10) / 10
+    const roiPct = total > 0 ? Math.round((cumNet / total) * 1000) / 10 : 0
+    rawPoints.push({
+      year: yr,
+      label: yr === 0 ? '投运初' : `第${yr}年`,
+      cumRevenue,
+      cumNet,
+      roiPct,
+      recovered: cumNet >= 0,
+    })
+  }
+
+  const allVals = [0, -total, ...rawPoints.map(p => p.cumNet), ...rawPoints.map(p => p.cumRevenue)]
+  const rawMin = Math.min(...allVals)
+  const rawMax = Math.max(...allVals)
+  const span = Math.max(10, rawMax - rawMin)
+  const yMin = rawMin - span * 0.1
+  const yMax = rawMax + span * 0.12
+
+  const xOf = (yr) => padL + (yr / years) * plotW
+  const yOf = (val) => padT + ((yMax - val) / (yMax - yMin)) * plotH
+
+  const points = rawPoints.map((p) => {
+    const x = Math.round(xOf(p.year) * 10) / 10
+    const yNet = Math.round(yOf(p.cumNet) * 10) / 10
+    const yRev = Math.round(yOf(p.cumRevenue) * 10) / 10
+    return {
+      ...p,
+      x,
+      xPct: (x / W) * 100,
+      yNet,
+      yRev,
+    }
+  })
+
+  const netLinePath = points.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x} ${p.yNet}`).join(' ')
+  const revLinePath = points.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x} ${p.yRev}`).join(' ')
+  const zeroY = Math.round(yOf(0) * 10) / 10
+  const netAreaPath = `${netLinePath} L${points[points.length - 1].x} ${zeroY} L${points[0].x} ${zeroY} Z`
+
+  // 生成 4 条参考刻度线（含 0 线）
+  const tickStep = (yMax - yMin) / 3
+  const yTicks = [0, 1, 2, 3].map((idx) => {
+    const val = Math.round(yMin + tickStep * idx)
+    return {
+      val,
+      label: `${val}`,
+      y: Math.round(yOf(val) * 10) / 10,
+    }
+  })
+
+  let paybackMarker = null
+  if (typeof s.payback === 'number' && s.payback > 0 && s.payback <= years) {
+    paybackMarker = {
+      x: Math.round(xOf(s.payback) * 10) / 10,
+      y: zeroY,
+      label: `回本 ${s.payback}年`,
+    }
+  }
+
+  return {
+    W,
+    H,
+    padL,
+    padR,
+    padT,
+    padB,
+    plotW,
+    plotH,
+    zeroY,
+    points,
+    netLinePath,
+    revLinePath,
+    netAreaPath,
+    yTicks,
+    paybackMarker,
+    colWidth: plotW / years,
+  }
+})
+
+const hoveredEconPoint = computed(() => {
+  const model = econChartModel.value
+  if (!model || hoveredEconYear.value === null) return null
+  return model.points.find(p => p.year === hoveredEconYear.value) || null
 })
 
 // ==================== Tab 2：局域定量变化派生指标 ====================
@@ -515,7 +657,7 @@ function handleClickMapBlank(event) {
     </div>
   </section>
 
-  <!-- 形态 A（默认）：48px 居中 Felt 雾化悬浮局部影响胶囊 -->
+  <!-- 形态 A（默认）：48px 居中 Felt 雾化悬浮局部影响胶囊（常驻态隐藏方案切换按钮并保留呼吸空间） -->
   <section
     v-else-if="!expanded"
     class="floating-site-dock"
@@ -523,20 +665,7 @@ function handleClickMapBlank(event) {
   >
     <strong class="dock-plan-context" :title="props.planStatus.label">{{ props.planStatus.label }}</strong>
 
-    <div class="dock-plan-pills" role="tablist" aria-label="快捷切换建设方案">
-      <button
-        v-for="plan in props.plans.slice(0, 4)"
-        :key="plan.key"
-        type="button"
-        role="tab"
-        class="dock-plan-btn"
-        :class="{ 'is-active': props.activePlan?.key === plan.key }"
-        :aria-selected="props.activePlan?.key === plan.key"
-        @click="emit('select-plan', plan.key)"
-      >
-        {{ plan.shortLabel }}
-      </button>
-    </div>
+    <div class="dock-plan-spacer" aria-hidden="true"></div>
 
     <div v-if="localSummary" class="dock-metrics">
       <span class="dock-cov">
@@ -1073,16 +1202,24 @@ function handleClickMapBlank(event) {
           </span>
         </div>
         <div v-if="localSummary.relievedStationsTop?.length" class="sp-station-rows">
-          <div v-for="st in localSummary.relievedStationsTop" :key="st.name" class="sp-st-item">
+          <button
+            v-for="st in localSummary.relievedStationsTop"
+            :key="st.id || st.name"
+            type="button"
+            class="sp-st-item is-clickable"
+            :disabled="!st.coordinates"
+            :title="st.coordinates ? `点击定位飞至：${st.name}` : st.name"
+            @click="st.coordinates && emit('focus-location', { coordinates: st.coordinates, zoom: 16.5 })"
+          >
             <div class="sp-st-meta">
-              <span class="sp-st-name" :title="st.name">{{ st.name }}</span>
+              <span class="sp-st-name">{{ st.name }}</span>
               <span class="sp-st-val">{{ st.beforeLoadPct.toFixed(0) }}% → <b>{{ st.afterLoadPct.toFixed(0) }}%</b></span>
             </div>
             <div class="sp-st-bar" aria-hidden="true">
               <i class="sp-st-after" :style="{ width: `${Math.min(100, st.afterLoadPct)}%` }"></i>
               <i class="sp-st-drop" :style="{ width: `${Math.max(0, Math.min(100 - st.afterLoadPct, st.loadDropPct))}%` }"></i>
             </div>
-          </div>
+          </button>
         </div>
         <div v-else class="sp-val-line">
           <strong class="sp-after is-dir">{{ localSummary.primaryDirectionText }}</strong>
@@ -1098,58 +1235,216 @@ function handleClickMapBlank(event) {
       </article>
     </div>
 
-    <!-- Tab 3：商业化成本、收益与回本周期看板 -->
-    <div v-else-if="activeViewTab === 'econ' && econSummary" class="spatial-grid">
-      <article class="sp-card is-primary">
-        <div class="sp-head">
-          <span class="sp-k">静态总投资</span>
-          <span class="sp-badge is-blue">设备 {{ econSummary.equipShare }}%</span>
+    <!-- Tab 3：商业化成本、收益与回本周期交互折线图 -->
+    <div v-else-if="activeViewTab === 'econ' && econSummary && econChartModel" class="econ-chart-panel">
+      <div class="econ-kpi-strip">
+        <div class="econ-kpi-item">
+          <div class="econ-kpi-head">
+            <span class="econ-kpi-label">静态总投资</span>
+            <span class="econ-kpi-chip is-blue">设备 {{ econSummary.equipShare }}%</span>
+          </div>
+          <div class="econ-kpi-val-row">
+            <strong class="econ-kpi-val is-blue">{{ econSummary.total }}<small>万元</small></strong>
+            <span class="econ-kpi-sub">用地 {{ econSummary.land }}万</span>
+          </div>
         </div>
-        <div class="sp-val-line">
-          <strong class="sp-after is-blue">{{ econSummary.total }}<small>万元</small></strong>
+        <div class="econ-kpi-item">
+          <div class="econ-kpi-head">
+            <span class="econ-kpi-label">日均电量与利用</span>
+            <span class="econ-kpi-chip is-gain">利用 {{ econSummary.utilPct }}%</span>
+          </div>
+          <div class="econ-kpi-val-row">
+            <strong class="econ-kpi-val">{{ econSummary.dailyKwh.toLocaleString() }}<small>kWh/日</small></strong>
+          </div>
         </div>
-        <div class="sp-bar" aria-hidden="true">
-          <span class="sp-seg is-base" :style="{ width: `${econSummary.equipShare}%` }"></span>
-          <span class="sp-seg is-emerald" :style="{ width: `${econSummary.landShare}%` }"></span>
+        <div class="econ-kpi-item">
+          <div class="econ-kpi-head">
+            <span class="econ-kpi-label">预期年净收益</span>
+            <span class="econ-kpi-chip">服务费+电差</span>
+          </div>
+          <div class="econ-kpi-val-row">
+            <strong class="econ-kpi-val is-gain">{{ econSummary.annualNet != null ? econSummary.annualNet : '—' }}<small>万/年</small></strong>
+          </div>
         </div>
-        <span class="sp-sub">设备 {{ econSummary.equip }}万 · 情景用地 {{ econSummary.land }}万</span>
-      </article>
+        <div class="econ-kpi-item">
+          <div class="econ-kpi-head">
+            <span class="econ-kpi-label">静态回本周期</span>
+            <span class="econ-kpi-chip" :class="econSummary.roiTone">{{ econSummary.roiLabel }}</span>
+          </div>
+          <div class="econ-kpi-val-row">
+            <strong class="econ-kpi-val is-blue">{{ econSummary.payback != null ? econSummary.payback : '—' }}<small>年</small></strong>
+          </div>
+        </div>
+      </div>
 
-      <article class="sp-card">
-        <div class="sp-head">
-          <span class="sp-k">日均电量与利用</span>
-          <span class="sp-badge is-gain">利用 {{ econSummary.utilPct }}%</span>
+      <div class="econ-chart-stage" @mouseleave="hoveredEconYear = null">
+        <div class="econ-chart-legend">
+          <span class="econ-leg-item">
+            <i class="econ-leg-line is-net"></i>累计净现金流（万元）
+          </span>
+          <span class="econ-leg-item">
+            <i class="econ-leg-line is-rev"></i>累计净收益（万元）
+          </span>
+          <span class="econ-leg-hint">悬停节点查看各年明细</span>
         </div>
-        <div class="sp-val-line">
-          <strong class="sp-after">{{ econSummary.dailyKwh.toLocaleString() }}<small>kWh/日</small></strong>
-        </div>
-        <div class="sp-bar" aria-hidden="true">
-          <span class="sp-seg is-gain" :style="{ width: `${Math.min(100, econSummary.utilPct)}%` }"></span>
-        </div>
-        <span class="sp-sub">按当前时段需求与站点枪数估算</span>
-      </article>
 
-      <article class="sp-card">
-        <div class="sp-head">
-          <span class="sp-k">预期年净收益</span>
-          <span class="sp-badge is-blue">服务费+电差</span>
-        </div>
-        <div class="sp-val-line">
-          <strong class="sp-after">{{ econSummary.annualNet != null ? econSummary.annualNet : '—' }}<small>万/年</small></strong>
-        </div>
-        <span class="sp-sub">扣除运维与场地折旧前情景净现金流</span>
-      </article>
+        <div ref="econSvgWrapRef" class="econ-svg-wrap">
+          <svg
+            class="econ-line-svg"
+            :width="econChartModel.W"
+            :height="econChartModel.H"
+            :viewBox="`0 0 ${econChartModel.W} ${econChartModel.H}`"
+            role="img"
+            aria-label="8年期投资回收与累计净现金流折线图"
+          >
+            <defs>
+              <linearGradient id="econ-net-area-grad" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#2563eb" stop-opacity="0.2" />
+                <stop offset="100%" stop-color="#2563eb" stop-opacity="0.02" />
+              </linearGradient>
+            </defs>
 
-      <article class="sp-card">
-        <div class="sp-head">
-          <span class="sp-k">静态回本周期</span>
-          <span class="sp-badge" :class="econSummary.roiTone">{{ econSummary.roiLabel }}</span>
+            <!-- 水平网格线与 Y 轴刻度 -->
+            <g v-for="tick in econChartModel.yTicks" :key="`yt-${tick.val}`">
+              <line
+                :x1="econChartModel.padL"
+                :y1="tick.y"
+                :x2="econChartModel.W - econChartModel.padR"
+                :y2="tick.y"
+                class="econ-grid-line"
+              />
+              <text
+                :x="econChartModel.padL - 8"
+                :y="tick.y + 3.5"
+                text-anchor="end"
+                class="econ-axis-label"
+              >
+                {{ tick.label }}万
+              </text>
+            </g>
+
+            <!-- 0 万元盈亏平衡基线 -->
+            <line
+              :x1="econChartModel.padL"
+              :y1="econChartModel.zeroY"
+              :x2="econChartModel.W - econChartModel.padR"
+              :y2="econChartModel.zeroY"
+              class="econ-zero-line"
+            />
+
+            <!-- 累计净现金流面积填充 -->
+            <path :d="econChartModel.netAreaPath" fill="url(#econ-net-area-grad)" />
+
+            <!-- 累计净收益辅助折线 -->
+            <path :d="econChartModel.revLinePath" fill="none" class="econ-rev-path" />
+
+            <!-- 累计净现金流主折线 -->
+            <path :d="econChartModel.netLinePath" fill="none" class="econ-net-path" />
+
+            <!-- Hover 垂直准星线 -->
+            <line
+              v-if="hoveredEconPoint"
+              :x1="hoveredEconPoint.x"
+              :y1="econChartModel.padT"
+              :x2="hoveredEconPoint.x"
+              :y2="econChartModel.H - econChartModel.padB"
+              class="econ-hover-guide"
+            />
+
+            <!-- 回本拐点标记（文字放在拐点下方空区，避免压到折线） -->
+            <g v-if="econChartModel.paybackMarker" class="econ-payback-marker">
+              <circle
+                :cx="econChartModel.paybackMarker.x"
+                :cy="econChartModel.paybackMarker.y"
+                r="4.5"
+                fill="#ffffff"
+                stroke="#059669"
+                stroke-width="2"
+              />
+              <text
+                :x="econChartModel.paybackMarker.x + 8"
+                :y="Math.min(econChartModel.H - econChartModel.padB - 4, econChartModel.paybackMarker.y + 13)"
+                class="econ-payback-label"
+              >
+                {{ econChartModel.paybackMarker.label }}
+              </text>
+            </g>
+
+            <!-- 各年数据节点与 X 轴刻度 -->
+            <g v-for="pt in econChartModel.points" :key="`pt-${pt.year}`">
+              <circle
+                :cx="pt.x"
+                :cy="pt.yRev"
+                :r="hoveredEconYear === pt.year ? 4 : 2.5"
+                class="econ-dot-rev"
+              />
+              <circle
+                :cx="pt.x"
+                :cy="pt.yNet"
+                :r="hoveredEconYear === pt.year ? 5 : 3"
+                class="econ-dot-net"
+                :class="{ 'is-hovered': hoveredEconYear === pt.year }"
+              />
+              <text
+                :x="pt.x"
+                :y="econChartModel.H - 6"
+                text-anchor="middle"
+                class="econ-axis-label"
+                :class="{ 'is-hovered': hoveredEconYear === pt.year }"
+              >
+                {{ pt.label }}
+              </text>
+              <!-- 宽热区便于平滑 Hover -->
+              <rect
+                :x="Math.max(econChartModel.padL, pt.x - econChartModel.colWidth / 2)"
+                :y="econChartModel.padT"
+                :width="econChartModel.colWidth"
+                :height="econChartModel.plotH"
+                fill="transparent"
+                class="econ-hit-col"
+                @mouseenter="hoveredEconYear = pt.year"
+              />
+            </g>
+          </svg>
+
+          <!-- Hover 悬浮数值详情卡片（紧凑 2 列网格，绝不被容器裁切） -->
+          <div
+            v-if="hoveredEconPoint"
+            class="econ-tooltip"
+            :class="{ 'is-flip-left': hoveredEconPoint.xPct > 58 }"
+            :style="{ left: `${hoveredEconPoint.xPct}%` }"
+          >
+            <div class="econ-tt-head">
+              <strong>{{ hoveredEconPoint.label }}</strong>
+              <span class="econ-tt-tag" :class="hoveredEconPoint.recovered ? 'is-gain' : 'is-pending'">
+                {{ hoveredEconPoint.recovered ? '已回本' : '回收期' }}
+              </span>
+            </div>
+            <div class="econ-tt-grid">
+              <div class="econ-tt-cell">
+                <span>净现金流</span>
+                <strong :class="hoveredEconPoint.cumNet >= 0 ? 'is-gain' : 'is-neg'">
+                  {{ hoveredEconPoint.cumNet >= 0 ? '+' : '' }}{{ hoveredEconPoint.cumNet }}万
+                </strong>
+              </div>
+              <div class="econ-tt-cell">
+                <span>累计收益</span>
+                <strong>{{ hoveredEconPoint.cumRevenue }}万</strong>
+              </div>
+              <div class="econ-tt-cell">
+                <span>总投资</span>
+                <strong>{{ econSummary.total }}万</strong>
+              </div>
+              <div class="econ-tt-cell">
+                <span>累计 ROI</span>
+                <strong :class="hoveredEconPoint.roiPct >= 0 ? 'is-blue' : 'is-neg'">
+                  {{ hoveredEconPoint.roiPct >= 0 ? '+' : '' }}{{ hoveredEconPoint.roiPct }}%
+                </strong>
+              </div>
+            </div>
+          </div>
         </div>
-        <div class="sp-val-line">
-          <strong class="sp-after is-blue">{{ econSummary.payback != null ? econSummary.payback : '—' }}<small>年</small></strong>
-        </div>
-        <span class="sp-sub">不含电网特殊增容补贴，仅作方案比选参考</span>
-      </article>
+      </div>
     </div>
 
     <footer class="dock-foot">
@@ -1218,33 +1513,9 @@ function handleClickMapBlank(event) {
   color: #bfdbfe;
 }
 
-.dock-plan-pills {
-  display: inline-flex;
-  padding: 2px;
-  border-radius: 8px;
-  background: rgba(15, 23, 42, 0.055);
-  gap: 2px;
-  overflow: hidden;
-}
-
-.dock-plan-btn {
-  height: 24px;
-  padding: 0 8px;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  font-size: 10.5px;
-  font-weight: 500;
-  color: #475569;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.dock-plan-btn.is-active {
-  background: rgba(255, 255, 255, 0.92);
-  color: #2563eb;
-  font-weight: 600;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+.dock-plan-spacer {
+  flex: 1 1 28px;
+  min-width: 16px;
 }
 
 .dock-metrics {
@@ -2120,6 +2391,382 @@ function handleClickMapBlank(event) {
     gap: 2px 5px;
     font-size: 8.5px;
   }
+}
+
+/* ===== Tab 3：成本与回本交互折线图 ===== */
+.econ-chart-panel {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 2px 2px 0;
+}
+
+.econ-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.econ-kpi-item {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(15, 23, 42, 0.075);
+  background: rgba(248, 250, 252, 0.72);
+  min-width: 0;
+  overflow: hidden;
+}
+
+.econ-kpi-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.econ-kpi-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-muted, #64748b);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.econ-kpi-chip {
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: rgba(15, 23, 42, 0.06);
+  color: #475569;
+  font-size: 9.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.econ-kpi-chip.is-blue {
+  background: rgba(37, 99, 235, 0.1);
+  color: #2563eb;
+}
+
+.econ-kpi-chip.is-gain {
+  background: rgba(5, 150, 105, 0.11);
+  color: #059669;
+}
+
+.econ-kpi-chip.is-amber {
+  background: rgba(217, 119, 6, 0.12);
+  color: #b45309;
+}
+
+.econ-kpi-val-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.econ-kpi-val {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary, #0f172a);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+  white-space: nowrap;
+}
+
+.econ-kpi-val small {
+  margin-left: 2px;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-muted, #64748b);
+}
+
+.econ-kpi-val.is-blue { color: #2563eb; }
+.econ-kpi-val.is-gain { color: #059669; }
+
+.econ-kpi-sub {
+  font-size: 10px;
+  color: var(--text-muted, #64748b);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.econ-chart-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 118px;
+  border-radius: 12px;
+  border: 1px solid rgba(15, 23, 42, 0.075);
+  background: rgba(255, 255, 255, 0.72);
+  padding: 6px 10px 4px;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.econ-svg-wrap {
+  position: relative;
+  width: 100%;
+  flex: 1 1 auto;
+  min-height: 92px;
+  min-width: 0;
+}
+
+.econ-chart-legend {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 10px;
+  color: var(--text-muted, #64748b);
+  margin-bottom: 2px;
+  flex-shrink: 0;
+}
+
+.econ-leg-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.econ-leg-line {
+  display: inline-block;
+  width: 12px;
+  height: 2px;
+  border-radius: 99px;
+}
+
+.econ-leg-line.is-net { background: #2563eb; }
+.econ-leg-line.is-rev {
+  background: repeating-linear-gradient(90deg, #10b981 0 4px, transparent 4px 7px);
+}
+
+.econ-leg-hint {
+  margin-left: auto;
+  font-size: 10px;
+  opacity: 0.78;
+}
+
+.econ-line-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.econ-grid-line {
+  stroke: rgba(15, 23, 42, 0.07);
+  stroke-width: 1;
+}
+
+.econ-zero-line {
+  stroke: rgba(15, 23, 42, 0.24);
+  stroke-width: 1.1;
+  stroke-dasharray: 4 3;
+}
+
+.econ-axis-label {
+  fill: #64748b;
+  font-size: 9.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.econ-axis-label.is-hovered {
+  fill: #2563eb;
+  font-weight: 700;
+}
+
+.econ-net-path {
+  stroke: #2563eb;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.econ-rev-path {
+  stroke: #10b981;
+  stroke-width: 1.6;
+  stroke-dasharray: 4 3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.econ-hover-guide {
+  stroke: rgba(37, 99, 235, 0.35);
+  stroke-width: 1.2;
+  stroke-dasharray: 3 3;
+}
+
+.econ-dot-net {
+  fill: #ffffff;
+  stroke: #2563eb;
+  stroke-width: 2;
+  transition: r 0.12s ease;
+}
+
+.econ-dot-net.is-hovered {
+  fill: #2563eb;
+  stroke: #ffffff;
+  stroke-width: 2;
+}
+
+.econ-dot-rev {
+  fill: #10b981;
+  stroke: #ffffff;
+  stroke-width: 1.2;
+  transition: r 0.12s ease;
+}
+
+.econ-payback-label {
+  fill: #059669;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.econ-hit-col {
+  cursor: crosshair;
+}
+
+.econ-tooltip {
+  position: absolute;
+  top: 4px;
+  transform: translateX(10px);
+  z-index: 12;
+  min-width: 178px;
+  padding: 6px 9px;
+  border-radius: 10px;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.12);
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 10.5px;
+}
+
+.econ-tooltip.is-flip-left {
+  transform: translateX(calc(-100% - 10px));
+}
+
+.econ-tt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 3px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.07);
+  color: #0f172a;
+}
+
+.econ-tt-tag {
+  padding: 1px 6px;
+  border-radius: 99px;
+  font-size: 9.5px;
+  font-weight: 600;
+}
+
+.econ-tt-tag.is-gain {
+  background: rgba(5, 150, 105, 0.12);
+  color: #059669;
+}
+
+.econ-tt-tag.is-pending {
+  background: rgba(217, 119, 6, 0.12);
+  color: #b45309;
+}
+
+.econ-tt-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 10px;
+}
+
+.econ-tt-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  color: #64748b;
+  font-size: 9.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.econ-tt-cell strong {
+  font-size: 11px;
+  color: #0f172a;
+  font-weight: 700;
+}
+
+.econ-tt-cell strong.is-gain { color: #059669; }
+.econ-tt-cell strong.is-blue { color: #2563eb; }
+.econ-tt-cell strong.is-neg { color: #dc2626; }
+
+:global(:root[data-theme="dark"]) .econ-kpi-item,
+:global(:root[data-theme="dark"]) .econ-chart-stage {
+  background: rgba(30, 32, 38, 0.72);
+  border-color: rgba(255, 255, 255, 0.08);
+}
+
+:global(:root[data-theme="dark"]) .econ-grid-line {
+  stroke: rgba(255, 255, 255, 0.07);
+}
+
+:global(:root[data-theme="dark"]) .econ-zero-line {
+  stroke: rgba(255, 255, 255, 0.24);
+}
+
+:global(:root[data-theme="dark"]) .econ-tooltip {
+  background: rgba(24, 26, 31, 0.96);
+  border-color: rgba(255, 255, 255, 0.12);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+}
+
+:global(:root[data-theme="dark"]) .econ-tt-head,
+:global(:root[data-theme="dark"]) .econ-tt-cell strong {
+  color: #f4f4f5;
+}
+
+:global(:root[data-theme="dark"]) .econ-tt-cell {
+  color: #a1a1aa;
+}
+
+:global(:root[data-theme="dark"]) .econ-kpi-chip {
+  background: rgba(255, 255, 255, 0.08);
+  color: #cbd5e1;
+}
+
+.sp-st-item.is-clickable {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 3px 5px;
+  margin: -3px -5px;
+  border-radius: 7px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+
+.sp-st-item.is-clickable:hover:not(:disabled) {
+  background: rgba(37, 99, 235, 0.08);
+}
+
+.sp-st-item.is-clickable:hover:not(:disabled) .sp-st-name {
+  color: #2563eb;
+}
+
+.sp-st-item.is-clickable:disabled {
+  cursor: default;
 }
 
 @media (max-height: 840px) {

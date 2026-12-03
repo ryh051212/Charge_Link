@@ -117,8 +117,6 @@ const toolsMenuOpen = ref(false)
 const toolsMenuRef = ref(null)
 const userMenuOpen = ref(false)
 const userMenuRef = ref(null)
-const workspaceMenuOpen = ref(false)
-const workspaceMenuRef = ref(null)
 const resettingSpin = ref(false)
 let resetSpinTimer = null
 
@@ -136,18 +134,6 @@ const sessionExpiryLabel = computed(() => {
   const mm = String(date.getMinutes()).padStart(2, '0')
   return `会话有效至 ${hh}:${mm}`
 })
-
-const TAB_TOOLTIP_BY_KEY = {
-  demand: { title: '需求分析', desc: '全区车辆规模、时段雷达与 24h 负荷曲线' },
-  monitoring: { title: '服务监控', desc: '247 站估算负荷、车程服务区与分时路况' },
-  sites: { title: '新增选址', desc: '主决策工作台 · 供需缺口、3D 踏勘与建后减压评估' },
-}
-
-const activeTabMeta = computed(() => (
-  props.navTabs.find(tab => tab.key === props.activeTab) || props.navTabs[0] || { key: 'sites', label: '新增选址' }
-))
-const primaryWorkspaceTabs = computed(() => props.navTabs.filter(tab => tab.role === 'decision'))
-const referenceWorkspaceTabs = computed(() => props.navTabs.filter(tab => tab.role !== 'decision'))
 
 const activeMeasureMeta = computed(() => (
   MEASURE_TOOL_OPTIONS.find(tool => tool.id === props.activeMeasureTool) || null
@@ -188,23 +174,9 @@ function getTimeNodeLabel(option) {
   return formatAnalysisPeriodLabel(option.value, option.label, props.timePeriod === option.value)
 }
 
-function toggleWorkspaceMenu() {
-  workspaceMenuOpen.value = !workspaceMenuOpen.value
-  if (workspaceMenuOpen.value) {
-    toolsMenuOpen.value = false
-    userMenuOpen.value = false
-  }
-}
-
-function handleSelectWorkspaceTab(tabKey) {
-  workspaceMenuOpen.value = false
-  emit('select-tab', tabKey)
-}
-
 function toggleToolsMenu() {
   toolsMenuOpen.value = !toolsMenuOpen.value
   if (toolsMenuOpen.value) {
-    workspaceMenuOpen.value = false
     userMenuOpen.value = false
   }
 }
@@ -212,7 +184,6 @@ function toggleToolsMenu() {
 function toggleUserMenu() {
   userMenuOpen.value = !userMenuOpen.value
   if (userMenuOpen.value) {
-    workspaceMenuOpen.value = false
     toolsMenuOpen.value = false
   }
 }
@@ -252,9 +223,6 @@ function handleExitMeasureTool() {
 }
 
 function handleDocClick(event) {
-  if (workspaceMenuOpen.value && workspaceMenuRef.value && !workspaceMenuRef.value.contains(event.target)) {
-    workspaceMenuOpen.value = false
-  }
   if (toolsMenuOpen.value && toolsMenuRef.value && !toolsMenuRef.value.contains(event.target)) {
     toolsMenuOpen.value = false
   }
@@ -265,7 +233,6 @@ function handleDocClick(event) {
 
 function handleDocKeydown(event) {
   if (event.key === 'Escape') {
-    if (workspaceMenuOpen.value) workspaceMenuOpen.value = false
     if (toolsMenuOpen.value) toolsMenuOpen.value = false
     if (userMenuOpen.value) userMenuOpen.value = false
     return
@@ -302,7 +269,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="top-navbar">
-    <!-- 左区：极简字标 + 三模块单色线框导航（含悬停功能介绍浮标） -->
+    <!-- 左区：极简 Charge⚡Link 品牌字标（三模块切换已收拢至左侧固定侧边栏） -->
     <div class="nav-left">
       <a
         class="brand-block"
@@ -324,80 +291,6 @@ onBeforeUnmount(() => {
           </svg><span class="brand-link">Link</span>
         </span>
       </a>
-
-      <span class="workspace-slash" aria-hidden="true">/</span>
-
-      <!-- Linear / Figma 风格面包屑下拉：默认只展示当前工作台，点开后再分主台与参考视图切换 -->
-      <div ref="workspaceMenuRef" class="workspace-crumb-wrap">
-        <button
-          type="button"
-          class="workspace-crumb-btn"
-          :class="{ 'is-open': workspaceMenuOpen }"
-          aria-haspopup="menu"
-          :aria-expanded="workspaceMenuOpen"
-          aria-label="切换分析工作台"
-          @click="toggleWorkspaceMenu"
-        >
-          <span class="workspace-crumb-name">{{ activeTabMeta.label }}</span>
-          <svg
-            class="workspace-crumb-caret"
-            :class="{ 'is-rotated': workspaceMenuOpen }"
-            viewBox="0 0 12 12"
-            fill="none"
-            aria-hidden="true"
-          >
-            <path d="M3 4.5 6 7.5l3-3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
-        </button>
-
-        <div
-          v-if="workspaceMenuOpen"
-          class="workspace-menu"
-          role="menu"
-          aria-label="工作台与参考视图切换"
-        >
-          <button
-            v-for="tab in primaryWorkspaceTabs"
-            :key="tab.key"
-            type="button"
-            role="menuitemradio"
-            class="workspace-menu-item is-primary-item"
-            :class="{ 'is-selected': props.activeTab === tab.key }"
-            :aria-checked="props.activeTab === tab.key"
-            @click="handleSelectWorkspaceTab(tab.key)"
-          >
-            <span class="wmi-main">
-              <span class="wmi-title">{{ tab.label }}</span>
-              <span class="wmi-desc">{{ TAB_TOOLTIP_BY_KEY[tab.key]?.desc || '' }}</span>
-            </span>
-            <svg v-if="props.activeTab === tab.key" class="wmi-check" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path d="M3.5 8.5 6.5 11.5 12.5 5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-          </button>
-
-          <div class="workspace-menu-divider" role="separator"></div>
-          <div class="workspace-menu-heading">参考视图</div>
-
-          <button
-            v-for="tab in referenceWorkspaceTabs"
-            :key="tab.key"
-            type="button"
-            role="menuitemradio"
-            class="workspace-menu-item"
-            :class="{ 'is-selected': props.activeTab === tab.key }"
-            :aria-checked="props.activeTab === tab.key"
-            @click="handleSelectWorkspaceTab(tab.key)"
-          >
-            <span class="wmi-main">
-              <span class="wmi-title">{{ tab.label }}</span>
-              <span class="wmi-desc">{{ TAB_TOOLTIP_BY_KEY[tab.key]?.desc || '' }}</span>
-            </span>
-            <svg v-if="props.activeTab === tab.key" class="wmi-check" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path d="M3.5 8.5 6.5 11.5 12.5 5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-          </button>
-        </div>
-      </div>
     </div>
 
     <!-- 中区：左置平铺「工作日/周末 + 4 节点拖拉时间滑条」 + 右置 Felt 空间测量下拉菜单 -->
@@ -954,134 +847,6 @@ onBeforeUnmount(() => {
 .brand-link {
   font-weight: 500;
   color: #6b7280;
-}
-
-/* Linear / Figma 风格面包屑工作台切换 */
-.workspace-slash {
-  font-size: 14px;
-  font-weight: 400;
-  color: rgba(24, 24, 27, 0.24);
-  margin: 0 2px;
-  user-select: none;
-}
-
-.workspace-crumb-wrap {
-  position: relative;
-}
-
-.workspace-crumb-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 8px;
-  border: none;
-  border-radius: 8px;
-  background: transparent;
-  font-size: 13px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  color: var(--text-primary, #18181b);
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 0.14s ease, color 0.14s ease;
-}
-
-.workspace-crumb-btn:hover,
-.workspace-crumb-btn.is-open {
-  background: rgba(24, 24, 27, 0.055);
-}
-
-.workspace-crumb-caret {
-  width: 12px;
-  height: 12px;
-  color: var(--text-muted, #71717a);
-  transition: transform 0.16s ease;
-}
-
-.workspace-crumb-caret.is-rotated {
-  transform: rotate(180deg);
-}
-
-.workspace-menu {
-  position: absolute;
-  top: calc(100% + 8px);
-  left: 0;
-  width: 264px;
-  padding: 6px;
-  border-radius: 12px;
-  border: 1px solid rgba(24, 24, 27, 0.09);
-  background: rgba(255, 255, 255, 0.96);
-  backdrop-filter: blur(18px) saturate(1.2);
-  -webkit-backdrop-filter: blur(18px) saturate(1.2);
-  box-shadow: 0 12px 32px rgba(24, 24, 27, 0.12), 0 1px 2px rgba(24, 24, 27, 0.06);
-  z-index: 60;
-}
-
-.workspace-menu-divider {
-  height: 1px;
-  margin: 5px 6px;
-  background: rgba(24, 24, 27, 0.07);
-}
-
-.workspace-menu-heading {
-  padding: 3px 8px 4px;
-  font-size: 10.5px;
-  font-weight: 500;
-  color: var(--text-muted, #9ca3af);
-}
-
-.workspace-menu-item {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 7px 9px;
-  border: none;
-  border-radius: 8px;
-  background: transparent;
-  text-align: left;
-  cursor: pointer;
-  transition: background-color 0.12s ease;
-}
-
-.workspace-menu-item:hover {
-  background: rgba(24, 24, 27, 0.045);
-}
-
-.workspace-menu-item.is-selected {
-  background: rgba(24, 24, 27, 0.065);
-}
-
-.wmi-main {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-}
-
-.wmi-title {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--text-primary, #18181b);
-  line-height: 1.3;
-}
-
-.wmi-desc {
-  font-size: 11px;
-  color: var(--text-muted, #71717a);
-  line-height: 1.35;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.wmi-check {
-  width: 14px;
-  height: 14px;
-  flex-shrink: 0;
-  color: #18181b;
 }
 
 /* ==================== 中区：Felt 测量下拉 + 点击展开式时间情景 ==================== */

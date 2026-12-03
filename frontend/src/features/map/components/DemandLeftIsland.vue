@@ -1044,7 +1044,7 @@ function handleHexRangeInput(event) {
 .island-collapsed-pill {
   position: absolute;
   top: var(--nav-float-offset, 72px);
-  left: 14px;
+  left: 68px;
   z-index: 20;
   height: 38px;
   padding: 0 13px;
@@ -1082,7 +1082,7 @@ function handleHexRangeInput(event) {
 .left-island {
   position: absolute;
   top: var(--nav-float-offset, 70px);
-  left: 14px;
+  left: 68px;
   height: auto;
   max-height: calc(100% - 128px);
   width: 316px;

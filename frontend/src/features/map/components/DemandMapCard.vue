@@ -207,7 +207,7 @@ const siteActiveMode = ref('demand_gap')
 const siteShowRoads = ref(false)
 const siteShowDemandHex = ref(false)
 const siteShowServiceVoronoi = ref(false)
-const siteShowSubstations = ref(false)
+const siteShowSubstations = ref(true)
 const siteDisplayedMode = computed(() => {
   if (siteActiveMode.value === 'coverage_gain' && !props.siteSelectionContext?.activePlan) return 'demand_gap'
   return siteActiveMode.value
@@ -279,7 +279,7 @@ const enabledPoiCategories = ref([])
 const stationsLoading = ref(false)
 const stationsLoaded = ref(false)
 const stationsError = ref('')
-const stationsVisible = ref(true)
+const stationsVisible = ref(false)
 const stationTotalCount = ref(0)
 
 // 【状态区 7：原始 WGS84 空间要素缓存】
@@ -310,6 +310,7 @@ let substationOverlayGroup = null
 let substationsAbortController = null
 let substationsLoaded = false
 const substationMarkers = []
+let substationPointsWgs84 = []
 let stationMarkerItems = []
 let selectedServiceHaloMarker = null
 let roadOverlayGroup = null
@@ -2723,6 +2724,9 @@ async function loadWeiduSubstations() {
       substationOverlayGroup = null
     }
     substationMarkers.length = 0
+    substationPointsWgs84 = (pointsGeo?.features || [])
+      .map(f => f?.geometry?.coordinates)
+      .filter(c => Array.isArray(c) && c.length >= 2)
 
     const gcjPolys = toMapGeoJSON(polygonsGeo)
     const gcjPoints = toMapGeoJSON(pointsGeo)
@@ -2795,6 +2799,33 @@ function toggleSiteSubstations() {
     void loadWeiduSubstations()
   }
   syncSubstationsVisibility()
+}
+
+// 飞至距离指定坐标最近的真实变电站（如变电站图层未开则自动开启）
+async function focusNearestSubstation(coordinates) {
+  if (!Array.isArray(coordinates) || coordinates.length < 2) return
+  if (!siteShowSubstations.value) {
+    siteShowSubstations.value = true
+  }
+  if (!substationsLoaded) {
+    await loadWeiduSubstations()
+  }
+  syncSubstationsVisibility()
+  if (substationPointsWgs84.length === 0) {
+    focusSiteLocation(coordinates, { zoom: 16.0 })
+    return
+  }
+  const [lng0, lat0] = coordinates
+  let best = substationPointsWgs84[0]
+  let bestDist = Infinity
+  for (const pt of substationPointsWgs84) {
+    const d = (pt[0] - lng0) ** 2 + (pt[1] - lat0) ** 2
+    if (d < bestDist) {
+      bestDist = d
+      best = pt
+    }
+  }
+  focusSiteLocation(best, { zoom: 16.0 })
 }
 
 function getSiteLayerState() {
@@ -3035,17 +3066,14 @@ function syncSiteSelectionOverlays({ fitView = false } = {}) {
       isInfeasible ? 'is-infeasible' : '',
     ].filter(Boolean).join(' ')
 
-    const circleText = isInfeasible ? '✕' : cand.code
-    const tagText = isInfeasible
-      ? `${cand.code} 不可建`
-      : (isBest ? `★ 候选 ${cand.code}` : `候选 ${cand.code}`)
+    const cleanCode = String(cand.code || '').replace(/^S/i, '') || cand.code
+    const circleText = isInfeasible ? '✕' : cleanCode
 
     const marker = new AMapRef.Marker({
       position: pos,
       content: `
         <div class="${classes}" title="${cand.name}（${cand.sourceLabel}）">
           <span class="site-cand-circle">${circleText}</span>
-          <span class="site-cand-tag">${tagText}</span>
         </div>
       `,
       offset: new AMapRef.Pixel(-14, -14),
@@ -3892,6 +3920,7 @@ defineExpose({
   focusRoad,
   focusSiteCandidate,
   focusSiteLocation,
+  focusNearestSubstation,
   selectMapMode,
   setHexSideLength,
   toggleBoundaryVisibility,

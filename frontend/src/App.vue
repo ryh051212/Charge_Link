@@ -85,8 +85,8 @@ const NAV_TABS = [
   { key: 'sites', label: '新增选址', hash: '#/planning/sites', role: 'decision' },
   // 独立参考视图 1：需求分析（完整全区车辆规模、雷达与 24h 曲线）
   { key: 'demand', label: '需求分析', hash: '#/planning/overview', role: 'diagnostic' },
-  // 独立参考视图 2：服务监控（完整 247 站监控与 TTI 路网）
-  { key: 'monitoring', label: '服务监控', hash: '#/monitoring/stations', role: 'diagnostic' },
+  // 独立参考视图 2：服务分析（完整 247 站监控与 TTI 路网）
+  { key: 'monitoring', label: '服务分析', hash: '#/monitoring/stations', role: 'diagnostic' },
 ]
 
 const DEFAULT_ROUTE_HASH = '#/planning/sites'
@@ -214,8 +214,8 @@ const siteLayerState = ref({
   showDemandHex: false,
   showServiceVoronoi: false,
   showRoads: false,
-  showSubstations: false,
-  stationsVisible: true,
+  showSubstations: true,
+  stationsVisible: false,
   poiVisible: false,
   enabledPoiCategories: [],
 })
@@ -1463,6 +1463,12 @@ function handleFocusSiteCompareLocation(payload) {
   })
 }
 
+async function handleFocusNearestSubstation(coordinates) {
+  if (!Array.isArray(coordinates) || coordinates.length < 2) return
+  await demandMapRef.value?.focusNearestSubstation?.(coordinates)
+  syncSiteLayerStateFromMap()
+}
+
 function handleApplyOnlyCandidatePlan(candidateId) {
   const targetKey = `only_${candidateId}`
   if (siteComparisonPlans.value.some(p => p.key === targetKey)) {
@@ -1982,7 +1988,9 @@ onBeforeUnmount(() => {
   <LoginView
     v-else-if="authState === 'unauthenticated'"
     :initial-message="authNotice"
+    :is-dark-theme="isDarkTheme"
     @login-success="handleLoginSuccess"
+    @toggle-theme="toggleTheme"
   />
 
   <!-- 路由守卫分支 3：认证通过后才挂载顶栏与全屏地图工作区 -->
@@ -2064,6 +2072,37 @@ onBeforeUnmount(() => {
         @3d-pitch-change="pitch => { current3DPitch = pitch }"
       />
 
+      <!-- 左侧全局固定图标栏：上半区为选址与地图工具，中间留白分区，下半区为需求分析与服务分析入口 -->
+      <SiteLeftToolRail
+        :active-tab="activeTab"
+        :left-island-open="siteLeftIslandOpen"
+        :site-map-mode="siteMapMode"
+        :has-active-plan="Boolean(siteActivePlan)"
+        :has-saved-range="Boolean(siteBufferCandidate)"
+        :contour-view-mode="siteContourViewMode"
+        :layer-state="siteLayerState"
+        :active-measure-tool="activeMeasureTool"
+        :measure-count="measureCount"
+        :site-plan-ready="Boolean(sitePlanStatus.hasResult)"
+        @select-tab="selectTab"
+        @toggle-left-island="siteLeftIslandOpen = !siteLeftIslandOpen"
+        @close-left-island="siteLeftIslandOpen = false"
+        @change-map-mode="mode => { siteMapMode = mode }"
+        @change-contour-view-mode="handleChangeSiteContourViewMode"
+        @toggle-demand-hex="handleToggleSiteDemandHex"
+        @toggle-service-voronoi="handleToggleSiteServiceVoronoi"
+        @toggle-roads="handleToggleSiteRoads"
+        @toggle-substations="handleToggleSiteSubstations"
+        @toggle-stations="handleToggleSiteStations"
+        @toggle-poi-visible="handleToggleSitePoiVisible"
+        @toggle-poi-category="handleToggleSitePoiCategory"
+        @reset-site-view="handleToggleSiteIndex"
+        @select-measure-tool="handleSelectMeasureTool"
+        @clear-measurements="handleClearMeasurements"
+        @open-site-plans="sitePlansModalOpen = true"
+        @export-site-plan="handleExportSitePlan"
+      />
+
       <!-- 服务监控全屏悬浮层：Atlas 左侧悬浮岛 + 按需滑出右侧单站抽屉 + 底部可展开 24h 时间轴 -->
       <template v-if="activeTab === 'monitoring'">
         <ServiceLeftIsland
@@ -2120,36 +2159,8 @@ onBeforeUnmount(() => {
         />
       </template>
 
-      <!-- 新增选址全屏悬浮层：左侧固定图标栏 + 候选站点工作台 + 右抽屉 + 底部雾化看板 -->
+      <!-- 新增选址全屏悬浮层：候选站点工作台 + 右抽屉 + 底部雾化看板 -->
       <template v-else-if="activeTab === 'sites'">
-        <SiteLeftToolRail
-          :left-island-open="siteLeftIslandOpen"
-          :site-map-mode="siteMapMode"
-          :has-active-plan="Boolean(siteActivePlan)"
-          :has-saved-range="Boolean(siteBufferCandidate)"
-          :contour-view-mode="siteContourViewMode"
-          :layer-state="siteLayerState"
-          :active-measure-tool="activeMeasureTool"
-          :measure-count="measureCount"
-          :site-plan-ready="Boolean(sitePlanStatus.hasResult)"
-          @toggle-left-island="siteLeftIslandOpen = !siteLeftIslandOpen"
-          @close-left-island="siteLeftIslandOpen = false"
-          @change-map-mode="mode => { siteMapMode = mode }"
-          @change-contour-view-mode="handleChangeSiteContourViewMode"
-          @toggle-demand-hex="handleToggleSiteDemandHex"
-          @toggle-service-voronoi="handleToggleSiteServiceVoronoi"
-          @toggle-roads="handleToggleSiteRoads"
-          @toggle-substations="handleToggleSiteSubstations"
-          @toggle-stations="handleToggleSiteStations"
-          @toggle-poi-visible="handleToggleSitePoiVisible"
-          @toggle-poi-category="handleToggleSitePoiCategory"
-          @reset-site-view="handleToggleSiteIndex"
-          @select-measure-tool="handleSelectMeasureTool"
-          @clear-measurements="handleClearMeasurements"
-          @open-site-plans="sitePlansModalOpen = true"
-          @export-site-plan="handleExportSitePlan"
-        />
-
         <SiteLeftIsland
           :open="siteLeftIslandOpen"
           :plan-status="sitePlanStatus"
@@ -2206,6 +2217,8 @@ onBeforeUnmount(() => {
           @change-max-land-price="handleChangeSiteMaxLandPrice"
           @reset-spatial-filters="handleResetSpatialFilters"
           @open-3d-preview="handleOpenSite3DPreview"
+          @focus-location="handleFocusSiteCompareLocation"
+          @focus-nearest-substation="handleFocusNearestSubstation"
         />
 
         <SiteBottomDock
@@ -2247,6 +2260,8 @@ onBeforeUnmount(() => {
           :buffer-station-clearance-m="siteStationClearanceM"
           :max-land-price-per-m2="siteMaxLandPricePerM2"
           :stations="serviceMapContext.stations"
+          :boundary-geojson="serviceMapContext.boundaryGeojson"
+          :dark-theme="darkTheme"
           :radius-m="siteSearchRadiusM"
           @close="site3dPreviewOpen = false"
           @select-station-tier="handleSelectStationTier"

@@ -51,7 +51,7 @@ test('deduplicateNearbyStationsFor3D 自动剔除换电站并合并 <=38m 同址
   assert.equal(xuyou.gunCount, 12) // 取同站最大值，不翻倍成 22
 })
 
-test('buildLiveChargingStations3D 区分露天光伏雨棚与楼内地库屋顶灯塔（不穿墙）', () => {
+test('buildLiveChargingStations3D 近景显示有支撑的雨棚与收角车身，地库剖视前只保留站点标记', () => {
   const result = buildLiveChargingStations3D({
     stations: [
       {
@@ -89,20 +89,39 @@ test('buildLiveChargingStations3D 区分露天光伏雨棚与楼内地库屋顶�
   assert.equal(result.summary.physicalStationCount, 2)
   assert.equal(result.summary.indoorStationCount, 1)
   assert.ok(result.summary.totalChargingVehicles > 0)
-  // 露天站具有后置悬臂雨棚、按负荷升降的能量塔、精细 3D 车、前灯带、发光充电枪线与车顶 SOC 电量条
-  assert.ok(result.stationStructures.features.some(f => f.properties.stationId === 'st_outdoor' && f.properties.part === 'canopy_roof'))
-  assert.ok(result.stationStructures.features.some(f => f.properties.stationId === 'st_outdoor' && f.properties.part === 'totem_gauge_fill'))
-  assert.ok(result.liveVehicles.features.some(f => f.properties.stationId === 'st_outdoor' && f.properties.part === 'ev_body'))
-  assert.ok(result.liveVehicles.features.some(f => f.properties.stationId === 'st_outdoor' && f.properties.part === 'ev_headlight'))
-  assert.ok(result.liveVehicles.features.some(f => f.properties.stationId === 'st_outdoor' && f.properties.part === 'ev_soc_track'))
-  assert.ok(result.chargePulse.features.some(f => f.properties.stationId === 'st_outdoor' && f.properties.part === 'ev_soc_fill'))
-  assert.ok(result.chargePulse.features.some(f => f.properties.stationId === 'st_outdoor' && f.properties.part === 'charge_beam'))
-  // 未打开剖视时屋顶只显示状态提示，地库的车位和车辆不绘制。
-  const indoorStructs = result.stationStructures.features.filter(f => f.properties.stationId === 'st_indoor')
-  assert.equal(indoorStructs.length, 3)
-  assert.ok(indoorStructs.some(f => f.properties.part === 'indoor_gauge_fill'))
-  assert.ok(indoorStructs.every(f => f.properties.base >= 27.9))
+  const structures = result.stationStructures.features.filter(f => f.properties.stationId === 'st_outdoor')
+  const roofs = structures.filter(f => f.properties.part === 'canopy_roof')
+  const columns = structures.filter(f => f.properties.part === 'column')
+  assert.equal(roofs.length, 2)
+  assert.equal(columns.length, 4)
+  assert.ok(columns.every(column => column.properties.height === roofs[0].properties.base))
+  const car = result.liveVehicles.features.find(f => f.properties.stationId === 'st_outdoor' && f.properties.part === 'ev_body')
+  const ring = car.geometry.coordinates[0]
+  assert.equal(ring.length, 9)
+  assert.deepEqual(ring[0], ring.at(-1))
+  assert.ok(result.details.some(item => item.stationId === 'st_outdoor' && item.itemId === car.properties.itemId && item.socPercent > 0))
+  assert.ok(result.stationPoints.features.some(f => f.properties.stationId === 'st_indoor'))
+  assert.ok(result.stationStructures.features.every(f => f.properties.stationId !== 'st_indoor'))
   assert.ok(result.liveVehicles.features.every(f => f.properties.stationId !== 'st_indoor'))
+})
+
+test('街区只显示站点，缩小场地时水平与高度按同一比例变化', () => {
+  const center = [113.83, 34.03]
+  const station = { id: 'small', coordinates: center, dcGuns: 5, publicAccess: true }
+  const overview = buildLiveChargingStations3D({ stations: [station], detailBounds: [] })
+  assert.equal(overview.stationPoints.features.length, 1)
+  assert.equal(overview.stationStructures.features.length, 0)
+  assert.equal(overview.liveVehicles.features.length, 0)
+  const roofAt = scale => {
+    const placements = new Map([[station.id, { center, headingRad: 0, scale }]])
+    const scene = buildLiveChargingStations3D({ stations: [station], placements })
+    return scene.stationStructures.features.find(f => f.properties.part === 'canopy_roof')
+  }
+  const full = roofAt(1)
+  const small = roofAt(0.4)
+  const width = feature => feature.geometry.coordinates[0][1][0] - feature.geometry.coordinates[0][0][0]
+  assert.ok(Math.abs(width(small) / width(full) - 0.4) < 0.002)
+  assert.equal(small.properties.height, full.properties.height * 0.4)
 })
 
 test('按道路轴线排布露天站，室内站绑定实际建筑轮廓和地标组', () => {

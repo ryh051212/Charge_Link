@@ -107,7 +107,6 @@ const detailBounds = shallowRef([])
 
 let map = null
 let initialized = false
-let pulseRafId = null
 let cameraEmitRafId = null
 let pendingCameraTarget = null
 let floatingStationMarkers = []
@@ -295,9 +294,8 @@ function buildWeiduLightGrey3DStyle() {
       site_relief_lines: { type: 'geojson', data: siteReliefLinesGeoJSON.value },
       indoor_building_hits: { type: 'geojson', data: stationPlacements.value?.indoorHits || EMPTY_FC },
       stations_points: { type: 'geojson', data: liveStations3D.value.stationPoints },
-      stations_structures: { type: 'geojson', data: liveStations3D.value.stationStructures },
-      stations_vehicles: { type: 'geojson', data: liveStations3D.value.liveVehicles },
-      stations_pulse: { type: 'geojson', data: liveStations3D.value.chargePulse },
+      stations_structures: { type: 'geojson', maxzoom: 20, tolerance: 0, data: liveStations3D.value.stationStructures },
+      stations_vehicles: { type: 'geojson', maxzoom: 20, tolerance: 0, data: liveStations3D.value.liveVehicles },
       station_bay_labels: { type: 'geojson', data: liveStations3D.value.bayLabels },
     },
     layers: [
@@ -680,7 +678,7 @@ function buildWeiduLightGrey3DStyle() {
           'fill-extrusion-vertical-gradient': true,
         },
       },
-      // 充电站 3D 建筑体块（地坪 / 后置悬臂光伏雨棚 / 实时负荷能量塔 / 直流桩 / 屋顶地库灯塔 / 箱变）
+      // 充电站 3D 建筑体块（地坪、雨棚与充电桩）
       {
         id: 'stations-structures-3d',
         type: 'fill-extrusion',
@@ -694,7 +692,7 @@ function buildWeiduLightGrey3DStyle() {
           'fill-extrusion-vertical-gradient': true,
         },
       },
-      // 充电站敞开式车位与 3D 实时在充/排队新能源车及车顶 SOC 电量槽
+      // 充电车位与情景车辆
       {
         id: 'stations-vehicles-3d',
         type: 'fill-extrusion',
@@ -706,19 +704,6 @@ function buildWeiduLightGrey3DStyle() {
           'fill-extrusion-height': ['coalesce', ['get', 'height'], 1.5],
           'fill-extrusion-opacity': 0.98,
           'fill-extrusion-vertical-gradient': true,
-        },
-      },
-      // 实时充电能量脉冲枪线、SOC 发光电芯与能量塔脉冲顶冠（轻量呼吸动画）
-      {
-        id: 'stations-pulse-3d',
-        type: 'fill-extrusion',
-        source: 'stations_pulse',
-        minzoom: 14,
-        paint: {
-          'fill-extrusion-color': ['get', 'color'],
-          'fill-extrusion-base': ['coalesce', ['get', 'base'], 0.44],
-          'fill-extrusion-height': ['coalesce', ['get', 'height'], 1.1],
-          'fill-extrusion-opacity': 0.92,
         },
       },
       {
@@ -810,7 +795,6 @@ function syncChargingSources() {
   updateGeoJSONSource('stations_points', liveStations3D.value.stationPoints)
   updateGeoJSONSource('stations_structures', liveStations3D.value.stationStructures)
   updateGeoJSONSource('stations_vehicles', liveStations3D.value.liveVehicles)
-  updateGeoJSONSource('stations_pulse', liveStations3D.value.chargePulse)
   updateGeoJSONSource('station_bay_labels', bayLabels)
 }
 
@@ -894,7 +878,7 @@ function highlightSelectedBay() {
   ])
 }
 
-const stationHitLayers = ['stations-vehicles-3d', 'stations-pulse-3d', 'stations-structures-3d', 'station-bay-numbers', 'stations-point-dot', 'stations-point-halo']
+const stationHitLayers = ['stations-vehicles-3d', 'stations-structures-3d', 'station-bay-numbers', 'stations-point-dot', 'stations-point-halo']
 const bayBoardLabels = { charging: '充电中', free: '空闲', closed: '停用', queue: '排队等候' }
 
 function getStationHits(point) {
@@ -1102,7 +1086,7 @@ function syncFloatingStationMarkers() {
   }
 }
 
-// 一键飞览最近的一座露天在充充电站（zoom 18.1, pitch 62°），直观欣赏车位、在充车辆与实时电量条
+// 一键飞览最近的一座露天在充充电站（zoom 18.1, pitch 62°），直观欣赏车位和在充车辆
 function focusNearestActiveStation() {
   if (!map || !ready.value) return
   const feats = liveStations3D.value.stationPoints?.features || []
@@ -1131,30 +1115,6 @@ function focusNearestActiveStation() {
   }
 
   if (best) selectStationFromMap(best.properties.stationId)
-}
-
-function startPulseLoop() {
-  stopPulseLoop()
-  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
-  const tick = (now) => {
-    if (!props.active || !map || !ready.value) {
-      pulseRafId = null
-      return
-    }
-    if (!document.hidden && liveStations3D.value.chargePulse.features.length && map.getLayer('stations-pulse-3d')) {
-      const wave = 0.55 + 0.45 * (0.5 + 0.5 * Math.sin(now * 0.0042))
-      map.setPaintProperty('stations-pulse-3d', 'fill-extrusion-opacity', Number(wave.toFixed(2)))
-    }
-    pulseRafId = window.requestAnimationFrame(tick)
-  }
-  pulseRafId = window.requestAnimationFrame(tick)
-}
-
-function stopPulseLoop() {
-  if (pulseRafId !== null) {
-    window.cancelAnimationFrame(pulseRafId)
-    pulseRafId = null
-  }
 }
 
 function ensureMapInitialized(startCamera = null) {
@@ -1262,9 +1222,6 @@ function ensureMapInitialized(startCamera = null) {
       pendingCameraTarget = null
       apply3DTransition(target)
     }
-    if (props.active) {
-      startPulseLoop()
-    }
   })
 
   map.on('mousemove', handleMapPointer)
@@ -1308,7 +1265,6 @@ function enterFrom2DCamera({ lng, lat, zoom, pitch = 56, bearing = -14 } = {}) {
     return
   }
   apply3DTransition(target)
-  startPulseLoop()
 }
 
 function getCameraState() {
@@ -1324,7 +1280,6 @@ function getCameraState() {
 }
 
 function easeToFlatForExit() {
-  stopPulseLoop()
   clearFloatingStationMarkers()
   closeStationDetail()
   if (!map) return null
@@ -1382,11 +1337,9 @@ watch(
       if (initialized && ready.value) {
         map?.resize?.()
         apply3DThemePalette()
-        startPulseLoop()
         syncFloatingStationMarkers()
       }
     } else {
-      stopPulseLoop()
       clearFloatingStationMarkers()
       closeStationDetail()
     }
@@ -1566,7 +1519,7 @@ function sync3DVisualConfig() {
   setLayerGroupVisibility(['landuse-fill'], Boolean(ml.landuse))
   setLayerGroupVisibility(['weidu-mask-fill', 'weidu-boundary-glow', 'weidu-boundary-line'], Boolean(ml.maskBoundary))
   setLayerGroupVisibility(
-    ['stations-structures-3d', 'stations-vehicles-3d', 'stations-pulse-3d', 'station-bay-numbers', 'stations-point-halo', 'stations-point-dot'],
+    ['stations-structures-3d', 'stations-vehicles-3d', 'station-bay-numbers', 'stations-point-halo', 'stations-point-dot'],
     Boolean(ml.stations3D),
   )
   syncFloatingStationMarkers()
@@ -1776,7 +1729,6 @@ watch(() => props.demandGridOrigin, syncGridOriginMarker)
 
 
 onBeforeUnmount(() => {
-  stopPulseLoop()
   if (cameraEmitRafId !== null) {
     window.cancelAnimationFrame(cameraEmitRafId)
     cameraEmitRafId = null

@@ -57,6 +57,7 @@ __pycache__/
 /.tmp/
 /tmp/
 docs/learning/*
+!docs/learning/2026-12-02-三维充电站模型比例.md
 !docs/learning/2026-12-02-新增选址当前方案.md
 !docs/learning/2026-12-02-服务监控情景与面积覆盖.md
 !docs/learning/2026-12-02-需求网格跨模块分析.md

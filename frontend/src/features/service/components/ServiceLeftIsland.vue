@@ -1248,7 +1248,7 @@ function openFilteredSites(filterKey) {
 .island-collapsed-pill {
   position: absolute;
   top: var(--nav-float-offset, 72px);
-  left: 14px;
+  left: 68px;
   z-index: 20;
   display: inline-flex;
   align-items: center;
@@ -1289,7 +1289,7 @@ function openFilteredSites(filterKey) {
 .left-island {
   position: absolute;
   top: var(--nav-float-offset, 70px);
-  left: 14px;
+  left: 68px;
   height: auto;
   max-height: calc(100% - 128px);
   width: 316px;

@@ -225,7 +225,7 @@ L01 的 500 米网格和页面展示网格都用同一份 WGS84 研究区边界�
    ├─ city3dPlacement.js 以附近道路或建筑主边确定朝向，并用轮廓约束站坪。
    └─ 楼体未匹配的室内站仍可从站牌打开示意。
 ↓
-③ city3dStations.js 生成时段状态 → 城市尺度显示站点概况，近景生成独立车位、桩和在充车辆。
+③ city3dStations.js 生成时段状态 → 街区尺度显示站点标记和负荷；拉近到 17 级或主动查看露天站，生成有立柱的雨棚、独立车位、充电桩和收角车身。地库打开剖视后显示车场。
    ├─ 点击车身、车位或桩 → 显示选中编号、状态、额定功率与情景电量。
    └─ 当枪数超过 12 → 用「上一组 / 下一组」遍历全部车位。
 ↓
@@ -233,10 +233,33 @@ L01 的 500 米网格和页面展示网格都用同一份 WGS84 研究区边界�
    ├─ 移开即复原。
    └─ 点击车辆锁定剖视，关闭近景或「还原建筑」恢复。
 ↓
-⑤ 离开 3D → 清空车位与剖视，停止脉冲动画。组件卸载时移除 MapLibre 实例。
+⑤ 离开 3D → 清空车位与剖视，并移除站点状态牌。组件卸载时移除 MapLibre 实例。
 ```
 
 数据来自既有 `/api/stations-dedup` 和 `/api/city3d/layer` 的建筑、地标、道路图层。剖视车位几何和逐车状态是时段情景，剖视展示采用地面示意高度。
+
+2026-12-02 更新：车辆、桩和雨棚在小场地里按同一比例缩放，楼顶负荷柱与车顶电量条收回到站点和车位卡片。结构检查、生产构建、93 项前端测试和 60 项后端测试通过。[建模依据、比例算例与观察练习](docs/learning/2026-12-02-三维充电站模型比例.md)
+
+### 登录页的浅色线稿与深色照片
+
+```text
+① 打开应用 → App.vue 读取 chargelink_theme，默认浅色，随后异步校验会话
+   ├─ 会话有效 → 进入业务工作区
+   └─ 未登录或校验失败 → 进入 #/login，打开 LoginView.vue
+↓
+② LoginView.vue 根据 isDarkTheme 渲染左栏
+   ├─ 浅色 → LoginChargingLineArt.vue 绘制车辆、桩体、车位与车道，右栏使用白底
+   └─ 深色 → 显示本地登录站点照片，右栏使用深色背景
+↓
+③ 点击右上角的主题按钮 → App.vue 的 toggleTheme 更新 uiTheme
+   → 登录页换图与配色，同时记住本次选择，表单保留当前输入
+↓
+④ 登录 → handleSubmit 校验表单并等待 POST /api/login
+   ├─ 失败 → 在表单内显示反馈，允许重新提交
+   └─ 成功 → handleLoginSuccess 切回原目标页或默认新增选址工作台，登录视图卸载
+```
+
+两套左栏场景均随前端提供，使用虚构的充电设施构图。未认证时仅渲染登录内容。会话仍由 `/api/check-auth` 和 `/api/login` 校验。
 
 ### 后端 B1–B10 与登录门禁执行流程（鉴权路由守卫、只读数据、计算接口、PostgreSQL CRUD、PostGIS 空间查询与 Vite 代理）
 
@@ -392,3 +415,8 @@ L01 的 500 米网格和页面展示网格都用同一份 WGS84 研究区边界�
 | 2026-12-03 | 导航设置：默认直达「新增选址」，顶栏重构为 Linear 风格面包屑下拉切换 | 更新 `App.vue`（`DEFAULT_STATE.tab = 'sites'`、`DEFAULT_ROUTE_HASH = '#/planning/sites'`，`NAV_TABS` 区分主台与参考视图）、`TopNavBar.vue`（去掉三栏平铺，改为 `ChargeLink / 新增选址 ▾` 极简面包屑，点开分层展示主工作台与「参考视图」需求分析/服务监控，支持外部点击与 `Esc` 关闭）与 `style.css`（深色模式面包屑与浮层菜单适配） | `npm run check:structure`（191 项）与 `npm run build`（82 模块）均通过 | 已验证（结构与构建） |
 | 2026-12-03 | 新增选址左侧固定 44px Felt 图标工具栏，收拢候选显示/图层/测量/方案导出 | 新增 `frontend/src/features/sites/components/SiteLeftToolRail.vue`（固定贴左，从上到下收纳：候选站点显示、图层显示、空间测量工具、方案库与导出），更新 `SiteLeftIsland.vue` 支持受控展开并右移让出工具栏位置、`DemandMapCard.vue` 暴露 `toggleSiteRoads`、`TopNavBar.vue` 在选址模式隐藏重复测量与导出按钮、`App.vue` 与 `style.css` 完成联动与深浅主题适配 | `npm run check:structure`（193 项）与 `npm run build`（84 模块，1.67s）均通过 | 已验证（结构与构建） |
 | 2026-12-03 | 测量工具圆润 Felt 图标升级与选址图例迁移至比例尺上方侧边栏 | 更新 `SiteLeftToolRail.vue` 为测量按钮与下拉四项（Pin / Line / Polygon / Circle）补齐圆润真实线框 SVG 图标与 `16px` 圆角手感；更新 `DemandMapCard.vue` 与 `style.css` 将新增选址图例（`.service-legend-bar.is-atlas-legend.is-sites-sidebar`）迁移至左下角比例尺正上方（`left: 14px; bottom: 56px`），折叠态采用 `44×44px` 侧边栏图标触发形式 | `npm run check:structure` 与 `npm run build` 验证 | 已验证（结构与构建） |
+| 2026-12-03 | 将「需求分析」与「服务分析」移植至全局左侧侧边栏并对齐分区 | 将 `SiteLeftToolRail.vue` 提升为全模块共享左侧固定栏，顶部与三视图左侧悬浮岛齐平对齐（`top: var(--nav-float-offset, 70px); left: 14px`）：上半区保留候选站点（可一键切回新增选址）、图层、测量与方案导出，中间通过 `30px` 留白间隙与弱分割线划出功能区分界，下半区放置移植自顶栏的「需求分析」与「服务分析」视图入口并配右置悬停浮标；同步移除 `TopNavBar.vue` 左侧模块切换文字，仅保留极简 `Charge⚡Link` 字标，并将 `DemandLeftIsland.vue` 与 `ServiceLeftIsland.vue` 统一右移至 `left: 68px` 避免遮挡 | `npm run quality`（4/4 通过） | 已验证（结构、质量与构建） |
+| 2026-12-03 | 底部悬浮条精简与「成本与回本」交互折线图升级 | 更新 `SiteBottomDock.vue`：1）折叠常驻态隐藏容易截断的方案切换按钮组（`.dock-plan-pills`），替换为弹性留白占位（`.dock-plan-spacer`）保留舒展空间，展开态顶部仍保留完整方案切换；2）将「成本与回本」Tab 升级为顶部精简 KPI 条 + 8 年期纯 SVG 等比交互折线图（`preserveAspectRatio="xMidYMid meet"` 避免文字与圆点拉伸变形，含累计净现金流曲线、累计净收益虚线、0 万元盈亏平衡基线与回本拐点），支持鼠标悬停任意年份节点弹出明细卡片 | `npm run quality`（4/4 通过） | 已验证（结构、质量与构建） |
+| 2026-12-03 | 选址默认图层与候选站点标记精简 | 更新 `DemandMapCard.vue`、`App.vue` 与 `SiteLeftToolRail.vue`：1）新增选址默认隐藏既有充电站（`stationsVisible = false`，切换至服务分析时仍自动打开）并默认显示电网变电站（`siteShowSubstations = true`）；2）地图候选站点移除额外的文字标签（`.site-cand-tag`）并去掉圆圈编号前缀 `S`（如 `S01` 显示为 `01`），仅保留干净的圆形点标与悬停提示 | `npm run quality`（4/4 通过） | 已验证（结构、质量与构建） |
+| 2026-12-03 | 为 3D 实景踏勘沙盘接入 2D 参考小地图与右侧可收起勘验侧边栏模式 | 1）复用并扩展 `Mini2DReferenceMap.vue`（新增可选 `focusPoint` 橙色拟建站点定位标与 `showSwitchTo2d` 开关），集成至 `SiteLocal3DModal.vue` 右下角环境统计卡正上方（与统计卡等宽 `288px` 对齐）实现 3D 镜头与小地图双向定位联动；2）将 `SiteLocal3DModal.vue` 原先常驻占宽的右侧勘验核查面板改造为「右侧 42px 极细图标侧边栏（空间核验 / 踏勘核验 / 周边载体 / 电网负荷）+ 可按需展开/收起的磨砂悬浮抽屉（配极细滚动条）」，默认收起释放 100% 3D 实景视野，展开时小地图、统计卡与地图缩放控件自动平滑左移避让 | `npm run quality`（4/4 通过） | 已验证（结构、质量与构建） |
+| 2026-12-03 | 全模块站点条目点击 `flyTo` 联动定位 | 1）`sitePostImpact.js` 为 `relievedStationsTop` 补齐 `id` 与 `coordinates`，`SiteBottomDock.vue` 分流老站条目支持点击平滑飞抵对应既有充电站；2）`DemandMapCard.vue` 记录变电站 WGS84 坐标并新增 `focusNearestSubstation()`，`SiteCandidateDrawer.vue` 与 `App.vue` 联动配电拓扑 3 节点（点击 `10kV 配网` 自动开启变电站图层并飞至最近变电站，点击 `拟配箱变`/`终端配置` 飞至拟建站位置）；3）`SiteLocal3DModal.vue` 周边地上/地下停车场载体支持点击驱动 3D 镜头平滑飞抵观察实景 | `npm run quality`（4/4 通过） | 已验证（结构、质量与构建） |

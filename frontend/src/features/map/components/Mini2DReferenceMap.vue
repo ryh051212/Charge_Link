@@ -36,6 +36,16 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  // 可选焦点标记（如 3D 局部踏勘中的当前拟建候选站点位置）
+  focusPoint: {
+    type: Object,
+    default: null,
+  },
+  // 是否显示「切回 2D 主图」按钮（在独立 3D 踏勘弹窗中可关闭）
+  showSwitchTo2d: {
+    type: Boolean,
+    default: true,
+  },
 })
 
 const emit = defineEmits(['jump-to', 'select-station', 'switch-to-2d'])
@@ -52,6 +62,7 @@ let rippleMarker = null
 let viewportBoxPolygon = null
 let stationCircleMarkers = []
 let selectedStationMarker = null
+let focusPointMarker = null
 let boundaryPolygons = []
 let isUnmounted = false
 let userDraggingUntil = 0
@@ -394,6 +405,32 @@ function scheduleResize() {
   })
 }
 
+// 绘制当前拟建/焦点站点位置标记（便于在 3D 踏勘小地图中一眼定位拟建站与周边关系）
+function syncFocusPointMarker() {
+  if (!miniMap || !AMapRef) return
+  if (focusPointMarker) {
+    miniMap.remove(focusPointMarker)
+    focusPointMarker = null
+  }
+  const fp = props.focusPoint
+  if (!fp || typeof fp.lng !== 'number' || typeof fp.lat !== 'number') return
+  const gcj = toMapCoordinate([fp.lng, fp.lat])
+  if (!Array.isArray(gcj)) return
+  const label = escapeHtml(fp.label || '拟建站')
+  focusPointMarker = new AMapRef.Marker({
+    position: gcj,
+    content: `<div class="mini-2d-focus-pin" title="${label}"><span class="mini-2d-focus-ring"></span><span class="mini-2d-focus-core"></span></div>`,
+    offset: new AMapRef.Pixel(-10, -10),
+    zIndex: 48,
+    cursor: 'pointer',
+  })
+  focusPointMarker.on('click', () => {
+    suppressMapClickUntil = Date.now() + 260
+    emit('jump-to', { lng: fp.lng, lat: fp.lat })
+  })
+  miniMap.add(focusPointMarker)
+}
+
 async function initMiniMap() {
   if (!mapEl.value) return
   try {
@@ -424,6 +461,7 @@ async function initMiniMap() {
     syncBoundaryOverlay()
     syncCameraIndicator({ forceCenter: true })
     syncStationsOnMiniMap()
+    syncFocusPointMarker()
   } catch {
     mapReady.value = false
   }
@@ -460,6 +498,14 @@ watch(
 )
 
 watch(
+  () => props.focusPoint,
+  () => {
+    syncFocusPointMarker()
+  },
+  { deep: true },
+)
+
+watch(
   () => props.darkTheme,
   (isDark) => {
     if (!miniMap) return
@@ -467,6 +513,7 @@ watch(
     syncBoundaryOverlay()
     syncViewportBox()
     syncStationsOnMiniMap()
+    syncFocusPointMarker()
   },
 )
 
@@ -496,6 +543,7 @@ onBeforeUnmount(() => {
   viewportBoxPolygon = null
   stationCircleMarkers = []
   selectedStationMarker = null
+  focusPointMarker = null
   boundaryPolygons = []
 })
 </script>
@@ -560,6 +608,7 @@ onBeforeUnmount(() => {
         </button>
 
         <button
+          v-if="props.showSwitchTo2d"
           type="button"
           class="mini-2d-icon-btn"
           title="切回全屏 2D 平面主地图"
@@ -881,5 +930,32 @@ onBeforeUnmount(() => {
     transform: scale(1.6);
     opacity: 0;
   }
+}
+
+:deep(.mini-2d-focus-pin) {
+  position: relative;
+  width: 20px;
+  height: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+:deep(.mini-2d-focus-ring) {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: rgba(249, 115, 22, 0.24);
+  border: 1.5px solid rgba(234, 88, 12, 0.55);
+}
+
+:deep(.mini-2d-focus-core) {
+  position: relative;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #f97316;
+  border: 2px solid #ffffff;
+  box-shadow: 0 2px 6px rgba(234, 88, 12, 0.45);
 }
 </style>

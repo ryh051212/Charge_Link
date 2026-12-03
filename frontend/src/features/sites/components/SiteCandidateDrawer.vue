@@ -62,6 +62,8 @@ const emit = defineEmits([
   'change-max-land-price',
   'reset-spatial-filters',
   'open-3d-preview',
+  'focus-location',
+  'focus-nearest-substation',
 ])
 
 const drawerTab = ref('area') // 'area' | 'params'
@@ -566,9 +568,14 @@ const regionCoordText = computed(() => {
             <span class="load-pill" :class="substationSummary.marginTone">峰值 {{ substationSummary.peakPct }}</span>
           </div>
 
-          <!-- 供电拓扑微图 -->
+          <!-- 供电拓扑微图（点击任意节点均可定位飞至对应变电站或拟建站点） -->
           <div class="power-topo" aria-label="配电接入拓扑">
-            <div class="pt-node">
+            <button
+              type="button"
+              class="pt-node is-clickable"
+              title="点击飞至最近 10kV 变电站位置"
+              @click="candidate?.coordinates && emit('focus-nearest-substation', candidate.coordinates)"
+            >
               <span class="pt-ico is-slate" aria-hidden="true">
                 <svg viewBox="0 0 14 14" width="11" height="11" fill="none">
                   <path d="M7 1.8v10.4M4 4.5h6M3.2 7.5h7.6M4.8 12.2 7 9.5l2.2 2.7" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
@@ -576,12 +583,17 @@ const regionCoordText = computed(() => {
               </span>
               <span class="pt-k">10kV 配网</span>
               <strong>{{ substationSummary.feedSource }}</strong>
-            </div>
+            </button>
             <div class="pt-link">
               <span class="pt-dist">{{ candidate.snapDistM != null ? `${candidate.snapDistM}m` : '近接' }}</span>
               <i class="pt-line" aria-hidden="true"></i>
             </div>
-            <div class="pt-node is-center">
+            <button
+              type="button"
+              class="pt-node is-center is-clickable"
+              title="点击飞至拟建充电站与箱变选址点"
+              @click="candidate?.coordinates && emit('focus-location', { coordinates: candidate.coordinates, zoom: 16.8 })"
+            >
               <span class="pt-ico is-blue" aria-hidden="true">
                 <svg viewBox="0 0 14 14" width="11" height="11" fill="none">
                   <rect x="2.2" y="3" width="9.6" height="8" rx="1.8" stroke="currentColor" stroke-width="1.25" />
@@ -590,11 +602,16 @@ const regionCoordText = computed(() => {
               </span>
               <span class="pt-k">拟配箱变</span>
               <strong>{{ substationSummary.kva }} kVA</strong>
-            </div>
+            </button>
             <div class="pt-link is-short">
               <i class="pt-line" aria-hidden="true"></i>
             </div>
-            <div class="pt-node">
+            <button
+              type="button"
+              class="pt-node is-clickable"
+              title="点击飞至拟建充电终端位置"
+              @click="candidate?.coordinates && emit('focus-location', { coordinates: candidate.coordinates, zoom: 16.8 })"
+            >
               <span class="pt-ico is-emerald" aria-hidden="true">
                 <svg viewBox="0 0 14 14" width="11" height="11" fill="none">
                   <rect x="3.5" y="2.2" width="5.2" height="9.6" rx="1.4" stroke="currentColor" stroke-width="1.25" />
@@ -603,7 +620,7 @@ const regionCoordText = computed(() => {
               </span>
               <span class="pt-k">终端配置</span>
               <strong>{{ props.stationConfig?.gunCount ?? 10 }} 枪</strong>
-            </div>
+            </button>
           </div>
 
           <!-- 配变负载警戒条（85% 警戒刻度线） -->
@@ -1610,4 +1627,17 @@ const regionCoordText = computed(() => {
 .primary-cta:hover { background: #1d4ed8; }
 .danger-cta { height: 31px; padding: 0 10px; border-radius: 9px; border: 1px solid rgba(220, 38, 38, 0.25); background: rgba(254, 242, 242, 0.8); color: #b91c1c; font-size: 11px; font-weight: 600; cursor: pointer; }
 .danger-cta:hover { background: #fee2e2; }
+.pt-node.is-clickable {
+  cursor: pointer;
+  font-family: inherit;
+  transition: border-color 0.14s ease, background-color 0.14s ease, transform 0.14s ease, box-shadow 0.14s ease;
+}
+
+.pt-node.is-clickable:hover {
+  border-color: rgba(37, 99, 235, 0.42);
+  background: rgba(239, 246, 255, 0.9);
+  transform: translateY(-1px);
+  box-shadow: 0 3px 10px rgba(37, 99, 235, 0.12);
+}
+
 </style>

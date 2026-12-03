@@ -3,10 +3,16 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { MEASURE_TOOL_OPTIONS } from '../../map/models/mapMeasure.js'
 import { POI_CATEGORIES } from '../../map/models/poiLayers.js'
 
-// Felt 风格「新增选址」左侧固定极细图标栏（44px 宽，固定贴靠左上角工作区）：
-// 与左侧候选面板（SiteLeftIsland）严格互斥：展开候选面板时收起工具浮层，打开工具浮层时自动收起候选面板。
+// 全局左侧固定极细图标栏（44px 宽，固定贴靠左上角工作区）：
+// - 上半区：新增选址核心工具（候选站点 / 图层 / 测量 / 方案导出），与左侧候选面板互斥；
+// - 中间留白区：作为「工具功能区」与「分析视图切换区」的明确视觉划分；
+// - 下半区：移植自顶栏的「需求分析」与「服务分析」视图入口。
 
 const props = defineProps({
+  activeTab: {
+    type: String,
+    default: 'sites',
+  },
   leftIslandOpen: {
     type: Boolean,
     default: true,
@@ -33,8 +39,8 @@ const props = defineProps({
       showDemandHex: false,
       showServiceVoronoi: false,
       showRoads: false,
-      showSubstations: false,
-      stationsVisible: true,
+      showSubstations: true,
+      stationsVisible: false,
       poiVisible: false,
       enabledPoiCategories: [],
     }),
@@ -54,6 +60,7 @@ const props = defineProps({
 })
 
 const emit = defineEmits([
+  'select-tab',
   'toggle-left-island',
   'close-left-island',
   'change-map-mode',
@@ -83,12 +90,16 @@ const POI_SHORT_LABELS = {
 const openPanel = ref('') // '' | 'layers' | 'measure' | 'export'
 const railRef = ref(null)
 
+const isSitesTab = computed(() => props.activeTab === 'sites')
+
 const hasLayerActive = computed(() => (
-  props.siteMapMode === 'coverage_gain'
-  || props.layerState?.showDemandHex
-  || props.layerState?.showServiceVoronoi
-  || props.layerState?.showRoads
-  || props.layerState?.poiVisible
+  isSitesTab.value && (
+    props.siteMapMode === 'coverage_gain'
+    || props.layerState?.showDemandHex
+    || props.layerState?.showServiceVoronoi
+    || props.layerState?.showRoads
+    || props.layerState?.poiVisible
+  )
 ))
 
 watch(
@@ -101,16 +112,37 @@ watch(
   },
 )
 
+watch(
+  () => props.activeTab,
+  (nextTab) => {
+    // 离开新增选址工作台时，收起仅限选址模式的工具浮层
+    if (nextTab !== 'sites' && (openPanel.value === 'layers' || openPanel.value === 'export')) {
+      openPanel.value = ''
+    }
+  },
+)
+
 function handleToggleLeftIsland() {
-  if (!props.leftIslandOpen) {
-    openPanel.value = ''
+  openPanel.value = ''
+  if (!isSitesTab.value) {
+    emit('select-tab', 'sites')
+    if (!props.leftIslandOpen) {
+      emit('toggle-left-island')
+    }
+    return
   }
   emit('toggle-left-island')
 }
 
+function handleSelectAnalysisTab(tabKey) {
+  openPanel.value = ''
+  emit('select-tab', tabKey)
+}
+
 function togglePanel(name) {
+  if (!isSitesTab.value && name !== 'measure') return
   const next = openPanel.value === name ? '' : name
-  if (next && props.leftIslandOpen) {
+  if (next && isSitesTab.value && props.leftIslandOpen) {
     // 严格互斥：打开工具浮层时自动收起左侧候选面板，绝不重叠
     emit('close-left-island')
   }
@@ -151,44 +183,51 @@ onBeforeUnmount(() => {
   <aside
     ref="railRef"
     class="site-tool-rail"
-    aria-label="选址左侧固定工具栏"
+    aria-label="左侧全局工具与视图侧边栏"
   >
-    <!-- 1. 候选站点显示 -->
-    <div class="rail-item-wrap">
-      <button
-        type="button"
-        class="rail-btn"
-        :class="{ 'is-active': props.leftIslandOpen }"
-        :aria-pressed="props.leftIslandOpen"
-        title="显示 / 收起候选站点面板"
-        aria-label="候选站点显示"
-        @click="handleToggleLeftIsland"
-      >
-        <svg class="rail-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-          <rect x="2.6" y="3.2" width="12.8" height="11.6" rx="2.4" stroke="currentColor" stroke-width="1.45" />
-          <path d="M6.8 3.2v11.6M9.6 7h3.2M9.6 10.6h3.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
-        </svg>
-      </button>
-    </div>
+    <!-- 上半区：工作台与地图工具功能区 -->
+    <div class="rail-group" aria-label="选址与地图工具">
+      <!-- 1. 候选站点显示 / 返回新增选址 -->
+      <div class="rail-item-wrap">
+        <button
+          type="button"
+          class="rail-btn"
+          :class="{ 'is-active': isSitesTab && props.leftIslandOpen }"
+          :aria-pressed="isSitesTab && props.leftIslandOpen"
+          :title="isSitesTab ? '显示 / 收起候选站点面板' : '切换到新增选址工作台'"
+          :aria-label="isSitesTab ? '候选站点显示' : '新增选址工作台'"
+          @click="handleToggleLeftIsland"
+        >
+          <svg class="rail-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <rect x="2.6" y="3.2" width="12.8" height="11.6" rx="2.4" stroke="currentColor" stroke-width="1.45" />
+            <path d="M6.8 3.2v11.6M9.6 7h3.2M9.6 10.6h3.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+          </svg>
+        </button>
+        <span class="rail-tooltip" role="tooltip">
+          {{ isSitesTab ? '候选站点' : '新增选址' }}
+        </span>
+      </div>
 
-    <span class="rail-sep" aria-hidden="true"></span>
+      <span class="rail-sep" aria-hidden="true"></span>
 
-    <!-- 2. 图层显示 -->
-    <div class="rail-item-wrap">
-      <button
-        type="button"
-        class="rail-btn"
-        :class="{ 'is-active': openPanel === 'layers' || hasLayerActive }"
-        :aria-expanded="openPanel === 'layers'"
-        title="图层与视图显示控制"
-        aria-label="图层显示"
-        @click="togglePanel('layers')"
-      >
-        <svg class="rail-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-          <path d="M9 2.6 2.8 6 9 9.4 15.2 6 9 2.6Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" />
-          <path d="M2.8 9.2 9 12.6l6.2-3.4M2.8 12.4 9 15.8l6.2-3.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
-        </svg>
-      </button>
+      <!-- 2. 图层显示（新增选址专用） -->
+      <div class="rail-item-wrap">
+        <button
+          type="button"
+          class="rail-btn"
+          :class="{ 'is-active': openPanel === 'layers' || hasLayerActive }"
+          :disabled="!isSitesTab"
+          :aria-expanded="openPanel === 'layers'"
+          :title="isSitesTab ? '图层与视图显示控制' : '图层符号控制仅在新增选址工作台可用'"
+          aria-label="图层显示"
+          @click="togglePanel('layers')"
+        >
+          <svg class="rail-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <path d="M9 2.6 2.8 6 9 9.4 15.2 6 9 2.6Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" />
+            <path d="M2.8 9.2 9 12.6l6.2-3.4M2.8 12.4 9 15.8l6.2-3.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+        <span v-if="openPanel !== 'layers'" class="rail-tooltip" role="tooltip">图层显示</span>
 
       <div v-if="openPanel === 'layers'" class="rail-popover is-layers-popover" role="dialog" aria-label="图层显示设置">
         <div class="rp-head">
@@ -475,6 +514,7 @@ onBeforeUnmount(() => {
         </svg>
         <span v-if="props.measureCount > 0" class="rail-dot" aria-hidden="true"></span>
       </button>
+      <span v-if="openPanel !== 'measure'" class="rail-tooltip" role="tooltip">测量工具</span>
 
       <div v-if="openPanel === 'measure'" class="rail-popover" role="menu" aria-label="空间测量工具">
         <div class="rp-head">
@@ -526,14 +566,15 @@ onBeforeUnmount(() => {
 
     <span class="rail-sep" aria-hidden="true"></span>
 
-    <!-- 4. 方案导出 -->
+    <!-- 4. 方案导出（新增选址专用） -->
     <div class="rail-item-wrap">
       <button
         type="button"
         class="rail-btn"
         :class="{ 'is-active': openPanel === 'export' }"
+        :disabled="!isSitesTab"
         :aria-expanded="openPanel === 'export'"
-        title="方案库与导出"
+        :title="isSitesTab ? '方案库与导出' : '方案库与导出仅在新增选址工作台可用'"
         aria-label="方案导出"
         @click="togglePanel('export')"
       >
@@ -542,6 +583,7 @@ onBeforeUnmount(() => {
           <path d="M3.2 12.2v1.6a1.4 1.4 0 0 0 1.4 1.4h8.8a1.4 1.4 0 0 0 1.4-1.4v-1.6" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" />
         </svg>
       </button>
+      <span v-if="openPanel !== 'export'" class="rail-tooltip" role="tooltip">方案与导出</span>
 
       <div v-if="openPanel === 'export'" class="rail-popover" role="menu" aria-label="方案管理与导出">
         <div class="rp-head">
@@ -568,6 +610,52 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
+    </div>
+
+    <!-- 中间大段留白间隙：划分「工作台工具区」与「分析视图区」 -->
+    <div class="rail-spacer" aria-hidden="true">
+      <span class="rail-zone-divider"></span>
+    </div>
+
+    <!-- 下半区：移植过来的辅助分析视图入口（需求分析 / 服务分析） -->
+    <div class="rail-group is-views-group" aria-label="分析视图切换">
+      <div class="rail-item-wrap">
+        <button
+          type="button"
+          class="rail-btn"
+          :class="{ 'is-active': props.activeTab === 'demand' }"
+          :aria-pressed="props.activeTab === 'demand'"
+          title="需求分析：全区车辆规模与 24h 负荷走势"
+          aria-label="需求分析"
+          @click="handleSelectAnalysisTab('demand')"
+        >
+          <svg class="rail-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <path d="M3.2 14.5h11.6" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" />
+            <rect x="4.2" y="9.2" width="2.3" height="5.3" rx="0.8" stroke="currentColor" stroke-width="1.35" />
+            <rect x="7.85" y="6.2" width="2.3" height="8.3" rx="0.8" stroke="currentColor" stroke-width="1.35" />
+            <rect x="11.5" y="3.5" width="2.3" height="11" rx="0.8" stroke="currentColor" stroke-width="1.35" />
+          </svg>
+        </button>
+        <span class="rail-tooltip" role="tooltip">需求分析</span>
+      </div>
+
+      <div class="rail-item-wrap">
+        <button
+          type="button"
+          class="rail-btn"
+          :class="{ 'is-active': props.activeTab === 'monitoring' }"
+          :aria-pressed="props.activeTab === 'monitoring'"
+          title="服务分析：既有充电站负载、车程服务区与路况"
+          aria-label="服务分析"
+          @click="handleSelectAnalysisTab('monitoring')"
+        >
+          <svg class="rail-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <path d="M2.6 9.4h2.8l1.9-4.5 2.7 8.2 2-3.7h3.4" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+        <span class="rail-tooltip" role="tooltip">服务分析</span>
+      </div>
+    </div>
   </aside>
 </template>
 
@@ -578,7 +666,7 @@ onBeforeUnmount(() => {
   left: 14px;
   z-index: 24;
   width: 44px;
-  padding: 5px;
+  padding: 6px 5px;
   border-radius: 16px;
   border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.09));
   background: var(--felt-surface, rgba(252, 253, 255, 0.78));
@@ -588,7 +676,29 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   align-items: center;
+}
+
+.rail-group {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
   gap: 4px;
+}
+
+.rail-spacer {
+  height: 30px;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.rail-zone-divider {
+  width: 20px;
+  height: 1px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.1);
 }
 
 .rail-item-wrap {
@@ -613,14 +723,44 @@ onBeforeUnmount(() => {
   transition: background-color 0.14s ease, color 0.14s ease;
 }
 
-.rail-btn:hover {
+.rail-btn:hover:not(:disabled) {
   background: rgba(15, 23, 42, 0.06);
   color: var(--text-primary, #0f172a);
+}
+
+.rail-btn:disabled {
+  opacity: 0.36;
+  cursor: not-allowed;
 }
 
 .rail-btn.is-active {
   background: rgba(37, 99, 235, 0.11);
   color: #2563eb;
+}
+
+.rail-tooltip {
+  position: absolute;
+  left: calc(100% + 10px);
+  top: 50%;
+  transform: translateY(-50%) translateX(-4px);
+  padding: 4px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.09));
+  background: var(--felt-surface-elevated, rgba(255, 255, 255, 0.96));
+  box-shadow: var(--felt-shadow-sm, 0 4px 12px rgba(15, 23, 42, 0.1));
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary, #0f172a);
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.14s ease, transform 0.14s ease;
+  z-index: 30;
+}
+
+.rail-item-wrap:hover > .rail-tooltip {
+  opacity: 1;
+  transform: translateY(-50%) translateX(0);
 }
 
 .rail-ico {

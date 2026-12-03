@@ -44,18 +44,14 @@ function metersToLngLat(centerLng, centerLat, dxM, dyM, headingRad = 0) {
   ]
 }
 
-function makeBoxPolygon(centerLng, centerLat, cx, cy, halfW, halfD, headingRad) {
-  const corners = [
-    [-halfW, -halfD],
-    [halfW, -halfD],
-    [halfW, halfD],
-    [-halfW, halfD],
-    [-halfW, -halfD],
-  ].map(([lx, ly]) => metersToLngLat(centerLng, centerLat, cx + lx, cy + ly, headingRad))
-  return {
-    type: 'Polygon',
-    coordinates: [corners],
-  }
+// 车体在车头、车尾收角。设备和雨棚保持矩形，所有顶点沿同一站场轴线旋转。
+function makeFootprint(lng, lat, x, y, w, d, heading, vehicle) {
+  const corners = vehicle
+    ? [[-0.78, -1], [0.78, -1], [1, -0.8], [1, 0.8], [0.78, 1], [-0.78, 1], [-1, 0.8], [-1, -0.8]]
+    : [[-1, -1], [1, -1], [1, 1], [-1, 1]]
+  const ring = corners.map(([dx, dy]) => metersToLngLat(lng, lat, x + dx * w, y + dy * d, heading))
+  ring.push(ring[0])
+  return { type: 'Polygon', coordinates: [ring] }
 }
 
 function makeCircleRing(lng, lat, radiusM, segments = 64) {
@@ -275,63 +271,44 @@ function gunInfo(station, index) {
 }
 
 function appendStationModel({
-  station, point, placement, live, structures, vehicles, pulseBars, bayLabels, details, hour, detailed, cutaway, page,
+  station, point, placement, live, structures, vehicles, bayLabels, details, hour, page,
 }) {
   const common = point.properties
   const indoor = common.placementType === 'underground_or_indoor'
   const palette = STATION_3D_STATUS_COLORS[common.stateKey]
   const [lng, lat] = placement?.center || point.geometry.coordinates
   const scale = placement?.scale ?? 1
-  const heightScale = indoor && !cutaway ? 1 : Math.sqrt(scale)
   const heading = placement?.headingRad ?? 0
   const { totalGuns, occupiedGuns, queueVehicles, isOpen } = live
   const { rows, columns, halfWidth, halfDepth } = stationPadSize(totalGuns)
 
-  function box(target, part, [x, y, w, d], base, height, color, extra = {}) {
+  function addPart(target, part, [x, y, w, d], base, height, color, extra = {}, vehicle = false) {
     target.push({
       type: 'Feature',
-      properties: { ...common, ...extra, part, base: base * heightScale, height: height * heightScale, color },
-      geometry: makeBoxPolygon(lng, lat, x * scale, y * scale, w * scale, d * scale, heading),
+      properties: { ...common, ...extra, part, base: base * scale, height: height * scale, color },
+      geometry: makeFootprint(lng, lat, x * scale, y * scale, w * scale, d * scale, heading, vehicle),
     })
   }
 
-  if (indoor && !cutaway) {
-    if (!placement?.hasHost && !station.hostBuildingHeightM) return
-    const roof = common.hostBuildingHeightM + 0.3
-    box(structures, 'indoor_roof_deck', [0, 0, 1.9, 1.35], roof, roof + 0.3, '#1e293b')
-    box(structures, 'indoor_gauge_shell', [0, 0, 0.95, 0.95], roof + 0.3, roof + 4.5, '#dbe3ea')
-    box(structures, 'indoor_gauge_fill', [0, -0.08, 1, 1], roof + 0.3, roof + 0.6 + live.loadPct * 0.04, palette.primary)
-    return
-  }
-
-  // 城市尺度只有站区轮廓与负荷提示。车、桩和编号只在近景或主动查看时生成。
-  box(structures, 'pad', [0, 0, halfWidth, halfDepth], 0, 0.24, indoor ? '#405369' : '#263548')
-  box(structures, 'pad_front_trim', [0, -halfDepth + 0.22, halfWidth - 0.16, 0.14], 0.24, 0.34, palette.primary)
+  addPart(structures, 'pad', [0, 0, halfWidth, halfDepth], 0, 0.24, indoor ? '#405369' : '#263548')
+  addPart(structures, 'pad_front_trim', [0, -halfDepth + 0.22, halfWidth - 0.16, 0.14], 0.24, 0.34, palette.primary)
   const sides = rows === 2 ? [1, -1] : [1]
   if (!indoor) {
     for (const side of sides) {
-      const canopyY = rows === 2 ? side * 8.67 : 3.65
-      box(structures, 'canopy_roof', [0, canopyY, halfWidth - 0.24, 0.6], 3.4, 3.65, '#26364d')
-      if (!detailed) continue
-      box(structures, 'solar_panel', [0, canopyY, halfWidth - 0.58, 0.43], 3.65, 3.74, '#38526b')
+      const canopyY = rows === 2 ? side * 8.16 : 2.28
+      addPart(structures, 'canopy_roof', [0, canopyY, halfWidth - 0.16, 1.24], 3.4, 3.65, '#a9b7bf')
+      addPart(structures, 'solar_panel', [0, canopyY, halfWidth - 0.32, 1.08], 3.65, 3.74, '#455c6b')
       for (const x of [0.34 - halfWidth, halfWidth - 0.34]) {
-        box(structures, 'column', [x, canopyY, 0.11, 0.16], 0.24, 3.4, '#adc1cf')
+        addPart(structures, 'column', [x, canopyY, 0.11, 0.16], 0.24, 3.4, '#adc1cf')
       }
     }
   }
-  if (!detailed) return
 
   const count = Math.max(0, Math.min(STATION_BAYS_PER_PAGE, totalGuns - page * STATION_BAYS_PER_PAGE))
   const firstRowCount = Math.ceil(count / rows)
   const aisleY = rows === 2 ? 0 : -4.95
   for (let col = 0; col < columns; col += 1) {
-    box(vehicles, 'aisle_mark', [(col - (columns - 1) / 2) * 2.96, aisleY, 0.57, 0.04], 0.24, 0.253, '#a0afbb')
-  }
-  if (!indoor) {
-    const gaugeHeight = 0.55 + live.loadPct * 0.046
-    const gaugeY = rows === 2 ? -8.6 : 4.62
-    box(structures, 'totem_gauge_shell', [0.42 - halfWidth, gaugeY, 0.2, 0.21], 0.24, 5.4, '#e2e8f0')
-    box(structures, 'totem_gauge_fill', [0.42 - halfWidth, gaugeY, 0.21, 0.25], 0.25, gaugeHeight, palette.primary)
+    addPart(vehicles, 'aisle_mark', [(col - (columns - 1) / 2) * 2.96, aisleY, 0.57, 0.04], 0.24, 0.253, '#a0afbb')
   }
   for (let i = 0; i < count; i += 1) {
     const bayIndex = page * STATION_BAYS_PER_PAGE + i
@@ -357,23 +334,18 @@ function appendStationModel({
       properties: { stationId: common.stationId, itemId, label: String(bayIndex + 1).padStart(2, '0') },
       geometry: { type: 'Point', coordinates: metersToLngLat(lng, lat, x * scale, (y - side * 2.91) * scale, heading) },
     })
-    box(vehicles, 'bay_outline', [x, y, 1.36, 2.52], 0.24, 0.27, statusColor, hit)
-    box(vehicles, 'bay_inner', [x, y, 1.25, 2.42], 0.27, 0.3, indoor ? '#51657a' : '#405569', hit)
-    box(vehicles, 'bay_power_strip', [x, y - side * 2.2, 1.24, 0.2], 0.3, 0.32, powerColor, hit)
-    box(structures, 'charger_body', [x, chargerY, 0.37, 0.29], 0.24, 1.92, '#f8fafc', hit)
-    box(structures, 'charger_cap', [x, chargerY, 0.38, 0.3], 1.92, 2.09, '#e15761', hit)
-    box(structures, 'charger_screen', [x, chargerY - side * 0.28, 0.25, 0.045], 0.98, 1.62, '#263648', hit)
-    box(structures, 'charger_status', [x, chargerY - side * 0.28, 0.22, 0.06], 1.68, 1.77, statusColor, hit)
+    addPart(vehicles, 'bay_outline', [x, y, 1.36, 2.52], 0.24, 0.27, statusColor, hit)
+    addPart(vehicles, 'bay_inner', [x, y, 1.25, 2.42], 0.27, 0.3, indoor ? '#51657a' : '#405569', hit)
+    addPart(vehicles, 'bay_power_strip', [x, y - side * 2.2, 1.24, 0.2], 0.3, 0.32, powerColor, hit)
+    addPart(structures, 'charger_body', [x, chargerY, 0.37, 0.29], 0.24, 1.92, '#f8fafc', hit)
+    addPart(structures, 'charger_cap', [x, chargerY, 0.38, 0.3], 1.92, 2.09, '#e15761', hit)
+    addPart(structures, 'charger_screen', [x, chargerY - side * 0.28, 0.25, 0.045], 0.98, 1.62, '#263648', hit)
+    addPart(structures, 'charger_status', [x, chargerY - side * 0.28, 0.22, 0.06], 1.68, 1.77, statusColor, hit)
     if (!charging) continue
 
     const bodyColor = EV_BODY_COLORS[(bayIndex + Math.abs(Math.round(lng * 1000))) % EV_BODY_COLORS.length]
-    box(vehicles, 'ev_chassis', [x, y, 0.92, 2.12], 0.3, 0.53, '#182632', hit)
-    box(vehicles, 'ev_body', [x, y, 0.96, 2.18], 0.53, 1.14, bodyColor, hit)
-    box(vehicles, 'ev_cabin', [x, y - side * 0.08, 0.76, 1.16], 1.14, 1.68, '#263b50', hit)
-    box(vehicles, 'ev_headlight', [x, y + side * 2.16, 0.79, 0.08], 0.85, 0.98, '#7dd3fc', hit)
-    box(pulseBars, 'charge_beam', [x, y + side * 2.48, 0.1, 0.33], 0.52, 0.68, palette.glow, hit)
-    box(vehicles, 'ev_soc_track', [x, y, 0.82, 0.17], 1.85, 1.96, '#0d1723', hit)
-    box(pulseBars, 'ev_soc_fill', [x - (1 - soc) * 0.78, y, soc * 0.78, 0.125], 1.96, 2.02, '#34d399', hit)
+    addPart(vehicles, 'ev_body', [x, y, 0.95, 2.18], 0.3, 1.04, bodyColor, hit, true)
+    addPart(vehicles, 'ev_cabin', [x, y - side * 0.12, 0.78, 1.27], 1.04, 1.58, '#435969', hit, true)
   }
 
   // 排队车辆也允许点选，队列车型沿车道摆放。实际队列总数仍显示在站点卡片。
@@ -383,8 +355,8 @@ function appendStationModel({
     const x = (i - (shownQueue - 1) / 2) * 4.6
     details.push({ stationId: common.stationId, itemId, bayState: 'queue', queueNumber: i + 1, waitMinutes: live.waitMinutes })
     const hit = { itemId }
-    box(vehicles, 'ev_queue_body', [x, aisleY, 2.08, 0.88], 0.31, 1.12, '#fde7b1', hit)
-    box(vehicles, 'ev_queue_cabin', [x, aisleY, 1.06, 0.71], 1.12, 1.66, '#75472b', hit)
+    addPart(vehicles, 'ev_queue_body', [x, aisleY, 2.08, 0.88], 0.31, 1.12, '#e8ddcb', hit, true)
+    addPart(vehicles, 'ev_queue_cabin', [x, aisleY, 1.06, 0.71], 1.12, 1.66, '#58626a', hit, true)
   }
 }
 
@@ -415,7 +387,6 @@ export function buildLiveChargingStations3D({
   const points = []
   const structures = []
   const vehicles = []
-  const pulseBars = []
   const bayLabels = []
   const details = []
   const summary = {
@@ -469,10 +440,12 @@ export function buildLiveChargingStations3D({
     points.push(point)
     if (live.totalGuns <= 0 || (placements && !placement && !isProposed)) return point
     const detailed = cutaway || (!indoor && (focused || canShowDetail(coords, detailBounds)))
+    // 街区尺度用站点标记；地库只在打开剖视时生成实体。
+    if (!detailed) return point
     const pageCount = Math.max(1, Math.ceil(live.totalGuns / STATION_BAYS_PER_PAGE))
     const page = focused ? Math.max(0, Math.min(pageCount - 1, focusedDetail.page || 0)) : 0
     appendStationModel({
-      station, point, placement, live, structures, vehicles, pulseBars, bayLabels, details, page, detailed, cutaway, hour: safeHour,
+      station, point, placement, live, structures, vehicles, bayLabels, details, page, hour: safeHour,
     })
     return point
   }
@@ -515,7 +488,6 @@ export function buildLiveChargingStations3D({
     stationPoints: { type: 'FeatureCollection', features: points },
     stationStructures: { type: 'FeatureCollection', features: structures },
     liveVehicles: { type: 'FeatureCollection', features: vehicles },
-    chargePulse: { type: 'FeatureCollection', features: pulseBars },
     bayLabels: { type: 'FeatureCollection', features: bayLabels },
   }
 }
