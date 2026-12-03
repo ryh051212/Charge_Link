@@ -1500,8 +1500,9 @@ function handleExportSitePlan() {
 }
 
 watch(
-  [activeTab, dayType, timePeriod],
-  ([nextTab]) => {
+  [activeTab, dayType, timePeriod, authState],
+  ([nextTab, , , nextAuth]) => {
+    if (nextAuth !== 'authenticated') return
     if (nextTab === 'sites') {
       void loadSiteSelectionData()
     } else {
@@ -1513,6 +1514,7 @@ watch(
       siteContourViewMode.value = 'vector'
     }
   },
+  { immediate: true },
 )
 
 // 计算属性：根据 activeTab 动态查找对应的 hash 字符串（如 '#/planning/overview'）
