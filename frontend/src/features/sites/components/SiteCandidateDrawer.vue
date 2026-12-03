@@ -119,6 +119,10 @@ onBeforeUnmount(() => {
 })
 
 const candidate = computed(() => props.impact?.candidate || null)
+const cleanCandidateTitle = computed(() => {
+  const raw = String(candidate.value?.shortName || candidate.value?.name || '').trim()
+  return raw.replace(/^候选\s*[A-Za-z0-9]+\s*[·•\-]\s*/, '') || raw
+})
 const isCustom = computed(() => candidate.value?.sourceType === 'custom_map_pick')
 const isBlocked = computed(() => candidate.value?.feasible === false)
 const showingRegion = computed(() => Boolean(props.contourRegion))
@@ -445,7 +449,7 @@ const regionCoordText = computed(() => {
               {{ candidate.code }}
             </span>
             <strong class="drawer-title" :title="candidate.name">
-              {{ candidate.shortName || candidate.name }}
+              {{ cleanCandidateTitle }}
             </strong>
           </div>
           <p class="drawer-sub">
@@ -495,7 +499,14 @@ const regionCoordText = computed(() => {
         <!-- 1. 地价与建站成本（图化：投资双色堆叠条 + 地价区间标尺） -->
         <section class="compact-card visual-card" aria-label="地价与建站成本">
           <div class="card-head-row">
-            <span class="card-title">地价与建站成本</span>
+            <span class="card-title-with-ico">
+              <span class="felt-ico-badge is-emerald" aria-hidden="true">
+                <svg viewBox="0 0 16 16" width="12" height="12" fill="none">
+                  <path d="M2.5 13.5h11M4 13.5V5.2l4-2.4 4 2.4v8.3M6.5 8h3M6.5 10.5h3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </span>
+              <span class="card-title">地价与建站成本</span>
+            </span>
             <span class="meta-tag">{{ candidate.gridId || candidate.zoneCode || '魏都区' }}</span>
           </div>
 
@@ -544,13 +555,25 @@ const regionCoordText = computed(() => {
         <!-- 2. 周围变电站与配电（图化：供电拓扑微图 + 配变负载警戒条） -->
         <section class="compact-card visual-card" aria-label="周围变电站与配电条件">
           <div class="card-head-row">
-            <span class="card-title">周围变电站与配电</span>
+            <span class="card-title-with-ico">
+              <span class="felt-ico-badge is-blue" aria-hidden="true">
+                <svg viewBox="0 0 16 16" width="12" height="12" fill="none">
+                  <path d="M9 1.8 3.8 9h4l-.8 5.2L12.2 7h-4L9 1.8Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                </svg>
+              </span>
+              <span class="card-title">周围变电站与配电</span>
+            </span>
             <span class="load-pill" :class="substationSummary.marginTone">峰值 {{ substationSummary.peakPct }}</span>
           </div>
 
           <!-- 供电拓扑微图 -->
           <div class="power-topo" aria-label="配电接入拓扑">
             <div class="pt-node">
+              <span class="pt-ico is-slate" aria-hidden="true">
+                <svg viewBox="0 0 14 14" width="11" height="11" fill="none">
+                  <path d="M7 1.8v10.4M4 4.5h6M3.2 7.5h7.6M4.8 12.2 7 9.5l2.2 2.7" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </span>
               <span class="pt-k">10kV 配网</span>
               <strong>{{ substationSummary.feedSource }}</strong>
             </div>
@@ -559,6 +582,12 @@ const regionCoordText = computed(() => {
               <i class="pt-line" aria-hidden="true"></i>
             </div>
             <div class="pt-node is-center">
+              <span class="pt-ico is-blue" aria-hidden="true">
+                <svg viewBox="0 0 14 14" width="11" height="11" fill="none">
+                  <rect x="2.2" y="3" width="9.6" height="8" rx="1.8" stroke="currentColor" stroke-width="1.25" />
+                  <path d="M7.5 4.8 5.4 7.4h2L6.6 9.6l2.1-2.6h-2l.8-2.2Z" fill="currentColor" />
+                </svg>
+              </span>
               <span class="pt-k">拟配箱变</span>
               <strong>{{ substationSummary.kva }} kVA</strong>
             </div>
@@ -566,6 +595,12 @@ const regionCoordText = computed(() => {
               <i class="pt-line" aria-hidden="true"></i>
             </div>
             <div class="pt-node">
+              <span class="pt-ico is-emerald" aria-hidden="true">
+                <svg viewBox="0 0 14 14" width="11" height="11" fill="none">
+                  <rect x="3.5" y="2.2" width="5.2" height="9.6" rx="1.4" stroke="currentColor" stroke-width="1.25" />
+                  <path d="M8.7 5.2h1.3a1 1 0 0 1 1 1v3.2a1 1 0 0 1-1 1H8.7" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
+                </svg>
+              </span>
               <span class="pt-k">终端配置</span>
               <strong>{{ props.stationConfig?.gunCount ?? 10 }} 枪</strong>
             </div>
@@ -1215,7 +1250,36 @@ const regionCoordText = computed(() => {
 .visual-card {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 11px;
+  border-radius: 14px;
+  border: 1px solid rgba(15, 23, 42, 0.065);
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.03);
+}
+
+.card-title-with-ico {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.felt-ico-badge {
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.felt-ico-badge.is-emerald {
+  background: rgba(16, 185, 129, 0.12);
+  color: #059669;
+}
+
+.felt-ico-badge.is-blue {
+  background: rgba(37, 99, 235, 0.11);
+  color: #2563eb;
 }
 
 .hero-metric-row {
@@ -1340,22 +1404,21 @@ const regionCoordText = computed(() => {
 
 .lr-track {
   position: relative;
-  height: 5px;
+  height: 6px;
   border-radius: 999px;
-  background: linear-gradient(90deg, #10b981 0%, #3b82f6 52%, #f59e0b 100%);
-  opacity: 0.78;
+  background: linear-gradient(90deg, rgba(16, 185, 129, 0.72) 0%, rgba(59, 130, 246, 0.72) 52%, rgba(245, 158, 11, 0.78) 100%);
 }
 
 .lr-marker {
   position: absolute;
   top: 50%;
-  width: 10px;
-  height: 10px;
+  width: 11px;
+  height: 11px;
   border-radius: 50%;
   background: #ffffff;
-  border: 2.5px solid #0f172a;
+  border: 2.5px solid #2563eb;
   transform: translate(-50%, -50%);
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.28);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.16), 0 1px 3px rgba(15, 23, 42, 0.22);
 }
 
 .lr-ticks {
@@ -1395,17 +1458,32 @@ const regionCoordText = computed(() => {
   flex-direction: column;
   align-items: center;
   gap: 2px;
-  padding: 4px 6px;
-  border-radius: 7px;
+  padding: 6px 7px;
+  border-radius: 9px;
   background: #ffffff;
-  border: 1px solid rgba(15, 23, 42, 0.07);
+  border: 1px solid rgba(15, 23, 42, 0.065);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
   min-width: 0;
 }
 
 .pt-node.is-center {
-  border-color: rgba(37, 99, 235, 0.25);
-  background: rgba(37, 99, 235, 0.05);
+  border-color: rgba(37, 99, 235, 0.24);
+  background: rgba(239, 246, 255, 0.78);
 }
+
+.pt-ico {
+  width: 18px;
+  height: 18px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 1px;
+}
+
+.pt-ico.is-slate { background: rgba(100, 116, 139, 0.1); color: #475569; }
+.pt-ico.is-blue { background: rgba(37, 99, 235, 0.12); color: #2563eb; }
+.pt-ico.is-emerald { background: rgba(16, 185, 129, 0.12); color: #059669; }
 
 .pt-k {
   font-size: 9.5px;
@@ -1442,9 +1520,21 @@ const regionCoordText = computed(() => {
 
 .pt-line {
   width: 100%;
-  height: 1.5px;
-  background: rgba(37, 99, 235, 0.45);
+  height: 0;
+  border-top: 1.5px dashed rgba(37, 99, 235, 0.48);
   position: relative;
+}
+
+.pt-line::after {
+  content: '';
+  position: absolute;
+  right: -1px;
+  top: -3.5px;
+  width: 5px;
+  height: 5px;
+  border-top: 1.5px solid rgba(37, 99, 235, 0.65);
+  border-right: 1.5px solid rgba(37, 99, 235, 0.65);
+  transform: rotate(45deg);
 }
 
 /* 配变负载警戒条 */
