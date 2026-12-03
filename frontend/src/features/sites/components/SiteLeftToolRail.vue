@@ -1,13 +1,10 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { MEASURE_TOOL_OPTIONS } from '../../map/models/mapMeasure.js'
+import { POI_CATEGORIES } from '../../map/models/poiLayers.js'
 
 // Felt 风格「新增选址」左侧固定极细图标栏（44px 宽，固定贴靠左上角工作区）：
-// 从上到下依次收纳 4 类核心动作：
-// 1. 候选站点显示（控制左侧候选面板展开/收起）
-// 2. 图层显示（视图模式、可建区形态、道路拥堵、复位选址视图）
-// 3. 测量工具（Pin / Line / Polygon / Circle 与清除标注）
-// 4. 方案导出（方案库保存/管理与导出报告）
+// 与左侧候选面板（SiteLeftIsland）严格互斥：展开候选面板时收起工具浮层，打开工具浮层时自动收起候选面板。
 
 const props = defineProps({
   leftIslandOpen: {
@@ -30,9 +27,16 @@ const props = defineProps({
     type: String,
     default: 'vector',
   },
-  showRoads: {
-    type: Boolean,
-    default: false,
+  layerState: {
+    type: Object,
+    default: () => ({
+      showDemandHex: false,
+      showServiceVoronoi: false,
+      showRoads: false,
+      stationsVisible: true,
+      poiVisible: false,
+      enabledPoiCategories: [],
+    }),
   },
   activeMeasureTool: {
     type: String,
@@ -50,9 +54,15 @@ const props = defineProps({
 
 const emit = defineEmits([
   'toggle-left-island',
+  'close-left-island',
   'change-map-mode',
   'change-contour-view-mode',
+  'toggle-demand-hex',
+  'toggle-service-voronoi',
   'toggle-roads',
+  'toggle-stations',
+  'toggle-poi-visible',
+  'toggle-poi-category',
   'reset-site-view',
   'select-measure-tool',
   'clear-measurements',
@@ -64,11 +74,37 @@ const openPanel = ref('') // '' | 'layers' | 'measure' | 'export'
 const railRef = ref(null)
 
 const hasLayerActive = computed(() => (
-  props.siteMapMode === 'coverage_gain' || props.showRoads
+  props.siteMapMode === 'coverage_gain'
+  || props.layerState?.showDemandHex
+  || props.layerState?.showServiceVoronoi
+  || props.layerState?.showRoads
+  || props.layerState?.poiVisible
 ))
 
+watch(
+  () => props.leftIslandOpen,
+  (isOpen) => {
+    // 严格互斥：候选面板打开时立即收起右侧浮层
+    if (isOpen && openPanel.value) {
+      openPanel.value = ''
+    }
+  },
+)
+
+function handleToggleLeftIsland() {
+  if (!props.leftIslandOpen) {
+    openPanel.value = ''
+  }
+  emit('toggle-left-island')
+}
+
 function togglePanel(name) {
-  openPanel.value = openPanel.value === name ? '' : name
+  const next = openPanel.value === name ? '' : name
+  if (next && props.leftIslandOpen) {
+    // 严格互斥：打开工具浮层时自动收起左侧候选面板，绝不重叠
+    emit('close-left-island')
+  }
+  openPanel.value = next
 }
 
 function handleChooseMeasure(toolId) {
@@ -116,7 +152,7 @@ onBeforeUnmount(() => {
         :aria-pressed="props.leftIslandOpen"
         title="显示 / 收起候选站点面板"
         aria-label="候选站点显示"
-        @click="emit('toggle-left-island')"
+        @click="handleToggleLeftIsland"
       >
         <svg class="rail-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
           <rect x="2.6" y="3.2" width="12.8" height="11.6" rx="2.4" stroke="currentColor" stroke-width="1.45" />
@@ -144,7 +180,7 @@ onBeforeUnmount(() => {
         </svg>
       </button>
 
-      <div v-if="openPanel === 'layers'" class="rail-popover" role="dialog" aria-label="图层显示设置">
+      <div v-if="openPanel === 'layers'" class="rail-popover is-layers-popover" role="dialog" aria-label="图层显示设置">
         <div class="rp-head">
           <span class="rp-title">图层显示</span>
           <button type="button" class="rp-link-btn" @click="emit('reset-site-view'), openPanel = ''">
@@ -158,8 +194,8 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="rp-seg-btn"
-              :class="{ 'is-active': props.siteMapMode === 'blank_spots' }"
-              @click="emit('change-map-mode', 'blank_spots')"
+              :class="{ 'is-active': props.siteMapMode !== 'coverage_gain' }"
+              @click="emit('change-map-mode', 'demand_gap')"
             >
               供需缺口
             </button>
@@ -197,17 +233,79 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <div class="rp-divider"></div>
+
         <div class="rp-section">
+          <div class="rp-label">参考分析叠加</div>
           <button
             type="button"
             class="rp-toggle-row"
-            :class="{ 'is-active': props.showRoads }"
-            :aria-pressed="props.showRoads"
+            :class="{ 'is-active': props.layerState?.showDemandHex }"
+            :aria-pressed="Boolean(props.layerState?.showDemandHex)"
+            @click="emit('toggle-demand-hex')"
+          >
+            <span>需求分析 · 六边形热力</span>
+            <span class="rp-switch" :class="{ 'is-on': props.layerState?.showDemandHex }" aria-hidden="true"></span>
+          </button>
+          <button
+            type="button"
+            class="rp-toggle-row"
+            :class="{ 'is-active': props.layerState?.showServiceVoronoi }"
+            :aria-pressed="Boolean(props.layerState?.showServiceVoronoi)"
+            @click="emit('toggle-service-voronoi')"
+          >
+            <span>服务分析 · 10分钟泰森区</span>
+            <span class="rp-switch" :class="{ 'is-on': props.layerState?.showServiceVoronoi }" aria-hidden="true"></span>
+          </button>
+          <button
+            type="button"
+            class="rp-toggle-row"
+            :class="{ 'is-active': props.layerState?.showRoads }"
+            :aria-pressed="Boolean(props.layerState?.showRoads)"
             @click="emit('toggle-roads')"
           >
-            <span>叠加分时道路拥堵</span>
-            <span class="rp-switch" :class="{ 'is-on': props.showRoads }" aria-hidden="true"></span>
+            <span>分时道路拥堵（TTI）</span>
+            <span class="rp-switch" :class="{ 'is-on': props.layerState?.showRoads }" aria-hidden="true"></span>
           </button>
+        </div>
+
+        <div class="rp-divider"></div>
+
+        <div class="rp-section">
+          <div class="rp-label">站点与 POI 要素</div>
+          <button
+            type="button"
+            class="rp-toggle-row"
+            :class="{ 'is-active': props.layerState?.stationsVisible }"
+            :aria-pressed="Boolean(props.layerState?.stationsVisible)"
+            @click="emit('toggle-stations')"
+          >
+            <span>既有充电站点（247座）</span>
+            <span class="rp-switch" :class="{ 'is-on': props.layerState?.stationsVisible }" aria-hidden="true"></span>
+          </button>
+          <button
+            type="button"
+            class="rp-toggle-row"
+            :class="{ 'is-active': props.layerState?.poiVisible }"
+            :aria-pressed="Boolean(props.layerState?.poiVisible)"
+            @click="emit('toggle-poi-visible')"
+          >
+            <span>POI 周边设施点位</span>
+            <span class="rp-switch" :class="{ 'is-on': props.layerState?.poiVisible }" aria-hidden="true"></span>
+          </button>
+          <div class="rp-poi-chips">
+            <button
+              v-for="cat in POI_CATEGORIES"
+              :key="cat.id"
+              type="button"
+              class="rp-poi-chip"
+              :class="{ 'is-on': props.layerState?.poiVisible && props.layerState?.enabledPoiCategories?.includes(cat.id) }"
+              @click="emit('toggle-poi-category', cat.id)"
+            >
+              <span class="rp-poi-dot" :style="{ background: cat.color }" aria-hidden="true"></span>
+              <span>{{ cat.label }}</span>
+            </button>
+          </div>
         </div>
       </div>
     </div>
@@ -430,6 +528,50 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.rail-popover.is-layers-popover {
+  width: 248px;
+}
+
+.rp-divider {
+  height: 1px;
+  background: rgba(15, 23, 42, 0.07);
+}
+
+.rp-poi-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding-top: 2px;
+}
+
+.rp-poi-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  background: transparent;
+  font-size: 11px;
+  color: var(--text-secondary, #64748b);
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.rp-poi-chip.is-on {
+  background: rgba(37, 99, 235, 0.08);
+  border-color: rgba(37, 99, 235, 0.3);
+  color: #1d4ed8;
+  font-weight: 500;
+}
+
+.rp-poi-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
 }
 
 .rp-head {

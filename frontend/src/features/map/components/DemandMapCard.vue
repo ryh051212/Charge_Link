@@ -204,6 +204,8 @@ const activeGridOrigin = computed(() => (
 const serviceActiveMode = ref('partition')
 const siteActiveMode = ref('demand_gap')
 const siteShowRoads = ref(false)
+const siteShowDemandHex = ref(false)
+const siteShowServiceVoronoi = ref(false)
 const siteDisplayedMode = computed(() => {
   if (siteActiveMode.value === 'coverage_gain' && !props.siteSelectionContext?.activePlan) return 'demand_gap'
   return siteActiveMode.value
@@ -1885,7 +1887,7 @@ function rebuildHexGrid() {
       path: ring,
       cursor: 'pointer',
       bubble: true,
-      visible: hexGridVisible.value && !isMonitoringTab.value && !isSitesTab.value,
+      visible: isSitesTab.value ? siteShowDemandHex.value : (hexGridVisible.value && !isMonitoringTab.value),
       ...computeHexPolygonOptions(summary.gridId),
     })
 
@@ -1913,7 +1915,8 @@ function rebuildHexGrid() {
 
   if (polygonsToAdd.length > 0) {
     map.add(polygonsToAdd)
-    if (!hexGridVisible.value || isMonitoringTab.value || isSitesTab.value) {
+    const shouldShowHex = isSitesTab.value ? siteShowDemandHex.value : (hexGridVisible.value && !isMonitoringTab.value)
+    if (!shouldShowHex) {
       for (const polygon of polygonsToAdd) {
         polygon.hide()
       }
@@ -2417,10 +2420,14 @@ function syncSingleVoronoiPolygons() {
 }
 
 function syncVoronoiVisibility() {
-  const showPartition = isMonitoringTab.value && serviceActiveMode.value === 'partition'
+  const showMonitoringPartition = isMonitoringTab.value && serviceActiveMode.value === 'partition'
+  const showSiteVoronoi = isSitesTab.value && siteShowServiceVoronoi.value
   if (voronoiOverlayGroup) {
-    if (showPartition && voronoiMode.value === 'voronoi') voronoiOverlayGroup.show()
-    else voronoiOverlayGroup.hide()
+    if ((showMonitoringPartition && voronoiMode.value === 'voronoi') || showSiteVoronoi) {
+      voronoiOverlayGroup.show()
+    } else {
+      voronoiOverlayGroup.hide()
+    }
   }
   syncSingleVoronoiPolygons()
   syncStationMarkerStyles()
@@ -2667,6 +2674,33 @@ function toggleSiteRoads() {
     void loadServiceRoadData()
   }
   syncRoadNetworkStyles()
+}
+
+function toggleSiteDemandHex() {
+  siteShowDemandHex.value = !siteShowDemandHex.value
+  for (const polygon of hexPolygonsById.values()) {
+    if (siteShowDemandHex.value) polygon.show()
+    else polygon.hide()
+  }
+}
+
+function toggleSiteServiceVoronoi() {
+  siteShowServiceVoronoi.value = !siteShowServiceVoronoi.value
+  if (siteShowServiceVoronoi.value && !serviceVoronoiPayload.value) {
+    void loadServiceVoronoiData()
+  }
+  syncVoronoiVisibility()
+}
+
+function getSiteLayerState() {
+  return {
+    showDemandHex: siteShowDemandHex.value,
+    showServiceVoronoi: siteShowServiceVoronoi.value,
+    showRoads: siteShowRoads.value,
+    stationsVisible: stationsVisible.value,
+    poiVisible: poiVisible.value,
+    enabledPoiCategories: [...enabledPoiCategories.value],
+  }
 }
 
 function clearSiteSelectionOverlays() {
@@ -3378,10 +3412,14 @@ watch(
 watch(isSitesTab, nextSites => {
   if (nextSites) {
     for (const polygon of hexPolygonsById.values()) {
-      polygon.hide()
+      if (siteShowDemandHex.value) polygon.show()
+      else polygon.hide()
     }
     calloutOpen.value = false
     void loadServiceRoadData()
+    if (siteShowServiceVoronoi.value && !serviceVoronoiPayload.value) {
+      void loadServiceVoronoiData()
+    }
     syncStationMarkerStyles()
     syncRoadNetworkStyles()
     syncVoronoiVisibility()
@@ -3763,7 +3801,10 @@ defineExpose({
   resetDistrictView,
   clearMeasurements,
   toggleSiteRoads,
+  toggleSiteDemandHex,
+  toggleSiteServiceVoronoi,
   getSiteShowRoads: () => siteShowRoads.value,
+  getSiteLayerState,
   clearServiceStation: clearSelectedServiceStation,
   retryPois: loadWeiduPois,
   retryStations: loadWeiduStations,

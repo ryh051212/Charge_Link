@@ -210,7 +210,14 @@ const serviceMapContext = ref({
 
 // ==================== 新增选址模块状态（全区供需缺口诊断 → 空白地址发现 → 仿 Atlas 风电缓冲区扫查） ====================
 const siteLeftIslandOpen = ref(true)
-const siteShowRoads = ref(false)
+const siteLayerState = ref({
+  showDemandHex: false,
+  showServiceVoronoi: false,
+  showRoads: false,
+  stationsVisible: true,
+  poiVisible: false,
+  enabledPoiCategories: [],
+})
 const siteScenarioData = ref(null)
 const siteLoading = ref(false)
 const siteError = ref('')
@@ -444,14 +451,41 @@ const sitePlanCandidates = computed(() => (
     .filter(Boolean)
 ))
 
+function syncSiteLayerStateFromMap() {
+  const next = demandMapRef.value?.getSiteLayerState?.()
+  if (next) {
+    siteLayerState.value = next
+  }
+}
+
+function handleToggleSiteDemandHex() {
+  demandMapRef.value?.toggleSiteDemandHex?.()
+  syncSiteLayerStateFromMap()
+}
+
+function handleToggleSiteServiceVoronoi() {
+  demandMapRef.value?.toggleSiteServiceVoronoi?.()
+  syncSiteLayerStateFromMap()
+}
+
 function handleToggleSiteRoads() {
   demandMapRef.value?.toggleSiteRoads?.()
-  const next = demandMapRef.value?.getSiteShowRoads?.()
-  if (typeof next === 'boolean') {
-    siteShowRoads.value = next
-  } else {
-    siteShowRoads.value = !siteShowRoads.value
-  }
+  syncSiteLayerStateFromMap()
+}
+
+function handleToggleSiteStations() {
+  demandMapRef.value?.toggleStationsVisibility?.()
+  syncSiteLayerStateFromMap()
+}
+
+function handleToggleSitePoiVisible() {
+  demandMapRef.value?.togglePoiVisibility?.()
+  syncSiteLayerStateFromMap()
+}
+
+function handleToggleSitePoiCategory(categoryId) {
+  demandMapRef.value?.togglePoiCategory?.(categoryId)
+  syncSiteLayerStateFromMap()
 }
 
 // 三处界面共用当前方案标识。圈选和落点评估期间保留底层对比选项，暂时收起结果和待保存草稿。
@@ -2086,14 +2120,20 @@ onBeforeUnmount(() => {
           :has-active-plan="Boolean(siteActivePlan)"
           :has-saved-range="Boolean(siteBufferCandidate)"
           :contour-view-mode="siteContourViewMode"
-          :show-roads="siteShowRoads"
+          :layer-state="siteLayerState"
           :active-measure-tool="activeMeasureTool"
           :measure-count="measureCount"
           :site-plan-ready="Boolean(sitePlanStatus.hasResult)"
           @toggle-left-island="siteLeftIslandOpen = !siteLeftIslandOpen"
+          @close-left-island="siteLeftIslandOpen = false"
           @change-map-mode="mode => { siteMapMode = mode }"
           @change-contour-view-mode="handleChangeSiteContourViewMode"
+          @toggle-demand-hex="handleToggleSiteDemandHex"
+          @toggle-service-voronoi="handleToggleSiteServiceVoronoi"
           @toggle-roads="handleToggleSiteRoads"
+          @toggle-stations="handleToggleSiteStations"
+          @toggle-poi-visible="handleToggleSitePoiVisible"
+          @toggle-poi-category="handleToggleSitePoiCategory"
           @reset-site-view="handleToggleSiteIndex"
           @select-measure-tool="handleSelectMeasureTool"
           @clear-measurements="handleClearMeasurements"
