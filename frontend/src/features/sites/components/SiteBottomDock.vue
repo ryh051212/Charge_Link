@@ -160,6 +160,24 @@ const supplyRatioBars = computed(() => {
   }
 })
 
+const demandBars = computed(() => {
+  const s = localSummary.value
+  if (!s || !s.localDemandBefore) return { afterPct: 100, reducedPct: 0 }
+  const afterPct = Math.max(0, Math.min(100, (s.localDemandAfter / s.localDemandBefore) * 100))
+  return {
+    afterPct,
+    reducedPct: Math.max(0, 100 - afterPct),
+  }
+})
+
+const travelBars = computed(() => {
+  const s = localSummary.value
+  if (!s || s.beforeAvgMin === null) return { beforePct: 0, afterPct: 0 }
+  const beforePct = Math.max(8, Math.min(100, (s.beforeAvgMin / 10) * 100))
+  const afterPct = Math.max(6, Math.min(beforePct, ((s.afterAvgMin ?? s.beforeAvgMin) / 10) * 100))
+  return { beforePct, afterPct }
+})
+
 // ==================== Tab 1：局域放大双联对比 SVG 地图投影 ====================
 const MAP_W = 280
 const MAP_H = 186
@@ -987,50 +1005,64 @@ function handleClickMapBlank(event) {
 
     <!-- Tab 2：建设所在六边形及影响圈定量数据变化 -->
     <div v-else-if="activeViewTab === 'data' && localSummary" class="spatial-grid">
-      <!-- 1. 建设所在六边形充电压力 -->
+      <!-- 1. 影响圈需求压力减少 -->
       <article class="sp-card is-primary">
         <div class="sp-head">
-          <span class="sp-k">{{ local.anchorGridId }} 格充电压力</span>
-          <span class="sp-badge" :class="localSummary.anchorReliefPct > 0 ? 'is-gain' : 'is-flat'">
-            {{ localSummary.anchorReliefPct > 0 ? `减压 -${localSummary.anchorReliefPct.toFixed(0)}%` : '现状' }}
+          <span class="sp-k">影响圈需求减少</span>
+          <span class="sp-badge" :class="localSummary.localDemandReliefPct > 0 ? 'is-blue' : 'is-flat'">
+            {{ localSummary.localDemandReliefPct > 0 ? `-${localSummary.localDemandReliefPct.toFixed(1)}%` : '现状' }}
           </span>
         </div>
         <div class="sp-val-line">
-          <span class="sp-before">{{ localSummary.anchorBeforePressure.toFixed(1) }}</span>
+          <span class="sp-before">{{ localSummary.localDemandBefore }}</span>
           <span class="sp-arrow">→</span>
-          <strong class="sp-after is-blue">{{ localSummary.anchorAfterPressure.toFixed(1) }}</strong>
+          <strong class="sp-after is-blue">{{ localSummary.localDemandAfter }}</strong>
+          <span class="sp-delta-tag" v-if="localSummary.localDemandReduced > 0">减 {{ localSummary.localDemandReduced }}</span>
         </div>
-        <div class="sp-bar" aria-hidden="true">
-          <span class="sp-seg is-base" :style="{ width: `${anchorPressureBars.afterPct}%` }"></span>
-          <span class="sp-seg is-emerald" :style="{ width: `${anchorPressureBars.dropPct}%` }"></span>
+        <div class="sp-mini-bars" aria-hidden="true">
+          <div class="sp-mb-row">
+            <span>建前</span>
+            <div class="sp-mb-track"><i class="sp-mb-fill is-muted" style="width: 100%"></i></div>
+          </div>
+          <div class="sp-mb-row">
+            <span>建后</span>
+            <div class="sp-mb-track">
+              <i class="sp-mb-fill is-accent" :style="{ width: `${demandBars.afterPct}%` }"></i>
+            </div>
+          </div>
         </div>
-        <span class="sp-sub">本六边形建前/建后供给压力指数（0–100）</span>
+        <span class="sp-sub">
+          锚点 {{ local.anchorGridId }} 压力 {{ localSummary.anchorBeforePressure.toFixed(1) }} → {{ localSummary.anchorAfterPressure.toFixed(1) }}（-{{ localSummary.anchorReliefPct.toFixed(0) }}%）
+        </span>
       </article>
 
-      <!-- 2. 影响圈有效供给扩容 -->
+      <!-- 2. 现在服务的车辆数变化 -->
       <article class="sp-card">
         <div class="sp-head">
-          <span class="sp-k">影响圈供给扩容</span>
-          <span class="sp-badge" :class="localSummary.supplyGrowthPct > 0 ? 'is-gain' : 'is-flat'">
-            {{ localSummary.supplyGrowthPct > 0 ? `+${localSummary.supplyGrowthPct.toFixed(1)}%` : '持平' }}
+          <span class="sp-k">服务车辆数变化</span>
+          <span class="sp-badge" :class="localSummary.servedVehiclesAdded > 0 ? 'is-blue' : 'is-flat'">
+            {{ localSummary.servedVehiclesAdded > 0 ? `+${localSummary.servedVehiclesAdded} 辆/日` : '持平' }}
           </span>
         </div>
         <div class="sp-val-line">
-          <span class="sp-before">{{ localSummary.localBeforeGuns }}</span>
+          <span class="sp-before">{{ localSummary.servedVehiclesBefore }}</span>
           <span class="sp-arrow">→</span>
-          <strong class="sp-after">{{ localSummary.localAfterGuns }}<small>等效枪</small></strong>
+          <strong class="sp-after">{{ localSummary.servedVehiclesAfter }}<small>辆/日</small></strong>
         </div>
         <div class="sp-bar" aria-hidden="true">
           <span class="sp-seg is-base" :style="{ width: `${supplyRatioBars.basePct}%` }"></span>
           <span class="sp-seg is-gain" :style="{ width: `${supplyRatioBars.addPct}%` }"></span>
         </div>
-        <span class="sp-sub">实质缓解 {{ localSummary.affectedGridCount }} / {{ local.localGridCount }} 个周边六边形</span>
+        <div class="sp-kv-pair">
+          <span>等效枪 {{ localSummary.localBeforeGuns }} → <b>{{ localSummary.localAfterGuns }}</b></span>
+          <span>惠及 <b>{{ localSummary.affectedGridCount }}/{{ local.localGridCount }}</b> 格</span>
+        </div>
       </article>
 
-      <!-- 3. 影响圈平均到站车程 -->
+      <!-- 3. 影响圈平均车程与覆盖 -->
       <article class="sp-card">
         <div class="sp-head">
-          <span class="sp-k">影响圈平均车程</span>
+          <span class="sp-k">平均车程与覆盖</span>
           <span class="sp-badge" :class="localSummary.avgMinDrop > 0 ? 'is-blue' : 'is-flat'">
             {{ localSummary.avgMinDrop > 0 ? `-${localSummary.avgMinDrop.toFixed(2)} 分` : '—' }}
           </span>
@@ -1043,20 +1075,42 @@ function handleClickMapBlank(event) {
           </template>
           <strong v-else class="sp-after">—</strong>
         </div>
+        <div v-if="localSummary.beforeAvgMin !== null" class="sp-mini-bars" aria-hidden="true">
+          <div class="sp-mb-row">
+            <span>建前</span>
+            <div class="sp-mb-track"><i class="sp-mb-fill is-muted" :style="{ width: `${travelBars.beforePct}%` }"></i></div>
+          </div>
+          <div class="sp-mb-row">
+            <span>建后</span>
+            <div class="sp-mb-track"><i class="sp-mb-fill is-accent" :style="{ width: `${travelBars.afterPct}%` }"></i></div>
+          </div>
+        </div>
         <span class="sp-sub">
           {{ localSummary.newlyCoveredCount > 0 ? `顺带清零 ${localSummary.newlyCoveredCount} 格盲区` : `聚焦 ${local.anchorGridId} 周边 ${local.radiusKm}km 圈` }}
         </span>
       </article>
 
-      <!-- 4. 主减压方向与老站分流 -->
+      <!-- 4. 老站分流与服务区新状态 -->
       <article class="sp-card">
         <div class="sp-head">
-          <span class="sp-k">主减压方向与分流</span>
-          <span class="sp-badge" :class="localSummary.maxStationLoadDropPct > 0 ? 'is-gain' : 'is-flat'">
-            {{ localSummary.maxStationLoadDropPct > 0 ? `老站 -${localSummary.maxStationLoadDropPct.toFixed(0)}%` : '新建分流' }}
+          <span class="sp-k">分流 {{ localSummary.primaryDirectionText }}</span>
+          <span class="sp-badge" :class="localSummary.maxStationLoadDropPct > 0 ? 'is-blue' : 'is-flat'">
+            {{ localSummary.maxStationLoadDropPct > 0 ? `负载 -${localSummary.maxStationLoadDropPct.toFixed(0)}%` : '新建分流' }}
           </span>
         </div>
-        <div class="sp-val-line">
+        <div v-if="localSummary.relievedStationsTop?.length" class="sp-station-rows">
+          <div v-for="st in localSummary.relievedStationsTop" :key="st.name" class="sp-st-item">
+            <div class="sp-st-meta">
+              <span class="sp-st-name" :title="st.name">{{ st.name }}</span>
+              <span class="sp-st-val">{{ st.beforeLoadPct.toFixed(0) }}% → <b>{{ st.afterLoadPct.toFixed(0) }}%</b></span>
+            </div>
+            <div class="sp-st-bar" aria-hidden="true">
+              <i class="sp-st-after" :style="{ width: `${Math.min(100, st.afterLoadPct)}%` }"></i>
+              <i class="sp-st-drop" :style="{ width: `${Math.max(0, Math.min(100 - st.afterLoadPct, st.loadDropPct))}%` }"></i>
+            </div>
+          </div>
+        </div>
+        <div v-else class="sp-val-line">
           <strong class="sp-after is-dir">{{ localSummary.primaryDirectionText }}</strong>
         </div>
         <span class="sp-sub">
@@ -1302,7 +1356,7 @@ function handleClickMapBlank(event) {
 }
 
 .site-dock-card.is-data-tab {
-  height: 260px;
+  height: 224px;
 }
 
 .site-dock-card.has-right-drawer {
@@ -1824,12 +1878,12 @@ function handleClickMapBlank(event) {
 }
 
 .sp-badge.is-gain {
-  background: rgba(5, 150, 105, 0.13);
-  color: #047857;
+  background: rgba(37, 99, 235, 0.1);
+  color: #1d4ed8;
 }
 
 .sp-badge.is-blue {
-  background: rgba(37, 99, 235, 0.12);
+  background: rgba(37, 99, 235, 0.1);
   color: #1d4ed8;
 }
 
@@ -1846,6 +1900,16 @@ function handleClickMapBlank(event) {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.sp-delta-tag {
+  margin-left: auto;
+  font-size: 10px;
+  font-weight: 600;
+  color: #475569;
+  background: rgba(15, 23, 42, 0.05);
+  padding: 1px 5px;
+  border-radius: 4px;
 }
 
 .sp-before {
@@ -1868,7 +1932,7 @@ function handleClickMapBlank(event) {
 }
 
 .sp-after.is-blue { color: #2563eb; }
-.sp-after.is-dir { font-size: 15px; color: #047857; }
+.sp-after.is-dir { font-size: 14.5px; color: #0f172a; }
 
 .sp-after small {
   margin-left: 2px;
@@ -1879,9 +1943,9 @@ function handleClickMapBlank(event) {
 
 .sp-bar {
   display: flex;
-  height: 5px;
+  height: 6px;
   border-radius: 999px;
-  background: rgba(15, 23, 42, 0.08);
+  background: rgba(15, 23, 42, 0.07);
   overflow: hidden;
   gap: 1.5px;
 }
@@ -1893,9 +1957,117 @@ function handleClickMapBlank(event) {
   transition: width 0.22s ease;
 }
 
-.sp-seg.is-base { background: #14b8a6; }
+.sp-seg.is-base { background: #94a3b8; }
 .sp-seg.is-gain { background: #2563eb; }
-.sp-seg.is-emerald { background: #059669; }
+.sp-seg.is-emerald { background: #cbd5e1; }
+
+.sp-mini-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.sp-mb-row {
+  display: grid;
+  grid-template-columns: 24px 1fr;
+  align-items: center;
+  gap: 5px;
+  font-size: 9.5px;
+  color: #64748b;
+}
+
+.sp-mb-track {
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.06);
+  overflow: hidden;
+}
+
+.sp-mb-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+}
+
+.sp-mb-fill.is-muted { background: #cbd5e1; }
+.sp-mb-fill.is-accent { background: #2563eb; }
+
+.sp-kv-pair {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 9.5px;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+}
+
+.sp-kv-pair b {
+  color: #0f172a;
+  font-weight: 600;
+}
+
+.sp-station-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.sp-st-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sp-st-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 9.5px;
+  color: #475569;
+  font-variant-numeric: tabular-nums;
+}
+
+.sp-st-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sp-st-val {
+  flex-shrink: 0;
+  color: #64748b;
+}
+
+.sp-st-val b {
+  color: #2563eb;
+  font-weight: 700;
+}
+
+.sp-st-bar {
+  display: flex;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.07);
+  overflow: hidden;
+  gap: 1px;
+}
+
+.sp-st-after {
+  display: block;
+  height: 100%;
+  background: #2563eb;
+  border-radius: 999px;
+}
+
+.sp-st-drop {
+  display: block;
+  height: 100%;
+  background: #cbd5e1;
+  border-radius: 999px;
+}
 
 .sp-sub {
   font-size: 9.5px;
@@ -2014,7 +2186,7 @@ function handleClickMapBlank(event) {
   }
 
   .site-dock-card.is-data-tab {
-    height: 232px;
+    height: 212px;
   }
 }
 </style>

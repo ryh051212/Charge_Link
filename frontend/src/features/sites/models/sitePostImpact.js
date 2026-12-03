@@ -782,6 +782,7 @@ export function computeLocalHexImpact({
   const hasAddedPlan = activeSites.length > 0
   const localGrids = []
   let localDemandSum = 0
+  let localDemandReducedSum = 0
   let beforeTimeWeighted = 0
   let afterTimeWeighted = 0
   let timeWeightTotal = 0
@@ -883,6 +884,9 @@ export function computeLocalHexImpact({
 
     const w = effectiveDemand > 0 ? effectiveDemand : 1
     localDemandSum += effectiveDemand
+    if (hasAddedPlan && effectiveDemand > 0 && reliefPct > 0) {
+      localDemandReducedSum += effectiveDemand * (reliefPct / 100)
+    }
     if (beforeMin !== null) {
       beforeTimeWeighted += beforeMin * w
       afterTimeWeighted += (afterMin ?? beforeMin) * w
@@ -1002,6 +1006,27 @@ export function computeLocalHexImpact({
   const maxQueueDropMin = relief?.maxQueueDropMin ?? 0
   const primaryDirections = reliefDirections.filter(d => d.isPrimary)
 
+  // 按单支 120kW 等效快充枪日均周转 18 车次估算影响圈可服务车辆数
+  const DAILY_VEHICLES_PER_EQUIV_GUN = 18
+  const servedVehiclesBefore = Math.round(ringBeforeGuns * DAILY_VEHICLES_PER_EQUIV_GUN)
+  const servedVehiclesAdded = Math.round(totalAddedEquivGuns * DAILY_VEHICLES_PER_EQUIV_GUN)
+  const servedVehiclesAfter = servedVehiclesBefore + servedVehiclesAdded
+
+  const localDemandBefore = roundTo(localDemandSum, 1)
+  const localDemandReduced = roundTo(Math.min(localDemandSum, localDemandReducedSum), 1)
+  const localDemandAfter = roundTo(Math.max(0, localDemandBefore - localDemandReduced), 1)
+  const localDemandReliefPct = localDemandBefore > 0.1
+    ? roundTo((localDemandReduced / localDemandBefore) * 100, 1)
+    : 0
+
+  const relievedStationsTop = relievedStations.slice(0, 2).map(s => ({
+    name: s.name || s.id,
+    beforeLoadPct: s.beforeLoadPct ?? 0,
+    afterLoadPct: s.afterLoadPct ?? 0,
+    loadDropPct: s.loadDropPct ?? 0,
+    queueDropMin: s.queueDropMin ?? 0,
+  }))
+
   return {
     anchorGridId: anchorGrid.gridId,
     anchorCoords: primarySite.coordinates,
@@ -1019,10 +1044,17 @@ export function computeLocalHexImpact({
       anchorBeforePressure: anchorGrid.beforePressureScore,
       anchorAfterPressure: anchorGrid.afterPressureScore,
       anchorReliefPct: anchorGrid.reliefPct,
+      localDemandBefore,
+      localDemandAfter,
+      localDemandReduced,
+      localDemandReliefPct,
       localBeforeGuns: ringBeforeRounded,
       localAfterGuns: ringAfterRounded,
       localAddedGuns: roundTo(totalAddedEquivGuns, 1),
       supplyGrowthPct,
+      servedVehiclesBefore,
+      servedVehiclesAfter,
+      servedVehiclesAdded,
       affectedGridCount,
       beforeAvgMin,
       afterAvgMin,
@@ -1034,6 +1066,7 @@ export function computeLocalHexImpact({
       maxStationLoadDropPct,
       maxQueueDropMin,
       relievedStationCount: relievedStations.length,
+      relievedStationsTop,
     },
   }
 }

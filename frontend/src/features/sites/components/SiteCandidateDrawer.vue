@@ -1273,12 +1273,12 @@ const regionCoordText = computed(() => {
 }
 
 .felt-ico-badge.is-emerald {
-  background: rgba(16, 185, 129, 0.12);
-  color: #059669;
+  background: rgba(15, 23, 42, 0.06);
+  color: #334155;
 }
 
 .felt-ico-badge.is-blue {
-  background: rgba(37, 99, 235, 0.11);
+  background: rgba(37, 99, 235, 0.1);
   color: #2563eb;
 }
 
@@ -1323,7 +1323,7 @@ const regionCoordText = computed(() => {
 .hm-price {
   font-size: 13.5px;
   font-weight: 700;
-  color: #059669;
+  color: #0f172a;
   font-variant-numeric: tabular-nums;
 }
 
@@ -1349,7 +1349,7 @@ const regionCoordText = computed(() => {
 }
 
 .sb-land {
-  background: #10b981;
+  background: #94a3b8;
   border-radius: 0 999px 999px 0;
 }
 
@@ -1375,7 +1375,7 @@ const regionCoordText = computed(() => {
 }
 
 .dot.is-equip { background: #2563eb; }
-.dot.is-land { background: #10b981; }
+.dot.is-land { background: #94a3b8; }
 
 /* 地价区间标尺 */
 .land-ruler-block {
@@ -1397,8 +1397,8 @@ const regionCoordText = computed(() => {
 .lr-badge {
   padding: 1px 7px;
   border-radius: 999px;
-  background: rgba(16, 185, 129, 0.1);
-  color: #059669;
+  background: rgba(37, 99, 235, 0.08);
+  color: #1d4ed8;
   font-weight: 600;
 }
 
@@ -1406,7 +1406,7 @@ const regionCoordText = computed(() => {
   position: relative;
   height: 6px;
   border-radius: 999px;
-  background: linear-gradient(90deg, rgba(16, 185, 129, 0.72) 0%, rgba(59, 130, 246, 0.72) 52%, rgba(245, 158, 11, 0.78) 100%);
+  background: linear-gradient(90deg, #e2e8f0 0%, #cbd5e1 100%);
 }
 
 .lr-marker {
@@ -1438,9 +1438,9 @@ const regionCoordText = computed(() => {
   font-variant-numeric: tabular-nums;
 }
 
-.load-pill.is-emerald { background: rgba(16, 185, 129, 0.12); color: #059669; }
-.load-pill.is-blue { background: rgba(37, 99, 235, 0.1); color: #1d4ed8; }
-.load-pill.is-amber { background: rgba(245, 158, 11, 0.14); color: #b45309; }
+.load-pill.is-emerald { background: rgba(37, 99, 235, 0.09); color: #1d4ed8; }
+.load-pill.is-blue { background: rgba(15, 23, 42, 0.06); color: #334155; }
+.load-pill.is-amber { background: rgba(180, 83, 9, 0.1); color: #92400e; }
 
 .power-topo {
   display: flex;
@@ -1483,7 +1483,7 @@ const regionCoordText = computed(() => {
 
 .pt-ico.is-slate { background: rgba(100, 116, 139, 0.1); color: #475569; }
 .pt-ico.is-blue { background: rgba(37, 99, 235, 0.12); color: #2563eb; }
-.pt-ico.is-emerald { background: rgba(16, 185, 129, 0.12); color: #059669; }
+.pt-ico.is-emerald { background: rgba(15, 23, 42, 0.07); color: #334155; }
 
 .pt-k {
   font-size: 9.5px;
@@ -1559,9 +1559,9 @@ const regionCoordText = computed(() => {
   transition: width 0.25s ease;
 }
 
-.lg-fill.is-emerald { background: #10b981; }
-.lg-fill.is-blue { background: #2563eb; }
-.lg-fill.is-amber { background: #f59e0b; }
+.lg-fill.is-emerald { background: #2563eb; }
+.lg-fill.is-blue { background: #3b82f6; }
+.lg-fill.is-amber { background: #94a3b8; }
 
 .lg-threshold {
   position: absolute;
@@ -1569,7 +1569,7 @@ const regionCoordText = computed(() => {
   top: -2px;
   bottom: -2px;
   width: 1.5px;
-  background: #ef4444;
+  background: #64748b;
 }
 
 .lg-foot {
@@ -1580,9 +1580,9 @@ const regionCoordText = computed(() => {
   font-size: 10.5px;
 }
 
-.lg-foot .is-emerald { color: #059669; font-weight: 500; }
+.lg-foot .is-emerald { color: #334155; font-weight: 500; }
 .lg-foot .is-blue { color: #1d4ed8; font-weight: 500; }
-.lg-foot .is-amber { color: #b45309; font-weight: 500; }
+.lg-foot .is-amber { color: #92400e; font-weight: 500; }
 
 .lg-station {
   color: #64748b;
