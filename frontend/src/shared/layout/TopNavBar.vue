@@ -117,6 +117,8 @@ const toolsMenuOpen = ref(false)
 const toolsMenuRef = ref(null)
 const userMenuOpen = ref(false)
 const userMenuRef = ref(null)
+const workspaceMenuOpen = ref(false)
+const workspaceMenuRef = ref(null)
 const resettingSpin = ref(false)
 let resetSpinTimer = null
 
@@ -136,10 +138,16 @@ const sessionExpiryLabel = computed(() => {
 })
 
 const TAB_TOOLTIP_BY_KEY = {
-  demand: { title: '需求分析（参考）', desc: '六边形网格潜在充电需求、功能构成与 24h 负荷走势' },
-  monitoring: { title: '服务监控（参考）', desc: '查看充电站估算负荷、车程服务区与分时路况' },
-  sites: { title: '新增选址（核心决策）', desc: '汇总需求与服务参考，完成缓冲区扫描、3D 踏勘与建后减压评估' },
+  demand: { title: '需求分析', desc: '全区车辆规模、时段雷达与 24h 负荷曲线' },
+  monitoring: { title: '服务监控', desc: '247 站估算负荷、车程服务区与分时路况' },
+  sites: { title: '新增选址', desc: '主决策工作台 · 供需缺口、3D 踏勘与建后减压评估' },
 }
+
+const activeTabMeta = computed(() => (
+  props.navTabs.find(tab => tab.key === props.activeTab) || props.navTabs[0] || { key: 'sites', label: '新增选址' }
+))
+const primaryWorkspaceTabs = computed(() => props.navTabs.filter(tab => tab.role === 'decision'))
+const referenceWorkspaceTabs = computed(() => props.navTabs.filter(tab => tab.role !== 'decision'))
 
 const activeMeasureMeta = computed(() => (
   MEASURE_TOOL_OPTIONS.find(tool => tool.id === props.activeMeasureTool) || null
@@ -180,9 +188,23 @@ function getTimeNodeLabel(option) {
   return formatAnalysisPeriodLabel(option.value, option.label, props.timePeriod === option.value)
 }
 
+function toggleWorkspaceMenu() {
+  workspaceMenuOpen.value = !workspaceMenuOpen.value
+  if (workspaceMenuOpen.value) {
+    toolsMenuOpen.value = false
+    userMenuOpen.value = false
+  }
+}
+
+function handleSelectWorkspaceTab(tabKey) {
+  workspaceMenuOpen.value = false
+  emit('select-tab', tabKey)
+}
+
 function toggleToolsMenu() {
   toolsMenuOpen.value = !toolsMenuOpen.value
   if (toolsMenuOpen.value) {
+    workspaceMenuOpen.value = false
     userMenuOpen.value = false
   }
 }
@@ -190,6 +212,7 @@ function toggleToolsMenu() {
 function toggleUserMenu() {
   userMenuOpen.value = !userMenuOpen.value
   if (userMenuOpen.value) {
+    workspaceMenuOpen.value = false
     toolsMenuOpen.value = false
   }
 }
@@ -229,6 +252,9 @@ function handleExitMeasureTool() {
 }
 
 function handleDocClick(event) {
+  if (workspaceMenuOpen.value && workspaceMenuRef.value && !workspaceMenuRef.value.contains(event.target)) {
+    workspaceMenuOpen.value = false
+  }
   if (toolsMenuOpen.value && toolsMenuRef.value && !toolsMenuRef.value.contains(event.target)) {
     toolsMenuOpen.value = false
   }
@@ -239,6 +265,7 @@ function handleDocClick(event) {
 
 function handleDocKeydown(event) {
   if (event.key === 'Escape') {
+    if (workspaceMenuOpen.value) workspaceMenuOpen.value = false
     if (toolsMenuOpen.value) toolsMenuOpen.value = false
     if (userMenuOpen.value) userMenuOpen.value = false
     return
@@ -298,65 +325,79 @@ onBeforeUnmount(() => {
         </span>
       </a>
 
-      <span class="felt-divider" aria-hidden="true"></span>
+      <span class="workspace-slash" aria-hidden="true">/</span>
 
-      <nav class="nav-tabs" aria-label="分析模块导航">
-        <!-- 主工作台（新增选址）：独立高对比核心入口 -->
-        <template v-for="tab in props.navTabs" :key="tab.key">
-          <div v-if="tab.role === 'decision'" class="felt-tip-host">
-            <button
-              type="button"
-              class="nav-tab nav-primary-btn"
-              :class="{ 'is-active': props.activeTab === tab.key }"
-              :aria-current="props.activeTab === tab.key ? 'page' : undefined"
-              @click="emit('select-tab', tab.key)"
-            >
-              <svg class="tab-sym is-primary-sym" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <path d="M8 1.9a4.4 4.4 0 0 0-4.4 4.4c0 3.1 4.4 7.7 4.4 7.7s4.4-4.6 4.4-7.7A4.4 4.4 0 0 0 8 1.9Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
-                <circle cx="8" cy="6.3" r="1.45" stroke="currentColor" stroke-width="1.4" />
-              </svg>
-              <span>{{ tab.label }}</span>
-            </button>
-
-            <div class="felt-hover-tip" role="tooltip">
-              <strong>{{ TAB_TOOLTIP_BY_KEY[tab.key]?.title || tab.label }}</strong>
-              <span>{{ TAB_TOOLTIP_BY_KEY[tab.key]?.desc || '' }}</span>
-            </div>
-          </div>
-        </template>
-
-        <!-- 参考视图组（需求分析、服务监控）：字号降一档、弱化背景，作为选址的辅助参考 -->
-        <div class="nav-ref-group" role="group" aria-label="参考分析视图">
-          <span class="nav-ref-label">参考</span>
-          <div
-            v-for="tab in props.navTabs.filter(item => item.role !== 'decision')"
-            :key="tab.key"
-            class="felt-tip-host"
+      <!-- Linear / Figma 风格面包屑下拉：默认只展示当前工作台，点开后再分主台与参考视图切换 -->
+      <div ref="workspaceMenuRef" class="workspace-crumb-wrap">
+        <button
+          type="button"
+          class="workspace-crumb-btn"
+          :class="{ 'is-open': workspaceMenuOpen }"
+          aria-haspopup="menu"
+          :aria-expanded="workspaceMenuOpen"
+          aria-label="切换分析工作台"
+          @click="toggleWorkspaceMenu"
+        >
+          <span class="workspace-crumb-name">{{ activeTabMeta.label }}</span>
+          <svg
+            class="workspace-crumb-caret"
+            :class="{ 'is-rotated': workspaceMenuOpen }"
+            viewBox="0 0 12 12"
+            fill="none"
+            aria-hidden="true"
           >
-            <button
-              type="button"
-              class="nav-tab nav-ref-btn"
-              :class="{ 'is-active': props.activeTab === tab.key }"
-              :aria-current="props.activeTab === tab.key ? 'page' : undefined"
-              @click="emit('select-tab', tab.key)"
-            >
-              <svg v-if="tab.key === 'demand'" class="tab-sym is-ref-sym" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <path d="M8 2 13.2 5v6L8 14 2.8 11V5L8 2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
-                <path d="M8 6.2v3.6M6.2 8h3.6" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
-              </svg>
-              <svg v-else class="tab-sym is-ref-sym" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <path d="M9.1 1.8 3.8 9.2h4l-.9 5 5.3-7.4h-4l.9-5Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
-              </svg>
-              <span>{{ tab.label }}</span>
-            </button>
+            <path d="M3 4.5 6 7.5l3-3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
 
-            <div class="felt-hover-tip" role="tooltip">
-              <strong>{{ TAB_TOOLTIP_BY_KEY[tab.key]?.title || tab.label }}</strong>
-              <span>{{ TAB_TOOLTIP_BY_KEY[tab.key]?.desc || '' }}</span>
-            </div>
-          </div>
+        <div
+          v-if="workspaceMenuOpen"
+          class="workspace-menu"
+          role="menu"
+          aria-label="工作台与参考视图切换"
+        >
+          <button
+            v-for="tab in primaryWorkspaceTabs"
+            :key="tab.key"
+            type="button"
+            role="menuitemradio"
+            class="workspace-menu-item is-primary-item"
+            :class="{ 'is-selected': props.activeTab === tab.key }"
+            :aria-checked="props.activeTab === tab.key"
+            @click="handleSelectWorkspaceTab(tab.key)"
+          >
+            <span class="wmi-main">
+              <span class="wmi-title">{{ tab.label }}</span>
+              <span class="wmi-desc">{{ TAB_TOOLTIP_BY_KEY[tab.key]?.desc || '' }}</span>
+            </span>
+            <svg v-if="props.activeTab === tab.key" class="wmi-check" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M3.5 8.5 6.5 11.5 12.5 5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+
+          <div class="workspace-menu-divider" role="separator"></div>
+          <div class="workspace-menu-heading">参考视图</div>
+
+          <button
+            v-for="tab in referenceWorkspaceTabs"
+            :key="tab.key"
+            type="button"
+            role="menuitemradio"
+            class="workspace-menu-item"
+            :class="{ 'is-selected': props.activeTab === tab.key }"
+            :aria-checked="props.activeTab === tab.key"
+            @click="handleSelectWorkspaceTab(tab.key)"
+          >
+            <span class="wmi-main">
+              <span class="wmi-title">{{ tab.label }}</span>
+              <span class="wmi-desc">{{ TAB_TOOLTIP_BY_KEY[tab.key]?.desc || '' }}</span>
+            </span>
+            <svg v-if="props.activeTab === tab.key" class="wmi-check" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M3.5 8.5 6.5 11.5 12.5 5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
         </div>
-      </nav>
+      </div>
     </div>
 
     <!-- 中区：左置平铺「工作日/周末 + 4 节点拖拉时间滑条」 + 右置 Felt 空间测量下拉菜单 -->
@@ -955,104 +996,132 @@ onBeforeUnmount(() => {
   color: #6b7280;
 }
 
-/* 双层主次导航容器：主工作台独立突出 + 参考视图收拢降阶 */
-.nav-tabs {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
+/* Linear / Figma 风格面包屑工作台切换 */
+.workspace-slash {
+  font-size: 14px;
+  font-weight: 400;
+  color: rgba(24, 24, 27, 0.24);
+  margin: 0 2px;
+  user-select: none;
 }
 
-.nav-tab {
+.workspace-crumb-wrap {
+  position: relative;
+}
+
+.workspace-crumb-btn {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  border: 1px solid transparent;
+  height: 28px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 8px;
   background: transparent;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
-}
-
-/* 主工作台按钮（新增选址）：13px 加粗，激活时炭黑实心底 + 白字 */
-.nav-primary-btn {
-  height: 30px;
-  padding: 0 11px;
-  border-radius: 9px;
-  border-color: rgba(24, 24, 27, 0.14);
-  background: rgba(255, 255, 255, 0.72);
   font-size: 13px;
-  font-weight: 700;
+  font-weight: 600;
   letter-spacing: -0.01em;
   color: var(--text-primary, #18181b);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, color 0.14s ease;
 }
 
-.nav-primary-btn:hover {
+.workspace-crumb-btn:hover,
+.workspace-crumb-btn.is-open {
+  background: rgba(24, 24, 27, 0.055);
+}
+
+.workspace-crumb-caret {
+  width: 12px;
+  height: 12px;
+  color: var(--text-muted, #71717a);
+  transition: transform 0.16s ease;
+}
+
+.workspace-crumb-caret.is-rotated {
+  transform: rotate(180deg);
+}
+
+.workspace-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  width: 264px;
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid rgba(24, 24, 27, 0.09);
   background: rgba(255, 255, 255, 0.96);
-  border-color: rgba(24, 24, 27, 0.24);
+  backdrop-filter: blur(18px) saturate(1.2);
+  -webkit-backdrop-filter: blur(18px) saturate(1.2);
+  box-shadow: 0 12px 32px rgba(24, 24, 27, 0.12), 0 1px 2px rgba(24, 24, 27, 0.06);
+  z-index: 60;
 }
 
-.nav-primary-btn.is-active {
-  background: #18181b;
-  border-color: #18181b;
-  color: #ffffff;
-  box-shadow: 0 2px 6px rgba(24, 24, 27, 0.18);
+.workspace-menu-divider {
+  height: 1px;
+  margin: 5px 6px;
+  background: rgba(24, 24, 27, 0.07);
 }
 
-.is-primary-sym {
-  width: 14.5px;
-  height: 14.5px;
-  flex-shrink: 0;
-}
-
-/* 参考视图组：11.5px 轻文字 + 浅灰外框 */
-.nav-ref-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px 3px 2px 7px;
-  border-radius: 8px;
-  background: rgba(24, 24, 27, 0.04);
-}
-
-.nav-ref-label {
+.workspace-menu-heading {
+  padding: 3px 8px 4px;
   font-size: 10.5px;
   font-weight: 500;
   color: var(--text-muted, #9ca3af);
-  margin-right: 3px;
-  user-select: none;
-  white-space: nowrap;
 }
 
-.nav-ref-btn {
-  height: 24px;
-  padding: 0 7px;
-  border-radius: 6px;
-  font-size: 11.5px;
-  font-weight: 400;
-  color: var(--text-secondary, #6b7280);
+.workspace-menu-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.12s ease;
 }
 
-.nav-ref-btn:hover {
-  background: rgba(255, 255, 255, 0.65);
-  color: var(--text-primary, #18181b);
+.workspace-menu-item:hover {
+  background: rgba(24, 24, 27, 0.045);
 }
 
-.nav-ref-btn.is-active {
-  background: rgba(255, 255, 255, 0.96);
-  color: var(--text-primary, #18181b);
+.workspace-menu-item.is-selected {
+  background: rgba(24, 24, 27, 0.065);
+}
+
+.wmi-main {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.wmi-title {
+  font-size: 12.5px;
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(24, 24, 27, 0.07);
+  color: var(--text-primary, #18181b);
+  line-height: 1.3;
 }
 
-.is-ref-sym {
-  width: 12.5px;
-  height: 12.5px;
+.wmi-desc {
+  font-size: 11px;
+  color: var(--text-muted, #71717a);
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wmi-check {
+  width: 14px;
+  height: 14px;
   flex-shrink: 0;
-  opacity: 0.85;
-}
-
-.nav-ref-btn.is-active .is-ref-sym {
-  opacity: 1;
+  color: #18181b;
 }
 
 /* ==================== 中区：Felt 测量下拉 + 点击展开式时间情景 ==================== */

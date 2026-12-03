@@ -174,43 +174,44 @@ textarea {
   color: #a1a1aa !important;
 }
 
-:root[data-theme="dark"] .top-navbar .nav-primary-btn {
-  background: rgba(255, 255, 255, 0.06) !important;
-  border-color: rgba(255, 255, 255, 0.14) !important;
-  color: #e4e4e7 !important;
+:root[data-theme="dark"] .top-navbar .workspace-slash {
+  color: rgba(255, 255, 255, 0.22) !important;
 }
 
-:root[data-theme="dark"] .top-navbar .nav-primary-btn:hover {
-  background: rgba(255, 255, 255, 0.11) !important;
-  color: #ffffff !important;
-}
-
-:root[data-theme="dark"] .top-navbar .nav-primary-btn.is-active {
-  background: #f4f4f5 !important;
-  border-color: #f4f4f5 !important;
-  color: #18181b !important;
-}
-
-:root[data-theme="dark"] .top-navbar .nav-ref-group {
-  background: rgba(255, 255, 255, 0.05) !important;
-}
-
-:root[data-theme="dark"] .top-navbar .nav-ref-label {
-  color: #71717a !important;
-}
-
-:root[data-theme="dark"] .top-navbar .nav-ref-btn {
-  color: #a1a1aa !important;
-}
-
-:root[data-theme="dark"] .top-navbar .nav-ref-btn:hover,
-:root[data-theme="dark"] .top-navbar .nav-ref-btn.is-active {
-  background: rgba(255, 255, 255, 0.1) !important;
+:root[data-theme="dark"] .top-navbar .workspace-crumb-btn {
   color: #f4f4f5 !important;
 }
 
-:root[data-theme="dark"] .top-navbar .nav-ref-btn.is-active .tab-sym {
-  color: #10e8a0 !important;
+:root[data-theme="dark"] .top-navbar .workspace-crumb-btn:hover,
+:root[data-theme="dark"] .top-navbar .workspace-crumb-btn.is-open {
+  background: rgba(255, 255, 255, 0.08) !important;
+}
+
+:root[data-theme="dark"] .top-navbar .workspace-menu {
+  background: rgba(24, 24, 27, 0.96) !important;
+  border-color: rgba(255, 255, 255, 0.1) !important;
+  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.45) !important;
+}
+
+:root[data-theme="dark"] .top-navbar .workspace-menu-divider {
+  background: rgba(255, 255, 255, 0.08) !important;
+}
+
+:root[data-theme="dark"] .top-navbar .workspace-menu-item:hover {
+  background: rgba(255, 255, 255, 0.06) !important;
+}
+
+:root[data-theme="dark"] .top-navbar .workspace-menu-item.is-selected {
+  background: rgba(255, 255, 255, 0.1) !important;
+}
+
+:root[data-theme="dark"] .top-navbar .wmi-title,
+:root[data-theme="dark"] .top-navbar .wmi-check {
+  color: #f4f4f5 !important;
+}
+
+:root[data-theme="dark"] .top-navbar .wmi-desc {
+  color: #a1a1aa !important;
 }
 
 :root[data-theme="dark"] .top-navbar .felt-tool-trigger,
