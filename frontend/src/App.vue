@@ -2206,6 +2206,7 @@ onBeforeUnmount(() => {
           :plans="siteComparisonPlans"
           :active-plan="siteActivePlan"
           :local-impact="siteLocalHexImpact"
+          :post-impact="sitePostImpact"
           :boundary-geojson="serviceMapContext.boundaryGeojson"
           :hex-grid-geojson="siteAnalysis?.hexGrid"
           :stations="serviceMapContext.stations"

@@ -29,6 +29,10 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  postImpact: {
+    type: Object,
+    default: null,
+  },
   boundaryGeojson: {
     type: Object,
     default: null,
@@ -70,7 +74,7 @@ function stepBudget(delta) {
 
 const cardRef = ref(null)
 const expanded = ref(false)
-const activeViewTab = ref('maps') // 'maps' | 'data'
+const activeViewTab = ref('maps') // 'maps' | 'data' | 'econ'
 const leftMapLayer = ref('demand') // 'demand' | 'service'
 const hoveredGridId = ref('')
 const selectedGridId = ref('')
@@ -92,6 +96,46 @@ const {
 const local = computed(() => props.localImpact || null)
 const localSummary = computed(() => local.value?.summary || null)
 const hasAddedStations = computed(() => Boolean(local.value?.hasAddedPlan))
+const loadEcon = computed(() => props.postImpact?.loadEcon || null)
+
+const econSummary = computed(() => {
+  const econ = loadEcon.value
+  if (!econ) return null
+  const total = econ.totalInvestWan ?? 0
+  const equip = econ.equipmentCostWan ?? 0
+  const land = econ.landCostWan ?? 0
+  const equipShare = total > 0 ? Math.round((equip / total) * 100) : 70
+  const landShare = Math.max(0, 100 - equipShare)
+  const payback = econ.paybackYears
+  const annualNet = payback && payback > 0 ? Math.round((total / payback) * 10) / 10 : null
+  let roiLabel = '待测算'
+  let roiTone = 'is-flat'
+  if (typeof payback === 'number') {
+    if (payback <= 4.2) {
+      roiLabel = '回本较快'
+      roiTone = 'is-gain'
+    } else if (payback <= 6.5) {
+      roiLabel = '稳健回本'
+      roiTone = 'is-blue'
+    } else {
+      roiLabel = '长周期'
+      roiTone = 'is-amber'
+    }
+  }
+  return {
+    total,
+    equip,
+    land,
+    equipShare,
+    landShare,
+    dailyKwh: econ.dailyEnergyKwh ?? 0,
+    utilPct: econ.avgUtilizationPct ?? 0,
+    payback,
+    annualNet,
+    roiLabel,
+    roiTone,
+  }
+})
 
 // ==================== Tab 2：局域定量变化派生指标 ====================
 const anchorPressureBars = computed(() => {
@@ -489,6 +533,9 @@ function handleClickMapBlank(event) {
       <span class="dock-gain" :class="{ 'is-zero': localSummary.anchorReliefPct <= 0 }">
         {{ localSummary.anchorReliefPct > 0 ? `减压 -${localSummary.anchorReliefPct.toFixed(0)}% · 惠${localSummary.affectedGridCount}格` : '现状基线' }}
       </span>
+      <span v-if="econSummary" class="dock-econ-pill">
+        投资 {{ econSummary.total }}万 · 回本 {{ econSummary.payback != null ? `${econSummary.payback}年` : '—' }}
+      </span>
     </div>
 
     <button
@@ -560,6 +607,16 @@ function handleClickMapBlank(event) {
             @click="activeViewTab = 'data'"
           >
             数据变化
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="view-tab-btn"
+            :class="{ 'is-active': activeViewTab === 'econ' }"
+            :aria-selected="activeViewTab === 'econ'"
+            @click="activeViewTab = 'econ'"
+          >
+            成本与回本
           </button>
         </div>
 
@@ -928,8 +985,8 @@ function handleClickMapBlank(event) {
       </article>
     </div>
 
-    <!-- Tab 2：建设所在六边形及影响圈定量数据变化（告别全区稀释后的全 0） -->
-    <div v-else-if="localSummary" class="spatial-grid">
+    <!-- Tab 2：建设所在六边形及影响圈定量数据变化 -->
+    <div v-else-if="activeViewTab === 'data' && localSummary" class="spatial-grid">
       <!-- 1. 建设所在六边形充电压力 -->
       <article class="sp-card is-primary">
         <div class="sp-head">
@@ -1010,6 +1067,60 @@ function handleClickMapBlank(event) {
             按高需求加权识别真实减轻充电压力方位
           </template>
         </span>
+      </article>
+    </div>
+
+    <!-- Tab 3：商业化成本、收益与回本周期看板 -->
+    <div v-else-if="activeViewTab === 'econ' && econSummary" class="spatial-grid">
+      <article class="sp-card is-primary">
+        <div class="sp-head">
+          <span class="sp-k">静态总投资</span>
+          <span class="sp-badge is-blue">设备 {{ econSummary.equipShare }}%</span>
+        </div>
+        <div class="sp-val-line">
+          <strong class="sp-after is-blue">{{ econSummary.total }}<small>万元</small></strong>
+        </div>
+        <div class="sp-bar" aria-hidden="true">
+          <span class="sp-seg is-base" :style="{ width: `${econSummary.equipShare}%` }"></span>
+          <span class="sp-seg is-emerald" :style="{ width: `${econSummary.landShare}%` }"></span>
+        </div>
+        <span class="sp-sub">设备 {{ econSummary.equip }}万 · 情景用地 {{ econSummary.land }}万</span>
+      </article>
+
+      <article class="sp-card">
+        <div class="sp-head">
+          <span class="sp-k">日均电量与利用</span>
+          <span class="sp-badge is-gain">利用 {{ econSummary.utilPct }}%</span>
+        </div>
+        <div class="sp-val-line">
+          <strong class="sp-after">{{ econSummary.dailyKwh.toLocaleString() }}<small>kWh/日</small></strong>
+        </div>
+        <div class="sp-bar" aria-hidden="true">
+          <span class="sp-seg is-gain" :style="{ width: `${Math.min(100, econSummary.utilPct)}%` }"></span>
+        </div>
+        <span class="sp-sub">按当前时段需求与站点枪数估算</span>
+      </article>
+
+      <article class="sp-card">
+        <div class="sp-head">
+          <span class="sp-k">预期年净收益</span>
+          <span class="sp-badge is-blue">服务费+电差</span>
+        </div>
+        <div class="sp-val-line">
+          <strong class="sp-after">{{ econSummary.annualNet != null ? econSummary.annualNet : '—' }}<small>万/年</small></strong>
+        </div>
+        <span class="sp-sub">扣除运维与场地折旧前情景净现金流</span>
+      </article>
+
+      <article class="sp-card">
+        <div class="sp-head">
+          <span class="sp-k">静态回本周期</span>
+          <span class="sp-badge" :class="econSummary.roiTone">{{ econSummary.roiLabel }}</span>
+        </div>
+        <div class="sp-val-line">
+          <strong class="sp-after is-blue">{{ econSummary.payback != null ? econSummary.payback : '—' }}<small>年</small></strong>
+        </div>
+        <span class="sp-sub">不含电网特殊增容补贴，仅作方案比选参考</span>
       </article>
     </div>
 
@@ -1133,6 +1244,17 @@ function handleClickMapBlank(event) {
 .dock-gain.is-zero {
   background: rgba(15, 23, 42, 0.055);
   color: #64748b;
+}
+
+.dock-econ-pill {
+  padding: 1.5px 7px;
+  border-radius: 5px;
+  background: rgba(37, 99, 235, 0.08);
+  color: #1d4ed8;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .dock-expand-btn {
