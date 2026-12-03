@@ -214,7 +214,7 @@ const siteLayerState = ref({
   showDemandHex: false,
   showServiceVoronoi: false,
   showRoads: false,
-  showSubstations: true,
+  showSubstations: false,
   stationsVisible: true,
   poiVisible: false,
   enabledPoiCategories: [],

@@ -207,7 +207,7 @@ const siteActiveMode = ref('demand_gap')
 const siteShowRoads = ref(false)
 const siteShowDemandHex = ref(false)
 const siteShowServiceVoronoi = ref(false)
-const siteShowSubstations = ref(true)
+const siteShowSubstations = ref(false)
 const siteDisplayedMode = computed(() => {
   if (siteActiveMode.value === 'coverage_gain' && !props.siteSelectionContext?.activePlan) return 'demand_gap'
   return siteActiveMode.value
@@ -2762,13 +2762,13 @@ async function loadWeiduSubstations() {
       const el = document.createElement('div')
       el.className = 'amap-substation-pin'
       el.title = `${title} · ${kvLabel} · ${scopeText}${areaText}`
-      el.innerHTML = `<span class="sub-pin-badge" style="background:${badgeColor};">⚡ ${kvLabel}</span>`
+      el.innerHTML = `<span class="sub-pin-diamond" style="background:${badgeColor};" aria-hidden="true">⚡</span>`
 
       const marker = new AMapRef.Marker({
         position: coords,
         content: el,
-        offset: new AMapRef.Pixel(-24, -12),
-        zIndex: 66,
+        offset: new AMapRef.Pixel(-9, -9),
+        zIndex: 48,
         bubble: true,
       })
       substationMarkers.push(marker)
@@ -6836,18 +6836,18 @@ onBeforeUnmount(() => {
   pointer-events: auto;
 }
 
-:global(.amap-substation-pin .sub-pin-badge) {
+:global(.amap-substation-pin .sub-pin-diamond) {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  padding: 2px 7px;
-  border-radius: 999px;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
   border: 1.5px solid #ffffff;
   color: #ffffff;
-  font-size: 10px;
-  font-weight: 700;
-  line-height: 1.3;
-  white-space: nowrap;
-  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.28);
+  font-size: 9.5px;
+  line-height: 1;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.25);
+  cursor: pointer;
 }
 </style>
