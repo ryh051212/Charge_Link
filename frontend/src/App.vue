@@ -78,14 +78,14 @@ import {
   hourToTimePeriod,
 } from './features/service/models/serviceHourlyCurve.js'
 
-// 主导航模块字典：区分参考诊断模块（需求分析、服务监控）与默认核心决策入口（新增选址）
+// 主导航模块字典：将核心决策工作台「新增选址」置于首位，后面的「需求分析」「服务监控」作为独立参考视图
 const NAV_TABS = [
-  // 参考诊断 1：需求分析模块
-  { key: 'demand', label: '需求分析', hash: '#/planning/overview', role: 'diagnostic' },
-  // 参考诊断 2：服务监控（对应充电站服务分析）
-  { key: 'monitoring', label: '服务监控', hash: '#/monitoring/stations', role: 'diagnostic' },
-  // 默认核心决策出口：新增选址分析
+  // 默认核心决策工作台：新增选址分析
   { key: 'sites', label: '新增选址', hash: '#/planning/sites', role: 'decision' },
+  // 独立参考视图 1：需求分析（完整全区车辆规模、雷达与 24h 曲线）
+  { key: 'demand', label: '需求分析', hash: '#/planning/overview', role: 'diagnostic' },
+  // 独立参考视图 2：服务监控（完整 247 站监控与 TTI 路网）
+  { key: 'monitoring', label: '服务监控', hash: '#/monitoring/stations', role: 'diagnostic' },
 ]
 
 const DEFAULT_ROUTE_HASH = '#/planning/sites'

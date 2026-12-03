@@ -302,16 +302,12 @@ onBeforeUnmount(() => {
 
       <nav class="nav-tabs" aria-label="分析模块导航">
         <template v-for="(tab, index) in props.navTabs" :key="tab.key">
-          <!-- 在参考诊断页签与主决策入口之间加入极简流向分隔，体现“需求与服务服务于选址” -->
+          <!-- 在主决策工作台与后面的独立参考视图之间加入极细分隔线 -->
           <span
-            v-if="tab.role === 'decision' && index > 0"
-            class="nav-flow-sep"
+            v-if="index > 0 && props.navTabs[index - 1]?.role === 'decision' && tab.role !== 'decision'"
+            class="nav-group-sep"
             aria-hidden="true"
-          >
-            <svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M4.5 2.5 8 6l-3.5 3.5" />
-            </svg>
-          </span>
+          ></span>
 
           <div class="felt-tip-host">
             <button
@@ -319,7 +315,7 @@ onBeforeUnmount(() => {
               class="nav-tab"
               :class="{
                 'is-active': props.activeTab === tab.key,
-                'is-decision': tab.role === 'decision',
+                'is-reference': tab.role !== 'decision',
               }"
               :aria-current="props.activeTab === tab.key ? 'page' : undefined"
               @click="emit('select-tab', tab.key)"
@@ -943,20 +939,21 @@ onBeforeUnmount(() => {
   color: #6b7280;
 }
 
+/* 极简分段滑槽：将核心选址工作台与参考视图统一收拢 */
 .nav-tabs {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-}
-
-.nav-flow-sep {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  width: 14px;
-  height: 20px;
-  color: var(--text-muted, #94a3b8);
-  opacity: 0.75;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 10px;
+  background: rgba(24, 24, 27, 0.045);
+}
+
+.nav-group-sep {
+  width: 1px;
+  height: 14px;
+  margin: 0 2px;
+  background: rgba(24, 24, 27, 0.12);
   flex-shrink: 0;
 }
 
@@ -964,68 +961,46 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 28px;
+  height: 26px;
   padding: 0 9px;
-  border: 1px solid transparent;
+  border: none;
   border-radius: 8px;
   background: transparent;
   font-size: 12px;
-  font-weight: 500;
-  color: var(--text-secondary, #52525b);
+  font-weight: 600;
+  color: var(--text-primary, #18181b);
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+/* 参考视图在未激活时文字稍淡，自然衬托首位的主工作台 */
+.nav-tab.is-reference:not(.is-active) {
+  font-weight: 500;
+  color: var(--text-muted, #71717a);
 }
 
 .nav-tab:hover {
-  background: rgba(24, 24, 27, 0.055);
+  background: rgba(255, 255, 255, 0.5);
   color: var(--text-primary, #18181b);
 }
 
 .nav-tab.is-active {
-  background: rgba(255, 255, 255, 0.72);
+  background: rgba(255, 255, 255, 0.96);
   color: var(--text-primary, #18181b);
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(24, 24, 27, 0.06);
+  box-shadow: 0 1px 2px rgba(24, 24, 27, 0.08);
 }
 
 .tab-sym {
-  width: 14.5px;
-  height: 14.5px;
+  width: 14px;
+  height: 14px;
   flex-shrink: 0;
   color: currentColor;
 }
 
 .nav-tab.is-active .tab-sym {
   color: #2563eb;
-}
-
-/* 主决策入口（新增选址）：保持 Felt 28px 轻巧尺寸，用克制的钴蓝层级区分参考诊断页签 */
-.nav-tab.is-decision {
-  border-color: rgba(37, 99, 235, 0.22);
-  background: rgba(37, 99, 235, 0.07);
-  color: #1d4ed8;
-  font-weight: 600;
-}
-
-.nav-tab.is-decision .tab-sym {
-  color: #2563eb;
-}
-
-.nav-tab.is-decision:hover {
-  background: rgba(37, 99, 235, 0.12);
-  border-color: rgba(37, 99, 235, 0.36);
-}
-
-.nav-tab.is-decision.is-active {
-  background: #2563eb;
-  border-color: #2563eb;
-  color: #ffffff;
-  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.28);
-}
-
-.nav-tab.is-decision.is-active .tab-sym {
-  color: #ffffff;
 }
 
 /* ==================== 中区：Felt 测量下拉 + 点击展开式时间情景 ==================== */
