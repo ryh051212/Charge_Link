@@ -138,7 +138,7 @@ const proposedStationTarget = computed(() => {
   const ctx = props.siteSelectionContext
   if (!ctx) return null
   const custom = Array.isArray(ctx.candidates)
-    ? ctx.candidates.find(c => c?.isCustom && Array.isArray(c.coordinates))
+    ? ctx.candidates.find(c => (c?.sourceType === 'custom_map_pick' || c?.isCustom) && Array.isArray(c.coordinates))
     : null
   if (custom) return custom
   if (ctx.selectedCandidateId && Array.isArray(ctx.candidates)) {
@@ -213,26 +213,27 @@ const siteBuffer3D = computed(() => {
 // 新增选址建后老站分流弧线 GeoJSON
 const siteReliefLinesGeoJSON = computed(() => {
   if (props.activeTab !== 'sites') return EMPTY_FC
-  const origin = proposedStationTarget.value?.coordinates
   const relieved = props.siteSelectionContext?.relievedStations || []
-  if (!Array.isArray(origin) || origin.length < 2 || relieved.length === 0) return EMPTY_FC
+  if (relieved.length === 0) return EMPTY_FC
 
   const tierColors = { strong: '#059669', medium: '#0284c7', mild: '#64748b' }
   const features = []
   for (const item of relieved) {
-    const coords = item?.coordinates || (typeof item?.lng === 'number' && typeof item?.lat === 'number' ? [item.lng, item.lat] : null)
-    if (!Array.isArray(coords) || coords.length < 2) continue
-    features.push({
-      type: 'Feature',
-      properties: {
-        tier: item.impactTier || 'mild',
-        color: tierColors[item.impactTier] || '#64748b',
-      },
-      geometry: {
-        type: 'LineString',
-        coordinates: [origin, coords],
-      },
-    })
+    if (!Array.isArray(item.coordinates) || item.coordinates.length < 2) continue
+    for (const destination of item.destinations) {
+      if (!Array.isArray(destination.coordinates) || destination.coordinates.length < 2) continue
+      features.push({
+        type: 'Feature',
+        properties: {
+          tier: item.impactTier || 'mild',
+          color: tierColors[item.impactTier] || '#64748b',
+        },
+        geometry: {
+          type: 'LineString',
+          coordinates: [item.coordinates, destination.coordinates],
+        },
+      })
+    }
   }
   return { type: 'FeatureCollection', features }
 })
@@ -1334,7 +1335,9 @@ watch(
   () => props.active,
   (isActive) => {
     if (isActive) {
-      if (initialized && ready.value) {
+      if (!initialized) {
+        void ensureMapInitialized()
+      } else if (ready.value) {
         map?.resize?.()
         apply3DThemePalette()
         syncFloatingStationMarkers()
@@ -1710,11 +1713,18 @@ function applyCameraPreset(preset) {
 }
 
 watch(
-  [() => props.map3dConfig, () => props.hexGridGeojson, demandZoneSectorsOverlay, () => props.activeTab, placementGeometry],
+  () => props.map3dConfig,
   () => {
     sync3DVisualConfig()
   },
   { deep: true },
+)
+
+watch(
+  [() => props.hexGridGeojson, demandZoneSectorsOverlay, () => props.activeTab, placementGeometry],
+  () => {
+    sync3DVisualConfig()
+  },
 )
 
 watch(liveStations3D, syncChargingSources)

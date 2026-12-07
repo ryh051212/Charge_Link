@@ -553,6 +553,9 @@ textarea {
 :root[data-theme="dark"] .left-island .alert-collapsed-title,
 :root[data-theme="dark"] .left-island .st-name,
 :root[data-theme="dark"] .left-island .row-name,
+:root[data-theme="dark"] .left-island .congestion-pct,
+:root[data-theme="dark"] .left-island .alert-metric,
+:root[data-theme="dark"] .left-island .summary-num,
 :root[data-theme="dark"] .left-island .le-title,
 :root[data-theme="dark"] .left-island .le-val-main,
 :root[data-theme="dark"] .left-island .le-tri-cell strong,
@@ -564,12 +567,22 @@ textarea {
 :root[data-theme="dark"] .grid-drawer .station-name,
 :root[data-theme="dark"] .grid-drawer .kpi-value,
 :root[data-theme="dark"] .grid-drawer .hero-score,
+:root[data-theme="dark"] .grid-drawer .mix-chip-name,
+:root[data-theme="dark"] .grid-drawer .design3d-slider strong,
 :root[data-theme="dark"] .station-drawer .drawer-title,
 :root[data-theme="dark"] .station-drawer .bay-idle-num,
 :root[data-theme="dark"] .station-drawer .queue-main,
 :root[data-theme="dark"] .site-drawer .drawer-title,
 :root[data-theme="dark"] .site-drawer .card-title,
-:root[data-theme="dark"] .site-drawer .detail-v {
+:root[data-theme="dark"] .site-drawer .detail-v,
+:root[data-theme="dark"] .site-drawer .hm-value,
+:root[data-theme="dark"] .site-drawer .hm-price,
+:root[data-theme="dark"] .site-drawer .pt-source-title,
+:root[data-theme="dark"] .site-drawer .pt-node strong,
+:root[data-theme="dark"] .demand-curve-card .chip-val,
+:root[data-theme="dark"] .demand-curve-card .metric-now-clock,
+:root[data-theme="dark"] .demand-curve-card .cmp-item strong,
+:root[data-theme="dark"] .road-inspect-pill .road-inspect-name {
   color: #f4f4f5 !important;
 }
 
@@ -597,11 +610,22 @@ textarea {
 :root[data-theme="dark"] .left-island .le-invest-head span,
 :root[data-theme="dark"] .left-island .es-label,
 :root[data-theme="dark"] .left-island .curve-peak,
+:root[data-theme="dark"] .left-island .curve-peak-badge,
+:root[data-theme="dark"] .demand-curve-card .chip-name,
 :root[data-theme="dark"] .grid-drawer .drawer-sub,
 :root[data-theme="dark"] .grid-drawer .station-meta,
 :root[data-theme="dark"] .grid-drawer .kpi-label,
 :root[data-theme="dark"] .station-drawer .drawer-address,
-:root[data-theme="dark"] .site-drawer .detail-k {
+:root[data-theme="dark"] .site-drawer .detail-k,
+:root[data-theme="dark"] .site-drawer .hm-label,
+:root[data-theme="dark"] .site-drawer .hm-value em,
+:root[data-theme="dark"] .site-drawer .stacked-legend,
+:root[data-theme="dark"] .site-drawer .lr-head,
+:root[data-theme="dark"] .site-drawer .lr-ticks,
+:root[data-theme="dark"] .site-drawer .pt-k,
+:root[data-theme="dark"] .site-drawer .pt-source-sub,
+:root[data-theme="dark"] .site-drawer .pt-feed-tag,
+:root[data-theme="dark"] .site-drawer .lg-station {
   color: #a1a1aa !important;
 }
 
@@ -610,6 +634,7 @@ textarea {
 :root[data-theme="dark"] .left-island input[type="text"],
 :root[data-theme="dark"] .left-island input[type="search"],
 :root[data-theme="dark"] .left-island .seg-bar,
+:root[data-theme="dark"] .left-island .segmented-control,
 :root[data-theme="dark"] .left-island .island-tabs,
 :root[data-theme="dark"] .left-island .scope-switch,
 :root[data-theme="dark"] .left-island .alert-collapsed-bar,
@@ -618,21 +643,97 @@ textarea {
 :root[data-theme="dark"] .left-island .es-strip,
 :root[data-theme="dark"] .left-island .tool-pill-btn,
 :root[data-theme="dark"] .left-island .le-spec-pill,
+:root[data-theme="dark"] .left-island .layer-inline-box,
+:root[data-theme="dark"] .left-island .poi-pill,
+:root[data-theme="dark"] .left-island .basemap-pill,
+:root[data-theme="dark"] .left-island .layer-toggle-row,
+:root[data-theme="dark"] .left-island .layer-check-row,
+:root[data-theme="dark"] .left-island .site-row,
+:root[data-theme="dark"] .left-island .mode-btn,
+:root[data-theme="dark"] .left-island .bottleneck-chip,
 :root[data-theme="dark"] .grid-drawer .hero-card,
 :root[data-theme="dark"] .grid-drawer .station-row,
 :root[data-theme="dark"] .grid-drawer .kpi-cell,
 :root[data-theme="dark"] .grid-drawer .mix-chip,
+:root[data-theme="dark"] .grid-drawer .design3d-zone-pill,
+:root[data-theme="dark"] .grid-drawer .design3d-seg-btn,
+:root[data-theme="dark"] .grid-drawer .design3d-layer-tile,
+:root[data-theme="dark"] .grid-drawer .design3d-color-row,
+:root[data-theme="dark"] .grid-drawer .drawer-tab-btn.is-active,
 :root[data-theme="dark"] .station-drawer .queue-hero,
 :root[data-theme="dark"] .station-drawer .bay-card,
 :root[data-theme="dark"] .station-drawer .meta-tile,
 :root[data-theme="dark"] .station-drawer .voronoi-card,
+:root[data-theme="dark"] .station-drawer .v-tile,
+:root[data-theme="dark"] .station-drawer .place-chip,
+:root[data-theme="dark"] .station-drawer .metric-sym,
+:root[data-theme="dark"] .entry-modal-card,
+:root[data-theme="dark"] .demand-curve-card .focus-readout,
+:root[data-theme="dark"] .service-curve-card .decision-chip,
 :root[data-theme="dark"] .site-drawer .compact-card,
 :root[data-theme="dark"] .site-drawer .dt-btn,
 :root[data-theme="dark"] .site-drawer .param-pill,
-:root[data-theme="dark"] .site-drawer .cc-chip {
+:root[data-theme="dark"] .site-drawer .cc-chip,
+:root[data-theme="dark"] .site-drawer .secondary-3d-cta {
   background: rgba(34, 34, 39, 0.86) !important;
   border-color: rgba(255, 255, 255, 0.09) !important;
   color: #e4e4e7 !important;
+}
+
+:root[data-theme="dark"] .site-drawer .power-topo {
+  background: rgba(22, 22, 26, 0.84) !important;
+  border-color: rgba(255, 255, 255, 0.08) !important;
+}
+
+:root[data-theme="dark"] .site-drawer .pt-source-card,
+:root[data-theme="dark"] .site-drawer .pt-node {
+  background: rgba(42, 42, 48, 0.92) !important;
+  border-color: rgba(255, 255, 255, 0.1) !important;
+}
+
+:root[data-theme="dark"] .site-drawer .pt-node.is-center {
+  background: rgba(30, 58, 138, 0.28) !important;
+  border-color: rgba(96, 165, 250, 0.36) !important;
+}
+
+:root[data-theme="dark"] .site-drawer .pt-source-card.is-clickable:hover,
+:root[data-theme="dark"] .site-drawer .pt-node.is-clickable:hover {
+  background: rgba(37, 99, 235, 0.22) !important;
+  border-color: rgba(96, 165, 250, 0.52) !important;
+}
+
+:root[data-theme="dark"] .site-drawer .pt-dist-chip {
+  background: rgba(59, 130, 246, 0.18) !important;
+  color: #93c5fd !important;
+}
+
+:root[data-theme="dark"] .site-drawer .pt-ico.is-slate,
+:root[data-theme="dark"] .site-drawer .pt-ico.is-emerald,
+:root[data-theme="dark"] .site-drawer .felt-ico-badge.is-emerald {
+  background: rgba(255, 255, 255, 0.08) !important;
+  color: #d4d4d8 !important;
+}
+
+:root[data-theme="dark"] .site-drawer .lg-track,
+:root[data-theme="dark"] .site-drawer .stacked-bar,
+:root[data-theme="dark"] .site-drawer .lr-track {
+  background: rgba(255, 255, 255, 0.1) !important;
+}
+
+:root[data-theme="dark"] .site-drawer .lg-foot .is-emerald {
+  color: #d4d4d8 !important;
+}
+
+:root[data-theme="dark"] .site-drawer .lg-foot .is-blue {
+  color: #93c5fd !important;
+}
+
+:root[data-theme="dark"] .site-drawer .lg-foot .is-amber {
+  color: #fbbf24 !important;
+}
+
+:root[data-theme="dark"] .left-island .clean-legend-row:hover {
+  background: rgba(255, 255, 255, 0.07) !important;
 }
 
 /* 右侧抽屉 4 枚站点定位小按钮与图标底圆 */
@@ -750,7 +851,8 @@ textarea {
   color: #a1a1aa !important;
 }
 
-:root[data-theme="dark"] .floating-time-dock .play-btn {
+:root[data-theme="dark"] .floating-time-dock .play-btn,
+:root[data-theme="dark"] .floating-time-dock .dock-play-btn {
   background: #10e8a0 !important;
   color: #09090b !important;
 }
@@ -758,6 +860,7 @@ textarea {
 :root[data-theme="dark"] .floating-time-dock .day-toggle,
 :root[data-theme="dark"] .floating-time-dock .day-seg,
 :root[data-theme="dark"] .floating-time-dock .day-switch,
+:root[data-theme="dark"] .floating-time-dock .dock-day-switch,
 :root[data-theme="dark"] .floating-time-dock .dock-day-group,
 :root[data-theme="dark"] .floating-time-dock .pill-switch {
   background: #222226 !important;
@@ -767,6 +870,7 @@ textarea {
 :root[data-theme="dark"] .floating-time-dock .day-btn,
 :root[data-theme="dark"] .floating-time-dock .day-seg-btn,
 :root[data-theme="dark"] .floating-time-dock .day-switch button,
+:root[data-theme="dark"] .floating-time-dock .dock-day-switch button,
 :root[data-theme="dark"] .floating-time-dock .dock-day-btn,
 :root[data-theme="dark"] .floating-time-dock .pill-switch-btn {
   background: transparent !important;
@@ -776,13 +880,14 @@ textarea {
 :root[data-theme="dark"] .floating-time-dock .day-btn.is-active,
 :root[data-theme="dark"] .floating-time-dock .day-seg-btn.is-active,
 :root[data-theme="dark"] .floating-time-dock .day-switch button.is-active,
+:root[data-theme="dark"] .floating-time-dock .dock-day-switch button.is-active,
 :root[data-theme="dark"] .floating-time-dock .dock-day-btn.is-active,
 :root[data-theme="dark"] .floating-time-dock .pill-switch-btn.is-active {
   background: #323238 !important;
   color: #f4f4f5 !important;
 }
 
-:root[data-theme="dark"] .floating-time-dock button:not(.play-btn):not(.is-active),
+:root[data-theme="dark"] .floating-time-dock .dock-expand-btn,
 :root[data-theme="dark"] .demand-curve-card .dock-toggle-btn,
 :root[data-theme="dark"] .service-curve-card .dock-toggle-btn,
 :root[data-theme="dark"] .site-dock-card .dock-toggle-btn {

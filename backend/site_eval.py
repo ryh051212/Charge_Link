@@ -8,17 +8,23 @@
 """
 import atexit
 import json
+import logging
 import os
+import queue
 import subprocess
 import threading
 from typing import Any
 
 from backend.paths import PROJECT_ROOT
 
+logger = logging.getLogger(__name__)
+
 _WORKER_SCRIPT = PROJECT_ROOT / "scripts" / "cli" / "eval-site-point.mjs"
+_WORKER_TIMEOUT_SECONDS = 30.0
 _lock = threading.Lock()
 _proc: subprocess.Popen[str] | None = None
 _proc_asset_root: str | None = None
+_stdout_queue: queue.Queue[str | None] | None = None
 _req_seq = 0
 
 
@@ -26,32 +32,77 @@ class SiteEvaluationError(Exception):
     """选点参数非法或评估引擎执行失败。"""
 
 
-def _stop_worker() -> None:
-    global _proc, _proc_asset_root
-    if _proc is not None:
-        try:
-            _proc.terminate()
-            _proc.wait(timeout=2)
-        except Exception:
+class SiteEvaluationUnavailableError(SiteEvaluationError):
+    """常驻选址评估子进程启动失败、崩溃或响应超时（对应 HTTP 503）。"""
+
+
+def _drain_stderr(stream) -> None:
+    """后台持续消费子进程 stderr，防止 Windows 管道缓冲区写满导致死锁。"""
+    try:
+        for raw_line in stream:
+            line = raw_line.strip()
+            if line:
+                logger.warning("[site-eval worker stderr] %s", line)
+    except Exception:
+        pass
+
+
+def _pump_stdout(stream, target_queue: queue.Queue[str | None]) -> None:
+    """后台读取子进程 stdout JSONL 并推入队列，支持带超时的主线程等待。"""
+    try:
+        for line in stream:
+            target_queue.put(line)
+    except Exception:
+        pass
+    finally:
+        target_queue.put(None)
+
+
+def _stop_worker_locked() -> None:
+    global _proc, _proc_asset_root, _stdout_queue
+    proc = _proc
+    _proc = None
+    _proc_asset_root = None
+    _stdout_queue = None
+    if proc is None:
+        return
+    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+        if pipe is not None:
             try:
-                _proc.kill()
+                pipe.close()
             except Exception:
                 pass
-        _proc = None
-        _proc_asset_root = None
+    try:
+        proc.terminate()
+        proc.wait(timeout=2)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _stop_worker() -> None:
+    with _lock:
+        _stop_worker_locked()
 
 
 atexit.register(_stop_worker)
 
 
-def _ensure_worker() -> subprocess.Popen[str]:
-    global _proc, _proc_asset_root
+def _ensure_worker_locked() -> tuple[subprocess.Popen[str], queue.Queue[str | None]]:
+    global _proc, _proc_asset_root, _stdout_queue
     current_root = os.environ.get("CHARGELINK_ASSET_ROOT", "")
-    if _proc is not None and _proc.poll() is None and _proc_asset_root == current_root:
-        return _proc
+    if (
+        _proc is not None
+        and _proc.poll() is None
+        and _proc_asset_root == current_root
+        and _stdout_queue is not None
+    ):
+        return _proc, _stdout_queue
 
-    _stop_worker()
-    _proc = subprocess.Popen(
+    _stop_worker_locked()
+    proc = subprocess.Popen(
         ["node", str(_WORKER_SCRIPT)],
         cwd=str(PROJECT_ROOT),
         stdin=subprocess.PIPE,
@@ -61,8 +112,25 @@ def _ensure_worker() -> subprocess.Popen[str]:
         encoding="utf-8",
         bufsize=1,
     )
+    out_q: queue.Queue[str | None] = queue.Queue()
+    if proc.stdout is not None:
+        threading.Thread(
+            target=_pump_stdout,
+            args=(proc.stdout, out_q),
+            name="site-eval-stdout",
+            daemon=True,
+        ).start()
+    if proc.stderr is not None:
+        threading.Thread(
+            target=_drain_stderr,
+            args=(proc.stderr,),
+            name="site-eval-stderr",
+            daemon=True,
+        ).start()
+    _proc = proc
     _proc_asset_root = current_root
-    return _proc
+    _stdout_queue = out_q
+    return proc, out_q
 
 
 def _call_worker(payload_obj: dict[str, Any]) -> dict[str, Any]:
@@ -70,29 +138,37 @@ def _call_worker(payload_obj: dict[str, Any]) -> dict[str, Any]:
     with _lock:
         _req_seq += 1
         req_id = _req_seq
-        payload = json.dumps({"id": req_id, **payload_obj}, ensure_ascii=False)
+        try:
+            payload = json.dumps({"id": req_id, **payload_obj}, ensure_ascii=False, allow_nan=False)
+        except ValueError as exc:
+            raise SiteEvaluationError(f"选点评估请求参数包含非法数值：{exc}") from exc
 
         for attempt in range(2):
-            proc = _ensure_worker()
-            assert proc.stdin is not None and proc.stdout is not None
             try:
+                proc, out_q = _ensure_worker_locked()
+                assert proc.stdin is not None
                 proc.stdin.write(payload + "\n")
                 proc.stdin.flush()
-                line = proc.stdout.readline()
+                line = out_q.get(timeout=_WORKER_TIMEOUT_SECONDS)
                 if not line:
                     raise RuntimeError("选址评估工作进程意外退出")
                 resp = json.loads(line)
+                if resp.get("id") != req_id:
+                    raise RuntimeError("选址评估响应序号失配")
+            except queue.Empty as exc:
+                _stop_worker_locked()
+                raise SiteEvaluationUnavailableError("选点评估服务响应超时，请稍后重试") from exc
             except Exception as exc:
-                _stop_worker()
+                _stop_worker_locked()
                 if attempt == 0:
                     continue
-                raise SiteEvaluationError(f"选点评估服务不可用：{exc}") from exc
+                raise SiteEvaluationUnavailableError(f"选点评估服务不可用：{exc}") from exc
 
             if not resp.get("ok"):
                 raise SiteEvaluationError(resp.get("error") or "选点实时判别失败")
             return resp["result"]
 
-    raise SiteEvaluationError("选点评估服务不可用")
+    raise SiteEvaluationUnavailableError("选点评估服务不可用")
 
 
 def evaluate_site_point(params: dict[str, Any]) -> dict[str, Any]:

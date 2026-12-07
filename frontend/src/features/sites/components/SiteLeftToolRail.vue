@@ -57,12 +57,21 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  curtainOpen: {
+    type: Boolean,
+    default: false,
+  },
+  curtainEnabled: {
+    type: Boolean,
+    default: false,
+  },
 })
 
 const emit = defineEmits([
   'select-tab',
   'toggle-left-island',
   'close-left-island',
+  'toggle-curtain',
   'change-map-mode',
   'change-contour-view-mode',
   'toggle-demand-hex',
@@ -210,6 +219,27 @@ onBeforeUnmount(() => {
 
       <span class="rail-sep" aria-hidden="true"></span>
 
+      <!-- 1b. 主地图建前/建后卷帘独立开关（选址后激活） -->
+      <div class="rail-item-wrap">
+        <button
+          type="button"
+          class="rail-btn"
+          :class="{ 'is-active': isSitesTab && props.curtainOpen }"
+          :disabled="!isSitesTab || !props.curtainEnabled"
+          :aria-pressed="isSitesTab && props.curtainOpen"
+          :title="props.curtainEnabled ? (props.curtainOpen ? '关闭主地图建前/建后卷帘' : '开启主地图建前/建后卷帘对比') : '选择站点后启用卷帘对比'"
+          aria-label="建前建后卷帘对比"
+          @click="emit('toggle-curtain')"
+        >
+          <svg class="rail-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <path d="M9 2.4v13.2M5.6 6.2 2.8 9l2.8 2.8M12.4 6.2 15.2 9l-2.8 2.8" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+        <span class="rail-tooltip" role="tooltip">
+          {{ props.curtainOpen ? '退出卷帘' : '卷帘对比' }}
+        </span>
+      </div>
+
       <!-- 2. 图层显示（新增选址专用） -->
       <div class="rail-item-wrap">
         <button
@@ -269,10 +299,18 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="rp-seg-btn"
-              :class="{ 'is-active': props.contourViewMode === 'contour' }"
-              @click="emit('change-contour-view-mode', 'contour')"
+              :class="{ 'is-active': props.contourViewMode === 'satellite' }"
+              @click="emit('change-contour-view-mode', 'satellite')"
             >
-              等值线
+              卫星图
+            </button>
+            <button
+              type="button"
+              class="rp-seg-btn"
+              :class="{ 'is-active': props.contourViewMode === 'terrain3d' }"
+              @click="emit('change-contour-view-mode', 'terrain3d')"
+            >
+              3D倾斜
             </button>
           </div>
         </div>

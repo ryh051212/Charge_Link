@@ -1,6 +1,5 @@
 <script setup>
 import { ref } from 'vue'
-import loginChargingTopdown from '../../../assets/login-charging-topdown.jpg'
 import { login } from '../api/authApi.js'
 import LoginChargingLineArt from './LoginChargingLineArt.vue'
 
@@ -66,16 +65,7 @@ async function handleSubmit() {
       </button>
 
       <div class="login-visual">
-        <img
-          v-if="props.isDarkTheme"
-          class="login-visual-image"
-          :src="loginChargingTopdown"
-          alt="俯瞰充电站，两辆电动汽车停在遮棚旁的充电车位上"
-          width="896"
-          height="1200"
-          fetchpriority="high"
-        />
-        <LoginChargingLineArt v-else class="login-visual-image" />
+        <LoginChargingLineArt :dark="props.isDarkTheme" class="login-visual-image" />
         <div class="login-visual-caption">
           <p class="login-region">许昌市魏都区</p>
           <p class="login-project-name">新能源汽车充电设施空间规划</p>
@@ -272,11 +262,11 @@ async function handleSubmit() {
 }
 
 .is-dark .login-visual {
-  background: #1a1c19;
+  background: #141715;
 }
 
 .is-dark .login-visual::after {
-  background: linear-gradient(180deg, transparent 54%, rgba(9, 12, 9, 0.63) 82%, rgba(9, 12, 9, 0.93));
+  background: linear-gradient(180deg, transparent 62%, rgba(20, 23, 21, 0.88) 86%, #141715);
 }
 
 .login-visual-caption {

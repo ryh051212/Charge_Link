@@ -145,9 +145,9 @@ def read_city3d_glyphs(font_path: str) -> Response:
 
 @router.get("/api/city3d/local-scene")
 def read_local_city3d_scene(
-    lng: float = Query(ge=-180, le=180, description="选址中心经度（WGS84）"),
-    lat: float = Query(ge=-90, le=90, description="选址中心纬度（WGS84）"),
-    radiusM: float = Query(default=1000.0, description="局部裁剪半径（米，自动约束至 400..1600）"),
+    lng: float = Query(ge=-180, le=180, allow_inf_nan=False, description="选址中心经度（WGS84）"),
+    lat: float = Query(ge=-90, le=90, allow_inf_nan=False, description="选址中心纬度（WGS84）"),
+    radiusM: float = Query(default=1000.0, gt=0, allow_inf_nan=False, description="局部裁剪半径（米，自动约束至 400..1600）"),
 ) -> dict[str, Any]:
     """按坐标与半径裁剪魏都区 1km 局部 3D 建筑、地标、路网与水系，返回轻量场景与统计。"""
     return clip_local_city3d_scene(lng=lng, lat=lat, radius_m=radiusM)

@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 
 // 项目代码根目录：scripts/lib/source-paths.mjs 向上退两级即为 ChargeLink 根目录
 export const PROJECT_ROOT = fileURLToPath(new URL('../../', import.meta.url))
+export const SITE_SELECTION_ASSET_DIR = '99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261204_v3'
 
 // 整理后的资产根目录：优先使用环境变量 CHARGELINK_ASSET_ROOT，其次使用同级 Cl资产整理；
 // 若当前运行在独立 Git worktree 中导致同级目录不存在，则安全兜底至主学习目录的 Cl资产整理。
@@ -64,15 +65,15 @@ export const ASSET_FILES = {
   serviceVoronoi_weekend_afternoon: '99_新数据待整理/魏都区路网泰森分区与10分钟范围_S07_20261124/service_voronoi_10min_weekend_afternoon.json',
   serviceVoronoi_weekend_night: '99_新数据待整理/魏都区路网泰森分区与10分钟范围_S07_20261124/service_voronoi_10min_weekend_night.json',
   // L01 固定 10 分钟纯道路耗时新增选址候选与片区耗时矩阵（8 情景白名单）
-  siteSelectionIndex: '99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261125/index.json',
-  siteSelection_weekday_early_morning: '99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261125/site_selection_10min_weekday_early_morning.json',
-  siteSelection_weekday_morning: '99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261125/site_selection_10min_weekday_morning.json',
-  siteSelection_weekday_afternoon: '99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261125/site_selection_10min_weekday_afternoon.json',
-  siteSelection_weekday_night: '99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261125/site_selection_10min_weekday_night.json',
-  siteSelection_weekend_early_morning: '99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261125/site_selection_10min_weekend_early_morning.json',
-  siteSelection_weekend_morning: '99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261125/site_selection_10min_weekend_morning.json',
-  siteSelection_weekend_afternoon: '99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261125/site_selection_10min_weekend_afternoon.json',
-  siteSelection_weekend_night: '99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261125/site_selection_10min_weekend_night.json',
+  siteSelectionIndex: `${SITE_SELECTION_ASSET_DIR}/index.json`,
+  siteSelection_weekday_early_morning: `${SITE_SELECTION_ASSET_DIR}/site_selection_10min_weekday_early_morning.json`,
+  siteSelection_weekday_morning: `${SITE_SELECTION_ASSET_DIR}/site_selection_10min_weekday_morning.json`,
+  siteSelection_weekday_afternoon: `${SITE_SELECTION_ASSET_DIR}/site_selection_10min_weekday_afternoon.json`,
+  siteSelection_weekday_night: `${SITE_SELECTION_ASSET_DIR}/site_selection_10min_weekday_night.json`,
+  siteSelection_weekend_early_morning: `${SITE_SELECTION_ASSET_DIR}/site_selection_10min_weekend_early_morning.json`,
+  siteSelection_weekend_morning: `${SITE_SELECTION_ASSET_DIR}/site_selection_10min_weekend_morning.json`,
+  siteSelection_weekend_afternoon: `${SITE_SELECTION_ASSET_DIR}/site_selection_10min_weekend_afternoon.json`,
+  siteSelection_weekend_night: `${SITE_SELECTION_ASSET_DIR}/site_selection_10min_weekend_night.json`,
   // 08 许昌市魏都区 3D 城市建模归档资产（37,071 栋实测建筑 + 14 座分层精模地标 + 路网水系用地与注记，WGS84）
   city3dBuildings: '08_魏都区3D城市建模/buildings_all.geojson',
   city3dLandmarks: '08_魏都区3D城市建模/hero_landmarks_3d.geojson',

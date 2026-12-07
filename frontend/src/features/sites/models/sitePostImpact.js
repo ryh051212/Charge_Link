@@ -1,6 +1,6 @@
 // 新增选址「建后影响评估」四维纯函数模型（零 Vue / DOM 依赖，支持小样例手算核对与单元测试）：
 // 1. 空间覆盖与公平性对比：复用 L01 10 分钟纯道路矩阵 + 模块一需求，输出覆盖率、盲区清零、平均车程与基尼系数 Gini；
-// 2. 周边老站减压与排队改善：联动模块二 S04 分时负荷 + M/M/c/K 排队估算，识别并量化最近 3–5 座老站分流回落与排队缩短；
+// 2. 既有站影响：以路网车程比较同一批网格的建前和建后服务站，复用模块二的负荷与排队估算；
 // 3. 24h 负荷叠加与配电/投资测算：结合拟建站型功率、S04 负荷形态与情景参考地价，生成 24h 曲线、配变容量与静态回本参考；
 // 4. 交通微循环与双碳环保估算：融合 S06 真实 8 情景路网 TTI（含入口缓冲段提示）、减少绕行里程与年等效 CO2 减排（标明情景估算）。
 
@@ -16,17 +16,27 @@ import {
   extractRoadFeatureScenarioView,
   ROAD_CONGESTION_STATUS,
 } from '../../service/models/serviceRoadNetwork.js'
-import { getTimePeriodHourRange } from '../../map/models/gridDemand.js'
+import { getGridChargingStartsByPeriod, getTimePeriodHourRange, TIME_PERIOD_LABELS } from '../../map/models/gridDemand.js'
 import {
   computeStationConfigMetrics,
+  estimateCandidateCapexBreakdown,
   estimateCandidateLandEconomics,
   evaluateSitePlan,
+  findNearestSubstationInfo,
   FIXED_SITE_TRAVEL_LIMIT_MIN,
+  LAND_ACQUISITION_MODES,
 } from './siteSelection.js'
 
 const DC_SIMULTANEITY_FACTOR = 0.58
 const NET_SERVICE_MARGIN_YUAN_PER_KWH = 0.38
 const ANNUAL_OPEX_RETENTION = 0.78
+const CHARGING_SESSION_ENERGY_KWH = 36
+const CHARGING_SESSION_MINUTES = 35
+const DAYS_PER_YEAR = 365
+const DAYS_PER_WEEK_BY_TYPE = { weekday: 5, weekend: 2 }
+export const PLAN_FINANCE_SCENARIOS = Object.keys(DAYS_PER_WEEK_BY_TYPE).flatMap(dayType =>
+  Object.keys(TIME_PERIOD_LABELS).map(timePeriod => ({ dayType, timePeriod, key: `${dayType}_${timePeriod}` })),
+)
 // 情景估算：华中电网排放因子 0.5703 kg/kWh、电耗 16 kWh/100km vs 燃油车 7.8L/100km * 2.30 kg/L，折算每度电净减碳约 0.55 kg CO2
 const NET_CO2_KG_PER_KWH = 0.55
 const DETOUR_CO2_KG_PER_KM = 0.145
@@ -65,6 +75,98 @@ export function computeGiniCoefficient(values = []) {
   return roundTo(clamp(weightedSum / (n * total), 0, 1), 3)
 }
 
+// 生成洛伦兹曲线采样点（x: 累计网格占比 0..1, y: 累计可达性得分占比 0..1）
+export function computeLorenzCurve(values = [], segmentCount = 10) {
+  const clean = values.filter(v => typeof v === 'number' && Number.isFinite(v) && v >= 0)
+  const n = clean.length
+  if (n === 0) return [{ x: 0, y: 0 }, { x: 1, y: 1 }]
+  const total = clean.reduce((sum, v) => sum + v, 0)
+  if (total <= 1e-9) return [{ x: 0, y: 0 }, { x: 1, y: 1 }]
+
+  const sorted = [...clean].sort((a, b) => a - b)
+  const prefix = [0]
+  for (let i = 0; i < n; i += 1) {
+    prefix.push(prefix[i] + sorted[i])
+  }
+
+  const steps = Math.max(2, Math.min(n, segmentCount))
+  const points = []
+  for (let s = 0; s <= steps; s += 1) {
+    const idx = Math.round((s / steps) * n)
+    points.push({
+      x: roundTo(idx / n, 3),
+      y: roundTo(prefix[idx] / total, 3),
+    })
+  }
+  return points
+}
+
+// 按现状车程圈层聚合建前/建后平均车程（核心 / 近圈 / 边缘 / 盲区），展示长尾困难区的改善幅度
+export function computeZoneAccessibilityComparison(gridDemandChanges = []) {
+  const buckets = [
+    { key: 'core', label: '核心区 (≤4分)', test: row => row.baselineCovered && row.beforeMinutes !== null && row.beforeMinutes <= 4 },
+    { key: 'near', label: '近圈 (4–7分)', test: row => row.baselineCovered && row.beforeMinutes !== null && row.beforeMinutes > 4 && row.beforeMinutes <= 7 },
+    { key: 'edge', label: '边缘区 (7–10分)', test: row => row.baselineCovered && row.beforeMinutes !== null && row.beforeMinutes > 7 },
+    { key: 'blind', label: '现状盲区 (>10分)', test: row => !row.baselineCovered },
+  ]
+
+  return buckets.map(bucket => {
+    const rows = gridDemandChanges.filter(bucket.test)
+    const validRows = rows.filter(r => typeof r.beforeMinutes === 'number' && typeof r.afterMinutes === 'number')
+    const count = rows.length
+    if (validRows.length === 0) {
+      return { key: bucket.key, label: bucket.label, gridCount: count, beforeAvgMin: null, afterAvgMin: null, dropMin: 0 }
+    }
+    const beforeAvgMin = roundTo(validRows.reduce((s, r) => s + r.beforeMinutes, 0) / validRows.length, 2)
+    const afterAvgMin = roundTo(validRows.reduce((s, r) => s + r.afterMinutes, 0) / validRows.length, 2)
+    return {
+      key: bucket.key,
+      label: bucket.label,
+      gridCount: count,
+      beforeAvgMin,
+      afterAvgMin,
+      dropMin: roundTo(Math.max(0, beforeAvgMin - afterAvgMin), 2),
+    }
+  })
+}
+
+// 逐站累加计算边际覆盖递增序列（K = 0..selectedCandidateIds.length）
+export function computeMarginalCoverageSeries({
+  zoneGridIds = [],
+  gridBaselines = {},
+  candidateTravelMinutes = {},
+  demandByGridId = {},
+  selectedCandidateIds = [],
+  travelLimitMinutes = FIXED_SITE_TRAVEL_LIMIT_MIN,
+}) {
+  const uniqueIds = [...new Set(selectedCandidateIds.filter(Boolean))]
+  const series = []
+  let prevPct = null
+
+  for (let k = 0; k <= uniqueIds.length; k += 1) {
+    const subset = uniqueIds.slice(0, k)
+    const evalResult = evaluateSitePlan({
+      zoneGridIds,
+      gridBaselines,
+      candidateTravelMinutes,
+      demandByGridId,
+      selectedCandidateIds: subset,
+      travelLimitMinutes,
+    })
+    const coveragePct = k === 0 ? evalResult.baselineCoveragePct : evalResult.planCoveragePct
+    const marginalGainPct = prevPct === null ? 0 : roundTo(Math.max(0, coveragePct - prevPct), 1)
+    prevPct = coveragePct
+    series.push({
+      step: k,
+      candidateId: k === 0 ? null : uniqueIds[k - 1],
+      coveragePct,
+      marginalGainPct,
+      uncoveredCount: evalResult.uncoveredGridCount,
+    })
+  }
+  return series
+}
+
 function resolvePeriodPeakHour(dayType, timePeriod) {
   const series = buildServiceHourlySeries(dayType)
   const range = getTimePeriodHourRange(timePeriod)
@@ -82,6 +184,22 @@ function resolvePeriodPeakHour(dayType, timePeriod) {
     hour: bestHour,
     baseLoadPct: bestLoad >= 0 ? bestLoad : (series.hours?.[range.defaultHour]?.loadPct ?? 65),
   }
+}
+
+// 路程相同时保留先按编号排序的方案站，让网格归属不随站点选择顺序变化。
+function findFastestPlanStation(stations, gridId, travelLimitMinutes) {
+  let fastest = null
+  for (const station of stations) {
+    const minutes = station.minutesByGrid[gridId]
+    if (!Number.isFinite(minutes) || minutes < 0 || minutes > travelLimitMinutes) continue
+    if (!fastest || minutes < fastest.minutes) fastest = { station, minutes }
+  }
+  return fastest
+}
+
+function estimateDiversionShare(beforeMinutes, afterMinutes) {
+  if (!Number.isFinite(beforeMinutes) || beforeMinutes <= afterMinutes) return 0
+  return Math.min(0.34, 0.42 * (beforeMinutes - afterMinutes) / beforeMinutes)
 }
 
 // 维度 1：空间覆盖与公平性对比（L01 10 分钟纯道路矩阵 + 模块一需求，支持单站或任意多站组合方案）
@@ -211,6 +329,20 @@ export function computeSpatialCoverageAndEquity({
   const afterGini = computeGiniCoefficient(afterAccessScores)
   const giniDelta = roundTo(afterGini - beforeGini, 3)
 
+  const lorenzCurve = {
+    before: computeLorenzCurve(beforeAccessScores),
+    after: computeLorenzCurve(afterAccessScores),
+  }
+  const zoneAccessibilityBars = computeZoneAccessibilityComparison(gridDemandChanges)
+  const marginalCoverageSeries = computeMarginalCoverageSeries({
+    zoneGridIds,
+    gridBaselines,
+    candidateTravelMinutes,
+    demandByGridId,
+    selectedCandidateIds,
+    travelLimitMinutes,
+  })
+
   const baselineBlindCount = afterEval.newlyCoveredGridCount + afterEval.uncoveredGridCount
   const afterBlindCount = afterEval.uncoveredGridCount
 
@@ -229,6 +361,9 @@ export function computeSpatialCoverageAndEquity({
     beforeGini,
     afterGini,
     giniDelta,
+    lorenzCurve,
+    zoneAccessibilityBars,
+    marginalCoverageSeries,
     equityImproved: giniDelta < -0.001 || highDemandZeroImproved > 0,
     highDemandZeroBefore,
     highDemandZeroImproved,
@@ -282,144 +417,170 @@ export function classifyReliefImpactTier({ loadDropPct = 0, queueDropMin = 0 } =
   }
 }
 
-// 维度 2：周边老站减压与排队改善（联动模块二 S04 + M/M/c/K 排队模型）
-function computeNearbyStationRelief({
-  candidate,
-  stationConfig,
+// 按同一批网格比较全部新站，把每格潜在车主计入至多一条分流关系。
+export function computePlanStationRelief({
+  candidates = [],
+  stationConfig = null,
+  zoneGridIds = [],
+  gridBaselines = {},
+  candidateTravelMinutes = {},
+  demandSnapshot = null,
   stations = [],
   dayType = 'weekday',
   timePeriod = 'morning',
-  maxRelievedStations = 5,
-}) {
-  const coords = candidate?.coordinates
-  if (!Array.isArray(coords) || coords.length < 2 || !Array.isArray(stations) || stations.length === 0) {
-    return {
-      evalHour: getTimePeriodHourRange(timePeriod).defaultHour,
-      evalClock: `${String(getTimePeriodHourRange(timePeriod).defaultHour).padStart(2, '0')}:00`,
-      relievedStations: [],
-      avgLoadDropPct: 0,
-      maxQueueDropMin: 0,
-      overloadedRelievedCount: 0,
-    }
-  }
-
+  travelLimitMinutes = FIXED_SITE_TRAVEL_LIMIT_MIN,
+} = {}) {
   const { hour: evalHour, baseLoadPct } = resolvePeriodPeakHour(dayType, timePeriod)
   const evalClock = `${String(evalHour).padStart(2, '0')}:00`
-  const newCapacity = Math.max(2, stationConfig.gunCount * Math.sqrt(stationConfig.gunPowerKw / 120))
+  const report = {
+    status: 'unavailable',
+    evalHour,
+    evalClock,
+    relievedStations: [],
+    shiftedOwners: 0,
+    avgLoadDropPct: 0,
+    maxQueueDropMin: 0,
+    overloadedRelievedCount: 0,
+  }
+  if (candidates.length === 0) return { ...report, status: 'baseline' }
+  if (candidates.some(candidate => !candidateTravelMinutes[candidate.id])) return report
 
-  const nearbyCandidates = []
-  for (const st of stations) {
-    if (!st || st.insideBoundary === false || st.statusKey === 'unavailable') continue
-    const stCoords = Array.isArray(st.coordinates)
-      ? st.coordinates
-      : (typeof st.lng === 'number' && typeof st.lat === 'number' ? [st.lng, st.lat] : null)
-    if (!stCoords) continue
+  const details = demandSnapshot?.detailsByGridId
+  if (!(details instanceof Map)) return report
 
-    const dcGuns = typeof st.dcGuns === 'number' && Number.isFinite(st.dcGuns) ? st.dcGuns : 0
-    const acGuns = typeof st.acGuns === 'number' && Number.isFinite(st.acGuns) ? st.acGuns : 0
-    const totalGuns = dcGuns + acGuns
-    if (totalGuns <= 0) continue
-
-    const distM = Math.round(approxMetersBetween(coords, stCoords))
-    if (!Number.isFinite(distM) || distM > 4500) continue
-
-    const mask = parseOpeningHoursMask({
-      openingHours: st.openingHours,
-      dailyOpenHours: st.dailyOpenHours ?? null,
-      publicAccess: st.publicAccess,
-    })
-    const isOpen = mask.known ? mask.hours[evalHour] !== false : true
-    if (!isOpen) continue
-
-    nearbyCandidates.push({
-      st,
-      coords: stCoords,
-      distM,
-      dcGuns,
-      acGuns,
-      totalGuns,
-    })
+  const existingStations = new Map()
+  for (const station of stations) {
+    if (!station?.id || station.insideBoundary === false || station.publicAccess === false || station.statusKey === 'unavailable') continue
+    const { dcGuns, acGuns } = station
+    const coordinates = station.coordinates || [station.lng, station.lat]
+    if ((dcGuns ?? 0) + (acGuns ?? 0) <= 0 || !Array.isArray(coordinates) || !Number.isFinite(coordinates[0]) || !Number.isFinite(coordinates[1])) continue
+    const mask = parseOpeningHoursMask(station)
+    if (mask.known && !mask.hours[evalHour]) continue
+    existingStations.set(String(station.id), { station, coordinates, baselineOwners: 0, destinations: [] })
   }
 
-  nearbyCandidates.sort((a, b) => a.distM - b.distM)
-  const picked = nearbyCandidates.slice(0, maxRelievedStations)
-
-  const relievedStations = picked.map(item => {
-    const { st, coords: stCoords, distM, dcGuns, acGuns, totalGuns } = item
-    const beforeLoadPct = estimateStationLoadPct(baseLoadPct, st.availabilityRate ?? null) ?? baseLoadPct
-
-    const beforeQueue = estimateStationQueueMetrics({
-      isOpen: true,
-      statusKey: st.statusKey || 'available',
-      currentLoadPct: beforeLoadPct,
-      dcGuns,
-      acGuns,
-      effectiveGuns: st.effectiveGuns ?? null,
-    })
-
-    // 距离衰减 + 装机规模分流模型（透明情景估算）
-    const existingCap = Math.max(1, dcGuns + acGuns * 0.35)
-    const distWeight = 1 / (1 + (distM / 1100) ** 2)
-    const capacityShare = newCapacity / (newCapacity + existingCap)
-    const offloadRatio = clamp(0.42 * distWeight * capacityShare, 0.04, 0.34)
-
-    const afterLoadPct = roundTo(clamp(beforeLoadPct * (1 - offloadRatio), 5, 100), 1)
-    const loadDropPct = roundTo(Math.max(0, beforeLoadPct - afterLoadPct), 1)
-
-    const afterQueue = estimateStationQueueMetrics({
-      isOpen: true,
-      statusKey: st.statusKey || 'available',
-      currentLoadPct: afterLoadPct,
-      dcGuns,
-      acGuns,
-      effectiveGuns: st.effectiveGuns ?? null,
-    })
-
-    const beforeQueueMin = beforeQueue.estimatedMinutes ?? 0
-    const afterQueueMin = afterQueue.estimatedMinutes ?? 0
-    const queueDropMin = Math.max(0, beforeQueueMin - afterQueueMin)
-    const impactMeta = classifyReliefImpactTier({ loadDropPct, queueDropMin })
-
+  const period = getTimePeriodHourRange(timePeriod)
+  const periodMinutes = (period.endHour - period.startHour + 1) * 60
+  const newStations = candidates.map(candidate => {
+    const config = computeStationConfigMetrics(candidate.stationConfig || stationConfig || {})
     return {
-      id: st.id,
-      name: st.name,
-      shortName: st.name && st.name.length > 14 ? `${st.name.slice(0, 14)}…` : (st.name || '既有充电站'),
-      coordinates: stCoords,
-      distanceM: distM,
-      distanceText: distM >= 1000 ? `${(distM / 1000).toFixed(2)} km` : `${distM} m`,
-      totalGuns,
-      dcGuns,
-      acGuns,
-      beforeLoadPct: roundTo(beforeLoadPct, 1),
+      candidate,
+      minutesByGrid: candidateTravelMinutes[candidate.id],
+      // 情景容量上限假设每名分流车主使用一次快充，平均占用充电枪 35 分钟。
+      ownerCapacity: config.gunCount * periodMinutes / CHARGING_SESSION_MINUTES,
+      requestedOwners: 0,
+    }
+  }).sort((a, b) => a.candidate.id.localeCompare(b.candidate.id))
+
+  const transfers = []
+  let comparableGrids = 0
+  for (const gridId of new Set(zoneGridIds)) {
+    const baseline = gridBaselines[gridId]
+    const ownerScale = details.get(gridId)?.estimatedOwnerScale
+    const existing = existingStations.get(String(baseline?.baselineStationId))
+    const beforeMinutes = baseline?.baselineMinutes
+    // 原有盲区的新增服务单独计入覆盖收益，无既有站可供分流。
+    if (!existing || baseline.baselineCovered === false || !Number.isFinite(beforeMinutes)
+      || beforeMinutes < 0 || beforeMinutes > travelLimitMinutes || !Number.isFinite(ownerScale) || ownerScale < 0) continue
+
+    comparableGrids += 1
+    existing.baselineOwners += ownerScale
+    if (ownerScale === 0 || beforeMinutes === 0) continue
+
+    const fastest = findFastestPlanStation(newStations, gridId, travelLimitMinutes)
+    if (!fastest) continue
+
+    // 用节约车程的比例估算愿意换站的车主，给出保守上限，不设最低分流量。
+    const requestedOwners = ownerScale * estimateDiversionShare(beforeMinutes, fastest.minutes)
+    if (requestedOwners <= 0) continue
+    const destination = fastest.station
+    transfers.push({ existing, destination, requestedOwners })
+    destination.requestedOwners += requestedOwners
+  }
+  if (comparableGrids === 0) return report
+
+  for (const { existing, destination, requestedOwners } of transfers) {
+    const { candidate, ownerCapacity } = destination
+    const shiftedOwners = requestedOwners * Math.min(1, ownerCapacity / destination.requestedOwners)
+    let target = existing.destinations.find(item => item.id === candidate.id)
+    if (!target) {
+      target = { id: candidate.id, code: candidate.code || candidate.id, coordinates: candidate.coordinates, shiftedOwners: 0 }
+      existing.destinations.push(target)
+    }
+    target.shiftedOwners += shiftedOwners
+  }
+
+  const relievedStations = []
+  for (const { station, coordinates, baselineOwners, destinations } of existingStations.values()) {
+    if (destinations.length === 0) continue
+    const shiftedOwners = destinations.reduce((sum, target) => sum + target.shiftedOwners, 0)
+    const offloadRatio = shiftedOwners / baselineOwners
+    const beforeLoadPct = estimateStationLoadPct(baseLoadPct, station.availabilityRate)
+    const afterLoadPct = roundTo(beforeLoadPct * (1 - offloadRatio), 1)
+    const loadDropPct = roundTo(beforeLoadPct - afterLoadPct, 1)
+    const queueInputs = {
+      isOpen: true,
+      statusKey: station.statusKey,
+      dcGuns: station.dcGuns,
+      acGuns: station.acGuns,
+      effectiveGuns: station.effectiveGuns,
+    }
+    const beforeQueue = estimateStationQueueMetrics({ ...queueInputs, currentLoadPct: beforeLoadPct })
+    const afterQueue = estimateStationQueueMetrics({ ...queueInputs, currentLoadPct: afterLoadPct })
+    const beforeQueueMin = beforeQueue.estimatedMinutes
+    const afterQueueMin = afterQueue.estimatedMinutes
+    const queueDropMin = beforeQueueMin !== null && afterQueueMin !== null ? beforeQueueMin - afterQueueMin : null
+    const impact = classifyReliefImpactTier({ loadDropPct, queueDropMin })
+    relievedStations.push({
+      id: station.id,
+      name: station.name || station.id,
+      coordinates,
+      destinations,
+      totalGuns: (station.dcGuns ?? 0) + (station.acGuns ?? 0),
+      shiftedOwners,
+      offloadPct: roundTo(offloadRatio * 100, 1),
+      beforeLoadPct,
       afterLoadPct,
       loadDropPct,
-      offloadPct: Math.round(offloadRatio * 100),
       beforeQueueMin,
       afterQueueMin,
       queueDropMin,
       beforeQueueLabel: beforeQueue.displayValue,
       afterQueueLabel: afterQueue.displayValue,
       wasOverloaded: beforeLoadPct >= 80,
-      impactTier: impactMeta.key,
-      impactLabel: impactMeta.label,
-      impactColor: impactMeta.strokeColor,
-      impactStyle: impactMeta,
-    }
-  })
-
-  const avgLoadDropPct = relievedStations.length > 0
-    ? roundTo(relievedStations.reduce((s, r) => s + r.loadDropPct, 0) / relievedStations.length, 1)
-    : 0
-  const maxQueueDropMin = relievedStations.reduce((m, r) => Math.max(m, r.queueDropMin), 0)
-  const overloadedRelievedCount = relievedStations.filter(r => r.wasOverloaded && r.afterLoadPct < 80).length
+      impactTier: impact.key,
+      impactLabel: impact.label,
+      impactColor: impact.strokeColor,
+      impactStyle: impact,
+    })
+  }
+  relievedStations.sort((a, b) => b.shiftedOwners - a.shiftedOwners || a.id.localeCompare(b.id))
 
   return {
-    evalHour,
-    evalClock,
+    ...report,
+    status: 'ready',
     relievedStations,
-    avgLoadDropPct,
-    maxQueueDropMin,
-    overloadedRelievedCount,
+    shiftedOwners: relievedStations.reduce((sum, row) => sum + row.shiftedOwners, 0),
+    avgLoadDropPct: relievedStations.length > 0
+      ? roundTo(relievedStations.reduce((sum, row) => sum + row.loadDropPct, 0) / relievedStations.length, 1)
+      : 0,
+    maxQueueDropMin: relievedStations.reduce((max, row) => Math.max(max, row.queueDropMin ?? 0), 0),
+    overloadedRelievedCount: relievedStations.filter(row => row.wasOverloaded && row.afterLoadPct < 80).length,
+  }
+}
+
+function computeInvestmentCosts(candidate, stationConfig, gridDetail) {
+  const { estimatedLandPricePerM2 } = estimateCandidateLandEconomics(candidate, gridDetail)
+  const equipmentCostWan = stationConfig.equipmentCostWan
+  const landCostWan = roundTo(
+    (stationConfig.requiredAreaM2 * estimatedLandPricePerM2 * LAND_COOP_AMORTIZATION_FACTOR) / 10000,
+    1,
+  )
+  return {
+    estimatedLandPricePerM2,
+    equipmentCostWan,
+    landCostWan,
+    totalInvestWan: roundTo(equipmentCostWan + landCostWan, 1),
   }
 }
 
@@ -468,18 +629,13 @@ function computeLoadAndInvestment({
     ? roundTo(clamp((peakPoint.powerKw / (stationConfig.transformerKva * 0.9)) * 100, 0, 120), 1)
     : 0
 
-  const econ = estimateCandidateLandEconomics(candidate, gridDetail)
-  const equipmentCostWan = stationConfig.equipmentCostWan
-  const landCostWan = roundTo(
-    (stationConfig.requiredAreaM2 * econ.estimatedLandPricePerM2 * LAND_COOP_AMORTIZATION_FACTOR) / 10000,
-    1,
-  )
-  const totalInvestWan = roundTo(equipmentCostWan + landCostWan, 1)
+  const costs = computeInvestmentCosts(candidate, stationConfig, gridDetail)
+  const { equipmentCostWan, totalInvestWan } = costs
   const equipmentSharePct = totalInvestWan > 0 ? Math.round((equipmentCostWan / totalInvestWan) * 100) : 65
   const landSharePct = Math.max(0, 100 - equipmentSharePct)
 
   const annualNetRevenueWan = roundTo(
-    (dailyEnergyKwh * 365 * NET_SERVICE_MARGIN_YUAN_PER_KWH * ANNUAL_OPEX_RETENTION) / 10000,
+    (dailyEnergyKwh * DAYS_PER_YEAR * NET_SERVICE_MARGIN_YUAN_PER_KWH * ANNUAL_OPEX_RETENTION) / 10000,
     1,
   )
   const paybackYears = annualNetRevenueWan > 0.1
@@ -495,14 +651,149 @@ function computeLoadAndInvestment({
     peakTransformerLoadPct,
     dailyEnergyKwh,
     avgUtilizationPct,
-    estimatedLandPricePerM2: econ.estimatedLandPricePerM2,
-    equipmentCostWan,
-    landCostWan,
-    totalInvestWan,
+    ...costs,
     equipmentSharePct,
     landSharePct,
     annualNetRevenueWan,
     paybackYears,
+  }
+}
+
+export function computePlanInvestment({
+  candidates = [],
+  stationConfig,
+  demandSnapshot,
+  dayType = 'weekday',
+  zoneGridIds = [],
+  financeScenarios = null,
+  financeStatus = 'unavailable',
+} = {}) {
+  if (candidates.length === 0 || candidates.some(candidate => candidate.feasible === false)) return null
+
+  if (candidates.length === 1) {
+    const [candidate] = candidates
+    const loadEcon = computeLoadAndInvestment({
+      candidate,
+      stationConfig: computeStationConfigMetrics(candidate.stationConfig || stationConfig || {}),
+      demandSnapshot,
+      dayType,
+    })
+    return { ...loadEcon, sites: [{ id: candidate.id, code: candidate.code, name: candidate.name, ...loadEcon }] }
+  }
+
+  const gridDetails = demandSnapshot?.detailsByGridId instanceof Map ? demandSnapshot.detailsByGridId : null
+  const configById = new Map()
+  const sites = candidates.map(candidate => {
+    const config = computeStationConfigMetrics(candidate.stationConfig || stationConfig || {})
+    configById.set(candidate.id, config)
+    const costs = computeInvestmentCosts(candidate, config, gridDetails?.get(candidate.gridId))
+    return { id: candidate.id, code: candidate.code, name: candidate.name, ...costs }
+  })
+
+  const equipmentCostWan = roundTo(sites.reduce((sum, site) => sum + site.equipmentCostWan, 0), 1)
+  const landCostWan = roundTo(sites.reduce((sum, site) => sum + site.landCostWan, 0), 1)
+  const costs = {
+    sites,
+    equipmentCostWan,
+    landCostWan,
+    totalInvestWan: roundTo(equipmentCostWan + landCostWan, 1),
+    financeStatus,
+  }
+  if (!financeScenarios) return costs
+
+  const planDemand = allocatePlanChargingStarts(configById, new Set(zoneGridIds), gridDetails, financeScenarios)
+  if (!planDemand) return { ...costs, financeStatus: 'unavailable' }
+
+  const dayTotals = { weekday: { infillStarts: 0, divertedStarts: 0 }, weekend: { infillStarts: 0, divertedStarts: 0 } }
+  const sitesWithReturns = sites.map(site => {
+    const byDay = planDemand.get(site.id)
+    for (const [day, totals] of Object.entries(dayTotals)) {
+      totals.infillStarts += byDay[day].infillStarts
+      totals.divertedStarts += byDay[day].divertedStarts
+    }
+    return { ...site, ...summarizeChargingReturns(byDay, dayType, site.totalInvestWan) }
+  })
+
+  return {
+    ...costs,
+    ...summarizeChargingReturns(dayTotals, dayType, costs.totalInvestWan),
+    sites: sitesWithReturns,
+    financeStatus: 'ready',
+  }
+}
+
+function allocatePlanChargingStarts(configById, gridIds, gridDetails, scenarios) {
+  if (!(gridDetails instanceof Map) || gridIds.size === 0) return null
+  const stationIds = [...configById.keys()].sort((a, b) => a.localeCompare(b))
+  const totalsByStation = new Map(stationIds.map(id => [
+    id, { weekday: { infillStarts: 0, divertedStarts: 0 }, weekend: { infillStarts: 0, divertedStarts: 0 } },
+  ]))
+  const periodDemandByDay = {}
+  for (const day of Object.keys(DAYS_PER_WEEK_BY_TYPE)) {
+    const demand = new Map()
+    for (const gridId of gridIds) {
+      const starts = getGridChargingStartsByPeriod(gridDetails.get(gridId), day)
+      if (!starts) return null
+      demand.set(gridId, starts)
+    }
+    periodDemandByDay[day] = demand
+  }
+
+  for (const { dayType, timePeriod, key } of PLAN_FINANCE_SCENARIOS) {
+    const data = scenarios[key]
+    if (!data?.gridBaselines || stationIds.some(id => !data.candidateTravelMinutes?.[id])) return null
+    const range = getTimePeriodHourRange(timePeriod)
+    const periodHours = range.endHour - range.startHour + 1
+    const stations = stationIds.map(id => ({
+      id, minutesByGrid: data.candidateTravelMinutes[id], infillStarts: 0, divertedStarts: 0,
+    }))
+
+    for (const [gridId, demand] of periodDemandByDay[dayType]) {
+      const starts = demand[timePeriod]
+      if (starts <= 0) continue
+      const baseline = data.gridBaselines[gridId]
+      if (typeof baseline?.baselineCovered !== 'boolean') return null
+      const fastest = findFastestPlanStation(stations, gridId, FIXED_SITE_TRAVEL_LIMIT_MIN)
+      if (!fastest) continue
+
+      // 同一时段的同一格只走一个分支，并且只分给最快的一座拟建站。
+      if (baseline.baselineCovered === false) {
+        fastest.station.infillStarts += starts
+      } else if (baseline.baselineStationId) {
+        fastest.station.divertedStarts += starts * estimateDiversionShare(baseline.baselineMinutes, fastest.minutes)
+      }
+    }
+
+    for (const station of stations) {
+      const requestedStarts = station.infillStarts + station.divertedStarts
+      if (requestedStarts === 0) continue
+      const config = configById.get(station.id)
+      const gunCapacity = config.gunCount * periodHours * 60 / CHARGING_SESSION_MINUTES
+      const energyCapacity = config.totalPowerKw * DC_SIMULTANEITY_FACTOR * periodHours / CHARGING_SESSION_ENERGY_KWH
+      const acceptance = Math.min(1, gunCapacity / requestedStarts, energyCapacity / requestedStarts)
+      const totals = totalsByStation.get(station.id)[dayType]
+      totals.infillStarts += station.infillStarts * acceptance
+      totals.divertedStarts += station.divertedStarts * acceptance
+    }
+  }
+  return totalsByStation
+}
+
+function summarizeChargingReturns(byDay, dayType, totalInvestWan) {
+  const days = {}
+  let weeklyNetRevenueYuan = 0
+  for (const [day, dayCount] of Object.entries(DAYS_PER_WEEK_BY_TYPE)) {
+    const { infillStarts, divertedStarts } = byDay[day]
+    const dailyEnergyKwh = (infillStarts + divertedStarts) * CHARGING_SESSION_ENERGY_KWH
+    const dailyNetRevenueYuan = dailyEnergyKwh * NET_SERVICE_MARGIN_YUAN_PER_KWH * ANNUAL_OPEX_RETENTION
+    days[day] = { infillStarts, divertedStarts, dailyEnergyKwh, dailyNetRevenueYuan }
+    weeklyNetRevenueYuan += dailyNetRevenueYuan * dayCount
+  }
+  const annualNetRevenueWan = weeklyNetRevenueYuan / 7 * DAYS_PER_YEAR / 10000
+  return {
+    ...days[dayType === 'weekend' ? 'weekend' : 'weekday'],
+    annualNetRevenueWan,
+    paybackYears: annualNetRevenueWan > 0 ? totalInvestWan / annualNetRevenueWan : null,
   }
 }
 
@@ -590,7 +881,7 @@ function computeTrafficAndCarbon({
   }
 
   // 估算减少车主绕行里程：基于新站日服务车次（日充电量 / 单车均充 36 kWh）与平均缩短车程折算往返公里
-  const dailyVehiclesServed = Math.max(12, Math.round(loadEcon.dailyEnergyKwh / 36))
+  const dailyVehiclesServed = Math.max(12, Math.round(loadEcon.dailyEnergyKwh / CHARGING_SESSION_ENERGY_KWH))
   const effectiveSavedMinPerTrip = Math.max(
     0.6,
     spatial.avgMinutesDrop * 3.5 + (spatial.newlyCoveredGridCount > 0 ? 1.8 : 0.4),
@@ -687,7 +978,6 @@ export function computeLocalHexImpact({
   spatialImpact = null,
   stations = [],
   stationConfig = null,
-  relief = null,
   radiusKm = 2.0,
 } = {}) {
   const activeSites = (Array.isArray(planCandidates) ? planCandidates : [])
@@ -782,7 +1072,6 @@ export function computeLocalHexImpact({
   const hasAddedPlan = activeSites.length > 0
   const localGrids = []
   let localDemandSum = 0
-  let localDemandReducedSum = 0
   let beforeTimeWeighted = 0
   let afterTimeWeighted = 0
   let timeWeightTotal = 0
@@ -884,9 +1173,6 @@ export function computeLocalHexImpact({
 
     const w = effectiveDemand > 0 ? effectiveDemand : 1
     localDemandSum += effectiveDemand
-    if (hasAddedPlan && effectiveDemand > 0 && reliefPct > 0) {
-      localDemandReducedSum += effectiveDemand * (reliefPct / 100)
-    }
     if (beforeMin !== null) {
       beforeTimeWeighted += beforeMin * w
       afterTimeWeighted += (afterMin ?? beforeMin) * w
@@ -999,11 +1285,6 @@ export function computeLocalHexImpact({
     ? roundTo(Math.max(0, beforeAvgMin - afterAvgMin), 2)
     : 0
 
-  const relievedStations = Array.isArray(relief?.relievedStations) ? relief.relievedStations : []
-  const maxStationLoadDropPct = relievedStations.length > 0
-    ? roundTo(Math.max(...relievedStations.map(s => s.loadDropPct || 0)), 1)
-    : 0
-  const maxQueueDropMin = relief?.maxQueueDropMin ?? 0
   const primaryDirections = reliefDirections.filter(d => d.isPrimary)
 
   // 按单支 120kW 等效快充枪日均周转 18 车次估算影响圈可服务车辆数
@@ -1011,23 +1292,6 @@ export function computeLocalHexImpact({
   const servedVehiclesBefore = Math.round(ringBeforeGuns * DAILY_VEHICLES_PER_EQUIV_GUN)
   const servedVehiclesAdded = Math.round(totalAddedEquivGuns * DAILY_VEHICLES_PER_EQUIV_GUN)
   const servedVehiclesAfter = servedVehiclesBefore + servedVehiclesAdded
-
-  const localDemandBefore = roundTo(localDemandSum, 1)
-  const localDemandReduced = roundTo(Math.min(localDemandSum, localDemandReducedSum), 1)
-  const localDemandAfter = roundTo(Math.max(0, localDemandBefore - localDemandReduced), 1)
-  const localDemandReliefPct = localDemandBefore > 0.1
-    ? roundTo((localDemandReduced / localDemandBefore) * 100, 1)
-    : 0
-
-  const relievedStationsTop = relievedStations.slice(0, 2).map(s => ({
-    id: s.id,
-    name: s.name || s.id,
-    coordinates: Array.isArray(s.coordinates) ? s.coordinates : null,
-    beforeLoadPct: s.beforeLoadPct ?? 0,
-    afterLoadPct: s.afterLoadPct ?? 0,
-    loadDropPct: s.loadDropPct ?? 0,
-    queueDropMin: s.queueDropMin ?? 0,
-  }))
 
   return {
     anchorGridId: anchorGrid.gridId,
@@ -1046,10 +1310,6 @@ export function computeLocalHexImpact({
       anchorBeforePressure: anchorGrid.beforePressureScore,
       anchorAfterPressure: anchorGrid.afterPressureScore,
       anchorReliefPct: anchorGrid.reliefPct,
-      localDemandBefore,
-      localDemandAfter,
-      localDemandReduced,
-      localDemandReliefPct,
       localBeforeGuns: ringBeforeRounded,
       localAfterGuns: ringAfterRounded,
       localAddedGuns: roundTo(totalAddedEquivGuns, 1),
@@ -1065,10 +1325,6 @@ export function computeLocalHexImpact({
       primaryDirectionText: primaryDirections.length > 0
         ? primaryDirections.slice(0, 2).map(d => d.label).join(' · ')
         : '以本六边形为主',
-      maxStationLoadDropPct,
-      maxQueueDropMin,
-      relievedStationCount: relievedStations.length,
-      relievedStationsTop,
     },
   }
 }
@@ -1102,13 +1358,17 @@ export function buildSitePostConstructionImpact({
     travelLimitMinutes,
   })
 
-  const relief = computeNearbyStationRelief({
-    candidate,
+  const relief = computePlanStationRelief({
+    candidates: [candidate],
     stationConfig: effectiveConfig,
+    zoneGridIds,
+    gridBaselines,
+    candidateTravelMinutes,
+    demandSnapshot,
     stations,
     dayType,
     timePeriod,
-    maxRelievedStations: 5,
+    travelLimitMinutes,
   })
 
   const loadEcon = computeLoadAndInvestment({
@@ -1135,5 +1395,362 @@ export function buildSitePostConstructionImpact({
     relief,
     loadEcon,
     trafficCarbon,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 建后五维决策评估扩展（统一 EVCIPA 25.9 kWh 体验口径、老站复活/蚕食定性、
+// 21 座变电站 10kV 外线造价与 3 种用地商业模式的 10 年折现 NPV 测算）
+// 注：严格保留上方既有函数与单测契约，供主地图卷帘与底部精简 3 Tab 消费。
+// ---------------------------------------------------------------------------
+
+export { LAND_ACQUISITION_MODES, findNearestSubstationInfo }
+
+const EVCIPA_SESSION_KWH = 25.9
+const DISCOUNT_RATE_WACC = 0.06
+const DEMAND_GROWTH_RATE = 0.06
+
+export function classifyNeighborStationOutcome({
+  beforeLoadPct = 0,
+  afterLoadPct = 0,
+  offloadPct = 0,
+  queueDropMin = 0,
+} = {}) {
+  const loadDropPct = Math.max(0, beforeLoadPct - afterLoadPct)
+  if (beforeLoadPct >= 80 && afterLoadPct < 80) {
+    return { key: 'revived', label: '过载复活', tone: 'emerald' }
+  }
+  if (beforeLoadPct < 58 && offloadPct >= 10) {
+    return { key: 'cannibal', label: '存量蚕食', tone: 'danger' }
+  }
+  if (loadDropPct >= 8 || (typeof queueDropMin === 'number' && queueDropMin >= 1)) {
+    return { key: 'relieved', label: '有效减压', tone: 'blue' }
+  }
+  return { key: 'mild', label: '轻微分流', tone: 'slate' }
+}
+
+export function buildSiteDecisionImpact({
+  candidates = [],
+  stationConfig = null,
+  landMode = 'coop',
+  spatialImpact = null,
+  localImpact = null,
+  stationRelief = null,
+  investment = null,
+  substations = [],
+} = {}) {
+  const validCandidates = (Array.isArray(candidates) ? candidates : [])
+    .filter(c => c && c.feasible !== false)
+  if (validCandidates.length === 0) return null
+
+  const modeMeta = LAND_ACQUISITION_MODES.find(m => m.key === landMode) || LAND_ACQUISITION_MODES[0]
+  const anchorCandidate = validCandidates[0]
+
+  // 1. 周边老站命运定性（复活 / 有效减压 / 存量蚕食 / 轻微分流）
+  const rawRelieved = Array.isArray(stationRelief?.relievedStations) ? stationRelief.relievedStations : []
+  const neighborStations = rawRelieved.map(st => {
+    const outcome = classifyNeighborStationOutcome({
+      beforeLoadPct: st.beforeLoadPct ?? 0,
+      afterLoadPct: st.afterLoadPct ?? 0,
+      offloadPct: st.offloadPct ?? 0,
+      queueDropMin: st.queueDropMin ?? 0,
+    })
+    return { ...st, outcome }
+  })
+
+  let revivedCount = 0
+  let cannibalCount = 0
+  let healthyOwners = 0
+  let cannibalOwners = 0
+  let totalShiftedOwners = 0
+  let weightedBeforeQueue = 0
+  let weightedAfterQueue = 0
+
+  for (const st of neighborStations) {
+    const owners = Number(st.shiftedOwners) || 0
+    totalShiftedOwners += owners
+    if (st.outcome.key === 'revived') revivedCount += 1
+    if (st.outcome.key === 'cannibal') {
+      cannibalCount += 1
+      cannibalOwners += owners
+    } else if ((st.beforeLoadPct ?? 0) >= 68) {
+      healthyOwners += owners
+    }
+    weightedBeforeQueue += (st.beforeQueueMin ?? 0) * Math.max(1, owners)
+    weightedAfterQueue += (st.afterQueueMin ?? 0) * Math.max(1, owners)
+  }
+
+  // 2. 新站客流因果构成（严格守恒：补盲 + 健康减压 + 存量蚕食 = 100%）
+  const newlyCoveredGrids = localImpact?.summary?.newlyCoveredCount
+    ?? spatialImpact?.newlyCoveredGridCount
+    ?? 0
+  const infillStarts = Number.isFinite(investment?.infillStarts)
+    ? investment.infillStarts
+    : newlyCoveredGrids * 9
+  const divertedTotal = Number.isFinite(investment?.divertedStarts)
+    ? investment.divertedStarts
+    : totalShiftedOwners
+  const cannibalShareOfDiverted = totalShiftedOwners > 0
+    ? cannibalOwners / totalShiftedOwners
+    : 0
+  const cannibalFlowRaw = divertedTotal * cannibalShareOfDiverted
+  const healthyFlowRaw = Math.max(0, divertedTotal - cannibalFlowRaw)
+  const flowDenominator = infillStarts + healthyFlowRaw + cannibalFlowRaw
+
+  let infillPct = 0
+  let healthyReliefPct = 0
+  let cannibalPct = 0
+  if (flowDenominator > 1e-6) {
+    infillPct = Math.round((infillStarts / flowDenominator) * 100)
+    cannibalPct = Math.round((cannibalFlowRaw / flowDenominator) * 100)
+    healthyReliefPct = Math.max(0, 100 - infillPct - cannibalPct)
+  } else {
+    healthyReliefPct = 100
+  }
+  const healthyTotalPct = Math.min(100, infillPct + healthyReliefPct)
+
+  // 3. 车主寻桩与等待耗时对比（仅含路网行车 + 站内排队，不假定单车剩余电量与补能时长）
+  const beforeDrive = roundTo(
+    localImpact?.summary?.beforeAvgMin ?? spatialImpact?.beforeAvgMinutes ?? 7.2,
+    1,
+  )
+  const afterDrive = roundTo(
+    localImpact?.summary?.afterAvgMin ?? spatialImpact?.afterAvgMinutes ?? Math.max(2.2, beforeDrive - 1.5),
+    1,
+  )
+  const queueWeightSum = neighborStations.reduce((s, st) => s + Math.max(1, Number(st.shiftedOwners) || 0), 0)
+  const beforeQueue = queueWeightSum > 0
+    ? roundTo(weightedBeforeQueue / queueWeightSum, 1)
+    : (newlyCoveredGrids > 0 ? 4.0 : 2.0)
+  const afterQueue = queueWeightSum > 0
+    ? roundTo(weightedAfterQueue / queueWeightSum, 1)
+    : roundTo(Math.max(0, beforeQueue * 0.3), 1)
+
+  const beforeTotalMin = roundTo(beforeDrive + beforeQueue, 1)
+  const afterTotalMin = roundTo(afterDrive + afterQueue, 1)
+  const savedTotalMin = roundTo(Math.max(0, beforeTotalMin - afterTotalMin), 1)
+
+  // 3b. 具体分流与受惠来源明细（按真实老站名称与真实六边形网格号列出，避免笼统百分比）
+  const concreteSources = []
+  const maxStationShifted = Math.max(
+    1,
+    ...neighborStations.map(st => Number(st.shiftedOwners) || 0),
+  )
+  for (const st of neighborStations.slice(0, 3)) {
+    const shifted = roundTo(Number(st.shiftedOwners) || 0, 1)
+    const beforeLoad = Math.round(st.beforeLoadPct ?? 0)
+    const afterLoad = Math.round(st.afterLoadPct ?? 0)
+    concreteSources.push({
+      key: `st_${st.id}`,
+      kind: 'station',
+      label: st.name || st.id,
+      tag: st.outcome?.label || '老站分流',
+      isWarn: st.outcome?.key === 'cannibal',
+      detail: `分流 ${shifted} 人 · 负荷 ${beforeLoad}→${afterLoad}%`,
+      barPct: Math.max(12, Math.min(100, Math.round((shifted / maxStationShifted) * 100))),
+      coordinates: st.coordinates || null,
+      station: st,
+    })
+  }
+
+  const localGrids = Array.isArray(localImpact?.localGrids) ? localImpact.localGrids : []
+  const benefitedGrids = localGrids
+    .filter(g => g.newlyCovered || (g.reliefPct ?? 0) >= 8 || (g.dropMin ?? 0) >= 0.4)
+    .sort((a, b) => {
+      if (Boolean(b.newlyCovered) !== Boolean(a.newlyCovered)) return Number(b.newlyCovered) - Number(a.newlyCovered)
+      if (Boolean(b.isAnchor) !== Boolean(a.isAnchor)) return Number(b.isAnchor) - Number(a.isAnchor)
+      return ((b.reliefPct ?? 0) - (a.reliefPct ?? 0)) || ((b.dropMin ?? 0) - (a.dropMin ?? 0))
+    })
+
+  const remainingSlots = Math.max(1, 4 - concreteSources.length)
+  for (const g of benefitedGrids.slice(0, remainingSlots)) {
+    const gridDetail = g.newlyCovered
+      ? `新增补盲 · 车程 ${g.afterMinutes ?? '—'}分`
+      : (typeof g.beforeMinutes === 'number' && typeof g.afterMinutes === 'number' && g.dropMin > 0.1
+        ? `车程 ${g.beforeMinutes}→${g.afterMinutes}分 · 减压 ${Math.round(g.reliefPct ?? 0)}%`
+        : `局域减压 ${Math.round(g.reliefPct ?? 0)}%`)
+    concreteSources.push({
+      key: `grid_${g.gridId}`,
+      kind: 'grid',
+      label: g.isAnchor ? `${g.gridId}（拟建格）` : `网格 ${g.gridId}`,
+      tag: g.newlyCovered ? '盲区补盲' : '片区提速',
+      isWarn: false,
+      detail: gridDetail,
+      barPct: Math.max(18, Math.min(100, Math.round(g.newlyCovered ? 92 : (g.reliefPct ?? 25)))),
+      coordinates: g.centroid || null,
+      station: null,
+    })
+  }
+
+  // 4. 五项 CAPEX（含最近 10kV 变电站外线造价）+ 三模式 10 年折现 NPV 与动态回本
+  let equipCostWan = 0
+  let transformerCostWan = 0
+  let gridLineCostWan = 0
+  let civilCostWan = 0
+  let landCapexWan = 0
+  let totalGuns = 0
+  let nearestSubstation = null
+
+  for (const cand of validCandidates) {
+    const capex = estimateCandidateCapexBreakdown({
+      candidate: cand,
+      stationConfig,
+      landMode,
+      substations,
+    })
+    if (cand.id === anchorCandidate.id) nearestSubstation = capex.nearestSubstation
+
+    equipCostWan += capex.gunEquipWan
+    transformerCostWan += capex.transformerCostWan
+    gridLineCostWan += capex.lineCostWan
+    civilCostWan += capex.civilCostWan
+    landCapexWan += capex.landCapexWan
+    totalGuns += capex.cfg.gunCount
+  }
+
+  equipCostWan = roundTo(equipCostWan, 1)
+  transformerCostWan = roundTo(transformerCostWan, 1)
+  gridLineCostWan = roundTo(gridLineCostWan, 1)
+  civilCostWan = roundTo(civilCostWan, 1)
+  landCapexWan = roundTo(landCapexWan, 1)
+  const totalCapexWan = roundTo(equipCostWan + transformerCostWan + gridLineCostWan + civilCostWan + landCapexWan, 1)
+
+  // 统一日均电量估算（优先基于已有投资测算电量按 25.9/36 口径归一，确保单站/组合与 S04 对齐）
+  const rawDailyKwh = Number.isFinite(investment?.dailyEnergyKwh) && investment.dailyEnergyKwh > 0
+    ? investment.dailyEnergyKwh * (EVCIPA_SESSION_KWH / CHARGING_SESSION_ENERGY_KWH)
+    : Math.max(totalGuns * 5.2, infillStarts + divertedTotal) * EVCIPA_SESSION_KWH
+  const dailyEnergyKwh = Math.round(rawDailyKwh)
+  const dailySessions = Math.max(1, Math.round(dailyEnergyKwh / EVCIPA_SESSION_KWH))
+  const annualGrossRevY1Wan = roundTo((dailyEnergyKwh * DAYS_PER_YEAR * NET_SERVICE_MARGIN_YUAN_PER_KWH) / 10000, 2)
+  const annualMaintWan = roundTo(equipCostWan * 0.042 + validCandidates.length * 1.8, 2)
+  const annualRentWan = roundTo(totalGuns * modeMeta.annualRentPerGunWan, 2)
+
+  const npvSeries = [{ year: 0, label: '建站', npvWan: -totalCapexWan, staticWan: -totalCapexWan }]
+  let cumStatic = -totalCapexWan
+  let cumNpv = -totalCapexWan
+  let staticPaybackYears = null
+  let dynamicPaybackYears = null
+
+  for (let yr = 1; yr <= 10; yr += 1) {
+    const rev = annualGrossRevY1Wan * ((1 + DEMAND_GROWTH_RATE) ** (yr - 1))
+    const shareCost = rev * modeMeta.revSharePct
+    const overhaul = yr === 6 ? equipCostWan * 0.12 : 0
+    const cf = rev - shareCost - annualRentWan - annualMaintWan - overhaul
+    const prevS = cumStatic
+    cumStatic += cf
+    if (staticPaybackYears === null && cumStatic >= 0 && cf > 0) {
+      staticPaybackYears = roundTo(yr - 1 + (-prevS / cf), 1)
+    }
+    const discCf = cf / ((1 + DISCOUNT_RATE_WACC) ** yr)
+    const prevN = cumNpv
+    cumNpv += discCf
+    if (dynamicPaybackYears === null && cumNpv >= 0 && discCf > 0) {
+      dynamicPaybackYears = roundTo(yr - 1 + (-prevN / discCf), 1)
+    }
+    npvSeries.push({
+      year: yr,
+      label: `Y${yr}`,
+      npvWan: roundTo(cumNpv, 1),
+      staticWan: roundTo(cumStatic, 1),
+    })
+  }
+
+  const npv10Wan = npvSeries[10].npvWan
+  const annualNetY1Wan = roundTo(
+    Math.max(0, annualGrossRevY1Wan * (1 - modeMeta.revSharePct) - annualRentWan - annualMaintWan),
+    1,
+  )
+
+  // 5. 透明双碳分账（减绕行确定性减碳 + 补盲电动化潜力减碳）
+  const detourSavedKmPerDay = Math.max(0, Math.round(dailySessions * Math.max(0, beforeDrive - afterDrive) * 0.56))
+  const annualDetourCo2Tons = roundTo((detourSavedKmPerDay * DAYS_PER_YEAR * DETOUR_CO2_KG_PER_KM) / 1000, 1)
+  const annualInfillCo2Tons = roundTo(
+    (dailyEnergyKwh * (infillPct / 100) * DAYS_PER_YEAR * NET_CO2_KG_PER_KWH) / 1000,
+    1,
+  )
+
+  // 6. 一句话综合体检判决
+  let verdict = {
+    grade: 'A',
+    label: '优选落点',
+    tone: 'emerald',
+    summary: `健康增量 ${healthyTotalPct}%、每车省 ${savedTotalMin} 分钟，${modeMeta.label}模式动态回本 ${dynamicPaybackYears ? `${dynamicPaybackYears} 年` : '>10 年'}。`,
+  }
+  if (cannibalPct >= 40) {
+    verdict = {
+      grade: 'D',
+      label: '蚕食预警',
+      tone: 'danger',
+      summary: `${cannibalPct}% 客流属低负荷老站存量蚕食（${cannibalCount} 座老站被分流），建议改选外围缺口格。`,
+    }
+  } else if (revivedCount > 0 && dynamicPaybackYears !== null && dynamicPaybackYears <= 6.5) {
+    verdict = {
+      grade: 'A+',
+      label: '优先立项',
+      tone: 'emerald',
+      summary: `复活 ${revivedCount} 座过载老站、健康增量 ${healthyTotalPct}%，${modeMeta.label}模式 ${dynamicPaybackYears} 年动态回本。`,
+    }
+  } else if (dynamicPaybackYears === null || dynamicPaybackYears > 7.5) {
+    verdict = {
+      grade: 'B',
+      label: '建议调优',
+      tone: 'amber',
+      summary: `片区提效明显（省 ${savedTotalMin} 分），但回本偏长（${dynamicPaybackYears ? `${dynamicPaybackYears} 年` : '>10 年'}），建议切换合作分成或调整站型。`,
+    }
+  }
+
+  return {
+    siteCount: validCandidates.length,
+    landMode: modeMeta.key,
+    landModeLabel: modeMeta.label,
+    nearestSubstation,
+    journey: {
+      beforeDrive,
+      afterDrive,
+      beforeQueue,
+      afterQueue,
+      beforeTotalMin,
+      afterTotalMin,
+      savedTotalMin,
+    },
+    concreteSources,
+    flows: {
+      infillPct,
+      healthyReliefPct,
+      cannibalPct,
+      healthyTotalPct,
+      dailySessions,
+      dailyEnergyKwh,
+    },
+    neighbors: {
+      list: neighborStations,
+      revivedCount,
+      cannibalCount,
+      totalShiftedOwners: roundTo(totalShiftedOwners, 1),
+    },
+    finance: {
+      capexItems: [
+        { key: 'equip', label: '充电设备', valueWan: equipCostWan },
+        { key: 'transformer', label: '箱变配电', valueWan: transformerCostWan },
+        { key: 'gridLine', label: '10kV外线', valueWan: gridLineCostWan },
+        { key: 'civil', label: '土建消防', valueWan: civilCostWan },
+        { key: 'land', label: `用地(${modeMeta.label})`, valueWan: landCapexWan },
+      ],
+      totalCapexWan,
+      dailyEnergyKwh,
+      annualGrossRevY1Wan,
+      annualNetY1Wan,
+      staticPaybackYears,
+      dynamicPaybackYears,
+      npv10Wan,
+      npvSeries,
+      sessionKwhBasis: EVCIPA_SESSION_KWH,
+    },
+    carbon: {
+      annualDetourCo2Tons,
+      annualInfillCo2Tons,
+      totalCo2Tons: roundTo(annualDetourCo2Tons + annualInfillCo2Tons, 1),
+    },
+    verdict,
   }
 }

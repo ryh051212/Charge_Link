@@ -30,10 +30,14 @@ export function useMapLocation({
     const code = error?.code
     if (code === 1 || error?.name === 'SecurityError') {
       locationError.value = '请在浏览器中允许位置权限，再点击「定位」重试'
+    } else if (code === 2) {
+      locationError.value = '当前设备位置服务不可用，请检查系统定位开关或网络定位'
     } else if (code === 3) {
       locationError.value = '定位超时，请点击「定位」重试或检查系统定位服务'
     } else {
-      locationError.value = '暂时无法获取当前位置，已保持研究区视野'
+      locationError.value = pendingIsInitial
+        ? '暂时无法获取当前位置，已保持研究区视野'
+        : '暂时无法获取当前位置，请稍后重试'
     }
     if (pendingIsInitial) {
       pendingIsInitial = false

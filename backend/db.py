@@ -124,20 +124,31 @@ def get_db_connection():
             f"无法从连接池获取 PostgreSQL 连接（{config['host']}:{config['port']}/{config['dbname']}）：{exc}"
         ) from exc
 
+    should_close_conn = False
     try:
         yield conn
         # 代码块顺利走完时统一提交事务（使 INSERT / DELETE 真正落盘）
         conn.commit()
+    except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
+        # 查询或提交阶段遭遇断链/重启时，强制销毁死连接并统一转为 503
+        should_close_conn = True
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise DatabaseUnavailableError(
+            f"PostgreSQL 连接中断或不可用（{config['host']}:{config['port']}/{config['dbname']}）：{exc}"
+        ) from exc
     except Exception:
         # 只要中途出错就立刻回滚，防止连接带着未决事务还回池子
         try:
             conn.rollback()
         except Exception:
-            pass
+            should_close_conn = True
         raise
     finally:
-        # 归还连接给连接池；若连接已意外断开则通知池子销毁它
-        is_closed = bool(getattr(conn, "closed", 0))
+        # 归还连接给连接池；若连接已意外断开或发生协议异常则通知池子销毁它
+        is_closed = should_close_conn or bool(getattr(conn, "closed", 0))
         try:
             active_pool.putconn(conn, close=is_closed)
         except Exception:

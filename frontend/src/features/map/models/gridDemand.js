@@ -186,6 +186,21 @@ function extractGridCategoryShares(gridDetail) {
   return shares
 }
 
+// 将 S04 已估算的公共充电次数按网格 POI 份额分配，保留精度供全日累计。
+export function getGridChargingStartsByPeriod(gridDetail, dayType = 'weekday') {
+  if (!Array.isArray(gridDetail?.ownerScaleBreakdown) || gridDetail.ownerScaleBreakdown.length === 0) return null
+  const safeDay = DAY_TYPES.includes(dayType) ? dayType : 'weekday'
+  const shares = extractGridCategoryShares(gridDetail)
+  const startsByPeriod = {}
+  for (const period of TIME_PERIODS) {
+    startsByPeriod[period] = CATEGORY_IDS.reduce(
+      (sum, id) => sum + PERIOD_CHARGING_DEMAND_VEHICLES[id][safeDay][period] * shares[id],
+      0,
+    )
+  }
+  return startsByPeriod
+}
+
 // 组装单网格「时段功能区需求」雷达图数据（单位：辆，按格内五类 POI 守恒比例从 S04 全区需求拆分）
 export function getGridChargingDemandRadarData(gridDetail, dayType = 'weekday') {
   const safeDay = DAY_TYPES.includes(dayType) ? dayType : 'weekday'
@@ -614,7 +629,7 @@ export function spatialIndexPointsToHexGrid(hexGridWgs84, poiGeoJSON = null, sta
   // poisLoaded / stationsLoaded：区分「尚未加载完成(false)」与「已加载(true)」
   const poisLoaded = Array.isArray(poiGeoJSON?.features)
   const stationsLoaded = Array.isArray(stationGeoJSON?.features)
-  // searchablePoints：扁平点位数组，供 MapSearchBox 直接按名称/地址模糊匹配并带出归属 gridId
+  // searchablePoints：扁平点位数组，供左侧悬浮岛搜索联想按名称/地址模糊匹配并带出归属 gridId
   const searchablePoints = []
 
   // gridMap：以 gridId 为键的聚合桶 Map，存放各格内五类 POI 计数与充电站摘要数组
@@ -643,6 +658,7 @@ export function spatialIndexPointsToHexGrid(hexGridWgs84, poiGeoJSON = null, sta
       if (feature?.geometry?.type !== 'Point') continue
       const coords = feature.geometry.coordinates
       if (!Array.isArray(coords) || coords.length < 2) continue
+      if (typeof coords[0] !== 'number' || typeof coords[1] !== 'number' || !Number.isFinite(coords[0]) || !Number.isFinite(coords[1])) continue
       const gridId = findContainingGridId(coords, hexEntries)
       const category = typeof feature?.properties?.category === 'string' ? feature.properties.category : 'unknown'
       const name = feature?.properties?.name || '未命名地点'
@@ -685,6 +701,7 @@ export function spatialIndexPointsToHexGrid(hexGridWgs84, poiGeoJSON = null, sta
       if (feature?.geometry?.type !== 'Point') continue
       const coords = feature.geometry.coordinates
       if (!Array.isArray(coords) || coords.length < 2) continue
+      if (typeof coords[0] !== 'number' || typeof coords[1] !== 'number' || !Number.isFinite(coords[0]) || !Number.isFinite(coords[1])) continue
       const gridId = findContainingGridId(coords, hexEntries)
       const summary = extractStationSummary(feature, coords)
 

@@ -70,6 +70,8 @@ function handleDocumentClick(event) {
 
 function handleDocumentKeydown(event) {
   if (event.key === 'Escape' && panelOpen.value) {
+    event.preventDefault()
+    event.stopPropagation()
     closePanel()
   }
 }

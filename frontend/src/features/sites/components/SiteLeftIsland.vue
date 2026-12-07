@@ -174,9 +174,10 @@ const displayItems = computed(() => {
   return filteredCandidates.value.map((cand, index) => {
     const badge = resolveCandidateBadge(cand)
     const parts = []
+    const nearestDistM = cand.nearestExistingStation?.distM ?? cand.nearestStationDistM ?? cand.nearestStationDistanceM
     if (cand.gridId) parts.push(`网格 ${cand.gridId}`)
-    if (cand.nearestStationDistanceM != null) {
-      parts.push(`距既有站 ${Math.round(cand.nearestStationDistanceM)}m`)
+    if (typeof nearestDistM === 'number' && Number.isFinite(nearestDistM)) {
+      parts.push(`距既有站 ${Math.round(nearestDistM)}m`)
     }
     if (typeof cand.estimatedLandPricePerM2 === 'number') {
       parts.push(`¥${cand.estimatedLandPricePerM2}/㎡`)
@@ -230,7 +231,7 @@ function formatRadiusLabel(r) {
 function handleCardClick(item) {
   if (!item) return
   if (item.kind === 'region') {
-    emit('select-contour-region', item.raw)
+    emit('select-contour-region', { region: item.raw })
     emit('place-in-region', { region: item.raw })
     return
   }
@@ -482,12 +483,12 @@ function goNextPage() {
           </header>
 
           <ul class="std-rule-list">
-            <li v-for="rule in NATIONAL_SITE_MANDATORY_RULES" :key="rule.id" class="std-rule-item">
+            <li v-for="rule in NATIONAL_SITE_MANDATORY_RULES" :key="rule.code || rule.title" class="std-rule-item">
               <div class="std-rule-top">
                 <span class="std-rule-title">{{ rule.title }}</span>
-                <span class="std-rule-code">{{ rule.standard }}</span>
+                <span class="std-rule-code">{{ rule.code }}</span>
               </div>
-              <p class="std-rule-desc">{{ rule.requirement }}</p>
+              <p v-for="(pt, ptIdx) in (rule.points || [])" :key="ptIdx" class="std-rule-desc">{{ pt }}</p>
             </li>
           </ul>
         </section>

@@ -6,12 +6,8 @@ import {
   evaluateCandidateVerification,
   getNextChecklistStatus,
   SITE_CONTOUR_VIEW_MODES,
-  SITE_LAND_PRICE_CAP_OPTIONS,
-  SITE_SEARCH_RADIUS_OPTIONS,
-  SITE_STATION_CLEARANCE_OPTIONS,
-  STATION_POWER_OPTIONS,
-  STATION_TIER_OPTIONS,
 } from '../models/siteSelection.js'
+import SiteParamsPanel from './SiteParamsPanel.vue'
 
 // Atlas × Felt 风格「新增选址」右侧极简双页抽屉（336px，top: 72px; right: 58px;）：
 // - Tab 1「地区情况」：聚焦当前选中区域实况（片区/地价/面积概览 + 整合式悬停显详情的空间核验条 + 450m 地上/地下可用载体 + 4 芯片踏勘核验）；
@@ -37,6 +33,8 @@ const CHECK_SHORT_TITLES = {
 const props = defineProps({
   impact: { type: Object, default: null },
   postImpact: { type: Object, default: null },
+  decisionImpact: { type: Object, default: null },
+  landMode: { type: String, default: 'coop' },
   checklistOverride: { type: Object, default: null },
   contourRegion: { type: Object, default: null },
   contourViewMode: { type: String, default: 'vector' },
@@ -45,11 +43,18 @@ const props = defineProps({
   bufferRadiusM: { type: Number, default: 1000 },
   bufferStationClearanceM: { type: Number, default: 200 },
   maxLandPricePerM2: { type: Number, default: null },
+  maxBudgetWan: { type: Number, default: null },
+  maxTransformerKva: { type: Number, default: null },
+  maxQueueMinutes: { type: Number, default: null },
+  rejectedCandidates: { type: Array, default: () => [] },
+  solverComparison: { type: Object, default: null },
   isBest: { type: Boolean, default: false },
+  inspectedImpact: { type: Object, default: null },
 })
 
 const emit = defineEmits([
   'close',
+  'clear-inspected-impact',
   'clear-contour-region',
   'change-contour-view-mode',
   'apply-only-plan',
@@ -57,10 +62,15 @@ const emit = defineEmits([
   'update-checklist',
   'select-station-tier',
   'change-station-config',
+  'change-land-mode',
   'change-buffer-radius',
   'change-station-clearance',
   'change-max-land-price',
   'reset-spatial-filters',
+  'change-max-budget-wan',
+  'change-max-transformer-kva',
+  'change-max-queue-minutes',
+  'reset-solver-constraints',
   'open-3d-preview',
   'focus-location',
   'focus-nearest-substation',
@@ -130,6 +140,39 @@ const isBlocked = computed(() => candidate.value?.feasible === false)
 const showingRegion = computed(() => Boolean(props.contourRegion))
 const loadEcon = computed(() => props.postImpact?.loadEcon || null)
 
+/** 将变电站原始名称拆分为主标题与位置副标，避免括号套括号在窄抽屉内挤压排版。 */
+function formatSubstationDisplay(nearestSub, gridId) {
+  if (!nearestSub?.name) {
+    return {
+      feedTitle: `${gridId} 10kV`,
+      feedLocation: '片区配网参考接入',
+      feedTooltip: '点击飞至周边 10kV 变电站位置',
+    }
+  }
+  const rawName = String(nearestSub.name).trim()
+  const parenMatch = rawName.match(/^(.+?)\s*[（(](.+)[）)]$/)
+  if (parenMatch) {
+    const baseTitle = parenMatch[1].trim()
+    const rawRoad = parenMatch[2].trim()
+    // 把 "镜水路(82m)" 格式化为 "近镜水路 · 82m"，消除嵌套括号
+    const roadDistMatch = rawRoad.match(/^(.+?)\(([^)]+)\)$/)
+    const cleanLocation = roadDistMatch
+      ? `近${roadDistMatch[1].trim()} · ${roadDistMatch[2].trim()}`
+      : `近${rawRoad}`
+    return {
+      feedTitle: baseTitle,
+      feedLocation: cleanLocation,
+      feedTooltip: `${rawName}（直线约 ${nearestSub.distKm}km），点击飞至变电站位置`,
+    }
+  }
+  const kvHint = nearestSub.voltageKv ? `${nearestSub.voltageKv}kV 上级变电站` : '10kV 接入变电站'
+  return {
+    feedTitle: rawName,
+    feedLocation: kvHint,
+    feedTooltip: `${rawName}（直线约 ${nearestSub.distKm}km），点击飞至变电站位置`,
+  }
+}
+
 const substationSummary = computed(() => {
   const kva = loadEcon.value?.transformerKva || props.stationConfig?.transformerKva || 800
   const peakPct = typeof loadEcon.value?.peakTransformerLoadPct === 'number'
@@ -147,11 +190,16 @@ const substationSummary = computed(() => {
       marginTone = 'is-blue'
     }
   }
+  const nearestSub = props.decisionImpact?.nearestSubstation || null
+  const { feedTitle, feedLocation, feedTooltip } = formatSubstationDisplay(nearestSub, gridId)
   return {
     kva,
     peakPctValue: peakPct ?? 0,
     peakPct: peakPct !== null ? `${peakPct}%` : '待测算',
-    feedSource: `${gridId} 10kV`,
+    feedTitle,
+    feedLocation,
+    feedTooltip,
+    distLabel: nearestSub ? `${nearestSub.distKm} km` : (candidate.value?.snapDistM != null ? `${candidate.value.snapDistM} m` : '近接'),
     marginText,
     marginTone,
   }
@@ -286,43 +334,9 @@ const candidateNearestStation = computed(() => {
   return { name, distM }
 })
 
-const activeStationConfig = computed(() => (
-  props.stationConfig || props.postImpact?.stationConfig || candidate.value?.stationConfig || {
-    tier: 'standard',
-    tierLabel: '标准中型站',
-    gunCount: 10,
-    gunPowerKw: 120,
-    totalPowerKw: 1200,
-    transformerKva: 800,
-    requiredAreaM2: 380,
-  }
-))
-
-function stepGunCount(delta) {
-  const current = Number(activeStationConfig.value?.gunCount) || 10
-  const next = Math.max(2, Math.min(32, current + delta))
-  if (next !== current) emit('change-station-config', { gunCount: next })
+function formatImpactNumber(val, digits = 1, fallback = '—') {
+  return typeof val === 'number' && Number.isFinite(val) ? val.toFixed(digits) : fallback
 }
-
-function selectGunPower(kw) {
-  if (activeStationConfig.value?.gunPowerKw === kw) return
-  emit('change-station-config', { gunPowerKw: kw })
-}
-
-function formatRadiusLabel(r) {
-  return r >= 1000 ? `${(r / 1000).toFixed(r % 1000 === 0 ? 0 : 1)}km` : `${r}m`
-}
-
-const baselineSummaryText = computed(() => {
-  const s = candidate.value?.remoteSensingStats
-  if (s) {
-    const resNote = s.excludeResidentialZones ? `、${s.excludedResidentialCount} 处居住区` : ''
-    return `默认已剔除 ${s.excludedBuildingCount} 栋建筑、${s.excludedWaterCount} 处水体${resNote}与加油站 50m 红线`
-  }
-  return activeStationConfig.value.tier === 'micro'
-    ? '默认已剔除建筑、水体与加油站；微型站允许社区边缘补盲'
-    : '默认已剔除建筑、水体、加油站与居住区内部（标准/超充）'
-})
 
 watch(
   () => candidate.value?.id || '',
@@ -340,7 +354,7 @@ const regionCoordText = computed(() => {
 
 <template>
   <aside
-    v-if="showingRegion || candidate"
+    v-if="props.inspectedImpact || showingRegion || candidate"
     class="site-drawer"
     :class="{
       'is-resizing': isResizing,
@@ -360,8 +374,143 @@ const regionCoordText = computed(() => {
       @dblclick="resetWidth"
     ></div>
 
+    <!-- 分支 0：点击底部对比图受影响站点/区域时，暂时占用右侧抽屉位置展示建前/建后服务影响（底部面板收起或点 × 时同步关闭） -->
+    <template v-if="props.inspectedImpact">
+      <header class="drawer-head">
+        <div class="drawer-identity">
+          <div class="drawer-title-row">
+            <span class="badge-chip" :class="props.inspectedImpact.type === 'station' ? 'is-emerald' : 'is-blue'">
+              {{ props.inspectedImpact.type === 'station' ? '受分流老站' : '服务区域' }}
+            </span>
+            <strong class="drawer-name">{{ props.inspectedImpact.title }}</strong>
+          </div>
+          <p class="drawer-sub">{{ props.inspectedImpact.subtitle }}</p>
+        </div>
+        <div class="drawer-head-actions">
+          <button
+            v-if="props.inspectedImpact.coordinates"
+            type="button"
+            class="drawer-3d-btn"
+            title="定位到大地图查看"
+            @click="emit('focus-location', { coordinates: props.inspectedImpact.coordinates, zoom: props.inspectedImpact.type === 'station' ? 16.5 : 16.2 })"
+          >
+            定位
+          </button>
+          <button
+            type="button"
+            class="drawer-close-btn"
+            title="关闭并返回"
+            aria-label="关闭建前建后服务影响面板"
+            @click="emit('clear-inspected-impact')"
+          >
+            ×
+          </button>
+        </div>
+      </header>
+
+      <div class="drawer-scroll">
+        <!-- 站点影响：负荷率、排队时间、拥挤状态（不涉及既有站物理枪数变化） -->
+        <template v-if="props.inspectedImpact.type === 'station'">
+          <section class="compact-card visual-card">
+            <div class="card-head-row">
+              <span class="card-title">站点负荷率变化</span>
+              <span class="load-pill is-emerald">降低 -{{ formatImpactNumber(props.inspectedImpact.loadDropPct) }}%</span>
+            </div>
+            <div class="imp-compare-row">
+              <div class="imp-val-box">
+                <small>建前估算负荷</small>
+                <span class="imp-before">{{ formatImpactNumber(props.inspectedImpact.beforeLoadPct) }}%</span>
+                <em class="imp-state">{{ props.inspectedImpact.beforeLoadState }}</em>
+              </div>
+              <span class="imp-arrow">→</span>
+              <div class="imp-val-box is-after">
+                <small>建后估算负荷</small>
+                <strong class="imp-after">{{ formatImpactNumber(props.inspectedImpact.afterLoadPct) }}%</strong>
+                <em class="imp-state is-after">{{ props.inspectedImpact.afterLoadState }}</em>
+              </div>
+            </div>
+            <div class="imp-bar-stack" aria-hidden="true">
+              <div class="imp-bar-line">
+                <span>建前</span>
+                <div class="imp-track"><i class="imp-fill is-before" :style="{ width: `${Math.min(100, Number(props.inspectedImpact.beforeLoadPct) || 0)}%` }"></i></div>
+              </div>
+              <div class="imp-bar-line">
+                <span>建后</span>
+                <div class="imp-track"><i class="imp-fill is-after" :style="{ width: `${Math.min(100, Number(props.inspectedImpact.afterLoadPct) || 0)}%` }"></i></div>
+              </div>
+            </div>
+          </section>
+
+          <section class="compact-card visual-card">
+            <div class="card-head-row">
+              <span class="card-title">高峰预计排队时长</span>
+              <span class="load-pill is-blue">
+                {{ typeof props.inspectedImpact.queueDropMin === 'number' && Number.isFinite(props.inspectedImpact.queueDropMin) ? `缩短 -${props.inspectedImpact.queueDropMin.toFixed(1)} 分` : '排队待测算' }}
+              </span>
+            </div>
+            <div class="imp-compare-row">
+              <div class="imp-val-box">
+                <small>建前排队</small>
+                <span class="imp-before">{{ typeof props.inspectedImpact.beforeQueueMin === 'number' && Number.isFinite(props.inspectedImpact.beforeQueueMin) ? `${props.inspectedImpact.beforeQueueMin.toFixed(1)} 分` : '—' }}</span>
+              </div>
+              <span class="imp-arrow">→</span>
+              <div class="imp-val-box is-after">
+                <small>建后排队</small>
+                <strong class="imp-after">{{ typeof props.inspectedImpact.afterQueueMin === 'number' && Number.isFinite(props.inspectedImpact.afterQueueMin) ? `${props.inspectedImpact.afterQueueMin.toFixed(1)} 分` : '—' }}</strong>
+              </div>
+            </div>
+            <p class="imp-note">
+              {{ props.inspectedImpact.overloadRelieved ? '✓ 建后负荷回落至 80% 安全线以下，高峰过载排队明显缓解。' : '新建站分流部分到站车流，缩短该站高峰等待时间（既有站物理枪数不变）。' }}
+            </p>
+          </section>
+        </template>
+
+        <!-- 服务区域影响：10 分钟车程可达性与周边站排队缓解 -->
+        <template v-else>
+          <section class="compact-card visual-card">
+            <div class="card-head-row">
+              <span class="card-title">10 分钟车程可达性</span>
+              <span class="load-pill" :class="props.inspectedImpact.badgeTone">
+                {{ props.inspectedImpact.badge }}
+              </span>
+            </div>
+            <div class="imp-compare-row">
+              <div class="imp-val-box">
+                <small>建前最近车程</small>
+                <span class="imp-before">{{ props.inspectedImpact.beforeMinutes }}</span>
+                <em class="imp-state">{{ props.inspectedImpact.beforeState }}</em>
+              </div>
+              <span class="imp-arrow">→</span>
+              <div class="imp-val-box is-after">
+                <small>建后最近车程</small>
+                <strong class="imp-after">{{ props.inspectedImpact.afterMinutes }}</strong>
+                <em class="imp-state" :class="{ 'is-after': props.inspectedImpact.newlyCovered || props.inspectedImpact.timeDrop >= 0.4 }">
+                  {{ props.inspectedImpact.afterState }}
+                </em>
+              </div>
+            </div>
+          </section>
+
+          <section class="compact-card visual-card">
+            <div class="card-head-row">
+              <span class="card-title">周边站点排队缓解参考</span>
+              <span class="load-pill is-blue">{{ props.inspectedImpact.relievedStationCount }} 座老站受惠</span>
+            </div>
+            <p class="imp-note">
+              <template v-if="props.inspectedImpact.relievedStationCount > 0">
+                本方案同步分流周边 {{ props.inspectedImpact.relievedStationCount }} 座既有充电站，高峰排队最多缩短 <strong>{{ props.inspectedImpact.maxQueueDropMin.toFixed(1) }} 分</strong>。
+              </template>
+              <template v-else>
+                该区域周边暂无可分流的高负载老站，主要受益于新建站带来的就近充电车程缩短。
+              </template>
+            </p>
+          </section>
+        </template>
+      </div>
+    </template>
+
     <!-- 分支 1：点击地图具体蓝色可建地块轮廓详情 -->
-    <template v-if="showingRegion">
+    <template v-else-if="showingRegion">
       <header class="drawer-head">
         <div class="drawer-identity">
           <div class="drawer-title-row">
@@ -568,59 +717,85 @@ const regionCoordText = computed(() => {
             <span class="load-pill" :class="substationSummary.marginTone">峰值 {{ substationSummary.peakPct }}</span>
           </div>
 
-          <!-- 供电拓扑微图（点击任意节点均可定位飞至对应变电站或拟建站点） -->
+          <!-- 供电拓扑微图（两层阶梯布局：上层通栏展示最近变电站与接入距离，下层对称展示拟配箱变 → 终端配置） -->
           <div class="power-topo" aria-label="配电接入拓扑">
             <button
               type="button"
-              class="pt-node is-clickable"
-              title="点击飞至最近 10kV 变电站位置"
+              class="pt-source-card is-clickable"
+              :title="substationSummary.feedTooltip"
               @click="candidate?.coordinates && emit('focus-nearest-substation', candidate.coordinates)"
             >
               <span class="pt-ico is-slate" aria-hidden="true">
-                <svg viewBox="0 0 14 14" width="11" height="11" fill="none">
+                <svg viewBox="0 0 14 14" width="12" height="12" fill="none">
                   <path d="M7 1.8v10.4M4 4.5h6M3.2 7.5h7.6M4.8 12.2 7 9.5l2.2 2.7" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
                 </svg>
               </span>
-              <span class="pt-k">10kV 配网</span>
-              <strong>{{ substationSummary.feedSource }}</strong>
-            </button>
-            <div class="pt-link">
-              <span class="pt-dist">{{ candidate.snapDistM != null ? `${candidate.snapDistM}m` : '近接' }}</span>
-              <i class="pt-line" aria-hidden="true"></i>
-            </div>
-            <button
-              type="button"
-              class="pt-node is-center is-clickable"
-              title="点击飞至拟建充电站与箱变选址点"
-              @click="candidate?.coordinates && emit('focus-location', { coordinates: candidate.coordinates, zoom: 16.8 })"
-            >
-              <span class="pt-ico is-blue" aria-hidden="true">
-                <svg viewBox="0 0 14 14" width="11" height="11" fill="none">
-                  <rect x="2.2" y="3" width="9.6" height="8" rx="1.8" stroke="currentColor" stroke-width="1.25" />
-                  <path d="M7.5 4.8 5.4 7.4h2L6.6 9.6l2.1-2.6h-2l.8-2.2Z" fill="currentColor" />
+              <span class="pt-source-main">
+                <span class="pt-source-top">
+                  <span class="pt-k">10kV 配网</span>
+                  <span class="pt-source-sep" aria-hidden="true">·</span>
+                  <span class="pt-source-sub">{{ substationSummary.feedLocation }}</span>
+                </span>
+                <strong class="pt-source-title">{{ substationSummary.feedTitle }}</strong>
+              </span>
+              <span class="pt-dist-chip">
+                <span>{{ substationSummary.distLabel }}</span>
+                <svg viewBox="0 0 12 12" width="10" height="10" fill="none" aria-hidden="true">
+                  <path d="M3.5 8.5 8.5 3.5M4.5 3.5h4v4" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
                 </svg>
               </span>
-              <span class="pt-k">拟配箱变</span>
-              <strong>{{ substationSummary.kva }} kVA</strong>
             </button>
-            <div class="pt-link is-short">
-              <i class="pt-line" aria-hidden="true"></i>
+
+            <div class="pt-feed-row" aria-hidden="true">
+              <div class="pt-feed-stem">
+                <i class="pt-v-line"></i>
+                <span class="pt-feed-tag">10kV 专线</span>
+              </div>
+              <div></div>
+              <div></div>
             </div>
-            <button
-              type="button"
-              class="pt-node is-clickable"
-              title="点击飞至拟建充电终端位置"
-              @click="candidate?.coordinates && emit('focus-location', { coordinates: candidate.coordinates, zoom: 16.8 })"
-            >
-              <span class="pt-ico is-emerald" aria-hidden="true">
-                <svg viewBox="0 0 14 14" width="11" height="11" fill="none">
-                  <rect x="3.5" y="2.2" width="5.2" height="9.6" rx="1.4" stroke="currentColor" stroke-width="1.25" />
-                  <path d="M8.7 5.2h1.3a1 1 0 0 1 1 1v3.2a1 1 0 0 1-1 1H8.7" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
-                </svg>
-              </span>
-              <span class="pt-k">终端配置</span>
-              <strong>{{ props.stationConfig?.gunCount ?? 10 }} 枪</strong>
-            </button>
+
+            <div class="pt-stage-row">
+              <button
+                type="button"
+                class="pt-node is-center is-clickable"
+                title="点击飞至拟建充电站与箱变选址点"
+                @click="candidate?.coordinates && emit('focus-location', { coordinates: candidate.coordinates, zoom: 16.8 })"
+              >
+                <span class="pt-node-head">
+                  <span class="pt-ico is-blue" aria-hidden="true">
+                    <svg viewBox="0 0 14 14" width="11" height="11" fill="none">
+                      <rect x="2.2" y="3" width="9.6" height="8" rx="1.8" stroke="currentColor" stroke-width="1.25" />
+                      <path d="M7.5 4.8 5.4 7.4h2L6.6 9.6l2.1-2.6h-2l.8-2.2Z" fill="currentColor" />
+                    </svg>
+                  </span>
+                  <span class="pt-k">拟配箱变</span>
+                </span>
+                <strong>{{ substationSummary.kva }} kVA</strong>
+              </button>
+
+              <div class="pt-link" aria-hidden="true">
+                <i class="pt-line"></i>
+              </div>
+
+              <button
+                type="button"
+                class="pt-node is-clickable"
+                title="点击飞至拟建充电终端位置"
+                @click="candidate?.coordinates && emit('focus-location', { coordinates: candidate.coordinates, zoom: 16.8 })"
+              >
+                <span class="pt-node-head">
+                  <span class="pt-ico is-emerald" aria-hidden="true">
+                    <svg viewBox="0 0 14 14" width="11" height="11" fill="none">
+                      <rect x="3.5" y="2.2" width="5.2" height="9.6" rx="1.4" stroke="currentColor" stroke-width="1.25" />
+                      <path d="M8.7 5.2h1.3a1 1 0 0 1 1 1v3.2a1 1 0 0 1-1 1H8.7" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
+                    </svg>
+                  </span>
+                  <span class="pt-k">终端配置</span>
+                </span>
+                <strong>{{ props.stationConfig?.gunCount ?? 10 }} 枪</strong>
+              </button>
+            </div>
           </div>
 
           <!-- 配变负载警戒条（85% 警戒刻度线） -->
@@ -670,146 +845,38 @@ const regionCoordText = computed(() => {
         </div>
       </div>
 
-      <!-- Tab 2：充电站参数设置 + 空间筛选条件（从左侧移植至此，统一控制） -->
+      <!-- Tab 2：图形化建站与空间筛选参数（与 3D 勘探左侧面板共享同一组件） -->
       <div v-else class="drawer-scroll">
-        <!-- 1. 充电站规模与功率参数 -->
-        <section class="compact-card" aria-label="充电站建设参数设置">
-          <div class="card-head-row">
-            <span class="card-title">充电站参数设置</span>
-            <span class="param-val">{{ activeStationConfig.totalPowerKw }} kW</span>
-          </div>
-
-          <div class="drawer-tier-row">
-            <button
-              v-for="t in STATION_TIER_OPTIONS"
-              :key="t.key"
-              type="button"
-              class="dt-btn"
-              :class="{ 'is-active': activeStationConfig.tier === t.key }"
-              @click="emit('select-station-tier', t.key)"
-            >
-              <strong>{{ t.label.replace('站', '') }}</strong>
-              <span>{{ t.key === 'micro' ? '社区边缘' : '避居住区' }}</span>
-            </button>
-          </div>
-
-          <div class="drawer-spec-row">
-            <div class="ds-stepper" title="调整直流充电枪数量（2–32 枪）">
-              <button type="button" class="ds-step-btn" :disabled="activeStationConfig.gunCount <= 2" @click="stepGunCount(-2)">−</button>
-              <span>{{ activeStationConfig.gunCount }} 枪</span>
-              <button type="button" class="ds-step-btn" :disabled="activeStationConfig.gunCount >= 32" @click="stepGunCount(2)">+</button>
-            </div>
-            <div class="ds-powers" role="group" aria-label="单枪额定功率">
-              <button
-                v-for="kw in STATION_POWER_OPTIONS"
-                :key="kw"
-                type="button"
-                class="ds-kw-btn"
-                :class="{ 'is-active': activeStationConfig.gunPowerKw === kw }"
-                @click="selectGunPower(kw)"
-              >
-                {{ kw }}kW
-              </button>
-            </div>
-          </div>
-
-          <p class="cfg-sub">
-            配变 <strong>{{ activeStationConfig.transformerKva }} kVA</strong>
-            · 净用地 <strong>≥{{ activeStationConfig.requiredAreaM2 }} ㎡</strong>
-            <template v-if="candidate.estimatedTotalCostWan"> · 估投 <strong>{{ candidate.estimatedTotalCostWan }} 万</strong></template>
-          </p>
-        </section>
-
-        <!-- 2. 空间筛选条件（从左岛移植至此，调整后实时重算地图蓝区轮廓） -->
-        <section class="compact-card" aria-label="空间筛选条件设置">
-          <div class="card-head-row">
-            <span class="card-title">空间筛选条件</span>
-            <button type="button" class="link-reset-btn" @click="emit('reset-spatial-filters')">
-              恢复默认
-            </button>
-          </div>
-
-          <div class="filter-field">
-            <div class="ff-head">
-              <span>缓冲区半径</span>
-              <strong>{{ formatRadiusLabel(props.bufferRadiusM) }}</strong>
-            </div>
-            <div class="pill-grid is-4">
-              <button
-                v-for="r in SITE_SEARCH_RADIUS_OPTIONS"
-                :key="r"
-                type="button"
-                class="param-pill"
-                :class="{ 'is-active': props.bufferRadiusM === r }"
-                @click="emit('change-buffer-radius', r)"
-              >
-                {{ formatRadiusLabel(r) }}
-              </button>
-            </div>
-          </div>
-
-          <div class="filter-field">
-            <div class="ff-head">
-              <span>参考地价上限</span>
-              <strong>{{ props.maxLandPricePerM2 != null ? `≤ ¥${props.maxLandPricePerM2}/㎡` : '不限' }}</strong>
-            </div>
-            <div class="pill-grid is-5">
-              <button
-                v-for="opt in SITE_LAND_PRICE_CAP_OPTIONS"
-                :key="String(opt.value)"
-                type="button"
-                class="param-pill is-tight"
-                :class="{ 'is-active': props.maxLandPricePerM2 === opt.value }"
-                @click="emit('change-max-land-price', opt.value)"
-              >
-                {{ opt.label }}
-              </button>
-            </div>
-          </div>
-
-          <div class="filter-field">
-            <div class="ff-head">
-              <span>既有站避让半径</span>
-              <strong>{{ props.bufferStationClearanceM }} m</strong>
-            </div>
-            <div class="pill-grid is-4">
-              <button
-                v-for="c in SITE_STATION_CLEARANCE_OPTIONS"
-                :key="c"
-                type="button"
-                class="param-pill"
-                :class="{ 'is-active': props.bufferStationClearanceM === c }"
-                @click="emit('change-station-clearance', c)"
-              >
-                {{ c }}m
-              </button>
-            </div>
-          </div>
-
-          <p class="baseline-note">{{ baselineSummaryText }}</p>
-        </section>
-
-        <!-- 3. 底图形态快捷切换（存在缓冲范围时提供） -->
-        <section v-if="isCustom && !isBlocked" class="compact-card">
-          <div class="card-head-row">
-            <span class="card-title">遥感对照底图</span>
-            <span class="meta-tag">{{ ((candidate.buildableAreaKm2 || 0) * 100).toFixed(1) }} 万㎡</span>
-          </div>
-          <div class="view-switch" role="tablist" aria-label="缓冲区底图形态">
-            <button
-              v-for="m in SITE_CONTOUR_VIEW_MODES"
-              :key="m.key"
-              type="button"
-              role="tab"
-              class="view-btn"
-              :class="{ 'is-active': props.contourViewMode === m.key }"
-              :aria-selected="props.contourViewMode === m.key"
-              @click="emit('change-contour-view-mode', m.key)"
-            >
-              {{ m.label }}
-            </button>
-          </div>
-        </section>
+        <SiteParamsPanel
+          :candidate="candidate"
+          :station-config="props.stationConfig"
+          :land-mode="props.landMode"
+          :buffer-radius-m="props.bufferRadiusM"
+          :buffer-station-clearance-m="props.bufferStationClearanceM"
+          :max-land-price-per-m2="props.maxLandPricePerM2"
+          :max-budget-wan="props.maxBudgetWan"
+          :max-transformer-kva="props.maxTransformerKva"
+          :max-queue-minutes="props.maxQueueMinutes"
+          :rejected-candidates="props.rejectedCandidates"
+          :solver-comparison="props.solverComparison"
+          :decision-impact="props.decisionImpact"
+          :post-impact="props.postImpact"
+          :show-contour-view="isCustom && !isBlocked"
+          :contour-view-mode="props.contourViewMode"
+          :contour-view-modes="SITE_CONTOUR_VIEW_MODES"
+          @select-station-tier="emit('select-station-tier', $event)"
+          @change-station-config="emit('change-station-config', $event)"
+          @change-land-mode="emit('change-land-mode', $event)"
+          @change-buffer-radius="emit('change-buffer-radius', $event)"
+          @change-station-clearance="emit('change-station-clearance', $event)"
+          @change-max-land-price="emit('change-max-land-price', $event)"
+          @reset-spatial-filters="emit('reset-spatial-filters')"
+          @change-max-budget-wan="emit('change-max-budget-wan', $event)"
+          @change-max-transformer-kva="emit('change-max-transformer-kva', $event)"
+          @change-max-queue-minutes="emit('change-max-queue-minutes', $event)"
+          @reset-solver-constraints="emit('reset-solver-constraints')"
+          @change-contour-view-mode="emit('change-contour-view-mode', $event)"
+        />
       </div>
     </template>
   </aside>
@@ -1160,110 +1227,6 @@ const regionCoordText = computed(() => {
 .cc-chip.is-red { color: #b91c1c; border-color: rgba(239, 68, 68, 0.28); background: rgba(254, 242, 242, 0.8); }
 .cc-chip.is-red .cc-dot { background: #ef4444; }
 
-/* Tab 2 充电站参数 + 空间筛选 */
-.drawer-tier-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
-
-.dt-btn {
-  padding: 6px 4px;
-  border-radius: 8px;
-  border: 1px solid rgba(15, 23, 42, 0.085);
-  background: #ffffff;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 1px;
-  cursor: pointer;
-}
-.dt-btn strong { font-size: 10.6px; color: #0f172a; }
-.dt-btn span { font-size: 9px; color: #64748b; }
-.dt-btn.is-active { background: rgba(37, 99, 235, 0.1); border-color: #2563eb; }
-.dt-btn.is-active strong,
-.dt-btn.is-active span { color: #1d4ed8; }
-
-.drawer-spec-row { display: flex; align-items: center; gap: 6px; }
-
-.ds-stepper {
-  height: 26px;
-  border-radius: 7px;
-  border: 1px solid rgba(15, 23, 42, 0.1);
-  background: #ffffff;
-  display: inline-flex;
-  align-items: center;
-  font-size: 10.5px;
-  font-weight: 700;
-  color: #0f172a;
-  font-variant-numeric: tabular-nums;
-  flex-shrink: 0;
-}
-
-.ds-step-btn {
-  width: 24px;
-  height: 100%;
-  border: none;
-  background: transparent;
-  color: #334155;
-  font-size: 13px;
-  cursor: pointer;
-}
-.ds-step-btn:disabled { opacity: 0.35; cursor: not-allowed; }
-
-.ds-powers { flex: 1; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 3px; }
-
-.ds-kw-btn {
-  height: 26px;
-  border-radius: 7px;
-  border: 1px solid rgba(15, 23, 42, 0.085);
-  background: #ffffff;
-  color: #475569;
-  font-size: 9.8px;
-  font-weight: 600;
-  padding: 0 2px;
-  cursor: pointer;
-}
-.ds-kw-btn.is-active { background: #2563eb; border-color: #2563eb; color: #ffffff; }
-
-.cfg-sub { margin: 0; font-size: 10px; color: #64748b; font-variant-numeric: tabular-nums; }
-.cfg-sub strong { color: #0f172a; }
-
-.link-reset-btn { border: none; background: transparent; padding: 0; font-size: 10.4px; font-weight: 600; color: #2563eb; cursor: pointer; }
-.link-reset-btn:hover { text-decoration: underline; }
-
-.filter-field { display: flex; flex-direction: column; gap: 4px; }
-.ff-head { display: flex; align-items: center; justify-content: space-between; font-size: 10.2px; color: #475569; }
-.ff-head strong { color: #2563eb; font-weight: 700; font-variant-numeric: tabular-nums; }
-
-.pill-grid { display: grid; gap: 4px; }
-.pill-grid.is-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-.pill-grid.is-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-
-.param-pill {
-  height: 25px;
-  border-radius: 7px;
-  border: 1px solid rgba(15, 23, 42, 0.085);
-  background: #ffffff;
-  color: #334155;
-  font-size: 10.2px;
-  font-weight: 600;
-  cursor: pointer;
-}
-.param-pill.is-tight { padding: 0 2px; font-size: 9.6px; }
-.param-pill:hover { border-color: rgba(37, 99, 235, 0.32); color: #1d4ed8; }
-.param-pill.is-active { background: #2563eb; border-color: #2563eb; color: #ffffff; }
-
-.baseline-note {
-  margin: 0;
-  padding: 5px 7px;
-  border-radius: 7px;
-  background: rgba(15, 23, 42, 0.035);
-  font-size: 9.6px;
-  line-height: 1.4;
-  color: #64748b;
-}
-
-.view-switch { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2px; padding: 2px; border-radius: 8px; background: rgba(15, 23, 42, 0.055); }
-.view-btn { height: 24px; border: none; border-radius: 6px; background: transparent; font-size: 10px; font-weight: 500; color: #475569; cursor: pointer; }
-.view-btn.is-active { background: rgba(255, 255, 255, 0.92); color: #2563eb; font-weight: 600; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08); }
-
 .visual-card {
   display: flex;
   flex-direction: column;
@@ -1461,21 +1424,137 @@ const regionCoordText = computed(() => {
 
 .power-topo {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 4px;
-  padding: 8px 6px;
+  flex-direction: column;
+  gap: 0;
+  padding: 8px;
   border-radius: 10px;
   background: rgba(248, 250, 252, 0.92);
   border: 1px solid rgba(15, 23, 42, 0.06);
+}
+
+.pt-source-card {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  background: #ffffff;
+  border: 1px solid rgba(15, 23, 42, 0.075);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+  text-align: left;
+  min-width: 0;
+}
+
+.pt-source-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pt-source-top {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.pt-source-sep {
+  font-size: 9.5px;
+  color: #cbd5e1;
+  flex-shrink: 0;
+}
+
+.pt-source-sub {
+  font-size: 9.5px;
+  color: #64748b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pt-source-title {
+  font-size: 11.2px;
+  font-weight: 700;
+  color: #0f172a;
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pt-dist-chip {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: rgba(37, 99, 235, 0.08);
+  color: #1d4ed8;
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.pt-feed-row,
+.pt-stage-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 26px minmax(0, 1fr);
+  align-items: center;
+}
+
+.pt-feed-row {
+  height: 18px;
+}
+
+.pt-feed-stem {
+  position: relative;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pt-v-line {
+  position: relative;
+  width: 0;
+  height: 100%;
+  border-left: 1.5px dashed rgba(37, 99, 235, 0.48);
+}
+
+.pt-v-line::after {
+  content: '';
+  position: absolute;
+  left: -3.5px;
+  bottom: 0;
+  width: 5px;
+  height: 5px;
+  border-right: 1.5px solid rgba(37, 99, 235, 0.68);
+  border-bottom: 1.5px solid rgba(37, 99, 235, 0.68);
+  transform: rotate(45deg);
+}
+
+.pt-feed-tag {
+  position: absolute;
+  left: calc(50% + 7px);
+  font-size: 9px;
+  font-weight: 500;
+  color: #64748b;
+  white-space: nowrap;
 }
 
 .pt-node {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 2px;
-  padding: 6px 7px;
+  justify-content: center;
+  gap: 4px;
+  padding: 7px 8px;
   border-radius: 9px;
   background: #ffffff;
   border: 1px solid rgba(15, 23, 42, 0.065);
@@ -1488,14 +1567,27 @@ const regionCoordText = computed(() => {
   background: rgba(239, 246, 255, 0.78);
 }
 
+.pt-node-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
 .pt-ico {
-  width: 18px;
-  height: 18px;
+  width: 20px;
+  height: 20px;
   border-radius: 6px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  margin-bottom: 1px;
+  flex-shrink: 0;
+}
+
+.pt-node-head .pt-ico {
+  width: 17px;
+  height: 17px;
+  border-radius: 5px;
 }
 
 .pt-ico.is-slate { background: rgba(100, 116, 139, 0.1); color: #475569; }
@@ -1506,33 +1598,22 @@ const regionCoordText = computed(() => {
   font-size: 9.5px;
   color: #64748b;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .pt-node strong {
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 700;
   color: #0f172a;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
 .pt-link {
-  flex: 1;
-  min-width: 16px;
   display: flex;
-  flex-direction: column;
   align-items: center;
-  gap: 2px;
-}
-
-.pt-link.is-short {
-  flex: 0.45;
-  min-width: 10px;
-}
-
-.pt-dist {
-  font-size: 9px;
-  color: #64748b;
-  font-variant-numeric: tabular-nums;
+  justify-content: center;
+  padding: 0 2px;
 }
 
 .pt-line {
@@ -1545,12 +1626,12 @@ const regionCoordText = computed(() => {
 .pt-line::after {
   content: '';
   position: absolute;
-  right: -1px;
+  right: 0;
   top: -3.5px;
   width: 5px;
   height: 5px;
-  border-top: 1.5px solid rgba(37, 99, 235, 0.65);
-  border-right: 1.5px solid rgba(37, 99, 235, 0.65);
+  border-top: 1.5px solid rgba(37, 99, 235, 0.68);
+  border-right: 1.5px solid rgba(37, 99, 235, 0.68);
   transform: rotate(45deg);
 }
 
@@ -1627,17 +1708,112 @@ const regionCoordText = computed(() => {
 .primary-cta:hover { background: #1d4ed8; }
 .danger-cta { height: 31px; padding: 0 10px; border-radius: 9px; border: 1px solid rgba(220, 38, 38, 0.25); background: rgba(254, 242, 242, 0.8); color: #b91c1c; font-size: 11px; font-weight: 600; cursor: pointer; }
 .danger-cta:hover { background: #fee2e2; }
+.pt-source-card.is-clickable,
 .pt-node.is-clickable {
   cursor: pointer;
   font-family: inherit;
   transition: border-color 0.14s ease, background-color 0.14s ease, transform 0.14s ease, box-shadow 0.14s ease;
 }
 
+.pt-source-card.is-clickable:hover,
 .pt-node.is-clickable:hover {
   border-color: rgba(37, 99, 235, 0.42);
   background: rgba(239, 246, 255, 0.9);
   transform: translateY(-1px);
   box-shadow: 0 3px 10px rgba(37, 99, 235, 0.12);
+}
+
+.imp-compare-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px;
+  border-radius: 10px;
+  background: rgba(248, 250, 252, 0.9);
+  border: 1px solid rgba(15, 23, 42, 0.06);
+  font-variant-numeric: tabular-nums;
+}
+
+.imp-val-box {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.imp-val-box small {
+  font-size: 10px;
+  color: #64748b;
+}
+
+.imp-before {
+  font-size: 14px;
+  font-weight: 600;
+  color: #64748b;
+}
+
+.imp-after {
+  font-size: 16px;
+  font-weight: 800;
+  color: #2563eb;
+}
+
+.imp-state {
+  font-style: normal;
+  font-size: 10px;
+  color: #94a3b8;
+}
+
+.imp-state.is-after {
+  color: #059669;
+  font-weight: 600;
+}
+
+.imp-arrow {
+  font-size: 14px;
+  font-weight: 700;
+  color: #94a3b8;
+}
+
+.imp-bar-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.imp-bar-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 10.5px;
+  color: #64748b;
+}
+
+.imp-track {
+  flex: 1;
+  height: 6px;
+  border-radius: 99px;
+  background: rgba(15, 23, 42, 0.08);
+  overflow: hidden;
+}
+
+.imp-fill {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+}
+
+.imp-fill.is-before { background: #94a3b8; }
+.imp-fill.is-after { background: #2563eb; }
+
+.imp-note {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #475569;
 }
 
 </style>

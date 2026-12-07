@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { roundTo, SCENARIO_DEFINITIONS } from '../lib/road-speed-model.mjs'
+import { SITE_SELECTION_ASSET_DIR } from '../lib/source-paths.mjs'
 import {
   CANDIDATE_SNAP_MAX_M,
   computeTravelSecondsFromSnap,
@@ -21,7 +22,7 @@ import {
 } from '../lib/site-selection-router.mjs'
 import { HEX_SIDE_DEFAULT_M } from '../../frontend/src/features/map/models/hexGrid.js'
 
-// 魏都区「新增选址分析」固定 10 分钟纯道路耗时情景包生成脚本（L01 v2）：
+// 魏都区「新增选址分析」固定 10 分钟纯道路耗时情景包生成脚本（L01 v3）：
 // 直接复用 site-selection-router.mjs，将魏都区全部 182 个六边形按内部地理板块互斥划分为 5 个片区，
 // 为每个片区筛选代表性高德公共停车场 POI 与深盲区非高速道路节点教学候选，并计算 8 情景单向耗时矩阵。
 
@@ -40,8 +41,8 @@ function buildDefaultChecklist() {
 function main() {
   const startMs = Date.now()
   const router = getSiteSelectionRouter()
-  const outDir = path.join(router.root, '99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261125')
-  const regPath = path.join(router.root, '00_清单与使用说明/新增数据登记_20261125_新增选址候选与10分钟耗时L01.txt')
+  const outDir = path.join(router.root, SITE_SELECTION_ASSET_DIR)
+  const regPath = path.join(router.root, '00_清单与使用说明/新增数据登记_20261204_新增选址候选与10分钟耗时L01_v3.txt')
 
   // 1. 按 5 大魏都区内部片区归组全部 182 格（互斥、无遗漏）
   const zones = WEIDU_INTERNAL_ZONES.map(def => {
@@ -411,7 +412,7 @@ function main() {
     })
 
     console.log(
-      `[L01 v2] ${sc.key} 完成：5 片区共 ${router.hexItems.length} 格，既有 10 分钟覆盖 ${strictCoveredCount}/${router.hexItems.length}（盲区 ${blindCount}），候选 ${serializableCandidates.length} 处（${Date.now() - scStart} ms）`,
+      `[L01 v3] ${sc.key} 完成：5 片区共 ${router.hexItems.length} 格，既有 10 分钟覆盖 ${strictCoveredCount}/${router.hexItems.length}（盲区 ${blindCount}），候选 ${serializableCandidates.length} 处（${Date.now() - scStart} ms）`,
     )
   }
 
@@ -428,11 +429,13 @@ function main() {
   fs.writeFileSync(path.join(outDir, 'index.json'), `${JSON.stringify(indexPayload, null, 2)}\n`, 'utf8')
 
   const regLines = [
-    `登记日期：2026-11-25`,
+    `登记日期：2026-12-04`,
     `数据版本：${L01_SITE_SELECTION_VERSION}`,
-    `存放位置：99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261125/`,
+    `存放位置：${SITE_SELECTION_ASSET_DIR}/`,
     `生成脚本：scripts/data/build-site-selection-scenarios.mjs（共享路由引擎 scripts/lib/site-selection-router.mjs）`,
     `固定阈值：${FIXED_TRAVEL_LIMIT_MIN} 分钟纯驾车道路耗时（不计排队），与 S06/S07 保持一致`,
+    '供给来源：S04 既有站情景补全集，按 opening_hours 与 daily_open_hours 筛选代表时刻的营业站。',
+    '版本关系：L01 v2 作为原口径对照保留，L01 v3 为修正营业时段后的现状基线。',
     `内部片区划分（182 格全覆盖、互斥无遗漏）：`,
     ...zones.map(z => `  - ${z.name}：${z.gridCount} 格，默认候选 ${(zoneCandidateIds[z.id] || []).length} 处`),
     `候选构成：共 ${allCandidates.length} 处（高德公共停车场 POI ${allCandidates.filter(c => c.sourceType === 'amap_parking_poi').length} 处，非高速道路节点教学候选 ${allCandidates.filter(c => c.sourceType === 'road_node_demo').length} 处）`,
@@ -441,7 +444,7 @@ function main() {
   fs.mkdirSync(path.dirname(regPath), { recursive: true })
   fs.writeFileSync(regPath, `${regLines.join('\n')}\n`, 'utf8')
 
-  console.log(`[L01 v2] 全部 8 情景与登记说明生成完毕，总耗时 ${Date.now() - startMs} ms`)
+  console.log(`[L01 v3] 全部 8 情景与登记说明生成完毕，总耗时 ${Date.now() - startMs} ms`)
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

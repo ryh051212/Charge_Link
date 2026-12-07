@@ -1,9 +1,9 @@
 """选址方案 PostgreSQL 持久化 CRUD 路由（写接口受登录门禁保护）。"""
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Path, Query
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend.db import get_db_connection
 from backend.plans import create_plan, delete_plan, get_plan, list_plans, update_plan
@@ -15,14 +15,24 @@ router = APIRouter(tags=["plans"])
 class PlanCreateRequest(BaseModel):
     """POST /api/plans 请求体：校验要存入 PostgreSQL 的选址方案信息。"""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     name: str = Field(min_length=1, max_length=100, description="方案名称，如：工作日夜间3站补盲方案")
     scenario: str = Field(default="weekday_night", min_length=1, max_length=50, description="所属情景键")
-    threshold_minutes: float = Field(default=10.0, gt=0, description="车程阈值（分钟），默认 10")
+    threshold_minutes: float = Field(default=10.0, gt=0, allow_inf_nan=False, description="车程阈值（分钟），默认 10")
     max_stations: int = Field(default=5, ge=1, le=20, description="预算最多新增站数（1..20）")
     selected_candidate_ids: list[str] = Field(default_factory=list, description="选中的候选点编号列表")
-    coverage_rate: float | None = Field(default=None, ge=0, le=1, description="最终需求覆盖率（0..1）；未计算传 null")
+    coverage_rate: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False, description="最终需求覆盖率（0..1）；未计算传 null")
     note: str = Field(default="", max_length=500, description="人工备注")
     snapshot: dict[str, Any] = Field(default_factory=dict, description="方案地图快照（自定义站点坐标、站型配置等）")
+
+    @field_validator("name", "scenario")
+    @classmethod
+    def strip_required_text(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("方案名称与情景键不能为空白")
+        return cleaned
 
 
 class PlanResponse(BaseModel):
@@ -52,14 +62,26 @@ class PlanListResponse(BaseModel):
 class PlanUpdateRequest(BaseModel):
     """PATCH /api/plans/{plan_id} 局部更新请求体：所有字段均可选，只更新实际传入的字段。"""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     name: str | None = Field(default=None, min_length=1, max_length=100, description="新方案名称")
     scenario: str | None = Field(default=None, min_length=1, max_length=50, description="新情景键")
-    threshold_minutes: float | None = Field(default=None, gt=0, description="新车程阈值（分钟）")
+    threshold_minutes: float | None = Field(default=None, gt=0, allow_inf_nan=False, description="新车程阈值（分钟）")
     max_stations: int | None = Field(default=None, ge=1, le=20, description="新预算站数（1..20）")
     selected_candidate_ids: list[str] | None = Field(default=None, description="新选中的候选点列表")
-    coverage_rate: float | None = Field(default=None, ge=0, le=1, description="新覆盖率（0..1）；传 null 可清空")
+    coverage_rate: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False, description="新覆盖率（0..1）；传 null 可清空")
     note: str | None = Field(default=None, max_length=500, description="新备注")
     snapshot: dict[str, Any] | None = Field(default=None, description="新地图快照")
+
+    @field_validator("name", "scenario")
+    @classmethod
+    def strip_optional_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("方案名称与情景键不能为空白")
+        return cleaned
 
 
 class PlanDeleteResponse(BaseModel):
@@ -115,7 +137,7 @@ def read_siting_plans(
 
 
 @router.get("/api/plans/{plan_id}", response_model=PlanResponse)
-def read_siting_plan_detail(plan_id: int) -> Response | PlanResponse:
+def read_siting_plan_detail(plan_id: int = Path(ge=1, le=2147483647)) -> Response | PlanResponse:
     """按路径参数 plan_id 查询单条方案详情；不存在时返回 HTTP 404。"""
     with get_db_connection() as conn:
         found = get_plan(conn, plan_id)
@@ -126,8 +148,8 @@ def read_siting_plan_detail(plan_id: int) -> Response | PlanResponse:
 
 @router.patch("/api/plans/{plan_id}", response_model=PlanResponse)
 def patch_siting_plan(
-    plan_id: int,
-    payload: PlanUpdateRequest,
+    plan_id: int = Path(ge=1, le=2147483647),
+    payload: PlanUpdateRequest = ...,
     _session: dict = Depends(require_auth),
 ) -> Response | PlanResponse:
     """局部更新单条方案（PATCH，受登录门禁保护）：仅修改请求体中显式传入的字段。"""
@@ -151,7 +173,7 @@ def patch_siting_plan(
 
 @router.delete("/api/plans/{plan_id}", response_model=PlanDeleteResponse)
 def remove_siting_plan(
-    plan_id: int,
+    plan_id: int = Path(ge=1, le=2147483647),
     _session: dict = Depends(require_auth),
 ) -> Response | PlanDeleteResponse:
     """按路径参数 plan_id 删除单条方案（受登录门禁保护）；记录不存在时返回 HTTP 404。"""

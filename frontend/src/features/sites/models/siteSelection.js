@@ -89,6 +89,31 @@ export const SITE_LAND_PRICE_CAP_OPTIONS = [
   { value: 2600, label: '≤2600' },
   { value: 3000, label: '≤3000' },
 ]
+export const SITE_BUDGET_CAP_OPTIONS = [
+  { value: null, label: '不限' },
+  { value: 180, label: '≤180万' },
+  { value: 300, label: '≤300万' },
+  { value: 450, label: '≤450万' },
+]
+export const SITE_TRANSFORMER_CAP_OPTIONS = [
+  { value: null, label: '不限' },
+  { value: 1000, label: '≤1000kVA' },
+  { value: 1600, label: '≤1600kVA' },
+  { value: 2500, label: '≤2500kVA' },
+]
+export const SITE_QUEUE_CAP_OPTIONS = [
+  { value: null, label: '不限' },
+  { value: 5, label: '≤5分' },
+  { value: 8, label: '≤8分' },
+  { value: 12, label: '≤12分' },
+]
+export const LAND_ACQUISITION_MODES = [
+  { key: 'coop', label: '合作分成', capexFactor: 0.08, revSharePct: 0.15, annualRentPerGunWan: 0 },
+  { key: 'lease', label: '年租金', capexFactor: 0.05, revSharePct: 0, annualRentPerGunWan: 0.28 },
+  { key: 'buy', label: '自建购地', capexFactor: 1.0, revSharePct: 0, annualRentPerGunWan: 0 },
+]
+export const LINE_COST_WAN_PER_KM = 22
+export const CIVIL_COST_WAN_PER_GUN = 1.5
 
 // 国家及行业电动汽车充电站建设硬性规范摘要（供新增选址「?」规范弹窗查阅）
 export const NATIONAL_SITE_MANDATORY_RULES = [
@@ -739,8 +764,191 @@ export function evaluateSitePlan({
   }
 }
 
-// L3 最大覆盖贪心求解：至多 maxStations 站、无正增益即提前停止、并列按候选 ID 升序确定性破平
-export function solveGreedyMaxCoverage({
+export function findNearestSubstationInfo(coordinates, substations = []) {
+  if (!Array.isArray(coordinates) || coordinates.length < 2) return null
+  const list = Array.isArray(substations)
+    ? substations
+    : (Array.isArray(substations?.features) ? substations.features : [])
+  if (list.length === 0) return null
+
+  let best = null
+  for (const item of list) {
+    const coords = Array.isArray(item)
+      ? item
+      : (item?.geometry?.coordinates || item?.coordinates)
+    if (!Array.isArray(coords) || coords.length < 2) continue
+    const distM = approxMetersBetween(coordinates, coords)
+    if (!Number.isFinite(distM)) continue
+    if (!best || distM < best.distM) {
+      const props = item?.properties || item || {}
+      const kv = Number(props.voltage_kv_max) || null
+      const kvText = kv ? `${kv}kV` : '10kV+'
+      const roadHint = typeof props.nearest_roads_hint === 'string'
+        ? props.nearest_roads_hint.split('、')[0]
+        : ''
+      const name = props.name || (roadHint ? `${kvText} 变电站（${roadHint}）` : `${kvText} 变电站`)
+      best = {
+        name,
+        voltageKv: kv,
+        coordinates: [Number(coords[0]), Number(coords[1])],
+        distM: Math.round(distM),
+        distKm: roundTo(distM / 1000, 2),
+      }
+    }
+  }
+  if (!best) return null
+  return {
+    ...best,
+    lineCostWan: roundTo(Math.max(4, best.distKm * LINE_COST_WAN_PER_KM), 1),
+  }
+}
+
+/** 统一计算单站 5 项 CAPEX 明细，供求解器预算约束与建后回本看板共用。 */
+export function estimateCandidateCapexBreakdown({
+  candidate,
+  stationConfig = null,
+  landMode = 'coop',
+  substations = [],
+} = {}) {
+  const cfg = computeStationConfigMetrics(candidate?.stationConfig || stationConfig || {})
+  const landEcon = estimateCandidateLandEconomics(candidate)
+  const modeMeta = LAND_ACQUISITION_MODES.find(m => m.key === landMode) || LAND_ACQUISITION_MODES[0]
+  const nearestSubstation = findNearestSubstationInfo(candidate?.coordinates, substations)
+
+  const transformerCostWan = roundTo(cfg.transformerKva * 0.036, 1)
+  const gunEquipWan = roundTo(Math.max(0, cfg.equipmentCostWan - cfg.transformerKva * 0.032), 1)
+  const lineCostWan = nearestSubstation ? nearestSubstation.lineCostWan : 16.5
+  const civilCostWan = roundTo(cfg.gunCount * CIVIL_COST_WAN_PER_GUN, 1)
+  const landCapexWan = roundTo((cfg.requiredAreaM2 * landEcon.estimatedLandPricePerM2 * modeMeta.capexFactor) / 10000, 1)
+  const capexWan = roundTo(gunEquipWan + transformerCostWan + lineCostWan + civilCostWan + landCapexWan, 1)
+
+  return {
+    cfg,
+    nearestSubstation,
+    gunEquipWan,
+    transformerCostWan,
+    lineCostWan,
+    civilCostWan,
+    landCapexWan,
+    capexWan,
+  }
+}
+
+/** 估算候选点参与带约束选址时的工程资源属性（CAPEX、配变负荷/上限、高峰排队时长）。 */
+export function estimateCandidateSitingResources({
+  candidate,
+  stationConfig = null,
+  landMode = 'coop',
+  substations = [],
+  zoneGridIds = [],
+  demandByGridId = {},
+  candidateTravelMinutes = {},
+  travelLimitMinutes = FIXED_SITE_TRAVEL_LIMIT_MIN,
+} = {}) {
+  if (!candidate) return null
+  const breakdown = estimateCandidateCapexBreakdown({ candidate, stationConfig, landMode, substations })
+  const explicitCapex = Number(candidate.capexWan)
+  const capexWan = Number.isFinite(explicitCapex) && explicitCapex >= 0 ? explicitCapex : breakdown.capexWan
+
+  const explicitLoad = Number(candidate.transformerLoadKva)
+  const transformerLoadKva = Number.isFinite(explicitLoad) && explicitLoad >= 0
+    ? explicitLoad
+    : breakdown.cfg.transformerKva
+
+  const explicitCap = Number(candidate.transformerCapacityKva)
+  const transformerCapacityKva = Number.isFinite(explicitCap) && explicitCap >= 0
+    ? explicitCap
+    : null
+
+  let estimatedQueueMinutes = Number(candidate.estimatedQueueMinutes)
+  if (!Number.isFinite(estimatedQueueMinutes) || estimatedQueueMinutes < 0) {
+    const times = candidateTravelMinutes?.[candidate.id] || {}
+    let reachableDemand = 0
+    for (const gid of zoneGridIds) {
+      const m = times[gid]
+      const d = demandByGridId?.[gid]
+      if (typeof m === 'number' && Number.isFinite(m) && m >= 0 && m <= travelLimitMinutes && typeof d === 'number' && Number.isFinite(d) && d > 0) {
+        reachableDemand += d
+      }
+    }
+    // 按单枪服务负荷系数估算高峰平均排队时间：低负荷接近 1 分，高需求小站明显拉长
+    const hourlyRatio = reachableDemand / Math.max(1, breakdown.cfg.gunCount * 2.4)
+    if (hourlyRatio <= 0.65) {
+      estimatedQueueMinutes = roundTo(hourlyRatio * 2.4, 1)
+    } else if (hourlyRatio <= 1.0) {
+      estimatedQueueMinutes = roundTo(1.56 + ((hourlyRatio - 0.65) / 0.35) * 5.94, 1)
+    } else {
+      estimatedQueueMinutes = roundTo(7.5 + (hourlyRatio - 1.0) * 14, 1)
+    }
+  }
+
+  return {
+    capexWan,
+    transformerLoadKva,
+    transformerCapacityKva,
+    estimatedQueueMinutes,
+  }
+}
+
+function checkCandidateResourceConstraints(cand, resource, constraints = {}) {
+  const reasons = []
+  const capex = Number(resource?.capexWan ?? cand?.capexWan)
+  const kvaLoad = Number(resource?.transformerLoadKva ?? cand?.transformerLoadKva)
+  const kvaCap = Number(resource?.transformerCapacityKva ?? cand?.transformerCapacityKva)
+  const queueMin = Number(resource?.estimatedQueueMinutes ?? cand?.estimatedQueueMinutes)
+
+  const maxBudget = constraints?.maxBudgetWan
+  const maxTotalKva = constraints?.maxTotalTransformerKva
+  const maxQueue = constraints?.maxQueueMinutes
+
+  if (Number.isFinite(kvaLoad) && Number.isFinite(kvaCap) && kvaLoad > kvaCap + 1e-6) {
+    reasons.push('transformer_capacity_exceeded')
+  }
+  if (maxQueue != null && Number.isFinite(maxQueue) && Number.isFinite(queueMin) && queueMin > maxQueue + 1e-6) {
+    reasons.push('queue_limit_exceeded')
+  }
+  if (maxBudget != null && Number.isFinite(maxBudget) && Number.isFinite(capex) && capex > maxBudget + 1e-6) {
+    reasons.push('budget_exceeded')
+  }
+  if (maxTotalKva != null && Number.isFinite(maxTotalKva) && Number.isFinite(kvaLoad) && kvaLoad > maxTotalKva + 1e-6) {
+    reasons.push('total_transformer_exceeded')
+  }
+  return reasons
+}
+
+function summarizeResourceUsage(selectedIds, resourceByCandidateId, constraints = {}) {
+  let totalCapexWan = 0
+  let totalTransformerKva = 0
+  let maxStationQueueMinutes = null
+  for (const cid of selectedIds) {
+    const res = resourceByCandidateId?.[cid] || {}
+    if (Number.isFinite(Number(res.capexWan))) totalCapexWan += Number(res.capexWan)
+    if (Number.isFinite(Number(res.transformerLoadKva))) totalTransformerKva += Number(res.transformerLoadKva)
+    if (Number.isFinite(Number(res.estimatedQueueMinutes))) {
+      const q = Number(res.estimatedQueueMinutes)
+      maxStationQueueMinutes = maxStationQueueMinutes === null ? q : Math.max(maxStationQueueMinutes, q)
+    }
+  }
+  return {
+    stationCount: selectedIds.length,
+    totalCapexWan: roundTo(totalCapexWan, 1),
+    maxBudgetWan: constraints?.maxBudgetWan ?? null,
+    totalTransformerKva: roundTo(totalTransformerKva, 1),
+    maxTotalTransformerKva: constraints?.maxTotalTransformerKva ?? null,
+    maxStationQueueMinutes: maxStationQueueMinutes === null ? null : roundTo(maxStationQueueMinutes, 1),
+    maxQueueMinutes: constraints?.maxQueueMinutes ?? null,
+  }
+}
+
+// L3 最大覆盖贪心求解（支持无约束基线与预算/配变/排队工程约束）
+export function solveGreedyMaxCoverage(options = {}) {
+  return solveConstrainedGreedyMaxCoverage({
+    ...options,
+    constraints: null,
+  })
+}
+
+export function solveConstrainedGreedyMaxCoverage({
   zoneGridIds = [],
   candidates = [],
   checklistByCandidateId = {},
@@ -749,14 +957,37 @@ export function solveGreedyMaxCoverage({
   demandByGridId = {},
   maxStations = 2,
   travelLimitMinutes = FIXED_SITE_TRAVEL_LIMIT_MIN,
+  constraints = null,
+  resourceByCandidateId = {},
 }) {
-  const budget = Math.max(0, Math.min(5, Math.floor(Number(maxStations) || 0)))
-  const eligibleCandidates = candidates.filter(cand => (
-    evaluateCandidateVerification(cand, checklistByCandidateId[cand.id]).eligible
-  ))
+  const budget = Math.max(0, Math.min(20, Math.floor(Number(maxStations) || 0)))
+  const safeConstraints = constraints || {}
+  const maxBudget = safeConstraints.maxBudgetWan ?? null
+  const maxTotalKva = safeConstraints.maxTotalTransformerKva ?? null
+
+  const rejectedCandidates = []
+  const eligibleCandidates = []
+  for (const cand of candidates) {
+    const ver = evaluateCandidateVerification(cand, checklistByCandidateId[cand.id])
+    if (!ver.eligible) continue
+    const res = resourceByCandidateId[cand.id] || {
+      capexWan: cand.capexWan,
+      transformerLoadKva: cand.transformerLoadKva,
+      transformerCapacityKva: cand.transformerCapacityKva,
+      estimatedQueueMinutes: cand.estimatedQueueMinutes,
+    }
+    const reasons = checkCandidateResourceConstraints(cand, res, safeConstraints)
+    if (reasons.length > 0) {
+      rejectedCandidates.push({ candidateId: cand.id, reasons })
+    } else {
+      eligibleCandidates.push(cand)
+    }
+  }
 
   const selectedIds = []
   const rounds = []
+  let usedBudgetWan = 0
+  let usedTransformerKva = 0
   let currentEval = evaluateSitePlan({
     zoneGridIds,
     gridBaselines,
@@ -769,9 +1000,22 @@ export function solveGreedyMaxCoverage({
   let stoppedReason = budget === 0 ? 'budget_zero' : 'budget_reached'
 
   for (let roundIdx = 1; roundIdx <= budget; roundIdx += 1) {
-    const remaining = eligibleCandidates.filter(c => !selectedIds.includes(c.id))
-    if (remaining.length === 0) {
+    const notSelected = eligibleCandidates.filter(c => !selectedIds.includes(c.id))
+    if (notSelected.length === 0) {
       stoppedReason = 'no_eligible_candidates'
+      break
+    }
+
+    const remaining = notSelected.filter((cand) => {
+      const res = resourceByCandidateId[cand.id] || cand
+      const cost = Number(res.capexWan) || 0
+      const kva = Number(res.transformerLoadKva) || 0
+      if (maxBudget != null && usedBudgetWan + cost > maxBudget + 1e-6) return false
+      if (maxTotalKva != null && usedTransformerKva + kva > maxTotalKva + 1e-6) return false
+      return true
+    })
+    if (remaining.length === 0) {
+      stoppedReason = 'resource_limit_reached'
       break
     }
 
@@ -790,7 +1034,7 @@ export function solveGreedyMaxCoverage({
       const marginalGrids = trialEval.newlyCoveredGridCount - currentEval.newlyCoveredGridCount
       const marginalPctPoints = roundTo(trialEval.planCoveragePct - currentEval.planCoveragePct, 1)
 
-      if (marginalDemand <= 0 && marginalGrids <= 0) continue
+      if (marginalDemand <= 0) continue
 
       if (
         !bestPick
@@ -822,6 +1066,9 @@ export function solveGreedyMaxCoverage({
 
     const prevCoveredSet = new Set(currentEval.newlyCoveredGridIds)
     const roundNewGrids = bestPick.trialEval.newlyCoveredGridIds.filter(gid => !prevCoveredSet.has(gid))
+    const chosenRes = resourceByCandidateId[bestPick.candidate.id] || bestPick.candidate
+    usedBudgetWan += Number(chosenRes.capexWan) || 0
+    usedTransformerKva += Number(chosenRes.transformerLoadKva) || 0
 
     selectedIds.push(bestPick.candidate.id)
     currentEval = bestPick.trialEval
@@ -844,6 +1091,232 @@ export function solveGreedyMaxCoverage({
     rounds,
     stoppedReason,
     evaluation: currentEval,
+    rejectedCandidates,
+    resourceUsage: summarizeResourceUsage(selectedIds, resourceByCandidateId, safeConstraints),
+  }
+}
+
+/** 零依赖前端同口径全局精确求解器（分支定界 Branch-and-Bound，与后端 MILP/BnB 等价）。 */
+export function solveExactMaxCoverage({
+  zoneGridIds = [],
+  candidates = [],
+  checklistByCandidateId = {},
+  gridBaselines = {},
+  candidateTravelMinutes = {},
+  demandByGridId = {},
+  maxStations = 2,
+  travelLimitMinutes = FIXED_SITE_TRAVEL_LIMIT_MIN,
+  constraints = null,
+  resourceByCandidateId = {},
+  nodeLimit = 120000,
+}) {
+  const budget = Math.max(0, Math.min(20, Math.floor(Number(maxStations) || 0)))
+  const safeConstraints = constraints || {}
+  const maxBudget = safeConstraints.maxBudgetWan ?? null
+  const maxTotalKva = safeConstraints.maxTotalTransformerKva ?? null
+
+  const greedySeed = solveConstrainedGreedyMaxCoverage({
+    zoneGridIds,
+    candidates,
+    checklistByCandidateId,
+    gridBaselines,
+    candidateTravelMinutes,
+    demandByGridId,
+    maxStations: budget,
+    travelLimitMinutes,
+    constraints: safeConstraints,
+    resourceByCandidateId,
+  })
+
+  // 建立建前尚未覆盖的有效网格表（带需求权重），便于位集合增量累加
+  const uncoveredGrids = []
+  const demandWeights = []
+  let hasAnyZeroOrValid = false
+  let totalValidDemand = 0
+  let blindDemand = 0
+  for (const gid of zoneGridIds) {
+    const val = demandByGridId?.[gid]
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      totalValidDemand += val
+      if (!gridBaselines?.[gid]?.baselineCovered) blindDemand += val
+    }
+  }
+  const hasAnyBlindGrid = zoneGridIds.some(gid => !gridBaselines?.[gid]?.baselineCovered)
+  const useDemandWeight = totalValidDemand > 1e-6 && (!hasAnyBlindGrid || blindDemand > 1e-6)
+
+  for (const gid of zoneGridIds) {
+    if (gridBaselines?.[gid]?.baselineCovered) continue
+    const rawDemand = demandByGridId?.[gid]
+    const w = useDemandWeight
+      ? (typeof rawDemand === 'number' && Number.isFinite(rawDemand) ? Math.max(0, rawDemand) : 0)
+      : 1
+    if (w > 0) hasAnyZeroOrValid = true
+    uncoveredGrids.push(gid)
+    demandWeights.push(w)
+  }
+
+  if (budget === 0 || !hasAnyZeroOrValid) {
+    return {
+      selectedIds: [...greedySeed.selectedIds].sort(),
+      optimal: true,
+      nodesExplored: 1,
+      evaluation: greedySeed.evaluation,
+      rejectedCandidates: greedySeed.rejectedCandidates,
+      resourceUsage: greedySeed.resourceUsage,
+    }
+  }
+
+  const limit = Number.isFinite(travelLimitMinutes) && travelLimitMinutes > 0
+    ? travelLimitMinutes
+    : FIXED_SITE_TRAVEL_LIMIT_MIN
+
+  const rejectedSet = new Set(greedySeed.rejectedCandidates.map(r => r.candidateId))
+  const nGrids = uncoveredGrids.length
+  const items = []
+  for (const cand of candidates) {
+    const ver = evaluateCandidateVerification(cand, checklistByCandidateId[cand.id])
+    if (!ver.eligible || rejectedSet.has(cand.id)) continue
+    const times = candidateTravelMinutes?.[cand.id] || {}
+    const coveredIndices = []
+    let soloGain = 0
+    for (let i = 0; i < nGrids; i += 1) {
+      const m = times[uncoveredGrids[i]]
+      if (typeof m === 'number' && Number.isFinite(m) && m >= 0 && m <= limit && demandWeights[i] > 0) {
+        coveredIndices.push(i)
+        soloGain += demandWeights[i]
+      }
+    }
+    if (soloGain <= 0) continue
+    const res = resourceByCandidateId[cand.id] || cand
+    items.push({
+      id: cand.id,
+      coveredIndices,
+      soloGain,
+      gridCount: coveredIndices.length,
+      cost: Number(res.capexWan) || 0,
+      kva: Number(res.transformerLoadKva) || 0,
+    })
+  }
+  items.sort((a, b) => (b.soloGain - a.soloGain) || (b.gridCount - a.gridCount) || a.id.localeCompare(b.id))
+
+  const seedSorted = [...greedySeed.selectedIds].sort()
+  let bestGain = greedySeed.evaluation?.gainedDemand ?? 0
+  let bestGridCount = greedySeed.evaluation?.newlyCoveredGridCount ?? 0
+  let bestIds = seedSorted
+
+  const coveredCount = new Int32Array(nGrids)
+  let nodesExplored = 0
+  let truncated = false
+
+  function isBetterExact(gain, gridCount, ids) {
+    if (gain > bestGain + 1e-9) return true
+    if (Math.abs(gain - bestGain) > 1e-9) return false
+    if (gridCount !== bestGridCount) return gridCount > bestGridCount
+    if (ids.length !== bestIds.length) return ids.length < bestIds.length
+    const aStr = ids.join('|')
+    const bStr = bestIds.join('|')
+    return aStr < bStr
+  }
+
+  function dfs(startIdx, chosenIds, usedBudget, usedKva, currentGain, currentGridCount) {
+    if (nodesExplored >= nodeLimit) {
+      truncated = true
+      return
+    }
+    nodesExplored += 1
+
+    const sorted = [...chosenIds].sort()
+    if (isBetterExact(currentGain, currentGridCount, sorted)) {
+      bestGain = currentGain
+      bestGridCount = currentGridCount
+      bestIds = sorted
+    }
+
+    const slotsLeft = budget - chosenIds.length
+    if (slotsLeft <= 0 || startIdx >= items.length) return
+
+    const branchList = []
+    for (let idx = startIdx; idx < items.length; idx += 1) {
+      const item = items[idx]
+      if (maxBudget != null && usedBudget + item.cost > maxBudget + 1e-6) continue
+      if (maxTotalKva != null && usedKva + item.kva > maxTotalKva + 1e-6) continue
+
+      let mGain = 0
+      let mGrids = 0
+      for (const gi of item.coveredIndices) {
+        if (coveredCount[gi] === 0) {
+          mGain += demandWeights[gi]
+          mGrids += 1
+        }
+      }
+      if (mGain <= 0) continue
+      branchList.push({ item, mGain, mGrids, origIdx: idx })
+    }
+
+    if (branchList.length === 0) return
+    branchList.sort((a, b) => (b.mGain - a.mGain) || (b.mGrids - a.mGrids) || a.item.id.localeCompare(b.item.id))
+
+    let optimistic = currentGain
+    for (let i = 0; i < Math.min(slotsLeft, branchList.length); i += 1) {
+      optimistic += branchList[i].mGain
+    }
+    if (optimistic < bestGain - 1e-9) return
+
+    for (const branch of branchList) {
+      if (truncated) break
+      const { item, mGain, mGrids, origIdx } = branch
+      for (const gi of item.coveredIndices) coveredCount[gi] += 1
+      chosenIds.push(item.id)
+
+      dfs(
+        origIdx + 1,
+        chosenIds,
+        usedBudget + item.cost,
+        usedKva + item.kva,
+        currentGain + mGain,
+        currentGridCount + mGrids,
+      )
+
+      chosenIds.pop()
+      for (const gi of item.coveredIndices) coveredCount[gi] -= 1
+    }
+  }
+
+  dfs(0, [], 0, 0, 0, 0)
+
+  const evaluation = evaluateSitePlan({
+    zoneGridIds,
+    gridBaselines,
+    candidateTravelMinutes,
+    demandByGridId,
+    selectedCandidateIds: bestIds,
+    travelLimitMinutes,
+  })
+
+  return {
+    selectedIds: bestIds,
+    optimal: !truncated,
+    nodesExplored,
+    evaluation,
+    rejectedCandidates: greedySeed.rejectedCandidates,
+    resourceUsage: summarizeResourceUsage(bestIds, resourceByCandidateId, safeConstraints),
+  }
+}
+
+export function compareSitingSolvers(options = {}) {
+  const greedy = solveConstrainedGreedyMaxCoverage(options)
+  const exact = solveExactMaxCoverage(options)
+  const gapDemand = roundTo(Math.max(0, (exact.evaluation?.gainedDemand ?? 0) - (greedy.evaluation?.gainedDemand ?? 0)), 3)
+  const gapPctPoints = roundTo(Math.max(0, (exact.evaluation?.planCoveragePct ?? 0) - (greedy.evaluation?.planCoveragePct ?? 0)), 1)
+  return {
+    greedy,
+    exact,
+    comparison: {
+      isGreedyOptimal: gapDemand <= 1e-4,
+      optimalityGapDemand: gapDemand,
+      optimalityGapRatePct: gapPctPoints,
+      exactProvenOptimal: Boolean(exact.optimal),
+    },
   }
 }
 
@@ -883,6 +1356,8 @@ export function buildComparisonPlans({
   candidateTravelMinutes = {},
   demandByGridId = {},
   greedyResult = null,
+  exactResult = null,
+  maxStations = 5,
   travelLimitMinutes = FIXED_SITE_TRAVEL_LIMIT_MIN,
 }) {
   const candidateById = new Map(candidates.map(c => [c.id, c]))
@@ -907,12 +1382,11 @@ export function buildComparisonPlans({
     }),
   })
 
-  // 2. 片区单站对比方案：优先纳入用户手动点选的自定义位置 + 片区预设候选（最多展示 4 条单站保持桌面紧凑）
-  const customFirst = [
+  // 2. 每个候选都可从列表或详情进入单站对比，自选位置优先列出。
+  const singleCandidates = [
     ...candidates.filter(c => c.sourceType === 'custom_map_pick'),
     ...candidates.filter(c => c.sourceType !== 'custom_map_pick'),
   ]
-  const singleCandidates = customFirst.slice(0, 4)
   for (const cand of singleCandidates) {
     const ver = evaluateCandidateVerification(cand, checklistByCandidateId[cand.id])
     const selectedIds = [cand.id]
@@ -942,17 +1416,16 @@ export function buildComparisonPlans({
   let comboLabel = ''
   let isGreedyCombo = false
 
-  if (greedyResult && greedyResult.selectedIds.length >= 2) {
+  if (greedyResult && greedyResult.selectedIds.length >= 2 && greedyResult.selectedIds.length <= maxStations) {
     comboIds = [...greedyResult.selectedIds]
     comboLabel = comboIds.map(id => candidateById.get(id)?.code || id).join(' + ')
     isGreedyCombo = true
-  } else if (singleCandidates.length >= 2) {
+  } else if (maxStations >= 2) {
     const eligiblePair = singleCandidates.filter(c => (
       evaluateCandidateVerification(c, checklistByCandidateId[c.id]).eligible
     )).slice(0, 2)
-    const fallbackPair = eligiblePair.length >= 2 ? eligiblePair : singleCandidates.slice(0, 2)
-    comboIds = fallbackPair.map(c => c.id)
-    comboLabel = fallbackPair.map(c => c.code).join(' + ')
+    comboIds = eligiblePair.map(c => c.id)
+    comboLabel = eligiblePair.map(c => c.code).join(' + ')
   }
 
   if (comboIds.length >= 2) {
@@ -977,6 +1450,40 @@ export function buildComparisonPlans({
         travelLimitMinutes,
       }),
     })
+  }
+
+  // 4. 全局精确最优对照方案（若 Exact 选址与当前已有单/组合方案不完全相同，单独追加可供一键切换对照）
+  const exactIds = Array.isArray(exactResult?.selectedIds) ? [...exactResult.selectedIds] : []
+  if (exactIds.length >= 1) {
+    const exactSetKey = [...exactIds].sort().join('|')
+    const matchedPlan = plans.find(p => [...p.selectedIds].sort().join('|') === exactSetKey)
+    if (matchedPlan) {
+      matchedPlan.isExactMatch = true
+    } else {
+      const exactLabel = `精确最优 ${exactIds.map(id => candidateById.get(id)?.code || id).join(' + ')}`
+      const hasExcluded = exactIds.some(id => {
+        const c = candidateById.get(id)
+        return c ? !evaluateCandidateVerification(c, checklistByCandidateId[id]).eligible : false
+      })
+      plans.push({
+        key: `exact_${exactIds.join('_')}`,
+        label: exactLabel,
+        shortLabel: exactLabel,
+        selectedIds: exactIds,
+        isGreedyMatch: false,
+        isExactMatch: true,
+        hasExcluded,
+        siteStatusLabel: summarizePlanSiteStatus(exactIds, candidateById, checklistByCandidateId),
+        evaluation: evaluateSitePlan({
+          zoneGridIds,
+          gridBaselines,
+          candidateTravelMinutes,
+          demandByGridId,
+          selectedCandidateIds: exactIds,
+          travelLimitMinutes,
+        }),
+      })
+    }
   }
 
   return plans

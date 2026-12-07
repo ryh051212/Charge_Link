@@ -69,6 +69,7 @@ const activeTab = ref('overview') // 'overview' | 'layers'
 const collapsed = ref(false)
 const searchQuery = ref('')
 const dropdownOpen = ref(false)
+const activeSuggestionIndex = ref(-1)
 const searchRootRef = ref(null)
 
 // 左侧悬浮岛右边缘调宽
@@ -149,16 +150,63 @@ const searchSuggestions = computed(() => {
   })
 })
 
+watch(searchSuggestions, () => {
+  activeSuggestionIndex.value = -1
+})
+
 function chooseSuggestion(item) {
   if (!item) return
   searchQuery.value = item.title
   dropdownOpen.value = false
+  activeSuggestionIndex.value = -1
   emit('select-search-suggestion', item)
 }
 
 function clearSearch() {
   searchQuery.value = ''
   dropdownOpen.value = false
+  activeSuggestionIndex.value = -1
+}
+
+function handleSearchKeydown(event) {
+  if (event.isComposing || event.keyCode === 229) return
+  const list = searchSuggestions.value
+  if (event.key === 'Escape') {
+    if (dropdownOpen.value) {
+      event.preventDefault()
+      event.stopPropagation()
+      dropdownOpen.value = false
+      activeSuggestionIndex.value = -1
+    }
+    return
+  }
+  if (event.key === 'ArrowDown') {
+    event.preventDefault()
+    if (!dropdownOpen.value) {
+      dropdownOpen.value = true
+      activeSuggestionIndex.value = list.length > 0 ? 0 : -1
+      return
+    }
+    if (list.length > 0) {
+      activeSuggestionIndex.value = (activeSuggestionIndex.value + 1) % list.length
+    }
+    return
+  }
+  if (event.key === 'ArrowUp') {
+    event.preventDefault()
+    if (list.length > 0) {
+      dropdownOpen.value = true
+      activeSuggestionIndex.value = activeSuggestionIndex.value <= 0
+        ? list.length - 1
+        : activeSuggestionIndex.value - 1
+    }
+    return
+  }
+  if (event.key === 'Enter' && dropdownOpen.value && list.length > 0) {
+    event.preventDefault()
+    const target = list[activeSuggestionIndex.value >= 0 ? activeSuggestionIndex.value : 0]
+    chooseSuggestion(target)
+  }
 }
 
 // ==================== 核心视觉模块 A：196px 圆头分段大圆环（地区数据背景） ====================
@@ -519,6 +567,7 @@ function handleHexRangeInput(event) {
           aria-label="搜索网格编号、充电站或地标"
           @focus="dropdownOpen = true"
           @input="dropdownOpen = true"
+          @keydown="handleSearchKeydown"
         />
         <button
           v-if="searchQuery"
@@ -531,17 +580,19 @@ function handleHexRangeInput(event) {
         </button>
 
         <div
-          v-if="dropdownOpen && searchSuggestions.length > 0"
+          v-if="dropdownOpen && (searchSuggestions.length > 0 || searchQuery.trim())"
           class="suggestion-popover"
           role="listbox"
           aria-label="搜索联想结果"
         >
           <button
-            v-for="item in searchSuggestions"
+            v-for="(item, idx) in searchSuggestions"
             :key="item.key"
             type="button"
             role="option"
             class="suggestion-row"
+            :class="{ 'is-active': idx === activeSuggestionIndex }"
+            @mouseenter="activeSuggestionIndex = idx"
             @click="chooseSuggestion(item)"
           >
             <span class="suggestion-dot" :style="{ backgroundColor: item.badgeColor || '#2563eb' }"></span>
@@ -550,6 +601,9 @@ function handleHexRangeInput(event) {
               <small class="suggestion-sub">{{ item.subtitle }}</small>
             </span>
           </button>
+          <div v-if="searchSuggestions.length === 0" class="suggestion-empty">
+            未找到匹配「{{ searchQuery.trim() }}」的网格、充电站或地标
+          </div>
         </div>
       </div>
 
@@ -961,11 +1015,11 @@ function handleHexRangeInput(event) {
         <label class="layer-toggle-row">
           <span class="layer-label">
             <span class="layer-swatch is-station"></span>
-            <span>现有充电站点（{{ ctx.stationTotalCount ?? 0 }}）</span>
+            <span>现有充电站点（{{ ctx.stationsLoaded ? (ctx.stationTotalCount ?? 0) : '—' }}）</span>
           </span>
           <input
             type="checkbox"
-            :checked="ctx.stationsVisible !== false"
+            :checked="Boolean(ctx.stationsVisible)"
             @change="emit('toggle-stations')"
           />
         </label>
@@ -973,7 +1027,7 @@ function handleHexRangeInput(event) {
         <label class="layer-toggle-row">
           <span class="layer-label">
             <span class="layer-swatch is-poi"></span>
-            <span>五类功能 POI（{{ ctx.poiTotalCount ?? 0 }}）</span>
+            <span>五类功能 POI（{{ ctx.poiLoaded ? (ctx.poiTotalCount ?? 0) : '—' }}）</span>
           </span>
           <input
             type="checkbox"
@@ -1371,6 +1425,31 @@ function handleHexRangeInput(event) {
   gap: 8px;
   text-align: left;
   cursor: pointer;
+}
+
+.suggestion-row.is-active {
+  background: rgba(37, 99, 235, 0.08);
+}
+
+.suggestion-empty {
+  padding: 10px 12px;
+  font-size: 11.5px;
+  color: #64748b;
+  text-align: center;
+}
+
+:global(:root[data-theme="dark"]) .suggestion-popover {
+  background: rgba(26, 26, 32, 0.96);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+:global(:root[data-theme="dark"]) .suggestion-row.is-active,
+:global(:root[data-theme="dark"]) .suggestion-row:hover {
+  background: rgba(16, 232, 160, 0.12);
+}
+
+:global(:root[data-theme="dark"]) .suggestion-empty {
+  color: #a1a1aa;
 }
 
 .suggestion-row:last-child { border-bottom: none; }

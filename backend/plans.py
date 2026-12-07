@@ -7,6 +7,10 @@
 4. 局部更新（PATCH）使用“列名白名单 + 只更新传入字段”，绝不误改未传字段，也防止注入非法列名。
 """
 import json
+import threading
+
+_plans_schema_lock = threading.Lock()
+_plans_schema_dsns: set[str] = set()
 
 # 建表 + 复合索引 SQL：
 # - id SERIAL PRIMARY KEY：自增主键
@@ -99,7 +103,16 @@ def _row_to_plan_dict(row: tuple) -> dict:
 
 
 def ensure_plans_table(conn) -> None:
-    """确保 siting_plans 表与复合索引已存在（幂等初始化）。"""
+    """确保 siting_plans 表与复合索引已存在；对同一真实连接库按进程单次初始化，避免每次只读 GET 申请表级 DDL 锁。"""
+    dsn = getattr(conn, "dsn", None)
+    if isinstance(dsn, str) and dsn:
+        with _plans_schema_lock:
+            if dsn in _plans_schema_dsns:
+                return
+            with conn.cursor() as cur:
+                cur.execute(CREATE_PLANS_TABLE_SQL)
+            _plans_schema_dsns.add(dsn)
+        return
     with conn.cursor() as cur:
         cur.execute(CREATE_PLANS_TABLE_SQL)
 
@@ -162,9 +175,10 @@ def list_plans(
         where_params.append(scenario.strip())
 
     if keyword and keyword.strip():
-        # ILIKE 是 PostgreSQL 的不区分大小写模糊匹配；%...% 表示包含该关键词即可命中
+        # PostgreSQL ILIKE 默认以 \ 作为转义符，先转义 \ % _ 避免用户输入通配符命中全表
+        escaped = keyword.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         where_clauses.append("(name ILIKE %s OR note ILIKE %s)")
-        pattern = f"%{keyword.strip()}%"
+        pattern = f"%{escaped}%"
         where_params.extend([pattern, pattern])
 
     where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""

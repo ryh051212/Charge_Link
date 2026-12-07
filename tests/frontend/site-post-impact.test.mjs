@@ -2,10 +2,21 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
+  buildSiteDecisionImpact,
   buildSitePostConstructionImpact,
+  classifyNeighborStationOutcome,
   classifyReliefImpactTier,
   computeGiniCoefficient,
   computeLocalHexImpact,
+  computeLorenzCurve,
+  computeMarginalCoverageSeries,
+  computePlanInvestment,
+  computePlanStationRelief,
+  computeSpatialCoverageAndEquity,
+  computeZoneAccessibilityComparison,
+  findNearestSubstationInfo,
+  LAND_ACQUISITION_MODES,
+  PLAN_FINANCE_SCENARIOS,
 } from '../../frontend/src/features/sites/models/sitePostImpact.js'
 
 test('computeGiniCoefficient 对极小样例满足手算解析值', () => {
@@ -13,6 +24,131 @@ test('computeGiniCoefficient 对极小样例满足手算解析值', () => {
   // [0, 0, 10]：sum=10, n=3, weighted=(-2*0 + 0*0 + 2*10)=20 -> 20 / 30 = 0.667
   assert.equal(computeGiniCoefficient([0, 0, 10]), 0.667)
   assert.equal(computeGiniCoefficient([]), 0)
+})
+
+test('组合分流每格只分给更快的一站，盲区与未提速需求不转移', () => {
+  const oldStation = { id: 'old', lng: 113.8, lat: 34, dcGuns: 8, publicAccess: true }
+  const candidates = [
+    { id: 'a', code: 'A', coordinates: [113.81, 34] },
+    { id: 'b', code: 'B', coordinates: [113.82, 34] },
+  ]
+  const zoneGridIds = ['east', 'west', 'same', 'blind', 'east']
+  const gridBaselines = {
+    east: { baselineStationId: 'old', baselineMinutes: 8 },
+    west: { baselineStationId: 'old', baselineMinutes: 8 },
+    same: { baselineStationId: 'old', baselineMinutes: 8 },
+    blind: { baselineStationId: 'old', baselineMinutes: 12 },
+  }
+  const candidateTravelMinutes = {
+    a: { east: 4, west: 6, same: 8, blind: 1 },
+    b: { east: 6, west: 4, same: 10, blind: 2 },
+  }
+  const demandSnapshot = {
+    detailsByGridId: new Map(zoneGridIds.map(id => [id, { estimatedOwnerScale: 100 }])),
+  }
+  const options = { candidates, zoneGridIds, gridBaselines, candidateTravelMinutes, demandSnapshot, stations: [oldStation] }
+  const report = computePlanStationRelief(options)
+  assert.equal(report.status, 'ready')
+  assert.equal(report.shiftedOwners, 42)
+  assert.equal(report.relievedStations.length, 1)
+  const [row] = report.relievedStations
+  assert.deepEqual(row.coordinates, [113.8, 34])
+  assert.deepEqual(row.destinations.map(target => [target.code, target.shiftedOwners]), [['A', 21], ['B', 21]])
+  assert.equal(row.offloadPct, 14)
+  assert.equal(row.afterLoadPct, Number((row.beforeLoadPct * 0.86).toFixed(1)))
+  assert.ok(row.afterQueueMin <= row.beforeQueueMin)
+
+  const oneStation = computePlanStationRelief({ ...options, candidates: candidates.slice(0, 1) })
+  assert.equal(oneStation.shiftedOwners, 31.5)
+  const limited = computePlanStationRelief({ ...options, stationConfig: { gunCount: 2 } })
+  assert.ok(Math.abs(limited.shiftedOwners - 4 * 360 / 35) < 1e-10)
+  assert.equal(computePlanStationRelief({ ...options, candidates: [] }).status, 'baseline')
+  assert.equal(computePlanStationRelief({ ...options, stations: [] }).status, 'unavailable')
+  assert.equal(computePlanStationRelief({ ...options, candidateTravelMinutes: {} }).status, 'unavailable')
+  assert.equal(computePlanStationRelief({ ...options, candidateTravelMinutes: { a: {}, b: {} } }).status, 'ready')
+})
+
+test('组合投资按各站配置相加，单站回本与组合回本使用各自测算状态', () => {
+  const candidates = [
+    { id: 'a', code: 'A', estimatedLandPricePerM2: 1400, stationConfig: { gunCount: 6 } },
+    { id: 'b', code: 'B', estimatedLandPricePerM2: 2300, stationConfig: { gunCount: 12 } },
+  ]
+  const first = computePlanInvestment({ candidates: candidates.slice(0, 1) })
+  const second = computePlanInvestment({ candidates: candidates.slice(1) })
+  const combined = computePlanInvestment({ candidates })
+  assert.deepEqual(combined.sites.map(site => site.id), ['a', 'b'])
+  assert.equal(combined.totalInvestWan, Number((first.totalInvestWan + second.totalInvestWan).toFixed(1)))
+  assert.ok(first.paybackYears > 0)
+  assert.equal(combined.paybackYears, undefined)
+  assert.equal(combined.financeStatus, 'unavailable')
+  assert.equal(computePlanInvestment(), null)
+})
+
+test('组合按分时车程区分补盲和分流，去重后折算全天用电与年净收益', () => {
+  const candidates = [
+    { id: 'a', code: 'A', estimatedLandPricePerM2: 1400 },
+    { id: 'b', code: 'B', estimatedLandPricePerM2: 2300 },
+  ]
+  const zoneGridIds = ['infill', 'diverted', 'infill']
+  const demandSnapshot = {
+    detailsByGridId: new Map([
+      ['infill', { ownerScaleBreakdown: [{ id: 'work', poiCount: 1, totalCategoryPois: 4 }] }],
+      ['diverted', { ownerScaleBreakdown: [{ id: 'work', poiCount: 2, totalCategoryPois: 4 }] }],
+    ]),
+  }
+  const gridBaselines = {
+    infill: { baselineCovered: false, baselineMinutes: 14, baselineStationId: 'distant' },
+    diverted: { baselineCovered: true, baselineMinutes: 8, baselineStationId: 'old' },
+  }
+  const financeScenarios = Object.fromEntries(PLAN_FINANCE_SCENARIOS.map(({ key }) => [key, {
+    gridBaselines,
+    candidateTravelMinutes: { a: {}, b: {} },
+  }]))
+  financeScenarios.weekday_morning.candidateTravelMinutes = {
+    a: { infill: 4, diverted: 6 },
+    b: { infill: 5, diverted: 4 },
+  }
+  financeScenarios.weekend_afternoon.candidateTravelMinutes = {
+    a: { infill: 4, diverted: 8 },
+    b: { infill: 4, diverted: 9 },
+  }
+  const options = { candidates, zoneGridIds, demandSnapshot, financeScenarios }
+  const report = computePlanInvestment(options)
+  const [siteA, siteB] = report.sites
+  const weekdayInfill = 226.59 / 4
+  const weekdayDiverted = 226.59 / 2 * 0.21
+  const weekdayEnergy = (weekdayInfill + weekdayDiverted) * 36
+  const weekendEnergy = 217.57 / 4 * 36
+  const annualRevenue = (weekdayEnergy * 5 + weekendEnergy * 2) / 7 * 0.38 * 0.78 * 365 / 10000
+
+  assert.equal(report.financeStatus, 'ready')
+  assert.equal(siteA.infillStarts, weekdayInfill)
+  assert.equal(siteA.divertedStarts, 0)
+  assert.equal(siteB.infillStarts, 0)
+  assert.ok(Math.abs(siteB.divertedStarts - weekdayDiverted) < 1e-10)
+  assert.ok(Math.abs(report.dailyEnergyKwh - weekdayEnergy) < 1e-10)
+  assert.ok(Math.abs(report.annualNetRevenueWan - annualRevenue) < 1e-10)
+  assert.ok(Math.abs(report.paybackYears - report.totalInvestWan / annualRevenue) < 1e-10)
+
+  const weekend = computePlanInvestment({ ...options, dayType: 'weekend', candidates: [...candidates].reverse() })
+  assert.equal(weekend.dailyEnergyKwh, weekendEnergy)
+  assert.equal(weekend.sites.find(site => site.id === 'b').dailyEnergyKwh, 0)
+  assert.equal(weekend.annualNetRevenueWan, report.annualNetRevenueWan)
+
+  // 两类需求使用同一承接上限，低功率方案由时段电量上限约束。
+  financeScenarios.weekday_morning.candidateTravelMinutes.b = {}
+  const limited = computePlanInvestment({ ...options, stationConfig: { gunCount: 2, gunPowerKw: 60 } })
+  assert.ok(Math.abs(limited.dailyEnergyKwh - 2 * 60 * 0.58 * 6) < 1e-10)
+  assert.ok(limited.infillStarts > 0 && limited.divertedStarts > 0)
+  assert.ok(Math.abs(limited.infillStarts / limited.divertedStarts - weekdayInfill / (weekdayDiverted / 2)) < 1e-10)
+
+  for (const scenario of Object.values(financeScenarios)) scenario.candidateTravelMinutes = { a: {}, b: {} }
+  const zeroDemand = computePlanInvestment(options)
+  assert.equal(zeroDemand.financeStatus, 'ready')
+  assert.equal(zeroDemand.annualNetRevenueWan, 0)
+  assert.equal(zeroDemand.paybackYears, null)
+  delete financeScenarios.weekend_night
+  assert.equal(computePlanInvestment(options).financeStatus, 'unavailable')
 })
 
 test('buildSitePostConstructionImpact 完整输出四维建后影响评估且严格处理不可建候选', () => {
@@ -28,7 +164,7 @@ test('buildSitePostConstructionImpact 完整输出四维建后影响评估且严
   const zoneGridIds = ['H1', 'H2', 'H3']
   const gridBaselines = {
     H1: { gridId: 'H1', baselineMinutes: 14.0, baselineCovered: false },
-    H2: { gridId: 'H2', baselineMinutes: 3.5, baselineCovered: true },
+    H2: { gridId: 'H2', baselineMinutes: 3.5, baselineCovered: true, baselineStationId: 'st_near_busy' },
     H3: { gridId: 'H3', baselineMinutes: 12.5, baselineCovered: false },
   }
   const candidateTravelMinutes = {
@@ -39,7 +175,7 @@ test('buildSitePostConstructionImpact 完整输出四维建后影响评估且严
     districtMeanIndex: 15,
     detailsByGridId: new Map([
       ['H1', { demandIndex: 24, stations: [] }],
-      ['H2', { demandIndex: 18, stations: [{ id: 's1' }] }],
+      ['H2', { demandIndex: 18, estimatedOwnerScale: 20, stations: [{ id: 'st_near_busy' }] }],
       ['H3', { demandIndex: 10, stations: [] }],
     ]),
   }
@@ -142,8 +278,8 @@ test('buildSitePostConstructionImpact 完整输出四维建后影响评估且严
   assert.equal(impact.spatial.gridDemandChanges.filter(g => g.newlyCovered).length, 2)
   assert.ok(impact.spatial.gridDemandChanges.some(g => g.pressureDrop > 0), '补盲/提速网格应产生正向需求减压')
 
-  // 维度 2：周边老站减压与排队改善（自动过滤停运站，仅保留 2 座在服站且按距离排序，并按影响强度分级着色）
-  assert.equal(impact.relief.relievedStations.length, 2)
+  // 只有原来覆盖 H2 的既有站有可分流需求，两格盲区只计入覆盖改善。
+  assert.equal(impact.relief.relievedStations.length, 1)
   assert.equal(impact.relief.relievedStations[0].id, 'st_near_busy')
   assert.ok(impact.relief.relievedStations[0].loadDropPct > 0)
   assert.ok(impact.relief.relievedStations[0].afterLoadPct < impact.relief.relievedStations[0].beforeLoadPct)
@@ -235,10 +371,6 @@ test('computeLocalHexImpact 聚焦建设所在六边形局域减压并识别真�
       { id: 's_old', coordinates: [113.819, 34.035], insideBoundary: true, statusKey: 'available', publicAccess: true, dcGuns: 8, acGuns: 0 },
     ],
     stationConfig: { tier: 'standard', gunCount: 10, gunPowerKw: 120 },
-    relief: {
-      relievedStations: [{ id: 's_old', loadDropPct: 14.5 }],
-      maxQueueDropMin: 2.6,
-    },
   })
 
   assert.ok(local)
@@ -254,5 +386,123 @@ test('computeLocalHexImpact 聚焦建设所在六边形局域减压并识别真�
   // 高需求的「正东」方向应排在首位为主减压方向
   assert.equal(local.primaryDirections[0].key, 'E')
   assert.equal(local.primaryDirections[0].label, '正东')
-  assert.equal(local.summary.maxStationLoadDropPct, 14.5)
+})
+
+test('洛伦兹曲线、圈层可达性对比与边际递增曲线满足手算样例', () => {
+  // 1. 洛伦兹曲线手算：[1, 1, 2, 6]，sum=10，4段采样：0, 0.1, 0.2, 0.4, 1.0
+  assert.deepEqual(computeLorenzCurve([1, 1, 2, 6], 4), [
+    { x: 0, y: 0 },
+    { x: 0.25, y: 0.1 },
+    { x: 0.5, y: 0.2 },
+    { x: 0.75, y: 0.4 },
+    { x: 1, y: 1 },
+  ])
+  assert.deepEqual(computeLorenzCurve([]), [{ x: 0, y: 0 }, { x: 1, y: 1 }])
+
+  // 2. 圈层可达性分组均值
+  const zoneBars = computeZoneAccessibilityComparison([
+    { baselineCovered: true, beforeMinutes: 3.0, afterMinutes: 3.0 },
+    { baselineCovered: true, beforeMinutes: 8.5, afterMinutes: 5.5 },
+    { baselineCovered: false, beforeMinutes: 14.0, afterMinutes: 6.0 },
+    { baselineCovered: false, beforeMinutes: null, afterMinutes: null },
+  ])
+  assert.equal(zoneBars.find(b => b.key === 'core').beforeAvgMin, 3)
+  assert.equal(zoneBars.find(b => b.key === 'near').beforeAvgMin, null)
+  assert.equal(zoneBars.find(b => b.key === 'edge').dropMin, 3)
+  assert.equal(zoneBars.find(b => b.key === 'blind').gridCount, 2)
+  assert.equal(zoneBars.find(b => b.key === 'blind').dropMin, 8)
+
+  // 3. 边际递增与完整空间评估集成
+  const spatial = computeSpatialCoverageAndEquity({
+    zoneGridIds: ['g1', 'g2'],
+    gridBaselines: {
+      g1: { baselineCovered: false, baselineMinutes: 14 },
+      g2: { baselineCovered: false, baselineMinutes: 15 },
+    },
+    candidateTravelMinutes: {
+      c1: { g1: 4, g2: 12 },
+      c2: { g1: 8, g2: 5 },
+    },
+    demandByGridId: { g1: 10, g2: 10 },
+    selectedCandidateIds: ['c1', 'c2'],
+  })
+  assert.deepEqual(spatial.marginalCoverageSeries.map(s => [s.step, s.coveragePct, s.marginalGainPct]), [
+    [0, 0, 0],
+    [1, 50, 50],
+    [2, 100, 50],
+  ])
+  assert.ok(spatial.lorenzCurve.before.length >= 2)
+  assert.ok(spatial.lorenzCurve.after.length >= 2)
+  assert.equal(spatial.zoneAccessibilityBars.length, 4)
+})
+
+test('buildSiteDecisionImpact 正确识别老站复活与存量蚕食、挂钩变电站外线并区分三模式 CAPEX', () => {
+  assert.equal(LAND_ACQUISITION_MODES.length, 3)
+  assert.equal(classifyNeighborStationOutcome({ beforeLoadPct: 92, afterLoadPct: 74, offloadPct: 19 }).key, 'revived')
+  assert.equal(classifyNeighborStationOutcome({ beforeLoadPct: 48, afterLoadPct: 39, offloadPct: 18 }).key, 'cannibal')
+  assert.equal(classifyNeighborStationOutcome({ beforeLoadPct: 76, afterLoadPct: 65, offloadPct: 14 }).key, 'relieved')
+  assert.equal(classifyNeighborStationOutcome({ beforeLoadPct: 62, afterLoadPct: 59, offloadPct: 4 }).key, 'mild')
+
+  const subFeatures = [
+    {
+      geometry: { coordinates: [113.83, 34.04] },
+      properties: { name: '魏都东变电站', voltage_kv_max: 110 },
+    },
+    {
+      geometry: { coordinates: [113.9, 34.1] },
+      properties: { name: '远郊变电站', voltage_kv_max: 220 },
+    },
+  ]
+  const nearest = findNearestSubstationInfo([113.82, 34.035], subFeatures)
+  assert.equal(nearest.name, '魏都东变电站')
+  assert.ok(nearest.distKm > 0.5 && nearest.distKm < 2.0)
+  assert.ok(nearest.lineCostWan >= 4)
+
+  const baseInput = {
+    candidates: [{ id: 'S09', code: 'S09', coordinates: [113.82, 34.035], estimatedLandPricePerM2: 2600 }],
+    stationConfig: { tier: 'standard', gunCount: 10, gunPowerKw: 120 },
+    localImpact: {
+      summary: { beforeAvgMin: 7.4, afterAvgMin: 4.8, newlyCoveredCount: 3 },
+      localGrids: [
+        { gridId: 'H042', isAnchor: true, newlyCovered: false, beforeMinutes: 7.4, afterMinutes: 1.2, dropMin: 6.2, reliefPct: 48, centroid: [113.82, 34.035] },
+        { gridId: 'H043', isAnchor: false, newlyCovered: true, beforeMinutes: 12.1, afterMinutes: 4.3, dropMin: 7.8, reliefPct: 60, centroid: [113.825, 34.036] },
+      ],
+    },
+    stationRelief: {
+      relievedStations: [
+        { id: 'st1', name: '过载老站', shiftedOwners: 32, offloadPct: 19, beforeLoadPct: 91, afterLoadPct: 73, beforeQueueMin: 12, afterQueueMin: 2, coordinates: [113.818, 34.032] },
+      ],
+    },
+    investment: { dailyEnergyKwh: 3200, infillStarts: 24, divertedStarts: 56 },
+    substations: subFeatures,
+  }
+  const coopReport = buildSiteDecisionImpact({ ...baseInput, landMode: 'coop' })
+  const buyReport = buildSiteDecisionImpact({ ...baseInput, landMode: 'buy' })
+
+  assert.equal(coopReport.neighbors.revivedCount, 1)
+  assert.equal(coopReport.neighbors.cannibalCount, 0)
+  assert.equal(coopReport.flows.infillPct + coopReport.flows.healthyReliefPct + coopReport.flows.cannibalPct, 100)
+  assert.equal(coopReport.journey.beforeTotalMin, Number((coopReport.journey.beforeDrive + coopReport.journey.beforeQueue).toFixed(1)))
+  assert.equal(coopReport.journey.afterTotalMin, Number((coopReport.journey.afterDrive + coopReport.journey.afterQueue).toFixed(1)))
+  assert.ok(coopReport.journey.savedTotalMin > 0)
+  assert.ok(coopReport.concreteSources.some(s => s.kind === 'station' && s.label === '过载老站'))
+  assert.ok(coopReport.concreteSources.some(s => s.kind === 'grid' && s.label.includes('H043')))
+  assert.equal(coopReport.finance.npvSeries.length, 11)
+  assert.ok(buyReport.finance.totalCapexWan > coopReport.finance.totalCapexWan)
+  assert.equal(coopReport.nearestSubstation.name, '魏都东变电站')
+
+  // 低负荷老站大比例分流应触发蚕食预警
+  const cannibalReport = buildSiteDecisionImpact({
+    ...baseInput,
+    localImpact: { summary: { beforeAvgMin: 4.0, afterAvgMin: 3.5, newlyCoveredCount: 0 } },
+    investment: { dailyEnergyKwh: 1200, infillStarts: 0, divertedStarts: 40 },
+    stationRelief: {
+      relievedStations: [
+        { id: 'st2', name: '空闲老站', shiftedOwners: 40, offloadPct: 18, beforeLoadPct: 45, afterLoadPct: 37, beforeQueueMin: 0, afterQueueMin: 0 },
+      ],
+    },
+  })
+  assert.equal(cannibalReport.neighbors.cannibalCount, 1)
+  assert.equal(cannibalReport.verdict.grade, 'D')
+  assert.equal(buildSiteDecisionImpact({ candidates: [] }), null)
 })

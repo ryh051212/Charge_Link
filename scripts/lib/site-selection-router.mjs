@@ -19,7 +19,7 @@ import {
 // 3. 供离线脚本（build-site-selection-scenarios.mjs）与 Vite 实时点选接口（/api/site-selection/evaluate-point）共用，
 //    保证手动点击选址与预设候选使用 100% 相同的道路耗时和可建性判别标准。
 
-export const L01_SITE_SELECTION_VERSION = 'L01_site_selection_10min_20261125_v2'
+export const L01_SITE_SELECTION_VERSION = 'L01_site_selection_10min_20261204_v3'
 export const FIXED_TRAVEL_LIMIT_MIN = 10
 export const TRAVEL_LIMIT_SEC = FIXED_TRAVEL_LIMIT_MIN * 60
 export const MAX_EXPLORE_SEC = 1800
@@ -557,14 +557,24 @@ export function isStationAvailableAtScenario(props = {}, timePeriod = 'morning')
   if (props.inside_boundary === false) return false
   if (props.public_access === false) return false
   if (props.operation_status === 'offline' || props.operation_status === 'closed') return false
-  const hour = SCENARIO_CLOCK_HOURS[timePeriod] ?? 9
-  const text = String(props.open_hours || '24小时')
-  if (/24|全天|00:00-24:00/.test(text)) return true
-  const m = text.match(/(\d{1,2}):(\d{2})\s*[-–至]\s*(\d{1,2}):(\d{2})/)
-  if (m) {
-    const startH = Number(m[1]) + Number(m[2]) / 60
-    const endH = Number(m[3]) + Number(m[4]) / 60
-    if (endH > startH) return hour + 0.5 >= startH && hour + 0.5 <= endH
+
+  const text = String(props.opening_hours ?? '').trim() || String(props.open_hours ?? '').trim()
+  if (text === '暂停开放' || props.daily_open_hours === 0) return false
+
+  const sampleHour = (SCENARIO_CLOCK_HOURS[timePeriod] ?? 9) + 0.5
+  const range = text.match(/(\d{1,2}):(\d{2})\s*[-–~至]\s*(\d{1,2}):(\d{2})/)
+  if (range) {
+    const startHour = Number(range[1]) + Number(range[2]) / 60
+    const endHour = Number(range[3]) + Number(range[4]) / 60
+    if (startHour === endHour) return true
+    if (startHour < endHour) return sampleHour >= startHour && sampleHour < endHour
+    return sampleHour >= startHour || sampleHour < endHour
+  }
+
+  // 只有每日时长时，沿用服务看板从 08:00 起算的情景窗口。
+  const dailyHours = props.daily_open_hours ?? Number(text.match(/(\d{1,2})\s*h/i)?.[1])
+  if (dailyHours > 0 && dailyHours < 24) {
+    return sampleHour >= 8 && sampleHour < Math.min(24, 8 + dailyHours)
   }
   return true
 }
@@ -1091,26 +1101,6 @@ export function evaluateCustomSitePoint({
     const snap = snapMetricPoint(cx, cy, CANDIDATE_SNAP_MAX_M, router.segGrid, router.routableEdges, {
       excludeMotorway: true,
     })
-    const travelMinutes = {}
-    if (insideBoundary && snap) {
-      const nodeCosts = runReverseNodeCosts(snap, router, safeScenario, MAX_EXPLORE_SEC)
-      if (nodeCosts) {
-        for (const h of router.hexItems) {
-          if (!h.extendedSnap) continue
-          const sec = computeTravelSecondsFromSnap(
-            h.extendedSnap,
-            snap,
-            nodeCosts,
-            router.routableEdges,
-            safeScenario,
-          )
-          if (sec <= MAX_EXPLORE_SEC) {
-            travelMinutes[h.gridId] = roundTo(sec / 60, 1)
-          }
-        }
-      }
-    }
-
     const targetHex = findNearestGrid(clickCoords, router.hexItems)
     const zoneId = insideBoundary
       ? (targetHex?.zoneId || classifyWeiduInternalZone(clickCoords[0], clickCoords[1]))
@@ -1172,7 +1162,6 @@ export function evaluateCustomSitePoint({
       stationConfig: normalizedStationConfig,
     })
 
-    const feasible = Boolean(insideBoundary && snap)
     const checks = [
       {
         key: 'boundary',
@@ -1186,13 +1175,36 @@ export function evaluateCustomSitePoint({
       {
         key: 'spacing',
         label: '既有站避让',
-        passed: roundedStationDist == null || roundedStationDist >= safeStationClearanceM,
+        // 显示距离可取整，判定必须使用原始米数。
+        passed: nearestStationDistM >= safeStationClearanceM,
         isSoft: false,
         detail: nearestStation
           ? `距最近既有公开站「${nearestStation.name}」${roundedStationDist} m`
           : '周边无紧邻既有公开站',
       },
+      {
+        key: 'road_access',
+        label: '普通道路接入',
+        passed: Boolean(snap),
+        isSoft: false,
+        detail: snap ? '自选落点可接入普通道路' : '自选落点无法接入普通道路',
+      },
     ]
+    const blockReasons = checks.filter(check => !check.isSoft && !check.passed).map(check => check.detail)
+    const feasible = blockReasons.length === 0
+    const travelMinutes = {}
+    if (feasible) {
+      const nodeCosts = runReverseNodeCosts(snap, router, safeScenario, MAX_EXPLORE_SEC)
+      if (nodeCosts) {
+        for (const h of router.hexItems) {
+          if (!h.extendedSnap) continue
+          const sec = computeTravelSecondsFromSnap(
+            h.extendedSnap, snap, nodeCosts, router.routableEdges, safeScenario,
+          )
+          if (sec <= MAX_EXPLORE_SEC) travelMinutes[h.gridId] = roundTo(sec / 60, 1)
+        }
+      }
+    }
 
     return {
       pinExact: true,
@@ -1213,9 +1225,9 @@ export function evaluateCustomSitePoint({
       gridId: insideBoundary ? (targetHex?.gridId || null) : null,
       feasible,
       verdictKey: feasible ? 'feasible_pending' : 'blocked',
-      verdictLabel: feasible ? '自选空地落点 · 待踏勘' : '自选点距普通道路过远',
+      verdictLabel: feasible ? '自选空地落点 · 待踏勘' : blockReasons[0],
       checks,
-      blockReasons: checks.filter(c => !c.isSoft && !c.passed).map(c => c.detail),
+      blockReasons,
       snapDistM: snap ? Math.round(snap.distM) : null,
       snappedRoadName: snap?.roadName || null,
       nearestExistingStation: nearestStation ? {

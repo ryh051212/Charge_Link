@@ -62,4 +62,8 @@ docs/learning/*
 !docs/learning/2026-12-02-服务监控情景与面积覆盖.md
 !docs/learning/2026-12-02-需求网格跨模块分析.md
 !docs/learning/2026-12-02-需求首屏读图与热点定位.md
+!docs/learning/2026-12-04-既有站影响对照.md
+!docs/learning/2026-12-04-组合方案回本.md
+!docs/learning/2026-12-04-选址三项核验修复.md
+!docs/learning/2026-12-05-单站逐枪监控与轻量孪生状态机.md
 *.ai.md

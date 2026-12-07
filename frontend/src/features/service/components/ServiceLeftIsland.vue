@@ -417,7 +417,10 @@ const enrichedStations = computed(() => {
       tagTone = 'muted'
     }
 
-    const totalGuns = (st.dcGuns ?? 0) + (st.acGuns ?? 0)
+    const hasKnownGuns = st.dcGuns != null || st.acGuns != null || st.gunCount != null
+    const totalGuns = st.dcGuns != null || st.acGuns != null
+      ? (st.dcGuns ?? 0) + (st.acGuns ?? 0)
+      : (st.gunCount ?? 0)
     const priority = (st.id === props.selectedStationId ? 1000 : 0)
       + (st.insideBoundary ? 50 : 0)
       + (isOpen && loadPct != null && loadPct >= 85 ? 40 : 0)
@@ -440,7 +443,7 @@ const enrichedStations = computed(() => {
       tagTone,
       totalGuns,
       powerText: st.installedPowerKw != null ? `${Math.round(st.installedPowerKw)} kW` : '功率待补',
-      gunText: totalGuns > 0 ? `${totalGuns} 枪` : '枪数待补',
+      gunText: hasKnownGuns ? `${totalGuns} 枪` : '枪数待补',
       priority,
     }
   })
@@ -635,8 +638,8 @@ function openFilteredSites(filterKey) {
         <button
           type="button"
           class="telemetry-cell is-action"
-          :title="alertSummary.activeAlertCount > 0 ? '点击前往站点清单查看闭站或偏忙站' : '当前运行平稳，点击查看全部站点'"
-          @click="openFilteredSites(alertSummary.activeAlertCount > 0 ? 'closed' : 'all')"
+          :title="alertSummary.activeAlertCount > 0 ? '点击前往站点清单查看闭站、偏忙或拥堵站' : '当前运行平稳，点击查看全部站点'"
+          @click="openFilteredSites(filterCounts.closed > 0 ? 'closed' : (filterCounts.highLoad > 0 ? 'high_load' : (filterCounts.congested > 0 ? 'congested' : 'all')))"
         >
           <span class="telemetry-label">告警监测</span>
           <strong
@@ -1162,14 +1165,14 @@ function openFilteredSites(filterKey) {
           </div>
           <div v-if="roadSummary.topBottlenecks.length > 0" class="bottleneck-chips">
             <button
-              v-for="road in roadSummary.topBottlenecks.slice(0, 3)"
-              :key="road.osmId || road.name"
+              v-for="(road, idx) in roadSummary.topBottlenecks.slice(0, 3)"
+              :key="road.osmId || `${road.name}-${idx}`"
               type="button"
               class="bottleneck-chip"
               @click="emit('focus-road', road)"
             >
               <span>{{ road.name }}</span>
-              <strong>TTI {{ Number(road.tti).toFixed(2) }}</strong>
+              <strong>TTI {{ Number.isFinite(Number(road.avgTti ?? road.tti)) ? Number(road.avgTti ?? road.tti).toFixed(2) : '—' }}</strong>
             </button>
           </div>
         </div>

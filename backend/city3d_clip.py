@@ -7,6 +7,7 @@
 """
 import json
 import math
+import threading
 from typing import Any
 
 from backend.paths import asset_root, resolve_asset_file
@@ -15,6 +16,7 @@ METERS_PER_DEG_LAT = 111200.0
 METERS_PER_DEG_LNG = 92200.0
 
 # 按资产根目录路径缓存 BBox 索引：既保证生产环境一次加载毫秒复用，又避免测试切换临时目录时串缓存
+_index_lock = threading.Lock()
 _cached_root_key: str | None = None
 _cached_index: dict[str, list[dict[str, Any]]] | None = None
 
@@ -22,8 +24,9 @@ _cached_index: dict[str, list[dict[str, Any]]] | None = None
 def reset_city3d_index_cache() -> None:
     """清空内存 BBox 索引缓存（仅供自动化测试或强制重载使用）。"""
     global _cached_root_key, _cached_index
-    _cached_root_key = None
-    _cached_index = None
+    with _index_lock:
+        _cached_root_key = None
+        _cached_index = None
 
 
 def _compute_feature_bbox(geometry: dict[str, Any] | None) -> dict[str, float] | None:
@@ -77,7 +80,10 @@ def _load_indexed_geojson(asset_key: str) -> list[dict[str, Any]]:
     file_path = resolve_asset_file(asset_key)
     if file_path is None or not file_path.exists():
         return []
-    raw = json.loads(file_path.read_text(encoding="utf-8"))
+    try:
+        raw = json.loads(file_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
     features = raw.get("features") if isinstance(raw, dict) else None
     if not isinstance(features, list):
         return []
@@ -94,21 +100,25 @@ def _load_indexed_geojson(asset_key: str) -> list[dict[str, Any]]:
 
 
 def _get_or_build_city3d_index() -> dict[str, list[dict[str, Any]]]:
-    """懒加载并缓存 5 类 3D 城市建模图层的 BBox 索引。"""
+    """懒加载并缓存 5 类 3D 城市建模图层的 BBox 索引（双重检查锁防冷启动并发重算）。"""
     global _cached_root_key, _cached_index
     current_root = str(asset_root())
     if _cached_index is not None and _cached_root_key == current_root:
         return _cached_index
 
-    _cached_index = {
-        "buildings": _load_indexed_geojson("city3dBuildings"),
-        "landmarks": _load_indexed_geojson("city3dLandmarks"),
-        "roads": _load_indexed_geojson("city3dRoads"),
-        "water": _load_indexed_geojson("city3dWater"),
-        "landuse": _load_indexed_geojson("city3dLanduse"),
-    }
-    _cached_root_key = current_root
-    return _cached_index
+    with _index_lock:
+        if _cached_index is not None and _cached_root_key == current_root:
+            return _cached_index
+        built = {
+            "buildings": _load_indexed_geojson("city3dBuildings"),
+            "landmarks": _load_indexed_geojson("city3dLandmarks"),
+            "roads": _load_indexed_geojson("city3dRoads"),
+            "water": _load_indexed_geojson("city3dWater"),
+            "landuse": _load_indexed_geojson("city3dLanduse"),
+        }
+        _cached_index = built
+        _cached_root_key = current_root
+        return built
 
 
 def _intersects_bbox(a: dict[str, float], b: dict[str, float]) -> bool:
@@ -136,7 +146,8 @@ def clip_local_city3d_scene(
     if not (math.isfinite(lng) and math.isfinite(lat)):
         raise ValueError("缺少有效的经纬度坐标（lng / lat）")
 
-    clamped_radius_m = max(400, min(1600, round(radius_m or 1000)))
+    safe_radius = float(radius_m) if (radius_m is not None and math.isfinite(radius_m) and radius_m > 0) else 1000.0
+    clamped_radius_m = max(400, min(1600, round(safe_radius)))
     pad_radius_m = clamped_radius_m + 120
     d_lng = pad_radius_m / METERS_PER_DEG_LNG
     d_lat = pad_radius_m / METERS_PER_DEG_LAT

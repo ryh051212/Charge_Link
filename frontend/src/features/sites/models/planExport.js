@@ -51,11 +51,14 @@ function normalizePlanCandidates(plan) {
       ? detail.coordinates
       : null
     const cfg = detail.stationConfig || snapshot.stationConfig || null
-    const tierLabel = cfg?.tier === 'super'
-      ? '超充站'
-      : cfg?.tier === 'standard'
-        ? '快充站'
-        : cfg?.tier || (detail.isCustom ? '自定义站点' : '预设候选点')
+    const tierLabel = cfg?.tierLabel
+      || (cfg?.tier === 'super' || cfg?.tier === 'hub'
+        ? '超充站'
+        : cfg?.tier === 'standard'
+          ? '快充站'
+          : cfg?.tier === 'micro'
+            ? '微型站'
+            : (cfg?.tier || (detail.isCustom ? '自定义站点' : '预设候选点')))
 
     return {
       id,

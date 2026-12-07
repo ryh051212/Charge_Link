@@ -8,7 +8,13 @@
 4. INSERT ... ON CONFLICT (station_id) DO UPDATE（Upsert）：重复执行导入脚本只更新不重复插入。
 """
 
-# 初始化 PostGIS 扩展、充电站空间表与 GIST 空间索引（幂等，重复执行安全）
+import math
+import threading
+
+_spatial_schema_lock = threading.Lock()
+_spatial_schema_dsns: set[str] = set()
+
+# 初始化 PostGIS 扩展、充电站空间表与 GIST 空间索引（含 geography 表达式索引以加速 ST_DWithin）
 INIT_SPATIAL_SQL = """
 CREATE EXTENSION IF NOT EXISTS postgis;
 
@@ -27,26 +33,34 @@ CREATE TABLE IF NOT EXISTS charging_stations (
 
 CREATE INDEX IF NOT EXISTS idx_charging_stations_geom
     ON charging_stations USING GIST (geom);
+CREATE INDEX IF NOT EXISTS idx_charging_stations_geog
+    ON charging_stations USING GIST ((geom::geography));
 """
 
 
 def _to_optional_int(value) -> int | None:
-    """安全转为整数；保持 None 为 None，不把缺失值偷偷填成 0。"""
+    """安全转为有限整数；保持 None 为 None，拦截 NaN/Infinity，不把缺失值偷偷填成 0。"""
     if value is None or isinstance(value, bool):
         return None
     try:
-        return int(round(float(value)))
-    except (TypeError, ValueError):
+        parsed = float(value)
+        if not math.isfinite(parsed):
+            return None
+        return int(round(parsed))
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
 def _to_optional_float(value) -> float | None:
-    """安全转为浮点数；保持 None 为 None，不把缺失值偷偷填成 0。"""
+    """安全转为有限浮点数；保持 None 为 None，拦截 NaN/Infinity，不把缺失值偷偷填成 0。"""
     if value is None or isinstance(value, bool):
         return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        parsed = float(value)
+        if not math.isfinite(parsed):
+            return None
+        return parsed
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -112,7 +126,16 @@ def parse_station_features(geojson: dict) -> list[dict]:
 
 
 def ensure_spatial_schema(conn) -> None:
-    """确保当前 PostgreSQL 库已启用 PostGIS 并建成 charging_stations 表与 GIST 索引。"""
+    """确保当前 PostgreSQL 库已启用 PostGIS 并建成 charging_stations 表与 GIST 索引（真实库按进程单次初始化）。"""
+    dsn = getattr(conn, "dsn", None)
+    if isinstance(dsn, str) and dsn:
+        with _spatial_schema_lock:
+            if dsn in _spatial_schema_dsns:
+                return
+            with conn.cursor() as cur:
+                cur.execute(INIT_SPATIAL_SQL)
+            _spatial_schema_dsns.add(dsn)
+        return
     with conn.cursor() as cur:
         cur.execute(INIT_SPATIAL_SQL)
 

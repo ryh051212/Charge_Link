@@ -430,6 +430,7 @@ function stopPlayback() {
 }
 
 function handlePointerDown(event) {
+  event.preventDefault()
   stopPlayback()
   dragging.value = true
   const hour = resolveHourFromPointerEvent(event)
@@ -452,7 +453,10 @@ function handlePointerMove(event) {
 function handlePointerUp(event) {
   if (dragging.value) {
     dragging.value = false
-    event.currentTarget?.releasePointerCapture?.(event.pointerId)
+    hoveredHour.value = null
+    if (event.currentTarget?.hasPointerCapture?.(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId)
+    }
   }
 }
 
@@ -466,6 +470,7 @@ function handleKeyDown(event) {
   if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
   event.preventDefault()
   stopPlayback()
+  hoveredHour.value = null
   const delta = event.key === 'ArrowRight' ? 1 : -1
   commitHourSelection((selectedHour.value + delta + 24) % 24)
 }
@@ -475,11 +480,15 @@ function togglePlay() {
     stopPlayback()
     return
   }
+  hoveredHour.value = null
   playing.value = true
   playTimer = window.setInterval(() => {
+    hoveredHour.value = null
     commitHourSelection((selectedHour.value + 1) % 24)
   }, 650)
 }
+
+let expandRafId = null
 
 function syncStageSize() {
   const el = stageRef.value
@@ -492,15 +501,26 @@ function syncStageSize() {
 }
 
 watch(expanded, isExp => {
+  if (expandRafId != null) {
+    cancelAnimationFrame(expandRafId)
+    expandRafId = null
+  }
   if (isExp) {
-    requestAnimationFrame(() => {
+    expandRafId = requestAnimationFrame(() => {
+      expandRafId = null
       syncStageSize()
       if (stageRef.value && resizeObserver) {
         resizeObserver.disconnect()
         resizeObserver.observe(stageRef.value)
       }
     })
+  } else {
+    resizeObserver?.disconnect()
   }
+})
+
+watch(() => props.timePeriod, () => {
+  hoveredHour.value = null
 })
 
 // 暴露给左侧悬浮岛「详图 ↗」一键展开
@@ -524,6 +544,10 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   stopPlayback()
+  if (expandRafId != null) {
+    cancelAnimationFrame(expandRafId)
+    expandRafId = null
+  }
   resizeObserver?.disconnect()
   resizeObserver = null
 })
@@ -582,8 +606,8 @@ onBeforeUnmount(() => {
           'is-peak': item.isPeak,
           'is-in-period': item.inPeriod,
         }"
-        :title="`${item.label} · ${item.totalHundreds.toFixed(2)} ${curveData.unitLabel}`"
-        @click="commitHourSelection(item.hour)"
+        :title="`${item.label} · ${Number.isFinite(item.totalHundreds) ? item.totalHundreds.toFixed(2) : '—'} ${curveData.unitLabel}`"
+        @click="stopPlayback(); hoveredHour = null; commitHourSelection(item.hour)"
       >
         <span class="dock-bar-fill" :style="{ height: `${item.heightPct}%` }"></span>
       </button>

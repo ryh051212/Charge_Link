@@ -1,7 +1,9 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { formatAnalysisPeriodLabel } from '../../features/service/models/serviceNav.js'
 import { MEASURE_TOOL_OPTIONS } from '../../features/map/models/mapMeasure.js'
+import UserProfileCarrowModal from '../../features/auth/components/UserProfileCarrowModal.vue'
+import { fetchUnreadErrorReportCount, openErrorReportEventStream } from '../../features/auth/api/errorReportsApi.js'
 
 // 仿 Felt × Atlas 风格一体化悬浮磨砂顶部导航栏（48px 悬浮圆角 + 单色线框图标 + 悬停功能浮标 + 暗夜黑主题切换）：
 // - 左区：Charge⚡Link 极简字标 + 三模块切换；
@@ -73,6 +75,10 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  aiOpen: {
+    type: Boolean,
+    default: false,
+  },
   activeMeasureTool: {
     type: String,
     default: '',
@@ -88,6 +94,10 @@ const props = defineProps({
   loggingOut: {
     type: Boolean,
     default: false,
+  },
+  profileWorkspace: {
+    type: Object,
+    default: null,
   },
 })
 
@@ -105,8 +115,11 @@ const emit = defineEmits([
   'toggle-3d',
   'reset-view',
   'toggle-theme',
+  'toggle-ai-panel',
   'select-measure-tool',
   'clear-measurements',
+  'focus-report-location',
+  'session-expired',
   'logout',
 ])
 
@@ -117,8 +130,122 @@ const toolsMenuOpen = ref(false)
 const toolsMenuRef = ref(null)
 const userMenuOpen = ref(false)
 const userMenuRef = ref(null)
+const profileModalOpen = ref(false)
+const profileInitialNav = ref('overview')
+const unreadReportCount = ref(0)
+const sseConnected = ref(false)
+const liveReportEvent = ref(null)
 const resettingSpin = ref(false)
 let resetSpinTimer = null
+let reportPollTimer = null
+let reportPollController = null
+let reportPollFailureStreak = 0
+let closeReportStream = null
+
+function scheduleNextReportPoll() {
+  if (reportPollTimer !== null) {
+    window.clearTimeout(reportPollTimer)
+    reportPollTimer = null
+  }
+  if (!props.authUser) return
+  // 连续失败时按 8s → 16s → 32s → 60s 退避，避免 503/断网刷屏
+  const delayMs = Math.min(60000, 8000 * (2 ** Math.min(reportPollFailureStreak, 3)))
+  reportPollTimer = window.setTimeout(() => {
+    reportPollTimer = null
+    if (!sseConnected.value) {
+      void pollUnreadErrorReports()
+    } else {
+      scheduleNextReportPoll()
+    }
+  }, delayMs)
+}
+
+async function pollUnreadErrorReports() {
+  if (!props.authUser) return
+  if (document.hidden) {
+    scheduleNextReportPoll()
+    return
+  }
+  reportPollController?.abort()
+  const controller = new AbortController()
+  reportPollController = controller
+  try {
+    const count = await fetchUnreadErrorReportCount({ signal: controller.signal })
+    if (!controller.signal.aborted) {
+      reportPollFailureStreak = 0
+      // 工作台打开期间以弹窗与 SSE 为准，避免迟到轮询回弹已读状态
+      if (!profileModalOpen.value) {
+        unreadReportCount.value = count
+      }
+      scheduleNextReportPoll()
+    }
+  } catch (err) {
+    if (controller.signal.aborted) return
+    if (err?.status === 401) {
+      stopReportPolling()
+      emit('session-expired')
+      return
+    }
+    reportPollFailureStreak += 1
+    scheduleNextReportPoll()
+  }
+}
+
+function startReportPolling() {
+  stopReportPolling()
+  if (!props.authUser) {
+    unreadReportCount.value = 0
+    return
+  }
+  reportPollFailureStreak = 0
+  void pollUnreadErrorReports()
+  closeReportStream = openErrorReportEventStream({
+    onOpen: () => {
+      sseConnected.value = true
+      reportPollFailureStreak = 0
+    },
+    onError: () => {
+      sseConnected.value = false
+    },
+    onEvent: (name, payload, eventId) => {
+      if (typeof payload?.unread_count === 'number') {
+        unreadReportCount.value = payload.unread_count
+      } else if (name === 'fault.created') {
+        unreadReportCount.value += 1
+      }
+      liveReportEvent.value = { name, payload, eventId, seq: Date.now() + Math.random() }
+    },
+  })
+}
+
+function stopReportPolling() {
+  if (reportPollTimer !== null) {
+    window.clearTimeout(reportPollTimer)
+    reportPollTimer = null
+  }
+  reportPollController?.abort()
+  reportPollController = null
+  closeReportStream?.()
+  closeReportStream = null
+  sseConnected.value = false
+  reportPollFailureStreak = 0
+}
+
+function handleVisibilityChange() {
+  if (!document.hidden && props.authUser) {
+    reportPollFailureStreak = 0
+    void pollUnreadErrorReports()
+  }
+}
+
+watch(() => props.authUser?.username || '', () => {
+  startReportPolling()
+})
+
+watch(() => props.activeTab, () => {
+  toolsMenuOpen.value = false
+  userMenuOpen.value = false
+})
 
 const userInitial = computed(() => {
   const name = String(props.authUser?.username || 'A').trim()
@@ -188,6 +315,13 @@ function toggleUserMenu() {
   }
 }
 
+function handleOpenProfileMore(initialNav = 'overview') {
+  toolsMenuOpen.value = false
+  userMenuOpen.value = false
+  profileInitialNav.value = initialNav
+  profileModalOpen.value = true
+}
+
 function handleLogoutClick() {
   if (props.loggingOut) return
   userMenuOpen.value = false
@@ -232,9 +366,14 @@ function handleDocClick(event) {
 }
 
 function handleDocKeydown(event) {
+  if (profileModalOpen.value) return
   if (event.key === 'Escape') {
-    if (toolsMenuOpen.value) toolsMenuOpen.value = false
-    if (userMenuOpen.value) userMenuOpen.value = false
+    if (toolsMenuOpen.value || userMenuOpen.value) {
+      toolsMenuOpen.value = false
+      userMenuOpen.value = false
+      event.preventDefault()
+      event.stopPropagation()
+    }
     return
   }
   // 忽略输入框内的快捷键按键，避免打断搜索检索
@@ -255,11 +394,15 @@ function handleDocKeydown(event) {
 onMounted(() => {
   document.addEventListener('click', handleDocClick)
   document.addEventListener('keydown', handleDocKeydown)
+  document.addEventListener('visibilitychange', handleVisibilityChange)
+  startReportPolling()
 })
 
 onBeforeUnmount(() => {
   document.removeEventListener('click', handleDocClick)
   document.removeEventListener('keydown', handleDocKeydown)
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
+  stopReportPolling()
   if (resetSpinTimer !== null) {
     window.clearTimeout(resetSpinTimer)
     resetSpinTimer = null
@@ -534,6 +677,32 @@ onBeforeUnmount(() => {
 
       <span class="felt-divider" aria-hidden="true"></span>
 
+      <!-- AI 地图助手开关 -->
+      <div class="felt-tip-host is-right">
+        <button
+          type="button"
+          class="felt-icon-btn"
+          :class="{ 'is-active': props.aiOpen }"
+          :aria-pressed="props.aiOpen"
+          aria-label="打开或关闭 AI 地图助手"
+          @click="emit('toggle-ai-panel')"
+        >
+          <svg class="felt-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <path
+              d="M9 2.4 10.6 6.4 14.6 8 10.6 9.6 9 13.6 7.4 9.6 3.4 8 7.4 6.4 9 2.4Z"
+              stroke="currentColor"
+              stroke-width="1.4"
+              stroke-linejoin="round"
+            />
+            <circle cx="14.2" cy="13.8" r="1.2" fill="currentColor" />
+          </svg>
+        </button>
+        <div class="felt-hover-tip" role="tooltip">
+          <strong>AI 地图助手</strong>
+          <span>输入“飞到许昌学院”快速定位或咨询规划问题</span>
+        </div>
+      </div>
+
       <!-- 配色主题切换按钮（固定位于重置/主操作左侧：仿 Atlas 黑曜石深色系 ⇄ 纯净浅色系） -->
       <div class="felt-tip-host is-right">
         <button
@@ -604,11 +773,7 @@ onBeforeUnmount(() => {
         </div>
       </template>
 
-      <template v-else-if="isSitesTab">
-        <!-- 新增选址模式下，重置视图 / 方案库 / 导出方案已归类至左侧固定工具栏，保持顶栏极简 -->
-      </template>
-
-      <template v-else>
+      <template v-else-if="!isSitesTab">
         <div class="felt-tip-host is-right">
           <button
             type="button"
@@ -634,8 +799,32 @@ onBeforeUnmount(() => {
         </div>
       </template>
 
-      <!-- 仿 Google 风格已登录用户头像（纯圆形头像按钮，点击弹出账号信息卡，将退出账号收拢其中） -->
+      <!-- 报错单顶栏快捷方式 + 仿 Google 风格已登录用户头像 -->
       <template v-if="props.authUser">
+        <div class="felt-tip-host is-right">
+          <button
+            type="button"
+            class="felt-report-btn"
+            :class="{
+              'is-active': profileModalOpen && profileInitialNav === 'reports',
+              'has-unread': unreadReportCount > 0,
+            }"
+            :aria-label="unreadReportCount > 0 ? `报错单（有 ${unreadReportCount} 条未读）` : '查看提交的报错单'"
+            @click="handleOpenProfileMore('reports')"
+          >
+            <svg class="btn-icon" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+              <path d="M9 3.2 15.2 14H2.8L9 3.2Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" />
+              <path d="M9 7.2v3.1M9 12.2h.01" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+            </svg>
+            <span>报错单</span>
+            <span v-if="unreadReportCount > 0" class="felt-report-badge">{{ unreadReportCount }}</span>
+          </button>
+          <div class="felt-hover-tip" role="tooltip">
+            <strong>{{ unreadReportCount > 0 ? `有 ${unreadReportCount} 条未读报错单` : '报错单快捷入口' }}</strong>
+            <span>点击直接查看已提交的报错单</span>
+          </div>
+        </div>
+
         <span class="felt-divider" aria-hidden="true"></span>
         <div
           ref="userMenuRef"
@@ -691,6 +880,20 @@ onBeforeUnmount(() => {
             <div class="gac-action-sheet">
               <button
                 type="button"
+                class="gac-more-btn"
+                @click="handleOpenProfileMore('overview')"
+              >
+                <svg class="gac-signout-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+                  <rect x="2.6" y="3.2" width="12.8" height="11.6" rx="2.4" stroke="currentColor" stroke-width="1.45" />
+                  <path d="M6.6 3.2v11.6M9.4 7h3.4M9.4 10.6h3.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+                </svg>
+                <span>查看更多</span>
+              </button>
+
+              <div class="gac-action-divider" aria-hidden="true"></div>
+
+              <button
+                type="button"
                 class="gac-signout-btn"
                 :disabled="props.loggingOut"
                 @click="handleLogoutClick"
@@ -706,6 +909,21 @@ onBeforeUnmount(() => {
         </div>
       </template>
     </div>
+
+    <!-- 点击顶栏「报错单」或头像弹窗内「查看更多」后展开的个人工作台大面板 -->
+    <UserProfileCarrowModal
+      :open="profileModalOpen"
+      :auth-user="props.authUser"
+      :session-expiry-label="sessionExpiryLabel"
+      :workspace="props.profileWorkspace"
+      :initial-nav="profileInitialNav"
+      :unread-report-count="unreadReportCount"
+      :sse-connected="sseConnected"
+      :live-report-event="liveReportEvent"
+      @unread-count-change="cnt => { unreadReportCount = cnt }"
+      @focus-report-location="payload => emit('focus-report-location', payload)"
+      @close="profileModalOpen = false"
+    />
   </div>
 </template>
 
@@ -716,7 +934,7 @@ onBeforeUnmount(() => {
   top: 5px;
   left: 14px;
   right: 14px;
-  z-index: 36;
+  z-index: 60;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1479,8 +1697,18 @@ onBeforeUnmount(() => {
   border-radius: 14px;
   background: rgba(255, 255, 255, 0.82);
   border: 1px solid var(--border-hairline, rgba(24, 24, 27, 0.07));
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
+.gac-action-divider {
+  height: 1px;
+  margin: 2px 8px;
+  background: var(--border-hairline, rgba(24, 24, 27, 0.07));
+}
+
+.gac-more-btn,
 .gac-signout-btn {
   width: 100%;
   height: 38px;
@@ -1497,6 +1725,11 @@ onBeforeUnmount(() => {
   color: var(--text-primary, #18181b);
   cursor: pointer;
   transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.gac-more-btn:hover {
+  background: rgba(37, 99, 235, 0.09);
+  color: #2563eb;
 }
 
 .gac-signout-btn:hover:not(:disabled) {
@@ -1529,5 +1762,94 @@ onBeforeUnmount(() => {
   to {
     transform: rotate(360deg);
   }
+}
+
+.felt-report-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong, rgba(24, 24, 27, 0.14));
+  background: rgba(255, 255, 255, 0.78);
+  color: var(--text-primary, #18181b);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.felt-report-btn:hover {
+  background: #ffffff;
+  border-color: rgba(24, 24, 27, 0.24);
+}
+
+.felt-report-btn.is-active {
+  background: var(--accent-soft, #e8effc);
+  border-color: rgba(37, 99, 235, 0.34);
+  color: var(--accent, #2563eb);
+}
+
+.felt-report-btn.has-unread {
+  border-color: rgba(239, 68, 68, 0.35);
+  background: rgba(254, 242, 242, 0.9);
+  color: #b91c1c;
+}
+
+.felt-report-btn.has-unread:hover {
+  background: #fee2e2;
+  border-color: rgba(239, 68, 68, 0.5);
+}
+
+.felt-report-badge {
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #ef4444;
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+:global(:root[data-theme="dark"]) .felt-report-btn {
+  background: #202024;
+  border-color: rgba(255, 255, 255, 0.16);
+  color: #f4f4f5;
+}
+
+:global(:root[data-theme="dark"]) .felt-report-btn:hover {
+  background: #2a2a30;
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+:global(:root[data-theme="dark"]) .felt-report-btn.is-active {
+  background: rgba(59, 130, 246, 0.22);
+  border-color: rgba(96, 165, 250, 0.45);
+  color: #93c5fd;
+}
+
+:global(:root[data-theme="dark"]) .felt-report-btn.has-unread {
+  background: rgba(239, 68, 68, 0.18);
+  border-color: rgba(248, 113, 113, 0.42);
+  color: #fca5a5;
+}
+
+:global(:root[data-theme="dark"]) .road-scenario-pill {
+  background: rgba(39, 39, 42, 0.88);
+  border-color: rgba(255, 255, 255, 0.12);
+  color: #e4e4e7;
+}
+
+:global(:root[data-theme="dark"]) .gac-more-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: #10e8a0;
 }
 </style>

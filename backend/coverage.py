@@ -11,6 +11,7 @@
 4. 有效需求分母为 0 时，coverage_rate 返回 None（不适用），避免除以 0 或输出误导性百分比。
 """
 from dataclasses import dataclass
+import math
 
 
 @dataclass(frozen=True)
@@ -30,9 +31,9 @@ def calculate_demand_coverage(
     threshold_minutes: float = 10.0,
 ) -> dict:
     """按给定车程阈值计算加权需求覆盖率与未覆盖缺口明细。"""
-    # 即使外部直接调用纯函数（不经过 FastAPI Pydantic 校验），也要守住阈值必须为正数的底线
-    if threshold_minutes <= 0:
-        raise ValueError("车程阈值 threshold_minutes 必须大于 0")
+    # 即使外部直接调用纯函数（不经过 FastAPI Pydantic 校验），也要守住阈值必须为正有限数的底线
+    if not math.isfinite(threshold_minutes) or threshold_minutes <= 0:
+        raise ValueError("车程阈值 threshold_minutes 必须为正有限数值")
 
     # 累计三项核心需求指标：有效总分母、已覆盖分子、未覆盖缺口
     total_valid_demand = 0.0
@@ -51,11 +52,13 @@ def calculate_demand_coverage(
             missing_demand_grid_ids.append(item.grid_id)
             continue
 
-        # 兜底校验：需求和道路耗时都不能为负数
-        if item.demand < 0:
-            raise ValueError(f"网格 {item.grid_id} 的需求值不能为负数")
-        if item.travel_minutes is not None and item.travel_minutes < 0:
-            raise ValueError(f"网格 {item.grid_id} 的到站时间不能为负数")
+        # 兜底校验：需求和道路耗时都必须为非负有限数值
+        if not math.isfinite(item.demand) or item.demand < 0:
+            raise ValueError(f"网格 {item.grid_id} 的需求值必须为非负有限数值")
+        if item.travel_minutes is not None and (
+            not math.isfinite(item.travel_minutes) or item.travel_minutes < 0
+        ):
+            raise ValueError(f"网格 {item.grid_id} 的到站时间必须为非负有限数值")
 
         # 只要需求有效（包括已知为 0），就计入有效总需求分母
         total_valid_demand += item.demand

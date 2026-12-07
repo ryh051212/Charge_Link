@@ -74,8 +74,8 @@ const emit = defineEmits([
   'reset-3d-config',
 ])
 
-// 进入 3D 时默认展示「3D 设计」Tab，并与「格内信息」共用同一个右侧侧边栏
-const activeSubTab = ref(props.is3dMode ? 'design3d' : 'grid')
+// 进入 3D 时默认展示「3D 设计」Tab；若已有选中网格则优先展示「格内信息」
+const activeSubTab = ref(props.is3dMode && !props.selectedGrid ? 'design3d' : 'grid')
 
 function openGridDetails() {
   activeSubTab.value = 'grid'
@@ -86,7 +86,17 @@ defineExpose({ openGridDetails })
 watch(
   () => props.is3dMode,
   (in3D) => {
-    activeSubTab.value = in3D ? 'design3d' : 'grid'
+    activeSubTab.value = in3D && !props.selectedGrid ? 'design3d' : 'grid'
+  },
+)
+
+watch(
+  () => props.selectedGrid?.gridId || '',
+  (nextGridId) => {
+    hoveredCatId.value = ''
+    if (nextGridId && props.activeTab === 'demand') {
+      activeSubTab.value = 'grid'
+    }
   },
 )
 
@@ -193,12 +203,14 @@ const rankText = computed(() => {
   return '排位计算中'
 })
 
+const stationsReady = computed(() => Array.isArray(props.gridDetail?.stations))
+
 const stationList = computed(() => (
-  Array.isArray(props.gridDetail?.stations) ? props.gridDetail.stations : []
+  stationsReady.value ? props.gridDetail.stations : []
 ))
 
 const stationCount = computed(() => (
-  Array.isArray(props.gridDetail?.stations) ? props.gridDetail.stations.length : null
+  stationsReady.value ? props.gridDetail.stations.length : null
 ))
 
 const estimatedOwners = computed(() => {
@@ -209,7 +221,7 @@ const estimatedOwners = computed(() => {
 const ownersPerStationText = computed(() => {
   const owners = estimatedOwners.value
   const stations = stationCount.value
-  if (stations === 0) return '0站空白格'
+  if (stations === 0 && typeof owners === 'number') return '0站空白格'
   if (typeof owners === 'number' && typeof stations === 'number' && stations > 0) {
     return `${(owners / stations).toFixed(1)} 辆/站`
   }
@@ -692,15 +704,18 @@ const periodLabel = computed(() => (
             </svg>
             <span>格内充电站</span>
           </h3>
-          <span class="section-meta">共 {{ stationList.length }} 处</span>
+          <span class="section-meta">{{ stationsReady ? `共 ${stationList.length} 处` : '数据加载中' }}</span>
         </div>
 
-        <div v-if="stationList.length === 0" class="empty-note">
+        <div v-if="!stationsReady" class="empty-note">
+          正在读取格内充电站登记信息…
+        </div>
+        <div v-else-if="stationList.length === 0" class="empty-note">
           当前六边形内暂无已登记充电站（需求供给空白格）。
         </div>
         <ul v-else class="station-list" role="list">
           <li
-            v-for="st in stationList.slice(0, 6)"
+            v-for="st in stationList"
             :key="st.id || st.name"
             class="station-row"
           >

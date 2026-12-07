@@ -1,0 +1,861 @@
+import { computed, ref, shallowRef, watch } from 'vue'
+import {
+  fetchServiceVoronoi,
+  fetchStationRoadAnnotations,
+  fetchWeiduDedupStations,
+  fetchWeiduRoadSpeeds,
+  fetchWeiduStations,
+} from '../../map/api/mapData.js'
+import { DEFAULT_3D_MIN_ZOOM, toMapCoordinate, toMapGeoJSON } from '../../map/config/basemaps.js'
+import {
+  classifyServiceStation,
+  extractGeoJSONPolygonPaths,
+  SERVICE_MAP_MODES,
+  summarizeServiceStations,
+} from '../models/serviceMap.js'
+import {
+  buildRoadScenarioKey,
+  buildStationVoronoiAnalysis,
+  extractRoadFeatureScenarioView,
+  extractStationVoronoiMetrics,
+  isServiceStationMarkerVisible,
+  pickDefaultSingleVoronoiStationId,
+  SERVICE_VORONOI_MODES,
+} from '../models/serviceRoadNetwork.js'
+
+// 全区泰森多边形制图级柔和多色板（避开充电站主蓝 #2563eb，保证服务区与点位清晰分层）
+const VORONOI_PASTEL_PALETTE = [
+  '#ddd6fe', // 柔紫罗兰
+  '#a7f3d0', // 柔薄荷绿
+  '#fde68a', // 柔暖杏黄
+  '#fbcfe8', // 柔樱花粉
+  '#bbf7d0', // 柔鼠尾草
+  '#fed7aa', // 柔蜜桃橙
+  '#e9d5ff', // 柔丁香紫
+  '#d9f99d', // 柔青柠绿
+]
+
+function pickVoronoiPastelFill(stationId, index) {
+  let hash = index * 7 + 3
+  const text = String(stationId || '')
+  for (let i = 0; i < text.length; i += 1) {
+    hash = (hash * 31 + text.charCodeAt(i)) >>> 0
+  }
+  return VORONOI_PASTEL_PALETTE[hash % VORONOI_PASTEL_PALETTE.length]
+}
+
+/**
+ * 服务监控图层管理（247 站供给分类点位、S06 分时路网速度、S07 单站/全区 10 分钟泰森分区）。
+ */
+export function useServiceMapLayers({
+  getMap,
+  getAMap,
+  isUnmounted,
+  dayType,
+  timePeriod,
+  darkTheme,
+  activeMeasureTool,
+  isMonitoringTab,
+  isSitesTab,
+  is3DMode,
+  getWeidu3DRef,
+  getSiteSelectionContext,
+  getSiteShowRoads,
+  getSiteShowServiceVoronoi,
+  rawStationsWgs84: externalRawStationsWgs84 = null,
+  rawPoisWgs84,
+  focusStation,
+  updateSelectedServiceStationProjection,
+}) {
+  const serviceActiveMode = ref('partition')
+  const voronoiMode = ref('single')
+  const activeSingleVoronoiId = ref('')
+  const visibleServiceStatusKeys = ref(['available', 'unavailable', 'review'])
+  const selectedRoadOsmId = ref('')
+  const selectedServiceStationId = ref('')
+
+  const stationsLoading = ref(false)
+  const stationsLoaded = ref(false)
+  const stationsError = ref('')
+  const stationsVisible = ref(false)
+  const stationTotalCount = ref(0)
+
+  const rawStationsWgs84 = externalRawStationsWgs84 || shallowRef(null)
+  const rawDedupStationsWgs84 = shallowRef(null)
+  const rawRoadSpeedsWgs84 = shallowRef(null)
+  const stationRoadAnnotations = shallowRef(null)
+  const serviceVoronoiPayload = shallowRef(null)
+
+  let stationOverlayGroup = null
+  let stationMarkerItems = []
+  let selectedServiceHaloMarker = null
+  let roadOverlayGroup = null
+  let roadPolylineItems = []
+  let voronoiOverlayGroup = null
+  let singleVoronoiOverlayGroup = null
+  const voronoiCacheByScenario = new Map()
+  let stationAbortController = null
+  let roadAbortController = null
+  let voronoiAbortController = null
+  let lastStationClickTimestamp = 0
+
+  const serviceStationSummary = computed(() => (
+    summarizeServiceStations(rawStationsWgs84.value, timePeriod(), {
+      dayType: dayType(),
+      stationRoadAnnotations: stationRoadAnnotations.value,
+    })
+  ))
+
+  const dedupStationsFor3D = computed(() => {
+    if (!rawDedupStationsWgs84.value) return serviceStationSummary.value.stations
+    return summarizeServiceStations(rawDedupStationsWgs84.value, timePeriod(), {
+      dayType: dayType(),
+      stationRoadAnnotations: stationRoadAnnotations.value,
+    }).stations
+  })
+
+  const selectedServiceStation = computed(() => (
+    serviceStationSummary.value.stations.find(item => item.id === selectedServiceStationId.value) || null
+  ))
+
+  const activeSingleVoronoiStationId = computed(() => (
+    selectedServiceStationId.value || activeSingleVoronoiId.value || ''
+  ))
+
+  const activeStationVoronoiAnalysis = computed(() => {
+    const sid = activeSingleVoronoiStationId.value
+    if (!sid) return null
+    const targetStation = serviceStationSummary.value.stations.find(item => item.id === sid) || null
+    if (!targetStation) return null
+    return buildStationVoronoiAnalysis({
+      voronoiPayload: serviceVoronoiPayload.value,
+      poisGeoJSON: rawPoisWgs84.value,
+      station: targetStation,
+    })
+  })
+
+  const voronoiMeta = computed(() => serviceVoronoiPayload.value?.metadata || null)
+
+  const selectedRoadDetail = computed(() => {
+    if (!isMonitoringTab.value || !selectedRoadOsmId.value || !rawRoadSpeedsWgs84.value) return null
+    const feat = rawRoadSpeedsWgs84.value.features?.find(
+      f => String(f?.properties?.osmId) === selectedRoadOsmId.value,
+    )
+    return feat ? extractRoadFeatureScenarioView(feat, dayType(), timePeriod()) : null
+  })
+
+  const activeVoronoiFor3D = computed(() => {
+    const payload = serviceVoronoiPayload.value
+    if (!payload || serviceActiveMode.value !== 'partition') return null
+    if (voronoiMode.value === 'single') {
+      const sid = activeSingleVoronoiStationId.value
+      const feat = payload.voronoi?.features?.find(f => String(f?.properties?.stationId) === String(sid))
+      if (!feat) return null
+      return {
+        type: 'FeatureCollection',
+        features: [{
+          ...feat,
+          properties: { ...feat.properties, fillColor: '#ddd6fe', strokeColor: '#7c3aed' },
+        }],
+      }
+    }
+    const feats = payload.voronoi?.features || []
+    if (feats.length === 0) return null
+    return {
+      type: 'FeatureCollection',
+      features: feats.map((feat, idx) => ({
+        ...feat,
+        properties: {
+          ...feat.properties,
+          fillColor: ['#e0e7ff', '#d1fae5', '#fef3c7', '#fce7f3', '#e0f2fe', '#ede9fe'][idx % 6],
+          strokeColor: '#64748b',
+        },
+      })),
+    }
+  })
+
+  function syncSelectedServiceHalo(station) {
+    const map = getMap()
+    const AMapRef = getAMap()
+    if (!map || !AMapRef) return
+    if (selectedServiceHaloMarker) {
+      map.remove(selectedServiceHaloMarker)
+      selectedServiceHaloMarker = null
+    }
+    if (!isMonitoringTab.value || !station) return
+    const statusVisible = visibleServiceStatusKeys.value.includes(station.statusKey)
+    if (!stationsVisible.value || !statusVisible) return
+    const gcj02 = toMapCoordinate([station.lng, station.lat], 'street')
+    selectedServiceHaloMarker = new AMapRef.CircleMarker({
+      center: gcj02,
+      radius: 12,
+      fillColor: station.statusColor,
+      fillOpacity: 0.22,
+      strokeColor: station.statusColor,
+      strokeWeight: 2,
+      strokeOpacity: 0.95,
+      zIndex: 65,
+      visible: stationsVisible.value && statusVisible,
+      bubble: true,
+    })
+    map.add(selectedServiceHaloMarker)
+  }
+
+  function syncStationMarkerStyles() {
+    const monitoring = isMonitoringTab.value
+    const sites = isSitesTab.value
+    const sitesHasBuffer = Boolean(getSiteSelectionContext()?.hasSavedRange)
+    const visibleStatusKeys = visibleServiceStatusKeys.value
+    const dark = Boolean(darkTheme())
+    const primaryStationFill = dark ? '#d91b6b' : '#2563eb'
+    const primaryStationStroke = dark ? '#fce7f3' : '#ffffff'
+
+    for (const item of stationMarkerItems) {
+      if (sites) {
+        const status = classifyServiceStation(item.feature)
+        if (!sitesHasBuffer && status.key === 'available') {
+          item.marker.setOptions({
+            radius: dark ? 4.2 : 3.4,
+            fillColor: primaryStationFill,
+            fillOpacity: dark ? 0.92 : 0.68,
+            strokeColor: primaryStationStroke,
+            strokeWeight: 1.1,
+            zIndex: 44,
+            cursor: 'crosshair',
+            bubble: true,
+          })
+          item.marker.show()
+        } else {
+          item.marker.hide()
+        }
+        continue
+      }
+      if (monitoring) {
+        const status = classifyServiceStation(item.feature)
+        const isHighlightedSingle = serviceActiveMode.value === 'partition'
+          && voronoiMode.value === 'single'
+          && activeSingleVoronoiStationId.value === item.stationId
+        const markerFill = dark && status.key === 'available' ? primaryStationFill : status.color
+        item.marker.setOptions({
+          radius: isHighlightedSingle ? 7.5 : (status.key === 'available' ? 6 : 5.5),
+          fillColor: markerFill,
+          fillOpacity: 0.95,
+          strokeColor: isHighlightedSingle ? (dark ? '#10e8a0' : '#0f172a') : primaryStationStroke,
+          strokeWeight: isHighlightedSingle ? 2.2 : 1.7,
+          zIndex: isHighlightedSingle ? 64 : (status.key === 'unavailable' ? 62 : 60),
+          cursor: 'pointer',
+          bubble: Boolean(activeMeasureTool()),
+        })
+        const shouldShow = stationsVisible.value && isServiceStationMarkerVisible(item.stationId, status.key, {
+          visibleStatusKeys,
+          hiddenStationIds: [],
+        })
+        if (shouldShow) item.marker.show()
+        else item.marker.hide()
+      } else {
+        item.marker.setOptions({
+          radius: dark ? 6 : 5.5,
+          fillColor: primaryStationFill,
+          fillOpacity: 0.96,
+          strokeColor: primaryStationStroke,
+          strokeWeight: 1.6,
+          zIndex: 60,
+          cursor: 'default',
+          bubble: true,
+        })
+        if (stationsVisible.value) item.marker.show()
+        else item.marker.hide()
+      }
+    }
+    if (!monitoring) {
+      syncSelectedServiceHalo(null)
+    } else if (selectedServiceStation.value) {
+      syncSelectedServiceHalo(selectedServiceStation.value)
+    }
+  }
+
+  function handleStationMarkerClick(stationId) {
+    if (activeMeasureTool()) return
+    if (!isMonitoringTab.value || !stationId) return
+    lastStationClickTimestamp = typeof performance !== 'undefined' ? performance.now() : Date.now()
+    selectedServiceStationId.value = stationId
+    const metrics = extractStationVoronoiMetrics(serviceVoronoiPayload.value, stationId)
+    if (metrics?.hasVoronoiRegion || metrics?.hasServiceArea) {
+      activeSingleVoronoiId.value = stationId
+    }
+    const matched = serviceStationSummary.value.stations.find(item => item.id === stationId) || null
+    syncSelectedServiceHalo(matched)
+  }
+
+  function clearSelectedServiceStation() {
+    selectedServiceStationId.value = ''
+    syncSelectedServiceHalo(null)
+  }
+
+  function focusServiceStation(station) {
+    if (!station) return
+    selectedServiceStationId.value = station.id
+    const metrics = extractStationVoronoiMetrics(serviceVoronoiPayload.value, station.id)
+    if (metrics?.hasVoronoiRegion || metrics?.hasServiceArea) {
+      activeSingleVoronoiId.value = station.id
+    }
+    syncSelectedServiceHalo(station)
+    focusStation(station)
+  }
+
+  function toggleStationsVisibility() {
+    stationsVisible.value = !stationsVisible.value
+    if (!stationOverlayGroup) return
+    if (stationsVisible.value) {
+      stationOverlayGroup.show()
+      selectedServiceHaloMarker?.show()
+    } else {
+      stationOverlayGroup.hide()
+      selectedServiceHaloMarker?.hide()
+    }
+  }
+
+  function showStationsOverlayGroup() {
+    stationOverlayGroup?.show()
+  }
+
+  async function loadWeiduStations() {
+    stationAbortController?.abort()
+    const controller = new AbortController()
+    stationAbortController = controller
+
+    stationsLoading.value = true
+    stationsError.value = ''
+
+    try {
+      const [rawStationsResult, dedupStationsResult] = await Promise.allSettled([
+        fetchWeiduStations({ signal: controller.signal }),
+        fetchWeiduDedupStations({ signal: controller.signal }),
+      ])
+      if (controller.signal.aborted || isUnmounted()) return
+      if (rawStationsResult.status !== 'fulfilled') {
+        throw rawStationsResult.reason
+      }
+      const rawWgs84Stations = rawStationsResult.value
+      if (dedupStationsResult.status === 'fulfilled') {
+        rawDedupStationsWgs84.value = dedupStationsResult.value
+      }
+
+      rawStationsWgs84.value = rawWgs84Stations
+      stationTotalCount.value = rawWgs84Stations.features.length
+
+      const map = getMap()
+      const AMapRef = getAMap()
+      if (map && AMapRef) {
+        if (stationOverlayGroup) {
+          map.remove(stationOverlayGroup)
+          stationOverlayGroup = null
+        }
+        stationMarkerItems = []
+
+        const displayGcj02Stations = toMapGeoJSON(rawWgs84Stations, 'street')
+        const markers = []
+        for (let i = 0; i < displayGcj02Stations.features.length; i += 1) {
+          const displayFeature = displayGcj02Stations.features[i]
+          const rawFeature = rawWgs84Stations.features[i] || displayFeature
+          const coords = displayFeature?.geometry?.coordinates
+          if (!Array.isArray(coords) || coords.length < 2) continue
+
+          const stationId = String(
+            rawFeature?.properties?.id || rawFeature?.properties?.source_id || `station-${i}`,
+          )
+          const marker = new AMapRef.CircleMarker({
+            center: [coords[0], coords[1]],
+            radius: 5.5,
+            fillColor: '#2563eb',
+            fillOpacity: 0.95,
+            strokeColor: '#ffffff',
+            strokeWeight: 1.8,
+            zIndex: 60,
+            bubble: true,
+          })
+
+          marker.on('click', () => {
+            handleStationMarkerClick(stationId)
+          })
+
+          stationMarkerItems.push({ marker, stationId, feature: rawFeature })
+          markers.push(marker)
+        }
+
+        stationOverlayGroup = new AMapRef.OverlayGroup(markers)
+        map.add(stationOverlayGroup)
+        syncStationMarkerStyles()
+        if (!stationsVisible.value) {
+          stationOverlayGroup.hide()
+        }
+      }
+
+      stationsLoaded.value = true
+    } catch (error) {
+      if (error?.name === 'AbortError') return
+      stationsError.value = error?.message || '读取充电站点 GeoJSON 失败'
+    } finally {
+      if (!controller.signal.aborted) {
+        stationsLoading.value = false
+      }
+    }
+  }
+
+  function clearRoadOverlays() {
+    const map = getMap()
+    if (map && roadOverlayGroup) {
+      map.remove(roadOverlayGroup)
+    }
+    roadOverlayGroup = null
+    roadPolylineItems = []
+  }
+
+  function syncRoadNetworkStyles() {
+    if (!roadOverlayGroup) return
+    const showInMonitoring = isMonitoringTab.value && serviceActiveMode.value !== 'partition'
+    const showInSites = isSitesTab.value && getSiteShowRoads()
+    if (!showInMonitoring && !showInSites) {
+      roadOverlayGroup.hide()
+      return
+    }
+    roadOverlayGroup.show()
+    const isTravelMode = showInSites || serviceActiveMode.value === 'travel_time'
+    const selectedId = selectedRoadOsmId.value
+
+    for (const item of roadPolylineItems) {
+      const view = extractRoadFeatureScenarioView(item.feature, dayType(), timePeriod())
+      if (!view) continue
+      const isSelected = selectedId && view.osmId === selectedId
+      item.polyline.setOptions({
+        strokeColor: isSelected ? '#0f172a' : view.statusColor,
+        strokeWeight: isSelected ? view.strokeWeight + 2.4 : (isTravelMode ? view.strokeWeight + 0.8 : view.strokeWeight),
+        strokeOpacity: isSelected ? 0.98 : (isTravelMode ? Math.min(0.96, view.strokeOpacity + 0.1) : view.strokeOpacity * 0.84),
+        zIndex: isSelected ? 48 : (view.statusKey === 'congested' || view.statusKey === 'severe' ? 38 : 30),
+      })
+    }
+  }
+
+  function clearSingleVoronoiOverlays() {
+    const map = getMap()
+    if (map && singleVoronoiOverlayGroup) {
+      map.remove(singleVoronoiOverlayGroup)
+    }
+    singleVoronoiOverlayGroup = null
+  }
+
+  function clearVoronoiOverlays() {
+    const map = getMap()
+    if (map && voronoiOverlayGroup) {
+      map.remove(voronoiOverlayGroup)
+    }
+    voronoiOverlayGroup = null
+    clearSingleVoronoiOverlays()
+  }
+
+  function buildAmapPolygonsFromFeature(feature, options, onClick) {
+    const AMapRef = getAMap()
+    const gcjFeature = toMapGeoJSON(feature, 'street')
+    const paths = extractGeoJSONPolygonPaths(gcjFeature)
+    const list = []
+    for (const ringPath of paths) {
+      const poly = new AMapRef.Polygon({
+        path: ringPath,
+        ...options,
+      })
+      if (typeof onClick === 'function') {
+        poly.on('click', onClick)
+      }
+      list.push(poly)
+    }
+    return list
+  }
+
+  function syncSingleVoronoiPolygons() {
+    clearSingleVoronoiOverlays()
+    const map = getMap()
+    const AMapRef = getAMap()
+    if (!map || !AMapRef || !isMonitoringTab.value || serviceActiveMode.value !== 'partition') return
+    if (voronoiMode.value !== 'single') return
+    const payload = serviceVoronoiPayload.value
+    const sid = activeSingleVoronoiStationId.value
+    if (!payload || !sid) return
+
+    const vorFeat = payload.voronoi?.features?.find(f => String(f?.properties?.stationId) === sid) || null
+    const areaFeat = payload.stationServiceAreas?.features?.find(f => String(f?.properties?.stationId) === sid) || null
+    const targetFeat = vorFeat || areaFeat
+    if (!targetFeat) return
+
+    const overlays = buildAmapPolygonsFromFeature(
+      targetFeat,
+      {
+        fillColor: '#ddd6fe',
+        fillOpacity: 0.46,
+        strokeColor: '#7c3aed',
+        strokeWeight: 2.2,
+        strokeOpacity: 0.94,
+        strokeStyle: vorFeat ? 'solid' : 'dashed',
+        lineJoin: 'round',
+        zIndex: 24,
+        cursor: 'pointer',
+        bubble: false,
+      },
+      () => {
+        if (!isMonitoringTab.value || !sid) return
+        handleStationMarkerClick(sid)
+      },
+    )
+
+    if (overlays.length > 0) {
+      singleVoronoiOverlayGroup = new AMapRef.OverlayGroup(overlays)
+      map.add(singleVoronoiOverlayGroup)
+    }
+  }
+
+  function syncVoronoiVisibility() {
+    const showMonitoringPartition = isMonitoringTab.value && serviceActiveMode.value === 'partition'
+    const showSiteVoronoi = isSitesTab.value && getSiteShowServiceVoronoi()
+    if (voronoiOverlayGroup) {
+      if ((showMonitoringPartition && voronoiMode.value === 'voronoi') || showSiteVoronoi) {
+        voronoiOverlayGroup.show()
+      } else {
+        voronoiOverlayGroup.hide()
+      }
+    }
+    syncSingleVoronoiPolygons()
+    syncStationMarkerStyles()
+  }
+
+  function rebuildVoronoiPolygonsIfReady() {
+    const map = getMap()
+    const AMapRef = getAMap()
+    if (!map || !AMapRef || !serviceVoronoiPayload.value) return
+    clearVoronoiOverlays()
+    const payload = serviceVoronoiPayload.value
+
+    const voronoiPolys = []
+    const voronoiFeatures = payload.voronoi?.features || []
+    for (let idx = 0; idx < voronoiFeatures.length; idx += 1) {
+      const feat = voronoiFeatures[idx]
+      const sid = String(feat?.properties?.stationId || '')
+      const fillColor = pickVoronoiPastelFill(sid, idx)
+      const polys = buildAmapPolygonsFromFeature(
+        feat,
+        {
+          fillColor,
+          fillOpacity: 0.48,
+          strokeColor: '#475569',
+          strokeWeight: 1.25,
+          strokeOpacity: 0.78,
+          lineJoin: 'round',
+          zIndex: 18,
+          cursor: 'pointer',
+          bubble: false,
+        },
+        () => {
+          if (!isMonitoringTab.value || !sid) return
+          handleStationMarkerClick(sid)
+        },
+      )
+      for (const poly of polys) {
+        poly.on('mouseover', () => {
+          poly.setOptions({ fillOpacity: 0.68, strokeWeight: 1.9, strokeColor: '#0f172a' })
+        })
+        poly.on('mouseout', () => {
+          poly.setOptions({ fillOpacity: 0.48, strokeWeight: 1.25, strokeColor: '#475569' })
+        })
+      }
+      voronoiPolys.push(...polys)
+    }
+    voronoiOverlayGroup = new AMapRef.OverlayGroup(voronoiPolys)
+    map.add(voronoiOverlayGroup)
+
+    if (!activeSingleVoronoiId.value) {
+      activeSingleVoronoiId.value = pickDefaultSingleVoronoiStationId(payload)
+    }
+
+    syncVoronoiVisibility()
+  }
+
+  async function loadServiceVoronoiData({ force = false } = {}) {
+    const scenarioKey = buildRoadScenarioKey(dayType(), timePeriod())
+    voronoiAbortController?.abort()
+    voronoiAbortController = null
+    if (force) {
+      voronoiCacheByScenario.delete(scenarioKey)
+    }
+
+    const cached = voronoiCacheByScenario.get(scenarioKey)
+    if (cached) {
+      serviceVoronoiPayload.value = cached
+      rebuildVoronoiPolygonsIfReady()
+      return
+    }
+
+    serviceVoronoiPayload.value = null
+    clearVoronoiOverlays()
+    const controller = new AbortController()
+    voronoiAbortController = controller
+
+    try {
+      const payload = await fetchServiceVoronoi(scenarioKey, { signal: controller.signal })
+      if (controller.signal.aborted || isUnmounted()) return
+      voronoiCacheByScenario.set(scenarioKey, payload)
+      serviceVoronoiPayload.value = payload
+      rebuildVoronoiPolygonsIfReady()
+    } catch (error) {
+      if (controller.signal.aborted || error?.name === 'AbortError') return
+      console.warn('[ChargeLink] 加载 10 分钟路网泰森分区失败：', error?.message)
+    } finally {
+      if (voronoiAbortController === controller) voronoiAbortController = null
+    }
+  }
+
+  function abortVoronoiFetch() {
+    voronoiAbortController?.abort()
+    voronoiAbortController = null
+  }
+
+  function clearVoronoiCache() {
+    voronoiCacheByScenario.clear()
+  }
+
+  function toggleServiceStatusVisibility(statusKey) {
+    if (!statusKey) return
+    if (visibleServiceStatusKeys.value.includes(statusKey)) {
+      visibleServiceStatusKeys.value = visibleServiceStatusKeys.value.filter(k => k !== statusKey)
+    } else {
+      visibleServiceStatusKeys.value = [...visibleServiceStatusKeys.value, statusKey]
+    }
+    syncStationMarkerStyles()
+  }
+
+  function rebuildRoadPolylinesIfReady() {
+    const map = getMap()
+    const AMapRef = getAMap()
+    if (!map || !AMapRef || !rawRoadSpeedsWgs84.value) return
+    clearRoadOverlays()
+    const roadGeo = rawRoadSpeedsWgs84.value
+    const displayGcj02Roads = toMapGeoJSON(roadGeo, 'street')
+    const polylines = []
+    for (let i = 0; i < displayGcj02Roads.features.length; i += 1) {
+      const displayFeat = displayGcj02Roads.features[i]
+      const rawFeat = roadGeo.features[i] || displayFeat
+      const coords = displayFeat?.geometry?.coordinates
+      if (!Array.isArray(coords) || coords.length < 2) continue
+
+      const osmId = String(rawFeat?.properties?.osmId || '')
+      const view = extractRoadFeatureScenarioView(rawFeat, dayType(), timePeriod())
+      const polyline = new AMapRef.Polyline({
+        path: coords,
+        strokeColor: view?.statusColor || '#10b981',
+        strokeWeight: view?.strokeWeight || 2,
+        strokeOpacity: view?.strokeOpacity || 0.72,
+        lineJoin: 'round',
+        lineCap: 'round',
+        zIndex: 30,
+        cursor: 'pointer',
+        bubble: false,
+      })
+
+      polyline.on('click', () => {
+        if (!isMonitoringTab.value || !osmId) return
+        selectedRoadOsmId.value = selectedRoadOsmId.value === osmId ? '' : osmId
+        syncRoadNetworkStyles()
+      })
+
+      roadPolylineItems.push({ polyline, osmId, feature: rawFeat })
+      polylines.push(polyline)
+    }
+
+    roadOverlayGroup = new AMapRef.OverlayGroup(polylines)
+    map.add(roadOverlayGroup)
+    syncRoadNetworkStyles()
+  }
+
+  async function loadServiceRoadData({ force = false } = {}) {
+    if (!force && rawRoadSpeedsWgs84.value && stationRoadAnnotations.value) {
+      if (!roadOverlayGroup && getMap() && getAMap()) {
+        rebuildRoadPolylinesIfReady()
+      } else {
+        syncRoadNetworkStyles()
+      }
+      return
+    }
+
+    roadAbortController?.abort()
+    const controller = new AbortController()
+    roadAbortController = controller
+
+    try {
+      const [roadGeo, annotations] = await Promise.all([
+        fetchWeiduRoadSpeeds({ signal: controller.signal }),
+        fetchStationRoadAnnotations({ signal: controller.signal }),
+      ])
+      if (controller.signal.aborted || isUnmounted()) return
+
+      rawRoadSpeedsWgs84.value = roadGeo
+      stationRoadAnnotations.value = annotations
+      rebuildRoadPolylinesIfReady()
+    } catch (error) {
+      if (error?.name === 'AbortError') return
+      console.warn('[ChargeLink] 加载路网速度与服务能力标注失败：', error?.message)
+    }
+  }
+
+  function closeSelectedRoad() {
+    selectedRoadOsmId.value = ''
+    syncRoadNetworkStyles()
+  }
+
+  function focusRoad(roadSummary) {
+    const coords = roadSummary?.centerWgs84
+    if (roadSummary?.name && rawRoadSpeedsWgs84.value) {
+      const matched = rawRoadSpeedsWgs84.value.features?.find(
+        f => f?.properties?.name === roadSummary.name,
+      )
+      if (matched?.properties?.osmId) {
+        selectedRoadOsmId.value = String(matched.properties.osmId)
+        syncRoadNetworkStyles()
+      }
+    }
+    if (!Array.isArray(coords) || coords.length < 2) return
+    if (is3DMode.value) {
+      getWeidu3DRef()?.flyToLocation?.({ lng: coords[0], lat: coords[1], zoom: 16.0, pitch: 58 })
+    }
+    const map = getMap()
+    if (!map) return
+    map.setZoomAndCenter(
+      Math.max(map.getZoom(), is3DMode.value ? DEFAULT_3D_MIN_ZOOM : 15),
+      toMapCoordinate(coords, 'street'),
+      false,
+      550,
+    )
+  }
+
+  function setServiceMapMode(modeKey) {
+    if (!SERVICE_MAP_MODES.some(mode => mode.key === modeKey)) return
+    serviceActiveMode.value = modeKey
+  }
+
+  function setVoronoiMode(modeKey) {
+    if (!SERVICE_VORONOI_MODES.some(mode => mode.key === modeKey)) return
+    serviceActiveMode.value = 'partition'
+    voronoiMode.value = modeKey
+  }
+
+  watch(
+    [dayType, timePeriod],
+    () => {
+      syncRoadNetworkStyles()
+      if (isMonitoringTab.value) {
+        void loadServiceVoronoiData()
+      }
+    },
+  )
+
+  watch(serviceActiveMode, () => {
+    syncRoadNetworkStyles()
+    syncVoronoiVisibility()
+  })
+
+  watch(
+    [voronoiMode, selectedServiceStationId, activeSingleVoronoiId],
+    () => {
+      syncVoronoiVisibility()
+    },
+  )
+
+  watch(visibleServiceStatusKeys, () => {
+    syncStationMarkerStyles()
+  })
+
+  watch(
+    () => selectedServiceStation.value?.id || '',
+    () => {
+      updateSelectedServiceStationProjection()
+    },
+  )
+
+  function dispose() {
+    stationAbortController?.abort()
+    stationAbortController = null
+    roadAbortController?.abort()
+    roadAbortController = null
+    voronoiAbortController?.abort()
+    voronoiAbortController = null
+    voronoiCacheByScenario.clear()
+    rawStationsWgs84.value = null
+    rawDedupStationsWgs84.value = null
+    rawRoadSpeedsWgs84.value = null
+    stationRoadAnnotations.value = null
+    serviceVoronoiPayload.value = null
+
+    const map = getMap()
+    if (map) {
+      clearRoadOverlays()
+      clearVoronoiOverlays()
+      if (selectedServiceHaloMarker) {
+        map.remove(selectedServiceHaloMarker)
+        selectedServiceHaloMarker = null
+      }
+      stationMarkerItems = []
+      if (stationOverlayGroup) {
+        map.remove(stationOverlayGroup)
+        stationOverlayGroup = null
+      }
+    }
+  }
+
+  return {
+    serviceActiveMode,
+    voronoiMode,
+    activeSingleVoronoiId,
+    visibleServiceStatusKeys,
+    selectedRoadOsmId,
+    selectedServiceStationId,
+    stationsLoading,
+    stationsLoaded,
+    stationsError,
+    stationsVisible,
+    stationTotalCount,
+    rawStationsWgs84,
+    rawDedupStationsWgs84,
+    rawRoadSpeedsWgs84,
+    stationRoadAnnotations,
+    serviceVoronoiPayload,
+    serviceStationSummary,
+    dedupStationsFor3D,
+    selectedServiceStation,
+    activeSingleVoronoiStationId,
+    activeStationVoronoiAnalysis,
+    voronoiMeta,
+    selectedRoadDetail,
+    activeVoronoiFor3D,
+    getLastStationClickTimestamp: () => lastStationClickTimestamp,
+    syncSelectedServiceHalo,
+    syncStationMarkerStyles,
+    handleStationMarkerClick,
+    clearSelectedServiceStation,
+    focusServiceStation,
+    toggleStationsVisibility,
+    showStationsOverlayGroup,
+    loadWeiduStations,
+    clearRoadOverlays,
+    syncRoadNetworkStyles,
+    clearVoronoiOverlays,
+    syncVoronoiVisibility,
+    rebuildVoronoiPolygonsIfReady,
+    loadServiceVoronoiData,
+    abortVoronoiFetch,
+    clearVoronoiCache,
+    toggleServiceStatusVisibility,
+    rebuildRoadPolylinesIfReady,
+    loadServiceRoadData,
+    closeSelectedRoad,
+    focusRoad,
+    setServiceMapMode,
+    setVoronoiMode,
+    dispose,
+  }
+}

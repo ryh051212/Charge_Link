@@ -30,8 +30,10 @@ export function useResizableCard({
   const isResizing = ref(false)
 
   let activePointerCleanup = null
+  let resetRafId = null
 
   function captureBaselineIfDefault() {
+    resetRafId = null
     const el = cardRef?.value
     if (!el) return
     const rect = el.getBoundingClientRect()
@@ -85,35 +87,49 @@ export function useResizableCard({
     const startY = event.clientY
     const startW = customWidth.value ?? (rect?.width ? Math.round(rect.width) : baselineSize.value.width)
     const startH = customHeight.value ?? (rect?.height ? Math.round(rect.height) : baselineSize.value.height)
+    const prevUserSelect = typeof document !== 'undefined' ? document.body.style.userSelect : ''
+    if (typeof document !== 'undefined') {
+      document.body.style.userSelect = 'none'
+    }
 
     function handlePointerMove(moveEvent) {
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+      const vh = typeof window !== 'undefined' ? window.innerHeight : 800
+      const safeMaxH = Math.min(maxHeight, Math.max(minHeight, vh - 120))
+      const safeMaxW = Math.min(maxWidth, Math.max(minWidth, vw - 160))
+
       const rawDeltaY = moveEvent.clientY - startY
       const deltaY = invertY ? -rawDeltaY : rawDeltaY
-      const nextH = Math.round(clamp(startH + deltaY, minHeight, maxHeight))
+      const nextH = Math.round(clamp(startH + deltaY, minHeight, safeMaxH))
       customHeight.value = nextH
 
       const deltaX = moveEvent.clientX - startX
       if (typeof onResizeWidth === 'function') {
-        const nextW = Math.round(clamp(startW + deltaX, minWidth, maxWidth))
+        const nextW = Math.round(clamp(startW + deltaX, minWidth, safeMaxW))
         customWidth.value = nextW
         onResizeWidth(nextW)
       } else if (allowWidthResize) {
-        const nextW = Math.round(clamp(startW + deltaX, minWidth, maxWidth))
+        const nextW = Math.round(clamp(startW + deltaX, minWidth, safeMaxW))
         customWidth.value = nextW
       }
     }
 
     function stopResize() {
       isResizing.value = false
+      if (typeof document !== 'undefined') {
+        document.body.style.userSelect = prevUserSelect
+      }
       window.removeEventListener('pointermove', handlePointerMove)
       window.removeEventListener('pointerup', stopResize)
       window.removeEventListener('pointercancel', stopResize)
+      window.removeEventListener('blur', stopResize)
       activePointerCleanup = null
     }
 
     window.addEventListener('pointermove', handlePointerMove)
     window.addEventListener('pointerup', stopResize)
     window.addEventListener('pointercancel', stopResize)
+    window.addEventListener('blur', stopResize)
     activePointerCleanup = stopResize
   }
 
@@ -123,7 +139,10 @@ export function useResizableCard({
     if (typeof onResizeWidth === 'function') {
       onResizeWidth(null)
     }
-    requestAnimationFrame(captureBaselineIfDefault)
+    if (resetRafId !== null) {
+      cancelAnimationFrame(resetRafId)
+    }
+    resetRafId = requestAnimationFrame(captureBaselineIfDefault)
   }
 
   onMounted(() => {
@@ -133,6 +152,10 @@ export function useResizableCard({
   onBeforeUnmount(() => {
     activePointerCleanup?.()
     activePointerCleanup = null
+    if (resetRafId !== null) {
+      cancelAnimationFrame(resetRafId)
+      resetRafId = null
+    }
   })
 
   return {

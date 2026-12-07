@@ -18,6 +18,7 @@ from threading import Lock
 import time
 
 from dotenv import load_dotenv
+import psycopg2
 
 from backend.db import DatabaseUnavailableError, get_db_connection
 
@@ -70,14 +71,17 @@ def _load_configured_credentials() -> tuple[str, bytes, bytes]:
         )
 
     current_key = (username, password)
-    if _cached_credential_key == current_key and _cached_credential_secret is not None:
-        return _cached_credential_secret
+    with _lock:
+        if _cached_credential_key == current_key and _cached_credential_secret is not None:
+            return _cached_credential_secret
 
     salt = secrets.token_bytes(16)
     digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PASSWORD_ITERATIONS)
-    _cached_credential_key = current_key
-    _cached_credential_secret = (username, salt, digest)
-    return _cached_credential_secret
+    secret_tuple = (username, salt, digest)
+    with _lock:
+        _cached_credential_key = current_key
+        _cached_credential_secret = secret_tuple
+    return secret_tuple
 
 
 def _hash_token(token: str) -> str:
@@ -125,7 +129,7 @@ def _persist_session_db(token_hash: str, session_data: dict, now: float) -> bool
                     ),
                 )
         return True
-    except DatabaseUnavailableError:
+    except (DatabaseUnavailableError, psycopg2.Error):
         return False
 
 
@@ -157,7 +161,7 @@ def _read_session_db(token_hash: str, now: float) -> tuple[bool, dict | None]:
                     "expires": float(expires_epoch),
                     "expires_at": expires_at,
                 }
-    except DatabaseUnavailableError:
+    except (DatabaseUnavailableError, psycopg2.Error):
         return False, None
 
 
@@ -171,7 +175,7 @@ def _revoke_session_db(token_hash: str) -> bool:
                 cur.execute(CREATE_SESSIONS_TABLE_SQL)
                 cur.execute("DELETE FROM user_sessions WHERE token_hash = %s;", (token_hash,))
         return True
-    except DatabaseUnavailableError:
+    except (DatabaseUnavailableError, psycopg2.Error):
         return False
 
 
@@ -197,10 +201,11 @@ def verify_and_create_session(username: str, password: str) -> tuple[str, dict]:
     }
     token_hash = _hash_token(token)
 
-    if not _persist_session_db(token_hash, session_data, now):
-        with _lock:
-            _cleanup_expired_locked(now)
-            _sessions[token_hash] = session_data
+    # 持久化到数据库的同时在进程内保留一份热缓存，避免数据库短暂抖动或恢复切换时引发会话脑裂
+    _persist_session_db(token_hash, session_data, now)
+    with _lock:
+        _cleanup_expired_locked(now)
+        _sessions[token_hash] = session_data
 
     return token, session_data
 
@@ -213,7 +218,9 @@ def read_session_by_token(token: str) -> dict | None:
     now = time.time()
     token_hash = _hash_token(token)
     used_db, db_session = _read_session_db(token_hash, now)
-    if used_db:
+    if used_db and db_session is not None:
+        with _lock:
+            _sessions[token_hash] = db_session
         return db_session
 
     with _lock:

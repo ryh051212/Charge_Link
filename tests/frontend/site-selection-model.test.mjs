@@ -8,6 +8,7 @@ import {
   buildDistrictAllZone,
   buildDistrictDemandServiceGap,
   buildSiteExportPayload,
+  compareSitingSolvers,
   computeStationConfigMetrics,
   enrichCandidatesWithPlanningSignals,
   evaluateCandidateVerification,
@@ -90,6 +91,16 @@ test('hand-calculated 3-grid 2-candidate example verifies union deduplication an
   })
   assert.deepEqual(greedyAfterBlock.selectedIds, ['cand_A'])
   assert.equal(evaluateCandidateVerification(candidates[1], { power: 'blocked' }).eligible, false)
+})
+
+test('方案切换保留所有单站选项和推荐组合，备用组合遵守站数上限', () => {
+  const candidates = ['A', 'B', 'C', 'D', 'E', 'F'].map(code => ({ id: code, code }))
+  const greedyResult = { selectedIds: ['E', 'F'] }
+  const plans = buildComparisonPlans({ candidates, greedyResult, maxStations: 2 })
+  assert.deepEqual(plans.filter(plan => plan.selectedIds.length === 1).map(plan => plan.key),
+    ['only_A', 'only_B', 'only_C', 'only_D', 'only_E', 'only_F'])
+  assert.deepEqual(plans.find(plan => plan.isGreedyMatch).selectedIds, ['E', 'F'])
+  assert.ok(buildComparisonPlans({ candidates, maxStations: 1 }).every(plan => plan.selectedIds.length <= 1))
 })
 
 test('verification status cycle, deterministic tie-breaking, and real L01 Zone B H124 overlap', () => {
@@ -264,4 +275,69 @@ test('buildDistrictDemandServiceGap diagnoses 4-tier supply-demand gaps and clus
   assert.equal(gap.blankSpots[0].code, 'G1')
   assert.ok(gap.blankSpots[0].title.includes('居住主导'))
   assert.deepEqual(gap.blankSpots[0].centerWgs84, [113.78, 34.07])
+})
+
+test('compareSitingSolvers 校验前端分支定界全局精确解胜过局部贪心并支持预算/配变/排队硬约束', () => {
+  const zoneGridIds = ['G1', 'G2', 'G3', 'G4']
+  const demandByGridId = { G1: 6, G2: 6, G3: 5, G4: 5 }
+  const gridBaselines = {
+    G1: { gridId: 'G1', baselineMinutes: 15, baselineCovered: false },
+    G2: { gridId: 'G2', baselineMinutes: 15, baselineCovered: false },
+    G3: { gridId: 'G3', baselineMinutes: 15, baselineCovered: false },
+    G4: { gridId: 'G4', baselineMinutes: 15, baselineCovered: false },
+  }
+  const candidates = [
+    { id: 'A', code: 'A', name: '候选A', defaultChecklist: {} },
+    { id: 'B', code: 'B', name: '候选B', defaultChecklist: {} },
+    { id: 'C', code: 'C', name: '候选C', defaultChecklist: {} },
+    { id: 'D_queue', code: 'D', name: '高排队站', defaultChecklist: {} },
+  ]
+  const candidateTravelMinutes = {
+    A: { G1: 5, G2: 5 },
+    B: { G1: 5, G3: 5 },
+    C: { G2: 5, G4: 5 },
+    D_queue: { G1: 5, G2: 5, G3: 5, G4: 5 },
+  }
+  const resourceByCandidateId = {
+    A: { capexWan: 100, transformerLoadKva: 630, estimatedQueueMinutes: 4 },
+    B: { capexWan: 110, transformerLoadKva: 630, estimatedQueueMinutes: 4 },
+    C: { capexWan: 110, transformerLoadKva: 630, estimatedQueueMinutes: 4 },
+    D_queue: { capexWan: 120, transformerLoadKva: 630, estimatedQueueMinutes: 15 },
+  }
+
+  const cmp = compareSitingSolvers({
+    zoneGridIds,
+    candidates,
+    gridBaselines,
+    candidateTravelMinutes,
+    demandByGridId,
+    maxStations: 2,
+    constraints: {
+      maxBudgetWan: 240,
+      maxTotalTransformerKva: 1400,
+      maxQueueMinutes: 8,
+    },
+    resourceByCandidateId,
+  })
+
+  assert.deepEqual(cmp.greedy.selectedIds, ['A', 'B'])
+  assert.deepEqual(cmp.exact.selectedIds, ['B', 'C'])
+  assert.equal(cmp.exact.optimal, true)
+  assert.equal(cmp.comparison.isGreedyOptimal, false)
+  assert.equal(cmp.comparison.optimalityGapDemand, 5)
+  assert.equal(cmp.greedy.rejectedCandidates[0].candidateId, 'D_queue')
+
+  const plans = buildComparisonPlans({
+    zoneGridIds,
+    candidates,
+    gridBaselines,
+    candidateTravelMinutes,
+    demandByGridId,
+    greedyResult: cmp.greedy,
+    exactResult: cmp.exact,
+    maxStations: 2,
+  })
+  const exactPlan = plans.find(p => p.isExactMatch)
+  assert.ok(exactPlan)
+  assert.deepEqual(exactPlan.selectedIds, ['B', 'C'])
 })

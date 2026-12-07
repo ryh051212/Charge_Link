@@ -105,3 +105,10 @@ def test_local_city3d_scene_http_endpoint_and_validation(tmp_path, monkeypatch):
 
     bad_resp = client.get("/api/city3d/local-scene", params={"lng": 999, "lat": 34.028})
     assert bad_resp.status_code == 422
+
+    nan_resp = client.get("/api/city3d/local-scene", params={"lng": 113.826, "lat": 34.028, "radiusM": "nan"})
+    assert nan_resp.status_code == 422
+    assert "error" in nan_resp.json()
+
+    inf_resp = client.get("/api/city3d/local-scene", params={"lng": 113.826, "lat": 34.028, "radiusM": "inf"})
+    assert inf_resp.status_code == 422

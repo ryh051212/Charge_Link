@@ -12,6 +12,8 @@
 4. 需求为 None 的网格单独列在 missing_demand_grid_ids，不进入分母；分母为 0 时覆盖率返回 None。
 """
 from dataclasses import dataclass
+import math
+import time
 
 
 @dataclass(frozen=True)
@@ -28,52 +30,86 @@ class SitingGridInput:
 
 @dataclass(frozen=True)
 class SitingCandidateInput:
-    """单个候选建站点及其到各网格的道路耗时字典。"""
+    """单个候选建站点及其到各网格的道路耗时与工程约束属性。"""
 
     # 候选点编号（如 C1、A）
     candidate_id: str
     # 映射：网格编号 -> 该候选点到该网格的耗时（分钟）；None 或缺键表示不可达
     travel_minutes_by_grid: dict[str, float | None]
+    # 可选：单站估算建设投资（万元），用于预算总额约束
+    capex_wan: float | None = None
+    # 可选：单站需占用的配变负荷（kVA），用于配变容量约束
+    transformer_load_kva: float | None = None
+    # 可选：接入台区/站点可用配变容量上限（kVA）
+    transformer_capacity_kva: float | None = None
+    # 可选：单站估算高峰平均排队时长（分钟）
+    estimated_queue_minutes: float | None = None
 
 
-def solve_greedy_max_coverage(
+@dataclass(frozen=True)
+class SitingConstraints:
+    """新增选址求解器的工程硬约束配置（任一项为 None 表示不限制）。"""
+
+    # 建设预算总额上限（万元）
+    max_budget_wan: float | None = None
+    # 全方案新增配变总负荷上限（kVA）
+    max_total_transformer_kva: float | None = None
+    # 单站可接受高峰排队时长上限（分钟）
+    max_queue_minutes: float | None = None
+
+
+def _validate_optional_non_negative(value: float | None, label: str) -> float | None:
+    if value is None:
+        return None
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{label} 必须为非负有限数值")
+    return float(value)
+
+
+def _prepare_siting_inputs(
     grids: list[SitingGridInput],
     candidates: list[SitingCandidateInput],
-    max_stations: int = 5,
-    threshold_minutes: float = 10.0,
+    max_stations: int,
+    threshold_minutes: float,
+    constraints: SitingConstraints | None = None,
 ) -> dict:
-    """逐轮挑选边际新增覆盖需求最大的候选点，输出前后覆盖对比与每轮贡献明细。"""
-    # 独立调用纯函数时的基础参数保护
-    if threshold_minutes <= 0:
-        raise ValueError("车程阈值 threshold_minutes 必须大于 0")
+    """校验选址输入，构建基线覆盖集合、位掩码与约束配置。"""
+    if not math.isfinite(threshold_minutes) or threshold_minutes <= 0:
+        raise ValueError("车程阈值 threshold_minutes 必须为正有限数值")
     if max_stations <= 0:
         raise ValueError("最多新增站数 max_stations 必须大于 0")
 
-    # 第一步：整理有效网格需求表，并标记既有充电站本来就已经覆盖到的网格集合（基线）
+    safe_constraints = constraints or SitingConstraints()
+    _validate_optional_non_negative(safe_constraints.max_budget_wan, "预算上限 max_budget_wan")
+    _validate_optional_non_negative(safe_constraints.max_total_transformer_kva, "配变总容量上限 max_total_transformer_kva")
+    _validate_optional_non_negative(safe_constraints.max_queue_minutes, "排队上限 max_queue_minutes")
+
     valid_demand_by_grid: dict[str, float] = {}
     missing_demand_grid_ids: list[str] = []
-    # covered_grid_ids 用来持续维护“当前已被覆盖的网格并集”，保证后续轮次绝不重复记功
+    seen_grid_ids: set[str] = set()
     covered_grid_ids: set[str] = set()
 
     for grid in grids:
-        # 需求缺失的网格不进分母，单独列明
+        if grid.grid_id in seen_grid_ids:
+            raise ValueError(f"网格编号重复：{grid.grid_id}")
+        seen_grid_ids.add(grid.grid_id)
         if grid.demand is None:
             missing_demand_grid_ids.append(grid.grid_id)
             continue
-        if grid.demand < 0:
-            raise ValueError(f"网格 {grid.grid_id} 的需求值不能为负数")
-        if grid.baseline_travel_minutes is not None and grid.baseline_travel_minutes < 0:
-            raise ValueError(f"网格 {grid.grid_id} 的基线耗时不能为负数")
+        if not math.isfinite(grid.demand) or grid.demand < 0:
+            raise ValueError(f"网格 {grid.grid_id} 的需求值必须为非负有限数值")
+        if grid.baseline_travel_minutes is not None and (
+            not math.isfinite(grid.baseline_travel_minutes) or grid.baseline_travel_minutes < 0
+        ):
+            raise ValueError(f"网格 {grid.grid_id} 的基线耗时必须为非负有限数值")
 
-        valid_demand_by_grid[grid.grid_id] = grid.demand
-        # 既有站已在阈值内覆盖的网格先放进并集，后续新站点再覆盖到它们不算“新增覆盖”
+        valid_demand_by_grid[grid.grid_id] = float(grid.demand)
         if (
             grid.baseline_travel_minutes is not None
             and grid.baseline_travel_minutes <= threshold_minutes
         ):
             covered_grid_ids.add(grid.grid_id)
 
-    # 计算建站前的基线总需求、基线已覆盖需求与基线覆盖率
     total_valid_demand = sum(valid_demand_by_grid.values())
     baseline_covered_demand = sum(valid_demand_by_grid[gid] for gid in covered_grid_ids)
     baseline_coverage_rate = (
@@ -82,43 +118,220 @@ def solve_greedy_max_coverage(
         else None
     )
 
-    # 第二步：预处理每个候选点在阈值内能够覆盖到的有效网格集合，避免每轮重复遍历耗时字典
+    # 只对「建前尚未覆盖且需求有效」的网格建立 bit 索引，便于精确求解和快速求并集
+    uncovered_grid_list = sorted(gid for gid in valid_demand_by_grid if gid not in covered_grid_ids)
+    bit_by_grid = {gid: idx for idx, gid in enumerate(uncovered_grid_list)}
+
     candidate_cover_sets: dict[str, set[str]] = {}
+    candidate_masks: dict[str, int] = {}
+    candidate_by_id: dict[str, SitingCandidateInput] = {}
+
     for cand in candidates:
+        if cand.candidate_id in candidate_cover_sets:
+            raise ValueError(f"候选点编号重复：{cand.candidate_id}")
+        _validate_optional_non_negative(cand.capex_wan, f"候选点 {cand.candidate_id} 投资 capex_wan")
+        _validate_optional_non_negative(cand.transformer_load_kva, f"候选点 {cand.candidate_id} 配变负荷")
+        _validate_optional_non_negative(cand.transformer_capacity_kva, f"候选点 {cand.candidate_id} 配变上限")
+        _validate_optional_non_negative(cand.estimated_queue_minutes, f"候选点 {cand.candidate_id} 排队时长")
+
         coverable: set[str] = set()
+        mask = 0
         for grid_id, minutes in cand.travel_minutes_by_grid.items():
-            # 忽略不在有效网格表里或不可达的记录
-            if grid_id not in valid_demand_by_grid:
+            if grid_id not in valid_demand_by_grid or minutes is None:
                 continue
-            if minutes is None:
-                continue
-            if minutes < 0:
-                raise ValueError(f"候选点 {cand.candidate_id} 到网格 {grid_id} 的耗时不能为负数")
+            if not math.isfinite(minutes) or minutes < 0:
+                raise ValueError(f"候选点 {cand.candidate_id} 到网格 {grid_id} 的耗时必须为非负有限数值")
             if minutes <= threshold_minutes:
                 coverable.add(grid_id)
-        candidate_cover_sets[cand.candidate_id] = coverable
+                bit_idx = bit_by_grid.get(grid_id)
+                if bit_idx is not None:
+                    mask |= 1 << bit_idx
 
-    # 第三步：按预算逐轮贪心选点，最多执行 max_stations 轮
-    remaining_candidate_ids = [cand.candidate_id for cand in candidates]
+        candidate_cover_sets[cand.candidate_id] = coverable
+        candidate_masks[cand.candidate_id] = mask
+        candidate_by_id[cand.candidate_id] = cand
+
+    return {
+        "constraints": safe_constraints,
+        "valid_demand_by_grid": valid_demand_by_grid,
+        "missing_demand_grid_ids": missing_demand_grid_ids,
+        "covered_grid_ids": covered_grid_ids,
+        "total_valid_demand": total_valid_demand,
+        "baseline_covered_demand": baseline_covered_demand,
+        "baseline_coverage_rate": baseline_coverage_rate,
+        "uncovered_grid_list": uncovered_grid_list,
+        "candidate_cover_sets": candidate_cover_sets,
+        "candidate_masks": candidate_masks,
+        "candidate_by_id": candidate_by_id,
+    }
+
+
+def _check_single_candidate_feasibility(
+    cand: SitingCandidateInput,
+    constraints: SitingConstraints,
+) -> list[str]:
+    """检查单个候选站是否满足单站配变容量、排队时长及总预算/总配变单站上限。"""
+    reasons: list[str] = []
+    if (
+        cand.transformer_load_kva is not None
+        and cand.transformer_capacity_kva is not None
+        and cand.transformer_load_kva > cand.transformer_capacity_kva + 1e-6
+    ):
+        reasons.append("transformer_capacity_exceeded")
+    if (
+        constraints.max_queue_minutes is not None
+        and cand.estimated_queue_minutes is not None
+        and cand.estimated_queue_minutes > constraints.max_queue_minutes + 1e-6
+    ):
+        reasons.append("queue_limit_exceeded")
+    if (
+        constraints.max_budget_wan is not None
+        and cand.capex_wan is not None
+        and cand.capex_wan > constraints.max_budget_wan + 1e-6
+    ):
+        reasons.append("budget_exceeded")
+    if (
+        constraints.max_total_transformer_kva is not None
+        and cand.transformer_load_kva is not None
+        and cand.transformer_load_kva > constraints.max_total_transformer_kva + 1e-6
+    ):
+        reasons.append("total_transformer_exceeded")
+    return reasons
+
+
+def _summarize_resource_usage(
+    selected_ids: list[str],
+    candidate_by_id: dict[str, SitingCandidateInput],
+    constraints: SitingConstraints,
+) -> dict:
+    total_capex = sum(float(candidate_by_id[cid].capex_wan or 0.0) for cid in selected_ids)
+    total_kva = sum(float(candidate_by_id[cid].transformer_load_kva or 0.0) for cid in selected_ids)
+    max_queue = max(
+        (
+            float(candidate_by_id[cid].estimated_queue_minutes)
+            for cid in selected_ids
+            if candidate_by_id[cid].estimated_queue_minutes is not None
+        ),
+        default=None,
+    )
+    return {
+        "station_count": len(selected_ids),
+        "total_capex_wan": round(total_capex, 2),
+        "max_budget_wan": constraints.max_budget_wan,
+        "total_transformer_kva": round(total_kva, 2),
+        "max_total_transformer_kva": constraints.max_total_transformer_kva,
+        "max_station_queue_minutes": round(max_queue, 2) if max_queue is not None else None,
+        "max_queue_minutes": constraints.max_queue_minutes,
+    }
+
+
+def _decode_mask_grids(mask: int, uncovered_grid_list: list[str], valid_demand_by_grid: dict[str, float]) -> tuple[list[str], float]:
+    """把位掩码还原为新增覆盖网格列表与总新增需求。"""
+    grid_ids: list[str] = []
+    gain = 0.0
+    m = mask
+    while m:
+        lsb = m & -m
+        idx = lsb.bit_length() - 1
+        gid = uncovered_grid_list[idx]
+        grid_ids.append(gid)
+        gain += valid_demand_by_grid[gid]
+        m ^= lsb
+    return grid_ids, gain
+
+
+def solve_greedy_max_coverage(
+    grids: list[SitingGridInput],
+    candidates: list[SitingCandidateInput],
+    max_stations: int = 5,
+    threshold_minutes: float = 10.0,
+) -> dict:
+    """逐轮挑选边际新增覆盖需求最大的候选点（无预算/配变/排队约束基础版），输出前后覆盖对比与每轮贡献明细。"""
+    return solve_constrained_greedy_max_coverage(
+        grids=grids,
+        candidates=candidates,
+        max_stations=max_stations,
+        threshold_minutes=threshold_minutes,
+        constraints=None,
+        _method_name="greedy_max_coverage_approx",
+    )
+
+
+def solve_constrained_greedy_max_coverage(
+    grids: list[SitingGridInput],
+    candidates: list[SitingCandidateInput],
+    max_stations: int = 5,
+    threshold_minutes: float = 10.0,
+    constraints: SitingConstraints | None = None,
+    *,
+    _method_name: str = "constrained_greedy_max_coverage",
+) -> dict:
+    """在站数、建设预算、配变容量与排队上限约束下执行贪心最大覆盖选址。"""
+    prep = _prepare_siting_inputs(
+        grids=grids,
+        candidates=candidates,
+        max_stations=max_stations,
+        threshold_minutes=threshold_minutes,
+        constraints=constraints,
+    )
+    safe_constraints: SitingConstraints = prep["constraints"]
+    valid_demand_by_grid: dict[str, float] = prep["valid_demand_by_grid"]
+    missing_demand_grid_ids: list[str] = prep["missing_demand_grid_ids"]
+    covered_grid_ids: set[str] = set(prep["covered_grid_ids"])
+    total_valid_demand: float = prep["total_valid_demand"]
+    baseline_covered_demand: float = prep["baseline_covered_demand"]
+    baseline_coverage_rate: float | None = prep["baseline_coverage_rate"]
+    candidate_cover_sets: dict[str, set[str]] = prep["candidate_cover_sets"]
+    candidate_by_id: dict[str, SitingCandidateInput] = prep["candidate_by_id"]
+
+    # 第一步：筛除单站即违反配变容量/排队上限/总限额的候选点，保留淘汰原因用于前端与报告解释
+    rejected_candidates: list[dict] = []
+    remaining_candidate_ids: list[str] = []
+    for cand in candidates:
+        reasons = _check_single_candidate_feasibility(cand, safe_constraints)
+        if reasons:
+            rejected_candidates.append({"candidate_id": cand.candidate_id, "reasons": reasons})
+        else:
+            remaining_candidate_ids.append(cand.candidate_id)
+
     selected_candidate_ids: list[str] = []
     rounds: list[dict] = []
     current_covered_demand = baseline_covered_demand
-    # 默认停止原因为“达到预算上限”；若中途因无候选或零增益退出则改写此值
+    used_budget_wan = 0.0
+    used_transformer_kva = 0.0
     stop_reason = "budget_reached"
 
     for round_index in range(1, max_stations + 1):
-        # 提前停止条件 A：候选点已经全部选完
         if not remaining_candidate_ids:
             stop_reason = "no_candidates_left"
             break
 
-        # 统计本轮所有剩余候选点的边际新增覆盖需求（严格扣除已覆盖集合）
+        # 过滤出本轮满足剩余预算和配变容量的候选点
+        round_feasible_ids: list[str] = []
+        for cid in remaining_candidate_ids:
+            cand = candidate_by_id[cid]
+            cost = float(cand.capex_wan or 0.0)
+            load_kva = float(cand.transformer_load_kva or 0.0)
+            if (
+                safe_constraints.max_budget_wan is not None
+                and used_budget_wan + cost > safe_constraints.max_budget_wan + 1e-6
+            ):
+                continue
+            if (
+                safe_constraints.max_total_transformer_kva is not None
+                and used_transformer_kva + load_kva > safe_constraints.max_total_transformer_kva + 1e-6
+            ):
+                continue
+            round_feasible_ids.append(cid)
+
+        if not round_feasible_ids:
+            stop_reason = "resource_limit_reached"
+            break
+
         round_scores: list[dict] = []
-        # best_choice 保存当前最优候选：(边际增益, 新增网格数, 候选ID, 新增网格列表)
         best_choice: tuple[float, int, str, list[str]] | None = None
 
-        for cid in remaining_candidate_ids:
-            # 用集合差集一次性扣除“既有站已覆盖 + 前几轮已覆盖”的网格，实现并集去重
+        for cid in round_feasible_ids:
             newly_covered_ids = sorted(candidate_cover_sets[cid] - covered_grid_ids)
             marginal_gain = sum(valid_demand_by_grid[gid] for gid in newly_covered_ids)
             round_scores.append(
@@ -129,7 +342,6 @@ def solve_greedy_max_coverage(
                 }
             )
 
-            # 确定性并列比较：边际增益大优先 -> 新增覆盖格数多优先 -> candidate_id 字典序小优先
             if best_choice is None:
                 best_choice = (marginal_gain, len(newly_covered_ids), cid, newly_covered_ids)
             else:
@@ -146,15 +358,16 @@ def solve_greedy_max_coverage(
                 if is_better:
                     best_choice = (marginal_gain, len(newly_covered_ids), cid, newly_covered_ids)
 
-        # 提前停止条件 B：即使还有预算，但所有剩余候选的新增覆盖都 <= 0，不为了凑数硬选
         if best_choice is None or best_choice[0] <= 0:
             stop_reason = "no_positive_gain"
             break
 
-        # 锁定本轮胜出候选：把新覆盖网格并入全局已覆盖集合，并更新累计覆盖量
         chosen_gain, _, chosen_id, chosen_new_grids = best_choice
+        chosen_cand = candidate_by_id[chosen_id]
         covered_grid_ids.update(chosen_new_grids)
         current_covered_demand += chosen_gain
+        used_budget_wan += float(chosen_cand.capex_wan or 0.0)
+        used_transformer_kva += float(chosen_cand.transformer_load_kva or 0.0)
         selected_candidate_ids.append(chosen_id)
         remaining_candidate_ids.remove(chosen_id)
 
@@ -163,7 +376,6 @@ def solve_greedy_max_coverage(
             if total_valid_demand > 0
             else None
         )
-        # 记录本轮完整明细（含全部候选得分），便于复核“为什么下一轮其他候选得分变小了”
         rounds.append(
             {
                 "round": round_index,
@@ -177,7 +389,6 @@ def solve_greedy_max_coverage(
             }
         )
 
-    # 第四步：汇总建站前后的同口径对比指标与最终剩余缺口
     final_coverage_rate = (
         round(current_covered_demand / total_valid_demand, 6)
         if total_valid_demand > 0
@@ -187,7 +398,7 @@ def solve_greedy_max_coverage(
     remaining_uncovered_grid_ids = sorted(set(valid_demand_by_grid.keys()) - covered_grid_ids)
 
     return {
-        "method": "greedy_max_coverage_approx",
+        "method": _method_name,
         "threshold_minutes": threshold_minutes,
         "max_stations": max_stations,
         "total_valid_demand": round(total_valid_demand, 4),
@@ -202,4 +413,273 @@ def solve_greedy_max_coverage(
         "rounds": rounds,
         "remaining_uncovered_grid_ids": remaining_uncovered_grid_ids,
         "missing_demand_grid_ids": missing_demand_grid_ids,
+        "rejected_candidates": rejected_candidates,
+        "resource_usage": _summarize_resource_usage(selected_candidate_ids, candidate_by_id, safe_constraints),
+    }
+
+
+def solve_exact_max_coverage(
+    grids: list[SitingGridInput],
+    candidates: list[SitingCandidateInput],
+    max_stations: int = 5,
+    threshold_minutes: float = 10.0,
+    constraints: SitingConstraints | None = None,
+    node_limit: int = 250_000,
+) -> dict:
+    """零依赖精确分支定界（Branch-and-Bound）全局求解器，在等价约束下与 MILP 同解。
+
+    用贪心可行解作为初始下界，结合位掩码并集与“剩余可用名额下的乐观边际增益上界”剪枝，
+    正常规模下可毫秒内严格证明全局最优，用于衡量贪心解的 Optimality Gap。
+    """
+    started_at = time.perf_counter()
+    prep = _prepare_siting_inputs(
+        grids=grids,
+        candidates=candidates,
+        max_stations=max_stations,
+        threshold_minutes=threshold_minutes,
+        constraints=constraints,
+    )
+    safe_constraints: SitingConstraints = prep["constraints"]
+    valid_demand_by_grid: dict[str, float] = prep["valid_demand_by_grid"]
+    missing_demand_grid_ids: list[str] = prep["missing_demand_grid_ids"]
+    covered_grid_ids: set[str] = prep["covered_grid_ids"]
+    total_valid_demand: float = prep["total_valid_demand"]
+    baseline_covered_demand: float = prep["baseline_covered_demand"]
+    baseline_coverage_rate: float | None = prep["baseline_coverage_rate"]
+    uncovered_grid_list: list[str] = prep["uncovered_grid_list"]
+    candidate_masks: dict[str, int] = prep["candidate_masks"]
+    candidate_by_id: dict[str, SitingCandidateInput] = prep["candidate_by_id"]
+
+    # 先以同约束贪心得到高质量可行下界，显著压缩分支定界搜索空间
+    greedy_seed = solve_constrained_greedy_max_coverage(
+        grids=grids,
+        candidates=candidates,
+        max_stations=max_stations,
+        threshold_minutes=threshold_minutes,
+        constraints=safe_constraints,
+    )
+    seed_ids = sorted(greedy_seed["selected_candidate_ids"])
+    seed_mask = 0
+    for cid in seed_ids:
+        seed_mask |= candidate_masks[cid]
+    seed_grids, seed_gain = _decode_mask_grids(seed_mask, uncovered_grid_list, valid_demand_by_grid)
+
+    best_state = {
+        "gain": seed_gain,
+        "grid_count": len(seed_grids),
+        "ids": tuple(seed_ids),
+        "mask": seed_mask,
+    }
+
+    # 预处理可行且对未覆盖区域存在正覆盖的候选点，按单站增益降序排列以更快找到最优解
+    feasible_items: list[tuple[str, int, float, int, float, float]] = []
+    for cand in candidates:
+        if _check_single_candidate_feasibility(cand, safe_constraints):
+            continue
+        mask = candidate_masks[cand.candidate_id]
+        if mask == 0:
+            continue
+        grid_ids, solo_gain = _decode_mask_grids(mask, uncovered_grid_list, valid_demand_by_grid)
+        if solo_gain <= 0:
+            continue
+        feasible_items.append(
+            (
+                cand.candidate_id,
+                mask,
+                solo_gain,
+                len(grid_ids),
+                float(cand.capex_wan or 0.0),
+                float(cand.transformer_load_kva or 0.0),
+            )
+        )
+
+    feasible_items.sort(key=lambda item: (-item[2], -item[3], item[0]))
+    n_items = len(feasible_items)
+
+    def is_better_solution(gain: float, grid_count: int, ids_tuple: tuple[str, ...]) -> bool:
+        if gain > best_state["gain"] + 1e-9:
+            return True
+        if abs(gain - best_state["gain"]) > 1e-9:
+            return False
+        if grid_count != best_state["grid_count"]:
+            return grid_count > best_state["grid_count"]
+        # 同增益同格数时优先站数更少，若站数也相同按字典序确定性破平
+        if len(ids_tuple) != len(best_state["ids"]):
+            return len(ids_tuple) < len(best_state["ids"])
+        return ids_tuple < best_state["ids"]
+
+    nodes_explored = 0
+    truncated = False
+
+    def dfs(
+        start_idx: int,
+        current_mask: int,
+        chosen_ids: list[str],
+        used_budget: float,
+        used_kva: float,
+        current_gain: float,
+        current_grid_count: int,
+    ) -> None:
+        nonlocal nodes_explored, truncated
+        if nodes_explored >= node_limit:
+            truncated = True
+            return
+        nodes_explored += 1
+
+        sorted_ids = tuple(sorted(chosen_ids))
+        if is_better_solution(current_gain, current_grid_count, sorted_ids):
+            best_state["gain"] = current_gain
+            best_state["grid_count"] = current_grid_count
+            best_state["ids"] = sorted_ids
+            best_state["mask"] = current_mask
+
+        slots_left = max_stations - len(chosen_ids)
+        if slots_left <= 0 or start_idx >= n_items:
+            return
+
+        # 在剩余预算/容量约束下计算“每个剩余候选的新增覆盖”，按次模上界对搜索树剪枝
+        branch_candidates: list[tuple[float, int, str, int, float, float, int]] = []
+        for idx in range(start_idx, n_items):
+            cid, mask, _, _, cost, kva = feasible_items[idx]
+            if (
+                safe_constraints.max_budget_wan is not None
+                and used_budget + cost > safe_constraints.max_budget_wan + 1e-6
+            ):
+                continue
+            if (
+                safe_constraints.max_total_transformer_kva is not None
+                and used_kva + kva > safe_constraints.max_total_transformer_kva + 1e-6
+            ):
+                continue
+            new_mask = mask & ~current_mask
+            if new_mask == 0:
+                continue
+            new_grids, m_gain = _decode_mask_grids(new_mask, uncovered_grid_list, valid_demand_by_grid)
+            if m_gain <= 0:
+                continue
+            branch_candidates.append((m_gain, len(new_grids), cid, mask, cost, kva, idx))
+
+        if not branch_candidates:
+            return
+
+        branch_candidates.sort(key=lambda item: (-item[0], -item[1], item[2]))
+        optimistic_bound = current_gain + sum(item[0] for item in branch_candidates[:slots_left])
+        if optimistic_bound < best_state["gain"] - 1e-9:
+            return
+
+        for m_gain, m_cnt, cid, mask, cost, kva, orig_idx in branch_candidates:
+            if truncated:
+                break
+            chosen_ids.append(cid)
+            dfs(
+                start_idx=orig_idx + 1,
+                current_mask=current_mask | mask,
+                chosen_ids=chosen_ids,
+                used_budget=used_budget + cost,
+                used_kva=used_kva + kva,
+                current_gain=current_gain + m_gain,
+                current_grid_count=current_grid_count + m_cnt,
+            )
+            chosen_ids.pop()
+
+    dfs(0, 0, [], 0.0, 0.0, 0.0, 0)
+
+    best_ids = list(best_state["ids"])
+    newly_covered_grid_ids, added_demand = _decode_mask_grids(
+        best_state["mask"], uncovered_grid_list, valid_demand_by_grid
+    )
+    final_covered_demand = baseline_covered_demand + added_demand
+    final_coverage_rate = (
+        round(final_covered_demand / total_valid_demand, 6)
+        if total_valid_demand > 0
+        else None
+    )
+    covered_after_set = set(covered_grid_ids) | set(newly_covered_grid_ids)
+    remaining_uncovered_grid_ids = sorted(set(valid_demand_by_grid.keys()) - covered_after_set)
+    elapsed_ms = round((time.perf_counter() - started_at) * 1000, 2)
+
+    return {
+        "method": "exact_branch_and_bound",
+        "optimal": not truncated,
+        "nodes_explored": nodes_explored,
+        "solver_ms": elapsed_ms,
+        "threshold_minutes": threshold_minutes,
+        "max_stations": max_stations,
+        "total_valid_demand": round(total_valid_demand, 4),
+        "baseline_covered_demand": round(baseline_covered_demand, 4),
+        "baseline_coverage_rate": baseline_coverage_rate,
+        "final_covered_demand": round(final_covered_demand, 4),
+        "final_coverage_rate": final_coverage_rate,
+        "added_covered_demand": round(added_demand, 4),
+        "remaining_uncovered_demand": round(total_valid_demand - final_covered_demand, 4),
+        "selected_candidate_ids": best_ids,
+        "newly_covered_grid_ids": sorted(newly_covered_grid_ids),
+        "remaining_uncovered_grid_ids": remaining_uncovered_grid_ids,
+        "missing_demand_grid_ids": missing_demand_grid_ids,
+        "rejected_candidates": greedy_seed["rejected_candidates"],
+        "resource_usage": _summarize_resource_usage(best_ids, candidate_by_id, safe_constraints),
+    }
+
+
+def compare_greedy_and_exact_siting(
+    grids: list[SitingGridInput],
+    candidates: list[SitingCandidateInput],
+    max_stations: int = 5,
+    threshold_minutes: float = 10.0,
+    constraints: SitingConstraints | None = None,
+    include_exact_comparison: bool = True,
+) -> dict:
+    """在统一工程约束下运行贪心近似与全局精确对照，输出 Optimality Gap 与被淘汰候选说明。"""
+    greedy_result = solve_constrained_greedy_max_coverage(
+        grids=grids,
+        candidates=candidates,
+        max_stations=max_stations,
+        threshold_minutes=threshold_minutes,
+        constraints=constraints,
+    )
+    exact_result = (
+        solve_exact_max_coverage(
+            grids=grids,
+            candidates=candidates,
+            max_stations=max_stations,
+            threshold_minutes=threshold_minutes,
+            constraints=constraints,
+        )
+        if include_exact_comparison
+        else None
+    )
+
+    comparison = None
+    if exact_result is not None:
+        gap_demand = round(
+            max(0.0, exact_result["added_covered_demand"] - greedy_result["added_covered_demand"]),
+            4,
+        )
+        greedy_rate = greedy_result["final_coverage_rate"]
+        exact_rate = exact_result["final_coverage_rate"]
+        gap_rate_pct = (
+            round(max(0.0, (exact_rate - greedy_rate) * 100), 2)
+            if greedy_rate is not None and exact_rate is not None
+            else 0.0
+        )
+        exact_added = exact_result["added_covered_demand"]
+        optimality_gap_pct = (
+            round((gap_demand / exact_added) * 100, 2)
+            if exact_added > 1e-9
+            else 0.0
+        )
+        comparison = {
+            "is_greedy_optimal": gap_demand <= 1e-4,
+            "optimality_gap_demand": gap_demand,
+            "optimality_gap_rate_pct": gap_rate_pct,
+            "optimality_gap_pct": optimality_gap_pct,
+            "exact_proven_optimal": exact_result["optimal"],
+            "solver_ms": exact_result["solver_ms"],
+        }
+
+    return {
+        "greedy": greedy_result,
+        "exact": exact_result,
+        "comparison": comparison,
+        "rejected_candidates": greedy_result["rejected_candidates"],
     }

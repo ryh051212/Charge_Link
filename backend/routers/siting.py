@@ -1,19 +1,23 @@
 """需求覆盖率计算、最大覆盖贪心选址与实时选址评估路由。"""
+import math
 from typing import Any
 
 from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend.coverage import GridCoverageInput, calculate_demand_coverage
 from backend.site_eval import (
     SiteEvaluationError,
+    SiteEvaluationUnavailableError,
     evaluate_district_buildable,
     evaluate_site_point,
 )
 from backend.siting import (
     SitingCandidateInput,
+    SitingConstraints,
     SitingGridInput,
+    compare_greedy_and_exact_siting,
     solve_greedy_max_coverage,
 )
 
@@ -23,15 +27,19 @@ router = APIRouter(tags=["siting"])
 class GridCoverageItem(BaseModel):
     """POST /api/coverage 请求体中的单个网格项。"""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     grid_id: str = Field(min_length=1, description="网格编号，如 G1、H150")
-    demand: float | None = Field(default=None, ge=0, description="需求指数；缺失传 null，不能为负")
-    travel_minutes: float | None = Field(default=None, ge=0, description="到最近站耗时（分钟）；不可达传 null")
+    demand: float | None = Field(default=None, ge=0, allow_inf_nan=False, description="需求指数；缺失传 null，不能为负")
+    travel_minutes: float | None = Field(default=None, ge=0, allow_inf_nan=False, description="到最近站耗时（分钟）；不可达传 null")
 
 
 class CoverageRequest(BaseModel):
     """POST /api/coverage 请求体模型。"""
 
-    threshold_minutes: float = Field(default=10.0, gt=0, description="覆盖判定车程阈值（分钟），默认 10")
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    threshold_minutes: float = Field(default=10.0, gt=0, allow_inf_nan=False, description="覆盖判定车程阈值（分钟），默认 10")
     grids: list[GridCoverageItem] = Field(description="待统计覆盖率的网格列表")
 
 
@@ -70,21 +78,29 @@ def compute_coverage(payload: CoverageRequest) -> CoverageResponse:
 class SitingGridItem(BaseModel):
     """POST /api/siting/greedy 请求体中的单个网格基线项。"""
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     grid_id: str = Field(min_length=1, description="网格编号，如 G1、H150")
-    demand: float | None = Field(default=None, ge=0, description="需求指数；缺失传 null，不能为负")
+    demand: float | None = Field(default=None, ge=0, allow_inf_nan=False, description="需求指数；缺失传 null，不能为负")
     baseline_travel_minutes: float | None = Field(
-        default=None, ge=0, description="既有充电站到该网格的最短耗时（分钟）；不可达传 null"
+        default=None, ge=0, allow_inf_nan=False, description="既有充电站到该网格的最短耗时（分钟）；不可达传 null"
     )
 
 
 class SitingCandidateItem(BaseModel):
-    """POST /api/siting/greedy 请求体中的单个候选点及其到各网格耗时。"""
+    """POST /api/siting/greedy 与 /optimize 请求体中的单个候选点及其到各网格耗时和工程资源属性。"""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     candidate_id: str = Field(min_length=1, description="候选点编号，如 C1、A")
     travel_minutes_by_grid: dict[str, float | None] = Field(
         default_factory=dict,
         description="该候选点到各网格的耗时（分钟）；不可达可传 null 或省略",
     )
+    capex_wan: float | None = Field(default=None, ge=0, allow_inf_nan=False, description="单站估算总投资（万元）")
+    transformer_load_kva: float | None = Field(default=None, ge=0, allow_inf_nan=False, description="单站配变负荷（kVA）")
+    transformer_capacity_kva: float | None = Field(default=None, ge=0, allow_inf_nan=False, description="可用配变容量上限（kVA）")
+    estimated_queue_minutes: float | None = Field(default=None, ge=0, allow_inf_nan=False, description="单站估算高峰排队时长（分钟）")
 
     @field_validator("travel_minutes_by_grid")
     @classmethod
@@ -92,18 +108,40 @@ class SitingCandidateItem(BaseModel):
         cls, value: dict[str, float | None]
     ) -> dict[str, float | None]:
         for grid_id, minutes in value.items():
-            if minutes is not None and minutes < 0:
-                raise ValueError(f"到网格 {grid_id} 的耗时不能为负数")
+            if minutes is not None and (not math.isfinite(minutes) or minutes < 0):
+                raise ValueError(f"到网格 {grid_id} 的耗时必须为非负有限数值")
         return value
 
 
 class GreedySitingRequest(BaseModel):
     """POST /api/siting/greedy 请求体模型。"""
 
-    threshold_minutes: float = Field(default=10.0, gt=0, description="覆盖判定车程阈值（分钟），默认 10")
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    threshold_minutes: float = Field(default=10.0, gt=0, allow_inf_nan=False, description="覆盖判定车程阈值（分钟），默认 10")
     max_stations: int = Field(default=5, ge=1, le=20, description="最多新增站数（1..20），默认 5")
     grids: list[SitingGridItem] = Field(description="需求网格及既有覆盖基线")
     candidates: list[SitingCandidateItem] = Field(description="候选建站点集合")
+
+    @field_validator("grids")
+    @classmethod
+    def validate_unique_grids(cls, value: list[SitingGridItem]) -> list[SitingGridItem]:
+        seen: set[str] = set()
+        for item in value:
+            if item.grid_id in seen:
+                raise ValueError(f"网格编号重复：{item.grid_id}")
+            seen.add(item.grid_id)
+        return value
+
+    @field_validator("candidates")
+    @classmethod
+    def validate_unique_candidates(cls, value: list[SitingCandidateItem]) -> list[SitingCandidateItem]:
+        seen: set[str] = set()
+        for item in value:
+            if item.candidate_id in seen:
+                raise ValueError(f"候选点编号重复：{item.candidate_id}")
+            seen.add(item.candidate_id)
+        return value
 
 
 class CandidateRoundScore(BaseModel):
@@ -174,6 +212,121 @@ def compute_greedy_siting(payload: GreedySitingRequest) -> GreedySitingResponse:
     return GreedySitingResponse(**result)
 
 
+class SitingConstraintsInput(BaseModel):
+    """带工程硬约束的选址约束参数。"""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    max_budget_wan: float | None = Field(default=None, ge=0, allow_inf_nan=False, description="总建设预算上限（万元）")
+    max_total_transformer_kva: float | None = Field(default=None, ge=0, allow_inf_nan=False, description="总配变负荷上限（kVA）")
+    max_queue_minutes: float | None = Field(default=None, ge=0, allow_inf_nan=False, description="单站高峰排队上限（分钟）")
+
+
+class OptimizeSitingRequest(GreedySitingRequest):
+    """POST /api/siting/optimize 请求体：带预算/配变/排队约束与精确最优对照。"""
+
+    constraints: SitingConstraintsInput = Field(default_factory=SitingConstraintsInput)
+    include_exact_comparison: bool = Field(default=True, description="是否同步运行分支定界全局精确求解对照")
+
+
+class RejectedCandidateDetail(BaseModel):
+    candidate_id: str
+    reasons: list[str]
+
+
+class ResourceUsageSummary(BaseModel):
+    station_count: int
+    total_capex_wan: float
+    max_budget_wan: float | None
+    total_transformer_kva: float
+    max_total_transformer_kva: float | None
+    max_station_queue_minutes: float | None
+    max_queue_minutes: float | None
+
+
+class ConstrainedGreedyResponse(GreedySitingResponse):
+    rejected_candidates: list[RejectedCandidateDetail]
+    resource_usage: ResourceUsageSummary
+
+
+class ExactSitingResponse(BaseModel):
+    method: str
+    optimal: bool
+    nodes_explored: int
+    solver_ms: float
+    threshold_minutes: float
+    max_stations: int
+    total_valid_demand: float
+    baseline_covered_demand: float
+    baseline_coverage_rate: float | None
+    final_covered_demand: float
+    final_coverage_rate: float | None
+    added_covered_demand: float
+    remaining_uncovered_demand: float
+    selected_candidate_ids: list[str]
+    newly_covered_grid_ids: list[str]
+    remaining_uncovered_grid_ids: list[str]
+    missing_demand_grid_ids: list[str]
+    rejected_candidates: list[RejectedCandidateDetail]
+    resource_usage: ResourceUsageSummary
+
+
+class SitingComparisonSummary(BaseModel):
+    is_greedy_optimal: bool
+    optimality_gap_demand: float
+    optimality_gap_rate_pct: float
+    optimality_gap_pct: float
+    exact_proven_optimal: bool
+    solver_ms: float
+
+
+class OptimizeSitingResponse(BaseModel):
+    """POST /api/siting/optimize 响应体模型。"""
+
+    greedy: ConstrainedGreedyResponse
+    exact: ExactSitingResponse | None
+    comparison: SitingComparisonSummary | None
+    rejected_candidates: list[RejectedCandidateDetail]
+
+
+@router.post("/api/siting/optimize", response_model=OptimizeSitingResponse)
+def compute_constrained_optimize_siting(payload: OptimizeSitingRequest) -> OptimizeSitingResponse:
+    """在预算、配变容量与排队上限约束下执行贪心求解，并对照零依赖分支定界全局最优。"""
+    grid_inputs = [
+        SitingGridInput(
+            grid_id=item.grid_id,
+            demand=item.demand,
+            baseline_travel_minutes=item.baseline_travel_minutes,
+        )
+        for item in payload.grids
+    ]
+    candidate_inputs = [
+        SitingCandidateInput(
+            candidate_id=item.candidate_id,
+            travel_minutes_by_grid=item.travel_minutes_by_grid,
+            capex_wan=item.capex_wan,
+            transformer_load_kva=item.transformer_load_kva,
+            transformer_capacity_kva=item.transformer_capacity_kva,
+            estimated_queue_minutes=item.estimated_queue_minutes,
+        )
+        for item in payload.candidates
+    ]
+    constraints = SitingConstraints(
+        max_budget_wan=payload.constraints.max_budget_wan,
+        max_total_transformer_kva=payload.constraints.max_total_transformer_kva,
+        max_queue_minutes=payload.constraints.max_queue_minutes,
+    )
+    result = compare_greedy_and_exact_siting(
+        grids=grid_inputs,
+        candidates=candidate_inputs,
+        max_stations=payload.max_stations,
+        threshold_minutes=payload.threshold_minutes,
+        constraints=constraints,
+        include_exact_comparison=payload.include_exact_comparison,
+    )
+    return OptimizeSitingResponse(**result)
+
+
 def _parse_bool_flag(raw: str | None, default: bool) -> bool:
     if raw is None:
         return default
@@ -187,21 +340,21 @@ def _parse_bool_flag(raw: str | None, default: bool) -> bool:
 
 @router.get("/api/site-selection/evaluate-point")
 def evaluate_site_selection_point(
-    lng: float = Query(ge=-180, le=180, description="点击位置经度（WGS84）"),
-    lat: float = Query(ge=-90, le=90, description="点击位置纬度（WGS84）"),
+    lng: float = Query(ge=-180, le=180, allow_inf_nan=False, description="点击位置经度（WGS84）"),
+    lat: float = Query(ge=-90, le=90, allow_inf_nan=False, description="点击位置纬度（WGS84）"),
     scenario: str = Query(default="weekday_morning", description="情景键"),
-    radiusM: float | None = Query(default=None, description="搜索半径（米）"),
-    roadCorridorM: float | None = Query(default=None, description="道路接入走廊（米）"),
-    stationClearanceM: float | None = Query(default=None, description="既有站避让半径（米）"),
-    maxLandPricePerM2: float | None = Query(default=None, description="最高参考地价（元/㎡）"),
+    radiusM: float | None = Query(default=None, gt=0, allow_inf_nan=False, description="搜索半径（米）"),
+    roadCorridorM: float | None = Query(default=None, gt=0, allow_inf_nan=False, description="道路接入走廊（米）"),
+    stationClearanceM: float | None = Query(default=None, ge=0, allow_inf_nan=False, description="既有站避让半径（米）"),
+    maxLandPricePerM2: float | None = Query(default=None, gt=0, allow_inf_nan=False, description="最高参考地价（元/㎡）"),
     excludeBuildings: str | None = Query(default=None),
     onlyFitArea: str | None = Query(default=None),
     requireParkingOnly: str | None = Query(default=None),
     avoidCongestedRoads: str | None = Query(default=None),
     pinExact: str | None = Query(default=None),
     tier: str | None = Query(default=None),
-    gunCount: int | None = Query(default=None),
-    gunPowerKw: float | None = Query(default=None),
+    gunCount: int | None = Query(default=None, ge=1),
+    gunPowerKw: float | None = Query(default=None, gt=0, allow_inf_nan=False),
 ) -> Response:
     """实时评估选址缓冲范围与精确落点可建性。"""
     station_config = None
@@ -236,6 +389,8 @@ def evaluate_site_selection_point(
     try:
         result = evaluate_site_point(eval_params)
         return JSONResponse(status_code=200, content=result)
+    except SiteEvaluationUnavailableError as exc:
+        return JSONResponse(status_code=503, content={"error": str(exc)})
     except SiteEvaluationError as exc:
         return JSONResponse(status_code=400, content={"error": str(exc)})
 
@@ -243,9 +398,9 @@ def evaluate_site_selection_point(
 @router.get("/api/site-selection/buildable-overview")
 def get_site_selection_buildable_overview(
     scenario: str = Query(default="weekday_morning", description="情景键"),
-    stationClearanceM: float | None = Query(default=None, description="既有站避让半径（米）"),
-    roadCorridorM: float | None = Query(default=None, description="道路走廊半径（米）"),
-    stationTier: str = Query(default="medium", description="站型等级"),
+    stationClearanceM: float | None = Query(default=None, ge=0, allow_inf_nan=False, description="既有站避让半径（米）"),
+    roadCorridorM: float | None = Query(default=None, gt=0, allow_inf_nan=False, description="道路走廊半径（米）"),
+    stationTier: str = Query(default="standard", description="站型等级"),
     excludeBuildings: bool = Query(default=True, description="是否扣除建筑与水体"),
     avoidCongestedRoads: bool = Query(default=False, description="是否避开拥堵路段"),
 ) -> JSONResponse:
@@ -264,5 +419,7 @@ def get_site_selection_buildable_overview(
     try:
         result = evaluate_district_buildable(eval_params)
         return JSONResponse(status_code=200, content=result)
+    except SiteEvaluationUnavailableError as exc:
+        return JSONResponse(status_code=503, content={"error": str(exc)})
     except SiteEvaluationError as exc:
         return JSONResponse(status_code=400, content={"error": str(exc)})

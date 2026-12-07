@@ -1,6 +1,6 @@
 import { computed, toValue } from 'vue'
 import { buildGridDemandSnapshot, spatialIndexPointsToHexGrid } from '../models/gridDemand.js'
-import { generateWeiduHexGrid, HEX_SIDE_DEFAULT_M } from '../models/hexGrid.js'
+import { clampHexSideLength, generateWeiduHexGrid, HEX_SIDE_DEFAULT_M } from '../models/hexGrid.js'
 
 export function useDemandGrids({ boundary, displaySideM, pois, stations, dayType, timePeriod }) {
   // L01 的路网耗时使用标准 500 米网格，其编号只在同一套网格内有意义。
@@ -12,7 +12,7 @@ export function useDemandGrids({ boundary, displaySideM, pois, stations, dayType
   const displayGrid = computed(() => {
     const geometry = toValue(boundary)
     if (!geometry) return null
-    const sideM = toValue(displaySideM)
+    const sideM = clampHexSideLength(toValue(displaySideM))
     if (sideM === HEX_SIDE_DEFAULT_M) return siteGrid.value
     return generateWeiduHexGrid(geometry, sideM)
   })

@@ -1,0 +1,672 @@
+import { computed, ref, shallowRef, watch } from 'vue'
+import { fetchWeiduBoundary, fetchWeiduPois } from '../api/mapData.js'
+import {
+  computeGeoJSONBounds,
+  getDemandHeatLegendGradient,
+  getHexDemandFillStyle,
+  toMapGeoJSON,
+} from '../config/basemaps.js'
+import {
+  clampHexSideLength,
+  extractGridFeatureSummary,
+  findHexGridSummaryAtLngLat,
+  HEX_SIDE_DEFAULT_M,
+} from '../models/hexGrid.js'
+import { countPoiCategories, POI_CATEGORIES } from '../models/poiLayers.js'
+import {
+  buildTopDemandGrids,
+  DAY_TYPE_LABELS,
+  getGridDemandDetail,
+  TIME_PERIOD_LABELS,
+} from '../models/gridDemand.js'
+import { buildHexZoneSectorsGeoJSON, enrichHexGridFor3D } from '../models/map3dStyle.js'
+import { useDemandGrids } from './useDemandGrids.js'
+
+const POI_COLOR_BY_CATEGORY = Object.fromEntries(POI_CATEGORIES.map(cat => [cat.id, cat.color]))
+
+function extractPolygonPaths(geojson) {
+  const paths = []
+  const features = geojson?.type === 'FeatureCollection' ? geojson.features : [geojson]
+  for (const feature of features) {
+    const geom = feature?.geometry || feature
+    if (!geom) continue
+    if (geom.type === 'Polygon' && Array.isArray(geom.coordinates)) {
+      paths.push(geom.coordinates)
+    } else if (geom.type === 'MultiPolygon' && Array.isArray(geom.coordinates)) {
+      for (const polyCoords of geom.coordinates) {
+        paths.push(polyCoords)
+      }
+    }
+  }
+  return paths
+}
+
+/**
+ * 需求分析模块图层管理（魏都区行政边界、500–800m 六边形热力网格、五类 POI 懒加载图层与 3D 底面衍生数据）。
+ */
+export function useDemandMapLayers({
+  getMap,
+  getAMap,
+  isUnmounted,
+  dayType,
+  timePeriod,
+  selectedGrid,
+  activeMeasureTool,
+  isDemandTab,
+  isMonitoringTab,
+  isSitesTab,
+  is3DMode,
+  darkTheme,
+  getIsDarkBasemapActive,
+  map3dConfig,
+  rawPoisWgs84: externalRawPoisWgs84 = null,
+  rawStationsWgs84,
+  getActiveGridOrigin,
+  getSiteShowDemandHex,
+  getLocating,
+  userLocationWgs84,
+  fitDistrictBounds,
+  emitSelectGrid,
+  updateSelectedGridProjection,
+}) {
+  const boundaryLoading = ref(false)
+  const boundaryLoaded = ref(false)
+  const boundaryError = ref('')
+  const boundaryVisible = ref(true)
+
+  const hexSideLengthM = ref(HEX_SIDE_DEFAULT_M)
+  const hexGridVisible = ref(true)
+  const hexGridStats = ref(null)
+  const calloutOpen = ref(false)
+
+  const poiLoading = ref(false)
+  const poiLoaded = ref(false)
+  const poiError = ref('')
+  const poiVisible = ref(false)
+  const poiCounts = ref({})
+  const poiTotalCount = ref(0)
+  const enabledPoiCategories = ref([])
+
+  const rawPoisWgs84 = externalRawPoisWgs84 || shallowRef(null)
+  const rawBoundaryGeojson = shallowRef(null)
+
+  let rawBoundaryWgs84 = null
+  let boundaryBoundsGcj02 = null
+  let boundaryPolygons = []
+  let hexPolygonsById = new Map()
+  let hexSummariesById = new Map()
+  let hoverGridId = ''
+  let poiOverlayGroupsByCategory = new Map()
+  let poiGcj02FeaturesByCategory = new Map()
+  let boundaryAbortController = null
+  let poiAbortController = null
+  let autoSelectionMode = ''
+  let userHasManuallyChangedGrid = false
+  let lastHexClickTimestamp = 0
+
+  const {
+    displayGrid: rawHexGridWgs84,
+    displayIndex: spatialGridIndex,
+    displayDemand: demandSnapshot,
+    siteGrid,
+    siteAnalysis,
+  } = useDemandGrids({
+    boundary: rawBoundaryGeojson,
+    displaySideM: hexSideLengthM,
+    pois: rawPoisWgs84,
+    stations: rawStationsWgs84,
+    dayType,
+    timePeriod,
+  })
+
+  const selectedGridDetail = computed(() => {
+    const sel = selectedGrid()
+    if (!sel?.gridId) return null
+    if (sel.sideLengthM != null && sel.sideLengthM !== hexSideLengthM.value) return null
+    return getGridDemandDetail(demandSnapshot.value, sel.gridId)
+  })
+
+  const topDemandGrids = computed(() => (
+    buildTopDemandGrids(rawHexGridWgs84.value, demandSnapshot.value, { limit: 20 })
+  ))
+
+  const showDemandScale = computed(() => isDemandTab.value && hexGridVisible.value && !is3DMode.value)
+  const demandScaleGradient = computed(() => getDemandHeatLegendGradient({ darkTheme: darkTheme() }))
+  const demandScaleScenario = computed(() => `${DAY_TYPE_LABELS[dayType()]} · ${TIME_PERIOD_LABELS[timePeriod()]}`)
+
+  const enrichedHexGridFor3D = computed(() => (
+    enrichHexGridFor3D(
+      rawHexGridWgs84.value,
+      demandSnapshot.value,
+      map3dConfig(),
+      { darkMode: Boolean(darkTheme()) },
+    )
+  ))
+
+  const hexZoneSectorsFor3D = computed(() => (
+    buildHexZoneSectorsGeoJSON(
+      rawHexGridWgs84.value,
+      demandSnapshot.value,
+      selectedGrid()?.gridId || '',
+      {
+        scale: map3dConfig()?.groundSectorsScale ?? 1.0,
+        highlightedZoneId: map3dConfig()?.highlightedZoneId || '',
+      },
+    )
+  ))
+
+  const poiCategoryItems = computed(() => (
+    POI_CATEGORIES.map(category => ({
+      ...category,
+      count: poiLoaded.value ? (poiCounts.value[category.id] ?? 0) : null,
+      visible: enabledPoiCategories.value.includes(category.id),
+    }))
+  ))
+
+  const activePoiLegendCategories = computed(() => {
+    if (!poiVisible.value) return []
+    return POI_CATEGORIES.filter(category => enabledPoiCategories.value.includes(category.id))
+  })
+
+  function computeHexPolygonOptions(gridId) {
+    const snapshot = demandSnapshot.value
+    const poisReady = Boolean(snapshot?.poisLoaded && snapshot?.detailsByGridId instanceof Map)
+    const detail = poisReady && gridId ? snapshot.detailsByGridId.get(gridId) : null
+    const demandIndex = typeof detail?.demandIndex === 'number' && Number.isFinite(detail.demandIndex)
+      ? detail.demandIndex
+      : null
+
+    const isDark = Boolean(darkTheme())
+    const isDarkBasemap = getIsDarkBasemapActive()
+    const baseFill = getHexDemandFillStyle(demandIndex, { darkTheme: isDark })
+    const isSelected = selectedGrid()?.gridId === gridId
+    const isHovered = hoverGridId === gridId
+
+    if (isSelected) {
+      return {
+        fillColor: baseFill.fillColor,
+        fillOpacity: is3DMode.value ? 0.26 : Math.max(baseFill.fillOpacity, 0.46),
+        strokeColor: isDark ? '#10e8a0' : '#4f46e5',
+        strokeWeight: 2.8,
+        strokeOpacity: 0.98,
+        zIndex: 35,
+      }
+    }
+
+    if (isHovered) {
+      return {
+        fillColor: baseFill.fillColor,
+        fillOpacity: Math.max(baseFill.fillOpacity, 0.36),
+        strokeColor: isDark ? '#34f5b5' : (isDarkBasemap ? '#a5b4fc' : '#4f46e5'),
+        strokeWeight: 1.8,
+        strokeOpacity: 0.92,
+        zIndex: 30,
+      }
+    }
+
+    return {
+      fillColor: baseFill.fillColor,
+      fillOpacity: baseFill.fillOpacity,
+      strokeColor: isDark ? 'rgba(255, 255, 255, 0.16)' : (isDarkBasemap ? '#cbd5e1' : '#64748b'),
+      strokeWeight: 1,
+      strokeOpacity: isDark ? 0.52 : (isDarkBasemap ? 0.45 : 0.28),
+      zIndex: 20,
+    }
+  }
+
+  function updateSingleHexVisual(gridId) {
+    if (!gridId) return
+    const polygon = hexPolygonsById.get(gridId)
+    if (!polygon) return
+    polygon.setOptions(computeHexPolygonOptions(gridId))
+  }
+
+  function syncHexDemandColors() {
+    if (hexPolygonsById.size === 0) return
+    for (const [gridId, polygon] of hexPolygonsById.entries()) {
+      polygon.setOptions(computeHexPolygonOptions(gridId))
+    }
+  }
+
+  function syncBoundaryStrokeColor(strokeColor) {
+    for (const polygon of boundaryPolygons) {
+      polygon.setOptions({ strokeColor })
+    }
+  }
+
+  function toggleBoundaryVisibility() {
+    boundaryVisible.value = !boundaryVisible.value
+    for (const polygon of boundaryPolygons) {
+      if (boundaryVisible.value) polygon.show()
+      else polygon.hide()
+    }
+  }
+
+  function setHexGridOverlayVisibility(visible) {
+    for (const polygon of hexPolygonsById.values()) {
+      if (visible) polygon.show()
+      else polygon.hide()
+    }
+  }
+
+  function toggleHexGridVisibility() {
+    hexGridVisible.value = !hexGridVisible.value
+    setHexGridOverlayVisibility(hexGridVisible.value)
+  }
+
+  function clearHexGridOverlays() {
+    const map = getMap()
+    if (map && hexPolygonsById.size > 0) {
+      map.remove(Array.from(hexPolygonsById.values()))
+    }
+    hexPolygonsById.clear()
+    hexSummariesById.clear()
+    hoverGridId = ''
+  }
+
+  function handleHexPolygonClick(gridId) {
+    if (activeMeasureTool()) return
+    if (isMonitoringTab.value || isSitesTab.value) return
+    const summary = hexSummariesById.get(gridId)
+    if (!summary) return
+    lastHexClickTimestamp = typeof performance !== 'undefined' ? performance.now() : Date.now()
+    userHasManuallyChangedGrid = true
+    if (selectedGrid()?.gridId === summary.gridId) {
+      calloutOpen.value = false
+      emitSelectGrid(null)
+      return
+    }
+    calloutOpen.value = true
+    emitSelectGrid(summary)
+  }
+
+  function rebuildHexGrid() {
+    const map = getMap()
+    const AMapRef = getAMap()
+    const hexGridWgs84 = rawHexGridWgs84.value
+    if (!map || !AMapRef || !hexGridWgs84) return
+
+    clearHexGridOverlays()
+
+    const hexGridGcj02 = toMapGeoJSON(hexGridWgs84, 'street')
+    const polygonsToAdd = []
+    const shouldShowHex = isSitesTab.value ? getSiteShowDemandHex() : (hexGridVisible.value && !isMonitoringTab.value)
+
+    for (const feature of hexGridGcj02.features) {
+      const summary = extractGridFeatureSummary(feature)
+      if (!summary || feature?.geometry?.type !== 'Polygon') continue
+      const ring = feature.geometry.coordinates?.[0]
+      if (!Array.isArray(ring) || ring.length < 4) continue
+
+      hexSummariesById.set(summary.gridId, summary)
+      const polygon = new AMapRef.Polygon({
+        path: ring,
+        cursor: 'pointer',
+        bubble: true,
+        visible: shouldShowHex,
+        ...computeHexPolygonOptions(summary.gridId),
+      })
+
+      polygon.on('mouseover', () => {
+        if (hoverGridId === summary.gridId) return
+        const prevHover = hoverGridId
+        hoverGridId = summary.gridId
+        if (prevHover) updateSingleHexVisual(prevHover)
+        updateSingleHexVisual(summary.gridId)
+      })
+
+      polygon.on('mouseout', () => {
+        if (hoverGridId !== summary.gridId) return
+        hoverGridId = ''
+        updateSingleHexVisual(summary.gridId)
+      })
+
+      polygon.on('click', () => {
+        handleHexPolygonClick(summary.gridId)
+      })
+
+      hexPolygonsById.set(summary.gridId, polygon)
+      polygonsToAdd.push(polygon)
+    }
+
+    if (polygonsToAdd.length > 0) {
+      map.add(polygonsToAdd)
+      if (!shouldShowHex) {
+        for (const polygon of polygonsToAdd) {
+          polygon.hide()
+        }
+      }
+    }
+
+    hexGridStats.value = {
+      sideLengthM: hexGridWgs84.metadata.sideLengthM,
+      cellCount: hexGridWgs84.metadata.cellCount,
+      areaKm2PerCell: hexGridWgs84.metadata.areaKm2PerCell,
+    }
+
+    const currentSel = selectedGrid()
+    if (currentSel && currentSel.sideLengthM !== hexGridStats.value.sideLengthM) {
+      emitSelectGrid(null)
+    }
+
+    if (!autoSelectionMode && !userHasManuallyChangedGrid && !selectedGrid() && userLocationWgs84.value) {
+      const locatedGrid = findHexGridSummaryAtLngLat(hexGridWgs84, userLocationWgs84.value)
+      if (locatedGrid) {
+        autoSelectionMode = 'location'
+        emitSelectGrid(locatedGrid)
+      }
+    }
+  }
+
+  function setHexSideLength(nextSide) {
+    hexSideLengthM.value = clampHexSideLength(nextSide)
+    rebuildHexGrid()
+  }
+
+  function handleHexSideInput(event) {
+    const clamped = clampHexSideLength(event.target.value)
+    hexSideLengthM.value = clamped
+    if (String(event.target.value) !== String(clamped)) {
+      event.target.value = String(clamped)
+    }
+    rebuildHexGrid()
+  }
+
+  async function loadWeiduBoundary() {
+    const map = getMap()
+    const AMapRef = getAMap()
+    if (!map || !AMapRef) return
+
+    boundaryAbortController?.abort()
+    const controller = new AbortController()
+    boundaryAbortController = controller
+
+    boundaryLoading.value = true
+    boundaryError.value = ''
+
+    try {
+      const rawWgs84GeoJSON = await fetchWeiduBoundary({ signal: controller.signal })
+      if (controller.signal.aborted || !getMap() || !getAMap()) return
+
+      rawBoundaryWgs84 = rawWgs84GeoJSON
+      rawBoundaryGeojson.value = rawWgs84GeoJSON
+      const displayGcj02GeoJSON = toMapGeoJSON(rawWgs84GeoJSON, 'street')
+
+      if (boundaryPolygons.length > 0) {
+        map.remove(boundaryPolygons)
+        boundaryPolygons = []
+      }
+
+      const polygonPaths = extractPolygonPaths(displayGcj02GeoJSON)
+      const boundaryStrokeColor = getIsDarkBasemapActive() ? '#cbd5e1' : '#334155'
+      boundaryPolygons = []
+      for (const polyRings of polygonPaths) {
+        boundaryPolygons.push(new AMapRef.Polygon({
+          path: polyRings,
+          fillColor: '#64748b',
+          fillOpacity: 0.025,
+          strokeColor: boundaryStrokeColor,
+          strokeWeight: 0,
+          strokeOpacity: 0,
+          zIndex: 10,
+          bubble: true,
+          visible: boundaryVisible.value,
+        }))
+        for (const ring of polyRings) {
+          if (!Array.isArray(ring) || ring.length < 2) continue
+          boundaryPolygons.push(new AMapRef.Polyline({
+            path: ring,
+            strokeColor: boundaryStrokeColor,
+            strokeWeight: 2.5,
+            strokeOpacity: 0.95,
+            lineJoin: 'round',
+            zIndex: 40,
+            bubble: true,
+            visible: boundaryVisible.value,
+          }))
+        }
+      }
+
+      if (boundaryPolygons.length > 0) {
+        map.add(boundaryPolygons)
+      }
+
+      boundaryBoundsGcj02 = computeGeoJSONBounds(displayGcj02GeoJSON)
+      if (boundaryBoundsGcj02 && !getActiveGridOrigin() && !getLocating() && !userLocationWgs84.value) {
+        fitDistrictBounds({ immediate: false })
+      }
+
+      boundaryLoaded.value = true
+      rebuildHexGrid()
+      const currentSel = selectedGrid()
+      if (currentSel?.gridId) {
+        updateSingleHexVisual(currentSel.gridId)
+      }
+    } catch (error) {
+      if (error?.name === 'AbortError') return
+      boundaryError.value = error?.message || '读取魏都区边界 GeoJSON 失败'
+    } finally {
+      if (!controller.signal.aborted) {
+        boundaryLoading.value = false
+      }
+    }
+  }
+
+  function ensurePoiCategoryGroup(categoryId) {
+    const map = getMap()
+    const AMapRef = getAMap()
+    if (!map || !AMapRef) return null
+    if (poiOverlayGroupsByCategory.has(categoryId)) {
+      return poiOverlayGroupsByCategory.get(categoryId)
+    }
+    const features = poiGcj02FeaturesByCategory.get(categoryId) || []
+    const color = POI_COLOR_BY_CATEGORY[categoryId] || '#64748b'
+    const markers = []
+    for (const feature of features) {
+      const coords = feature?.geometry?.coordinates
+      if (!Array.isArray(coords) || coords.length < 2) continue
+      markers.push(new AMapRef.CircleMarker({
+        center: [coords[0], coords[1]],
+        radius: 4,
+        fillColor: color,
+        fillOpacity: 0.9,
+        strokeColor: '#ffffff',
+        strokeWeight: 1,
+        zIndex: 50,
+        bubble: true,
+      }))
+    }
+    const group = new AMapRef.OverlayGroup(markers)
+    map.add(group)
+    group.hide()
+    poiOverlayGroupsByCategory.set(categoryId, group)
+    return group
+  }
+
+  function syncPoiLayerVisibility() {
+    for (const cat of POI_CATEGORIES) {
+      const shouldShow = poiVisible.value && enabledPoiCategories.value.includes(cat.id)
+      if (shouldShow) {
+        const group = ensurePoiCategoryGroup(cat.id)
+        group?.show()
+      } else if (poiOverlayGroupsByCategory.has(cat.id)) {
+        poiOverlayGroupsByCategory.get(cat.id)?.hide()
+      }
+    }
+  }
+
+  function togglePoiVisibility() {
+    const nextVisible = !poiVisible.value
+    poiVisible.value = nextVisible
+    if (nextVisible && enabledPoiCategories.value.length === 0) {
+      enabledPoiCategories.value = POI_CATEGORIES.map(cat => cat.id)
+    }
+    syncPoiLayerVisibility()
+  }
+
+  function togglePoiCategory(categoryId) {
+    const exists = enabledPoiCategories.value.includes(categoryId)
+    enabledPoiCategories.value = exists
+      ? enabledPoiCategories.value.filter(id => id !== categoryId)
+      : [...enabledPoiCategories.value, categoryId]
+
+    if (enabledPoiCategories.value.length > 0 && !poiVisible.value) {
+      poiVisible.value = true
+    } else if (enabledPoiCategories.value.length === 0 && poiVisible.value) {
+      poiVisible.value = false
+    }
+    syncPoiLayerVisibility()
+  }
+
+  function clearPoiOverlays() {
+    const map = getMap()
+    if (map) {
+      for (const group of poiOverlayGroupsByCategory.values()) {
+        map.remove(group)
+      }
+    }
+    poiOverlayGroupsByCategory.clear()
+    poiGcj02FeaturesByCategory.clear()
+  }
+
+  async function loadWeiduPois() {
+    const map = getMap()
+    const AMapRef = getAMap()
+    if (!map || !AMapRef) return
+
+    poiAbortController?.abort()
+    const controller = new AbortController()
+    poiAbortController = controller
+
+    poiLoading.value = true
+    poiError.value = ''
+
+    try {
+      const rawWgs84Pois = await fetchWeiduPois({ signal: controller.signal })
+      if (controller.signal.aborted || !getMap() || !getAMap() || isUnmounted()) return
+
+      rawPoisWgs84.value = rawWgs84Pois
+      const stats = countPoiCategories(rawWgs84Pois)
+      poiCounts.value = stats.counts
+      poiTotalCount.value = stats.total
+
+      clearPoiOverlays()
+      const displayGcj02Pois = toMapGeoJSON(rawWgs84Pois, 'street')
+      for (const feature of displayGcj02Pois.features) {
+        const cat = feature?.properties?.category
+        if (!cat) continue
+        if (!poiGcj02FeaturesByCategory.has(cat)) {
+          poiGcj02FeaturesByCategory.set(cat, [])
+        }
+        poiGcj02FeaturesByCategory.get(cat).push(feature)
+      }
+
+      poiLoaded.value = true
+      syncPoiLayerVisibility()
+    } catch (error) {
+      if (error?.name === 'AbortError') return
+      poiError.value = error?.message || '读取 POI 点位 GeoJSON 失败'
+    } finally {
+      if (!controller.signal.aborted) {
+        poiLoading.value = false
+      }
+    }
+  }
+
+  function closeCalloutPopup() {
+    calloutOpen.value = false
+  }
+
+  watch(demandSnapshot, () => {
+    syncHexDemandColors()
+  })
+
+  watch(
+    () => selectedGrid()?.gridId || '',
+    (nextId, prevId) => {
+      if (!nextId) {
+        calloutOpen.value = false
+      }
+      if (prevId) updateSingleHexVisual(prevId)
+      if (nextId) updateSingleHexVisual(nextId)
+      updateSelectedGridProjection()
+    },
+  )
+
+  function dispose() {
+    boundaryAbortController?.abort()
+    boundaryAbortController = null
+    poiAbortController?.abort()
+    poiAbortController = null
+    const map = getMap()
+    if (map) {
+      clearHexGridOverlays()
+      clearPoiOverlays()
+      if (boundaryPolygons.length > 0) {
+        map.remove(boundaryPolygons)
+        boundaryPolygons = []
+      }
+    }
+    rawBoundaryWgs84 = null
+    rawBoundaryGeojson.value = null
+    rawPoisWgs84.value = null
+  }
+
+  return {
+    boundaryLoading,
+    boundaryLoaded,
+    boundaryError,
+    boundaryVisible,
+    hexSideLengthM,
+    hexGridVisible,
+    hexGridStats,
+    calloutOpen,
+    poiLoading,
+    poiLoaded,
+    poiError,
+    poiVisible,
+    poiCounts,
+    poiTotalCount,
+    enabledPoiCategories,
+    rawPoisWgs84,
+    rawBoundaryGeojson,
+    rawHexGridWgs84,
+    spatialGridIndex,
+    demandSnapshot,
+    siteGrid,
+    siteAnalysis,
+    selectedGridDetail,
+    topDemandGrids,
+    showDemandScale,
+    demandScaleGradient,
+    demandScaleScenario,
+    enrichedHexGridFor3D,
+    hexZoneSectorsFor3D,
+    poiCategoryItems,
+    activePoiLegendCategories,
+    getRawBoundaryWgs84: () => rawBoundaryWgs84,
+    getBoundaryPolygons: () => boundaryPolygons,
+    getAutoSelectionMode: () => autoSelectionMode,
+    setAutoSelectionMode: mode => { autoSelectionMode = mode },
+    getUserHasManuallyChangedGrid: () => userHasManuallyChangedGrid,
+    setUserHasManuallyChangedGrid: val => { userHasManuallyChangedGrid = Boolean(val) },
+    getLastHexClickTimestamp: () => lastHexClickTimestamp,
+    syncHexDemandColors,
+    syncBoundaryStrokeColor,
+    toggleBoundaryVisibility,
+    setHexGridOverlayVisibility,
+    toggleHexGridVisibility,
+    handleHexPolygonClick,
+    rebuildHexGrid,
+    setHexSideLength,
+    handleHexSideInput,
+    loadWeiduBoundary,
+    togglePoiVisibility,
+    togglePoiCategory,
+    loadWeiduPois,
+    closeCalloutPopup,
+    clearHexGridOverlays,
+    clearPoiOverlays,
+    dispose,
+  }
+}

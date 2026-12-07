@@ -38,10 +38,14 @@ export const MEASURE_TOOL_OPTIONS = [
 ]
 
 function isValidCoord(coord) {
-  return Array.isArray(coord)
-    && coord.length >= 2
-    && Number.isFinite(Number(coord[0]))
-    && Number.isFinite(Number(coord[1]))
+  if (!Array.isArray(coord) || coord.length < 2) return false
+  const rawLng = coord[0]
+  const rawLat = coord[1]
+  if (rawLng === null || rawLng === '' || typeof rawLng === 'boolean') return false
+  if (rawLat === null || rawLat === '' || typeof rawLat === 'boolean') return false
+  const lng = Number(rawLng)
+  const lat = Number(rawLat)
+  return Number.isFinite(lng) && Number.isFinite(lat) && Math.abs(lng) <= 180 && Math.abs(lat) <= 90
 }
 
 // Haversine 球面距离（米）
@@ -65,7 +69,7 @@ export function haversineDistanceM(coordA, coordB) {
 }
 
 export function formatMeasureDistance(meters) {
-  if (!Number.isFinite(meters) || meters < 0) return '0 m'
+  if (!Number.isFinite(meters) || meters < 0) return '—'
   if (meters >= 1000) {
     const km = meters / 1000
     return `${km >= 10 ? km.toFixed(1) : km.toFixed(2)} km`
@@ -74,7 +78,8 @@ export function formatMeasureDistance(meters) {
 }
 
 export function formatMeasureArea(areaM2) {
-  if (!Number.isFinite(areaM2) || areaM2 <= 0) return '0 ㎡'
+  if (!Number.isFinite(areaM2) || areaM2 < 0) return '—'
+  if (areaM2 === 0) return '0 ㎡'
   if (areaM2 >= 1_000_000) {
     return `${(areaM2 / 1_000_000).toFixed(2)} km²`
   }

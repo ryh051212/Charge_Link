@@ -891,40 +891,40 @@ onBeforeUnmount(() => {
   font-variant-numeric: tabular-nums;
 }
 
-/* 适配 Atlas 暗夜黑主题（body.theme-dark） */
-:global(body.theme-dark) .plans-modal-dialog {
+/* 适配 Atlas 暗夜黑主题（:root[data-theme="dark"]） */
+:global(:root[data-theme="dark"]) .plans-modal-dialog {
   background: rgba(15, 23, 42, 0.94);
   border-color: rgba(148, 163, 184, 0.24);
   color: #e2e8f0;
 }
 
-:global(body.theme-dark) .plans-modal-title,
-:global(body.theme-dark) .plan-name {
+:global(:root[data-theme="dark"]) .plans-modal-title,
+:global(:root[data-theme="dark"]) .plan-name {
   color: #f8fafc;
 }
 
-:global(body.theme-dark) .plan-sub-line,
-:global(body.theme-dark) .plan-note-line,
-:global(body.theme-dark) .pager-info {
+:global(:root[data-theme="dark"]) .plan-sub-line,
+:global(:root[data-theme="dark"]) .plan-note-line,
+:global(:root[data-theme="dark"]) .pager-info {
   color: #94a3b8;
 }
 
-:global(body.theme-dark) .plans-save-box {
+:global(:root[data-theme="dark"]) .plans-save-box {
   background: rgba(37, 99, 235, 0.12);
   border-color: rgba(96, 165, 250, 0.28);
 }
 
-:global(body.theme-dark) .meta-chip,
-:global(body.theme-dark) .plan-row {
+:global(:root[data-theme="dark"]) .meta-chip,
+:global(:root[data-theme="dark"]) .plan-row {
   background: rgba(30, 41, 59, 0.85);
   border-color: rgba(148, 163, 184, 0.22);
   color: #cbd5e1;
 }
 
-:global(body.theme-dark) .plans-input,
-:global(body.theme-dark) .plans-select,
-:global(body.theme-dark) .plans-ghost-btn,
-:global(body.theme-dark) .plans-mini-btn {
+:global(:root[data-theme="dark"]) .plans-input,
+:global(:root[data-theme="dark"]) .plans-select,
+:global(:root[data-theme="dark"]) .plans-ghost-btn,
+:global(:root[data-theme="dark"]) .plans-mini-btn {
   background: rgba(15, 23, 42, 0.9);
   border-color: rgba(148, 163, 184, 0.32);
   color: #e2e8f0;

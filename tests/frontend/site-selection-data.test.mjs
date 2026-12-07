@@ -4,7 +4,7 @@ import test from 'node:test'
 import { ref } from 'vue'
 import { SCENARIO_DEFINITIONS } from '../../scripts/lib/road-speed-model.mjs'
 import { ASSET_FILES, resolveAssetFile } from '../../scripts/lib/source-paths.mjs'
-import { evaluateCustomSitePoint } from '../../scripts/lib/site-selection-router.mjs'
+import { evaluateCustomSitePoint, isStationAvailableAtScenario, L01_SITE_SELECTION_VERSION } from '../../scripts/lib/site-selection-router.mjs'
 import {
   evaluateSiteSelectionPoint,
   fetchSiteSelectionScenario,
@@ -16,6 +16,37 @@ import {
   rankOptimalCandidates,
   solveGreedyMaxCoverage,
 } from '../../frontend/src/features/sites/models/siteSelection.js'
+
+test('L01 使用 S04 营业字段判断开放、停运和跨午夜', () => {
+  const dayStation = { public_access: true, opening_hours: '08:30-18:30', open_hours: '全天' }
+  assert.equal(isStationAvailableAtScenario(dayStation, 'morning'), true)
+  assert.equal(isStationAvailableAtScenario(dayStation, 'night'), false)
+  assert.equal(isStationAvailableAtScenario({ opening_hours: '22:00–06:00' }, 'early_morning'), true)
+  assert.equal(isStationAvailableAtScenario({ opening_hours: '22:00–06:00' }, 'morning'), false)
+  assert.equal(isStationAvailableAtScenario({ opening_hours: '暂停开放' }, 'morning'), false)
+  assert.equal(isStationAvailableAtScenario({ opening_hours: '00:00-24:00', daily_open_hours: 0 }, 'morning'), false)
+  assert.equal(isStationAvailableAtScenario({ open_hours: '08:30-18:30' }, 'night'), false)
+  assert.equal(isStationAvailableAtScenario({ daily_open_hours: 6 }, 'night'), false)
+})
+
+test('L01 全部情景基线均来自当时营业的既有站', () => {
+  const readAsset = key => JSON.parse(fs.readFileSync(resolveAssetFile(key), 'utf8'))
+  const stations = readAsset('stations').features
+  const stationsById = new Map(stations.map(feature => [
+    String(feature.properties.id || feature.properties.source_id), feature.properties,
+  ]))
+  const index = readAsset('siteSelectionIndex')
+  assert.equal(index.version, L01_SITE_SELECTION_VERSION)
+  for (const { key, timePeriod } of SCENARIO_DEFINITIONS) {
+    const scenario = readAsset(`siteSelection_${key}`)
+    assert.equal(scenario.metadata.version, L01_SITE_SELECTION_VERSION)
+    for (const baseline of Object.values(scenario.gridBaselines)) {
+      if (!baseline.baselineStationId) continue
+      const station = stationsById.get(baseline.baselineStationId)
+      assert.ok(station && isStationAvailableAtScenario(station, timePeriod), `${key} 的 ${baseline.gridId} 必须对应营业站`)
+    }
+  }
+})
 
 test('changing the demand map from 500m to 800m preserves the L01 site ranking and selection order', () => {
   const readAsset = key => JSON.parse(fs.readFileSync(resolveAssetFile(key), 'utf8'))
@@ -256,6 +287,23 @@ test('evaluateCustomSitePoint scans search radius, extracts smooth buildable con
   assert.equal(aroundStation.feasible, true)
   assert.ok(aroundStation.buildableGeometry)
   assert.ok(aroundStation.nearestExistingStation.distM >= 150, '轮廓内自动推荐落点必须避开既有站禁建圈')
+
+  const exactStation = evaluateCustomSitePoint({
+    lng: 113.8000042,
+    lat: 34.0623409,
+    pinExact: true,
+    stationClearanceM: 200,
+    scenarioKey: 'weekday_morning',
+  })
+  const spacing = exactStation.checks.find(check => check.key === 'spacing')
+  assert.equal(exactStation.insideBoundary, true)
+  assert.equal(exactStation.nearestExistingStation.distM, 0)
+  assert.equal(exactStation.checks.find(check => check.key === 'road_access').passed, true)
+  assert.equal(spacing.passed, false)
+  assert.equal(exactStation.feasible, false)
+  assert.equal(exactStation.verdictKey, 'blocked')
+  assert.ok(exactStation.blockReasons.includes(spacing.detail))
+  assert.deepEqual(exactStation.travelMinutes, {})
 
   // 4. 仿 Atlas 动态约束因子：收窄道路走廊宽度会减少可建面积，扩大半径至 2000m 仍可正常输出平滑轮廓
   const wideCorridor = evaluateCustomSitePoint({

@@ -7,27 +7,92 @@
 
 启动方式（仓库根目录）：npm run dev:backend 或 npm run start:prod
 """
+import math
+
 from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+import psycopg2
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from backend.ai import AiConfigError, AiUpstreamError
 from backend.auth import AuthConfigError, AuthUnauthorizedError
 from backend.db import DatabaseUnavailableError
 from backend.paths import PROJECT_ROOT
+from backend.routers import ai as ai_router
 from backend.routers import auth as auth_router
 from backend.routers import data as data_router
+from backend.routers import error_reports as error_reports_router
 from backend.routers import plans as plans_router
 from backend.routers import siting as siting_router
 from backend.routers import spatial as spatial_router
 
 app = FastAPI(title="ChargeLink Backend", version="0.1.0")
 
+_MOBILE_CORS_HEADERS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, PATCH, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, X-Protocol-Version, X-Pair-Token, X-Idempotency-Key, Last-Event-ID",
+}
+
+
+@app.middleware("http")
+async def mobile_proto_cors_middleware(request: Request, call_next) -> Response:
+    """仅为移动端直传协议（/api/v1/* 与 /api/mobile/*）放行跨域，兼容 Capacitor APK 与局域网访问。"""
+    req_path = request.url.path
+    if not (req_path.startswith("/api/v1/") or req_path.startswith("/api/mobile/")):
+        return await call_next(request)
+    if request.method == "OPTIONS":
+        return Response(status_code=204, headers=_MOBILE_CORS_HEADERS)
+    response = await call_next(request)
+    for k, v in _MOBILE_CORS_HEADERS.items():
+        response.headers.setdefault(k, v)
+    return response
+
 
 @app.exception_handler(DatabaseUnavailableError)
 def handle_database_unavailable(_request: Request, exc: DatabaseUnavailableError) -> JSONResponse:
     """统一异常处理：数据库未配置或无法连接时返回 HTTP 503，避免暴露 500 堆栈给前端。"""
     return JSONResponse(status_code=503, content={"error": str(exc)})
+
+
+@app.exception_handler(psycopg2.OperationalError)
+@app.exception_handler(psycopg2.InterfaceError)
+def handle_psycopg2_connection_error(_request: Request, exc: psycopg2.Error) -> JSONResponse:
+    """兜底处理查询期数据库断链/驱动异常，返回 HTTP 503 而非裸 500。"""
+    return JSONResponse(status_code=503, content={"error": f"数据库连接暂时不可用：{exc}"})
+
+
+def _sanitize_json_value(value):
+    """递归清理校验详情中的 NaN/Inf 等非标准 JSON 浮点，防止 422 响应序列化自身抛 500。"""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_value(v) for v in value]
+    return value
+
+
+@app.exception_handler(RequestValidationError)
+def handle_validation_error(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    """参数校验失败时同时返回可读中文 error 摘要与标准 detail 列表，兼容所有前后端调用方。"""
+    errors = _sanitize_json_value(jsonable_encoder(exc.errors()))
+    first = errors[0] if errors else None
+    summary = "请求参数校验失败"
+    if isinstance(first, dict):
+        loc = ".".join(str(part) for part in (first.get("loc") or []) if part != "body")
+        msg = str(first.get("msg") or "").strip()
+        if loc and msg:
+            summary = f"参数 {loc} 不合法：{msg}"
+        elif msg:
+            summary = f"请求参数不合法：{msg}"
+    return JSONResponse(
+        status_code=422,
+        content={"error": summary, "detail": errors},
+    )
 
 
 @app.exception_handler(AuthConfigError)
@@ -46,11 +111,25 @@ def handle_auth_unauthorized(_request: Request, exc: AuthUnauthorizedError) -> J
     )
 
 
+@app.exception_handler(AiConfigError)
+def handle_ai_config_error(_request: Request, exc: AiConfigError) -> JSONResponse:
+    """统一异常处理：AI API 密钥尚未配置时返回 HTTP 503 清晰中文提示。"""
+    return JSONResponse(status_code=503, content={"error": str(exc)})
+
+
+@app.exception_handler(AiUpstreamError)
+def handle_ai_upstream_error(_request: Request, exc: AiUpstreamError) -> JSONResponse:
+    """统一异常处理：上游大模型接口异常或超时时返回 HTTP 502。"""
+    return JSONResponse(status_code=502, content={"error": str(exc)})
+
+
 # 挂载分模块路由
+app.include_router(ai_router.router)
 app.include_router(auth_router.router)
 app.include_router(data_router.router)
 app.include_router(siting_router.router)
 app.include_router(plans_router.router)
+app.include_router(error_reports_router.router)
 app.include_router(spatial_router.router)
 
 # =====================================================================

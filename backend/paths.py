@@ -68,12 +68,13 @@ CITY3D_LAYER_KEYS: dict[str, str] = {
 
 # 用循环把 S07（10 分钟路网泰森）和 L01（10 分钟新增选址）各 8 个情景文件批量登记进白名单，
 # 既避免手写 16 条重复路径出错，又保证每个文件名都在受控范围内
+SITE_SELECTION_ASSET_DIR = "99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261204_v3"
 for _scenario in SCENARIO_KEYS:
     ASSET_FILES[f"serviceVoronoi_{_scenario}"] = (
         f"99_新数据待整理/魏都区路网泰森分区与10分钟范围_S07_20261124/service_voronoi_10min_{_scenario}.json"
     )
     ASSET_FILES[f"siteSelection_{_scenario}"] = (
-        f"99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261125/site_selection_10min_{_scenario}.json"
+        f"{SITE_SELECTION_ASSET_DIR}/site_selection_10min_{_scenario}.json"
     )
 
 

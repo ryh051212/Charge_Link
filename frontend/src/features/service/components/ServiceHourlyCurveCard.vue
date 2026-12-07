@@ -115,17 +115,47 @@ const activeItem = computed(() => (
   analytics.value.hours[activeHour.value] || analytics.value.hours[0]
 ))
 
-// 供负荷视图使用的 +1h 推演（闭站时段回退全区基准以保持推演提示连续）
+// 供负荷视图使用的 +1h 推演：单站模式下若当前或下一小时闭站，不把全区负荷伪装成单站预测
 const forecastInputHours = computed(() => (
   analytics.value.hours.map(item => ({
     ...item,
-    loadPct: item.loadPct ?? item.districtLoadPct,
+    loadPct: scopeMode.value === 'station' ? item.loadPct : (item.loadPct ?? item.districtLoadPct),
   }))
 ))
 
-const forecast = computed(() => (
-  buildNextHourForecast(forecastInputHours.value, activeHour.value)
-))
+const nextHourItem = computed(() => {
+  const nextH = (activeHour.value + 1) % 24
+  return analytics.value.hours[nextH] || null
+})
+
+const forecast = computed(() => {
+  if (scopeMode.value === 'station') {
+    if (!activeItem.value?.isOpen || !nextHourItem.value?.isOpen || nextHourItem.value?.loadPct == null) {
+      return null
+    }
+  }
+  return buildNextHourForecast(forecastInputHours.value, activeHour.value)
+})
+
+const dockNextLabel = computed(() => {
+  if (scopeMode.value === 'station' && (!activeItem.value?.isOpen || !nextHourItem.value?.isOpen)) {
+    return nextHourItem.value?.isOpen === false ? '→ +1h 闭站' : ''
+  }
+  if (forecast.value && Number.isFinite(forecast.value.nextLoadPct)) {
+    return `→ +1h ${forecast.value.nextLoadPct}%`
+  }
+  return ''
+})
+
+// 切换到无电价站点时自动回退负荷视图，避免卡在禁用的空白电价图
+watch(
+  () => analytics.value.hasPriceData,
+  (hasPrice) => {
+    if (!hasPrice && metricMode.value === 'price') {
+      metricMode.value = 'load'
+    }
+  },
+)
 
 const shortStationLabel = computed(() => (
   props.selectedStation?.name ? formatStationShortTitle(props.selectedStation.name) : ''
@@ -325,6 +355,7 @@ function resolveHourFromClientX(clientX) {
 
 function handlePointerDown(event) {
   if (event.button !== 0) return
+  event.preventDefault()
   dragging.value = true
   const hour = resolveHourFromClientX(event.clientX)
   hoveredHour.value = hour
@@ -341,7 +372,10 @@ function handlePointerMove(event) {
 function handlePointerUp(event) {
   if (!dragging.value) return
   dragging.value = false
-  event.currentTarget?.releasePointerCapture?.(event.pointerId)
+  hoveredHour.value = null
+  if (event.currentTarget?.hasPointerCapture?.(event.pointerId)) {
+    event.currentTarget.releasePointerCapture(event.pointerId)
+  }
 }
 
 function handlePointerLeave() {
@@ -351,8 +385,11 @@ function handlePointerLeave() {
 function handleKeydown(event) {
   if (event.key === 'ArrowRight') {
     event.preventDefault()
+    hoveredHour.value = null
     commitHour((selectedHour.value + 1) % 24)
   } else if (event.key === 'ArrowLeft') {
+    event.preventDefault()
+    hoveredHour.value = null
     event.preventDefault()
     commitHour((selectedHour.value + 23) % 24)
   }
@@ -502,7 +539,7 @@ onBeforeUnmount(() => {
     <div class="dock-readout">
       <strong class="dock-clock">{{ activeItem?.label || '09:00' }}</strong>
       <span class="dock-load">{{ formatScenarioLoad(activeItem) }}</span>
-      <span v-if="forecast" class="dock-next">→ +1h {{ forecast.nextLoadPct }}%</span>
+      <span v-if="dockNextLabel" class="dock-next">{{ dockNextLabel }}</span>
     </div>
 
     <button

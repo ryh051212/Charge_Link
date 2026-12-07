@@ -67,3 +67,11 @@ test('computeCircleMetrics and findNearestStationFromCoord count stations and di
   assert.equal(nearest.name, '近站')
   assert.ok(nearest.distanceM > 195 && nearest.distanceM < 205)
 })
+
+test('mapMeasure rejects null/empty coordinates and renders non-finite values as dash', () => {
+  assert.equal(haversineDistanceM([null, null], [113.85, 34.035]), 0)
+  assert.equal(haversineDistanceM(['', ''], [113.85, 34.035]), 0)
+  assert.equal(formatMeasureDistance(NaN), '—')
+  assert.equal(formatMeasureArea(Infinity), '—')
+  assert.equal(formatMeasureArea(0), '0 ㎡')
+})

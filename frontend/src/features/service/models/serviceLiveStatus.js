@@ -252,7 +252,7 @@ export function formatStationShortTitle(name) {
 
 // 生成右上角复合状态徽标（对齐参考图「在服 · 高负荷 / 在服 · 平稳 / 闭站 · 暂停开放」）
 function resolveLiveStatusBadge({ station, currentOpen, currentLoadPct }) {
-  if (station && station.statusKey === 'unavailable') {
+  if (station && (station.statusKey === 'unavailable' || station.publicAccess === false)) {
     return {
       label: `闭站 · ${station.accessPolicy || '暂停开放'}`,
       tone: 'closed',
@@ -488,7 +488,7 @@ export function buildServiceLiveStatusSnapshot({
   const nextHourIndex = safeHour === 23 ? 0 : safeHour + 1
   const nextOpen = openingMask.known ? openingMask.hours[nextHourIndex] : true
 
-  const isUnavailable = selectedStation.statusKey === 'unavailable'
+  const isUnavailable = selectedStation.statusKey === 'unavailable' || selectedStation.publicAccess === false
   const isCurrentlyOpen = !isUnavailable && currentOpen !== false
   const isNextOpen = !isUnavailable && nextOpen !== false
 

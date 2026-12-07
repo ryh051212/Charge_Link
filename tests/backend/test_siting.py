@@ -4,7 +4,9 @@ from fastapi.testclient import TestClient
 from backend.main import app
 from backend.siting import (
     SitingCandidateInput,
+    SitingConstraints,
     SitingGridInput,
+    compare_greedy_and_exact_siting,
     solve_greedy_max_coverage,
 )
 
@@ -135,6 +137,162 @@ def test_greedy_siting_api_rejects_get_and_invalid_payload():
             "grids": [{"grid_id": "G1", "demand": 10}],
             "candidates": [{"candidate_id": "C1", "travel_minutes_by_grid": {"G1": -2.0}}],
         },
+        {
+            "grids": [{"grid_id": "G1", "demand": 10}, {"grid_id": "G1", "demand": 20}],
+            "candidates": [],
+        },
+        {
+            "grids": [{"grid_id": "G1", "demand": 10}],
+            "candidates": [
+                {"candidate_id": "C1", "travel_minutes_by_grid": {"G1": 5.0}},
+                {"candidate_id": "C1", "travel_minutes_by_grid": {"G1": 6.0}},
+            ],
+        },
     ]
     for bad in invalid_cases:
-        assert client.post("/api/siting/greedy", json=bad).status_code == 422
+        resp = client.post("/api/siting/greedy", json=bad)
+        assert resp.status_code == 422
+        assert "error" in resp.json()
+
+    # 回归：原始 JSON 中的 NaN / Infinity 不得绕过校验返 200
+    raw_inf_resp = client.post(
+        "/api/siting/greedy",
+        content='{"threshold_minutes": Infinity, "grids": [], "candidates": []}',
+        headers={"Content-Type": "application/json"},
+    )
+    assert raw_inf_resp.status_code == 422
+
+
+def test_exact_branch_and_bound_beats_greedy_on_hand_calculated_overlap_case():
+    """手算 4 格 3 候选反例：贪心陷入局部次优 (17)，分支定界全局精确求解找到最优 {B, C} (22)。"""
+    grids = [
+        SitingGridInput(grid_id="G1", demand=6.0, baseline_travel_minutes=15.0),
+        SitingGridInput(grid_id="G2", demand=6.0, baseline_travel_minutes=15.0),
+        SitingGridInput(grid_id="G3", demand=5.0, baseline_travel_minutes=15.0),
+        SitingGridInput(grid_id="G4", demand=5.0, baseline_travel_minutes=15.0),
+    ]
+    candidates = [
+        SitingCandidateInput(candidate_id="A", travel_minutes_by_grid={"G1": 5.0, "G2": 5.0}),
+        SitingCandidateInput(candidate_id="B", travel_minutes_by_grid={"G1": 5.0, "G3": 5.0}),
+        SitingCandidateInput(candidate_id="C", travel_minutes_by_grid={"G2": 5.0, "G4": 5.0}),
+    ]
+
+    result = compare_greedy_and_exact_siting(grids=grids, candidates=candidates, max_stations=2, threshold_minutes=10.0)
+
+    assert result["greedy"]["selected_candidate_ids"] == ["A", "B"]
+    assert result["greedy"]["added_covered_demand"] == 17.0
+    assert result["exact"]["selected_candidate_ids"] == ["B", "C"]
+    assert result["exact"]["added_covered_demand"] == 22.0
+    assert result["exact"]["optimal"] is True
+    assert result["comparison"]["is_greedy_optimal"] is False
+    assert result["comparison"]["optimality_gap_demand"] == 5.0
+    assert result["comparison"]["optimality_gap_rate_pct"] == 22.73
+
+
+def test_constraints_reject_budget_transformer_and_queue_violations():
+    """工程硬约束测试：预算总额、台区配变余量与高峰排队上限同时写入贪心与精确求解器。"""
+    grids = [
+        SitingGridInput(grid_id="G1", demand=40.0, baseline_travel_minutes=None),
+        SitingGridInput(grid_id="G2", demand=30.0, baseline_travel_minutes=None),
+        SitingGridInput(grid_id="G3", demand=25.0, baseline_travel_minutes=None),
+    ]
+    candidates = [
+        # C_over_kva：所需 1000 kVA 超出可用配变 800 kVA
+        SitingCandidateInput(
+            candidate_id="C_over_kva",
+            travel_minutes_by_grid={"G1": 5.0, "G2": 5.0},
+            capex_wan=150.0,
+            transformer_load_kva=1000.0,
+            transformer_capacity_kva=800.0,
+            estimated_queue_minutes=4.0,
+        ),
+        # C_slow_queue：高峰排队 12 分钟超出 8 分钟上限
+        SitingCandidateInput(
+            candidate_id="C_slow_queue",
+            travel_minutes_by_grid={"G1": 5.0},
+            capex_wan=100.0,
+            transformer_load_kva=500.0,
+            transformer_capacity_kva=1000.0,
+            estimated_queue_minutes=12.0,
+        ),
+        # C_ok_1 与 C_ok_2 均满足单站约束，但受总预算 250 万限制只能 2 选 1（各自需 140 万）
+        SitingCandidateInput(
+            candidate_id="C_ok_1",
+            travel_minutes_by_grid={"G2": 5.0},
+            capex_wan=140.0,
+            transformer_load_kva=630.0,
+            transformer_capacity_kva=1250.0,
+            estimated_queue_minutes=5.0,
+        ),
+        SitingCandidateInput(
+            candidate_id="C_ok_2",
+            travel_minutes_by_grid={"G3": 5.0},
+            capex_wan=140.0,
+            transformer_load_kva=630.0,
+            transformer_capacity_kva=1250.0,
+            estimated_queue_minutes=3.5,
+        ),
+    ]
+    constraints = SitingConstraints(
+        max_budget_wan=250.0,
+        max_total_transformer_kva=1400.0,
+        max_queue_minutes=8.0,
+    )
+
+    result = compare_greedy_and_exact_siting(
+        grids=grids,
+        candidates=candidates,
+        max_stations=3,
+        threshold_minutes=10.0,
+        constraints=constraints,
+    )
+
+    rejected = {r["candidate_id"]: r["reasons"] for r in result["rejected_candidates"]}
+    assert rejected["C_over_kva"] == ["transformer_capacity_exceeded"]
+    assert rejected["C_slow_queue"] == ["queue_limit_exceeded"]
+    # 预算 250 万仅够建 1 站（140 + 140 = 280 > 250），因此选覆盖更高的 C_ok_1
+    assert result["greedy"]["selected_candidate_ids"] == ["C_ok_1"]
+    assert result["greedy"]["stop_reason"] == "resource_limit_reached"
+    assert result["exact"]["selected_candidate_ids"] == ["C_ok_1"]
+    assert result["exact"]["resource_usage"]["total_capex_wan"] == 140.0
+    assert result["exact"]["resource_usage"]["total_transformer_kva"] == 630.0
+
+
+def test_post_optimize_siting_api_returns_comparison_and_validates_payload():
+    """POST /api/siting/optimize 接口测试：返回贪心/精确对比结果并拦截非法负预算。"""
+    body = {
+        "threshold_minutes": 10.0,
+        "max_stations": 2,
+        "grids": [
+            {"grid_id": "G1", "demand": 6.0, "baseline_travel_minutes": 15.0},
+            {"grid_id": "G2", "demand": 6.0, "baseline_travel_minutes": 15.0},
+            {"grid_id": "G3", "demand": 5.0, "baseline_travel_minutes": 15.0},
+            {"grid_id": "G4", "demand": 5.0, "baseline_travel_minutes": 15.0},
+        ],
+        "candidates": [
+            {"candidate_id": "A", "travel_minutes_by_grid": {"G1": 5.0, "G2": 5.0}, "capex_wan": 100.0, "transformer_load_kva": 630.0},
+            {"candidate_id": "B", "travel_minutes_by_grid": {"G1": 5.0, "G3": 5.0}, "capex_wan": 110.0, "transformer_load_kva": 630.0},
+            {"candidate_id": "C", "travel_minutes_by_grid": {"G2": 5.0, "G4": 5.0}, "capex_wan": 110.0, "transformer_load_kva": 630.0},
+        ],
+        "constraints": {
+            "max_budget_wan": 240.0,
+            "max_total_transformer_kva": 1300.0,
+            "max_queue_minutes": 10.0,
+        },
+        "include_exact_comparison": True,
+    }
+
+    resp = client.post("/api/siting/optimize", json=body)
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["greedy"]["selected_candidate_ids"] == ["A", "B"]
+    assert data["exact"]["selected_candidate_ids"] == ["B", "C"]
+    assert data["exact"]["optimal"] is True
+    assert data["comparison"]["is_greedy_optimal"] is False
+    assert data["comparison"]["optimality_gap_demand"] == 5.0
+
+    bad_resp = client.post(
+        "/api/siting/optimize",
+        json={**body, "constraints": {"max_budget_wan": -50}},
+    )
+    assert bad_resp.status_code == 422
