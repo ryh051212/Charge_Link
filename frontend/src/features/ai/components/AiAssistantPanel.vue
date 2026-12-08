@@ -423,19 +423,18 @@ async function submitPrompt(presetText) {
   display: flex;
   flex-direction: column;
   border-radius: 16px;
-  border: 1px solid rgba(15, 23, 42, 0.1);
-  background: rgba(255, 255, 255, 0.92);
-  backdrop-filter: blur(18px);
-  box-shadow: 0 18px 44px rgba(15, 23, 42, 0.14);
-  color: #0f172a;
+  border: 1px solid var(--panel-plain-border, rgba(24, 24, 27, 0.1));
+  background: var(--panel-plain-bg, rgba(250, 251, 253, 0.96));
+  box-shadow: var(--panel-plain-shadow, 0 18px 44px rgba(15, 23, 42, 0.14));
+  color: var(--text-primary, #18181b);
   overflow: hidden;
 }
 
 .ai-assistant-panel.is-dark {
-  border-color: rgba(255, 255, 255, 0.14);
-  background: rgba(20, 24, 31, 0.92);
-  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.45);
-  color: #f1f5f9;
+  border-color: rgba(255, 255, 255, 0.11);
+  background: rgba(22, 22, 25, 0.96);
+  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.58);
+  color: #f4f4f5;
 }
 
 .ai-panel-head {
@@ -443,7 +442,11 @@ async function submitPrompt(presetText) {
   align-items: center;
   justify-content: space-between;
   padding: 12px 14px;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.22);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+.is-dark .ai-panel-head {
+  border-bottom-color: rgba(255, 255, 255, 0.08);
 }
 
 .ai-head-title {
@@ -458,8 +461,8 @@ async function submitPrompt(presetText) {
   width: 8px;
   height: 8px;
   border-radius: 999px;
-  background: #2563eb;
-  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.2);
+  background: var(--accent, #2563eb);
+  box-shadow: 0 0 0 3px var(--accent-soft, rgba(37, 99, 235, 0.2));
 }
 
 .ai-close-btn {
@@ -514,13 +517,19 @@ async function submitPrompt(presetText) {
 }
 
 .is-dark .ai-msg-item.is-assistant .ai-msg-bubble {
-  background: rgba(38, 44, 56, 0.95);
-  color: #e2e8f0;
+  background: #222226;
+  color: #e4e4e7;
 }
 
 .ai-msg-item.is-user .ai-msg-bubble {
-  background: #2563eb;
+  background: var(--accent, #2563eb);
   color: #ffffff;
+}
+
+.is-dark .ai-msg-item.is-user .ai-msg-bubble {
+  background: #10e8a0;
+  color: #09090b;
+  font-weight: 600;
 }
 
 .ai-msg-item.is-error .ai-msg-bubble {
@@ -581,8 +590,8 @@ async function submitPrompt(presetText) {
 }
 
 .is-dark .ai-plan-card {
-  border-color: rgba(147, 197, 253, 0.24);
-  background: rgba(15, 23, 42, 0.55);
+  border-color: rgba(255, 255, 255, 0.1);
+  background: #1a1a1e;
 }
 
 .ai-plan-head {
@@ -637,7 +646,12 @@ async function submitPrompt(presetText) {
 }
 
 .is-dark .ai-plan-site-btn {
-  background: rgba(30, 41, 59, 0.8);
+  border-color: rgba(255, 255, 255, 0.09);
+  background: #242429;
+}
+
+.is-dark .ai-plan-site-btn:hover {
+  border-color: rgba(16, 232, 160, 0.55);
 }
 
 .ai-site-main {
@@ -739,9 +753,15 @@ async function submitPrompt(presetText) {
   color: #2563eb;
 }
 
+.is-dark .ai-quick-chip {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.04);
+  color: #d4d4d8;
+}
+
 .is-dark .ai-quick-chip:hover:not(:disabled) {
-  border-color: #60a5fa;
-  color: #93c5fd;
+  border-color: rgba(16, 232, 160, 0.55);
+  color: #10e8a0;
 }
 
 .ai-input-bar {
@@ -752,41 +772,60 @@ async function submitPrompt(presetText) {
   border-top: 1px solid rgba(148, 163, 184, 0.22);
 }
 
+.is-dark .ai-input-bar {
+  border-top-color: rgba(255, 255, 255, 0.08);
+}
+
 .ai-input {
   flex: 1;
   min-width: 0;
-  height: 34px;
+  height: 36px;
   padding: 0 10px;
   border-radius: 10px;
   border: 1px solid rgba(148, 163, 184, 0.35);
-  background: rgba(255, 255, 255, 0.72);
+  background: #ffffff;
   color: inherit;
   font-size: 12.8px;
   outline: none;
+  transition: border-color 150ms var(--ease-out);
 }
 
 .is-dark .ai-input {
-  background: rgba(15, 23, 42, 0.55);
+  border-color: rgba(255, 255, 255, 0.14);
+  background: #1f1f23;
+  color: #f4f4f5;
 }
 
 .ai-input:focus {
-  border-color: #2563eb;
+  border-color: var(--accent, #2563eb);
 }
 
 .ai-send-btn {
-  height: 34px;
+  height: 36px;
   padding: 0 14px;
   border: none;
   border-radius: 10px;
-  background: #2563eb;
+  background: var(--accent, #2563eb);
   color: #ffffff;
   font-size: 12.8px;
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
+  transition: background-color 150ms var(--ease-out), transform 140ms var(--ease-out);
+}
+
+.is-dark .ai-send-btn:not(:disabled) {
+  background: #10e8a0;
+  color: #09090b;
 }
 
 .ai-send-btn:disabled {
-  opacity: 0.5;
+  background: rgba(148, 163, 184, 0.24);
+  color: rgba(100, 116, 139, 0.78);
   cursor: not-allowed;
+}
+
+.is-dark .ai-send-btn:disabled {
+  background: rgba(255, 255, 255, 0.08);
+  color: #71717a;
 }
 </style>

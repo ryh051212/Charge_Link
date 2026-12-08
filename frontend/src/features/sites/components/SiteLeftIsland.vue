@@ -429,7 +429,7 @@ function goNextPage() {
           <svg viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true">
             <path d="M7.5 2.5 4 6l3.5 3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
-          <span>Back</span>
+          <span>上一页</span>
         </button>
 
         <span class="pager-meta">{{ currentPage }} / {{ totalPages }}</span>
@@ -440,7 +440,7 @@ function goNextPage() {
           :disabled="currentPage >= totalPages"
           @click="goNextPage"
         >
-          <span>Next</span>
+          <span>下一页</span>
           <svg viewBox="0 0 12 12" width="11" height="11" fill="none" aria-hidden="true">
             <path d="M4.5 2.5 8 6l-3.5 3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
@@ -756,32 +756,34 @@ function goNextPage() {
   gap: 8px;
 }
 
+/* 去多层厚重白卡嵌套：单层素底 + 轻发丝线，选中态清晰柔和 */
 .site-item-card {
   width: 100%;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 11px 12px;
-  border-radius: 12px;
-  border: 1px solid rgba(15, 23, 42, 0.07);
-  background: rgba(248, 250, 252, 0.9);
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+  padding: 10px 10px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  border-bottom-color: rgba(15, 23, 42, 0.06);
+  background: transparent;
+  box-shadow: none;
   text-align: left;
   cursor: pointer;
-  transition: transform 0.12s ease, border-color 0.14s ease, background-color 0.14s ease, box-shadow 0.14s ease;
+  transition: transform 140ms var(--ease-out), border-color 140ms var(--ease-out), background-color 140ms var(--ease-out);
 }
 
 .site-item-card:hover {
-  background: #ffffff;
-  border-color: rgba(37, 99, 235, 0.28);
-  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.07);
+  background: rgba(15, 23, 42, 0.035);
+  border-color: rgba(37, 99, 235, 0.24);
+  box-shadow: none;
 }
 
 .site-item-card.is-selected {
-  background: #ffffff;
-  border-color: #2563eb;
-  box-shadow: 0 4px 14px rgba(37, 99, 235, 0.14);
+  background: rgba(37, 99, 235, 0.075);
+  border-color: rgba(37, 99, 235, 0.48);
+  box-shadow: none;
 }
 
 .sic-left {

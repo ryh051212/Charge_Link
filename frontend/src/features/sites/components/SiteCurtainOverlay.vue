@@ -614,13 +614,9 @@ function handleClickStation(station) {
   }
 }
 
+/* 移除无意义常驻呼吸脉冲，保留克制静态清晰描边 */
 .curtain-pulse {
-  animation: curtainPulse 2.1s ease-in-out infinite;
-}
-
-@keyframes curtainPulse {
-  0%, 100% { opacity: 0.72; }
-  50% { opacity: 0.2; }
+  opacity: 0.58;
 }
 
 .curtain-divider-line {

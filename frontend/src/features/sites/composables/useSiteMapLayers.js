@@ -495,10 +495,18 @@ export function useSiteMapLayers({
       const visibleSpots = blankSpots
         .filter(s => gapTierFilter === 'all' || s.gapTier === gapTierFilter)
         .slice(0, mode === 'blank_spots' ? 10 : 6)
+      const candCoordList = (ctx.candidates || [])
+        .map(c => c?.coordinates)
+        .filter(c => Array.isArray(c) && c.length >= 2)
       for (const spot of visibleSpots) {
         if (!Array.isArray(spot.centerWgs84) || spot.centerWgs84.length < 2) continue
         const pos = toMapCoordinate(spot.centerWgs84, 'street')
         const isFocused = ctx.activeBlankSpotGridId === spot.gridId
+        const [sx, sy] = spot.centerWgs84
+        // 检测是否有候选点圆标落在网格中心附近（约 450m 内），有则将网格标签向下错位避让，防止 10 号点压盖 G2 H118
+        const nearCandidate = candCoordList.some(([cx, cy]) => (
+          Math.abs(cx - sx) < 0.0055 && Math.abs(cy - sy) < 0.0045
+        ))
         const classes = [
           'site-blank-pin',
           `is-${spot.gapTier}`,
@@ -507,7 +515,7 @@ export function useSiteMapLayers({
         const pin = new AMapRef.Marker({
           position: pos,
           content: `<div class="${classes}" title="${spot.title}：${spot.reason}（点击立即扫缓冲区）"><strong>${spot.code}</strong><span>${spot.gridId}</span></div>`,
-          offset: new AMapRef.Pixel(-24, -12),
+          offset: new AMapRef.Pixel(-24, nearCandidate ? 16 : -12),
           zIndex: isFocused ? 68 : 60,
           cursor: 'pointer',
           bubble: false,

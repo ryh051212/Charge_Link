@@ -576,25 +576,6 @@ onBeforeUnmount(() => {
       </svg>
     </button>
 
-    <div class="pill-switch" role="group" aria-label="日型切换">
-      <button
-        type="button"
-        class="pill-switch-btn"
-        :class="{ 'is-active': props.dayType === 'weekday' }"
-        @click="emit('change-day-type', 'weekday')"
-      >
-        工作日
-      </button>
-      <button
-        type="button"
-        class="pill-switch-btn"
-        :class="{ 'is-active': props.dayType === 'weekend' }"
-        @click="emit('change-day-type', 'weekend')"
-      >
-        周末
-      </button>
-    </div>
-
     <div class="dock-mini-bars" role="group" aria-label="24 小时需求快速滑轨">
       <button
         v-for="item in dockBars"
@@ -715,25 +696,6 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="curve-head-right">
-        <div class="mini-seg" role="group" aria-label="切换工作日或周末">
-          <button
-            type="button"
-            class="mini-seg-btn"
-            :class="{ 'is-active': props.dayType === 'weekday' }"
-            @click="emit('change-day-type', 'weekday')"
-          >
-            工作日
-          </button>
-          <button
-            type="button"
-            class="mini-seg-btn"
-            :class="{ 'is-active': props.dayType === 'weekend' }"
-            @click="emit('change-day-type', 'weekend')"
-          >
-            周末
-          </button>
-        </div>
-
         <button
           type="button"
           class="head-ctrl-btn"

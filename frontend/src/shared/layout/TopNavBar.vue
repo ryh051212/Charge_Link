@@ -516,120 +516,6 @@ onBeforeUnmount(() => {
         <span class="road-scenario-dot" aria-hidden="true"></span>
         <span>{{ props.roadScenario.label }}</span>
       </span>
-
-      <span v-if="!isSitesTab" class="felt-divider" aria-hidden="true"></span>
-
-      <!-- 2. 右置 Felt 空间测量工具下拉（在新增选址模式已归类到左侧固定工具栏，仅在参考视图保留） -->
-      <div
-        v-if="!isSitesTab"
-        ref="toolsMenuRef"
-        class="felt-tools-wrap felt-tip-host"
-        :class="{ 'is-popover-open': toolsMenuOpen }"
-      >
-        <button
-          type="button"
-          class="felt-tool-trigger"
-          :class="{ 'is-open': toolsMenuOpen, 'is-measuring': Boolean(activeMeasureMeta) }"
-          :aria-expanded="toolsMenuOpen"
-          aria-haspopup="menu"
-          aria-label="空间测量工具"
-          @click="toggleToolsMenu"
-        >
-          <svg v-if="props.activeMeasureTool === 'pin'" class="felt-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-            <path d="M9 2.2a4.6 4.6 0 0 0-4.6 4.6c0 3.3 4.6 8.2 4.6 8.2s4.6-4.9 4.6-8.2A4.6 4.6 0 0 0 9 2.2Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" />
-            <circle cx="9" cy="6.8" r="1.5" stroke="currentColor" stroke-width="1.35" />
-          </svg>
-          <svg v-else-if="props.activeMeasureTool === 'line'" class="felt-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-            <path d="M3.6 14.4 14.4 3.6" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" />
-          </svg>
-          <svg v-else-if="props.activeMeasureTool === 'polygon'" class="felt-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-            <path d="M9 2.6 14.8 6.8 12.6 14.2H5.4L3.2 6.8 9 2.6Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" />
-          </svg>
-          <svg v-else-if="props.activeMeasureTool === 'circle'" class="felt-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-            <circle cx="9" cy="9" r="5.8" stroke="currentColor" stroke-width="1.45" />
-          </svg>
-          <svg v-else class="felt-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-            <path d="M12.7 2.8a1.9 1.9 0 0 1 2.7 2.7L6.7 14.2 3 15.2l1-3.7 8.7-8.7Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" />
-          </svg>
-          <svg class="felt-caret" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-            <path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
-        </button>
-
-        <div class="felt-hover-tip" role="tooltip">
-          <strong>空间测量工具</strong>
-          <span>{{ activeMeasureMeta ? `当前：${activeMeasureMeta.englishLabel}（点击切换或退出）` : 'Pin / Line / Polygon / Circle 地图量算' }}</span>
-        </div>
-
-        <div v-if="toolsMenuOpen" class="felt-dropdown-menu" role="menu" aria-label="Felt 空间测量工具">
-          <div class="fdm-section-label">ANNOTATIONS</div>
-
-          <button
-            v-for="tool in MEASURE_TOOL_OPTIONS"
-            :key="tool.id"
-            type="button"
-            role="menuitem"
-            class="fdm-item"
-            :class="{ 'is-selected': props.activeMeasureTool === tool.id }"
-            @click="handleChooseMeasureTool(tool.id)"
-          >
-            <span class="fdm-left">
-              <svg v-if="tool.id === 'pin'" class="fdm-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <path d="M8 1.9a4.2 4.2 0 0 0-4.2 4.2c0 3 4.2 7.5 4.2 7.5s4.2-4.5 4.2-7.5A4.2 4.2 0 0 0 8 1.9Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
-                <circle cx="8" cy="6.1" r="1.4" stroke="currentColor" stroke-width="1.3" />
-              </svg>
-              <svg v-else-if="tool.id === 'line'" class="fdm-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <path d="M3.2 12.8 12.8 3.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-              </svg>
-              <svg v-else-if="tool.id === 'polygon'" class="fdm-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <path d="M8 2.2 13.4 6.1 11.4 13H4.6L2.6 6.1 8 2.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
-              </svg>
-              <svg v-else class="fdm-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <circle cx="8" cy="8" r="5.3" stroke="currentColor" stroke-width="1.35" />
-              </svg>
-              <span class="fdm-label">{{ tool.englishLabel }}</span>
-            </span>
-            <span class="fdm-kbd" :class="{ 'is-active': props.activeMeasureTool === tool.id }">
-              {{ tool.shortcut }}
-            </span>
-          </button>
-
-          <div class="fdm-sep" aria-hidden="true"></div>
-
-          <button
-            v-if="props.activeMeasureTool"
-            type="button"
-            role="menuitem"
-            class="fdm-item"
-            @click="handleExitMeasureTool"
-          >
-            <span class="fdm-left">
-              <svg class="fdm-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
-              </svg>
-              <span>Exit</span>
-            </span>
-            <span class="fdm-kbd">Esc</span>
-          </button>
-
-          <button
-            type="button"
-            role="menuitem"
-            class="fdm-item"
-            :class="{ 'is-disabled': props.measureCount === 0 }"
-            :disabled="props.measureCount === 0"
-            @click="handleClearAllMeasurements"
-          >
-            <span class="fdm-left">
-              <svg class="fdm-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <path d="M3.2 4.5h9.6M6.2 4.5V3.1h3.6v1.4M5 4.5l.6 8.3h4.8l.6-8.3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
-              </svg>
-              <span>Clear{{ props.measureCount > 0 ? ` (${props.measureCount})` : '' }}</span>
-            </span>
-            <span class="fdm-kbd">Del</span>
-          </button>
-        </div>
-      </div>
     </div>
 
     <!-- 右区：单色图标工具 + Atlas 黑色系配色切换（固定位于主操作左侧） + 主操作按钮 -->
@@ -742,21 +628,21 @@ onBeforeUnmount(() => {
         <div class="felt-tip-host is-right">
           <button
             type="button"
-            class="felt-done-btn"
+            class="felt-icon-btn"
+            aria-label="刷新服务监控数据"
             :disabled="props.refreshing"
             @click="emit('refresh-service')"
           >
             <svg
-              class="btn-icon refresh-icon"
+              class="felt-ico refresh-icon"
               :class="{ 'is-spinning': props.refreshing }"
-              viewBox="0 0 16 16"
+              viewBox="0 0 18 18"
               fill="none"
               aria-hidden="true"
             >
-              <path d="M13.2 8a5.2 5.2 0 1 1-1.4-3.5" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" />
-              <path d="M13.4 2.8v2.6h-2.6" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" />
+              <path d="M14.6 9a5.6 5.6 0 1 1-1.5-3.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              <path d="M14.8 3.2v2.9h-2.9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
             </svg>
-            <span>刷新</span>
           </button>
           <div class="felt-hover-tip" role="tooltip">
             <strong>刷新服务监控数据</strong>
@@ -1389,18 +1275,19 @@ onBeforeUnmount(() => {
   color: var(--text-primary, #18181b);
 }
 
+/* 路况状态改为无按钮边框的轻量状态文字，避免与可点击按钮混淆 */
 .road-scenario-pill {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 22px;
-  padding: 0 8px;
-  border-radius: 999px;
-  border: 1px solid #e5e7eb;
-  background: #f9fafb;
-  font-size: 10.5px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  font-size: 11.5px;
   font-weight: 600;
-  color: #374151;
+  color: #52525b;
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -1436,7 +1323,7 @@ onBeforeUnmount(() => {
 .nav-right {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   flex-shrink: 0;
 }
 
@@ -1444,8 +1331,8 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  width: 32px;
+  height: 32px;
   padding: 0;
   border: none;
   border-radius: 8px;
@@ -1518,17 +1405,18 @@ onBeforeUnmount(() => {
   cursor: wait;
 }
 
+/* 纯状态读数：去按钮边框外壳，避免与可点击按钮混淆 */
 .felt-outline-pill {
   display: inline-flex;
   align-items: center;
   height: 26px;
-  padding: 0 9px;
-  border: 1px solid var(--border-hairline, rgba(24, 24, 27, 0.1));
-  border-radius: 7px;
-  background: rgba(24, 24, 27, 0.04);
-  font-size: 11px;
+  padding: 0 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  font-size: 11.5px;
   font-weight: 600;
-  color: var(--text-secondary, #52525b);
+  color: var(--text-muted, #71717a);
   white-space: nowrap;
 }
 
@@ -1768,8 +1656,8 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 28px;
-  padding: 0 10px;
+  height: 32px;
+  padding: 0 11px;
   border-radius: 8px;
   border: 1px solid var(--border-strong, rgba(24, 24, 27, 0.14));
   background: rgba(255, 255, 255, 0.78);

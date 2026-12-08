@@ -8,11 +8,10 @@ import {
   STATION_TIER_OPTIONS,
 } from '../models/siteSelection.js'
 
-// 图形化选址与建站参数面板（支持同时嵌入 3D 实地勘验左侧悬浮栏与 2D 抽屉「可建与参数」页）：
-// 1. 拟建充电站配置（站型/枪数/功率，3D 模式下额外提供站棚朝向与主减压提示）；
-// 2. 用地合作模式（3 图标卡 + 100% 成本构成堆栈条 + 回本周期徽章）；
-// 3. 空间筛选条件（实时联动 SVG 空间图解 + 3 滑块 + 4 剔除图例芯片）；
-// 4. 求解硬约束（情景预设 + 3 项实时余量仪表条 + 求解一致性状态条）。
+// 集成式选址与建站参数面板：
+// 将原 4 张分散彩色卡片收敛为两页签统一工作区，保持单一主色与清晰层次：
+// 1. 「建站方案」：站型规模、枪数/功率、3D 站棚朝向、用地合作模式与成本构成同屏联动；
+// 2. 「筛选与约束」：空间筛选（缓冲/避让/地价/默认红线）与求解硬约束（预算/配变/排队/求解对照）集中配置。
 
 const props = defineProps({
   candidate: { type: Object, default: null },
@@ -72,24 +71,9 @@ const COOP_FALLBACK_SPLIT = {
 }
 
 const SPATIAL_PRICE_TICKS = [1800, 2200, 2600, 3000]
-const PARCEL_SAMPLES = [
-  { x: 102, y: 26, w: 42, h: 22, price: 1650, fill: '#bbf7d0', stroke: '#4ade80' },
-  { x: 194, y: 20, w: 46, h: 24, price: 2150, fill: '#bae6fd', stroke: '#38bdf8' },
-  { x: 188, y: 74, w: 48, h: 24, price: 2850, fill: '#fde68a', stroke: '#f59e0b' },
-  { x: 96, y: 72, w: 44, h: 22, price: 1900, fill: '#bbf7d0', stroke: '#4ade80' },
-]
 
-// 折叠控制：3D 面板下空间/约束默认展开，支持用户按需收起某一区块聚焦画布
-const collapsed = ref({
-  station: false,
-  coop: false,
-  spatial: false,
-  constraints: false,
-})
-
-function toggleSection(key) {
-  collapsed.value[key] = !collapsed.value[key]
-}
+// 顶部集成视图切换：station（建站与投资） | filters（空间筛选与求解约束）
+const activeGroup = ref('station')
 
 const activeStationConfig = computed(() => (
   props.stationConfig || props.postImpact?.stationConfig || props.candidate?.stationConfig || {
@@ -115,7 +99,7 @@ function selectGunPower(kw) {
   }
 }
 
-// 本地草稿用于拖动滑块时保持 60fps 图形流畅刷新，松手（change）再触发重算
+// 本地草稿用于拖动滑块时保持流畅反馈，松手（change）再触发重算
 const bufferDraftM = ref(props.bufferRadiusM)
 const clearanceDraftM = ref(props.bufferStationClearanceM)
 const priceDraft = ref(props.maxLandPricePerM2 ?? 2400)
@@ -137,9 +121,9 @@ function clampInt(raw, min, max, step = 1) {
   return Math.max(min, Math.min(max, snapped))
 }
 
-function rangePctStyle(val, min, max, color = '#0284c7') {
+function rangePctStyle(val, min, max) {
   const pct = Math.max(0, Math.min(100, ((val - min) / (max - min)) * 100))
-  return { '--pct': `${pct.toFixed(1)}%`, '--range-color': color }
+  return { '--pct': `${pct.toFixed(1)}%` }
 }
 
 function commitBufferRadius(val = bufferDraftM.value) {
@@ -172,6 +156,16 @@ function formatRadiusLabel(r) {
   return r >= 1000 ? `${(r / 1000).toFixed(r % 1000 === 0 ? 0 : 1)}km` : `${r}m`
 }
 
+// 统计当前生效的附加约束数量（地价上限 + 三项求解硬约束），用于页签提示
+const activeFilterCount = computed(() => {
+  let count = 0
+  if (props.maxLandPricePerM2 != null) count += 1
+  if (props.maxBudgetWan != null) count += 1
+  if (props.maxTransformerKva != null) count += 1
+  if (props.maxQueueMinutes != null) count += 1
+  return count
+})
+
 // 100% 成本构成堆栈条（优先绑定真实测算，兜底按合作模式展示典型比例）
 const costBreakdown = computed(() => {
   const fin = props.decisionImpact?.finance
@@ -203,27 +197,13 @@ const costBreakdown = computed(() => {
   }
 })
 
-// 实时 SVG 空间雷达图参数
-const spatialRadar = computed(() => {
-  const bufR = Math.round(20 + ((bufferDraftM.value - 250) / 2250) * 32)
-  const clearR = Math.round(9 + ((clearanceDraftM.value - 150) / 350) * 15)
-  const priceCap = props.maxLandPricePerM2
-  const parcels = PARCEL_SAMPLES.map(p => ({
-    ...p,
-    passed: priceCap == null || p.price <= priceCap,
-  }))
-  const passedCount = parcels.filter(p => p.passed).length
-  return {
-    bufR,
-    clearR,
-    parcels,
-    passedCount,
-    radiusText: formatRadiusLabel(bufferDraftM.value),
-    warnText: clearanceDraftM.value >= 350 ? '避让圈偏大' : '避让正常',
-  }
-})
+// 默认空间红线说明（简洁单行 + 悬停显示完整统计）
+const exclusionSummary = computed(() => (
+  activeStationConfig.value.tier === 'micro'
+    ? '建筑 · 水体 · 加油站 50m（社区边缘可补盲）'
+    : '建筑 · 水体 · 加油站 50m · 居住区内部'
+))
 
-// 4 剔除图例提示文案
 const exclusionTooltip = computed(() => {
   const s = props.candidate?.remoteSensingStats
   if (s) {
@@ -267,20 +247,18 @@ function applyConstraintPreset(presetKey) {
   }
 }
 
-function buildConstraintMeter(cap, est, maxScale, unit) {
+function buildConstraintMeter(cap, est) {
   if (cap == null) {
-    const pct = Math.min(100, Math.round((est / maxScale) * 100))
-    return { pct, color: '#0284c7', tone: '', statusText: '不限 · 余量充裕' }
+    return { tone: '', statusText: '未限制' }
   }
   const ratio = est / Math.max(1, cap)
-  const pct = Math.min(100, Math.round(ratio * 100))
   if (ratio > 1) {
-    return { pct: 100, color: '#dc2626', tone: 'is-danger', statusText: `超出上限 (${Math.round((ratio - 1) * 100)}%)` }
+    return { tone: 'is-danger', statusText: `超出 ${Math.round((ratio - 1) * 100)}%` }
   }
   if (ratio >= 0.85) {
-    return { pct, color: '#d97706', tone: 'is-warn', statusText: `余量紧张 (${Math.round((1 - ratio) * 100)}%)` }
+    return { tone: 'is-warn', statusText: `余量紧张 ${Math.round((1 - ratio) * 100)}%` }
   }
-  return { pct, color: '#16a34a', tone: 'is-ok', statusText: `余量 ${Math.round((1 - ratio) * 100)}%` }
+  return { tone: 'is-ok', statusText: `余量 ${Math.round((1 - ratio) * 100)}%` }
 }
 
 const constraintRows = computed(() => {
@@ -299,7 +277,7 @@ const constraintRows = computed(() => {
       cap: props.maxBudgetWan,
       draft: budgetDraft.value,
       estLabel: `当前估投 ${Math.round(estBudget)} 万`,
-      meter: buildConstraintMeter(props.maxBudgetWan, estBudget, 600, '万'),
+      meter: buildConstraintMeter(props.maxBudgetWan, estBudget),
       onInput: val => { budgetDraft.value = Number(val) },
       onCommit: val => {
         const next = clampInt(val, 10, 5000)
@@ -324,7 +302,7 @@ const constraintRows = computed(() => {
       cap: props.maxTransformerKva,
       draft: kvaDraft.value,
       estLabel: `拟配容量 ${Math.round(estKva)} kVA`,
-      meter: buildConstraintMeter(props.maxTransformerKva, estKva, 3200, 'kVA'),
+      meter: buildConstraintMeter(props.maxTransformerKva, estKva),
       onInput: val => { kvaDraft.value = Number(val) },
       onCommit: val => {
         const next = clampInt(val, 100, 20000)
@@ -349,7 +327,7 @@ const constraintRows = computed(() => {
       cap: props.maxQueueMinutes,
       draft: queueDraft.value,
       estLabel: `预计等待 ${estQueue.toFixed(1)} 分`,
-      meter: buildConstraintMeter(props.maxQueueMinutes, estQueue, 20, '分'),
+      meter: buildConstraintMeter(props.maxQueueMinutes, estQueue),
       onInput: val => { queueDraft.value = Number(val) },
       onCommit: val => {
         const n = Number(val)
@@ -386,41 +364,69 @@ const solverSummary = computed(() => {
     }
   }
   return {
-    tone: 'is-optimal',
-    text: rejected > 0 ? `当前约束已拦截 ${rejected} 处超限候选点` : '调整约束后自动重算全局最优对比',
-    badge: '实时约束',
+    tone: 'is-neutral',
+    text: rejected > 0 ? `当前约束已拦截 ${rejected} 处超限点` : '调整约束后自动重算全局最优对比',
+    badge: '实时求解',
   }
 })
 </script>
 
 <template>
-  <div class="params-stack" :class="{ 'is-compact': props.compact }">
-    <!-- 1. 拟建充电站 3D 模型与功率配置 -->
-    <section class="pg-card" aria-label="充电站建设参数设置">
-      <button type="button" class="pg-head-btn" @click="toggleSection('station')">
-        <span class="pg-head-left">
-          <span class="pg-ico is-blue" aria-hidden="true">
-            <svg viewBox="0 0 16 16" width="12" height="12" fill="none">
-              <path d="M9 1.8 4.2 8.6h3.8L7 14.2l4.8-6.8H8L9 1.8Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
-            </svg>
-          </span>
-          <strong class="pg-title">{{ props.show3dHeading ? '拟建充电站 3D 模型' : '充电站参数设置' }}</strong>
-        </span>
-        <span class="pg-head-right">
-          <span class="pg-badge-val">{{ activeStationConfig.gunCount }}枪 · {{ activeStationConfig.totalPowerKw }}kW</span>
-          <svg class="pg-chevron" :class="{ 'is-folded': collapsed.station }" viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
-            <path d="m3.5 5.2 3.5 3.6 3.5-3.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
-        </span>
+  <div class="sp-root" :class="{ 'is-compact': props.compact }">
+    <!-- 顶部集成切换：把四张零散面板合并为「建站方案」与「筛选与约束」两页签 -->
+    <div class="sp-tabs" role="tablist" aria-label="选址参数分组">
+      <button
+        type="button"
+        role="tab"
+        class="sp-tab"
+        :class="{ 'is-active': activeGroup === 'station' }"
+        :aria-selected="activeGroup === 'station'"
+        @click="activeGroup = 'station'"
+      >
+        <span>{{ props.show3dHeading ? '3D 建站方案' : '建站方案' }}</span>
+        <span class="sp-tab-meta">{{ activeStationConfig.gunCount }}枪</span>
       </button>
+      <button
+        type="button"
+        role="tab"
+        class="sp-tab"
+        :class="{ 'is-active': activeGroup === 'filters' }"
+        :aria-selected="activeGroup === 'filters'"
+        @click="activeGroup = 'filters'"
+      >
+        <span>筛选与约束</span>
+        <span v-if="activeFilterCount > 0" class="sp-tab-dot">{{ activeFilterCount }}</span>
+        <span v-else class="sp-tab-meta">{{ formatRadiusLabel(bufferDraftM) }}</span>
+      </button>
+    </div>
 
-      <div v-show="!collapsed.station" class="pg-body">
-        <div class="tier-cards" role="group" aria-label="站型规模">
+    <!-- 视图 1：建站方案（整合 站型/枪数/功率/朝向 + 用地合作模式 + 实时投资与回本） -->
+    <div v-if="activeGroup === 'station'" class="sp-pane" role="tabpanel" aria-label="建站与投资方案">
+      <!-- 顶部单行核心汇总（零卡片嵌套，直接反映下方所有参数调整结果） -->
+      <div class="sp-kpi-strip" aria-label="建站配置关键指标">
+        <div class="sp-kpi">
+          <span>装机 / 配变</span>
+          <strong>{{ activeStationConfig.totalPowerKw }}kW · {{ activeStationConfig.transformerKva }}kVA</strong>
+        </div>
+        <div class="sp-kpi is-right">
+          <span>估投 / 回本</span>
+          <strong>{{ costBreakdown.totalCapexLabel }} · {{ costBreakdown.paybackLabel }}</strong>
+        </div>
+      </div>
+
+      <!-- 1.1 站型与功率 -->
+      <section class="sp-group" aria-label="站型与功率配置">
+        <div class="sp-group-head">
+          <h4 class="sp-group-title">站型与功率</h4>
+          <span class="sp-group-hint">净用地 ≥{{ activeStationConfig.requiredAreaM2 }} ㎡</span>
+        </div>
+
+        <div class="sp-seg-3" role="group" aria-label="站型规模">
           <button
             v-for="t in STATION_TIER_OPTIONS"
             :key="t.key"
             type="button"
-            class="tier-card"
+            class="sp-option"
             :class="{ 'is-active': activeStationConfig.tier === t.key }"
             @click="emit('select-station-tier', t.key)"
           >
@@ -429,18 +435,18 @@ const solverSummary = computed(() => {
           </button>
         </div>
 
-        <div class="spec-bar">
-          <div class="gun-stepper" title="调整直流充电枪数量（2–32 枪）">
-            <button type="button" class="step-btn" :disabled="activeStationConfig.gunCount <= 2" @click="stepGunCount(-2)">−</button>
+        <div class="sp-spec-row">
+          <div class="sp-stepper" title="调整直流充电枪数量（2–32 枪）">
+            <button type="button" class="sp-step-btn" :disabled="activeStationConfig.gunCount <= 2" @click="stepGunCount(-2)">−</button>
             <span>{{ activeStationConfig.gunCount }} 枪</span>
-            <button type="button" class="step-btn" :disabled="activeStationConfig.gunCount >= 32" @click="stepGunCount(2)">+</button>
+            <button type="button" class="sp-step-btn" :disabled="activeStationConfig.gunCount >= 32" @click="stepGunCount(2)">+</button>
           </div>
-          <div class="kw-pills" role="group" aria-label="单枪功率">
+          <div class="sp-kw-seg" role="group" aria-label="单枪功率">
             <button
               v-for="kw in STATION_POWER_OPTIONS"
               :key="kw"
               type="button"
-              class="kw-pill"
+              class="sp-kw-btn"
               :class="{ 'is-active': activeStationConfig.gunPowerKw === kw }"
               @click="selectGunPower(kw)"
             >
@@ -449,177 +455,82 @@ const solverSummary = computed(() => {
           </div>
         </div>
 
-        <div v-if="props.show3dHeading" class="heading-control">
-          <div class="slider-head">
-            <label for="station-heading-slider" class="sl-name">站棚朝向</label>
-            <span class="val-chip">{{ props.stationHeadingDeg }}°</span>
+        <div v-if="props.show3dHeading" class="sp-field sp-heading-row">
+          <div class="sp-field-head">
+            <label for="station-heading-slider" class="sp-label">站棚朝向</label>
+            <span class="sp-val-text">{{ props.stationHeadingDeg }}°</span>
           </div>
           <input
             id="station-heading-slider"
-            class="pro-range"
+            class="sp-range"
             type="range"
             min="-90"
             max="90"
             step="5"
             :value="props.stationHeadingDeg"
-            :style="rangePctStyle(props.stationHeadingDeg, -90, 90, '#2563eb')"
+            :style="rangePctStyle(props.stationHeadingDeg, -90, 90)"
             aria-label="旋转拟建充电站雨棚朝向"
             @input="emit('update:station-heading-deg', Number($event.target.value))"
           />
-          <p v-if="props.localImpact?.summary" class="relief-hint">
-            主减压：<strong>{{ props.localImpact.summary.primaryDirectionText }}</strong>
+          <p v-if="props.localImpact?.summary" class="sp-sub-note">
+            主减压方向：<strong>{{ props.localImpact.summary.primaryDirectionText }}</strong>
             · 所在格减压 <strong>-{{ props.localImpact.summary.anchorReliefPct.toFixed(0) }}%</strong>
           </p>
         </div>
+      </section>
 
-        <p class="spec-meta">
-          配变 <strong>{{ activeStationConfig.transformerKva }} kVA</strong>
-          · 净用地 <strong>≥{{ activeStationConfig.requiredAreaM2 }} ㎡</strong>
-          · 估投 <strong>{{ costBreakdown.totalCapexLabel }}</strong>
-        </p>
-      </div>
-    </section>
+      <!-- 1.2 用地合作模式与成本结构（同色系中性灰蓝阶，无多色冲撞） -->
+      <section class="sp-group" aria-label="用地合作模式">
+        <div class="sp-group-head">
+          <h4 class="sp-group-title">用地合作模式</h4>
+          <span class="sp-group-hint">预计回本 {{ costBreakdown.paybackLabel }}</span>
+        </div>
 
-    <!-- 2. 用地合作模式（图形化卡片 + 成本比例堆栈条） -->
-    <section class="pg-card" aria-label="用地合作模式">
-      <button type="button" class="pg-head-btn" @click="toggleSection('coop')">
-        <span class="pg-head-left">
-          <span class="pg-ico is-amber" aria-hidden="true">
-            <svg viewBox="0 0 16 16" width="12" height="12" fill="none">
-              <path d="M8 2v12M11 4.2H6.5a2 2 0 0 0 0 4h3a2 2 0 0 1 0 4H5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
-            </svg>
-          </span>
-          <strong class="pg-title">用地合作模式</strong>
-        </span>
-        <span class="pg-head-right">
-          <span class="pg-payback-chip">回本 {{ costBreakdown.paybackLabel }}</span>
-          <svg class="pg-chevron" :class="{ 'is-folded': collapsed.coop }" viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
-            <path d="m3.5 5.2 3.5 3.6 3.5-3.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
-        </span>
-      </button>
-
-      <div v-show="!collapsed.coop" class="pg-body">
-        <div class="coop-cards" role="radiogroup" aria-label="用地合作模式选择">
+        <div class="sp-seg-3" role="radiogroup" aria-label="用地合作模式选择">
           <button
             v-for="mode in LAND_ACQUISITION_MODES"
             :key="mode.key"
             type="button"
-            class="coop-card"
+            class="sp-option"
             :class="{ 'is-active': props.landMode === mode.key }"
             role="radio"
             :aria-checked="props.landMode === mode.key"
             @click="emit('change-land-mode', mode.key)"
           >
-            <div class="coop-top">
-              <strong>{{ mode.label }}</strong>
-              <svg v-if="mode.key === 'coop'" viewBox="0 0 14 14" width="11" height="11" fill="none" aria-hidden="true">
-                <circle cx="4.5" cy="4.5" r="1.4" stroke="currentColor" stroke-width="1.2" />
-                <circle cx="9.5" cy="9.5" r="1.4" stroke="currentColor" stroke-width="1.2" />
-                <path d="M10.2 3.8 3.8 10.2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
-              </svg>
-              <svg v-else-if="mode.key === 'lease'" viewBox="0 0 14 14" width="11" height="11" fill="none" aria-hidden="true">
-                <rect x="2" y="3" width="10" height="9" rx="1.5" stroke="currentColor" stroke-width="1.2" />
-                <path d="M4.5 1.8v2.2M9.5 1.8v2.2M2 6h10" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
-              </svg>
-              <svg v-else viewBox="0 0 14 14" width="11" height="11" fill="none" aria-hidden="true">
-                <path d="M2 12h10M3.2 12V5.5L7 2.8l3.8 2.7V12" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
-              </svg>
-            </div>
+            <strong>{{ mode.label }}</strong>
             <span>{{ COOP_SUB_LABELS[mode.key] }}</span>
           </button>
         </div>
 
-        <div class="cost-split-box">
-          <div class="stacked-bar" aria-label="成本结构比例">
+        <div class="sp-cost-wrap">
+          <div class="sp-cost-bar" aria-label="成本结构比例">
             <span class="seg-equip" :style="{ width: `${costBreakdown.equip}%` }"></span>
             <span class="seg-land" :style="{ width: `${costBreakdown.land}%` }"></span>
             <span class="seg-opex" :style="{ width: `${costBreakdown.opex}%` }"></span>
           </div>
-          <div class="stacked-legend">
-            <span><i class="lg-dot is-equip"></i>设备 {{ costBreakdown.equip }}%</span>
-            <span><i class="lg-dot is-land"></i>用地 {{ costBreakdown.land }}%</span>
-            <span><i class="lg-dot is-opex"></i>配套/分成 {{ costBreakdown.opex }}%</span>
+          <div class="sp-cost-legend">
+            <span><i class="sp-dot is-equip"></i>设备 {{ costBreakdown.equip }}%</span>
+            <span><i class="sp-dot is-land"></i>用地 {{ costBreakdown.land }}%</span>
+            <span><i class="sp-dot is-opex"></i>配套/分成 {{ costBreakdown.opex }}%</span>
           </div>
         </div>
-      </div>
-    </section>
+      </section>
+    </div>
 
-    <!-- 3. 空间筛选条件（实时 SVG 空间图解 + 3 紧凑滑块 + 4 剔除图例） -->
-    <section class="pg-card" aria-label="空间筛选条件设置">
-      <button type="button" class="pg-head-btn" @click="toggleSection('spatial')">
-        <span class="pg-head-left">
-          <span class="pg-ico is-cyan" aria-hidden="true">
-            <svg viewBox="0 0 16 16" width="12" height="12" fill="none">
-              <circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.35" />
-              <circle cx="8" cy="8" r="2" fill="currentColor" />
-            </svg>
-          </span>
-          <strong class="pg-title">空间筛选条件</strong>
-        </span>
-        <span class="pg-head-right">
-          <span class="pg-badge-val">{{ spatialRadar.radiusText }} · 避{{ clearanceDraftM }}m</span>
-          <svg class="pg-chevron" :class="{ 'is-folded': collapsed.spatial }" viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
-            <path d="m3.5 5.2 3.5 3.6 3.5-3.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
-        </span>
-      </button>
-
-      <div v-show="!collapsed.spatial" class="pg-body">
-        <div class="spatial-radar-box">
-          <svg class="spatial-svg" viewBox="0 0 320 108" role="img" aria-label="缓冲区与既有站避让图解">
-            <defs>
-              <pattern id="sp-mini-grid" width="20" height="20" patternUnits="userSpaceOnUse">
-                <path d="M 20 0 L 0 0 0 20" fill="none" stroke="#dbeafe" stroke-width="0.7" />
-              </pattern>
-              <radialGradient id="sp-buf-grad" cx="50%" cy="50%" r="50%">
-                <stop offset="0%" stop-color="#0284c7" stop-opacity="0.24" />
-                <stop offset="100%" stop-color="#0284c7" stop-opacity="0.05" />
-              </radialGradient>
-            </defs>
-            <rect width="320" height="108" fill="url(#sp-mini-grid)" />
-            <rect
-              v-for="(p, idx) in spatialRadar.parcels"
-              :key="idx"
-              :x="p.x"
-              :y="p.y"
-              :width="p.w"
-              :height="p.h"
-              rx="4"
-              :fill="p.fill"
-              :stroke="p.stroke"
-              stroke-width="1"
-              :opacity="p.passed ? 1 : 0.25"
-            />
-            <circle
-              cx="160"
-              cy="54"
-              :r="spatialRadar.bufR"
-              fill="url(#sp-buf-grad)"
-              stroke="#0284c7"
-              stroke-width="1.5"
-              stroke-dasharray="4 3"
-            />
-            <line x1="160" y1="54" :x2="160 + spatialRadar.bufR" y2="54" stroke="#0369a1" stroke-width="1.1" />
-            <text :x="160 + spatialRadar.bufR / 2" y="49" font-size="9" font-weight="700" fill="#0369a1" text-anchor="middle">
-              {{ spatialRadar.radiusText }}
-            </text>
-            <g transform="translate(216, 42)">
-              <circle :r="spatialRadar.clearR" fill="rgba(220, 38, 38, 0.14)" stroke="#dc2626" stroke-width="1.2" stroke-dasharray="3 2" />
-              <circle r="3.8" fill="#dc2626" stroke="#ffffff" stroke-width="1.3" />
-              <text x="6" y="-6" font-size="8.5" font-weight="700" fill="#b91c1c">既有站</text>
-            </g>
-            <circle cx="160" cy="54" r="5" fill="#0f172a" stroke="#ffffff" stroke-width="1.8" />
-          </svg>
-          <span class="radar-pill">地块 {{ spatialRadar.passedCount }}/4 · {{ spatialRadar.warnText }}</span>
-          <button type="button" class="radar-reset-btn" @click.stop="emit('reset-spatial-filters')">恢复默认</button>
+    <!-- 视图 2：筛选与约束（整合 空间筛选条件 + 求解硬约束 + 遥感底图） -->
+    <div v-else class="sp-pane" role="tabpanel" aria-label="空间筛选与求解硬约束">
+      <!-- 2.1 空间筛选条件 -->
+      <section class="sp-group is-first" aria-label="空间筛选条件设置">
+        <div class="sp-group-head">
+          <h4 class="sp-group-title">空间筛选</h4>
+          <button type="button" class="sp-text-btn" @click="emit('reset-spatial-filters')">恢复默认</button>
         </div>
 
-        <!-- 缓冲区半径滑块 -->
-        <div class="slider-block">
-          <div class="slider-head">
-            <label for="sp-buffer-range" class="sl-name">缓冲区半径</label>
-            <span class="val-chip is-input">
+        <!-- 缓冲区半径 -->
+        <div class="sp-field">
+          <div class="sp-field-head">
+            <label for="sp-buffer-range" class="sp-label">缓冲区半径</label>
+            <span class="sp-num-box">
               <input
                 type="number"
                 min="250"
@@ -636,7 +547,7 @@ const solverSummary = computed(() => {
           </div>
           <input
             id="sp-buffer-range"
-            class="pro-range"
+            class="sp-range"
             type="range"
             min="250"
             max="2500"
@@ -646,56 +557,28 @@ const solverSummary = computed(() => {
             @input="bufferDraftM = Number($event.target.value)"
             @change="commitBufferRadius($event.target.value)"
           />
-          <div class="tick-row">
-            <button v-for="r in SITE_SEARCH_RADIUS_OPTIONS" :key="r" type="button" class="tick-btn" @click="commitBufferRadius(r)">
+          <div class="sp-ticks">
+            <button
+              v-for="r in SITE_SEARCH_RADIUS_OPTIONS"
+              :key="r"
+              type="button"
+              class="sp-tick"
+              :class="{ 'is-hit': bufferDraftM === r }"
+              @click="commitBufferRadius(r)"
+            >
               {{ formatRadiusLabel(r) }}
             </button>
           </div>
         </div>
 
-        <!-- 参考地价上限滑块 -->
-        <div class="slider-block">
-          <div class="slider-head">
-            <label for="sp-price-range" class="sl-name">参考地价上限</label>
-            <span class="sl-right">
-              <button
-                type="button"
-                class="unlimit-btn"
-                :class="{ 'is-active': props.maxLandPricePerM2 == null }"
-                @click="toggleLandPriceUnlimited"
-              >
-                不限
-              </button>
-              <span class="val-chip" :class="{ 'is-muted': props.maxLandPricePerM2 == null }">
-                {{ props.maxLandPricePerM2 != null ? `≤¥${props.maxLandPricePerM2}/㎡` : '不限' }}
-              </span>
-            </span>
-          </div>
-          <input
-            id="sp-price-range"
-            class="pro-range is-price-heat"
-            :class="{ 'is-disabled': props.maxLandPricePerM2 == null }"
-            type="range"
-            min="1500"
-            max="3200"
-            step="100"
-            :value="priceDraft"
-            :style="rangePctStyle(priceDraft, 1500, 3200)"
-            @input="priceDraft = Number($event.target.value)"
-            @change="commitLandPrice($event.target.value)"
-          />
-          <div class="tick-row">
-            <button v-for="p in SPATIAL_PRICE_TICKS" :key="p" type="button" class="tick-btn" @click="commitLandPrice(p)">
-              ≤{{ p }}
-            </button>
-          </div>
-        </div>
-
-        <!-- 既有站避让半径滑块 -->
-        <div class="slider-block is-last">
-          <div class="slider-head">
-            <label for="sp-clearance-range" class="sl-name">既有站避让半径</label>
-            <span class="val-chip is-input">
+        <!-- 既有站避让半径 -->
+        <div class="sp-field">
+          <div class="sp-field-head">
+            <label for="sp-clearance-range" class="sp-label">
+              既有站避让
+              <em v-if="clearanceDraftM >= 350" class="sp-inline-warn">偏大</em>
+            </label>
+            <span class="sp-num-box">
               <input
                 type="number"
                 min="150"
@@ -712,593 +595,557 @@ const solverSummary = computed(() => {
           </div>
           <input
             id="sp-clearance-range"
-            class="pro-range"
+            class="sp-range"
             type="range"
             min="150"
             max="500"
             step="10"
             :value="clearanceDraftM"
-            :style="rangePctStyle(clearanceDraftM, 150, 500, '#dc2626')"
+            :style="rangePctStyle(clearanceDraftM, 150, 500)"
             @input="clearanceDraftM = Number($event.target.value)"
             @change="commitClearance($event.target.value)"
           />
-          <div class="tick-row">
-            <button v-for="c in SITE_STATION_CLEARANCE_OPTIONS" :key="c" type="button" class="tick-btn" @click="commitClearance(c)">
+          <div class="sp-ticks">
+            <button
+              v-for="c in SITE_STATION_CLEARANCE_OPTIONS"
+              :key="c"
+              type="button"
+              class="sp-tick"
+              :class="{ 'is-hit': clearanceDraftM === c }"
+              @click="commitClearance(c)"
+            >
               {{ c }}m
             </button>
           </div>
         </div>
 
-        <!-- 4 图形化剔除图例芯片 -->
-        <div class="excl-strip" :title="exclusionTooltip">
-          <span class="excl-chip">
-            <svg viewBox="0 0 14 14" width="11" height="11" fill="none" aria-hidden="true"><rect x="2.5" y="2" width="9" height="10" rx="1" stroke="currentColor" stroke-width="1.2" /><path d="M5 4.8h1M8 4.8h1M5 7.4h1M8 7.4h1" stroke="currentColor" stroke-width="1.2" /></svg>
-            剔建筑
-          </span>
-          <span class="excl-chip">
-            <svg viewBox="0 0 14 14" width="11" height="11" fill="none" aria-hidden="true"><path d="M1.5 7.5c1.3-1.2 2.5-1.2 3.7 0s2.4 1.2 3.6 0 2.4-1.2 3.7 0" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" /></svg>
-            剔水体
-          </span>
-          <span class="excl-chip">
-            <svg viewBox="0 0 14 14" width="11" height="11" fill="none" aria-hidden="true"><path d="M2.5 12V3.5a1.5 1.5 0 0 1 1.5-1.5h4a1.5 1.5 0 0 1 1.5 1.5V12" stroke="currentColor" stroke-width="1.2" /><path d="M9.5 6h1.5a1 1 0 0 1 1 1v3.5" stroke="currentColor" stroke-width="1.2" /></svg>
-            避加油站
-          </span>
-          <span class="excl-chip">
-            <svg viewBox="0 0 14 14" width="11" height="11" fill="none" aria-hidden="true"><path d="M2 6.5 7 2.5l5 4V12H2V6.5Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" /></svg>
-            {{ activeStationConfig.tier === 'micro' ? '社区边缘' : '避居住内' }}
-          </span>
-        </div>
-      </div>
-    </section>
-
-    <!-- 4. 求解硬约束 · 精确对照（情景预设 + 实时余量仪表） -->
-    <section class="pg-card" aria-label="选址求解硬约束设置">
-      <button type="button" class="pg-head-btn" @click="toggleSection('constraints')">
-        <span class="pg-head-left">
-          <span class="pg-ico is-emerald" aria-hidden="true">
-            <svg viewBox="0 0 16 16" width="12" height="12" fill="none">
-              <path d="M8 1.8 13 3.8v4.1c0 3.2-2.1 5.4-5 6.3-2.9-.9-5-3.1-5-6.3V3.8l5-2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
-            </svg>
-          </span>
-          <strong class="pg-title">求解硬约束 · 负荷余量</strong>
-        </span>
-        <span class="pg-head-right">
-          <span class="pg-badge-val">{{ solverSummary.badge }}</span>
-          <svg class="pg-chevron" :class="{ 'is-folded': collapsed.constraints }" viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
-            <path d="m3.5 5.2 3.5 3.6 3.5-3.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
-        </span>
-      </button>
-
-      <div v-show="!collapsed.constraints" class="pg-body">
-        <div class="preset-bar" role="group" aria-label="约束情景预设">
-          <button type="button" class="preset-btn" :class="{ 'is-active': activeConstraintPreset === 'free' }" @click="applyConstraintPreset('free')">全部不限</button>
-          <button type="button" class="preset-btn" :class="{ 'is-active': activeConstraintPreset === 'balanced' }" @click="applyConstraintPreset('balanced')">常规控制</button>
-          <button type="button" class="preset-btn" :class="{ 'is-active': activeConstraintPreset === 'strict' }" @click="applyConstraintPreset('strict')">严格控本</button>
+        <!-- 参考地价上限（单一限值/不限切换，消除重复「不限」双胶囊） -->
+        <div class="sp-field">
+          <div class="sp-field-head">
+            <label for="sp-price-range" class="sp-label">参考地价上限</label>
+            <button
+              type="button"
+              class="sp-cap-pill"
+              :class="{ 'is-limited': props.maxLandPricePerM2 != null }"
+              :title="props.maxLandPricePerM2 == null ? '点击启用地价上限' : '点击恢复不限'"
+              @click="toggleLandPriceUnlimited"
+            >
+              <span>{{ props.maxLandPricePerM2 != null ? `≤¥${props.maxLandPricePerM2}/㎡` : '不限' }}</span>
+              <span v-if="props.maxLandPricePerM2 != null" class="sp-cap-clear" aria-hidden="true">×</span>
+            </button>
+          </div>
+          <input
+            id="sp-price-range"
+            class="sp-range"
+            :class="{ 'is-muted': props.maxLandPricePerM2 == null }"
+            type="range"
+            min="1500"
+            max="3200"
+            step="100"
+            :value="priceDraft"
+            :style="rangePctStyle(priceDraft, 1500, 3200)"
+            @input="priceDraft = Number($event.target.value)"
+            @change="commitLandPrice($event.target.value)"
+          />
+          <div class="sp-ticks">
+            <button
+              v-for="p in SPATIAL_PRICE_TICKS"
+              :key="p"
+              type="button"
+              class="sp-tick"
+              :class="{ 'is-hit': props.maxLandPricePerM2 === p }"
+              @click="commitLandPrice(p)"
+            >
+              ≤{{ p }}
+            </button>
+          </div>
         </div>
 
-        <div v-for="row in constraintRows" :key="row.key" class="slider-block">
-          <div class="slider-head">
-            <label :for="`sp-c-${row.key}`" class="sl-name">{{ row.label }}</label>
-            <span class="sl-right">
-              <button
-                type="button"
-                class="unlimit-btn"
-                :class="{ 'is-active': row.cap == null }"
-                @click="row.onToggleUnlimited"
-              >
-                不限
-              </button>
-              <span class="val-chip" :class="{ 'is-muted': row.cap == null, 'is-warn': row.meter.tone === 'is-warn' || row.meter.tone === 'is-danger' }">
-                {{ row.cap != null ? `≤${row.cap}${row.unit}` : '不限' }}
-              </span>
-            </span>
+        <!-- 默认空间剔除红线（静态规则说明，不再做成易误点的红色按钮组） -->
+        <p class="sp-redline-note" :title="exclusionTooltip">
+          <span>默认红线</span>
+          {{ exclusionSummary }}
+        </p>
+      </section>
+
+      <!-- 2.2 求解硬约束（同行内联预设 + 单主色滑块 + 合并余量读数） -->
+      <section class="sp-group" aria-label="选址求解硬约束设置">
+        <div class="sp-group-head">
+          <h4 class="sp-group-title">求解硬约束</h4>
+          <div class="sp-preset-seg" role="group" aria-label="约束情景预设">
+            <button type="button" class="sp-preset-btn" :class="{ 'is-active': activeConstraintPreset === 'free' }" @click="applyConstraintPreset('free')">不限</button>
+            <button type="button" class="sp-preset-btn" :class="{ 'is-active': activeConstraintPreset === 'balanced' }" @click="applyConstraintPreset('balanced')">常规</button>
+            <button type="button" class="sp-preset-btn" :class="{ 'is-active': activeConstraintPreset === 'strict' }" @click="applyConstraintPreset('strict')">严格</button>
+          </div>
+        </div>
+
+        <div v-for="row in constraintRows" :key="row.key" class="sp-field">
+          <div class="sp-field-head">
+            <label :for="`sp-c-${row.key}`" class="sp-label">{{ row.label }}</label>
+            <button
+              type="button"
+              class="sp-cap-pill"
+              :class="{ 'is-limited': row.cap != null, [row.meter.tone]: Boolean(row.meter.tone) }"
+              :title="row.cap == null ? '点击启用该项上限' : '点击取消该项上限'"
+              @click="row.onToggleUnlimited"
+            >
+              <span>{{ row.cap != null ? `≤${row.cap}${row.unit}` : '不限' }}</span>
+              <span v-if="row.cap != null" class="sp-cap-clear" aria-hidden="true">×</span>
+            </button>
           </div>
           <input
             :id="`sp-c-${row.key}`"
-            class="pro-range"
-            :class="{ 'is-disabled': row.cap == null }"
+            class="sp-range"
+            :class="{ 'is-muted': row.cap == null, [row.meter.tone]: Boolean(row.meter.tone) }"
             type="range"
             :min="row.min"
             :max="row.max"
             :step="row.step"
             :value="row.draft"
-            :style="rangePctStyle(row.draft, row.min, row.max, row.meter.color)"
+            :style="rangePctStyle(row.draft, row.min, row.max)"
             @input="row.onInput($event.target.value)"
             @change="row.onCommit($event.target.value)"
           />
-          <div class="gauge-bar">
-            <span class="gauge-fill" :style="{ width: `${row.meter.pct}%`, background: row.meter.color }"></span>
-          </div>
-          <div class="gauge-meta">
+          <div class="sp-constraint-meta">
             <span>{{ row.estLabel }}</span>
             <span :class="row.meter.tone">{{ row.meter.statusText }}</span>
           </div>
         </div>
 
-        <div class="solver-pill" :class="solverSummary.tone">
-          <span class="solver-left">
-            <svg viewBox="0 0 14 14" width="12" height="12" fill="none" aria-hidden="true">
-              <path d="M11.5 3.8 5.6 9.8 2.6 6.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-            {{ solverSummary.text }}
-          </span>
-          <span class="solver-tag">{{ solverSummary.badge }}</span>
+        <div class="sp-solver-bar" :class="solverSummary.tone">
+          <span class="sp-solver-text">{{ solverSummary.text }}</span>
+          <span class="sp-solver-badge">{{ solverSummary.badge }}</span>
         </div>
-      </div>
-    </section>
+      </section>
 
-    <!-- 5. 遥感对照底图（仅 2D 自定义缓冲区抽屉场景按需显示） -->
-    <section v-if="props.showContourView && props.contourViewModes.length" class="pg-card">
-      <div class="pg-head-static">
-        <strong class="pg-title">遥感对照底图</strong>
-        <span class="pg-badge-val">{{ ((props.candidate?.buildableAreaKm2 || 0) * 100).toFixed(1) }} 万㎡</span>
-      </div>
-      <div class="contour-switch" role="tablist" aria-label="缓冲区底图形态">
-        <button
-          v-for="m in props.contourViewModes"
-          :key="m.key"
-          type="button"
-          role="tab"
-          class="contour-btn"
-          :class="{ 'is-active': props.contourViewMode === m.key }"
-          :aria-selected="props.contourViewMode === m.key"
-          @click="emit('change-contour-view-mode', m.key)"
-        >
-          {{ m.label }}
-        </button>
-      </div>
-    </section>
+      <!-- 2.3 遥感对照底图（仅 2D 自定义缓冲区抽屉场景按需显示） -->
+      <section v-if="props.showContourView && props.contourViewModes.length" class="sp-group" aria-label="遥感对照底图">
+        <div class="sp-group-head">
+          <h4 class="sp-group-title">遥感对照底图</h4>
+          <span class="sp-group-hint">可建 {{ ((props.candidate?.buildableAreaKm2 || 0) * 100).toFixed(1) }} 万㎡</span>
+        </div>
+        <div class="sp-contour-seg" role="tablist" aria-label="缓冲区底图形态">
+          <button
+            v-for="m in props.contourViewModes"
+            :key="m.key"
+            type="button"
+            role="tab"
+            class="sp-contour-btn"
+            :class="{ 'is-active': props.contourViewMode === m.key }"
+            :aria-selected="props.contourViewMode === m.key"
+            @click="emit('change-contour-view-mode', m.key)"
+          >
+            {{ m.label }}
+          </button>
+        </div>
+      </section>
+    </div>
   </div>
 </template>
 
 <style scoped>
-.params-stack {
+.sp-root {
+  --sp-accent: var(--accent, #2563eb);
+  --sp-accent-soft: rgba(37, 99, 235, 0.09);
+  --sp-ink: #0f172a;
+  --sp-sub: #475569;
+  --sp-muted: #64748b;
+  --sp-line: rgba(15, 23, 42, 0.08);
+  --sp-surface: rgba(241, 245, 249, 0.65);
+  --sp-track: #e2e8f0;
+  --sp-card-bg: #ffffff;
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 10px;
 }
 
-.pg-card {
-  border-radius: 12px;
-  border: 1px solid rgba(15, 23, 42, 0.085);
-  background: rgba(255, 255, 255, 0.9);
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
-  overflow: hidden;
+/* 顶部集成双页签（玻璃分段风格） */
+.sp-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--sp-surface);
+  border: 1px solid var(--sp-line);
 }
 
-.params-stack.is-compact .pg-card {
-  border-radius: 11px;
-  background: rgba(255, 255, 255, 0.94);
-}
-
-.pg-head-btn {
-  width: 100%;
+.sp-tab {
+  height: 30px;
   border: none;
+  border-radius: 7px;
   background: transparent;
-  padding: 9px 11px;
+  color: var(--sp-sub);
+  font-size: 11.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: pointer;
+  transition: background-color 150ms var(--ease-out), color 150ms var(--ease-out), box-shadow 150ms var(--ease-out);
+}
+
+.sp-tab:hover {
+  color: var(--sp-ink);
+}
+
+.sp-tab.is-active {
+  background: var(--sp-card-bg);
+  color: var(--sp-ink);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+
+.sp-tab-meta {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--sp-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.sp-tab.is-active .sp-tab-meta {
+  color: var(--sp-accent);
+}
+
+.sp-tab-dot {
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--sp-accent);
+  color: #ffffff;
+  font-size: 9.5px;
+  font-weight: 700;
+  display: inline-grid;
+  place-items: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.sp-pane {
+  display: flex;
+  flex-direction: column;
+}
+
+/* 顶部简洁核心指标条 */
+.sp-kpi-strip {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  cursor: pointer;
-  text-align: left;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border-radius: 9px;
+  background: var(--sp-surface);
+  border: 1px solid var(--sp-line);
 }
 
-.pg-head-btn:hover {
-  background: rgba(241, 245, 249, 0.72);
-}
-
-.pg-head-static {
-  padding: 9px 11px 6px;
+.sp-kpi {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.pg-head-left {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
+  flex-direction: column;
+  gap: 2px;
   min-width: 0;
 }
 
-.pg-ico {
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  display: grid;
-  place-items: center;
-  flex-shrink: 0;
+.sp-kpi.is-right {
+  text-align: right;
 }
-.pg-ico.is-blue { background: #dbeafe; color: #1d4ed8; }
-.pg-ico.is-amber { background: #fef3c7; color: #b45309; }
-.pg-ico.is-cyan { background: #cffafe; color: #0e7490; }
-.pg-ico.is-emerald { background: #dcfce7; color: #15803d; }
 
-.pg-title {
-  font-size: 12px;
+.sp-kpi span {
+  font-size: 10px;
+  color: var(--sp-muted);
+}
+
+.sp-kpi strong {
+  font-size: 11.5px;
   font-weight: 700;
-  color: #0f172a;
-}
-
-.pg-head-right {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  flex-shrink: 0;
-}
-
-.pg-badge-val {
-  font-size: 10.5px;
-  font-weight: 700;
-  color: #2563eb;
+  color: var(--sp-ink);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
-.pg-payback-chip {
-  font-size: 10.5px;
-  font-weight: 700;
-  color: #15803d;
-  background: #dcfce7;
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-variant-numeric: tabular-nums;
-}
-
-.pg-chevron {
-  color: #64748b;
-  transition: transform 160ms ease;
-}
-
-.pg-chevron.is-folded {
-  transform: rotate(-90deg);
-}
-
-.pg-body {
-  padding: 0 11px 10px;
+/* 扁平分组：仅用细分隔线分层，彻底去除卡片套卡片 */
+.sp-group {
   display: flex;
   flex-direction: column;
+  gap: 9px;
+  padding: 11px 0;
+  border-top: 1px solid var(--sp-line);
+}
+
+.sp-group:first-child,
+.sp-group.is-first {
+  border-top: none;
+  padding-top: 2px;
+}
+
+.sp-group:last-child {
+  padding-bottom: 2px;
+}
+
+.sp-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
 }
 
-.tier-cards {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 5px;
+.sp-group-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--sp-ink);
 }
 
-.tier-card {
-  border: 1px solid #e2e8f0;
-  background: #f8fafc;
+.sp-group-hint {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--sp-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.sp-text-btn {
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--sp-accent);
+  cursor: pointer;
+  transition: background-color 140ms var(--ease-out);
+}
+
+.sp-text-btn:hover {
+  background: var(--sp-accent-soft);
+}
+
+/* 三选一统一分段卡片（站型 / 用地合作共用一套克制视觉） */
+.sp-seg-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.sp-option {
+  border: 1px solid var(--sp-line);
+  background: var(--sp-surface);
   border-radius: 8px;
-  padding: 6px 5px;
+  padding: 7px 6px;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 1px;
+  gap: 2px;
   cursor: pointer;
-  transition: all 150ms ease;
+  transition: background-color 150ms var(--ease-out), border-color 150ms var(--ease-out), transform 140ms var(--ease-out);
 }
 
-.tier-card strong {
-  font-size: 11px;
-  color: #0f172a;
+.sp-option:hover {
+  border-color: rgba(37, 99, 235, 0.35);
 }
 
-.tier-card span {
+.sp-option:active {
+  transform: scale(0.98);
+}
+
+.sp-option strong {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--sp-ink);
+}
+
+.sp-option span {
   font-size: 9.5px;
-  color: #64748b;
+  color: var(--sp-muted);
+  line-height: 1.25;
+  text-align: center;
 }
 
-.tier-card.is-active {
-  background: #eff6ff;
-  border-color: #2563eb;
-  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.12);
+.sp-option.is-active {
+  background: var(--sp-accent-soft);
+  border-color: var(--sp-accent);
 }
 
-.tier-card.is-active strong {
-  color: #1d4ed8;
+.sp-option.is-active strong {
+  color: var(--sp-accent);
 }
 
-.spec-bar {
+/* 枪数 + 单枪功率单行排布 */
+.sp-spec-row {
   display: flex;
   align-items: center;
   gap: 6px;
 }
 
-.gun-stepper {
+.sp-stepper {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   padding: 2px 4px;
+  height: 28px;
   border-radius: 8px;
-  border: 1px solid #dbe3ee;
-  background: #f8fafc;
+  border: 1px solid var(--sp-line);
+  background: var(--sp-surface);
   font-size: 11px;
   font-weight: 700;
-  color: #0f172a;
+  color: var(--sp-ink);
   font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
 }
 
-.step-btn {
+.sp-step-btn {
   width: 20px;
   height: 20px;
-  border-radius: 6px;
-  border: 1px solid #cbd5e1;
-  background: #ffffff;
-  color: #334155;
+  border-radius: 5px;
+  border: 1px solid var(--sp-line);
+  background: var(--sp-card-bg);
+  color: var(--sp-ink);
   font-weight: 700;
   line-height: 1;
   cursor: pointer;
 }
 
-.step-btn:disabled {
-  opacity: 0.4;
+.sp-step-btn:disabled {
+  opacity: 0.38;
   cursor: not-allowed;
 }
 
-.kw-pills {
+.sp-kw-seg {
   flex: 1;
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 4px;
+  gap: 3px;
+  padding: 2px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid var(--sp-line);
+  background: var(--sp-surface);
 }
 
-.kw-pill {
-  height: 24px;
-  border-radius: 7px;
-  border: 1px solid #dbe3ee;
-  background: #ffffff;
+.sp-kw-btn {
+  border: none;
+  border-radius: 6px;
+  background: transparent;
   font-size: 10px;
   font-weight: 600;
-  color: #475569;
+  color: var(--sp-sub);
   cursor: pointer;
+  font-variant-numeric: tabular-nums;
+  transition: background-color 140ms var(--ease-out), color 140ms var(--ease-out);
 }
 
-.kw-pill.is-active {
-  background: #2563eb;
-  border-color: #2563eb;
+.sp-kw-btn.is-active {
+  background: var(--sp-accent);
   color: #ffffff;
 }
 
-.heading-control {
-  padding-top: 4px;
-  border-top: 1px dashed #e2e8f0;
+/* 同色系成本结构条（蓝灰三阶，克制清晰） */
+.sp-cost-wrap {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
+  padding-top: 2px;
 }
 
-.relief-hint {
-  margin: 2px 0 0;
-  font-size: 10px;
-  color: #475569;
-}
-
-.relief-hint strong {
-  color: #047857;
-}
-
-.spec-meta {
-  margin: 0;
-  font-size: 10.5px;
-  color: #64748b;
-  font-variant-numeric: tabular-nums;
-}
-
-.spec-meta strong {
-  color: #0f172a;
-}
-
-.coop-cards {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 5px;
-}
-
-.coop-card {
-  border: 1px solid #e2e8f0;
-  background: #f8fafc;
-  border-radius: 8px;
-  padding: 6px 7px;
-  text-align: left;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  cursor: pointer;
-  transition: all 150ms ease;
-}
-
-.coop-card.is-active {
-  border-color: #0284c7;
-  background: #f0f9ff;
-  box-shadow: 0 0 0 2px rgba(2, 132, 199, 0.12);
-}
-
-.coop-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  color: #334155;
-}
-
-.coop-card.is-active .coop-top {
-  color: #0369a1;
-}
-
-.coop-card strong {
-  font-size: 11px;
-}
-
-.coop-card span {
-  font-size: 9.5px;
-  color: #64748b;
-  line-height: 1.2;
-}
-
-.cost-split-box {
-  padding: 7px 8px;
-  border-radius: 8px;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
-}
-
-.stacked-bar {
-  height: 7px;
+.sp-cost-bar {
+  height: 5px;
   border-radius: 999px;
   overflow: hidden;
   display: flex;
   gap: 2px;
-  background: #e2e8f0;
+  background: var(--sp-track);
 }
 
-.stacked-bar span {
+.sp-cost-bar span {
   height: 100%;
-  transition: width 260ms ease;
+  transition: width 240ms var(--ease-out);
 }
-.seg-equip { background: #0284c7; }
-.seg-land { background: #22d3ee; }
-.seg-opex { background: #f59e0b; }
 
-.stacked-legend {
+.seg-equip { background: #2563eb; }
+.seg-land { background: #93c5fd; }
+.seg-opex { background: #cbd5e1; }
+
+.sp-cost-legend {
   display: flex;
   justify-content: space-between;
-  margin-top: 5px;
-  font-size: 10px;
-  color: #475569;
+  font-size: 10.5px;
+  color: var(--sp-sub);
   font-variant-numeric: tabular-nums;
 }
 
-.lg-dot {
+.sp-dot {
   display: inline-block;
   width: 6px;
   height: 6px;
   border-radius: 2px;
-  margin-right: 3px;
+  margin-right: 4px;
+  vertical-align: 1px;
 }
-.lg-dot.is-equip { background: #0284c7; }
-.lg-dot.is-land { background: #22d3ee; }
-.lg-dot.is-opex { background: #f59e0b; }
+.sp-dot.is-equip { background: #2563eb; }
+.sp-dot.is-land { background: #93c5fd; }
+.sp-dot.is-opex { background: #cbd5e1; }
 
-.spatial-radar-box {
-  position: relative;
-  border-radius: 8px;
-  border: 1px solid #dbeafe;
-  background: linear-gradient(180deg, #f0f9ff 0%, #f8fafc 100%);
-  overflow: hidden;
-}
-
-.spatial-svg {
-  width: 100%;
-  height: 104px;
-  display: block;
-}
-
-.radar-pill {
-  position: absolute;
-  left: 6px;
-  bottom: 6px;
-  background: rgba(15, 23, 42, 0.8);
-  color: #ffffff;
-  font-size: 10px;
-  font-weight: 600;
-  padding: 2px 7px;
-  border-radius: 6px;
-  font-variant-numeric: tabular-nums;
-}
-
-.radar-reset-btn {
-  position: absolute;
-  right: 6px;
-  top: 6px;
-  border: 1px solid #cbd5e1;
-  background: rgba(255, 255, 255, 0.92);
-  color: #1d4ed8;
-  font-size: 10px;
-  font-weight: 600;
-  padding: 2px 7px;
-  border-radius: 6px;
-  cursor: pointer;
-}
-
-.slider-block {
-  padding-bottom: 6px;
-  border-bottom: 1px dashed #e2e8f0;
+/* 统一滑块字段行 */
+.sp-field {
   display: flex;
   flex-direction: column;
   gap: 4px;
 }
 
-.slider-block.is-last {
-  border-bottom: none;
-  padding-bottom: 0;
+.sp-heading-row {
+  padding-top: 6px;
+  border-top: 1px dashed var(--sp-line);
 }
 
-.slider-head {
+.sp-field-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
 }
 
-.sl-name {
+.sp-label {
   font-size: 11px;
   font-weight: 600;
-  color: #334155;
-}
-
-.sl-right {
+  color: var(--sp-sub);
   display: inline-flex;
   align-items: center;
   gap: 5px;
 }
 
-.unlimit-btn {
-  border: 1px solid #dbe3ee;
-  background: #ffffff;
-  color: #64748b;
-  font-size: 10px;
-  font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 5px;
-  cursor: pointer;
+.sp-inline-warn {
+  font-style: normal;
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.14);
+  padding: 0 5px;
+  border-radius: 4px;
 }
 
-.unlimit-btn.is-active {
-  background: #0f172a;
-  border-color: #0f172a;
-  color: #ffffff;
+.sp-val-text {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--sp-ink);
+  font-variant-numeric: tabular-nums;
 }
 
-.val-chip {
+.sp-num-box {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 1px 6px;
+  height: 22px;
+  padding: 0 6px;
   border-radius: 6px;
-  background: #e0f2fe;
-  border: 1px solid #bae6fd;
-  color: #0369a1;
+  border: 1px solid var(--sp-line);
+  background: var(--sp-surface);
+  color: var(--sp-ink);
   font-size: 11px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
 
-.val-chip.is-muted {
-  background: #f1f5f9;
-  border-color: #e2e8f0;
-  color: #64748b;
-}
-
-.val-chip.is-warn {
-  background: #fef3c7;
-  border-color: #fde68a;
-  color: #b45309;
-}
-
-.val-chip.is-input input {
-  width: 46px;
+.sp-num-box input {
+  width: 42px;
   border: none;
   background: transparent;
   color: inherit;
@@ -1307,62 +1154,115 @@ const solverSummary = computed(() => {
   padding: 0;
 }
 
-.val-chip.is-input input:focus {
+.sp-num-box input:focus {
   outline: none;
 }
 
-input[type="range"].pro-range {
+.sp-num-box:focus-within {
+  border-color: var(--sp-accent);
+  background: var(--sp-card-bg);
+}
+
+/* 单一「不限 / 限值」合并胶囊 */
+.sp-cap-pill {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--sp-line);
+  background: var(--sp-surface);
+  color: var(--sp-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+  transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out);
+}
+
+.sp-cap-pill:hover {
+  border-color: rgba(37, 99, 235, 0.35);
+  color: var(--sp-ink);
+}
+
+.sp-cap-pill.is-limited {
+  background: var(--sp-accent-soft);
+  border-color: rgba(37, 99, 235, 0.35);
+  color: var(--sp-accent);
+  font-weight: 700;
+}
+
+.sp-cap-pill.is-warn {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(217, 119, 6, 0.38);
+  color: #b45309;
+}
+
+.sp-cap-pill.is-danger {
+  background: rgba(220, 38, 38, 0.12);
+  border-color: rgba(220, 38, 38, 0.38);
+  color: #dc2626;
+}
+
+.sp-cap-clear {
+  font-size: 12px;
+  line-height: 1;
+  opacity: 0.7;
+}
+
+/* 统一单主色细滑块 */
+input[type="range"].sp-range {
+  --range-accent: var(--sp-accent);
   -webkit-appearance: none;
   appearance: none;
   width: 100%;
-  height: 5px;
+  height: 4px;
   border-radius: 999px;
   background: linear-gradient(
     to right,
-    var(--range-color, #0284c7) 0%,
-    var(--range-color, #0284c7) var(--pct, 50%),
-    #e2e8f0 var(--pct, 50%),
-    #e2e8f0 100%
+    var(--range-accent) 0%,
+    var(--range-accent) var(--pct, 50%),
+    var(--sp-track) var(--pct, 50%),
+    var(--sp-track) 100%
   );
   cursor: pointer;
-  margin: 2px 0;
+  margin: 3px 0;
 }
 
-input[type="range"].pro-range.is-disabled {
-  opacity: 0.45;
-  --range-color: #94a3b8;
+input[type="range"].sp-range.is-muted {
+  --range-accent: #94a3b8;
+  opacity: 0.55;
 }
 
-input[type="range"].pro-range.is-price-heat {
-  background: linear-gradient(
-    to right,
-    #10b981 0%,
-    #0284c7 var(--pct, 50%),
-    #e2e8f0 var(--pct, 50%),
-    #e2e8f0 100%
-  );
+input[type="range"].sp-range.is-warn {
+  --range-accent: #d97706;
 }
 
-input[type="range"].pro-range::-webkit-slider-thumb {
+input[type="range"].sp-range.is-danger {
+  --range-accent: #dc2626;
+}
+
+input[type="range"].sp-range::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  width: 13px;
-  height: 13px;
+  width: 12px;
+  height: 12px;
   border-radius: 50%;
   background: #ffffff;
-  border: 2px solid var(--range-color, #0284c7);
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.22);
+  border: 2px solid var(--range-accent);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.18);
 }
 
-.tick-row {
+.sp-ticks {
   display: flex;
   justify-content: space-between;
   font-size: 9.5px;
-  color: #64748b;
+  color: var(--sp-muted);
   font-variant-numeric: tabular-nums;
 }
 
-.tick-btn {
+.sp-tick {
   border: none;
   background: transparent;
   color: inherit;
@@ -1372,151 +1272,161 @@ input[type="range"].pro-range::-webkit-slider-thumb {
   cursor: pointer;
 }
 
-.tick-btn:hover {
-  background: #e0f2fe;
-  color: #0369a1;
+.sp-tick:hover {
+  color: var(--sp-ink);
 }
 
-.excl-strip {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 4px;
-  padding-top: 4px;
+.sp-tick.is-hit {
+  color: var(--sp-accent);
+  font-weight: 700;
 }
 
-.excl-chip {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 3px;
-  padding: 4px 3px;
-  border-radius: 6px;
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
+.sp-sub-note {
+  margin: 2px 0 0;
   font-size: 10px;
-  font-weight: 600;
-  color: #334155;
-  white-space: nowrap;
+  color: var(--sp-muted);
 }
 
-.excl-chip svg {
-  color: #dc2626;
-  flex-shrink: 0;
+.sp-sub-note strong {
+  color: var(--sp-ink);
 }
 
-.preset-bar {
-  display: grid;
+/* 默认红线单行微提示（替代原 4 个假按钮红图标框） */
+.sp-redline-note {
+  margin: 2px 0 0;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--sp-surface);
+  font-size: 10px;
+  line-height: 1.45;
+  color: var(--sp-sub);
+  cursor: help;
+}
+
+.sp-redline-note span {
+  font-weight: 700;
+  color: var(--sp-ink);
+  margin-right: 6px;
+}
+
+/* 同行内联预设切换 */
+.sp-preset-seg {
+  display: inline-grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 4px;
-  background: #f1f5f9;
-  padding: 3px;
-  border-radius: 8px;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--sp-surface);
+  border: 1px solid var(--sp-line);
 }
 
-.preset-btn {
+.sp-preset-btn {
   border: none;
   background: transparent;
-  border-radius: 6px;
-  padding: 4px 4px;
-  font-size: 10.5px;
+  border-radius: 5px;
+  padding: 2px 8px;
+  font-size: 10px;
   font-weight: 600;
-  color: #475569;
+  color: var(--sp-muted);
   cursor: pointer;
 }
 
-.preset-btn.is-active {
-  background: #ffffff;
-  color: #1d4ed8;
+.sp-preset-btn.is-active {
+  background: var(--sp-card-bg);
+  color: var(--sp-accent);
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
 }
 
-.gauge-bar {
-  height: 4px;
-  background: #e2e8f0;
-  border-radius: 999px;
-  overflow: hidden;
-}
-
-.gauge-fill {
-  display: block;
-  height: 100%;
-  border-radius: 999px;
-  transition: width 220ms ease, background 220ms ease;
-}
-
-.gauge-meta {
+.sp-constraint-meta {
   display: flex;
   justify-content: space-between;
   font-size: 10px;
-  color: #64748b;
+  color: var(--sp-muted);
   font-variant-numeric: tabular-nums;
 }
 
-.gauge-meta .is-ok { color: #15803d; font-weight: 600; }
-.gauge-meta .is-warn { color: #b45309; font-weight: 600; }
-.gauge-meta .is-danger { color: #dc2626; font-weight: 600; }
+.sp-constraint-meta .is-ok { color: #15803d; font-weight: 600; }
+.sp-constraint-meta .is-warn { color: #b45309; font-weight: 600; }
+.sp-constraint-meta .is-danger { color: #dc2626; font-weight: 600; }
 
-.solver-pill {
-  padding: 6px 8px;
+/* 底部克制求解状态栏 */
+.sp-solver-bar {
+  margin-top: 2px;
+  padding: 6px 9px;
   border-radius: 8px;
-  background: #ecfdf5;
-  border: 1px solid #bbf7d0;
+  background: var(--sp-surface);
+  border: 1px solid var(--sp-line);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
 }
 
-.solver-pill.is-gap {
-  background: #fffbeb;
-  border-color: #fde68a;
-}
-
-.solver-left {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
+.sp-solver-text {
   font-size: 10.5px;
   font-weight: 600;
-  color: #166534;
+  color: var(--sp-sub);
 }
 
-.solver-pill.is-gap .solver-left {
+.sp-solver-bar.is-gap .sp-solver-text {
   color: #b45309;
 }
 
-.solver-tag {
+.sp-solver-badge {
   font-size: 10px;
   font-weight: 700;
-  color: #0369a1;
-  background: #ffffff;
-  border: 1px solid #bae6fd;
-  padding: 1px 6px;
-  border-radius: 999px;
+  color: var(--sp-accent);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
-.contour-switch {
+.sp-contour-seg {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 4px;
-  padding: 0 11px 10px;
 }
 
-.contour-btn {
-  border: 1px solid #e2e8f0;
-  background: #f8fafc;
+.sp-contour-btn {
+  border: 1px solid var(--sp-line);
+  background: var(--sp-surface);
   border-radius: 7px;
   padding: 5px 4px;
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
-  color: #475569;
+  color: var(--sp-sub);
   cursor: pointer;
 }
 
-.contour-btn.is-active {
-  background: #2563eb;
-  border-color: #2563eb;
+.sp-contour-btn.is-active {
+  background: var(--sp-accent);
+  border-color: var(--sp-accent);
   color: #ffffff;
 }
+
+/* 暗黑模式完整适配 */
+:global(:root[data-theme="dark"]) .sp-root {
+  --sp-accent: #60a5fa;
+  --sp-accent-soft: rgba(96, 165, 250, 0.14);
+  --sp-ink: #f1f5f9;
+  --sp-sub: #cbd5e1;
+  --sp-muted: #94a3b8;
+  --sp-line: rgba(148, 163, 184, 0.16);
+  --sp-surface: rgba(30, 41, 59, 0.65);
+  --sp-track: rgba(148, 163, 184, 0.22);
+  --sp-card-bg: #1e293b;
+}
+
+:global(:root[data-theme="dark"]) .seg-equip,
+:global(:root[data-theme="dark"]) .sp-dot.is-equip { background: #60a5fa; }
+:global(:root[data-theme="dark"]) .seg-land,
+:global(:root[data-theme="dark"]) .sp-dot.is-land { background: #93c5fd; }
+:global(:root[data-theme="dark"]) .seg-opex,
+:global(:root[data-theme="dark"]) .sp-dot.is-opex { background: #475569; }
+:global(:root[data-theme="dark"]) .sp-constraint-meta .is-ok { color: #4ade80; }
+:global(:root[data-theme="dark"]) .sp-constraint-meta .is-warn,
+:global(:root[data-theme="dark"]) .sp-cap-pill.is-warn,
+:global(:root[data-theme="dark"]) .sp-inline-warn,
+:global(:root[data-theme="dark"]) .sp-solver-bar.is-gap .sp-solver-text { color: #fbbf24; }
+:global(:root[data-theme="dark"]) .sp-constraint-meta .is-danger,
+:global(:root[data-theme="dark"]) .sp-cap-pill.is-danger { color: #f87171; }
 </style>

@@ -4,10 +4,15 @@ import { login } from '../api/authApi.js'
 import LoginChargingLineArt from './LoginChargingLineArt.vue'
 
 const props = defineProps({
-  // 会话检查或退出登录后，显示路由守卫传入的提示。
+  // 会话过期或退出登录后，显示路由守卫传入的提示；首次正常打开保持静默。
   initialMessage: {
     type: String,
     default: '',
+  },
+  // 当前默认数据集研究区名称，后期导入其他外部区域数据时可由外层动态传入。
+  activeRegionName: {
+    type: String,
+    default: '许昌市魏都区',
   },
   isDarkTheme: Boolean,
 })
@@ -18,12 +23,13 @@ const username = ref('admin')
 const password = ref('')
 const showPassword = ref(false)
 const submitting = ref(false)
+const loginSucceeded = ref(false)
 const errorMessage = ref('')
 
 async function handleSubmit() {
   const trimmedUser = username.value.trim()
   if (!trimmedUser || !password.value) {
-    errorMessage.value = '请输入用户名和密码'
+    errorMessage.value = '请输入用户名和密码后再登录'
     return
   }
 
@@ -36,9 +42,11 @@ async function handleSubmit() {
       password: password.value,
     })
     password.value = ''
+    loginSucceeded.value = true
     emit('login-success', data?.user || { username: trimmedUser })
   } catch (error) {
-    errorMessage.value = error?.message || '登录失败，请检查账号配置与后端状态'
+    loginSucceeded.value = false
+    errorMessage.value = error?.message || '登录失败，请检查账号配置或后端服务后重试'
   } finally {
     submitting.value = false
   }
@@ -67,8 +75,10 @@ async function handleSubmit() {
       <div class="login-visual">
         <LoginChargingLineArt :dark="props.isDarkTheme" class="login-visual-image" />
         <div class="login-visual-caption">
-          <p class="login-region">许昌市魏都区</p>
           <p class="login-project-name">新能源汽车充电设施空间规划</p>
+          <p class="login-region-sub">
+            支持多区域空间数据接入<template v-if="props.activeRegionName"> · 当前示例：{{ props.activeRegionName }}</template>
+          </p>
         </div>
       </div>
 
@@ -147,9 +157,11 @@ async function handleSubmit() {
             <button
               type="submit"
               class="login-submit-btn"
-              :disabled="submitting"
+              :class="{ 'is-busy': submitting, 'is-done': loginSucceeded }"
+              :disabled="submitting || loginSucceeded"
             >
-              {{ submitting ? '正在登录…' : '登录' }}
+              <span v-if="submitting" class="login-btn-spinner" aria-hidden="true"></span>
+              <span>{{ loginSucceeded ? '已进入工作台' : (submitting ? '正在校验身份…' : '登录') }}</span>
             </button>
           </form>
         </div>
@@ -210,18 +222,25 @@ async function handleSubmit() {
 .login-theme-toggle {
   position: absolute;
   z-index: 1;
-  top: 25px;
-  right: 25px;
+  top: 24px;
+  right: 24px;
   display: grid;
   place-items: center;
-  width: 38px;
-  height: 38px;
+  width: 40px;
+  height: 40px;
   padding: 0;
-  border: 1px solid var(--login-input-border);
-  border-radius: 10px;
-  background: var(--login-card-bg);
+  border: 1px solid rgba(24, 24, 27, 0.1);
+  border-radius: 999px;
+  background: rgba(244, 245, 248, 0.78);
+  backdrop-filter: blur(12px);
   color: var(--login-muted);
   cursor: pointer;
+  transition: background-color 150ms var(--ease-out), border-color 150ms var(--ease-out), color 150ms var(--ease-out), transform 140ms var(--ease-out);
+}
+
+.is-dark .login-theme-toggle {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
 }
 
 .login-theme-toggle svg {
@@ -240,7 +259,7 @@ async function handleSubmit() {
   isolation: isolate;
   overflow: hidden;
   border-radius: 15px;
-  background: #f5f5f4;
+  background: #f0f1ee;
 }
 
 .login-visual-image,
@@ -258,7 +277,7 @@ async function handleSubmit() {
 
 .login-visual::after {
   content: '';
-  background: linear-gradient(180deg, transparent 65%, rgba(245, 245, 244, 0.92) 88%, #f5f5f4);
+  background: linear-gradient(180deg, transparent 62%, rgba(240, 241, 238, 0.92) 86%, #f0f1ee);
 }
 
 .is-dark .login-visual {
@@ -272,26 +291,33 @@ async function handleSubmit() {
 .login-visual-caption {
   position: relative;
   z-index: 1;
-  padding: clamp(22px, 3.35vw, 48px);
-  color: #202020;
+  padding: clamp(26px, 3.6vw, 48px) clamp(24px, 3.35vw, 44px) clamp(32px, 4vw, 52px);
+  color: #18181b;
 }
 
 .is-dark .login-visual-caption {
   color: #f1f3ef;
 }
 
-.login-region {
-  margin: 0 0 7px;
-  font-size: 13px;
-  font-weight: 600;
-  letter-spacing: 0.13em;
-}
-
 .login-project-name {
   margin: 0;
-  font-size: clamp(20px, 2vw, 29px);
-  font-weight: 650;
-  line-height: 1.35;
+  font-size: clamp(21px, 2.05vw, 29px);
+  font-weight: 680;
+  line-height: 1.32;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+
+.login-region-sub {
+  margin: 10px 0 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.5;
+  color: #52525b;
+}
+
+.is-dark .login-region-sub {
+  color: #a1a1aa;
 }
 
 .login-panel {
@@ -427,16 +453,40 @@ async function handleSubmit() {
 }
 
 .login-submit-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
   min-height: 46px;
   margin-top: 3px;
   border: 0;
-  border-radius: 9px;
+  border-radius: 10px;
   background: var(--login-accent);
   color: var(--login-action-text);
   font-size: 14px;
   font-weight: 650;
   cursor: pointer;
-  transition: background-color 0.16s ease;
+  transition: background-color 160ms var(--ease-out), transform 140ms var(--ease-out), opacity 160ms var(--ease-out);
+}
+
+.login-submit-btn.is-done {
+  background: #059669;
+  color: #ffffff;
+}
+
+.login-btn-spinner {
+  width: 14px;
+  height: 14px;
+  border: 2px solid rgba(255, 255, 255, 0.35);
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: loginSpin 0.7s linear infinite;
+}
+
+@keyframes loginSpin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .login-submit-btn:hover:not(:disabled) {

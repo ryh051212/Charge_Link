@@ -219,13 +219,13 @@ onBeforeUnmount(() => {
 
       <span class="rail-sep" aria-hidden="true"></span>
 
-      <!-- 1b. 主地图建前/建后卷帘独立开关（选址后激活） -->
-      <div class="rail-item-wrap">
+      <!-- 1b. 主地图建前/建后卷帘独立开关（仅在新增选址页显示，避免非选址页灰显占位） -->
+      <div v-if="isSitesTab" class="rail-item-wrap">
         <button
           type="button"
           class="rail-btn"
           :class="{ 'is-active': isSitesTab && props.curtainOpen }"
-          :disabled="!isSitesTab || !props.curtainEnabled"
+          :disabled="!props.curtainEnabled"
           :aria-pressed="isSitesTab && props.curtainOpen"
           :title="props.curtainEnabled ? (props.curtainOpen ? '关闭主地图建前/建后卷帘' : '开启主地图建前/建后卷帘对比') : '选择站点后启用卷帘对比'"
           aria-label="建前建后卷帘对比"
@@ -240,8 +240,8 @@ onBeforeUnmount(() => {
         </span>
       </div>
 
-      <!-- 2. 图层显示（新增选址专用） -->
-      <div class="rail-item-wrap">
+      <!-- 2. 图层显示（仅新增选址工作台可用） -->
+      <div v-if="isSitesTab" class="rail-item-wrap">
         <button
           type="button"
           class="rail-btn"
@@ -602,10 +602,10 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <span class="rail-sep" aria-hidden="true"></span>
+    <span v-if="isSitesTab" class="rail-sep" aria-hidden="true"></span>
 
-    <!-- 4. 方案导出（新增选址专用） -->
-    <div class="rail-item-wrap">
+    <!-- 4. 方案导出（仅新增选址工作台可用） -->
+    <div v-if="isSitesTab" class="rail-item-wrap">
       <button
         type="button"
         class="rail-btn"

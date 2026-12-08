@@ -538,11 +538,12 @@ onBeforeUnmount(() => {
 
         <button
           type="button"
-          class="cp-mini-btn is-accent"
+          class="cp-mini-btn is-subtle-dev"
           :disabled="simulatingMobileReport"
+          title="用于本地联调测试移动端上报流程"
           @click="handleSimulateMobileReport"
         >
-          {{ simulatingMobileReport ? '上报中…' : '模拟移动端上报' }}
+          {{ simulatingMobileReport ? '上报中…' : '模拟上报' }}
         </button>
       </div>
     </div>
@@ -752,6 +753,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="cp-mini-btn"
+                :class="{ 'is-primary-solid': !selectedReport.dispatch_stage || selectedReport.dispatch_stage === 'OPEN' }"
                 :disabled="busyReportAction || selectedReport.dispatch_stage === 'ACKED'"
                 @click="handleUpdateReportStage('ACKED')"
               >
@@ -760,6 +762,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="cp-mini-btn"
+                :class="{ 'is-primary-solid': selectedReport.dispatch_stage === 'ACKED' }"
                 :disabled="busyReportAction || selectedReport.dispatch_stage === 'DISPATCHED'"
                 @click="handleUpdateReportStage('DISPATCHED')"
               >
@@ -768,7 +771,8 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="cm-sign-btn"
-                :disabled="busyReportAction"
+                :class="{ 'is-primary-solid': selectedReport.dispatch_stage === 'DISPATCHED' }"
+                :disabled="busyReportAction || selectedReport.dispatch_stage === 'RESOLVED'"
                 @click="handleUpdateReportStage('RESOLVED')"
               >
                 标记已解决
@@ -831,13 +835,13 @@ onBeforeUnmount(() => {
 .cm-filters {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
 .cp-select {
-  height: 30px;
-  border-radius: 9px;
+  height: 32px;
+  border-radius: 8px;
   border: 1px solid #dce6f5;
   background: #ffffff;
   color: var(--cw-ink-1, #0f172a);
@@ -847,17 +851,38 @@ onBeforeUnmount(() => {
 }
 
 .cp-mini-btn {
-  height: 28px;
-  padding: 0 10px;
+  height: 32px;
+  padding: 0 11px;
   border-radius: 8px;
   border: 1px solid #dbe5f4;
   background: #ffffff;
   color: var(--cw-ink-2, #334155);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   white-space: nowrap;
   flex-shrink: 0;
   cursor: pointer;
+  transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out), transform 140ms var(--ease-out);
+}
+
+.cp-mini-btn.is-subtle-dev {
+  border-style: dashed;
+  background: transparent;
+  color: #64748b;
+}
+
+.cp-mini-btn.is-primary-solid,
+.cm-sign-btn.is-primary-solid {
+  border-color: #2563eb;
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.cp-mini-btn.is-primary-solid:hover:not(:disabled),
+.cm-sign-btn.is-primary-solid:hover:not(:disabled) {
+  border-color: #1d4ed8;
+  background: #1d4ed8;
+  color: #ffffff;
 }
 
 .cp-mini-btn:hover:not(:disabled) {
@@ -913,13 +938,12 @@ onBeforeUnmount(() => {
   align-items: start;
 }
 
-.cp-list-card,
-.cp-detail-card {
-  padding: 14px 16px;
-  border-radius: 16px;
-  border: 1px solid #e6edf7;
-  background: #ffffff;
-  box-shadow: 0 6px 20px rgba(37, 99, 235, 0.04);
+/* 去掉中栏列表外层多余套框，消除“卡片套卡片”与底部死白 */
+.cp-list-card {
+  padding: 0;
+  border: none;
+  background: transparent;
+  box-shadow: none;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -927,7 +951,15 @@ onBeforeUnmount(() => {
 }
 
 .cp-detail-card {
+  padding: 14px 16px;
+  border-radius: 14px;
+  border: 1px solid #e6edf7;
   background: #f8fbff;
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.04);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
 }
 
 .cp-empty {
@@ -1045,15 +1077,16 @@ onBeforeUnmount(() => {
 }
 
 .cm-sign-btn {
-  height: 28px;
+  height: 32px;
   padding: 0 12px;
   border-radius: 8px;
   border: 1px solid #c7dcfa;
   background: #eef5ff;
   color: #1d4ed8;
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 700;
   cursor: pointer;
+  transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out), transform 140ms var(--ease-out);
 }
 
 .cm-sign-btn:hover:not(:disabled) {

@@ -1450,7 +1450,7 @@ const periodLabel = computed(() => (
   font-weight: 600;
   color: #334155;
   cursor: pointer;
-  transition: all 0.14s ease;
+  transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out), transform 140ms var(--ease-out);
 }
 
 .design3d-zone-pill:hover {
@@ -1495,45 +1495,96 @@ const periodLabel = computed(() => (
   background: rgba(15, 23, 42, 0.05);
 }
 
+/* 3D 建模图层：去掉 8 块厚重蓝框卡片，改为清爽双列发丝线行 + 拨动开关指示 */
 .design3d-layer-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
+  gap: 4px 10px;
 }
 
 .design3d-layer-tile {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 6px 8px;
-  border: 1px solid rgba(15, 23, 42, 0.08);
-  border-radius: 9px;
-  background: rgba(255, 255, 255, 0.56);
+  justify-content: space-between;
+  flex-direction: row-reverse;
+  gap: 8px;
+  padding: 7px 6px;
+  border: none;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.06);
+  border-radius: 6px;
+  background: transparent;
   text-align: left;
   cursor: pointer;
-  transition: all 0.14s ease;
+  transition: background-color 140ms var(--ease-out), transform 140ms var(--ease-out);
 }
 
 .design3d-layer-tile:hover {
-  border-color: rgba(37, 99, 235, 0.35);
+  background: rgba(15, 23, 42, 0.04);
 }
 
 .design3d-layer-tile.is-on {
-  border-color: rgba(37, 99, 235, 0.32);
-  background: rgba(239, 246, 255, 0.78);
+  background: transparent;
 }
 
 .layer-tile-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
+  position: relative;
+  width: 26px;
+  height: 15px;
+  border-radius: 999px;
   background: #cbd5e1;
   flex-shrink: 0;
+  transition: background-color 160ms var(--ease-out);
+}
+
+.layer-tile-dot::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.22);
+  transition: transform 160ms var(--ease-out);
 }
 
 .design3d-layer-tile.is-on .layer-tile-dot {
-  background: #2563eb;
-  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.18);
+  background: var(--accent, #2563eb);
+  box-shadow: none;
+}
+
+.design3d-layer-tile.is-on .layer-tile-dot::after {
+  transform: translateX(11px);
+}
+
+/* 定制精致滑轨（替换粗糙原生浏览器 range 样式） */
+.design3d-slider input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.28);
+  outline: none;
+  cursor: pointer;
+}
+
+.design3d-slider input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 2px solid var(--accent, #2563eb);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.22);
+  cursor: pointer;
+  transition: transform 140ms var(--ease-out);
+}
+
+.design3d-slider input[type="range"]::-webkit-slider-thumb:hover {
+  transform: scale(1.1);
 }
 
 .layer-tile-text {
@@ -1591,7 +1642,7 @@ const periodLabel = computed(() => (
   font-weight: 600;
   color: #475569;
   cursor: pointer;
-  transition: all 0.14s ease;
+  transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out), transform 140ms var(--ease-out);
 }
 
 .design3d-seg-btn:hover:not(:disabled) {

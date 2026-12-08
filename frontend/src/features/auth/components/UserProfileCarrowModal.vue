@@ -957,7 +957,7 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="cs-workspace">
-            <strong>许昌 · 魏都区</strong>
+            <strong>{{ props.workspace?.regionName || '许昌 · 魏都区' }}</strong>
             <span>{{ liveHexFeatures.length || 182 }} 网格 · {{ liveExistingStations.length || 247 }} 既有站</span>
           </div>
 

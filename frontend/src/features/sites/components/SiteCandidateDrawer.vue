@@ -609,14 +609,6 @@ const regionCoordText = computed(() => {
           </p>
         </div>
         <div class="drawer-head-actions">
-          <button
-            type="button"
-            class="drawer-3d-btn"
-            title="打开局部 1km 3D 实景踏勘与拟建站模型"
-            @click="emit('open-3d-preview')"
-          >
-            3D 踏勘
-          </button>
           <button type="button" class="drawer-close-btn" aria-label="关闭候选详情抽屉" @click="emit('close')">×</button>
         </div>
       </header>
@@ -1031,7 +1023,7 @@ const regionCoordText = computed(() => {
 }
 
 .drawer-scroll {
-  padding: 9px 12px 12px;
+  padding: 9px 12px 0;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1084,11 +1076,12 @@ const regionCoordText = computed(() => {
 .as-cell strong.is-blue { color: #2563eb; }
 .as-cell strong.is-emerald { color: #047857; }
 
+/* 柔化内层卡片边框，减轻三层嵌套视觉压力 */
 .compact-card {
   padding: 9px 10px;
-  border-radius: 11px;
-  border: 1px solid rgba(15, 23, 42, 0.07);
-  background: rgba(255, 255, 255, 0.76);
+  border-radius: 10px;
+  border: 1px solid rgba(15, 23, 42, 0.055);
+  background: rgba(241, 245, 249, 0.52);
   display: flex;
   flex-direction: column;
   gap: 7px;
@@ -1687,7 +1680,18 @@ const regionCoordText = computed(() => {
   white-space: nowrap;
 }
 
-.action-row { display: flex; gap: 7px; }
+/* 底部操作栏采用 sticky 固定，彻底修复小视口下“3D实地勘验 / 仅看建”双按钮被拦腰截断 */
+.action-row {
+  position: sticky;
+  bottom: 0;
+  z-index: 4;
+  display: flex;
+  gap: 8px;
+  margin: 4px -12px 0;
+  padding: 10px 12px 12px;
+  background: var(--panel-plain-bg, rgba(250, 251, 253, 0.98));
+  border-top: 1px solid rgba(15, 23, 42, 0.08);
+}
 .secondary-3d-cta {
   height: 31px;
   padding: 0 11px;

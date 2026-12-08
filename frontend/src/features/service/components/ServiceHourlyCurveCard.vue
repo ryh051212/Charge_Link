@@ -332,11 +332,12 @@ const activeReadoutText = computed(() => {
   const item = activeItem.value
   if (!item) return ''
   if (!item.isOpen) return `${item.label} · 非营业闭站`
+  const loadText = item.loadPct != null ? `负荷 ${item.loadPct.toFixed(1)}%` : '负荷待补'
   const queueText = item.queueMinutes === 0
-    ? '预计无需排队'
-    : (item.queueMinutes != null ? `预计排队 ${item.queueMinutes} 分` : '')
-  const priceText = item.priceYuan != null ? `${item.priceYuan.toFixed(2)} 元/度` : ''
-  return [item.label, formatScenarioLoad(item), queueText, priceText].filter(Boolean).join(' · ')
+    ? '免排队'
+    : (item.queueMinutes != null ? `排队 ${item.queueMinutes}分` : '')
+  const priceText = item.priceYuan != null ? `¥${item.priceYuan.toFixed(2)}` : ''
+  return [item.label, loadText, queueText, priceText].filter(Boolean).join(' · ')
 })
 
 function commitHour(nextHour) {
@@ -485,25 +486,6 @@ onBeforeUnmount(() => {
       </svg>
     </button>
 
-    <div class="dock-day-switch" role="group" aria-label="日型切换">
-      <button
-        type="button"
-        class="dock-day-btn"
-        :class="{ 'is-active': props.dayType === 'weekday' }"
-        @click="emit('change-day-type', 'weekday')"
-      >
-        工作日
-      </button>
-      <button
-        type="button"
-        class="dock-day-btn"
-        :class="{ 'is-active': props.dayType === 'weekend' }"
-        @click="emit('change-day-type', 'weekend')"
-      >
-        周末
-      </button>
-    </div>
-
     <!-- 24 小时迷你负荷柱 + 底部 3px 路网拥堵色带 -->
     <div class="dock-scrub-wrap" role="group" aria-label="24 小时快速时刻滑轨">
       <div class="dock-mini-bars">
@@ -580,15 +562,7 @@ onBeforeUnmount(() => {
       <div class="header-left">
         <h2 class="curve-title">24h 情景</h2>
 
-        <span
-          v-if="analytics.effectiveScope === 'station' && shortStationLabel"
-          class="station-name-chip"
-          :title="props.selectedStation?.name"
-        >
-          {{ shortStationLabel }}
-        </span>
-
-        <!-- 紧凑「单站 / 全区」范围切换（站名独立截断芯片，不再撑爆顶栏） -->
+        <!-- 紧凑「单站 / 全区」范围切换（右侧抽屉已展示完整站名，顶栏去重留呼吸感） -->
         <div class="seg-group" role="group" aria-label="统计范围">
           <button
             type="button"
@@ -876,7 +850,7 @@ onBeforeUnmount(() => {
             <circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.25" />
             <path d="M7 4.4V7l1.8 1.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
           </svg>
-          <span>错峰 {{ analytics.recommendedWindow.label }}</span>
+          <span>错峰 {{ analytics.recommendedWindow.label.replace(/:00/g, '时') }}</span>
           <strong v-if="analytics.recommendedWindow.minPriceYuan != null">
             ¥{{ analytics.recommendedWindow.minPriceYuan.toFixed(2) }}
           </strong>
@@ -895,7 +869,7 @@ onBeforeUnmount(() => {
             <path d="M7 5.6v2.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
             <circle cx="7" cy="9.8" r="0.6" fill="currentColor" />
           </svg>
-          <span>{{ analytics.peakWarningWindow.isExceed ? '高峰预警' : '日内峰值' }} {{ analytics.peakWarningWindow.label }}</span>
+          <span>{{ analytics.peakWarningWindow.isExceed ? '高峰' : '峰值' }} {{ analytics.peakWarningWindow.label.replace(/:00/g, '时') }}</span>
           <strong>{{ analytics.peakWarningWindow.maxLoadPct }}%</strong>
         </button>
       </div>

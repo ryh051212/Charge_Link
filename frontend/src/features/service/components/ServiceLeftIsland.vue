@@ -260,9 +260,15 @@ function formatEditorialAlert(item) {
   }
 }
 
-const editorialAlerts = computed(() => (
-  (alertSummary.value.items || []).map(formatEditorialAlert)
-))
+// 当存在真实待关注告警时，仅列告警项，避免“2 项待关注”下混入“负荷平稳”导致计数与条数矛盾
+const editorialAlerts = computed(() => {
+  const all = (alertSummary.value.items || []).map(formatEditorialAlert)
+  if ((alertSummary.value.activeAlertCount || 0) > 0) {
+    const activeOnly = all.filter(item => item.tone !== 'calm' && item.tone !== 'accent' && item.tone !== 'ok')
+    if (activeOnly.length > 0) return activeOnly
+  }
+  return all
+})
 
 const roadSummary = computed(() => buildDistrictRoadCapabilitySummary(
   props.stationRoadAnnotations,

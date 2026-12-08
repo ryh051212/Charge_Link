@@ -1731,13 +1731,6 @@ onBeforeUnmount(() => {
             :title="mode.note"
             @click="setVoronoiMode(mode.key)"
           >
-            <svg v-if="mode.key === 'single'" class="pill-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-              <path d="M7 1.8 11.8 4.6v4.8L7 12.2 2.2 9.4V4.6L7 1.8Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
-              <circle cx="7" cy="7" r="1.4" fill="currentColor" />
-            </svg>
-            <svg v-else class="pill-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-              <path d="M2 2.8h10v8.4H2V2.8ZM7 2.8l-1.2 4.2 3.4 4.2M2 7.8l3.8-.8 6.2-.6" stroke="currentColor" stroke-width="1.15" stroke-linejoin="round" />
-            </svg>
             <span>{{ mode.label }}</span>
           </button>
           <button
@@ -1748,9 +1741,6 @@ onBeforeUnmount(() => {
             :aria-selected="serviceActiveMode === 'travel_time'"
             @click="setServiceMapMode('travel_time')"
           >
-            <svg class="pill-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-              <path d="M4.5 2 2.8 12M9.5 2l1.7 10M7 3v2M7 6.8v2M7 10.6V12" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
-            </svg>
             <span>道路耗时</span>
           </button>
         </div>
@@ -1814,9 +1804,6 @@ onBeforeUnmount(() => {
             class="voronoi-meta-stat"
           >
             {{ props.siteSelectionContext.districtBuildableError }}
-          </span>
-          <span v-else class="voronoi-meta-stat">
-            魏都全区 · 点击任意空白处生成缓冲区
           </span>
         </template>
 
@@ -2728,6 +2715,8 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
+  gap: 8px;
+  min-width: 122px;
   font-size: 10.5px;
   font-weight: 600;
   line-height: 1.15;
@@ -3314,12 +3303,13 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 4px 10px 4px 5px;
+  min-height: 40px;
+  padding: 4px 8px;
   border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
-  border-radius: 13px;
-  background: var(--felt-surface, rgba(252, 253, 255, 0.72));
+  border-radius: 12px;
+  background: var(--control-glass-bg, rgba(255, 255, 255, 0.78));
   box-shadow: var(--felt-shadow);
-  backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  backdrop-filter: var(--control-glass-blur, blur(18px) saturate(165%));
   -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
 }
 
@@ -3514,17 +3504,17 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 24px;
-  padding: 0 9px;
+  height: 30px;
+  padding: 0 11px;
   border: none;
-  border-radius: 5px;
+  border-radius: 8px;
   background: transparent;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   color: #475569;
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 0.15s ease, color 0.15s ease;
+  transition: background-color 160ms var(--ease-out), color 160ms var(--ease-out), transform 140ms var(--ease-out);
 }
 
 .voronoi-seg-btn.is-active {
@@ -3863,15 +3853,16 @@ onBeforeUnmount(() => {
   100% { transform: scale(1.75); opacity: 0; }
 }
 
+/* 移至左下角图例胶囊右侧安全区，避免被所有模块的底部居中时间轴/对比条遮挡 */
 .viewport-stations-wrap {
   position: absolute;
-  left: 50%;
+  left: 204px;
   bottom: 14px;
-  transform: translateX(-50%);
+  transform: none;
   z-index: 22;
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
 }
 

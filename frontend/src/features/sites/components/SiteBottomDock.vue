@@ -972,17 +972,19 @@ const CAPEX_TONES = {
 .dock-actions {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  margin-left: 2px;
+  gap: 8px;
+  margin-left: 8px;
+  padding-left: 10px;
+  border-left: 1px solid rgba(148, 163, 184, 0.24);
   flex-shrink: 0;
 }
 
 .dock-btn {
-  height: 28px;
-  padding: 0 9px;
+  height: 30px;
+  padding: 0 10px;
   border-radius: 8px;
-  border: 1px solid #e2e8f0;
-  background: #f8fafc;
+  border: 1px solid rgba(24, 24, 27, 0.11);
+  background: rgba(255, 255, 255, 0.78);
   color: #334155;
   font-size: 11.5px;
   font-weight: 600;
@@ -991,7 +993,7 @@ const CAPEX_TONES = {
   gap: 4px;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+  transition: background-color 150ms var(--ease-out), border-color 150ms var(--ease-out), color 150ms var(--ease-out), transform 140ms var(--ease-out);
 }
 
 .dock-btn svg {
@@ -1238,7 +1240,7 @@ const CAPEX_TONES = {
 .verdict-badge {
   padding: 2px 7px;
   border-radius: 6px;
-  background: #eff6ff;
+  background: rgba(37, 99, 235, 0.09);
   color: #1d4ed8;
   font-weight: 700;
   white-space: nowrap;
@@ -1252,7 +1254,7 @@ const CAPEX_TONES = {
 }
 
 .exact-gap-pill {
-  padding: 2px 7px;
+  padding: 2px 6px;
   border-radius: 6px;
   font-size: 10.5px;
   font-weight: 600;
@@ -1316,8 +1318,8 @@ const CAPEX_TONES = {
 
 .surface-box {
   border-radius: 10px;
-  border: 1px solid #e2e8f0;
-  background: #f8fafc;
+  border: 1px solid rgba(24, 24, 27, 0.06);
+  background: rgba(241, 245, 249, 0.56);
   padding: 8px 10px;
   display: flex;
   flex-direction: column;

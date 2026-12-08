@@ -62,12 +62,69 @@
   --radius-card: 12px;
   --radius-control: 8px;
   --radius-tag: 6px;
-  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+
+  /* RemoveUI × Liquid Glass：数据大面板高不透明素净底板，控件保留轻透折射 */
+  --panel-plain-bg: rgba(250, 251, 253, 0.96);
+  --panel-plain-border: rgba(24, 24, 27, 0.1);
+  --panel-plain-shadow: 0 2px 6px rgba(24, 24, 27, 0.05), 0 12px 30px rgba(24, 24, 27, 0.08);
+  --control-glass-bg: rgba(255, 255, 255, 0.78);
+  --control-glass-blur: blur(18px) saturate(165%);
 
   font-family: var(--font-sans);
   line-height: 1.5;
   color: var(--text-primary);
   background-color: var(--surface-page);
+}
+
+::selection {
+  background: rgba(37, 99, 235, 0.18);
+  color: inherit;
+}
+
+input,
+textarea {
+  caret-color: var(--accent);
+}
+
+/* 全站定制 6px 细柔圆角滚动条（消除原生 Windows 粗灰条） */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(100, 116, 139, 0.34) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.32);
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.54);
+}
+
+/* 全站可点击按钮统一 140ms 物理按压微缩反馈 */
+button:not(:disabled) {
+  transition-timing-function: var(--ease-out);
+}
+
+button:active:not(:disabled):not([data-no-press]) {
+  transform: scale(0.97);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button:active:not(:disabled) {
+    transform: none;
+  }
 }
 
 * {
@@ -149,6 +206,28 @@ textarea {
   --felt-shadow-sm:
     inset 0 1px 0 rgba(255, 255, 255, 0.06),
     0 6px 20px rgba(0, 0, 0, 0.52);
+
+  --panel-plain-bg: rgba(22, 22, 25, 0.96);
+  --panel-plain-border: rgba(255, 255, 255, 0.1);
+  --panel-plain-shadow: 0 6px 18px rgba(0, 0, 0, 0.48), 0 18px 42px rgba(0, 0, 0, 0.58);
+  --control-glass-bg: rgba(24, 24, 28, 0.8);
+  --control-glass-blur: blur(18px) saturate(145%);
+}
+
+:root[data-theme="dark"] ::selection {
+  background: rgba(16, 232, 160, 0.24);
+}
+
+:root[data-theme="dark"] * {
+  scrollbar-color: rgba(161, 161, 170, 0.34) transparent;
+}
+
+:root[data-theme="dark"] *::-webkit-scrollbar-thumb {
+  background: rgba(161, 161, 170, 0.28);
+}
+
+:root[data-theme="dark"] *::-webkit-scrollbar-thumb:hover {
+  background: rgba(161, 161, 170, 0.48);
 }
 
 /* ==================== Atlas 暗夜黑：一体化悬浮磨砂顶部导航栏（纯炭灰） ==================== */
@@ -1121,4 +1200,165 @@ textarea {
 :root[data-theme="dark"] .city3d-station-pill .csp-tag {
   background: rgba(255, 255, 255, 0.1) !important;
   color: #e4e4e7 !important;
+}
+
+/* ==================== RemoveUI × Liquid Glass：素净数据大面板分层与 P0 暗黑补全 ==================== */
+/* 数据密读大面板统一采用高不透明素底，避免底层红蓝站点斑点透出干扰数字扫读 */
+.demand-left-island,
+.service-left-island,
+.demand-grid-drawer,
+.service-station-drawer,
+.site-drawer,
+.left-island .locations-card {
+  background: var(--panel-plain-bg) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border-color: var(--panel-plain-border) !important;
+  box-shadow: var(--panel-plain-shadow) !important;
+}
+
+/* 暗黑顶栏「报错单」按钮（修复白底浅字对比度失效） */
+:root[data-theme="dark"] .top-navbar .felt-report-btn {
+  background: rgba(255, 255, 255, 0.07) !important;
+  border-color: rgba(255, 255, 255, 0.16) !important;
+  color: #f4f4f5 !important;
+}
+
+:root[data-theme="dark"] .top-navbar .felt-report-btn:hover {
+  background: rgba(255, 255, 255, 0.13) !important;
+  border-color: rgba(255, 255, 255, 0.28) !important;
+  color: #ffffff !important;
+}
+
+:root[data-theme="dark"] .top-navbar .felt-report-btn.is-active {
+  background: rgba(16, 232, 160, 0.16) !important;
+  border-color: rgba(16, 232, 160, 0.44) !important;
+  color: #10e8a0 !important;
+}
+
+:root[data-theme="dark"] .top-navbar .felt-report-btn.has-unread {
+  background: rgba(239, 68, 68, 0.2) !important;
+  border-color: rgba(248, 113, 113, 0.45) !important;
+  color: #fecaca !important;
+}
+
+/* 暗黑新增选址底部摘要胶囊与展开对比面板（修复纯白底漏适配） */
+:root[data-theme="dark"] .floating-site-dock,
+:root[data-theme="dark"] .site-dock-card {
+  background: rgba(22, 22, 25, 0.88) !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.62) !important;
+  color: #e4e4e7 !important;
+}
+
+:root[data-theme="dark"] .floating-site-dock .dock-tag {
+  background: rgba(16, 232, 160, 0.16) !important;
+  color: #10e8a0 !important;
+}
+
+:root[data-theme="dark"] .floating-site-dock .dock-summary-strip,
+:root[data-theme="dark"] .floating-site-dock .dock-pending {
+  color: #d4d4d8 !important;
+}
+
+:root[data-theme="dark"] .floating-site-dock .ds-item.is-accent {
+  color: #10e8a0 !important;
+}
+
+:root[data-theme="dark"] .floating-site-dock .ds-sep {
+  color: rgba(255, 255, 255, 0.24) !important;
+}
+
+:root[data-theme="dark"] .floating-site-dock .dock-actions {
+  border-left-color: rgba(255, 255, 255, 0.14) !important;
+}
+
+:root[data-theme="dark"] .floating-site-dock .dock-btn,
+:root[data-theme="dark"] .site-dock-card .mini-action,
+:root[data-theme="dark"] .site-dock-card .dock-plan-control select {
+  background: rgba(39, 39, 44, 0.92) !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  color: #f4f4f5 !important;
+}
+
+:root[data-theme="dark"] .floating-site-dock .dock-btn:hover:not(:disabled),
+:root[data-theme="dark"] .site-dock-card .mini-action:hover:not(:disabled) {
+  background: rgba(16, 232, 160, 0.18) !important;
+  border-color: rgba(16, 232, 160, 0.42) !important;
+  color: #10e8a0 !important;
+}
+
+:root[data-theme="dark"] .floating-site-dock .dock-btn.is-expand {
+  background: rgba(16, 232, 160, 0.16) !important;
+  border-color: rgba(16, 232, 160, 0.36) !important;
+  color: #10e8a0 !important;
+}
+
+:root[data-theme="dark"] .floating-site-dock .dock-btn.is-curtain.is-active,
+:root[data-theme="dark"] .site-dock-card .mini-action.is-curtain.is-active {
+  background: #10e8a0 !important;
+  border-color: #10e8a0 !important;
+  color: #09090b !important;
+}
+
+:root[data-theme="dark"] .site-dock-card .view-tab-seg {
+  background: rgba(255, 255, 255, 0.08) !important;
+}
+
+:root[data-theme="dark"] .site-dock-card .view-tab-btn {
+  color: #a1a1aa !important;
+}
+
+:root[data-theme="dark"] .site-dock-card .view-tab-btn.is-active {
+  background: #27272c !important;
+  color: #10e8a0 !important;
+}
+
+:root[data-theme="dark"] .site-dock-card .surface-box,
+:root[data-theme="dark"] .site-dock-card .kpi-cell {
+  background: rgba(255, 255, 255, 0.04) !important;
+  border-color: rgba(255, 255, 255, 0.08) !important;
+}
+
+:root[data-theme="dark"] .site-dock-card .box-head,
+:root[data-theme="dark"] .site-dock-card .kc-val,
+:root[data-theme="dark"] .site-dock-card .jl-val {
+  color: #f4f4f5 !important;
+}
+
+:root[data-theme="dark"] .site-dock-card .accent-val,
+:root[data-theme="dark"] .site-dock-card .kc-val em,
+:root[data-theme="dark"] .site-dock-card .jl-val.is-after {
+  color: #10e8a0 !important;
+}
+
+:root[data-theme="dark"] .site-dock-card .verdict-badge {
+  background: rgba(16, 232, 160, 0.16) !important;
+  color: #10e8a0 !important;
+}
+
+/* 暗黑视野内站点胶囊与弹窗 + 比例尺轻底衬垫 + 底图缩略框描边 */
+:root[data-theme="dark"] .viewport-stations-pill {
+  background: rgba(24, 24, 28, 0.88) !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  color: #f4f4f5 !important;
+}
+
+:root[data-theme="dark"] .viewport-stations-popover {
+  background: rgba(22, 22, 25, 0.96) !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+  color: #e4e4e7 !important;
+}
+
+:root[data-theme="dark"] .felt-scale-bar {
+  background: rgba(18, 18, 22, 0.72) !important;
+  border: 1px solid rgba(255, 255, 255, 0.1) !important;
+  padding: 4px 8px !important;
+  border-radius: 8px !important;
+}
+
+:root[data-theme="dark"] .switcher-trigger {
+  border-color: rgba(255, 255, 255, 0.22) !important;
+  background: #1c1c20 !important;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.55) !important;
 }

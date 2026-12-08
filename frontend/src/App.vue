@@ -1970,8 +1970,10 @@ async function verifySessionOnBoot() {
       authState.value = 'authenticated'
       syncHashFromUrl()
     } else {
+      // 首次进入未登录保持登录页静默干净，仅在已有会话失效或服务异常时提示原因
+      const hadSessionBefore = Boolean(authUser.value)
       authUser.value = null
-      authNotice.value = status.message || '身份认证信息未提供，请先登录'
+      authNotice.value = hadSessionBefore ? (status.message || '当前登录会话已失效，请重新登录') : ''
       authState.value = 'unauthenticated'
       syncHashFromUrl()
     }

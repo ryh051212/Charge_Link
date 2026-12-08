@@ -1045,32 +1045,39 @@ const entryPreviewRoadLabel = computed(() => (
   color: var(--text-muted, #6b7487);
 }
 
+/* 去掉嵌套三列杂色小卡与地标重框，改素净发丝线网格直读数据 */
 .voronoi-tiles {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
+  gap: 0;
+  border-top: 1px solid rgba(15, 23, 42, 0.07);
+  border-bottom: 1px solid rgba(15, 23, 42, 0.07);
 }
 
 .v-tile {
-  padding: 6px 7px;
-  border-radius: 8px;
-  border: 1px solid rgba(15, 23, 42, 0.07);
+  padding: 7px 6px;
+  border-radius: 0;
+  border: none;
+  border-right: 1px solid rgba(15, 23, 42, 0.06);
+  background: transparent;
   display: flex;
   flex-direction: column;
   gap: 2px;
   min-width: 0;
 }
 
+.v-tile:last-child {
+  border-right: none;
+}
+
 .v-tile.is-primary {
-  background: #f5f3ff;
-  border-color: rgba(124, 58, 237, 0.22);
-  --v-accent: #7c3aed;
-  --v-track: rgba(124, 58, 237, 0.14);
+  background: transparent;
+  --v-accent: var(--accent, #2563eb);
+  --v-track: rgba(37, 99, 235, 0.14);
 }
 
 .v-tile.is-neutral {
-  background: #f8fafc;
-  border-color: rgba(15, 23, 42, 0.08);
+  background: transparent;
   --v-accent: #475569;
   --v-track: rgba(71, 85, 105, 0.14);
 }
@@ -1144,13 +1151,13 @@ const entryPreviewRoadLabel = computed(() => (
   display: flex;
   align-items: center;
   gap: 5px;
-  padding: 4px 6px;
-  border-radius: 7px;
-  border: 1px solid rgba(15, 23, 42, 0.07);
-  background: #f8fafc;
-  font-size: 10px;
+  padding: 4px 4px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  font-size: 10.5px;
   font-weight: 500;
-  color: #1e293b;
+  color: #334155;
 }
 
 .place-pin-badge {
