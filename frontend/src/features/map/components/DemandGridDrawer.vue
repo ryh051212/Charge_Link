@@ -62,6 +62,10 @@ const props = defineProps({
     type: Number,
     default: 56,
   },
+  operationalImpact: {
+    type: Object,
+    default: null,
+  },
 })
 
 const emit = defineEmits([
@@ -101,6 +105,16 @@ watch(
 )
 
 const showSubTabBar = computed(() => props.is3dMode && props.activeTab === 'demand')
+const selectedGridOpsImpact = computed(() => {
+  const gid = props.selectedGrid?.gridId
+  if (!gid || !(props.operationalImpact?.demandImpactByGridId instanceof Map)) return null
+  return props.operationalImpact.demandImpactByGridId.get(gid) || null
+})
+// 网格需求受抑详情默认折叠收起，点击才展开诱因站点与折算公式
+const opsDetailOpen = ref(false)
+watch(() => props.selectedGrid?.gridId || '', () => {
+  opsDetailOpen.value = false
+})
 const isShowing3DTab = computed(() => props.is3dMode && (activeSubTab.value === 'design3d' || props.activeTab !== 'demand'))
 const resolved3DConfig = computed(() => merge3DConfig(props.map3dConfig))
 const activeBuildingModeDesc = computed(() => (
@@ -170,9 +184,18 @@ onBeforeUnmount(() => {
   activeResizeCleanup = null
 })
 
-const demandIndex = computed(() => {
+const rawDemandIndex = computed(() => {
   const val = props.gridDetail?.demandIndex
   return typeof val === 'number' && Number.isFinite(val) ? val : null
+})
+
+// 网格自身主指标同步反映常障需求受抑后的有效释放指数
+const demandIndex = computed(() => {
+  const raw = rawDemandIndex.value
+  if (raw == null) return null
+  const ops = selectedGridOpsImpact.value
+  if (!ops) return raw
+  return Number((raw * ops.effectiveScaleFactor).toFixed(1))
 })
 
 const districtMean = computed(() => {
@@ -215,7 +238,9 @@ const stationCount = computed(() => (
 
 const estimatedOwners = computed(() => {
   const val = props.gridDetail?.estimatedOwnerScale
-  return typeof val === 'number' && Number.isFinite(val) ? val : null
+  if (typeof val !== 'number' || !Number.isFinite(val)) return null
+  const ops = selectedGridOpsImpact.value
+  return ops ? Number((val * ops.effectiveScaleFactor).toFixed(1)) : val
 })
 
 const ownersPerStationText = computed(() => {
@@ -608,6 +633,39 @@ const periodLabel = computed(() => (
         <button type="button" @click="emit('open-grid-analysis', 'sites')">以此格为中心选址</button>
       </div>
 
+      <!-- CL-OPS-STD v1.0 网格需求受抑联动（融入抽屉发丝线风：默认折叠为单行，点击才展开详细诱因） -->
+      <section
+        v-if="selectedGridOpsImpact"
+        class="grid-ops-fold"
+        :class="{ 'is-open': opsDetailOpen }"
+        aria-label="网格需求受抑联动标注"
+      >
+        <button
+          type="button"
+          class="gos-toggle"
+          :aria-expanded="opsDetailOpen"
+          @click="opsDetailOpen = !opsDetailOpen"
+        >
+          <span class="gos-left">
+            <span class="gos-dot" aria-hidden="true"></span>
+            <span>常障需求受抑</span>
+          </span>
+          <span class="gos-right">
+            <span class="gos-pill">-{{ selectedGridOpsImpact.suppressionPct }}%</span>
+            <svg class="gos-chevron" :class="{ 'is-open': opsDetailOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+        </button>
+        <div v-if="opsDetailOpen" class="gos-body">
+          <p class="gos-desc">{{ selectedGridOpsImpact.reason }}</p>
+          <p v-if="rawDemandIndex != null && demandIndex != null" class="gos-effective">
+            原始需求 {{ rawDemandIndex.toFixed(1) }} → 有效释放
+            <strong>{{ demandIndex.toFixed(1) }}</strong>（下方主指标与估算车主已同步折减）
+          </p>
+        </div>
+      </section>
+
       <!-- 1. 相对需求指数 Hero -->
       <section class="demand-hero">
         <div class="hero-top">
@@ -615,7 +673,7 @@ const periodLabel = computed(() => (
             <svg class="mini-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
               <path d="M2.2 10.6V6.8M5.4 10.6V3.4M8.6 10.6V5.2M11.8 10.6V2.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
             </svg>
-            <span>相对需求指数</span>
+            <span>{{ selectedGridOpsImpact ? '有效需求指数' : '相对需求指数' }}</span>
           </span>
           <span class="rank-pill">{{ rankText }}</span>
         </div>
@@ -1792,5 +1850,100 @@ const periodLabel = computed(() => (
   font-size: 12px;
   line-height: 1.6;
   color: #64748b;
+}
+
+.grid-ops-fold {
+  margin-bottom: 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(15, 23, 42, 0.025);
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.grid-ops-fold.is-open {
+  border-color: rgba(162, 28, 175, 0.26);
+  background: rgba(162, 28, 175, 0.045);
+}
+
+.gos-toggle {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 7px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  color: var(--text-primary, #0f172a);
+}
+
+.gos-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.gos-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #a21caf;
+  flex: none;
+}
+
+.gos-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.gos-pill {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #86198f;
+}
+
+.gos-chevron {
+  width: 12px;
+  height: 12px;
+  color: var(--text-muted, #64748b);
+  transition: transform 160ms ease;
+}
+
+.gos-chevron.is-open {
+  transform: rotate(180deg);
+}
+
+.gos-body {
+  padding: 6px 10px 8px;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.gos-desc,
+.gos-effective {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-secondary, #475569);
+}
+
+.gos-effective strong {
+  color: #86198f;
+}
+
+:global(:root[data-theme='dark']) .grid-ops-fold {
+  border-color: rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+:global(:root[data-theme='dark']) .gos-pill,
+:global(:root[data-theme='dark']) .gos-effective strong {
+  color: #f0abfc;
 }
 </style>

@@ -40,6 +40,7 @@ from backend.error_reports import (
     import_legacy_bridge_reports,
     list_error_reports,
     mark_all_error_reports_read,
+    resolve_sibling_bay_reports,
     update_error_report,
 )
 from backend.error_reports_bridge import (
@@ -49,16 +50,38 @@ from backend.error_reports_bridge import (
     derive_category_from_faults,
     detect_lan_ip,
     find_fault_photo,
+    find_survey_photo,
     load_or_create_pair_token,
     now_iso,
     publish_sse_event,
     reset_pair_token,
     resolve_legacy_apk_file,
     resolve_legacy_reports_file,
+    resolve_legacy_surveys_file,
     save_fault_photos,
+    save_survey_photos,
     subscribe_sse,
     to_cl_proto_ticket,
     unsubscribe_sse,
+)
+from backend.mobile_collab import (
+    ack_active_dispatch,
+    cancel_dispatch_task,
+    cancel_dispatches_for_station,
+    count_pending_field_surveys,
+    create_bay_lock,
+    create_dispatch_task,
+    create_field_survey,
+    delete_field_survey,
+    get_latest_dispatch,
+    import_legacy_surveys,
+    list_bay_locks,
+    list_dispatch_history,
+    list_field_surveys,
+    review_field_survey,
+    submit_field_survey_reply,
+    update_bay_lock,
+    update_field_survey_photos,
 )
 from backend.qr_svg import make_qr_svg
 from backend.routers.auth import read_session_from_request, require_auth
@@ -121,6 +144,9 @@ class ErrorReportResponse(BaseModel):
     fault_codes: list[str] = Field(default_factory=list)
     fault_labels: list[str] = Field(default_factory=list)
     photo_urls: list[str] = Field(default_factory=list)
+    after_photo_urls: list[str] = Field(default_factory=list)
+    repair_actions: list[str] = Field(default_factory=list)
+    operator_id: str = ""
     device_id: str = ""
     device_info: dict[str, Any] = Field(default_factory=dict)
     scenario: str = ""
@@ -157,6 +183,84 @@ class ErrorReportUpdateRequest(BaseModel):
 class ClProtoStatusPatchRequest(BaseModel):
     status: DispatchStage
     pc_remark: str = Field(default="", max_length=500)
+    after_photos: list[Any] = Field(default_factory=list)
+    repair_actions: list[str] = Field(default_factory=list)
+    operator_id: str = Field(default="", max_length=60)
+
+
+class DispatchPushRequest(BaseModel):
+    from_station: str = Field(min_length=1, max_length=120)
+    to_station: str = Field(min_length=1, max_length=120)
+    bay_id: str = Field(default="", max_length=30)
+    load_pct: int = Field(default=92, ge=10, le=100)
+    wait_min: int = Field(default=22, ge=0, le=120)
+    save_min: int = Field(default=16, ge=1, le=90)
+    voucher_yuan: int = Field(default=8, ge=0, le=50)
+    reason: str = Field(default="", max_length=240)
+    operator: str = Field(default="PC 调度中心", max_length=60)
+    ticket_ref: str = Field(default="", max_length=40)
+    dispatch_kind: Literal["REROUTE", "RECOMMEND", "OFFPEAK"] = "REROUTE"
+    linked_task_id: str = Field(default="", max_length=40)
+    spatial_snapshot: dict[str, Any] = Field(default_factory=dict)
+    auto_lock_station_id: str = Field(default="", max_length=80)
+    auto_lock_bay_id: str = Field(default="", max_length=30)
+    auto_lock_plate: str = Field(default="", max_length=30)
+
+
+class DispatchAckRequest(BaseModel):
+    action: Literal["accepted", "dismissed"] = "accepted"
+    driver_id: str = Field(default="owner_1388821", max_length=60)
+
+
+class SurveyReviewRequest(BaseModel):
+    status: Literal["APPROVED", "REJECTED", "SUBMITTED", "DISPATCHED"]
+    review_note: str = Field(default="", max_length=400)
+
+
+class SurveyDispatchRequest(BaseModel):
+    station_id: str = Field(default="", max_length=80)
+    station_name: str = Field(min_length=1, max_length=120)
+    lng: float | None = Field(default=None, ge=-180, le=180)
+    lat: float | None = Field(default=None, ge=-90, le=90)
+    planned_dc: int = Field(default=10, ge=0, le=200)
+    planned_ac: int = Field(default=2, ge=0, le=200)
+    checklist: list[str] = Field(default_factory=list)
+    pc_note: str = Field(default="", max_length=500)
+    surveyor_id: str = Field(default="survey_weidu_03", max_length=60)
+    linked_task_id: str = Field(default="", max_length=40)
+    spatial_snapshot: dict[str, Any] = Field(default_factory=dict)
+
+
+class SurveyReplyRequest(BaseModel):
+    dc_count: int = Field(default=10, ge=0, le=200)
+    ac_count: int = Field(default=2, ge=0, le=200)
+    tags: list[str] = Field(default_factory=list)
+    note: str = Field(default="", max_length=500)
+    surveyor_id: str = Field(default="survey_weidu_03", max_length=60)
+    photos: list[Any] = Field(default_factory=list)
+
+
+class BayLockCreateRequest(BaseModel):
+    station_id: str = Field(default="", max_length=80)
+    station_name: str = Field(min_length=1, max_length=120)
+    bay_id: str = Field(min_length=1, max_length=30)
+    plate: str = Field(default="豫K·D89201", max_length=30)
+    driver_id: str = Field(default="owner_weidu_01", max_length=60)
+    source: str = Field(default="车主移动端锁桩", max_length=80)
+    eta_min: int = Field(default=8, ge=1, le=60)
+    duration_min: int = Field(default=15, ge=5, le=60)
+    linked_task_id: str = Field(default="", max_length=40)
+    note: str = Field(default="", max_length=300)
+    spatial_snapshot: dict[str, Any] = Field(default_factory=dict)
+
+
+class BayLockUpdateRequest(BaseModel):
+    action: Literal["extend", "release", "checkin", "transfer"]
+    extend_min: int = Field(default=10, ge=5, le=30)
+    new_station_id: str = Field(default="", max_length=80)
+    new_station_name: str = Field(default="", max_length=120)
+    new_bay_id: str = Field(default="", max_length=30)
+    note: str = Field(default="", max_length=300)
 
 
 def _request_port(request: Request, fallback: int = 8000) -> int:
@@ -333,12 +437,28 @@ def patch_error_report(
     if updates.get("status") in {"processing", "resolved"} or updates.get("dispatch_stage") in {"ACKED", "DISPATCHED", "RESOLVED"}:
         if "is_read" not in updates:
             updates["is_read"] = True
+    siblings: list[dict[str, Any]] = []
+    auto_cancelled_dispatches: list[dict[str, Any]] = []
     with get_db_connection() as conn:
         updated = update_error_report(conn, report_id, updates)
+        if updated and (updated.get("status") == "resolved" or updated.get("dispatch_stage") == "RESOLVED"):
+            siblings = resolve_sibling_bay_reports(conn, updated)
+            try:
+                auto_cancelled_dispatches = cancel_dispatches_for_station(
+                    conn,
+                    updated.get("station_name", ""),
+                    updated.get("ticket_code", ""),
+                )
+            except Exception:
+                auto_cancelled_dispatches = []
         unread_count = _safe_unread_count(conn) if updated else 0
     if not updated:
         return JSONResponse(status_code=404, content={"error": f"报错单 #{report_id} 不存在"})
     publish_sse_event("fault.updated", {"report": updated, "ticket": to_cl_proto_ticket(updated), "unread_count": unread_count})
+    for sib in siblings:
+        publish_sse_event("fault.updated", {"report": sib, "ticket": to_cl_proto_ticket(sib), "unread_count": unread_count})
+    for disp in auto_cancelled_dispatches:
+        publish_sse_event("dispatch.updated", {"dispatch": disp})
     return updated
 
 
@@ -562,14 +682,39 @@ def cl_proto_patch_fault_report(
     }
     if payload.pc_remark.strip():
         updates["handle_note"] = payload.pc_remark.strip()
+    if payload.repair_actions:
+        updates["repair_actions_json"] = json.dumps(
+            [str(x)[:40] for x in payload.repair_actions[:8]], ensure_ascii=False
+        )
+    if payload.operator_id.strip():
+        updates["operator_id"] = payload.operator_id.strip()[:60]
+    siblings: list[dict[str, Any]] = []
     with get_db_connection() as conn:
+        if payload.after_photos:
+            after_urls = save_fault_photos(ticket_ref, payload.after_photos, prefix="after")
+            if after_urls:
+                updates["after_photo_urls_json"] = json.dumps(after_urls, ensure_ascii=False)
         updated = update_error_report(conn, ticket_ref, updates)
+        if updated and (updated.get("status") == "resolved" or updated.get("dispatch_stage") == "RESOLVED"):
+            siblings = resolve_sibling_bay_reports(conn, updated)
         unread_count = _safe_unread_count(conn) if updated else 0
     if not updated:
         return JSONResponse(status_code=404, content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "TICKET_NOT_FOUND"})
     ticket = to_cl_proto_ticket(updated)
     publish_sse_event("fault.updated", {"report": updated, "ticket": ticket, "unread_count": unread_count})
+    for sib in siblings:
+        publish_sse_event("fault.updated", {"report": sib, "ticket": to_cl_proto_ticket(sib), "unread_count": unread_count})
     return {"protocol": PROTOCOL_VERSION, "ok": True, "item": ticket}
+
+
+@router.get("/api/v1/fault-reports/{ticket_ref}/after-photos/{idx}")
+def cl_proto_get_after_photo(ticket_ref: str, idx: int):
+    """安全返回运维端上传的修后验收照片。"""
+    found = find_fault_photo(ticket_ref, idx, prefix="after")
+    if not found:
+        return JSONResponse(status_code=404, content={"error": "修后照片不存在"})
+    raw_bytes, mime = found
+    return Response(content=raw_bytes, media_type=mime, headers={"Cache-Control": "public, max-age=86400"})
 
 
 @router.get("/api/v1/fault-reports/{ticket_ref}/photos/{idx}")
@@ -580,6 +725,357 @@ def cl_proto_get_fault_photo(ticket_ref: str, idx: int):
         return JSONResponse(status_code=404, content={"error": "照片不存在"})
     raw_bytes, mime = found
     return Response(content=raw_bytes, media_type=mime, headers={"Cache-Control": "public, max-age=86400"})
+
+
+# =====================================================================
+# 3. 双端动态改道调度（PC / 运维 -> 车主）& 外业实景勘察（勘察 -> PC 审核）
+# =====================================================================
+
+
+@router.get("/api/v1/dispatch/active")
+def cl_proto_get_active_dispatch():
+    """手机车主端与运维端查询当前生效的动态改道调度。"""
+    with get_db_connection() as conn:
+        dispatch = get_latest_dispatch(conn)
+    return {"protocol": PROTOCOL_VERSION, "ok": True, "dispatch": dispatch}
+
+
+@router.post("/api/v1/dispatch/push", status_code=201)
+def cl_proto_push_dispatch(request: Request, payload: DispatchPushRequest):
+    """PC 端或运维端向车主下发动态改道/智能推荐/错峰引导，可选联动预锁保障枪位。"""
+    if not _authorize_pair_token_or_session(request):
+        return JSONResponse(status_code=401, content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "UNAUTHORIZED"})
+    auto_lock: dict[str, Any] | None = None
+    with get_db_connection() as conn:
+        created = create_dispatch_task(
+            conn,
+            from_station=payload.from_station,
+            to_station=payload.to_station,
+            bay_id=payload.bay_id,
+            load_pct=payload.load_pct,
+            wait_min=payload.wait_min,
+            save_min=payload.save_min,
+            voucher_yuan=payload.voucher_yuan,
+            reason=payload.reason,
+            operator=payload.operator,
+            ticket_ref=payload.ticket_ref,
+            dispatch_kind=payload.dispatch_kind,
+            linked_task_id=payload.linked_task_id,
+            spatial_snapshot=payload.spatial_snapshot,
+        )
+        if payload.auto_lock_bay_id.strip():
+            auto_lock = create_bay_lock(
+                conn,
+                station_id=payload.auto_lock_station_id,
+                station_name=payload.to_station,
+                bay_id=payload.auto_lock_bay_id,
+                plate=payload.auto_lock_plate or "豫K·推荐保障",
+                source=f"智能推荐联动预锁（{payload.to_station}）",
+                eta_min=max(3, min(20, payload.save_min)),
+                duration_min=15,
+                linked_task_id=created["ticket_ref"],
+                note=f"随推荐/分流令 {created['ticket_ref']} 自动预锁保障枪位",
+                spatial_snapshot=payload.spatial_snapshot,
+            )
+    publish_sse_event("dispatch.pushed", {"dispatch": created})
+    if auto_lock:
+        publish_sse_event("bay_lock.created", {"bay_lock": auto_lock})
+    return {"protocol": PROTOCOL_VERSION, "ok": True, "dispatch": created, "bay_lock": auto_lock}
+
+
+@router.post("/api/v1/dispatch/ack")
+def cl_proto_ack_dispatch(payload: DispatchAckRequest):
+    """手机车主端滑动领券接单或忽略改道调度。"""
+    with get_db_connection() as conn:
+        updated = ack_active_dispatch(conn, action=payload.action, driver_id=payload.driver_id)
+    publish_sse_event("dispatch.acked", {"dispatch": updated})
+    return {"protocol": PROTOCOL_VERSION, "ok": True, "dispatch": updated}
+
+
+@router.post("/api/v1/dispatch/cancel")
+def cl_proto_cancel_dispatch(request: Request, task_id: int | None = Query(default=None)):
+    """PC 端撤销当前生效中的改道调度。"""
+    if not _authorize_pair_token_or_session(request):
+        return JSONResponse(status_code=401, content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "UNAUTHORIZED"})
+    with get_db_connection() as conn:
+        updated = cancel_dispatch_task(conn, task_id=task_id)
+    publish_sse_event("dispatch.updated", {"dispatch": updated})
+    return {"protocol": PROTOCOL_VERSION, "ok": True, "dispatch": updated}
+
+
+@router.get("/api/collab/dispatch")
+def desktop_get_collab_dispatch(
+    limit: int = Query(default=20, ge=1, le=100),
+    _user: dict = Depends(require_auth),
+):
+    """PC 端双端协同中心：拉取当前调度状态与历史下发/车主回执流水。"""
+    with get_db_connection() as conn:
+        active = get_latest_dispatch(conn)
+        history = list_dispatch_history(conn, limit=limit)
+    return {"active": active, "history": history}
+
+
+@router.get("/api/v1/surveys")
+def cl_proto_list_surveys(limit: int = Query(default=60, ge=1, le=200)):
+    """勘察端图库与 PC 端拉取外业勘察采点列表。"""
+    with get_db_connection() as conn:
+        result = list_field_surveys(conn, limit=limit, offset=0)
+    return {"protocol": PROTOCOL_VERSION, "ok": True, "items": result["items"]}
+
+
+@router.post("/api/v1/surveys", status_code=201)
+def cl_proto_create_survey(request: Request, body: dict[str, Any]):
+    """勘察端上传水印实景照与 S08 交直流枪数核验记录（需配对码或桌面登录）。"""
+    if not _authorize_pair_token_or_session(request):
+        return JSONResponse(
+            status_code=401,
+            content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "PAIR_TOKEN_INVALID", "message": "配对码不匹配或已重置"},
+        )
+    station_name = str(body.get("station_name") or "").strip()
+    if not station_name:
+        return JSONResponse(
+            status_code=400,
+            content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "STATION_NAME_REQUIRED", "message": "缺少站点名称"},
+        )
+    raw_lng = body.get("lng")
+    raw_lat = body.get("lat")
+    lng = float(raw_lng) if raw_lng is not None else None
+    lat = float(raw_lat) if raw_lat is not None else None
+    with get_db_connection() as conn:
+        created = create_field_survey(
+            conn,
+            station_id=str(body.get("station_id") or ""),
+            station_name=station_name,
+            lng=lng,
+            lat=lat,
+            dc_count=int(body.get("dc_count") or 0),
+            ac_count=int(body.get("ac_count") or 0),
+            s08_dc=int(body.get("s08_dc") or 0),
+            s08_ac=int(body.get("s08_ac") or 0),
+            tags=[str(t) for t in list(body.get("tags") or [])],
+            note=str(body.get("note") or ""),
+            surveyor_id=str(body.get("surveyor_id") or "survey_weidu_03"),
+        )
+        photos_in = list(body.get("photos") or [])
+        if photos_in:
+            photo_urls = save_survey_photos(created["survey_id"], photos_in)
+            if photo_urls:
+                updated = update_field_survey_photos(conn, created["id"], photo_urls)
+                if updated:
+                    created = updated
+        pending_count = count_pending_field_surveys(conn)
+    publish_sse_event("survey.created", {"survey": created, "pending_count": pending_count})
+    return {"protocol": PROTOCOL_VERSION, "ok": True, "item": created}
+
+
+@router.get("/api/v1/surveys/{survey_id}/photos/{idx}")
+def cl_proto_get_survey_photo(survey_id: str, idx: int):
+    """安全返回外业勘察端上传的水印实景照片。"""
+    found = find_survey_photo(survey_id, idx)
+    if not found:
+        return JSONResponse(status_code=404, content={"error": "勘察照片不存在"})
+    raw_bytes, mime = found
+    return Response(content=raw_bytes, media_type=mime, headers={"Cache-Control": "public, max-age=86400"})
+
+
+@router.get("/api/collab/surveys")
+def desktop_list_collab_surveys(
+    status: str = Query(default="", description="按审核状态筛选：SUBMITTED / APPROVED / REJECTED"),
+    keyword: str = Query(default="", description="按站名、勘察号、勘察员或标签检索"),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    _user: dict = Depends(require_auth),
+):
+    """PC 端双端协同中心：查询外业勘察审核列表与待审计数。"""
+    with get_db_connection() as conn:
+        return list_field_surveys(conn, status=status or None, keyword=keyword or None, limit=limit, offset=offset)
+
+
+@router.patch("/api/collab/surveys/{survey_ref}")
+def desktop_review_collab_survey(
+    survey_ref: str,
+    payload: SurveyReviewRequest,
+    user: dict = Depends(require_auth),
+):
+    """PC 端审核外业勘察记录（审核入库 APPROVED / 退回 REJECTED），同步广播 SSE。"""
+    with get_db_connection() as conn:
+        updated = review_field_survey(
+            conn,
+            survey_ref,
+            status=payload.status,
+            review_note=payload.review_note,
+            reviewed_by=str(user.get("username") or "admin"),
+        )
+        pending_count = count_pending_field_surveys(conn) if updated else 0
+    if not updated:
+        return JSONResponse(status_code=404, content={"error": f"勘察记录 {survey_ref} 不存在"})
+    publish_sse_event("survey.updated", {"survey": updated, "pending_count": pending_count})
+    return updated
+
+
+@router.delete("/api/collab/surveys/{survey_ref}")
+def desktop_delete_collab_survey(
+    survey_ref: str,
+    _user: dict = Depends(require_auth),
+):
+    """PC 端删除单条外业勘察记录。"""
+    with get_db_connection() as conn:
+        deleted = delete_field_survey(conn, survey_ref)
+        pending_count = count_pending_field_surveys(conn)
+    if not deleted:
+        return JSONResponse(status_code=404, content={"error": f"勘察记录 {survey_ref} 不存在"})
+    publish_sse_event("survey.deleted", {"survey_ref": survey_ref, "pending_count": pending_count})
+    return {"deleted": True, "survey_ref": survey_ref}
+
+
+@router.post("/api/collab/surveys/import-bridge")
+def desktop_import_bridge_surveys(_user: dict = Depends(require_auth)):
+    """幂等导入 ChargeLink_AI 旧桥接文件中的外业勘察记录。"""
+    with get_db_connection() as conn:
+        result = import_legacy_surveys(conn, resolve_legacy_surveys_file())
+        pending_count = count_pending_field_surveys(conn)
+    if result["imported_count"] > 0:
+        for item in result["items"]:
+            publish_sse_event("survey.created", {"survey": item, "pending_count": pending_count})
+    return {
+        "imported_count": result["imported_count"],
+        "pending_count": pending_count,
+    }
+
+
+@router.post("/api/collab/surveys/dispatch", status_code=201)
+def desktop_dispatch_prospect_survey(
+    payload: SurveyDispatchRequest,
+    user: dict = Depends(require_auth),
+):
+    """PC 在 3D 选址勘探视图一键保存当前机位快照并外派勘察员实地核验。"""
+    with get_db_connection() as conn:
+        created = create_field_survey(
+            conn,
+            station_id=payload.station_id,
+            station_name=payload.station_name,
+            lng=payload.lng,
+            lat=payload.lat,
+            s08_dc=payload.planned_dc,
+            s08_ac=payload.planned_ac,
+            tags=["3D选址核验", *payload.checklist[:3]],
+            note="",
+            surveyor_id=payload.surveyor_id,
+            status="DISPATCHED",
+            task_type="PROSPECT_VERIFY",
+            checklist=payload.checklist,
+            pc_note=payload.pc_note or f"由 {user.get('username') or 'admin'} 从 3D 选址勘探派发实地核验",
+            linked_task_id=payload.linked_task_id,
+            spatial_snapshot=payload.spatial_snapshot,
+        )
+        pending_count = count_pending_field_surveys(conn)
+    publish_sse_event("survey.dispatched", {"survey": created, "pending_count": pending_count})
+    return {"protocol": PROTOCOL_VERSION, "ok": True, "item": created}
+
+
+@router.post("/api/v1/surveys/{survey_ref}/reply")
+def cl_proto_reply_prospect_survey(
+    request: Request,
+    survey_ref: str,
+    payload: SurveyReplyRequest,
+):
+    """勘察员实地核验回传结论、实测枪数与现场照，保留 PC 原 3D spatial_snapshot 以便一键回原位。"""
+    if not _authorize_pair_token_or_session(request):
+        return JSONResponse(status_code=401, content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "UNAUTHORIZED"})
+    photo_urls = save_survey_photos(survey_ref, payload.photos) if payload.photos else []
+    with get_db_connection() as conn:
+        updated = submit_field_survey_reply(
+            conn,
+            survey_ref,
+            dc_count=payload.dc_count,
+            ac_count=payload.ac_count,
+            tags=payload.tags,
+            note=payload.note,
+            surveyor_id=payload.surveyor_id,
+            photo_urls=photo_urls,
+        )
+        pending_count = count_pending_field_surveys(conn) if updated else 0
+    if not updated:
+        return JSONResponse(status_code=404, content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "SURVEY_NOT_FOUND"})
+    publish_sse_event("survey.returned", {"survey": updated, "pending_count": pending_count})
+    return {"protocol": PROTOCOL_VERSION, "ok": True, "item": updated}
+
+
+# =====================================================================
+# 4. 车主预约锁桩（手机车主端 <-> PC 3D 枪位实时双向同步）
+# =====================================================================
+
+
+@router.get("/api/v1/bay-locks")
+def cl_proto_list_bay_locks(
+    status: str = Query(default=""),
+    station_id: str = Query(default=""),
+    limit: int = Query(default=50, ge=1, le=200),
+):
+    """移动端与外部查询当前预约锁桩记录。"""
+    with get_db_connection() as conn:
+        result = list_bay_locks(conn, status=status or None, station_id=station_id or None, limit=limit)
+    return {"protocol": PROTOCOL_VERSION, "ok": True, **result}
+
+
+@router.get("/api/collab/bay-locks")
+def desktop_list_bay_locks(
+    status: str = Query(default=""),
+    station_id: str = Query(default=""),
+    limit: int = Query(default=50, ge=1, le=200),
+    _user: dict = Depends(require_auth),
+):
+    """PC 统一调配工作台查询车主预约锁桩列表。"""
+    with get_db_connection() as conn:
+        return list_bay_locks(conn, status=status or None, station_id=station_id or None, limit=limit)
+
+
+@router.post("/api/v1/bay-locks", status_code=201)
+@router.post("/api/collab/bay-locks", status_code=201)
+def create_mobile_bay_lock(request: Request, payload: BayLockCreateRequest):
+    """车主端发起 15 分钟预约锁桩，或 PC 3D 枪位为车主代锁。"""
+    if not _authorize_pair_token_or_session(request):
+        return JSONResponse(status_code=401, content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "UNAUTHORIZED"})
+    with get_db_connection() as conn:
+        created = create_bay_lock(
+            conn,
+            station_id=payload.station_id,
+            station_name=payload.station_name,
+            bay_id=payload.bay_id,
+            plate=payload.plate,
+            driver_id=payload.driver_id,
+            source=payload.source,
+            eta_min=payload.eta_min,
+            duration_min=payload.duration_min,
+            linked_task_id=payload.linked_task_id,
+            note=payload.note,
+            spatial_snapshot=payload.spatial_snapshot,
+        )
+    publish_sse_event("bay_lock.created", {"bay_lock": created})
+    return {"protocol": PROTOCOL_VERSION, "ok": True, "item": created}
+
+
+@router.patch("/api/v1/bay-locks/{lock_ref}")
+@router.patch("/api/collab/bay-locks/{lock_ref}")
+def patch_mobile_bay_lock(request: Request, lock_ref: str, payload: BayLockUpdateRequest):
+    """延锁 / 释放 / 到站插枪核销 / 故障保底转锁。"""
+    if not _authorize_pair_token_or_session(request):
+        return JSONResponse(status_code=401, content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "UNAUTHORIZED"})
+    with get_db_connection() as conn:
+        updated = update_bay_lock(
+            conn,
+            lock_ref,
+            action=payload.action,
+            extend_min=payload.extend_min,
+            new_station_id=payload.new_station_id,
+            new_station_name=payload.new_station_name,
+            new_bay_id=payload.new_bay_id,
+            note=payload.note,
+        )
+    if not updated:
+        return JSONResponse(status_code=404, content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "LOCK_NOT_FOUND"})
+    publish_sse_event("bay_lock.updated", {"bay_lock": updated})
+    return {"protocol": PROTOCOL_VERSION, "ok": True, "item": updated}
 
 
 @router.get("/api/v1/events/stream")

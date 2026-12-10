@@ -1,0 +1,824 @@
+<script setup>
+import { computed, ref, watch } from 'vue'
+import {
+  FALLBACK_PHOTO_SVG,
+  INBOX_RECORD_STATUS,
+  INBOX_ROLES,
+} from '../models/stationInboxModel.js'
+import InboxPageScopeSelect from './InboxPageScopeSelect.vue'
+import InboxRoleIcon from './InboxRoleIcon.vue'
+
+// 模块二：回传处理单（简洁左右主从布局：左列精炼工单清单 + 右列单页核验与处置卡）
+
+const props = defineProps({
+  records: {
+    type: Array,
+    default: () => [],
+  },
+  selectedRecordId: {
+    type: String,
+    default: '',
+  },
+  triageKind: {
+    type: String,
+    default: 'all',
+  },
+  triageRole: {
+    type: String,
+    default: 'all',
+  },
+  kindCounts: {
+    type: Object,
+    default: () => ({ all: 0, wrong_bay: 0, gps_drift: 0 }),
+  },
+  flashConfirmId: {
+    type: String,
+    default: '',
+  },
+  darkTheme: {
+    type: Boolean,
+    default: false,
+  },
+})
+
+const emit = defineEmits([
+  'select-record',
+  'update:triageKind',
+  'update:triageRole',
+  'quick-reassign',
+  'quick-false-alarm',
+  'revert-cover',
+  'adopt-record',
+  'update-status',
+  'push-reroute',
+  'delete-record',
+  'open-lightbox',
+  'open-quickfix',
+  'open-context',
+  'go-stations',
+  'reset',
+])
+
+const scopeOptions = computed(() => [
+  { value: 'all', label: `全部处理单 (${props.kindCounts.all ?? 0})` },
+  { value: 'wrong_bay', label: `枪号冲突 (${props.kindCounts.wrong_bay ?? 0})` },
+  { value: 'gps_drift', label: `围栏漂移 (${props.kindCounts.gps_drift ?? 0})` },
+])
+
+// 区分「无待处理回传单」与「角色/类型筛选过滤为空」
+const emptyStateMeta = computed(() => {
+  const totalAll = props.kindCounts?.all ?? 0
+  const roleKey = props.triageRole
+  const kindKey = props.triageKind
+  const roleName = INBOX_ROLES[roleKey]?.name || roleKey
+  const kindLabel = kindKey === 'wrong_bay' ? '枪号冲突' : kindKey === 'gps_drift' ? '围栏漂移' : '全部处理单'
+
+  if (totalAll === 0 && roleKey === 'all') {
+    return {
+      isFiltered: false,
+      title: '当前暂无待处理回传单',
+      desc: '移动端三端回传均已同步处理，可前往站点实况查看实时枪位状态。',
+      primaryLabel: '前往站点实况',
+      primaryAction: 'stations',
+      secondaryLabel: '',
+    }
+  }
+  if (roleKey !== 'all' && kindKey !== 'all') {
+    return {
+      isFiltered: true,
+      title: '当前筛选下暂无回传单',
+      desc: `已按右侧「${roleName}」和「${kindLabel}」同时过滤，可先清除角色筛选。`,
+      primaryLabel: `清除「${roleName}」筛选`,
+      primaryAction: 'clear-role',
+      secondaryLabel: '重置全部筛选',
+    }
+  }
+  if (roleKey !== 'all') {
+    return {
+      isFiltered: true,
+      title: `「${roleName}」端暂无匹配回传单`,
+      desc: `右侧信息流已锁定「${roleName}」角色，清除后可查看全部待处理单据。`,
+      primaryLabel: `清除「${roleName}」筛选`,
+      primaryAction: 'clear-role',
+      secondaryLabel: '',
+    }
+  }
+  return {
+    isFiltered: true,
+    title: `当前暂无「${kindLabel}」类回传`,
+    desc: `全部处理队列中还有 ${totalAll} 条其他类型单据等待处理。`,
+    primaryLabel: '查看全部处理单',
+    primaryAction: 'clear-kind',
+    secondaryLabel: '',
+  }
+})
+
+function handleEmptyPrimary() {
+  const act = emptyStateMeta.value.primaryAction
+  if (act === 'clear-role') {
+    emit('update:triageRole', 'all')
+  } else if (act === 'clear-kind') {
+    emit('update:triageKind', 'all')
+  } else {
+    emit('go-stations')
+  }
+}
+
+const activeId = ref('')
+const remarkDraft = ref('')
+
+// 默认高亮第一条有效单；当外部选中特定单据（如点击手机实时推送提醒）时自动同步
+watch(
+  [() => props.selectedRecordId, () => props.records],
+  ([extId, list]) => {
+    const items = Array.isArray(list) ? list : []
+    if (extId && items.some(r => r.id === extId)) {
+      activeId.value = extId
+      return
+    }
+    if (!items.some(r => r.id === activeId.value)) {
+      activeId.value = items[0]?.id || ''
+    }
+  },
+  { immediate: true },
+)
+
+const activeRecord = computed(() => (
+  props.records.find(r => r.id === activeId.value) || props.records[0] || null
+))
+
+watch(activeId, () => {
+  remarkDraft.value = ''
+})
+
+function selectRecord(rec) {
+  if (!rec) return
+  activeId.value = rec.id
+  emit('select-record', rec.id)
+}
+
+function statusMeta(r) {
+  if (!r) return { label: '待处理', tone: 'warn' }
+  if (r.status === 'closed') return { label: '已解决', tone: 'ok' }
+  if (r.uploadIssue) return { label: '待纠错', tone: 'danger' }
+  if (r.status === 'unread') return { label: '待处理', tone: 'danger' }
+  if (r.status === 'awaiting') return { label: '已派单', tone: 'sky' }
+  if (r.status === 'needmore') return { label: '待补件', tone: 'warn' }
+  return { label: INBOX_RECORD_STATUS[r.status]?.label || '待处理', tone: 'warn' }
+}
+
+function primaryTag(r) {
+  if (r.uploadIssue?.code === 'wrong_bay') return '枪号冲突'
+  if (r.uploadIssue?.code === 'gps_drift') return '围栏漂移'
+  if (Array.isArray(r.flags) && r.flags.length) return r.flags[0]
+  return r.raw?.faultType || '现场异常'
+}
+
+function severityLabel(r) {
+  if (r.prio === 'high') return '紧急'
+  if (r.prio === 'mid') return '普通'
+  return '一般'
+}
+
+function handleShotError(event) {
+  event.target.onerror = null
+  event.target.src = FALLBACK_PHOTO_SVG
+}
+
+function openShotPreview(shot, rec) {
+  if (!shot?.src) return
+  emit('open-lightbox', {
+    src: shot.src,
+    title: `${rec.stationName || rec.plot || rec.id}${rec.bayNo ? ` · ${rec.bayNo} 枪` : ''}`,
+    meta: `${shot.label || '现场实拍'} · ${rec.origin?.who || ''} · ${rec.recvAt || ''}`,
+  })
+}
+
+function submitStatus(stage) {
+  if (!activeRecord.value) return
+  emit('update-status', {
+    record: activeRecord.value,
+    stage,
+    note: remarkDraft.value,
+  })
+  remarkDraft.value = ''
+}
+
+function submitReroute() {
+  if (!activeRecord.value) return
+  emit('push-reroute', {
+    record: activeRecord.value,
+    note: remarkDraft.value,
+  })
+}
+</script>
+
+<template>
+  <div class="ib-view-stack" :class="{ 'is-dark-view': props.darkTheme }">
+    <div class="ib-head-bar">
+      <div class="ib-head-title">
+        <h1>回传处理单</h1>
+        <InboxPageScopeSelect
+          :model-value="props.triageKind"
+          :options="scopeOptions"
+          aria-label="选择处理单类型"
+          @update:model-value="val => emit('update:triageKind', val)"
+        />
+      </div>
+      <span class="ib-sp"></span>
+
+      <button
+        v-if="props.triageRole !== 'all'"
+        type="button"
+        class="ib-role-sync-chip"
+        title="点击清除右侧角色筛选"
+        @click="emit('update:triageRole', 'all')"
+      >
+        <InboxRoleIcon :role="props.triageRole" :size="12" />
+        <span>按右侧「{{ INBOX_ROLES[props.triageRole]?.name || props.triageRole }}」筛选</span>
+        <span class="ib-rsc-x" aria-hidden="true">×</span>
+      </button>
+    </div>
+
+    <!-- 简洁左右主从处理单：左列清单 + 右列单页详情与快捷处置 -->
+    <div v-if="props.records.length" class="ib-sheet-split">
+      <div class="ib-sheet-list" role="listbox" aria-label="处理单清单">
+        <button
+          v-for="r in props.records"
+          :key="r.id"
+          type="button"
+          role="option"
+          class="ib-sheet-item"
+          :class="{
+            'is-active': activeRecord?.id === r.id,
+            'is-closed': r.status === 'closed',
+            'is-flash-confirm': props.flashConfirmId === r.id,
+          }"
+          :aria-selected="activeRecord?.id === r.id"
+          @click="selectRecord(r)"
+        >
+          <div class="ib-si-top">
+            <span class="ib-si-station">{{ r.stationName || r.plot || r.title }}</span>
+            <span v-if="r.bayNo" class="ib-si-bay ib-num">{{ r.bayNo }} 枪</span>
+            <span class="ib-si-status" :class="`is-${statusMeta(r).tone}`">{{ statusMeta(r).label }}</span>
+          </div>
+
+          <div class="ib-si-tags">
+            <span class="ib-si-tag" :class="`is-${statusMeta(r).tone}`">{{ primaryTag(r) }}</span>
+            <span v-if="r.shots?.length" class="ib-si-photo-cnt">实拍 {{ r.shots.length }} 张</span>
+          </div>
+
+          <div class="ib-si-desc">{{ r.desc || r.title }}</div>
+
+          <div class="ib-si-foot">
+            <span class="ib-num">{{ r.id }}</span>
+            <span class="ib-si-origin">{{ r.origin?.device || INBOX_ROLES[r.role]?.side || '移动端' }} · {{ r.recvAt }}</span>
+          </div>
+        </button>
+      </div>
+
+      <article v-if="activeRecord" class="ib-sheet-detail">
+        <div class="ib-sd-head">
+          <h2 class="ib-sd-title">
+            <span class="ib-num">{{ activeRecord.id }}</span>
+            <span> · {{ activeRecord.stationName || activeRecord.plot || '现场核验' }}</span>
+          </h2>
+          <div class="ib-sd-chips">
+            <span v-if="activeRecord.bayNo" class="ib-sd-chip is-bay ib-num">枪位 {{ activeRecord.bayNo }}</span>
+            <span class="ib-sd-chip" :class="`is-${statusMeta(activeRecord).tone}`">{{ primaryTag(activeRecord) }}</span>
+            <span v-if="activeRecord.uploadIssue?.suggestBay" class="ib-sd-chip is-hint ib-num">
+              建议改绑 {{ activeRecord.uploadIssue.suggestBay }} 枪
+            </span>
+          </div>
+        </div>
+
+        <dl class="ib-sd-kv">
+          <div class="ib-sd-kv-row">
+            <dt>流转进度 / 严重度</dt>
+            <dd>{{ statusMeta(activeRecord).label }} · {{ severityLabel(activeRecord) }}</dd>
+          </div>
+          <div class="ib-sd-kv-row">
+            <dt>上报设备 / 来源</dt>
+            <dd>
+              <InboxRoleIcon :role="activeRecord.role" :size="12" />
+              <span>{{ activeRecord.origin?.device || INBOX_ROLES[activeRecord.role]?.side || '移动端' }} · {{ activeRecord.origin?.who || '-' }}</span>
+            </dd>
+          </div>
+          <div class="ib-sd-kv-row">
+            <dt>上报时间 / 定位</dt>
+            <dd class="ib-num">{{ activeRecord.recvAt || '-' }} · {{ activeRecord.origin?.gps || '站内围栏已验' }}</dd>
+          </div>
+        </dl>
+
+        <div class="ib-sd-section">
+          <div class="ib-sd-label">现场异常描述</div>
+          <div class="ib-sd-desc-box">{{ activeRecord.desc || activeRecord.title }}</div>
+        </div>
+
+        <div v-if="activeRecord.shots?.length" class="ib-sd-section">
+          <div class="ib-sd-label">现场实拍（点击放大）</div>
+          <div class="ib-sd-shots">
+            <button
+              v-for="(shot, idx) in activeRecord.shots"
+              :key="`${activeRecord.id}-shot-${idx}`"
+              type="button"
+              class="ib-sd-shot-thumb"
+              @click="openShotPreview(shot, activeRecord)"
+            >
+              <img :src="shot.src || FALLBACK_PHOTO_SVG" :alt="shot.label || '现场实拍'" @error="handleShotError">
+            </button>
+          </div>
+        </div>
+
+        <div class="ib-sd-section">
+          <label class="ib-sd-label" for="ibTriageRemark">处理备注（将同步回手机端「近期上报进度」）</label>
+          <textarea
+            id="ibTriageRemark"
+            v-model="remarkDraft"
+            class="ib-sd-textarea"
+            rows="2"
+            placeholder="填写派单人员、排查结论或恢复时间…"
+          ></textarea>
+        </div>
+
+        <!-- 冲突类优先纠错动作 -->
+        <div v-if="activeRecord.uploadIssue && activeRecord.status !== 'closed'" class="ib-sd-act-row">
+          <button
+            v-if="activeRecord.uploadIssue.code === 'wrong_bay' && activeRecord.uploadIssue.suggestBay"
+            type="button"
+            class="ib-pill sm primary"
+            @click="emit('quick-reassign', { recordId: activeRecord.id, newBayNo: activeRecord.uploadIssue.suggestBay })"
+          >
+            改绑 {{ activeRecord.uploadIssue.suggestBay }} 枪
+          </button>
+          <button
+            v-else-if="activeRecord.uploadIssue.code === 'gps_drift'"
+            type="button"
+            class="ib-pill sm primary"
+            @click="emit('adopt-record', activeRecord)"
+          >
+            校准采纳
+          </button>
+          <button
+            type="button"
+            class="ib-pill sm card-bg"
+            @click="emit('quick-false-alarm', activeRecord.id)"
+          >
+            标为误报
+          </button>
+        </div>
+
+        <!-- 简洁两行标准处理按钮组（与主报错单一致） -->
+        <div class="ib-sd-acts">
+          <div class="ib-sd-act-row">
+            <button
+              v-if="activeRecord.stationId"
+              type="button"
+              class="ib-pill sm card-bg"
+              @click="emit('open-context', activeRecord.id)"
+            >
+              定位现场
+            </button>
+            <button
+              type="button"
+              class="ib-pill sm card-bg"
+              @click="submitReroute"
+            >
+              推送改道
+            </button>
+            <button
+              type="button"
+              class="ib-pill sm soft-danger"
+              @click="emit('delete-record', activeRecord)"
+            >
+              删除
+            </button>
+          </div>
+
+          <div class="ib-sd-act-row">
+            <button
+              type="button"
+              class="ib-pill sm primary"
+              :disabled="activeRecord.status === 'closed'"
+              @click="submitStatus('ACKED')"
+            >
+              确认收到
+            </button>
+            <button
+              type="button"
+              class="ib-pill sm card-bg"
+              :disabled="activeRecord.status === 'closed'"
+              @click="submitStatus('DISPATCHED')"
+            >
+              派单维修
+            </button>
+            <button
+              type="button"
+              class="ib-pill sm card-bg"
+              :disabled="activeRecord.status === 'closed'"
+              @click="submitStatus('RESOLVED')"
+            >
+              标记已解决
+            </button>
+          </div>
+        </div>
+      </article>
+    </div>
+
+    <section v-else class="ib-panel-box">
+      <div class="ib-empty">
+        <span class="ib-empty-ico" aria-hidden="true">
+          <svg v-if="emptyStateMeta.isFiltered" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2.5 4h13l-5 5.6v4.2l-3 1.4V9.6L2.5 4Z" />
+          </svg>
+          <svg v-else width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 5.5A1.5 1.5 0 0 1 4.5 4h9A1.5 1.5 0 0 1 15 5.5v7a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 3 12.5v-7Z" />
+            <path d="M3 10h3.6l1.2 1.6h2.4L11.4 10H15" />
+          </svg>
+        </span>
+        <strong class="ib-empty-title">{{ emptyStateMeta.title }}</strong>
+        <span class="ib-empty-desc">{{ emptyStateMeta.desc }}</span>
+        <div class="ib-empty-acts">
+          <button type="button" class="ib-pill sm primary" @click="handleEmptyPrimary">
+            {{ emptyStateMeta.primaryLabel }}
+          </button>
+          <button
+            v-if="emptyStateMeta.secondaryLabel"
+            type="button"
+            class="ib-pill sm card-bg"
+            @click="emit('reset')"
+          >
+            {{ emptyStateMeta.secondaryLabel }}
+          </button>
+        </div>
+      </div>
+    </section>
+  </div>
+</template>
+
+<style scoped>
+.ib-view-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ib-head-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 2px 2px 0;
+}
+
+.ib-head-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ib-head-title h1 {
+  margin: 0;
+  font-family: var(--ib-font-display);
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  color: var(--ib-text-primary);
+  white-space: nowrap;
+}
+
+.ib-sp {
+  flex: 1;
+}
+
+.ib-role-sync-chip {
+  height: 27px;
+  padding: 0 9px;
+  border-radius: var(--ib-radius-control);
+  border: 1px solid var(--ib-border-hairline);
+  background: var(--ib-surface-card);
+  color: var(--ib-text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.ib-role-sync-chip:hover {
+  border-color: var(--ib-border-strong);
+  color: var(--ib-text-primary);
+}
+
+.ib-rsc-x {
+  color: var(--ib-text-muted);
+  font-size: 13px;
+  line-height: 1;
+}
+
+.ib-sheet-split {
+  display: grid;
+  grid-template-columns: minmax(240px, 1fr) minmax(290px, 1.05fr);
+  gap: 12px;
+  align-items: start;
+}
+
+@container ibstage (max-width: 580px) {
+  .ib-sheet-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.ib-sheet-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ib-sheet-item {
+  width: 100%;
+  text-align: left;
+  padding: 12px 14px;
+  border-radius: var(--ib-radius-card);
+  background: var(--ib-surface-card);
+  border: 1px solid var(--ib-border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  cursor: pointer;
+  transition: border-color 140ms var(--ib-ease-out), box-shadow 140ms var(--ib-ease-out);
+}
+
+.ib-sheet-item:hover {
+  border-color: var(--ib-border-strong);
+}
+
+.ib-sheet-item.is-active {
+  border-color: var(--ib-text-primary);
+  box-shadow: 0 0 0 1px var(--ib-text-primary);
+}
+
+.ib-sheet-item.is-closed {
+  opacity: 0.72;
+}
+
+.ib-si-top {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.ib-si-station {
+  font-size: 13.5px;
+  font-weight: 620;
+  color: var(--ib-text-primary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ib-si-bay {
+  font-size: 12px;
+  font-weight: 540;
+  color: var(--ib-status-sky);
+  white-space: nowrap;
+  flex: none;
+}
+
+.ib-si-status {
+  margin-left: auto;
+  font-size: 12px;
+  font-weight: 560;
+  white-space: nowrap;
+  flex: none;
+}
+
+.ib-si-status.is-danger { color: var(--ib-status-danger); }
+.ib-si-status.is-warn { color: var(--ib-status-warn); }
+.ib-si-status.is-sky { color: var(--ib-status-sky); }
+.ib-si-status.is-ok { color: var(--ib-status-ok); }
+
+.ib-si-tags {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ib-si-tag {
+  padding: 1px 7px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 540;
+  background: var(--ib-surface-subtle);
+  color: var(--ib-text-secondary);
+}
+
+.ib-si-tag.is-danger { background: var(--ib-status-danger-soft); color: var(--ib-status-danger); }
+.ib-si-tag.is-warn { background: var(--ib-status-warn-soft); color: var(--ib-status-warn); }
+.ib-si-tag.is-ok { background: var(--ib-status-ok-soft); color: var(--ib-status-ok); }
+
+.ib-si-photo-cnt {
+  font-size: 12px;
+  color: var(--ib-text-muted);
+}
+
+.ib-si-desc {
+  font-size: 12px;
+  color: var(--ib-text-secondary);
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.ib-si-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ib-text-muted);
+}
+
+.ib-si-origin {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 右侧单页处理详情卡 */
+.ib-sheet-detail {
+  position: sticky;
+  top: 0;
+  padding: 15px 16px;
+  border-radius: var(--ib-radius-card);
+  background: var(--ib-surface-card);
+  border: 1px solid var(--ib-border-hairline);
+  box-shadow: var(--ib-shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ib-sd-head {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ib-sd-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 640;
+  color: var(--ib-text-primary);
+  line-height: 1.35;
+}
+
+.ib-sd-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ib-sd-chip {
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 540;
+  background: var(--ib-surface-subtle);
+  color: var(--ib-text-secondary);
+}
+
+.ib-sd-chip.is-bay { background: var(--ib-status-sky-soft); color: var(--ib-status-sky); }
+.ib-sd-chip.is-danger { background: var(--ib-status-danger-soft); color: var(--ib-status-danger); }
+.ib-sd-chip.is-warn { background: var(--ib-status-warn-soft); color: var(--ib-status-warn); }
+.ib-sd-chip.is-ok { background: var(--ib-status-ok-soft); color: var(--ib-status-ok); }
+.ib-sd-chip.is-hint { background: var(--ib-status-violet-soft); color: var(--ib-status-violet); }
+
+.ib-sd-kv {
+  margin: 0;
+  padding: 9px 11px;
+  border-radius: var(--ib-radius-inner);
+  background: var(--ib-surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ib-sd-kv-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.ib-sd-kv-row dt {
+  color: var(--ib-text-muted);
+  white-space: nowrap;
+}
+
+.ib-sd-kv-row dd {
+  margin: 0;
+  color: var(--ib-text-primary);
+  font-weight: 540;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  text-align: right;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ib-sd-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ib-sd-label {
+  font-size: 12px;
+  font-weight: 540;
+  color: var(--ib-text-muted);
+}
+
+.ib-sd-desc-box {
+  padding: 9px 11px;
+  border-radius: var(--ib-radius-inner);
+  border: 1px solid var(--ib-border-hairline);
+  background: var(--ib-surface-panel);
+  color: var(--ib-text-primary);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.ib-sd-shots {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ib-sd-shot-thumb {
+  width: 68px;
+  height: 68px;
+  padding: 0;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--ib-border-hairline);
+  background: var(--ib-surface-subtle);
+  cursor: zoom-in;
+}
+
+.ib-sd-shot-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.ib-sd-textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 58px;
+  padding: 8px 10px;
+  border-radius: var(--ib-radius-inner);
+  border: 1px solid var(--ib-border-hairline);
+  background: var(--ib-surface-panel);
+  color: var(--ib-text-primary);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.ib-sd-textarea:focus {
+  border-color: var(--ib-border-strong);
+  background: var(--ib-surface-card);
+}
+
+.ib-sd-acts {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 2px;
+}
+
+.ib-sd-act-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.ib-sd-act-row button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+</style>

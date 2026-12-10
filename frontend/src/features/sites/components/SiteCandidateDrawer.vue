@@ -49,7 +49,9 @@ const props = defineProps({
   rejectedCandidates: { type: Array, default: () => [] },
   solverComparison: { type: Object, default: null },
   isBest: { type: Boolean, default: false },
+  stagedCandidateIds: { type: Array, default: () => [] },
   inspectedImpact: { type: Object, default: null },
+  operationalImpact: { type: Object, default: null },
 })
 
 const emit = defineEmits([
@@ -57,7 +59,7 @@ const emit = defineEmits([
   'clear-inspected-impact',
   'clear-contour-region',
   'change-contour-view-mode',
-  'apply-only-plan',
+  'toggle-stage-candidate',
   'remove-custom-candidate',
   'update-checklist',
   'select-station-tier',
@@ -137,8 +139,16 @@ const cleanCandidateTitle = computed(() => {
 })
 const isCustom = computed(() => candidate.value?.sourceType === 'custom_map_pick')
 const isBlocked = computed(() => candidate.value?.feasible === false)
+const isInStagedPlan = computed(() => Boolean(
+  candidate.value && Array.isArray(props.stagedCandidateIds) && props.stagedCandidateIds.includes(candidate.value.id),
+))
 const showingRegion = computed(() => Boolean(props.contourRegion))
 const loadEcon = computed(() => props.postImpact?.loadEcon || null)
+// 选址抽屉运营联动加权明细默认折叠，点击展开分项加分与理由
+const opsDetailOpen = ref(false)
+watch(() => candidate.value?.id || '', () => {
+  opsDetailOpen.value = false
+})
 
 /** 将变电站原始名称拆分为主标题与位置副标，避免括号套括号在窄抽屉内挤压排版。 */
 function formatSubstationDisplay(nearestSub, gridId) {
@@ -596,15 +606,20 @@ const regionCoordText = computed(() => {
       <header class="drawer-head">
         <div class="drawer-identity">
           <div class="drawer-title-row">
-            <span class="badge-chip" :class="isBlocked ? 'is-red' : (isCustom ? 'is-emerald' : 'is-blue')">
+            <span class="badge-chip" :class="isBlocked ? 'is-red' : ((isInStagedPlan || isCustom) ? 'is-emerald' : 'is-blue')">
               {{ candidate.code }}
             </span>
             <strong class="drawer-title" :title="candidate.name">
               {{ cleanCandidateTitle }}
             </strong>
+            <span v-if="isInStagedPlan" class="staged-header-pill" title="已高亮存入当前方案，可在方案库主动保存">
+              ✓ 已入方案
+            </span>
           </div>
           <p class="drawer-sub">
             {{ isBlocked ? '暂不可建设' : (isCustom ? `缓冲可建 · ${candidate.searchRadiusM || props.bufferRadiusM}m` : (candidate.sourceType === 'amap_parking_poi' ? '公共停车场候选' : '可建候选场地')) }}
+            <template v-if="!isBlocked && ((typeof candidate.baseScore === 'number' && candidate.baseScore > 0) || (!candidate.opsImpact && typeof candidate.score === 'number' && candidate.score > 0))"> · 综合 {{ candidate.score.toFixed(1) }} 分</template>
+            <template v-else-if="!isBlocked && candidate.opsImpact"> · {{ candidate.opsImpact.tag }}</template>
             <template v-if="props.isBest && !isBlocked"> · ★ 优选推荐</template>
           </p>
         </div>
@@ -692,6 +707,47 @@ const regionCoordText = computed(() => {
               <span>中位 ¥2.4k</span>
               <span>高价 ¥3.6k+</span>
             </div>
+          </div>
+        </section>
+
+        <!-- 1.5 CL-OPS-STD v1.0 运营封锁双因子选址联动（融入抽屉紧凑卡风：默认折叠，点击才展开分项加分与依据） -->
+        <section
+          v-if="candidate?.opsImpact"
+          class="compact-card ops-site-fold"
+          :class="{ 'is-open': opsDetailOpen }"
+          aria-label="运营封锁联动加权依据"
+        >
+          <button
+            type="button"
+            class="ops-site-toggle"
+            :aria-expanded="opsDetailOpen"
+            @click="opsDetailOpen = !opsDetailOpen"
+          >
+            <span class="ops-site-left">
+              <span class="ops-site-dot" aria-hidden="true"></span>
+              <span class="card-title">运营补盲加权</span>
+            </span>
+            <span class="ops-site-right">
+              <span class="load-pill is-ops-boost">{{ candidate.opsImpact.tag }}</span>
+              <svg class="ops-site-chevron" :class="{ 'is-open': opsDetailOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </span>
+          </button>
+          <div v-if="opsDetailOpen" class="ops-site-body">
+            <div class="ops-boost-grid">
+              <div class="ob-cell">
+                <small>服务覆盖补盲</small>
+                <strong>+{{ candidate.opsImpact.serviceReliefBonus }} 分</strong>
+              </div>
+              <div class="ob-cell">
+                <small>常障站点替代</small>
+                <strong>+{{ candidate.opsImpact.chronicReplacementBonus }} 分</strong>
+              </div>
+            </div>
+            <ul class="ops-boost-reasons">
+              <li v-for="(reason, idx) in candidate.opsImpact.reasons" :key="idx">{{ reason }}</li>
+            </ul>
           </div>
         </section>
 
@@ -809,7 +865,7 @@ const regionCoordText = computed(() => {
           </div>
         </section>
 
-        <!-- 3. 底部简洁并排双按钮（去掉重复的长条蓝按钮） -->
+        <!-- 3. 底部简洁操作栏：3D 实地勘验 / 确定选入当前方案（可多选，高亮暂存不直接保存）/ 清除 -->
         <div class="action-row">
           <button
             type="button"
@@ -821,15 +877,31 @@ const regionCoordText = computed(() => {
               <path d="M8 2 13.5 5v6L8 14 2.5 11V5L8 2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
               <path d="M8 8v6M8 8l5.5-3M8 8 2.5 5" stroke="currentColor" stroke-width="1.2" />
             </svg>
-            <span>3D 实地勘验</span>
+            <span>3D 勘验</span>
           </button>
-          <button type="button" class="primary-cta" @click="emit('apply-only-plan', candidate.id)">
-            仅看建 {{ candidate.code }}
+          <button
+            type="button"
+            class="stage-plan-cta"
+            :class="{ 'is-staged': isInStagedPlan }"
+            :disabled="isBlocked"
+            :aria-pressed="isInStagedPlan"
+            :title="isInStagedPlan ? '已高亮存入当前方案，点击可从当前方案移出' : '确定选入并高亮存入当前方案（支持继续多选其他站点，需主动点击保存）'"
+            @click="emit('toggle-stage-candidate', candidate.id)"
+          >
+            <svg v-if="isInStagedPlan" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+              <circle cx="8" cy="8" r="6.2" fill="rgba(255, 255, 255, 0.22)" />
+              <path d="M4.8 8.2 7 10.4 11.4 5.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <svg v-else viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+              <path d="M3.2 8.4 6.5 11.6 12.8 4.8" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>{{ isInStagedPlan ? `已选入 ${candidate.code}` : `确定选入 ${candidate.code}` }}</span>
           </button>
           <button
             v-if="isCustom"
             type="button"
             class="danger-cta"
+            title="删除此自选落点"
             @click="emit('remove-custom-candidate', candidate.id)"
           >
             清除
@@ -1680,12 +1752,13 @@ const regionCoordText = computed(() => {
   white-space: nowrap;
 }
 
-/* 底部操作栏采用 sticky 固定，彻底修复小视口下“3D实地勘验 / 仅看建”双按钮被拦腰截断 */
+/* 底部操作栏采用 sticky 固定，保持 3D 勘验 / 确定选入 / 清除 视觉均衡 */
 .action-row {
   position: sticky;
   bottom: 0;
   z-index: 4;
   display: flex;
+  align-items: center;
   gap: 8px;
   margin: 4px -12px 0;
   padding: 10px 12px 12px;
@@ -1693,9 +1766,12 @@ const regionCoordText = computed(() => {
   border-top: 1px solid rgba(15, 23, 42, 0.08);
 }
 .secondary-3d-cta {
-  height: 31px;
+  appearance: none;
+  -webkit-appearance: none;
+  font-family: inherit;
+  height: 34px;
   padding: 0 11px;
-  border-radius: 9px;
+  border-radius: 10px;
   border: 1px solid rgba(15, 23, 42, 0.14);
   background: #ffffff;
   color: #0f172a;
@@ -1703,15 +1779,86 @@ const regionCoordText = computed(() => {
   font-weight: 600;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
   cursor: pointer;
   white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease, transform 110ms ease;
 }
 .secondary-3d-cta:hover { background: #f8fafc; border-color: rgba(15, 23, 42, 0.28); }
-.primary-cta { flex: 1; height: 31px; border: none; border-radius: 9px; background: #2563eb; color: #ffffff; font-size: 11.5px; font-weight: 600; cursor: pointer; }
-.primary-cta:hover { background: #1d4ed8; }
-.danger-cta { height: 31px; padding: 0 10px; border-radius: 9px; border: 1px solid rgba(220, 38, 38, 0.25); background: rgba(254, 242, 242, 0.8); color: #b91c1c; font-size: 11px; font-weight: 600; cursor: pointer; }
-.danger-cta:hover { background: #fee2e2; }
+.secondary-3d-cta:active { transform: scale(0.98); }
+.staged-header-pill {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(5, 150, 105, 0.34);
+  background: rgba(16, 185, 129, 0.14);
+  color: #047857;
+  font-size: 10px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.stage-plan-cta {
+  flex: 1;
+  min-width: 0;
+  appearance: none;
+  -webkit-appearance: none;
+  font-family: inherit;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid #2563eb;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: 0 2px 6px rgba(37, 99, 235, 0.24);
+  transition: background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease, transform 110ms ease;
+}
+.stage-plan-cta:hover:not(:disabled) {
+  background: #1d4ed8;
+  border-color: #1d4ed8;
+  box-shadow: 0 3px 10px rgba(29, 78, 216, 0.3);
+}
+.stage-plan-cta.is-staged {
+  border-color: #059669;
+  background: #059669;
+  color: #ffffff;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.22), 0 2px 8px rgba(5, 150, 105, 0.28);
+}
+.stage-plan-cta.is-staged:hover:not(:disabled) {
+  background: #047857;
+  border-color: #047857;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.28), 0 3px 10px rgba(4, 120, 87, 0.34);
+}
+.stage-plan-cta:active:not(:disabled) { transform: scale(0.98); }
+.stage-plan-cta:disabled { opacity: 0.45; cursor: not-allowed; box-shadow: none; }
+.danger-cta {
+  appearance: none;
+  -webkit-appearance: none;
+  font-family: inherit;
+  height: 34px;
+  padding: 0 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(220, 38, 38, 0.24);
+  background: rgba(254, 242, 242, 0.85);
+  color: #b91c1c;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease, transform 110ms ease;
+}
+.danger-cta:hover { background: #fee2e2; border-color: rgba(220, 38, 38, 0.36); }
+.danger-cta:active { transform: scale(0.98); }
 .pt-source-card.is-clickable,
 .pt-node.is-clickable {
   cursor: pointer;
@@ -1818,6 +1965,116 @@ const regionCoordText = computed(() => {
   font-size: 11px;
   line-height: 1.5;
   color: #475569;
+}
+
+.ops-site-fold {
+  padding: 0 !important;
+  overflow: hidden;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.ops-site-fold.is-open {
+  border-color: rgba(234, 88, 12, 0.26) !important;
+}
+
+.ops-site-toggle {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 8px 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  color: inherit;
+}
+
+.ops-site-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ops-site-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #ea580c;
+  flex: none;
+}
+
+.ops-site-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ops-site-chevron {
+  width: 12px;
+  height: 12px;
+  color: #64748b;
+  flex: none;
+  transition: transform 160ms ease;
+}
+
+.ops-site-chevron.is-open {
+  transform: rotate(180deg);
+}
+
+.ops-site-body {
+  padding: 2px 11px 10px;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
+}
+
+.load-pill.is-ops-boost {
+  background: rgba(234, 88, 12, 0.12);
+  color: #c2410c;
+}
+
+.ops-boost-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.ob-cell {
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.025);
+  border: 1px solid rgba(15, 23, 42, 0.07);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ob-cell small {
+  font-size: 10px;
+  color: #64748b;
+}
+
+.ob-cell strong {
+  font-size: 13px;
+  color: #c2410c;
+}
+
+.ops-boost-reasons {
+  margin: 6px 0 0;
+  padding-left: 16px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: #475569;
+}
+
+:global(:root[data-theme='dark']) .load-pill.is-ops-boost,
+:global(:root[data-theme='dark']) .ob-cell strong {
+  color: #fdba74;
+}
+
+:global(:root[data-theme='dark']) .ob-cell {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.08);
 }
 
 </style>

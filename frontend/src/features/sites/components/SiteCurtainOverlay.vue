@@ -653,7 +653,7 @@ function handleClickStation(station) {
 
 .curtain-side-badge {
   position: absolute;
-  top: 72px;
+  top: calc(var(--nav-float-offset, 72px) + 4px);
   z-index: 22;
   display: inline-flex;
   align-items: center;
@@ -692,7 +692,7 @@ function handleClickStation(station) {
 
 .curtain-control-pill {
   position: absolute;
-  top: 112px;
+  top: calc(var(--nav-float-offset, 72px) + 56px);
   left: 50%;
   transform: translateX(-50%);
   z-index: 22;

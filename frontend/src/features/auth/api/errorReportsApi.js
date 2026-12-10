@@ -147,6 +147,149 @@ export async function importBridgeErrorReports({ signal } = {}) {
   return parseJsonOrThrow(res, '同步桥接历史报错单失败')
 }
 
+export const SURVEY_STATUS_META = {
+  DISPATCHED: { key: 'DISPATCHED', label: '已派发勘察', tone: 'processing' },
+  SUBMITTED: { key: 'SUBMITTED', label: '已回传待审', tone: 'acked' },
+  APPROVED: { key: 'APPROVED', label: '已审核入库', tone: 'resolved' },
+  REJECTED: { key: 'REJECTED', label: '已退回重采', tone: 'pending' },
+}
+
+export async function dispatchProspectSurvey(payload, { signal } = {}) {
+  const res = await fetch('/api/collab/surveys/dispatch', {
+    method: 'POST',
+    headers: DEFAULT_HEADERS,
+    credentials: 'same-origin',
+    body: JSON.stringify(payload),
+    signal,
+  })
+  return parseJsonOrThrow(res, '派发 3D 选址实地勘察失败')
+}
+
+export async function replyProspectSurvey(surveyRef, payload, { signal } = {}) {
+  const res = await fetch(`/api/v1/surveys/${encodeURIComponent(surveyRef)}/reply`, {
+    method: 'POST',
+    headers: DEFAULT_HEADERS,
+    credentials: 'same-origin',
+    body: JSON.stringify(payload),
+    signal,
+  })
+  return parseJsonOrThrow(res, '回传实地勘察结果失败')
+}
+
+export async function fetchBayLocks({ status = '', stationId = '', limit = 50, signal } = {}) {
+  const params = new URLSearchParams()
+  if (status) params.set('status', status)
+  if (stationId) params.set('station_id', stationId)
+  params.set('limit', String(limit))
+  const res = await fetch(`/api/collab/bay-locks?${params.toString()}`, {
+    credentials: 'same-origin',
+    cache: 'no-store',
+    signal,
+  })
+  return parseJsonOrThrow(res, '加载车主预约锁桩列表失败')
+}
+
+export async function createBayLock(payload, { signal } = {}) {
+  const res = await fetch('/api/collab/bay-locks', {
+    method: 'POST',
+    headers: DEFAULT_HEADERS,
+    credentials: 'same-origin',
+    body: JSON.stringify(payload),
+    signal,
+  })
+  return parseJsonOrThrow(res, '发起预约锁桩失败')
+}
+
+export async function updateBayLock(lockRef, payload, { signal } = {}) {
+  const res = await fetch(`/api/collab/bay-locks/${encodeURIComponent(lockRef)}`, {
+    method: 'PATCH',
+    headers: DEFAULT_HEADERS,
+    credentials: 'same-origin',
+    body: JSON.stringify(payload),
+    signal,
+  })
+  return parseJsonOrThrow(res, '更新锁桩状态失败')
+}
+
+export async function fetchCollabDispatch({ limit = 20, signal } = {}) {
+  const res = await fetch(`/api/collab/dispatch?limit=${encodeURIComponent(limit)}`, {
+    credentials: 'same-origin',
+    cache: 'no-store',
+    signal,
+  })
+  return parseJsonOrThrow(res, '加载动态调度状态失败')
+}
+
+export async function pushCollabDispatch(payload, { signal } = {}) {
+  const res = await fetch('/api/v1/dispatch/push', {
+    method: 'POST',
+    headers: DEFAULT_HEADERS,
+    credentials: 'same-origin',
+    body: JSON.stringify(payload),
+    signal,
+  })
+  return parseJsonOrThrow(res, '下发动态改道调度失败')
+}
+
+export async function cancelCollabDispatch(taskId = null, { signal } = {}) {
+  const qs = taskId != null ? `?task_id=${encodeURIComponent(taskId)}` : ''
+  const res = await fetch(`/api/v1/dispatch/cancel${qs}`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    signal,
+  })
+  return parseJsonOrThrow(res, '撤销动态调度失败')
+}
+
+export async function fetchCollabSurveys({
+  status = '',
+  keyword = '',
+  limit = 50,
+  offset = 0,
+  signal,
+} = {}) {
+  const params = new URLSearchParams()
+  if (status) params.set('status', status)
+  if (keyword) params.set('keyword', keyword)
+  params.set('limit', String(limit))
+  params.set('offset', String(offset))
+  const res = await fetch(`/api/collab/surveys?${params.toString()}`, {
+    credentials: 'same-origin',
+    cache: 'no-store',
+    signal,
+  })
+  return parseJsonOrThrow(res, '加载外业勘察列表失败')
+}
+
+export async function reviewCollabSurvey(surveyRef, payload, { signal } = {}) {
+  const res = await fetch(`/api/collab/surveys/${encodeURIComponent(surveyRef)}`, {
+    method: 'PATCH',
+    headers: DEFAULT_HEADERS,
+    credentials: 'same-origin',
+    body: JSON.stringify(payload),
+    signal,
+  })
+  return parseJsonOrThrow(res, '更新外业勘察审核状态失败')
+}
+
+export async function deleteCollabSurvey(surveyRef, { signal } = {}) {
+  const res = await fetch(`/api/collab/surveys/${encodeURIComponent(surveyRef)}`, {
+    method: 'DELETE',
+    credentials: 'same-origin',
+    signal,
+  })
+  return parseJsonOrThrow(res, '删除外业勘察记录失败')
+}
+
+export async function importBridgeSurveys({ signal } = {}) {
+  const res = await fetch('/api/collab/surveys/import-bridge', {
+    method: 'POST',
+    credentials: 'same-origin',
+    signal,
+  })
+  return parseJsonOrThrow(res, '同步旧桥接勘察记录失败')
+}
+
 export function buildErrorReportPairQrUrl(base = '', nonce = '') {
   const params = new URLSearchParams()
   if (base) params.set('base', base)
@@ -175,7 +318,8 @@ export function openErrorReportEventStream({
   const handleNamedEvent = eventName => (ev) => {
     try {
       const parsed = JSON.parse(ev.data)
-      onEvent?.(eventName, parsed, ev.lastEventId || '')
+      const unwrapped = parsed?.data && typeof parsed.data === 'object' ? parsed.data : parsed
+      onEvent?.(eventName, unwrapped, ev.lastEventId || '')
     } catch {
       // 忽略异常帧，防止中断事件流监听
     }
@@ -188,7 +332,22 @@ export function openErrorReportEventStream({
     onError?.()
   }
 
-  const eventNames = ['fault.created', 'fault.updated', 'fault.deleted', 'reports.read']
+  const eventNames = [
+    'fault.created',
+    'fault.updated',
+    'fault.deleted',
+    'reports.read',
+    'dispatch.pushed',
+    'dispatch.acked',
+    'dispatch.updated',
+    'survey.created',
+    'survey.updated',
+    'survey.dispatched',
+    'survey.returned',
+    'survey.deleted',
+    'bay_lock.created',
+    'bay_lock.updated',
+  ]
   const listeners = eventNames.map((name) => {
     const fn = handleNamedEvent(name)
     es.addEventListener(name, fn)

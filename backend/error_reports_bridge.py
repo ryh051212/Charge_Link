@@ -73,12 +73,32 @@ def resolve_photos_dir() -> Path:
     return resolve_bridge_state_dir() / "fault-photos"
 
 
+def resolve_survey_photos_dir() -> Path:
+    return resolve_bridge_state_dir() / "survey-photos"
+
+
 def resolve_legacy_photos_dir() -> Path:
     return resolve_ai_dir() / "shared-fault-photos"
 
 
+def resolve_legacy_survey_photos_dir() -> Path:
+    return resolve_ai_dir() / "shared-survey-photos"
+
+
 def resolve_legacy_reports_file() -> Path:
     return resolve_ai_dir() / "shared-fault-reports.json"
+
+
+def resolve_legacy_repair_meta_file() -> Path:
+    return resolve_ai_dir() / "shared-repair-meta.json"
+
+
+def resolve_legacy_surveys_file() -> Path:
+    return resolve_ai_dir() / "shared-survey-records.json"
+
+
+def resolve_legacy_dispatch_file() -> Path:
+    return resolve_ai_dir() / "shared-dispatch-state.json"
 
 
 def resolve_legacy_apk_file() -> Path:
@@ -220,12 +240,60 @@ def sanitize_ticket_ref(ticket_ref: str) -> str | None:
     return clean
 
 
-def save_fault_photos(ticket_ref: str, photos_in: list[Any]) -> list[str]:
-    """校验并落盘移动端上传的 Base64 现场照片，返回访问路径列表。"""
+def save_fault_photos(ticket_ref: str, photos_in: list[Any], *, prefix: str = "") -> list[str]:
+    """校验并落盘移动端上传的 Base64 现场/修后照片，返回访问路径列表。"""
     clean_ref = sanitize_ticket_ref(ticket_ref)
     if not clean_ref or not photos_in:
         return []
     photos_dir = resolve_photos_dir()
+    photos_dir.mkdir(parents=True, exist_ok=True)
+    urls: list[str] = []
+    seg = f"_{prefix}_" if prefix else "_"
+    url_seg = f"{prefix}-photos" if prefix else "photos"
+    for idx, ph in enumerate(photos_in[:4]):
+        data_url = ""
+        if isinstance(ph, dict):
+            data_url = str(ph.get("data_url") or ph.get("dataUrl") or "")
+        elif isinstance(ph, str):
+            data_url = ph
+        m = _DATA_URL_RE.match(data_url)
+        if not m:
+            continue
+        ext = m.group(1).lower()
+        if ext == "jpeg":
+            ext = "jpg"
+        try:
+            raw = base64.b64decode(m.group(2), validate=True)
+        except Exception:
+            continue
+        if len(raw) > 4 * 1024 * 1024:
+            continue
+        fname = f"{clean_ref}{seg}{idx}.{ext}"
+        (photos_dir / fname).write_bytes(raw)
+        urls.append(f"/api/v1/fault-reports/{clean_ref}/{url_seg}/{idx}")
+    return urls
+
+
+def find_fault_photo(ticket_ref: str, idx: int, *, prefix: str = "") -> tuple[bytes, str] | None:
+    """安全查找现场或修后照片文件（先查主库存储目录，再兼容旧 ChargeLink_AI 目录）。"""
+    clean_ref = sanitize_ticket_ref(ticket_ref)
+    if not clean_ref or idx < 0 or idx > 9:
+        return None
+    seg = f"_{prefix}_" if prefix else "_"
+    for base_dir in (resolve_photos_dir(), resolve_legacy_photos_dir()):
+        for ext, mime in (("jpg", "image/jpeg"), ("png", "image/png"), ("webp", "image/webp")):
+            fp = base_dir / f"{clean_ref}{seg}{idx}.{ext}"
+            if fp.is_file():
+                return fp.read_bytes(), mime
+    return None
+
+
+def save_survey_photos(survey_id: str, photos_in: list[Any]) -> list[str]:
+    """校验并落盘勘察端上传的水印实景照片，返回访问路径列表。"""
+    clean_id = sanitize_ticket_ref(survey_id)
+    if not clean_id or not photos_in:
+        return []
+    photos_dir = resolve_survey_photos_dir()
     photos_dir.mkdir(parents=True, exist_ok=True)
     urls: list[str] = []
     for idx, ph in enumerate(photos_in[:4]):
@@ -246,20 +314,19 @@ def save_fault_photos(ticket_ref: str, photos_in: list[Any]) -> list[str]:
             continue
         if len(raw) > 4 * 1024 * 1024:
             continue
-        fname = f"{clean_ref}_{idx}.{ext}"
-        (photos_dir / fname).write_bytes(raw)
-        urls.append(f"/api/v1/fault-reports/{clean_ref}/photos/{idx}")
+        (photos_dir / f"{clean_id}_{idx}.{ext}").write_bytes(raw)
+        urls.append(f"/api/v1/surveys/{clean_id}/photos/{idx}")
     return urls
 
 
-def find_fault_photo(ticket_ref: str, idx: int) -> tuple[bytes, str] | None:
-    """安全查找现场照片文件（先查主库存储目录，再兼容旧 ChargeLink_AI 目录）。"""
-    clean_ref = sanitize_ticket_ref(ticket_ref)
-    if not clean_ref or idx < 0 or idx > 9:
+def find_survey_photo(survey_id: str, idx: int) -> tuple[bytes, str] | None:
+    """安全查找外业勘察照片文件（先查主库目录，再兼容旧 ChargeLink_AI 目录）。"""
+    clean_id = sanitize_ticket_ref(survey_id)
+    if not clean_id or idx < 0 or idx > 9:
         return None
-    for base_dir in (resolve_photos_dir(), resolve_legacy_photos_dir()):
+    for base_dir in (resolve_survey_photos_dir(), resolve_legacy_survey_photos_dir()):
         for ext, mime in (("jpg", "image/jpeg"), ("png", "image/png"), ("webp", "image/webp")):
-            fp = base_dir / f"{clean_ref}_{idx}.{ext}"
+            fp = base_dir / f"{clean_id}_{idx}.{ext}"
             if fp.is_file():
                 return fp.read_bytes(), mime
     return None
@@ -334,6 +401,9 @@ def to_cl_proto_ticket(report: dict[str, Any]) -> dict[str, Any]:
         "severity": report.get("severity") or "medium",
         "note": report.get("description") or "",
         "photo_urls": list(report.get("photo_urls") or []),
+        "after_photo_urls": list(report.get("after_photo_urls") or []),
+        "repair_actions": list(report.get("repair_actions") or []),
+        "operator_id": str(report.get("operator_id") or ""),
         "location": location,
         "scenario": report.get("scenario") or "",
         "device": report.get("device_info") or {},

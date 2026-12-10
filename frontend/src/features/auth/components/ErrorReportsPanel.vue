@@ -1,10 +1,14 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import CollabDispatchTab from './CollabDispatchTab.vue'
+import CollabSurveysTab from './CollabSurveysTab.vue'
 import {
   buildErrorReportPairQrUrl,
   deleteErrorReport,
   ERROR_REPORT_CATEGORY_MAP,
   ERROR_REPORT_STAGE_META,
+  fetchCollabDispatch,
+  fetchCollabSurveys,
   fetchErrorReportPairInfo,
   fetchErrorReports,
   importBridgeErrorReports,
@@ -51,6 +55,7 @@ const emit = defineEmits([
   'unread-count-change',
   'total-count-change',
   'focus-report-location',
+  'collab-event',
 ])
 
 const reportsItems = ref([])
@@ -77,6 +82,23 @@ const importingBridge = ref(false)
 // 提示音与现场照片放大预览
 const soundEnabled = ref(true)
 const lightboxPhotoUrl = ref('')
+
+// 双端协同中心 3-Tab 状态（故障工单 / 动态调度 / 外业勘察）
+const activeCollabTab = ref('faults') // 'faults' | 'dispatch' | 'surveys'
+const hasActiveDispatch = ref(false)
+const pendingSurveyCount = ref(0)
+const dispatchPrefill = ref(null)
+
+function handleQuickDispatchFromReport(report) {
+  if (!report) return
+  dispatchPrefill.value = {
+    from_station: report.station_name || '',
+    bay_id: report.bay_id || '',
+    reason: `${report.bay_id ? `${report.bay_id} 枪` : '站点'}异常封锁（${(report.fault_labels || []).join('、') || '设备故障'}），建议分流免排队`,
+    seq: Date.now(),
+  }
+  activeCollabTab.value = 'dispatch'
+}
 
 let reportsAbortController = null
 let reportsSearchTimer = null
@@ -252,7 +274,11 @@ async function handleUpdateReportStage(nextStage) {
     }
     const label = ERROR_REPORT_STAGE_META[updated.dispatch_stage]?.label || updated.dispatch_stage
     reportsNotice.value = `工单 ${updated.ticket_code || `#${updated.id}`} 已更新为「${label}」并同步回手机端`
-    if (reportsStatusFilter.value && updated.status !== reportsStatusFilter.value) {
+    emit('collab-event', {
+      name: updated.dispatch_stage === 'RESOLVED' ? 'collab.refresh' : 'fault.updated',
+      payload: { report: updated },
+    })
+    if (updated.dispatch_stage === 'RESOLVED' || (reportsStatusFilter.value && updated.status !== reportsStatusFilter.value)) {
       await loadErrorReportsList({ silent: true })
     }
   } catch (err) {
@@ -286,6 +312,7 @@ async function handleDeleteReport(report) {
   reportsError.value = ''
   try {
     await deleteErrorReport(report.id)
+    emit('collab-event', { name: 'fault.deleted', payload: { id: report.id } })
     reportsNotice.value = `已删除报错单 ${report.ticket_code || `#${report.id}`}`
     await loadErrorReportsList({ silent: true })
   } catch (err) {
@@ -352,6 +379,7 @@ async function handleSimulateMobileReport() {
       lat: coords[1],
     })
     reportsNotice.value = `已收到来自移动端的报错单 ${created.ticket_code || `#${created.id}`}（顶部导航栏「报错单」已同步提醒）`
+    emit('collab-event', { name: 'fault.created', payload: { report: created } })
     if (props.active) {
       if (reportsStatusFilter.value && reportsStatusFilter.value !== 'pending') {
         reportsStatusFilter.value = ''
@@ -403,6 +431,7 @@ async function handleImportLegacyBridge() {
     const res = await importBridgeErrorReports()
     if (res.imported_count > 0) {
       reportsNotice.value = `已同步导入 ${res.imported_count} 条旧桥接实测工单`
+      emit('collab-event', { name: 'collab.refresh', payload: {} })
       await loadErrorReportsList({ silent: true })
     } else {
       reportsNotice.value = '没有需要同步的新增旧桥接工单（已全部在库中）'
@@ -420,14 +449,39 @@ function handleToggleSound() {
 }
 
 function handleLocateReportOnMap(report) {
-  if (!report || !Number.isFinite(report.lng) || !Number.isFinite(report.lat)) return
-  emit('focus-report-location', { coordinates: [report.lng, report.lat], zoom: 16.5 })
+  if (!report) return
+  const coords = Number.isFinite(report.lng) && Number.isFinite(report.lat) ? [report.lng, report.lat] : null
+  if (!coords && !report.station_id && !report.station_name) return
+  emit('focus-report-location', {
+    coordinates: coords,
+    zoom: 16.5,
+    stationId: report.station_id || '',
+    stationName: report.station_name || '',
+  })
+}
+
+async function refreshCollabBadges() {
+  try {
+    const [dispData, surveyData] = await Promise.all([
+      fetchCollabDispatch({ limit: 1 }).catch(() => null),
+      fetchCollabSurveys({ limit: 1, offset: 0 }).catch(() => null),
+    ])
+    if (dispData?.active) {
+      hasActiveDispatch.value = Boolean(dispData.active.active)
+    }
+    if (typeof surveyData?.pending_count === 'number') {
+      pendingSurveyCount.value = surveyData.pending_count
+    }
+  } catch {
+    // 静默容错，不阻断主面板打开
+  }
 }
 
 watch(() => props.active, (active) => {
   if (!active) return
   reportsNotice.value = ''
   void loadErrorReportsList()
+  void refreshCollabBadges()
   if (!pairInfo.value) void loadPairInfo()
 }, { immediate: true })
 
@@ -469,6 +523,21 @@ watch(() => props.liveReportEvent, (evt) => {
   }
   if (name === 'fault.deleted' || name === 'reports.read') {
     void loadErrorReportsList({ silent: true })
+    return
+  }
+  if (name === 'dispatch.pushed' || name === 'dispatch.acked' || name === 'dispatch.updated') {
+    if (payload?.dispatch) {
+      hasActiveDispatch.value = Boolean(payload.dispatch.active)
+    }
+    return
+  }
+  if (name === 'survey.created' || name === 'survey.updated' || name === 'survey.deleted') {
+    if (typeof payload?.pending_count === 'number') {
+      pendingSurveyCount.value = payload.pending_count
+    }
+    if (name === 'survey.created') {
+      playIncomingChime()
+    }
   }
 })
 
@@ -486,19 +555,20 @@ onBeforeUnmount(() => {
     <div class="cm-page-head">
       <div class="cm-title-wrap">
         <div class="er-title-row">
-          <h2>移动端报错单</h2>
+          <h2>双端协同中心</h2>
           <span class="er-sse-pill" :class="props.sseConnected ? 'is-live' : 'is-poll'">
             <i class="er-sse-dot" aria-hidden="true"></i>
             <span>{{ props.sseConnected ? 'LIVE · 实时通道' : '轮询同步中' }}</span>
           </span>
         </div>
         <span>
-          CL-PROTO/1.0 手机直传与幂等去重 · 共 {{ reportsTotal }} 单，未读 {{ reportsUnreadCount }} 条
+          CL-PROTO/1.0 手机三端（车主 / 运维 / 勘察）统一调度台 · 工单 {{ reportsTotal }}（未读 {{ reportsUnreadCount }}）
         </span>
       </div>
 
       <div class="cm-filters">
         <select
+          v-if="activeCollabTab === 'faults'"
           v-model="reportsStatusFilter"
           class="cp-select"
           aria-label="按工单状态筛选"
@@ -528,6 +598,7 @@ onBeforeUnmount(() => {
         </button>
 
         <button
+          v-if="activeCollabTab === 'faults'"
           type="button"
           class="cp-mini-btn"
           :disabled="reportsUnreadCount === 0 || busyReportAction"
@@ -537,6 +608,7 @@ onBeforeUnmount(() => {
         </button>
 
         <button
+          v-if="activeCollabTab === 'faults'"
           type="button"
           class="cp-mini-btn is-subtle-dev"
           :disabled="simulatingMobileReport"
@@ -547,6 +619,40 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </div>
+
+    <!-- 3-Tab 协同工作台切换条 -->
+    <nav class="er-collab-tabs" aria-label="双端协同功能页签">
+      <button
+        type="button"
+        class="er-tab-btn"
+        :class="{ 'is-active': activeCollabTab === 'faults' }"
+        @click="activeCollabTab = 'faults'"
+      >
+        <span>故障工单闭环</span>
+        <em v-if="reportsUnreadCount > 0" class="er-tab-badge is-alert tnum">{{ reportsUnreadCount }}</em>
+        <em v-else class="er-tab-badge tnum">{{ reportsTotal }}</em>
+      </button>
+
+      <button
+        type="button"
+        class="er-tab-btn"
+        :class="{ 'is-active': activeCollabTab === 'dispatch' }"
+        @click="activeCollabTab = 'dispatch'"
+      >
+        <span>动态改道调度</span>
+        <i v-if="hasActiveDispatch" class="er-tab-dot" title="存在生效中的改道调度"></i>
+      </button>
+
+      <button
+        type="button"
+        class="er-tab-btn"
+        :class="{ 'is-active': activeCollabTab === 'surveys' }"
+        @click="activeCollabTab = 'surveys'"
+      >
+        <span>外业勘察审核</span>
+        <em v-if="pendingSurveyCount > 0" class="er-tab-badge is-warn tnum">{{ pendingSurveyCount }}</em>
+      </button>
+    </nav>
 
     <!-- 可折叠：手机端配对 · CL-PROTO/1.0 直连面板 -->
     <section v-if="showPairCard" class="er-pair-card" aria-label="手机端配对直连配置">
@@ -607,6 +713,7 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
+    <template v-if="activeCollabTab === 'faults'">
     <div v-if="reportsError" class="cp-banner is-error" role="alert">{{ reportsError }}</div>
     <div v-else-if="reportsNotice" class="cp-banner is-ok" role="status">{{ reportsNotice }}</div>
 
@@ -636,12 +743,15 @@ onBeforeUnmount(() => {
               </span>
             </div>
 
-            <div v-if="rep.fault_labels?.length || rep.photo_urls?.length" class="cr-tag-row">
+            <div v-if="rep.fault_labels?.length || rep.photo_urls?.length || rep.after_photo_urls?.length" class="cr-tag-row">
               <span v-for="lb in (rep.fault_labels || []).slice(0, 3)" :key="lb" class="cr-fault-chip">
                 {{ lb }}
               </span>
               <span v-if="rep.photo_urls?.length" class="cr-photo-chip">
-                现场图 {{ rep.photo_urls.length }} 张
+                修前 {{ rep.photo_urls.length }} 张
+              </span>
+              <span v-if="rep.after_photo_urls?.length" class="cr-photo-chip is-after">
+                修后 {{ rep.after_photo_urls.length }} 张
               </span>
             </div>
 
@@ -705,18 +815,42 @@ onBeforeUnmount(() => {
             <p>{{ selectedReport.description }}</p>
           </div>
 
-          <div v-if="selectedReport.photo_urls?.length" class="er-photo-block">
-            <span>现场实拍照片（点击查看大图）</span>
-            <div class="er-photo-strip">
-              <button
-                v-for="(url, idx) in selectedReport.photo_urls"
-                :key="url"
-                type="button"
-                class="er-photo-btn"
-                @click="lightboxPhotoUrl = url"
-              >
-                <img :src="url" :alt="`现场照片 ${idx + 1}`" />
-              </button>
+          <div v-if="selectedReport.photo_urls?.length || selectedReport.after_photo_urls?.length" class="er-compare-photos">
+            <div v-if="selectedReport.photo_urls?.length" class="er-photo-block">
+              <span>修前 · 车主现场实拍（点击放大）</span>
+              <div class="er-photo-strip">
+                <button
+                  v-for="(url, idx) in selectedReport.photo_urls"
+                  :key="url"
+                  type="button"
+                  class="er-photo-btn"
+                  @click="lightboxPhotoUrl = url"
+                >
+                  <img :src="url" :alt="`修前现场照片 ${idx + 1}`" />
+                </button>
+              </div>
+            </div>
+
+            <div v-if="selectedReport.after_photo_urls?.length" class="er-photo-block">
+              <span>修后 · 运维闭环验收照（点击放大）</span>
+              <div class="er-photo-strip">
+                <button
+                  v-for="(url, idx) in selectedReport.after_photo_urls"
+                  :key="url"
+                  type="button"
+                  class="er-photo-btn is-after"
+                  @click="lightboxPhotoUrl = url"
+                >
+                  <img :src="url" :alt="`修后验收照片 ${idx + 1}`" />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="selectedReport.repair_actions?.length || selectedReport.operator_id" class="er-ops-meta">
+            <span>运维处置动作<template v-if="selectedReport.operator_id"> · 工号 {{ selectedReport.operator_id }}</template></span>
+            <div class="er-detail-tags">
+              <span v-for="act in (selectedReport.repair_actions || [])" :key="act" class="cr-ops-chip">{{ act }}</span>
             </div>
           </div>
 
@@ -732,12 +866,20 @@ onBeforeUnmount(() => {
           <div class="cp-detail-foot">
             <div class="cp-export-group">
               <button
-                v-if="Number.isFinite(selectedReport.lng) && Number.isFinite(selectedReport.lat)"
+                v-if="(Number.isFinite(selectedReport.lng) && Number.isFinite(selectedReport.lat)) || selectedReport.station_id || selectedReport.station_name"
                 type="button"
                 class="cp-mini-btn"
                 @click="handleLocateReportOnMap(selectedReport)"
               >
                 定位现场
+              </button>
+              <button
+                type="button"
+                class="cp-mini-btn is-accent"
+                title="一键带入该站点与故障桩号，向周边车主下发改道与削峰电券"
+                @click="handleQuickDispatchFromReport(selectedReport)"
+              >
+                推送改道
               </button>
               <button
                 type="button"
@@ -785,6 +927,28 @@ onBeforeUnmount(() => {
         </div>
       </aside>
     </div>
+    </template>
+
+    <CollabDispatchTab
+      v-else-if="activeCollabTab === 'dispatch'"
+      :active="props.active && activeCollabTab === 'dispatch'"
+      :existing-stations="props.existingStations"
+      :prefill="dispatchPrefill"
+      :live-report-event="props.liveReportEvent"
+      @active-change="val => { hasActiveDispatch = val }"
+      @collab-event="evt => emit('collab-event', evt)"
+    />
+
+    <CollabSurveysTab
+      v-else-if="activeCollabTab === 'surveys'"
+      :active="props.active && activeCollabTab === 'surveys'"
+      :search-query="props.searchQuery"
+      :live-report-event="props.liveReportEvent"
+      @pending-count-change="val => { pendingSurveyCount = val }"
+      @focus-location="payload => emit('focus-report-location', payload)"
+      @open-lightbox="url => { lightboxPhotoUrl = url }"
+      @collab-event="evt => emit('collab-event', evt)"
+    />
 
     <!-- 现场照片大图预览弹层 -->
     <div
@@ -1480,5 +1644,108 @@ onBeforeUnmount(() => {
   border-radius: 14px;
   background: #ffffff;
   box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+}
+
+.er-collab-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px;
+  border-radius: 11px;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  align-self: flex-start;
+  flex-wrap: wrap;
+}
+
+.er-tab-btn {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: #475569;
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.er-tab-btn.is-active {
+  background: #ffffff;
+  color: #1d4ed8;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
+}
+
+.er-tab-badge {
+  font-style: normal;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  color: #334155;
+}
+
+.er-tab-badge.is-alert {
+  background: #fee2e2;
+  color: #dc2626;
+}
+
+.er-tab-badge.is-warn {
+  background: #fef3c7;
+  color: #b45309;
+}
+
+.er-tab-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #2563eb;
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.16);
+}
+
+.cr-photo-chip.is-after {
+  background: #ecfdf5;
+  color: #047857;
+}
+
+.er-compare-photos {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+}
+
+.er-photo-btn.is-after {
+  border-color: #6ee7b7;
+}
+
+.er-ops-meta {
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+  border-radius: 10px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.er-ops-meta > span {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #047857;
+}
+
+.cr-ops-chip {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #047857;
+  border: 1px solid #a7f3d0;
 }
 </style>

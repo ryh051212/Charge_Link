@@ -1,3 +1,10 @@
+/* finesse · register=product · substrate=cool-slate · accent=cobalt · typography=system-sans+mono · mode=light+dark */
+/* 仅引入 Tailwind v4 theme 与 utilities 层，跳过 preflight 以避免破坏既有页面样式基线 */
+@layer theme, base, components, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities);
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
 /* :root 选中文档根元素 <html>，集中定义桌面监控台的颜色方案、字体栈、间距与圆角 Token */
 /* 浅色模式采用克制中性灰阶面板（不刺眼、凸显地图与图表）；暗夜模式采用仿 Atlas 纯中性炭黑灰 + 霓虹薄荷绿 + 红偏紫充电站体系 */
 :root {
@@ -173,7 +180,8 @@ textarea {
 
   --text-primary: #f4f4f5;
   --text-secondary: #a1a1aa;
-  --text-muted: #71717a;
+  /* 暗夜三级字由 #71717a 提亮至中性灰 #8e8e98，在 #161619/#1f1f23 底面上达到 >= 5.0:1 对比度（不低于改动前） */
+  --text-muted: #8e8e98;
 
   /* Atlas 暗黑核心色：霓虹薄荷绿（曲线/高亮） + 红偏紫（充电站/次强调） */
   --accent: #10e8a0;
@@ -183,12 +191,15 @@ textarea {
   --accent-border: rgba(16, 232, 160, 0.36);
   --station-color: #d91b6b;
 
-  /* 暗黑模式全站图表联动色板 */
+  /* 暗黑模式全站图表与状态语义色板（提升暗底对比度 >= 6.3:1） */
   --chart-c1: #10e8a0;
   --chart-c2: #d91b6b;
   --chart-c3: #a855f7;
   --chart-c4: #38bdf8;
   --chart-c5: #71717a;
+  --status-ok: #34d399;
+  --status-warn: #fbbf24;
+  --status-danger: #f87171;
 
   /* 纯中性石墨炭灰磨砂面板 */
   --felt-surface: rgba(22, 22, 25, 0.88);

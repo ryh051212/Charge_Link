@@ -119,12 +119,15 @@ const emit = defineEmits([
   'select-measure-tool',
   'clear-measurements',
   'focus-report-location',
+  'collab-live-event',
+  'sse-status-change',
   'session-expired',
   'logout',
 ])
 
 const isMonitoringTab = computed(() => props.activeTab === 'monitoring')
 const isSitesTab = computed(() => props.activeTab === 'sites')
+const isInboxTab = computed(() => props.activeTab === 'inbox')
 
 const toolsMenuOpen = ref(false)
 const toolsMenuRef = ref(null)
@@ -202,10 +205,12 @@ function startReportPolling() {
   closeReportStream = openErrorReportEventStream({
     onOpen: () => {
       sseConnected.value = true
+      emit('sse-status-change', true)
       reportPollFailureStreak = 0
     },
     onError: () => {
       sseConnected.value = false
+      emit('sse-status-change', false)
     },
     onEvent: (name, payload, eventId) => {
       if (typeof payload?.unread_count === 'number') {
@@ -213,7 +218,9 @@ function startReportPolling() {
       } else if (name === 'fault.created') {
         unreadReportCount.value += 1
       }
-      liveReportEvent.value = { name, payload, eventId, seq: Date.now() + Math.random() }
+      const evtObj = { name, payload, eventId, seq: Date.now() + Math.random() }
+      liveReportEvent.value = evtObj
+      emit('collab-live-event', evtObj)
     },
   })
 }
@@ -228,6 +235,7 @@ function stopReportPolling() {
   closeReportStream?.()
   closeReportStream = null
   sseConnected.value = false
+  emit('sse-status-change', false)
   reportPollFailureStreak = 0
 }
 
@@ -295,7 +303,10 @@ function selectTimePeriod(value) {
     emit('change-time-period', value)
   }
 }
-
+function switchWeekendNight() {
+  selectDayType('weekend')
+  selectTimePeriod('night')
+}
 function getTimeNodeLabel(option) {
   if (!isSitesTab.value && !isMonitoringTab.value) return option.label
   return formatAnalysisPeriodLabel(option.value, option.label, props.timePeriod === option.value)
@@ -490,8 +501,10 @@ onBeforeUnmount(() => {
             :value="activeTimeIndex"
             @input="handleTimeSliderInput"
           />
+  
         </div>
-
+        
+        
         <div class="time-nodes">
           <button
             v-for="option in props.timePeriodOptions"
@@ -504,10 +517,22 @@ onBeforeUnmount(() => {
           >
             <span>{{ getTimeNodeLabel(option) }}</span>
           </button>
-        </div>
-      </div>
 
+        </div>
+        
+      </div>
+      
+      <button
+  v-if="props.activeTab === 'monitoring'"
+  :disabled="props.dayType === 'weekend' && props.timePeriod === 'night'"
+  type="button"
+  style="background: #2563eb; color: white; padding: 8px; flex-shrink: 0;"
+  @click="switchWeekendNight"
+>
+  周末夜间
+</button>
       <span
+      
         v-if="isMonitoringTab && props.roadScenario"
         class="road-scenario-pill"
         :class="`is-${props.roadScenario.tone}`"
@@ -515,8 +540,10 @@ onBeforeUnmount(() => {
       >
         <span class="road-scenario-dot" aria-hidden="true"></span>
         <span>{{ props.roadScenario.label }}</span>
+        
       </span>
     </div>
+    
 
     <!-- 右区：单色图标工具 + Atlas 黑色系配色切换（固定位于主操作左侧） + 主操作按钮 -->
     <div class="nav-right">
@@ -655,6 +682,33 @@ onBeforeUnmount(() => {
           <div class="felt-hover-tip" role="tooltip">
             <strong>当前数据口径</strong>
             <span>{{ props.dataScopeNote || '按日型与时段查看情景估算' }}</span>
+          </div>
+        </div>
+      </template>
+
+      <template v-else-if="isInboxTab">
+        <div class="felt-tip-host is-right">
+          <button
+            type="button"
+            class="felt-icon-btn"
+            aria-label="同步最新站点与移动端回传数据"
+            :disabled="props.refreshing"
+            @click="emit('refresh-service')"
+          >
+            <svg
+              class="felt-ico refresh-icon"
+              :class="{ 'is-spinning': props.refreshing }"
+              viewBox="0 0 18 18"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path d="M14.6 9a5.6 5.6 0 1 1-1.5-3.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              <path d="M14.8 3.2v2.9h-2.9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+          <div class="felt-hover-tip" role="tooltip">
+            <strong>同步移动端回传</strong>
+            <span>刷新实时报错单、预约锁桩与现场勘察照片</span>
           </div>
         </div>
       </template>
@@ -808,7 +862,8 @@ onBeforeUnmount(() => {
       :live-report-event="liveReportEvent"
       @unread-count-change="cnt => { unreadReportCount = cnt }"
       @focus-report-location="payload => emit('focus-report-location', payload)"
-      @close="profileModalOpen = false"
+      @collab-event="evt => emit('collab-live-event', evt)"
+      @close="() => { profileModalOpen = false; emit('collab-live-event', { name: 'collab.refresh', payload: {} }) }"
     />
   </div>
 </template>
@@ -1739,5 +1794,19 @@ onBeforeUnmount(() => {
 :global(:root[data-theme="dark"]) .gac-more-btn:hover {
   background: rgba(255, 255, 255, 0.08);
   color: #10e8a0;
+}
+.reset-morning-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-primary, #18181b);
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
 }
 </style>

@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { Map as MapLibreMap, Marker, setWorkerUrl } from 'maplibre-gl'
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url'
 import 'maplibre-gl/dist/maplibre-gl.css'
@@ -81,6 +81,19 @@ const props = defineProps({
     type: Object,
     default: () => createDefault3DConfig(),
   },
+  openFaultReports: {
+    type: Array,
+    default: () => [],
+  },
+  // 供嵌入式站点回传台复用：隐藏内置顶部悬浮条并接收实时逐枪状态覆盖
+  embedded: {
+    type: Boolean,
+    default: false,
+  },
+  bayOverridesByStation: {
+    type: Object,
+    default: null,
+  },
 })
 
 const emit = defineEmits([
@@ -89,6 +102,7 @@ const emit = defineEmits([
   'zoom-change',
   'camera-change',
   'select-station',
+  'select-bay',
   'select-grid-at',
   'pick-site-point',
   'place-site-in-buffer',
@@ -109,6 +123,7 @@ let map = null
 let initialized = false
 let cameraEmitRafId = null
 let pendingCameraTarget = null
+let pendingFocusStationId = ''
 let floatingStationMarkers = []
 let gridOriginMarker = null
 let lastTaggedBuildingsKey = ''
@@ -184,6 +199,8 @@ const liveStations3D = computed(() => buildLiveChargingStations3D({
   detailBounds: detailBounds.value,
   cutawayStationId: cutawayStationId.value,
   focusedDetail: focusedDetail.value,
+  openFaultReports: props.openFaultReports,
+  bayOverridesByStation: props.bayOverridesByStation,
 }))
 const stationPointsById = computed(() => new Map(liveStations3D.value.stationPoints.features.map(feature => [feature.properties.stationId, feature])))
 const focusedStation = computed(() => stationPointsById.value.get(focusedDetail.value?.stationId)?.properties)
@@ -713,8 +730,8 @@ function buildWeiduLightGrey3DStyle() {
         source: 'station_bay_labels',
         minzoom: STATION_DETAIL_ZOOM,
         layout: {
-          'icon-image': ['concat', 'bay-number-', ['get', 'label']],
-          'icon-size': ['interpolate', ['linear'], ['zoom'], 17, 0.7, 19.5, 1],
+          'icon-image': ['concat', 'bay-pill-', ['get', 'shortCode'], '-', ['get', 'bayState'], '-', ['get', 'shortStatus']],
+          'icon-size': ['interpolate', ['linear'], ['zoom'], 17, 0.56, 19.2, 0.86, 20.2, 1],
           'icon-padding': 0,
           'icon-ignore-placement': true,
         },
@@ -770,28 +787,51 @@ function updateGeoJSONSource(sourceId, data) {
 function syncChargingSources() {
   if (!map || !ready.value) return
   const { bayLabels } = liveStations3D.value
-  // 城市字库接口只提供中文本地注记。车位号码按需生成离线图标。
+  // 按车位编号 + 实时 5 态（在充/空闲/占位/故障/封锁/失联）生成高清离线胶囊图标，俯斜视一眼读清每个车位状态
   let drawing = null
+  const W = 120
+  const H = 36
   for (const feature of bayLabels.features) {
-    const label = feature.properties.label
-    const imageId = 'bay-number-' + label
+    const p = feature.properties || {}
+    const shortCode = String(p.shortCode || p.label || '01')
+    const bayState = String(p.bayState || 'idle')
+    const shortStatus = String(p.shortStatus || '空闲')
+    const pillBg = String(p.pillBg || '#15803d')
+    const imageId = `bay-pill-${shortCode}-${bayState}-${shortStatus}`
     if (map.hasImage(imageId)) continue
     if (!drawing) {
       const canvas = document.createElement('canvas')
-      canvas.width = 44
-      canvas.height = 28
+      canvas.width = W
+      canvas.height = H
       drawing = canvas.getContext('2d')
       if (!drawing) break
-      drawing.font = 'bold 20px sans-serif'
-      drawing.textAlign = 'center'
       drawing.textBaseline = 'middle'
     }
-    drawing.clearRect(0, 0, 44, 28)
-    drawing.fillStyle = '#26374b'
-    drawing.fillRect(2, 2, 40, 24)
-    drawing.fillStyle = '#f7fbff'
-    drawing.fillText(label, 22, 14)
-    map.addImage(imageId, drawing.getImageData(0, 0, 44, 28), { pixelRatio: 2 })
+    drawing.clearRect(0, 0, W, H)
+    // 圆角底胶囊
+    const r = 10
+    drawing.beginPath()
+    drawing.moveTo(r + 2, 3)
+    drawing.lineTo(W - r - 2, 3)
+    drawing.quadraticCurveTo(W - 2, 3, W - 2, r + 3)
+    drawing.lineTo(W - 2, H - r - 3)
+    drawing.quadraticCurveTo(W - 2, H - 3, W - r - 2, H - 3)
+    drawing.lineTo(r + 2, H - 3)
+    drawing.quadraticCurveTo(2, H - 3, 2, H - r - 3)
+    drawing.lineTo(2, r + 3)
+    drawing.quadraticCurveTo(2, 3, r + 2, 3)
+    drawing.closePath()
+    drawing.fillStyle = pillBg
+    drawing.fill()
+    drawing.lineWidth = p.liveLocked ? 2.6 : 1.8
+    drawing.strokeStyle = p.liveLocked ? '#fef08a' : 'rgba(255,255,255,0.92)'
+    drawing.stroke()
+    // 文本：D01 空闲 / D02 72% / D03 封锁
+    drawing.font = 'bold 16px "Microsoft YaHei", "PingFang SC", sans-serif'
+    drawing.textAlign = 'center'
+    drawing.fillStyle = '#ffffff'
+    drawing.fillText(`${shortCode} ${shortStatus}`, W / 2, H / 2 + 1)
+    map.addImage(imageId, drawing.getImageData(0, 0, W, H), { pixelRatio: 2 })
   }
   updateGeoJSONSource('stations_points', liveStations3D.value.stationPoints)
   updateGeoJSONSource('stations_structures', liveStations3D.value.stationStructures)
@@ -836,14 +876,24 @@ function updateDetailBounds() {
 
 async function loadStationPlacement() {
   const scene = map
-  const sources = ['buildings', 'hero_3d', 'roads'].map(id => scene.getSource(id))
-  const [buildings, landmarks, roads] = await Promise.allSettled(sources.map(source => source.getData()))
+  const sources = ['buildings', 'hero_3d', 'roads', 'water'].map(id => scene.getSource(id))
+  const [buildings, landmarks, roads, water] = await Promise.allSettled(sources.map(source => source?.getData?.()))
   if (map !== scene) return
   if (buildings.status === 'fulfilled') {
     placementGeometry.value = {
       buildings: buildings.value,
       landmarks: landmarks.status === 'fulfilled' ? landmarks.value : null,
       roads: roads.status === 'fulfilled' ? roads.value : null,
+      water: water.status === 'fulfilled' ? water.value : null,
+    }
+    if (pendingFocusStationId && props.active) {
+      const targetId = pendingFocusStationId
+      pendingFocusStationId = ''
+      const model = stationPlacements.value?.placements.get(targetId)
+      if (model?.center) {
+        focusedDetail.value = { stationId: targetId, page: 0 }
+        flyToLocation({ lng: model.center[0], lat: model.center[1], zoom: 19.3, pitch: 54, bearing: map.getBearing() })
+      }
     }
   }
 }
@@ -880,7 +930,17 @@ function highlightSelectedBay() {
 }
 
 const stationHitLayers = ['stations-vehicles-3d', 'stations-structures-3d', 'station-bay-numbers', 'stations-point-dot', 'stations-point-halo']
-const bayBoardLabels = { charging: '充电中', free: '空闲', closed: '停用', queue: '排队等候' }
+const bayBoardLabels = {
+  charging: '充电中',
+  idle: '空闲可用',
+  free: '空闲可用',
+  occupied: '满电占位',
+  fault: '设备故障',
+  locked: '实况封锁',
+  offline: '终端失联',
+  closed: '停用闭站',
+  queue: '排队等候',
+}
 
 function getStationHits(point) {
   return map.queryRenderedFeatures(point, { layers: stationHitLayers })
@@ -964,6 +1024,15 @@ function handleMapClick(event) {
   const item = hits.find(hit => hit.properties.itemId)?.properties
   if (item) {
     inspectStation(item.stationId, { itemId: item.itemId })
+    const matchedDetail = liveStations3D.value.details.find(d => (
+      d.stationId === item.stationId && d.itemId === item.itemId
+    ))
+    emit('select-bay', {
+      stationId: item.stationId,
+      itemId: item.itemId,
+      bayNumber: matchedDetail?.bayNumber ?? null,
+      bayCode: item.bayCode || matchedDetail?.bayCode || '',
+    })
     return
   }
   const stationId = hits[0]?.properties.stationId || getIndoorHit(event.point)
@@ -1134,8 +1203,8 @@ function ensureMapInitialized(startCamera = null) {
     style: buildWeiduLightGrey3DStyle(),
     center: [cam.lng, cam.lat],
     zoom: cam.zoom,
-    pitch: 0,
-    bearing: 0,
+    pitch: Number.isFinite(cam.pitch) ? cam.pitch : 0,
+    bearing: Number.isFinite(cam.bearing) ? cam.bearing : 0,
     maxPitch: 75,
     minZoom: 11.6,
     maxZoom: 20.2,
@@ -1232,15 +1301,27 @@ function ensureMapInitialized(startCamera = null) {
 
 }
 
-function apply3DTransition({ lng, lat, zoom, pitch = 56, bearing = -14, duration = 920 } = {}) {
+function apply3DTransition({ lng, lat, zoom, pitch = 54, bearing = -14, duration = 880, focusStationId = '' } = {}) {
   if (!map) return
   map.resize()
-  const safeLng = Number.isFinite(lng) ? lng : WEIDU_CENTER_WGS84[0]
-  const safeLat = Number.isFinite(lat) ? lat : WEIDU_CENTER_WGS84[1]
-  const startZoom = Number.isFinite(zoom) ? zoom : 13.8
-  // 立即对齐 2D 平面视角，再平滑仰起推进成 3D 城市透视
+  let safeLng = Number.isFinite(lng) ? lng : WEIDU_CENTER_WGS84[0]
+  let safeLat = Number.isFinite(lat) ? lat : WEIDU_CENTER_WGS84[1]
+  if (focusStationId) {
+    focusedDetail.value = { stationId: focusStationId, page: 0 }
+    selectedItemId.value = ''
+    const placed = stationPlacements.value?.placements.get(focusStationId)
+    if (placed?.center) {
+      safeLng = placed.center[0]
+      safeLat = placed.center[1]
+      pendingFocusStationId = ''
+    } else {
+      pendingFocusStationId = focusStationId
+    }
+  }
+  const startZoom = focusStationId ? Math.min(Number.isFinite(zoom) ? zoom : 16.2, 16.5) : (Number.isFinite(zoom) ? zoom : 13.8)
+  const targetZoom = focusStationId ? Math.max(Number.isFinite(zoom) ? zoom : 19.3, 19.2) : Math.max(startZoom, 15.2)
+  // 立即对齐 2D 平面视角，再平滑仰起直达充电车位/枪位近景
   map.jumpTo({ center: [safeLng, safeLat], zoom: startZoom, pitch: 0, bearing: 0 })
-  const targetZoom = Math.max(startZoom, 15.2)
   window.requestAnimationFrame(() => {
     if (!map || !props.active) return
     map.easeTo({
@@ -1253,9 +1334,9 @@ function apply3DTransition({ lng, lat, zoom, pitch = 56, bearing = -14, duration
   })
 }
 
-// 供父组件 DemandMapCard 在点击 3D 时传入当前高德 2D 相机并丝滑仰起为 3D
-function enterFrom2DCamera({ lng, lat, zoom, pitch = 56, bearing = -14 } = {}) {
-  const target = { lng, lat, zoom, pitch, bearing }
+// 供父组件 DemandMapCard 在点击 3D 时传入当前高德 2D 相机并丝滑仰起直达枪位视图
+function enterFrom2DCamera({ lng, lat, zoom, pitch = 54, bearing = -14, focusStationId = '' } = {}) {
+  const target = { lng, lat, zoom, pitch, bearing, focusStationId }
   if (!initialized) {
     pendingCameraTarget = target
     ensureMapInitialized(target)
@@ -1738,6 +1819,12 @@ watch(() => props.activeTab, closeStationDetail)
 watch(() => props.demandGridOrigin, syncGridOriginMarker)
 
 
+onMounted(() => {
+  if (props.active && !initialized) {
+    ensureMapInitialized()
+  }
+})
+
 onBeforeUnmount(() => {
   if (cameraEmitRafId !== null) {
     window.cancelAnimationFrame(cameraEmitRafId)
@@ -1757,15 +1844,37 @@ onBeforeUnmount(() => {
 function focusStationFrom2D(station) {
   if (!station) return
   const id = String(station.id ?? station.stationId ?? '')
-  const lng = Number(station.lng ?? station.coordinates?.[0])
-  const lat = Number(station.lat ?? station.coordinates?.[1])
-  if (Number.isFinite(lng) && Number.isFinite(lat)) {
-    jumpToFrom2DMiniMap({ lng, lat })
-  }
-  if (id && stationPointsById.value.has(id)) {
+  const placed = id ? stationPlacements.value?.placements.get(id) : null
+  const lng = Number(placed?.center?.[0] ?? station.lng ?? station.coordinates?.[0])
+  const lat = Number(placed?.center?.[1] ?? station.lat ?? station.coordinates?.[1])
+  if (id) {
     focusedDetail.value = { stationId: id, page: 0 }
     selectedItemId.value = ''
+    if (!placed) pendingFocusStationId = id
   }
+  if (Number.isFinite(lng) && Number.isFinite(lat)) {
+    flyToLocation({ lng, lat, zoom: 19.3, pitch: 54 })
+  }
+}
+
+function setCameraView({ pitch, bearing, zoom } = {}) {
+  if (!map) return
+  const opts = {}
+  if (Number.isFinite(pitch)) opts.pitch = Math.max(0, Math.min(75, Number(pitch)))
+  if (Number.isFinite(bearing)) opts.bearing = Number(bearing)
+  if (Number.isFinite(zoom)) opts.zoom = Math.max(11.6, Math.min(20.2, Number(zoom)))
+  if (Object.keys(opts).length > 0) {
+    map.jumpTo(opts)
+  }
+}
+
+function selectBayByNumber(stationId, bayNumber) {
+  const sid = String(stationId || '')
+  const num = Number(bayNumber)
+  if (!sid || !Number.isFinite(num) || num < 1) return
+  const page = Math.floor((num - 1) / STATION_BAYS_PER_PAGE)
+  focusedDetail.value = { stationId: sid, page }
+  selectedItemId.value = `bay-${num}`
 }
 
 defineExpose({
@@ -1776,6 +1885,10 @@ defineExpose({
   jumpToFrom2DMiniMap,
   focusStationFrom2D,
   setPitch,
+  setCameraView,
+  selectBayByNumber,
+  closeStationDetail,
+  setStationTopView,
   applyCameraPreset,
   resetNorth,
   resetDistrict,
@@ -1788,7 +1901,7 @@ defineExpose({
 <template>
   <div
     class="weidu-3d-stage"
-    :class="{ 'is-active': props.active, 'is-inspecting-station': focusedStation }"
+    :class="{ 'is-active': props.active, 'is-inspecting-station': focusedStation, 'is-embedded': props.embedded }"
     :aria-hidden="!props.active"
   >
     <div ref="containerRef" class="weidu-3d-canvas"></div>
@@ -1800,7 +1913,7 @@ defineExpose({
     </div>
 
     <!-- 顶部居中轻量实时在充车辆态势徽标（不遮挡已有左右浮岛，支持一键近景飞览在充站） -->
-    <div v-if="props.active && ready" class="city3d-live-badge" aria-label="3D 充电情景概况">
+    <div v-if="props.active && ready && !props.embedded" class="city3d-live-badge" aria-label="3D 充电情景概况">
       <span class="live-dot" aria-hidden="true"></span>
       <span>去重 {{ liveStations3D.summary.insidePhysicalCount || liveStations3D.summary.physicalStationCount }} 实体站 · 情景 {{ liveStations3D.summary.hourLabel }}</span>
       <strong>{{ liveStations3D.summary.totalChargingVehicles }} 辆在充</strong>
@@ -1818,7 +1931,7 @@ defineExpose({
     </div>
 
     <div
-      v-if="props.active && visibleStation"
+      v-if="props.active && visibleStation && !props.embedded"
       class="city3d-hover-card"
       :class="{ 'is-inspecting': focusedStation, 'is-dark': props.darkMode }"
     >
@@ -1832,9 +1945,11 @@ defineExpose({
         <button v-if="focusedStation" type="button" class="hc-action hc-close" aria-label="关闭站点近景" @click="closeStationDetail">×</button>
       </div>
       <div class="hc-metrics">
-        <span>在充 <strong>{{ visibleStation.occupiedGuns }} / {{ visibleStation.totalGuns }}</strong></span>
-        <span>情景负荷 <strong>{{ Math.round(visibleStation.loadPct) }}%</strong></span>
-        <span v-if="visibleStation.queueVehicles > 0" class="is-warn">排队 <strong>{{ visibleStation.queueVehicles }} 辆</strong></span>
+        <span>在充 <strong>{{ visibleStation.occupiedGuns }}</strong></span>
+        <span>空闲 <strong>{{ visibleStation.freeGuns }}</strong></span>
+        <span v-if="visibleStation.occupiedOnlyGuns > 0">占位 <strong>{{ visibleStation.occupiedOnlyGuns }}</strong></span>
+        <span v-if="visibleStation.faultGuns > 0" class="is-warn">故障/封锁 <strong>{{ visibleStation.faultGuns }}</strong></span>
+        <span>负荷 <strong>{{ Math.round(visibleStation.loadPct) }}%</strong></span>
       </div>
       <div v-if="visibleStation.placementType === 'underground_or_indoor'" class="hc-submeta">
         <span>{{ visibleStation.hostBuildingName }}</span>
@@ -1856,23 +1971,28 @@ defineExpose({
       </div>
       <div v-if="selectedItem" class="hc-vehicle" role="status">
         <div class="hc-vehicle-head">
-          <strong>{{ selectedItem.bayNumber ? String(selectedItem.bayNumber).padStart(2, '0') + ' 号车位' : '候充车辆 ' + selectedItem.queueNumber }}</strong>
-          <span class="hc-tag" :class="'is-' + selectedItem.bayState">{{ bayBoardLabels[selectedItem.bayState] }}</span>
-          <span class="hc-sim-label">情景模拟 · {{ liveStations3D.summary.hourLabel }}</span>
+          <strong>{{ selectedItem.bayCode || (selectedItem.bayNumber ? String(selectedItem.bayNumber).padStart(2, '0') + ' 号车位' : '候充车辆 ' + selectedItem.queueNumber) }}</strong>
+          <span class="hc-tag" :class="'is-' + selectedItem.bayState">{{ bayBoardLabels[selectedItem.bayState] || selectedItem.bayState }}</span>
+          <span class="hc-sim-label">{{ selectedItem.liveLocked ? `工单 ${selectedItem.ticketCode}` : `情景 · ${liveStations3D.summary.hourLabel}` }}</span>
         </div>
         <div class="hc-metrics">
           <span v-if="selectedItem.bayNumber">{{ selectedItem.gunType || '枪型待补' }} · {{ selectedItem.ratedPowerKw ? selectedItem.ratedPowerKw + ' kW 额定' : '额定功率待补' }}</span>
+          <span v-if="selectedItem.actualPowerKw != null">实时 <strong>{{ selectedItem.actualPowerKw }} kW</strong></span>
           <span v-if="selectedItem.socPercent != null">电量 <strong>{{ selectedItem.socPercent }}%</strong></span>
+          <span v-if="selectedItem.remainingMinutes != null">剩 <strong>{{ selectedItem.remainingMinutes }} 分</strong></span>
           <span v-if="selectedItem.waitMinutes != null">本站预计等待 <strong>{{ selectedItem.waitMinutes }} 分钟</strong></span>
         </div>
+        <div v-if="selectedItem.faultLabel" class="hc-fault-note">{{ selectedItem.faultLabel }}</div>
         <progress v-if="selectedItem.socPercent != null" :value="selectedItem.socPercent" max="100" aria-label="情景车辆电量"></progress>
       </div>
-      <span v-else-if="focusedBayCount" class="hc-submeta">点击车身或车位查看充电状态</span>
-      <div v-if="focusedBayCount" class="hc-power-key" aria-label="车位色带表示额定功率">
-        <span>功率色带（kW）</span>
-        <span v-for="[upper, color] in STATION_3D_POWER_BANDS" :key="color">
-          <i :style="{ backgroundColor: color }"></i>{{ Number.isFinite(upper) ? '≤' + upper : '>250' }}
-        </span>
+      <span v-else-if="focusedBayCount" class="hc-submeta">已直达枪位视图（无棚顶遮挡）· 点击任意车位或桩体查看实时状态</span>
+      <div v-if="focusedBayCount" class="hc-power-key" aria-label="车位状态图例">
+        <span>车位状态</span>
+        <span><i style="background:#16a34a"></i>空闲</span>
+        <span><i style="background:#2563eb"></i>在充</span>
+        <span><i style="background:#f59e0b"></i>占位</span>
+        <span><i style="background:#dc2626"></i>故障/封锁</span>
+        <span><i style="background:#64748b"></i>失联</span>
       </div>
     </div>
   </div>
@@ -1929,6 +2049,10 @@ defineExpose({
   font-size: 11.5px;
   font-weight: 600;
   color: #1e293b;
+}
+
+.weidu-3d-stage.is-embedded .city3d-loading-pill {
+  top: 52px;
 }
 
 .city3d-spinner {
@@ -2208,8 +2332,13 @@ defineExpose({
 }
 .hc-vehicle-head strong { color: #132840; }
 .hc-vehicle progress { width: 100%; max-height: 6px; accent-color: #0c9672; }
-.hc-tag.is-charging { background: #d1fae5; color: #087657; }
+.hc-tag.is-charging { background: #dbeafe; color: #1d4ed8; }
+.hc-tag.is-idle, .hc-tag.is-free { background: #dcfce7; color: #15803d; }
+.hc-tag.is-occupied { background: #fef3c7; color: #b45309; }
+.hc-tag.is-fault, .hc-tag.is-locked { background: #fee2e2; color: #dc2626; }
+.hc-tag.is-offline, .hc-tag.is-closed { background: #e2e8f0; color: #475569; }
 .hc-tag.is-queue { background: #fef3c7; color: #92400e; }
+.hc-fault-note { font-size: 10.5px; font-weight: 600; color: #dc2626; }
 .hc-sim-label { margin-left: auto; color: #567088; font-size: 10px; }
 .hc-power-key {
   display: flex;

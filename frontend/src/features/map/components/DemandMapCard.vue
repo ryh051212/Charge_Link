@@ -23,6 +23,9 @@ import {
 // 导入浏览器定位、空间测量、需求图层、服务图层、选址图层组合式函数
 import { useMapLocation } from '../composables/useMapLocation.js'
 import { useMapMeasureLayers } from '../composables/useMapMeasureLayers.js'
+import { useCollabMapOverlay } from '../composables/useCollabMapOverlay.js'
+import { useOperationalImpactOverlay } from '../composables/useOperationalImpactOverlay.js'
+import { findStationInList } from '../../service/composables/useMobileCollabState.js'
 import { useDemandMapLayers } from '../composables/useDemandMapLayers.js'
 import { useServiceMapLayers } from '../../service/composables/useServiceMapLayers.js'
 import { useSiteMapLayers } from '../../sites/composables/useSiteMapLayers.js'
@@ -95,6 +98,26 @@ const props = defineProps({
     type: Object,
     default: () => createDefault3DConfig(),
   },
+  // 移动端 × PC 端实时协同态势（未解决封枪告警 + 活跃动态改道飞线）
+  collabOverlay: {
+    type: Object,
+    default: null,
+  },
+  // 站点回传工作台实时逐枪覆写（直接联动共享 3D 沙盘车位与枪位颜色/状态）
+  bayOverridesByStation: {
+    type: Object,
+    default: null,
+  },
+  // 站点回传工作台当前选中站点 ID（用于主地图 2D/3D 双向高亮）
+  inboxSelectedStationId: {
+    type: String,
+    default: '',
+  },
+  // CL-OPS-STD v1.0 跨模块运营封锁联动快照（服务 10 分钟覆盖 / 常障需求折损 / 新增选址双因子补盲）
+  operationalImpact: {
+    type: Object,
+    default: null,
+  },
 })
 
 const emit = defineEmits([
@@ -117,11 +140,14 @@ const emit = defineEmits([
   'measure-state-change',
   'click-outside-study-area',
   '3d-pitch-change',
+  'select-inbox-station',
+  'select-3d-bay',
 ])
 
 const isMonitoringTab = computed(() => props.activeTab === 'monitoring')
 const isSitesTab = computed(() => props.activeTab === 'sites')
 const isDemandTab = computed(() => props.activeTab === 'demand')
+const isInboxTab = computed(() => props.activeTab === 'inbox')
 const activeGridOrigin = computed(() => (
   isMonitoringTab.value || isSitesTab.value ? props.demandGridOrigin : null
 ))
@@ -291,7 +317,7 @@ function fitDistrictBounds({ immediate = false } = {}) {
 function focusStation(station) {
   if (typeof station?.lng !== 'number' || typeof station?.lat !== 'number') return
   if (is3DMode.value) {
-    weidu3dRef.value?.flyToLocation?.({ lng: station.lng, lat: station.lat, zoom: 18.2, pitch: 62 })
+    weidu3dRef.value?.focusStationFrom2D?.(station)
   }
   if (!map) return
   map.setZoomAndCenter(
@@ -336,6 +362,7 @@ demandLayers = useDemandMapLayers({
   rawStationsWgs84,
   getActiveGridOrigin: () => activeGridOrigin.value,
   getSiteShowDemandHex: () => siteLayers?.siteShowDemandHex.value ?? false,
+  getOperationalImpact: () => props.operationalImpact,
   getLocating: () => locating.value,
   userLocationWgs84: userLocationWgs84Proxy,
   fitDistrictBounds,
@@ -454,14 +481,22 @@ serviceLayers = useServiceMapLayers({
   activeMeasureTool: () => props.activeMeasureTool,
   isMonitoringTab,
   isSitesTab,
+  isInboxTab,
   is3DMode,
   getWeidu3DRef: () => weidu3dRef.value,
   getSiteSelectionContext: () => props.siteSelectionContext,
   getSiteShowRoads: () => siteLayers?.siteShowRoads.value ?? false,
   getSiteShowServiceVoronoi: () => siteLayers?.siteShowServiceVoronoi.value ?? false,
+  getOperationalImpact: () => props.operationalImpact,
   rawStationsWgs84,
   rawPoisWgs84,
   focusStation,
+  onSelectInboxStation: (station) => {
+    if (!station) return
+    selected3DStationId.value = String(station.id || '')
+    sync2DSelectedStationHighlight(station)
+    emit('select-inbox-station', station)
+  },
   updateSelectedServiceStationProjection,
 })
 
@@ -633,6 +668,59 @@ const {
   handleMeasureKeydown,
 } = measureLayers
 
+// 6. 移动端 × PC 端实时态势覆盖层（封枪告警脉冲 + 改道红绿飞线）
+const {
+  renderCollabOverlays,
+  clearCollabOverlays,
+} = useCollabMapOverlay({
+  getMap: () => map,
+  getAMap: () => AMapRef,
+  isUnmounted: () => isUnmounted,
+  isMonitoringTab,
+  isInboxTab,
+  is3DMode,
+  stationsList: computed(() => serviceStationSummary.value.stations || []),
+  collabOverlay: () => props.collabOverlay,
+  onSelectStation: (station) => {
+    if (!station) return
+    if (isInboxTab.value) {
+      selected3DStationId.value = String(station.id || '')
+      selectedServiceStationId.value = station.id
+      syncSelectedServiceHalo(station)
+      sync2DSelectedStationHighlight(station)
+      syncStationMarkerStyles()
+      focusStation(station)
+      emit('select-inbox-station', station)
+      return
+    }
+    focusServiceStation(station)
+  },
+})
+
+// 6.5 运营封锁跨模块联动标注覆盖层（服务 10 分钟覆盖收缩 / 频繁封锁需求受抑 / 选址双因子补盲圈）
+const {
+  renderOverlays: renderOpsImpactOverlays,
+  clearOverlays: clearOpsImpactOverlays,
+} = useOperationalImpactOverlay({
+  getMap: () => map,
+  getAMap: () => AMapRef,
+  isUnmounted: () => isUnmounted,
+  activeTab: () => props.activeTab,
+  is3DMode,
+  darkTheme: () => props.darkTheme,
+  operationalImpact: () => props.operationalImpact,
+  onSelectStation: (stImpact) => {
+    if (!stImpact) return
+    const matched = serviceStationSummary.value.stations.find(s => String(s.id) === String(stImpact.stationId))
+    if (matched) {
+      focusServiceStation(matched)
+    } else if (Number.isFinite(stImpact.lng) && Number.isFinite(stImpact.lat)) {
+      flyToCoordinates({ lng: stImpact.lng, lat: stImpact.lat, zoom: 15.6 })
+    }
+  },
+  onFocusCoords: coords => flyToCoordinates(coords),
+})
+
 // ==================== 共享上下文输出、错误浮条、比例尺与 2D/3D 视图联动 ====================
 const activeErrorMessage = computed(() => (
   boundaryError.value || mapError.value || poiError.value || stationsError.value
@@ -763,6 +851,7 @@ watch(
       serviceMapMode: serviceActiveMode.value,
       voronoiMode: voronoiMode.value,
       voronoiMeta: voronoiMeta.value,
+      voronoiPayload: serviceVoronoiPayload.value,
       visibleServiceStatusKeys: visibleServiceStatusKeys.value,
       basemapStyle: basemapStyle.value,
       is3DMode: is3DMode.value,
@@ -929,9 +1018,11 @@ function resolveCurrent2DCameraWgs84() {
 }
 
 const effective3DStationId = computed(() => (
-  isMonitoringTab.value
-    ? (selectedServiceStationId.value || selected3DStationId.value || '')
-    : (selected3DStationId.value || selectedServiceStationId.value || '')
+  isInboxTab.value
+    ? (props.inboxSelectedStationId || selected3DStationId.value || '')
+    : (isMonitoringTab.value
+      ? (selectedServiceStationId.value || selected3DStationId.value || '')
+      : (selected3DStationId.value || selectedServiceStationId.value || ''))
 ))
 
 function findStationByAnyId(stationId) {
@@ -972,6 +1063,41 @@ function sync2DSelectedStationHighlight(station) {
   map.add(selected2DStationHighlightMarker)
 }
 
+function resolve3DBayFocusStation(cam) {
+  // 1. 优先聚焦当前已选中的充电站
+  const currentSelected = selectedServiceStation.value || findStationByAnyId(selected3DStationId.value)
+  if (currentSelected && Number.isFinite(Number(currentSelected.lng ?? currentSelected.coordinates?.[0]))) {
+    return currentSelected
+  }
+  const pool = dedupStationsFor3D.value.length > 0
+    ? dedupStationsFor3D.value
+    : (serviceStationSummary.value.stations || [])
+  // 2. 其次聚焦存在移动端实况封枪告警的站点
+  const openFaults = props.collabOverlay?.openFaultReports || []
+  if (openFaults.length > 0) {
+    const faultStation = findStationInList(pool, openFaults[0])
+    if (faultStation) return faultStation
+  }
+  // 3. 兜底挑选距离当前 2D 视野中心最近的公开有枪充电站，确保切入 3D 立即可见车位与枪位状态
+  let best = null
+  let bestDist2 = Number.POSITIVE_INFINITY
+  const cx = Number.isFinite(cam?.lng) ? cam.lng : DEFAULT_3D_FOCUS_WGS84[0]
+  const cy = Number.isFinite(cam?.lat) ? cam.lat : DEFAULT_3D_FOCUS_WGS84[1]
+  for (const st of pool) {
+    const lng = Number(st?.lng ?? st?.coordinates?.[0])
+    const lat = Number(st?.lat ?? st?.coordinates?.[1])
+    const guns = (Number(st?.dcGuns) || 0) + (Number(st?.acGuns) || 0) || Number(st?.gunCount) || 0
+    if (!Number.isFinite(lng) || !Number.isFinite(lat) || guns <= 0) continue
+    if (st?.publicAccess === false) continue
+    const d2 = (lng - cx) ** 2 + (lat - cy) ** 2
+    if (d2 < bestDist2) {
+      bestDist2 = d2
+      best = st
+    }
+  }
+  return best
+}
+
 function toggle3DMode() {
   const next3D = !is3DMode.value
   is3DMode.value = next3D
@@ -981,37 +1107,42 @@ function toggle3DMode() {
     const cam = resolveCurrent2DCameraWgs84()
     let targetLng = cam.lng
     let targetLat = cam.lat
-    let targetZoom = cam.zoom
+    let targetZoom = 19.3
+    let focusStationId = ''
 
     const siteCtx = props.siteSelectionContext
     const activeBufferCenter = isSitesTab.value
       ? (siteCtx?.bufferZone?.clickCoordinates || siteCtx?.bufferZone?.coordinates || null)
       : null
-    if (Array.isArray(activeBufferCenter) && activeBufferCenter.length >= 2) {
+    const siteFocusCandidate = isSitesTab.value
+      ? (siteCtx?.candidates?.find(c => c?.isCustom)
+        || siteCtx?.candidates?.find(c => c?.id === siteCtx?.selectedCandidateId)
+        || null)
+      : null
+
+    if (siteFocusCandidate && Array.isArray(siteFocusCandidate.coordinates) && siteFocusCandidate.coordinates.length >= 2) {
+      targetLng = Number(siteFocusCandidate.coordinates[0])
+      targetLat = Number(siteFocusCandidate.coordinates[1])
+      focusStationId = String(siteFocusCandidate.id || 'proposed_p1')
+      targetZoom = 19.3
+    } else if (Array.isArray(activeBufferCenter) && activeBufferCenter.length >= 2) {
       targetLng = Number(activeBufferCenter[0])
       targetLat = Number(activeBufferCenter[1])
-      targetZoom = Math.max(14.5, Math.min(targetZoom, 15.2))
-    } else if (targetZoom < 14.8) {
-      const siteFocus = isSitesTab.value
-        ? (siteCtx?.candidates?.find(c => c?.isCustom)?.coordinates
-          || siteCtx?.candidates?.find(c => c?.id === siteCtx?.selectedCandidateId)?.coordinates)
-        : null
-      if (Array.isArray(siteFocus) && siteFocus.length >= 2) {
-        targetLng = Number(siteFocus[0])
-        targetLat = Number(siteFocus[1])
-        targetZoom = 15.6
-      } else if (isMonitoringTab.value && selectedServiceStation.value) {
-        targetLng = selectedServiceStation.value.lng
-        targetLat = selectedServiceStation.value.lat
-        targetZoom = 16.4
-      } else if (props.selectedGrid?.centerLng != null && props.selectedGrid?.centerLat != null) {
-        targetLng = props.selectedGrid.centerLng
-        targetLat = props.selectedGrid.centerLat
-        targetZoom = 15.4
+      targetZoom = 15.2
+    } else {
+      const bayStation = resolve3DBayFocusStation(cam)
+      if (bayStation) {
+        const stLng = Number(bayStation.lng ?? bayStation.coordinates?.[0])
+        const stLat = Number(bayStation.lat ?? bayStation.coordinates?.[1])
+        targetLng = stLng
+        targetLat = stLat
+        focusStationId = String(bayStation.id ?? bayStation.stationId ?? '')
+        if (focusStationId) selected3DStationId.value = focusStationId
+        targetZoom = 19.3
       } else {
         targetLng = DEFAULT_3D_FOCUS_WGS84[0]
         targetLat = DEFAULT_3D_FOCUS_WGS84[1]
-        targetZoom = 15.2
+        targetZoom = 15.6
       }
     }
 
@@ -1025,8 +1156,9 @@ function toggle3DMode() {
       lng: targetLng,
       lat: targetLat,
       zoom: targetZoom,
-      pitch: 56,
+      pitch: 54,
       bearing: -14,
+      focusStationId,
     })
     currentResolutionM.value = null
     currentZoom.value = targetZoom
@@ -1102,9 +1234,12 @@ function handle3DSelectStation(stationId) {
     sync2DSelectedStationHighlight(matchedAny)
   }
   const matchedService = serviceStationSummary.value.stations.find(s => String(s.id) === targetId)
-  if (matchedService && isMonitoringTab.value) {
+  if (matchedService && (isMonitoringTab.value || isInboxTab.value)) {
     selectedServiceStationId.value = matchedService.id
     syncSelectedServiceHalo(matchedService)
+  }
+  if (isInboxTab.value) {
+    emit('select-inbox-station', matchedAny || matchedService || targetId)
   }
 }
 
@@ -1204,6 +1339,9 @@ function handleMapClick(event) {
 
   const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
   const rawBoundaryWgs84 = demandLayers.getRawBoundaryWgs84()
+  if (isInboxTab.value) {
+    return
+  }
   if (isMonitoringTab.value) {
     if (now - serviceLayers.getLastStationClickTimestamp() < 80) return
     if (rawBoundaryWgs84 && !isPointInsideBoundaryGeoJSON(rawBoundaryWgs84, wgs84Point) && selectedServiceStationId.value) {
@@ -1277,7 +1415,7 @@ watch(isSitesTab, nextSites => {
     clearSiteSelectionOverlays()
     syncSubstationsVisibility()
     resetLastFittedSiteZoneId()
-    if (!isMonitoringTab.value && hexGridVisible.value) {
+    if (isDemandTab.value && hexGridVisible.value) {
       setHexGridOverlayVisibility(true)
     }
     syncStationMarkerStyles()
@@ -1299,7 +1437,7 @@ watch(isMonitoringTab, nextMonitoring => {
   } else {
     abortVoronoiFetch()
     hexGridVisible.value = savedDemandHexVisible
-    if (!isSitesTab.value) {
+    if (isDemandTab.value) {
       setHexGridOverlayVisibility(savedDemandHexVisible)
     }
     selectedServiceStationId.value = ''
@@ -1309,6 +1447,49 @@ watch(isMonitoringTab, nextMonitoring => {
   syncRoadNetworkStyles()
   syncVoronoiVisibility()
 })
+
+watch(isInboxTab, nextInbox => {
+  if (nextInbox) {
+    savedDemandHexVisible = hexGridVisible.value
+    setHexGridOverlayVisibility(false)
+    calloutOpen.value = false
+    if (!stationsVisible.value) {
+      stationsVisible.value = true
+      showStationsOverlayGroup()
+    }
+    const targetId = props.inboxSelectedStationId
+    if (targetId) {
+      selected3DStationId.value = targetId
+      selectedServiceStationId.value = targetId
+      const matched = findStationByAnyId(targetId)
+      if (matched) sync2DSelectedStationHighlight(matched)
+    }
+  } else {
+    sync2DSelectedStationHighlight(null)
+    if (isDemandTab.value && savedDemandHexVisible) {
+      hexGridVisible.value = true
+      setHexGridOverlayVisibility(true)
+    }
+  }
+  syncStationMarkerStyles()
+  syncRoadNetworkStyles()
+  syncVoronoiVisibility()
+  renderCollabOverlays()
+  renderOpsImpactOverlays()
+})
+
+watch(
+  () => props.inboxSelectedStationId,
+  (nextId) => {
+    if (!isInboxTab.value) return
+    const sid = String(nextId || '')
+    selected3DStationId.value = sid
+    selectedServiceStationId.value = sid
+    const matched = sid ? findStationByAnyId(sid) : null
+    sync2DSelectedStationHighlight(matched)
+    syncStationMarkerStyles()
+  },
+)
 
 watch(
   () => props.refreshTrigger,
@@ -1443,9 +1624,27 @@ function apply3DCameraPreset(preset) {
   weidu3dRef.value?.applyCameraPreset?.(preset)
 }
 
+function select3DBay(stationId, bayNumber) {
+  weidu3dRef.value?.selectBayByNumber?.(stationId, bayNumber)
+}
+
+function set3DTopView() {
+  weidu3dRef.value?.setStationTopView?.()
+}
+
+function focus3DStation(station) {
+  if (!station) return
+  if (is3DMode.value) {
+    weidu3dRef.value?.focusStationFrom2D?.(station)
+  } else {
+    focusStation(station)
+  }
+}
+
 defineExpose({
   focusGrid,
   focusStation,
+  focus3DStation,
   flyToCoordinates,
   focusServiceStation,
   focusRoad,
@@ -1467,6 +1666,8 @@ defineExpose({
   toggle3DMode,
   set3DPitch,
   apply3DCameraPreset,
+  select3DBay,
+  set3DTopView,
   resetDistrictView,
   clearMeasurements,
   toggleSiteRoads,
@@ -1484,8 +1685,10 @@ defineExpose({
 onMounted(async () => {
   document.addEventListener('click', handleHelpMenuOutsideClick)
   document.addEventListener('keydown', handleHelpMenuKeydown)
-  if (!mapContainerEl.value) return
-
+  if (!mapContainerEl.value) {
+  console.warn('地图容器引用不存在，初始化终止')
+  return
+}
   if (mapStageEl.value) {
     mapStageSize.value = {
       width: mapStageEl.value.clientWidth || 800,
@@ -1498,6 +1701,7 @@ onMounted(async () => {
             width: mapStageEl.value.clientWidth || 800,
             height: mapStageEl.value.clientHeight || 540,
           }
+          
         }
         map?.resize?.()
         weidu3dRef.value?.resize?.()
@@ -1555,9 +1759,12 @@ onMounted(async () => {
 
     mapMounted.value = true
     mapLoaded.value = true
+    
     mapError.value = ''
     syncAmapDisplayLayers()
     syncViewState()
+    renderCollabOverlays()
+    renderOpsImpactOverlays()
 
     map.on('mapmove', scheduleSelectedGridProjection)
     map.on('zoomchange', scheduleSelectedGridProjection)
@@ -1569,7 +1776,11 @@ onMounted(async () => {
     map.on('mousemove', handleMeasureMouseMove)
     map.on('dblclick', handleMeasureDblClick)
 
-    if (!isSitesTab.value) {
+    if (isInboxTab.value) {
+      stationsVisible.value = true
+      hexGridVisible.value = false
+    }
+    if (!isSitesTab.value && !isInboxTab.value) {
       locateUser({ isInitial: true })
     }
     void loadWeiduBoundary()
@@ -1599,6 +1810,9 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   isUnmounted = true
   mapMounted.value = false
+  
+  clearCollabOverlays()
+  clearOpsImpactOverlays()
   clearErrorToastTimer()
   document.removeEventListener('click', handleHelpMenuOutsideClick)
   document.removeEventListener('keydown', handleHelpMenuKeydown)
@@ -1637,6 +1851,7 @@ onBeforeUnmount(() => {
   roadNetLayer = null
   buildings3DLayer = null
 })
+
 </script>
 
 <template>
@@ -1675,6 +1890,7 @@ onBeforeUnmount(() => {
       <Weidu3DCityCanvas
         ref="weidu3dRef"
         :active="is3DMode"
+        :embedded="isInboxTab"
         :dark-mode="props.darkTheme"
         :active-tab="props.activeTab"
         :day-type="props.dayType"
@@ -1688,20 +1904,23 @@ onBeforeUnmount(() => {
         :voronoi-geojson="activeVoronoiFor3D"
         :site-selection-context="props.siteSelectionContext"
         :map3d-config="props.map3dConfig"
+        :open-fault-reports="props.collabOverlay?.openFaultReports || []"
+        :bay-overrides-by-station="isInboxTab ? props.bayOverridesByStation : null"
         @bearing-change="handle3DBearingChange"
         @pitch-change="pitch => emit('3d-pitch-change', pitch)"
         @zoom-change="handle3DZoomChange"
         @camera-change="handle3DCameraChange"
         @select-station="handle3DSelectStation"
+        @select-bay="payload => emit('select-3d-bay', payload)"
         @select-grid-at="handle3DSelectGridAt"
         @pick-site-point="handleSitePointPick"
         @place-site-in-buffer="coords => emit('place-site-in-buffer', coords)"
         @select-site-candidate="id => emit('select-site-candidate', id)"
       />
 
-      <!-- 3D 模式专属 2D 参考小地图（停靠右下角工具栏正上方，展示视野内充电站、3D 选站双向高亮与点击抛物线飞跃跳转） -->
+      <!-- 3D 模式专属 2D 参考小地图（站点回传工作台下右侧已有角色交互抽屉，隐藏小地图避免遮挡） -->
       <Mini2DReferenceMap
-        v-if="is3DMode"
+        v-if="is3DMode && !isInboxTab"
         :camera="camera3DState"
         :boundary-wgs84="rawBoundaryGeojson"
         :stations="dedupStationsFor3D"
@@ -1817,6 +2036,46 @@ onBeforeUnmount(() => {
           @click="toggleSiteRoads"
         >
           <span>道路情况</span>
+        </button>
+      </div>
+
+      <!-- 站点回传工作台 3D 轻量视角切换胶囊（仅 3D 模式下出现，2D 下保持中央画布完全通透） -->
+      <div
+        v-else-if="isInboxTab && is3DMode"
+        class="atlas-top-pill"
+        role="region"
+        aria-label="站点回传 3D 视角快捷控制"
+      >
+        <div class="voronoi-seg-group">
+          <button
+            type="button"
+            class="voronoi-seg-btn"
+            @click="() => { const st = findStationByAnyId(effective3DStationId); if (st) focus3DStation(st) }"
+          >
+            <span>站景近看</span>
+          </button>
+          <button
+            type="button"
+            class="voronoi-seg-btn"
+            @click="set3DTopView"
+          >
+            <span>正俯视</span>
+          </button>
+          <button
+            type="button"
+            class="voronoi-seg-btn"
+            @click="resetDistrictView"
+          >
+            <span>全区鸟瞰</span>
+          </button>
+        </div>
+        <span class="pill-divider" aria-hidden="true"></span>
+        <button
+          type="button"
+          class="voronoi-seg-btn is-active"
+          @click="toggle3DMode"
+        >
+          <span>切回 2D</span>
         </button>
       </div>
 
@@ -1983,6 +2242,22 @@ onBeforeUnmount(() => {
         </div>
       </aside>
 
+      <!-- 仿 Felt 风格左下角统一比例尺（2D 高德与 3D MapLibre 实景模式共用，置于左侧浮岛右缘下方，与图例胶囊上下错开零遮挡） -->
+      <div class="felt-scale-bar" aria-label="地图比例尺">
+        <div class="felt-scale-ticks" :style="{ width: `${feltScaleBar.widthPx}px` }">
+          <span class="felt-scale-zoom">{{ feltScaleBar.zoomLabel }}</span>
+          <span class="felt-scale-half">{{ feltScaleBar.halfLabel }}</span>
+          <span class="felt-scale-full">{{ feltScaleBar.fullLabel }}</span>
+        </div>
+        <div class="felt-scale-ruler" :style="{ width: `${feltScaleBar.widthPx}px` }" aria-hidden="true">
+          <span class="felt-scale-seg is-first"></span>
+          <span class="felt-scale-seg is-second"></span>
+        </div>
+        <div class="felt-scale-credit">ChargeLink · 许昌魏都区</div>
+      </div>
+
+      <!-- 左下角胶囊行：非新增选址下与「图例」弹性并排永不重叠；新增选址下图例贴靠左侧边栏上方，视野站数胶囊独立靠左 -->
+      <div class="bottom-left-pill-row" :class="{ 'is-sites-tab': isSitesTab }">
       <!-- 统一 Atlas / Felt 风格可折叠图例：新增选址下固定在比例尺正上方并采用 44px 侧边图标栏形态 -->
       <div
         class="service-legend-bar is-atlas-legend"
@@ -1990,7 +2265,7 @@ onBeforeUnmount(() => {
           'is-collapsed': serviceLegendCollapsed,
           'is-sites-sidebar': isSitesTab,
         }"
-        :aria-label="isMonitoringTab ? '服务监控图层图例' : (isSitesTab ? '新增选址图层图例' : '需求分析图层图例')"
+        :aria-label="isMonitoringTab ? '服务监控图层图例' : (isSitesTab ? '新增选址图层图例' : (isInboxTab ? '站点回传图层图例' : '需求分析图层图例'))"
       >
         <button
           type="button"
@@ -2179,6 +2454,28 @@ onBeforeUnmount(() => {
           </template>
         </template>
 
+        <template v-else-if="!serviceLegendCollapsed && isInboxTab">
+          <div class="service-legend-section">
+            <span class="service-legend-title">实时站点回传</span>
+            <span class="service-legend-entry">
+              <span class="service-legend-dot" :style="{ backgroundColor: props.darkTheme ? '#5e8cff' : '#2554c7' }"></span>
+              <span>正常可用 ({{ serviceStationSummary.counts.available }})</span>
+            </span>
+            <span class="service-legend-entry">
+              <span class="service-legend-dot" style="background-color:#b9382c"></span>
+              <span>封枪 / 故障</span>
+            </span>
+            <span class="service-legend-entry">
+              <span class="service-legend-dot" style="background-color:#a86408"></span>
+              <span>锁桩 / 待核</span>
+            </span>
+            <span class="service-legend-entry">
+              <span class="service-legend-dot" style="background-color:#0e7a56"></span>
+              <span>勘察 / 分流目标</span>
+            </span>
+          </div>
+        </template>
+
         <template v-else-if="!serviceLegendCollapsed">
           <div class="service-legend-section">
             <span v-if="boundaryVisible" class="service-legend-entry">
@@ -2197,23 +2494,9 @@ onBeforeUnmount(() => {
         </template>
       </div>
 
-      <!-- 仿 Felt 风格左下角统一比例尺（2D 高德与 3D MapLibre 实景模式共用，置于左侧浮岛右缘下方，与图例胶囊上下错开零遮挡） -->
-      <div class="felt-scale-bar" aria-label="地图比例尺">
-        <div class="felt-scale-ticks" :style="{ width: `${feltScaleBar.widthPx}px` }">
-          <span class="felt-scale-zoom">{{ feltScaleBar.zoomLabel }}</span>
-          <span class="felt-scale-half">{{ feltScaleBar.halfLabel }}</span>
-          <span class="felt-scale-full">{{ feltScaleBar.fullLabel }}</span>
-        </div>
-        <div class="felt-scale-ruler" :style="{ width: `${feltScaleBar.widthPx}px` }" aria-hidden="true">
-          <span class="felt-scale-seg is-first"></span>
-          <span class="felt-scale-seg is-second"></span>
-        </div>
-        <div class="felt-scale-credit">ChargeLink · 许昌魏都区</div>
-      </div>
-
-      <!-- 2D 主地图视野范围内充电站胶囊与列表（支持点击定位与 3D 选站高亮联动） -->
+      <!-- 2D 主地图视野范围内充电站胶囊与列表（站点回传工作台左侧已有完整清单，隐藏此胶囊避免与底部实况坞重叠） -->
       <div
-        v-if="!is3DMode && dedupStationsFor3D.length > 0"
+        v-if="!is3DMode && !isInboxTab && dedupStationsFor3D.length > 0"
         class="viewport-stations-wrap"
         :class="{ 'is-open': viewportStationsOpen }"
       >
@@ -2256,11 +2539,12 @@ onBeforeUnmount(() => {
           @click="viewportStationsOpen = !viewportStationsOpen"
         >
           <span class="vsp-pill-dot" :class="{ 'is-selected': Boolean(viewport2DStationsState.selectedStation) }"></span>
-          <span>视野内 {{ viewport2DStationsState.inViewStations.length }} 站</span>
+          <span class="vsp-pill-count">视野内 {{ viewport2DStationsState.inViewStations.length }} 站</span>
           <span v-if="viewport2DStationsState.selectedStation" class="vsp-pill-sel">
             · {{ viewport2DStationsState.selectedStation.name }}
           </span>
         </button>
+      </div>
       </div>
 
       <!-- 仿 Felt 风格右下角横向地图控制条：微缩底图 + 3D 切换 + (旋转时正北复位) + 蓝纸飞机定位 + 横向 − / + + 悬浮纯白圆 ? 菜单 -->
@@ -3204,11 +3488,25 @@ onBeforeUnmount(() => {
   color: var(--text-secondary, #4b5565);
 }
 
-.service-legend-bar.is-atlas-legend {
+.bottom-left-pill-row {
+  position: absolute;
   left: 168px;
-  right: auto;
   bottom: 14px;
   z-index: 26;
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  pointer-events: none;
+}
+
+.bottom-left-pill-row.is-sites-tab {
+  position: static;
+}
+
+.service-legend-bar.is-atlas-legend {
+  position: static;
+  flex-shrink: 0;
+  pointer-events: auto;
   min-width: 132px;
   max-width: 158px;
   border: 1px solid #e5e7eb;
@@ -3225,6 +3523,7 @@ onBeforeUnmount(() => {
 
 /* 新增选址下：将图例迁移到左下角比例尺正上方，采用与左侧工具栏一致的 44px 侧边栏图标触发形式 */
 .service-legend-bar.is-atlas-legend.is-sites-sidebar {
+  position: absolute;
   left: 14px;
   bottom: 56px;
   z-index: 24;
@@ -3853,17 +4152,24 @@ onBeforeUnmount(() => {
   100% { transform: scale(1.75); opacity: 0; }
 }
 
-/* 移至左下角图例胶囊右侧安全区，避免被所有模块的底部居中时间轴/对比条遮挡 */
+/* 随左下角胶囊行与「图例」弹性并排，彻底避免重叠；新增选址下位于比例尺右侧 */
 .viewport-stations-wrap {
-  position: absolute;
-  left: 204px;
-  bottom: 14px;
+  position: relative;
+  left: auto;
+  bottom: auto;
   transform: none;
   z-index: 22;
+  pointer-events: auto;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: 8px;
+}
+
+.bottom-left-pill-row.is-sites-tab .viewport-stations-wrap {
+  position: absolute;
+  left: 168px;
+  bottom: 14px;
 }
 
 .viewport-stations-pill {
@@ -3880,8 +4186,14 @@ onBeforeUnmount(() => {
   color: #0f172a;
   font-size: 11.5px;
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
-  max-width: 320px;
+  max-width: 240px;
+}
+
+.vsp-pill-count {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .viewport-stations-pill.has-selected {
@@ -4000,6 +4312,17 @@ onBeforeUnmount(() => {
   font-size: 10.5px;
   color: #64748b;
   font-variant-numeric: tabular-nums;
+}
+.vsp-show-more-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.04);
+  font-size: 11px;
+  font-weight: 600;
+  color: #475569;
 }
 
 :global(:root[data-theme="dark"]) .viewport-stations-pill,
@@ -4123,6 +4446,7 @@ onBeforeUnmount(() => {
 }
 
 :deep(.site-cand-pin-wrap) {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -4142,11 +4466,45 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  transition: transform 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
 }
 
 :deep(.site-cand-pin-wrap.is-focused .site-cand-circle) {
   box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.28), 0 3px 10px rgba(37, 99, 235, 0.45);
   transform: scale(1.08);
+}
+
+:deep(.site-cand-pin-wrap.is-staged .site-cand-circle) {
+  background: #059669;
+  border-color: #ffffff;
+  box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.34), 0 4px 14px rgba(5, 150, 105, 0.48);
+  transform: scale(1.1);
+}
+
+:deep(.site-cand-pin-wrap.is-staged.is-focused .site-cand-circle) {
+  background: #047857;
+  box-shadow: 0 0 0 5px rgba(16, 185, 129, 0.42), 0 5px 16px rgba(4, 120, 87, 0.54);
+  transform: scale(1.16);
+}
+
+:deep(.site-cand-check) {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #10b981;
+  color: #ffffff;
+  border: 1.5px solid #ffffff;
+  box-shadow: 0 2px 5px rgba(4, 120, 87, 0.4);
+  font-size: 9px;
+  font-weight: 800;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
 }
 
 :deep(.site-cand-pin-wrap.is-excluded .site-cand-circle) {
@@ -4359,5 +4717,134 @@ onBeforeUnmount(() => {
   line-height: 1;
   box-shadow: 0 1px 4px rgba(15, 23, 42, 0.25);
   cursor: pointer;
+}
+
+/* 双端实时协同态势标记（封枪告警脉冲 + 动态改道目标与中点回执胶囊） */
+:global(.cl-map-fault-pin) {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(220, 38, 38, 0.94);
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  border: 1.5px solid #ffffff;
+  box-shadow: 0 4px 12px rgba(220, 38, 38, 0.38);
+  cursor: pointer;
+}
+
+:global(.cl-map-fault-pulse) {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #fef08a;
+  box-shadow: 0 0 0 0 rgba(254, 240, 138, 0.9);
+  animation: clFaultPulse 1.5s infinite;
+}
+
+@keyframes clFaultPulse {
+  0% { box-shadow: 0 0 0 0 rgba(254, 240, 138, 0.85); }
+  70% { box-shadow: 0 0 0 8px rgba(254, 240, 138, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(254, 240, 138, 0); }
+}
+
+:global(.cl-map-reroute-dest) {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(5, 150, 105, 0.94);
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  border: 1.5px solid #ffffff;
+  box-shadow: 0 4px 12px rgba(5, 150, 105, 0.36);
+  cursor: pointer;
+}
+
+:global(.cl-map-dest-dot) {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #bbf7d0;
+}
+
+:global(.cl-map-dispatch-pill) {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.88);
+  color: #f8fafc;
+  font-size: 10.5px;
+  white-space: nowrap;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.28);
+  pointer-events: none;
+}
+
+:global(.cl-map-dispatch-pill strong) {
+  color: #93c5fd;
+  font-weight: 700;
+}
+
+:global(.cl-map-dispatch-pill.is-acked) {
+  background: rgba(6, 78, 59, 0.94);
+  border-color: rgba(110, 231, 183, 0.65);
+}
+
+:global(.cl-map-dispatch-pill.is-acked strong) {
+  color: #6ee7b7;
+}
+
+/* CL-OPS-STD v1.0 跨模块运营联动地图标注胶囊 */
+:global(.cl-ops-map-tag) {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.35;
+  white-space: nowrap;
+  border: 1.5px solid rgba(255, 255, 255, 0.9);
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.24);
+  cursor: pointer;
+}
+
+:global(.cl-ops-map-tag .cl-ops-tag-dot) {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  flex: none;
+}
+
+:global(.cl-ops-map-tag.is-outage) {
+  background: rgba(185, 28, 28, 0.94);
+  color: #fef2f2;
+}
+
+:global(.cl-ops-map-tag.is-degraded) {
+  background: rgba(180, 83, 9, 0.94);
+  color: #fffbeb;
+}
+
+:global(.cl-ops-map-tag.is-chronic) {
+  background: rgba(134, 25, 143, 0.94);
+  color: #fdf4ff;
+}
+
+:global(.cl-ops-map-tag.is-sites) {
+  background: rgba(194, 65, 12, 0.94);
+  color: #fff7ed;
 }
 </style>

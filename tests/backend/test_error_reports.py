@@ -275,3 +275,209 @@ def test_cl_proto_v1_health_pair_qr_and_fault_report_flow(tmp_path, monkeypatch)
         assert "不能为空值" in r_null.json().get("error", "")
     finally:
         app.dependency_overrides.pop(require_auth, None)
+
+
+def test_ops_after_photos_dispatch_and_surveys_collab_flow(tmp_path, monkeypatch):
+    """覆盖运维端修后照闭环、动态改道调度推/接/撤、外业勘察上传与 PC 审核入库全链路。"""
+    clear_sse_state_for_test()
+    monkeypatch.setenv("CHARGELINK_BRIDGE_STATE_DIR", str(tmp_path / "bridge_collab"))
+    monkeypatch.setenv("CHARGELINK_PAIR_TOKEN", "CL7766")
+
+    # 1. 运维端上传修后对比照 + 处置动作闭环
+    resolved_report = {
+        **_sample_report(108, is_read=True, status="resolved", dispatch_stage="RESOLVED", ticket_code="CL-1208-108"),
+        "after_photo_urls": ["/api/v1/fault-reports/CL-1208-108/after-photos/0"],
+        "repair_actions": ["重启充电桩", "更换枪头锁扣"],
+        "operator_id": "ops_weidu_01",
+    }
+    with patch("backend.routers.error_reports.get_db_connection", _fake_conn), patch(
+        "backend.routers.error_reports.update_error_report",
+        return_value=resolved_report,
+    ) as mock_upd, patch(
+        "backend.routers.error_reports.resolve_sibling_bay_reports",
+        return_value=[],
+    ) as mock_siblings:
+        r_patch = client.patch(
+            "/api/v1/fault-reports/CL-1208-108",
+            headers={"X-Pair-Token": "CL7766"},
+            json={
+                "status": "RESOLVED",
+                "pc_remark": "现场已更换锁扣并通电复测",
+                "after_photos": [{"data_url": f"data:image/png;base64,{_TINY_PNG_B64}"}],
+                "repair_actions": ["重启充电桩", "更换枪头锁扣"],
+                "operator_id": "ops_weidu_01",
+            },
+        )
+        assert r_patch.status_code == 200
+        item = r_patch.json()["item"]
+        assert item["after_photo_urls"] == ["/api/v1/fault-reports/CL-1208-108/after-photos/0"]
+        assert item["repair_actions"] == ["重启充电桩", "更换枪头锁扣"]
+        assert item["operator_id"] == "ops_weidu_01"
+        assert "after_photo_urls_json" in mock_upd.call_args[0][2]
+
+    r_after = client.get("/api/v1/fault-reports/CL-1208-108/after-photos/0")
+    assert r_after.status_code == 200
+    assert r_after.headers["content-type"].startswith("image/png")
+
+    # 2. 动态改道调度：推送 -> 拉取 -> 车主领券回执 -> PC 端历史查询 & 撤销
+    sample_dispatch = {
+        "protocol": "cl-proto/1.0",
+        "id": 9,
+        "active": True,
+        "ticket_ref": "SSE-1620",
+        "from_station": "何能超充 · 胖东来时代广场",
+        "to_station": "小鹏超充 · 亨源通世纪广场",
+        "bay_id": "D04",
+        "load_pct": 95,
+        "wait_min": 24,
+        "save_min": 18,
+        "voucher_yuan": 8,
+        "reason": "D04 封锁且晚高峰负荷 95%",
+        "operator": "PC 调度中心",
+        "pushed_at": "2026-12-08T16:20:00+08:00",
+        "updated_at": "2026-12-08T16:20:00+08:00",
+        "driver_ack": None,
+    }
+    acked_dispatch = {
+        **sample_dispatch,
+        "driver_ack": {"action": "accepted", "driver_id": "owner_1388821", "acked_at": "2026-12-08T16:21:00+08:00"},
+    }
+    cancelled_dispatch = {**acked_dispatch, "active": False}
+
+    # 未携带配对码/会话时禁止推送
+    r_unauth_push = client.post(
+        "/api/v1/dispatch/push",
+        json={"from_station": "A站", "to_station": "B站"},
+    )
+    assert r_unauth_push.status_code == 401
+
+    with patch("backend.routers.error_reports.get_db_connection", _fake_conn), patch(
+        "backend.routers.error_reports.create_dispatch_task",
+        return_value=sample_dispatch,
+    ), patch(
+        "backend.routers.error_reports.get_latest_dispatch",
+        return_value=sample_dispatch,
+    ), patch(
+        "backend.routers.error_reports.ack_active_dispatch",
+        return_value=acked_dispatch,
+    ), patch(
+        "backend.routers.error_reports.cancel_dispatch_task",
+        return_value=cancelled_dispatch,
+    ), patch(
+        "backend.routers.error_reports.list_dispatch_history",
+        return_value=[acked_dispatch],
+    ):
+        r_push = client.post(
+            "/api/v1/dispatch/push",
+            headers={"X-Pair-Token": "CL7766"},
+            json={
+                "from_station": "何能超充 · 胖东来时代广场",
+                "to_station": "小鹏超充 · 亨源通世纪广场",
+                "bay_id": "D04",
+                "voucher_yuan": 8,
+            },
+        )
+        assert r_push.status_code == 201
+        assert r_push.json()["dispatch"]["ticket_ref"] == "SSE-1620"
+
+        r_active = client.get("/api/v1/dispatch/active")
+        assert r_active.status_code == 200
+        assert r_active.json()["dispatch"]["active"] is True
+
+        r_ack = client.post("/api/v1/dispatch/ack", json={"action": "accepted", "driver_id": "owner_1388821"})
+        assert r_ack.status_code == 200
+        assert r_ack.json()["dispatch"]["driver_ack"]["action"] == "accepted"
+
+        app.dependency_overrides[require_auth] = lambda: {"username": "admin"}
+        try:
+            r_hist = client.get("/api/collab/dispatch")
+            assert r_hist.status_code == 200
+            assert len(r_hist.json()["history"]) == 1
+
+            r_cancel = client.post("/api/v1/dispatch/cancel?task_id=9", headers={"X-Pair-Token": "CL7766"})
+            assert r_cancel.status_code == 200
+            assert r_cancel.json()["dispatch"]["active"] is False
+        finally:
+            app.dependency_overrides.pop(require_auth, None)
+
+    # 3. 外业勘察：上传水印图 -> 读取水印图 -> PC 端审核入库
+    sample_survey = {
+        "protocol": "cl-proto/1.0",
+        "id": 21,
+        "survey_id": "SV-1208-021",
+        "station_id": "amap:B0MBTCD0LN",
+        "station_name": "何能超充 · 胖东来时代广场",
+        "lng": 113.8255,
+        "lat": 34.0275,
+        "dc_count": 18,
+        "ac_count": 4,
+        "s08_dc": 16,
+        "s08_ac": 4,
+        "tags": ["地面开放", "免停60分"],
+        "note": "新增 2 根快充枪",
+        "surveyor_id": "survey_weidu_03",
+        "photo_urls": ["/api/v1/surveys/SV-1208-021/photos/0"],
+        "status": "SUBMITTED",
+        "review_note": "",
+        "reviewed_by": "",
+        "reviewed_at": "",
+        "created_at": "2026-12-08T16:25:00+08:00",
+        "updated_at": "2026-12-08T16:25:00+08:00",
+    }
+    approved_survey = {**sample_survey, "status": "APPROVED", "review_note": "核验无误，已入库", "reviewed_by": "admin"}
+
+    with patch("backend.routers.error_reports.get_db_connection", _fake_conn), patch(
+        "backend.routers.error_reports.create_field_survey",
+        return_value={**sample_survey, "photo_urls": []},
+    ), patch(
+        "backend.routers.error_reports.update_field_survey_photos",
+        return_value=sample_survey,
+    ), patch(
+        "backend.routers.error_reports.count_pending_field_surveys",
+        return_value=1,
+    ), patch(
+        "backend.routers.error_reports.list_field_surveys",
+        return_value={"items": [sample_survey], "total": 1, "pending_count": 1, "limit": 50, "offset": 0},
+    ), patch(
+        "backend.routers.error_reports.review_field_survey",
+        return_value=approved_survey,
+    ):
+        r_sv_post = client.post(
+            "/api/v1/surveys",
+            headers={"X-Pair-Token": "CL7766"},
+            json={
+                "station_id": "amap:B0MBTCD0LN",
+                "station_name": "何能超充 · 胖东来时代广场",
+                "lng": 113.8255,
+                "lat": 34.0275,
+                "dc_count": 18,
+                "ac_count": 4,
+                "s08_dc": 16,
+                "s08_ac": 4,
+                "tags": ["地面开放", "免停60分"],
+                "note": "新增 2 根快充枪",
+                "photos": [{"data_url": f"data:image/png;base64,{_TINY_PNG_B64}"}],
+            },
+        )
+        assert r_sv_post.status_code == 201
+        assert r_sv_post.json()["item"]["photo_urls"] == ["/api/v1/surveys/SV-1208-021/photos/0"]
+
+        r_sv_photo = client.get("/api/v1/surveys/SV-1208-021/photos/0")
+        assert r_sv_photo.status_code == 200
+        assert r_sv_photo.headers["content-type"].startswith("image/png")
+
+        app.dependency_overrides[require_auth] = lambda: {"username": "admin"}
+        try:
+            r_sv_list = client.get("/api/collab/surveys")
+            assert r_sv_list.status_code == 200
+            assert r_sv_list.json()["pending_count"] == 1
+
+            r_sv_rev = client.patch(
+                "/api/collab/surveys/SV-1208-021",
+                json={"status": "APPROVED", "review_note": "核验无误，已入库"},
+            )
+            assert r_sv_rev.status_code == 200
+            assert r_sv_rev.json()["status"] == "APPROVED"
+        finally:
+            app.dependency_overrides.pop(require_auth, None)
+

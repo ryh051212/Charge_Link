@@ -4,6 +4,7 @@ import {
   createStationTwinState,
   GUN_STATES,
 } from '../models/stationTwinSim.js'
+import { normalizeBayCode } from '../composables/useMobileCollabState.js'
 
 // 桌面端单站逐枪实时情况（分段圆环符号）：
 // 1. 直接放在「预估排队」下方，消除原抽屉中估算枪位占用与逐枪列表的功能重合；
@@ -36,6 +37,10 @@ const props = defineProps({
     type: Number,
     default: 9,
   },
+  lockedBays: {
+    type: Array,
+    default: () => [],
+  },
 })
 
 const simState = ref(createStationTwinState({
@@ -60,8 +65,36 @@ watch(
   },
 )
 
+const lockedBayMap = computed(() => {
+  const map = new Map()
+  for (const item of (props.lockedBays || [])) {
+    const code = normalizeBayCode(item?.bayCode || item?.rawBayId || '')
+    if (code) map.set(code, item)
+  }
+  return map
+})
+
+const mergedGuns = computed(() => {
+  const base = simState.value.guns || []
+  const lockMap = lockedBayMap.value
+  if (lockMap.size === 0) return base
+  return base.map((gun) => {
+    const code = normalizeBayCode(gun.code)
+    const lock = lockMap.get(code)
+    if (!lock) return gun
+    return {
+      ...gun,
+      state: 'fault',
+      liveLocked: true,
+      ticketCode: lock.ticketCode || '',
+      faultLabel: `移动端实况封锁 · ${(lock.faultLabels || []).join('、') || '设备故障'}`,
+      abnormalMinutes: 0,
+    }
+  })
+})
+
 const gunGroups = computed(() => {
-  const guns = simState.value.guns || []
+  const guns = mergedGuns.value
   const dcGuns = guns.filter(g => g.kind === 'dc')
   const acGuns = guns.filter(g => g.kind === 'ac')
   const groups = []
@@ -74,6 +107,7 @@ const gunGroups = computed(() => {
       guns: dcGuns,
       chargingCount: dcGuns.filter(g => g.state === 'charging').length,
       idleCount: dcGuns.filter(g => g.state === 'idle').length,
+      liveLockedCount: dcGuns.filter(g => g.liveLocked).length,
     })
   }
   if (acGuns.length > 0) {
@@ -84,12 +118,14 @@ const gunGroups = computed(() => {
       guns: acGuns,
       chargingCount: acGuns.filter(g => g.state === 'charging').length,
       idleCount: acGuns.filter(g => g.state === 'idle').length,
+      liveLockedCount: acGuns.filter(g => g.liveLocked).length,
     })
   }
   return groups
 })
 
 function stateLabel(gun) {
+  if (gun?.liveLocked) return '实况封锁'
   if (!simState.value.stationOpen && gun?.state === 'idle') return '已闭站'
   return GUN_STATES[gun?.state]?.label || '未知'
 }
@@ -131,6 +167,9 @@ function buildRingSegments(gun) {
 
 function formatTooltipText(gun) {
   if (!gun) return ''
+  if (gun.liveLocked) {
+    return `[${gun.ticketCode || '实况工单'}] ${gun.code} · ${gun.faultLabel || '移动端实况封锁'}`
+  }
   if (!simState.value.stationOpen && gun.state === 'idle') {
     return `${gun.code} · 闭站停运（${simState.value.closedReason || '非营业'}）`
   }
@@ -208,6 +247,7 @@ onBeforeUnmount(() => {
             <span class="group-meta">
               <template v-if="simState.stationOpen">
                 在充 {{ group.chargingCount }} · 空闲 {{ group.idleCount }} / {{ group.guns.length }}
+                <strong v-if="group.liveLockedCount > 0" class="group-locked-tag"> · 封锁 {{ group.liveLockedCount }}</strong>
               </template>
               <template v-else>
                 闭站停运 · 共 {{ group.guns.length }} 枪
@@ -222,6 +262,7 @@ onBeforeUnmount(() => {
               type="button"
               role="listitem"
               class="ring-cell"
+              :class="{ 'is-live-locked': gun.liveLocked }"
               @mouseenter="handleEnterGun(gun, $event)"
               @mouseleave="handleLeaveGun"
               @focus="handleEnterGun(gun, $event)"
@@ -486,6 +527,32 @@ onBeforeUnmount(() => {
 :global(:root[data-theme="dark"]) .ring-cell:hover,
 :global(:root[data-theme="dark"]) .ring-cell:focus-visible {
   background: rgba(255, 255, 255, 0.06);
+}
+
+.group-locked-tag {
+  color: #dc2626;
+  font-weight: 700;
+}
+
+.ring-cell.is-live-locked {
+  background: #fef2f2;
+  border: 1px solid rgba(220, 38, 38, 0.34);
+  box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.1);
+}
+
+.ring-cell.is-live-locked .cell-sub {
+  color: #dc2626;
+  font-weight: 700;
+}
+
+:global(:root[data-theme="dark"]) .ring-cell.is-live-locked {
+  background: rgba(239, 68, 68, 0.16);
+  border-color: rgba(248, 113, 113, 0.45);
+}
+
+:global(:root[data-theme="dark"]) .ring-cell.is-live-locked .cell-sub,
+:global(:root[data-theme="dark"]) .group-locked-tag {
+  color: #fca5a5;
 }
 </style>
 

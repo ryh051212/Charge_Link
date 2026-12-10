@@ -6,8 +6,24 @@ import {
   estimateStationQueueMetrics,
   parseOpeningHoursMask,
 } from '../../service/models/serviceLiveStatus.js'
+import { createStationTwinState } from '../../service/models/stationTwinSim.js'
+import {
+  getStationLockedBays,
+  normalizeBayCode,
+} from '../../service/composables/useMobileCollabState.js'
 
 import { stationPadSize, STATION_BAYS_PER_PAGE } from './city3dPlacement.js'
+
+export const BAY_3D_STATUS_STYLES = {
+  charging: { outline: '#2563eb', inner: '#1e3a5f', beacon: '#3b82f6', shortLabel: '在充', pillBg: '#1d4ed8' },
+  idle: { outline: '#16a34a', inner: '#1b4332', beacon: '#22c55e', shortLabel: '空闲', pillBg: '#15803d' },
+  free: { outline: '#16a34a', inner: '#1b4332', beacon: '#22c55e', shortLabel: '空闲', pillBg: '#15803d' },
+  occupied: { outline: '#f59e0b', inner: '#5c3b14', beacon: '#f59e0b', shortLabel: '占位', pillBg: '#b45309' },
+  fault: { outline: '#ef4444', inner: '#691b1f', beacon: '#ef4444', shortLabel: '故障', pillBg: '#dc2626' },
+  locked: { outline: '#dc2626', inner: '#7f1d1d', beacon: '#ff2d2d', shortLabel: '封锁', pillBg: '#b91c1c' },
+  offline: { outline: '#64748b', inner: '#334155', beacon: '#94a3b8', shortLabel: '失联', pillBg: '#475569' },
+  closed: { outline: '#94a3b8', inner: '#334155', beacon: '#64748b', shortLabel: '闭站', pillBg: '#475569' },
+}
 
 // 站点情景状态与三维几何分开计算，保持远景与逐车近景口径一致。
 const METERS_PER_DEG_LAT = 111200
@@ -270,8 +286,56 @@ function gunInfo(station, index) {
   return { gunType: null, ratedPowerKw: positivePower(station.maxGunPowerKw) }
 }
 
+function formatShortBayCode(gunCode, bayIndex, gunType) {
+  const norm = normalizeBayCode(gunCode)
+  const m = norm.match(/^(DC|AC)-(\d+)$/)
+  if (m) {
+    return `${m[1] === 'AC' ? 'A' : 'D'}${m[2]}`
+  }
+  const prefix = gunType === '交流' ? 'A' : 'D'
+  return `${prefix}${String(bayIndex + 1).padStart(2, '0')}`
+}
+
+function buildMergedTwinGuns(station, { dayType = 'weekday', activeHour = 9, lockedBays = [], bayOverrides = null } = {}) {
+  const twin = createStationTwinState({ station, dayType, activeHour })
+  const lockMap = new Map()
+  for (const lk of (lockedBays || [])) {
+    const code = normalizeBayCode(lk?.bayCode || lk?.rawBayId || '')
+    if (code) lockMap.set(code, lk)
+  }
+  const guns = (twin.guns || []).map((gun) => {
+    const code = normalizeBayCode(gun.code)
+    const manual = bayOverrides && typeof bayOverrides === 'object' ? bayOverrides[code] : null
+    if (manual) {
+      return {
+        ...gun,
+        normCode: code,
+        state: manual.state || gun.state,
+        liveLocked: Boolean(manual.liveLocked),
+        socPct: manual.socPct !== undefined ? manual.socPct : gun.socPct,
+        actualPowerKw: manual.actualPowerKw !== undefined ? manual.actualPowerKw : gun.actualPowerKw,
+        faultLabel: manual.faultLabel || '',
+      }
+    }
+    const lock = lockMap.get(code)
+    if (!lock) return { ...gun, normCode: code, liveLocked: false }
+    return {
+      ...gun,
+      normCode: code,
+      state: 'fault',
+      liveLocked: true,
+      ticketCode: lock.ticketCode || '',
+      faultLabel: `移动端实况封锁 · ${(lock.faultLabels || []).join('、') || '设备故障'}`,
+      actualPowerKw: null,
+      socPct: null,
+      remainingMinutes: null,
+    }
+  })
+  return { twin, guns }
+}
+
 function appendStationModel({
-  station, point, placement, live, structures, vehicles, bayLabels, details, hour, page,
+  station, point, placement, live, twinGuns, structures, vehicles, bayLabels, details, hour, page,
 }) {
   const common = point.properties
   const indoor = common.placementType === 'underground_or_indoor'
@@ -279,7 +343,7 @@ function appendStationModel({
   const [lng, lat] = placement?.center || point.geometry.coordinates
   const scale = placement?.scale ?? 1
   const heading = placement?.headingRad ?? 0
-  const { totalGuns, occupiedGuns, queueVehicles, isOpen } = live
+  const { totalGuns, queueVehicles, isOpen } = live
   const { rows, columns, halfWidth, halfDepth } = stationPadSize(totalGuns)
 
   function addPart(target, part, [x, y, w, d], base, height, color, extra = {}, vehicle = false) {
@@ -290,73 +354,122 @@ function appendStationModel({
     })
   }
 
-  addPart(structures, 'pad', [0, 0, halfWidth, halfDepth], 0, 0.24, indoor ? '#405369' : '#263548')
-  addPart(structures, 'pad_front_trim', [0, -halfDepth + 0.22, halfWidth - 0.16, 0.14], 0.24, 0.34, palette.primary)
+  // 无棚顶开放式充电站地坪：避免棚顶遮挡俯视与斜视车位，清晰展示每一根枪与车位状态
+  addPart(structures, 'pad', [0, 0, halfWidth, halfDepth], 0, 0.22, indoor ? '#334155' : '#1e293b')
+  addPart(structures, 'pad_front_trim', [0, -halfDepth + 0.18, halfWidth - 0.14, 0.12], 0.22, 0.3, palette.primary)
   const sides = rows === 2 ? [1, -1] : [1]
-  if (!indoor) {
-    for (const side of sides) {
-      const canopyY = rows === 2 ? side * 8.16 : 2.28
-      addPart(structures, 'canopy_roof', [0, canopyY, halfWidth - 0.16, 1.24], 3.4, 3.65, '#a9b7bf')
-      addPart(structures, 'solar_panel', [0, canopyY, halfWidth - 0.32, 1.08], 3.65, 3.74, '#455c6b')
-      for (const x of [0.34 - halfWidth, halfWidth - 0.34]) {
-        addPart(structures, 'column', [x, canopyY, 0.11, 0.16], 0.24, 3.4, '#adc1cf')
-      }
-    }
-  }
 
   const count = Math.max(0, Math.min(STATION_BAYS_PER_PAGE, totalGuns - page * STATION_BAYS_PER_PAGE))
   const firstRowCount = Math.ceil(count / rows)
-  const aisleY = rows === 2 ? 0 : -4.95
+  const aisleY = rows === 2 ? 0 : -4.45
   for (let col = 0; col < columns; col += 1) {
-    addPart(vehicles, 'aisle_mark', [(col - (columns - 1) / 2) * 2.96, aisleY, 0.57, 0.04], 0.24, 0.253, '#a0afbb')
+    addPart(vehicles, 'aisle_mark', [(col - (columns - 1) / 2) * 2.96, aisleY, 0.57, 0.045], 0.22, 0.24, '#94a3b8')
   }
+
   for (let i = 0; i < count; i += 1) {
     const bayIndex = page * STATION_BAYS_PER_PAGE + i
     const row = i < firstRowCount ? 0 : 1
     const side = sides[row]
     const rowCount = row === 0 ? firstRowCount : count - firstRowCount
     const x = ((row === 0 ? i : i - firstRowCount) - (rowCount - 1) / 2) * 2.96
-    const y = rows === 2 ? side * 5.45 : -0.75
-    const chargerY = y + side * 2.83
-    // 将各站时段占用在所有车位中均匀展开，整站计数与既有负荷模型一致。
-    const charging = isOpen && Math.floor((bayIndex + 1) * occupiedGuns / totalGuns) > Math.floor(bayIndex * occupiedGuns / totalGuns)
-    const bayState = charging ? 'charging' : (isOpen ? 'free' : 'closed')
+    const y = rows === 2 ? side * 5.25 : -0.65
+    const chargerY = y + side * 2.82
+    const twinGun = twinGuns?.[bayIndex] || null
+    const { ratedPowerKw: fallbackKw, gunType: fallbackType } = gunInfo(station, bayIndex)
+    const gunType = twinGun ? (twinGun.kind === 'ac' ? '交流' : '直流') : fallbackType
+    const ratedPowerKw = twinGun?.ratedKw ?? fallbackKw
+    const bayCode = twinGun?.normCode || `${gunType === '交流' ? 'AC' : 'DC'}-${String(bayIndex + 1).padStart(2, '0')}`
+    const shortCode = formatShortBayCode(bayCode, bayIndex, gunType)
+
+    let bayState = 'closed'
+    if (twinGun?.liveLocked) {
+      bayState = 'locked'
+    } else if (!isOpen) {
+      bayState = 'closed'
+    } else if (twinGun?.state) {
+      bayState = twinGun.state
+    } else {
+      const chargingFallback = Math.floor((bayIndex + 1) * live.occupiedGuns / totalGuns) > Math.floor(bayIndex * live.occupiedGuns / totalGuns)
+      bayState = chargingFallback ? 'charging' : 'idle'
+    }
+
+    const stStyle = BAY_3D_STATUS_STYLES[bayState] || BAY_3D_STATUS_STYLES.idle
     const itemId = 'bay-' + (bayIndex + 1)
-    const { ratedPowerKw, gunType } = gunInfo(station, bayIndex)
     const powerColor = ratedPowerKw ? STATION_3D_POWER_BANDS.find(([upper]) => ratedPowerKw <= upper)[1] : '#94a3b8'
-    const statusColor = charging ? '#34d399' : (isOpen ? '#8ecbf9' : '#94a3b8')
-    const soc = charging ? computeVehicleSocFraction(common.stationId, bayIndex, hour) : null
-    const item = { itemId, bayNumber: bayIndex + 1, bayState, ratedPowerKw, gunType, socPercent: soc === null ? null : Math.round(soc * 100) }
+    const socPct = bayState === 'charging'
+      ? (typeof twinGun?.socPct === 'number'
+        ? Math.round(twinGun.socPct)
+        : Math.round(computeVehicleSocFraction(common.stationId, bayIndex, hour) * 100))
+      : (bayState === 'occupied' && typeof twinGun?.socPct === 'number' ? Math.round(twinGun.socPct) : null)
+
+    const item = {
+      itemId,
+      bayNumber: bayIndex + 1,
+      bayCode,
+      shortCode,
+      bayState,
+      liveLocked: Boolean(twinGun?.liveLocked),
+      ticketCode: twinGun?.ticketCode || '',
+      faultLabel: twinGun?.faultLabel || '',
+      ratedPowerKw,
+      gunType,
+      socPercent: socPct,
+      actualPowerKw: bayState === 'charging' && typeof twinGun?.actualPowerKw === 'number' ? Number(twinGun.actualPowerKw.toFixed(1)) : null,
+      remainingMinutes: bayState === 'charging' ? (twinGun?.remainingMinutes ?? null) : null,
+    }
     details.push({ ...item, stationId: common.stationId })
-    const hit = { itemId }
+    const hit = { itemId, bayCode, bayState }
+
     bayLabels.push({
       type: 'Feature',
-      properties: { stationId: common.stationId, itemId, label: String(bayIndex + 1).padStart(2, '0') },
-      geometry: { type: 'Point', coordinates: metersToLngLat(lng, lat, x * scale, (y - side * 2.91) * scale, heading) },
+      properties: {
+        stationId: common.stationId,
+        itemId,
+        label: String(bayIndex + 1).padStart(2, '0'),
+        shortCode,
+        bayState,
+        shortStatus: bayState === 'charging' && socPct != null ? `${socPct}%` : stStyle.shortLabel,
+        pillBg: stStyle.pillBg,
+        liveLocked: Boolean(twinGun?.liveLocked),
+      },
+      geometry: { type: 'Point', coordinates: metersToLngLat(lng, lat, x * scale, (y - side * 2.95) * scale, heading) },
     })
-    addPart(vehicles, 'bay_outline', [x, y, 1.36, 2.52], 0.24, 0.27, statusColor, hit)
-    addPart(vehicles, 'bay_inner', [x, y, 1.25, 2.42], 0.27, 0.3, indoor ? '#51657a' : '#405569', hit)
-    addPart(vehicles, 'bay_power_strip', [x, y - side * 2.2, 1.24, 0.2], 0.3, 0.32, powerColor, hit)
-    addPart(structures, 'charger_body', [x, chargerY, 0.37, 0.29], 0.24, 1.92, '#f8fafc', hit)
-    addPart(structures, 'charger_cap', [x, chargerY, 0.38, 0.3], 1.92, 2.09, '#e15761', hit)
-    addPart(structures, 'charger_screen', [x, chargerY - side * 0.28, 0.25, 0.045], 0.98, 1.62, '#263648', hit)
-    addPart(structures, 'charger_status', [x, chargerY - side * 0.28, 0.22, 0.06], 1.68, 1.77, statusColor, hit)
-    if (!charging) continue
 
-    const bodyColor = EV_BODY_COLORS[(bayIndex + Math.abs(Math.round(lng * 1000))) % EV_BODY_COLORS.length]
-    addPart(vehicles, 'ev_body', [x, y, 0.95, 2.18], 0.3, 1.04, bodyColor, hit, true)
-    addPart(vehicles, 'ev_cabin', [x, y - side * 0.12, 0.78, 1.27], 1.04, 1.58, '#435969', hit, true)
+    // 1. 车位状态边框、底面、限位轮挡与功率色带
+    addPart(vehicles, 'bay_outline', [x, y, 1.38, 2.5], 0.22, 0.28, stStyle.outline, hit)
+    addPart(vehicles, 'bay_inner', [x, y, 1.24, 2.38], 0.28, 0.31, stStyle.inner, hit)
+    addPart(vehicles, 'bay_power_strip', [x, y - side * 2.18, 1.22, 0.18], 0.31, 0.34, powerColor, hit)
+    addPart(structures, 'wheel_stop', [x, y + side * 2.02, 0.94, 0.11], 0.31, 0.43, bayState === 'locked' || bayState === 'fault' ? '#dc2626' : '#cbd5e1', hit)
+
+    // 2. 独立充电桩体 + 屏幕 + 状态灯带 + 顶部状态信标（封锁/故障时升高红灯凸显）
+    const beaconTop = bayState === 'locked' ? 2.48 : (bayState === 'fault' ? 2.24 : 2.12)
+    addPart(structures, 'charger_pedestal', [x, chargerY, 0.44, 0.34], 0.22, 0.38, '#475569', hit)
+    addPart(structures, 'charger_body', [x, chargerY, 0.36, 0.28], 0.38, 1.88, '#f8fafc', hit)
+    addPart(structures, 'charger_screen', [x, chargerY - side * 0.27, 0.24, 0.045], 1.0, 1.56, '#1e293b', hit)
+    addPart(structures, 'charger_status', [x, chargerY - side * 0.27, 0.24, 0.06], 1.62, 1.76, stStyle.beacon, hit)
+    addPart(structures, 'charger_cap', [x, chargerY, 0.38, 0.3], 1.88, beaconTop, stStyle.beacon, hit)
+
+    // 3. 仅「在充」与「占位」车位停放车辆，空闲/故障/封锁/失联车位保持净空以便一眼识别
+    if (bayState === 'charging') {
+      const bodyColor = EV_BODY_COLORS[(bayIndex + Math.abs(Math.round(lng * 1000))) % EV_BODY_COLORS.length]
+      addPart(vehicles, 'ev_body', [x, y, 0.94, 2.14], 0.31, 1.04, bodyColor, hit, true)
+      addPart(vehicles, 'ev_cabin', [x, y - side * 0.12, 0.77, 1.24], 1.04, 1.56, '#334155', hit, true)
+      addPart(vehicles, 'ev_charge_glow', [x, y - side * 0.12, 0.18, 0.72], 1.56, 1.64, '#38bdf8', hit)
+    } else if (bayState === 'occupied') {
+      addPart(vehicles, 'ev_body', [x, y, 0.94, 2.14], 0.31, 1.04, '#e2d6c3', hit, true)
+      addPart(vehicles, 'ev_cabin', [x, y - side * 0.12, 0.77, 1.24], 1.04, 1.56, '#64748b', hit, true)
+    }
   }
 
-  // 排队车辆也允许点选，队列车型沿车道摆放。实际队列总数仍显示在站点卡片。
+  // 排队车辆沿车道摆放
   const shownQueue = Math.min(columns >= 4 ? 2 : 1, queueVehicles)
   for (let i = 0; i < shownQueue; i += 1) {
     const itemId = 'queue-' + (i + 1)
     const x = (i - (shownQueue - 1) / 2) * 4.6
     details.push({ stationId: common.stationId, itemId, bayState: 'queue', queueNumber: i + 1, waitMinutes: live.waitMinutes })
-    const hit = { itemId }
-    addPart(vehicles, 'ev_queue_body', [x, aisleY, 2.08, 0.88], 0.31, 1.12, '#e8ddcb', hit, true)
-    addPart(vehicles, 'ev_queue_cabin', [x, aisleY, 1.06, 0.71], 1.12, 1.66, '#58626a', hit, true)
+    const hit = { itemId, bayState: 'queue' }
+    addPart(vehicles, 'ev_queue_body', [x, aisleY, 2.04, 0.86], 0.25, 1.06, '#e8ddcb', hit, true)
+    addPart(vehicles, 'ev_queue_cabin', [x, aisleY, 1.04, 0.68], 1.06, 1.58, '#58626a', hit, true)
   }
 }
 
@@ -380,6 +493,8 @@ export function buildLiveChargingStations3D({
   detailBounds = null,
   cutawayStationId = '',
   focusedDetail = null,
+  openFaultReports = [],
+  bayOverridesByStation = null,
 } = {}) {
   const safeHour = normalizeHourIndex(activeHour)
   const baseLoadPct = buildServiceHourlySeries(dayType).hours[safeHour]?.loadPct ?? 50
@@ -413,17 +528,37 @@ export function buildLiveChargingStations3D({
     const isSelected = isProposed || Boolean(selectedStationId && stationId === String(selectedStationId))
     const cutaway = indoor && Boolean(cutawayStationId && cutawayStationId === stationId)
     const focused = focusedDetail?.stationId === stationId
+    const lockedBays = isProposed ? [] : getStationLockedBays(station, openFaultReports)
+    const stationBayOverrides = !isProposed && bayOverridesByStation ? bayOverridesByStation[stationId] : null
+    const { guns: twinGuns } = buildMergedTwinGuns(station, {
+      dayType,
+      activeHour: safeHour,
+      lockedBays,
+      bayOverrides: stationBayOverrides,
+    })
+    const chargingGunsCount = live.isOpen ? twinGuns.filter(g => g.state === 'charging').length : 0
+    const idleGunsCount = live.isOpen ? twinGuns.filter(g => g.state === 'idle').length : 0
+    const occupiedOnlyCount = live.isOpen ? twinGuns.filter(g => g.state === 'occupied').length : 0
+    const faultGunsCount = twinGuns.filter(g => g.state === 'fault' || g.liveLocked).length
+    const hasLiveLock = lockedBays.length > 0 || (Boolean(stationBayOverrides) && faultGunsCount > 0)
+    const offlineGunsCount = live.isOpen ? twinGuns.filter(g => g.state === 'offline').length : 0
     const point = {
       type: 'Feature',
       properties: {
         stationId,
         name: station.name || '充电站',
         stateKey,
-        statusLabel: STATION_3D_STATUS_COLORS[stateKey].label,
+        statusLabel: hasLiveLock ? `实况封锁 ${lockedBays.length} 枪` : STATION_3D_STATUS_COLORS[stateKey].label,
         loadPct: live.loadPct,
-        occupiedGuns: live.occupiedGuns,
+        occupiedGuns: live.totalGuns > 0 ? chargingGunsCount : live.occupiedGuns,
         totalGuns: live.totalGuns,
-        freeGuns: live.freeGuns,
+        freeGuns: live.totalGuns > 0 ? idleGunsCount : live.freeGuns,
+        idleGuns: idleGunsCount,
+        occupiedOnlyGuns: occupiedOnlyCount,
+        faultGuns: faultGunsCount,
+        offlineGuns: offlineGunsCount,
+        liveLockedCount: lockedBays.length,
+        liveLockedBaysText: lockedBays.map(b => b.bayCode).join(' / '),
         queueVehicles: live.queueVehicles,
         placementType: indoor ? 'underground_or_indoor' : 'outdoor_canopy',
         hostBuildingName: placement?.hostName || station.hostBuildingName || '',
@@ -431,21 +566,21 @@ export function buildLiveChargingStations3D({
         hasHost: placement?.hasHost ?? false,
         mergedPoiCount: station.mergedPoiCount || 1,
         subBrandsText: Array.isArray(station.subBrands) ? station.subBrands.join(' / ') : '',
-        color: STATION_3D_STATUS_COLORS[stateKey].primary,
+        color: hasLiveLock ? '#dc2626' : STATION_3D_STATUS_COLORS[stateKey].primary,
         isSelected,
         isProposed,
       },
-      geometry: { type: 'Point', coordinates: coords },
+      geometry: { type: 'Point', coordinates: placement?.center || coords },
     }
     points.push(point)
     if (live.totalGuns <= 0 || (placements && !placement && !isProposed)) return point
-    const detailed = cutaway || (!indoor && (focused || canShowDetail(coords, detailBounds)))
+    const detailed = cutaway || (!indoor && (focused || canShowDetail(placement?.center || coords, detailBounds)))
     // 街区尺度用站点标记；地库只在打开剖视时生成实体。
     if (!detailed) return point
     const pageCount = Math.max(1, Math.ceil(live.totalGuns / STATION_BAYS_PER_PAGE))
     const page = focused ? Math.max(0, Math.min(pageCount - 1, focusedDetail.page || 0)) : 0
     appendStationModel({
-      station, point, placement, live, structures, vehicles, bayLabels, details, page, hour: safeHour,
+      station, point, placement, live, twinGuns, structures, vehicles, bayLabels, details, page, hour: safeHour,
     })
     return point
   }

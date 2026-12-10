@@ -57,6 +57,14 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  stagedCount: {
+    type: Number,
+    default: 0,
+  },
+  stagedLabels: {
+    type: Array,
+    default: () => [],
+  },
   curtainOpen: {
     type: Boolean,
     default: false,
@@ -64,6 +72,10 @@ const props = defineProps({
   curtainEnabled: {
     type: Boolean,
     default: false,
+  },
+  stationInboxAlertCount: {
+    type: Number,
+    default: 0,
   },
 })
 
@@ -609,10 +621,10 @@ onBeforeUnmount(() => {
       <button
         type="button"
         class="rail-btn"
-        :class="{ 'is-active': openPanel === 'export' }"
+        :class="{ 'is-active': openPanel === 'export', 'has-staged': props.stagedCount > 0 }"
         :disabled="!isSitesTab"
         :aria-expanded="openPanel === 'export'"
-        :title="isSitesTab ? '方案库与导出' : '方案库与导出仅在新增选址工作台可用'"
+        :title="isSitesTab ? (props.stagedCount > 0 ? `方案库与导出（当前方案已选 ${props.stagedCount} 站）` : '方案库与导出') : '方案库与导出仅在新增选址工作台可用'"
         aria-label="方案导出"
         @click="togglePanel('export')"
       >
@@ -620,30 +632,64 @@ onBeforeUnmount(() => {
           <path d="M9 2.8v8.4M5.8 8 9 11.2 12.2 8" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" />
           <path d="M3.2 12.2v1.6a1.4 1.4 0 0 0 1.4 1.4h8.8a1.4 1.4 0 0 0 1.4-1.4v-1.6" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" />
         </svg>
+        <span v-if="props.stagedCount > 0" class="rail-count-badge" aria-hidden="true">{{ props.stagedCount }}</span>
       </button>
-      <span v-if="openPanel !== 'export'" class="rail-tooltip" role="tooltip">方案与导出</span>
+      <span v-if="openPanel !== 'export'" class="rail-tooltip" role="tooltip">
+        {{ props.stagedCount > 0 ? `方案与导出 · 已选 ${props.stagedCount} 站` : '方案与导出' }}
+      </span>
 
-      <div v-if="openPanel === 'export'" class="rail-popover" role="menu" aria-label="方案管理与导出">
+      <div v-if="openPanel === 'export'" class="rail-popover is-export-popover" role="menu" aria-label="方案管理与导出">
         <div class="rp-head">
           <span class="rp-title">方案与导出</span>
+          <span v-if="props.stagedCount > 0" class="rp-staged-pill">已选 {{ props.stagedCount }} 站</span>
         </div>
+
+        <div v-if="props.stagedCount > 0" class="rp-staged-summary">
+          当前方案：{{ props.stagedLabels.join(' · ') }}
+        </div>
+
         <div class="rp-list">
           <button
             type="button"
             role="menuitem"
-            class="rp-menu-btn"
+            class="rp-menu-btn is-export-item"
             @click="emit('open-site-plans'), openPanel = ''"
           >
-            <span>方案库（保存与检索）</span>
+            <span class="rp-menu-left">
+              <span class="rp-sym-box is-library" aria-hidden="true">
+                <svg viewBox="0 0 18 18" width="15" height="15" fill="none">
+                  <path d="M2.6 5.2A1.7 1.7 0 0 1 4.3 3.5h3.1l1.4 1.6h4.9a1.7 1.7 0 0 1 1.7 1.7v6.1a1.7 1.7 0 0 1-1.7 1.7H4.3a1.7 1.7 0 0 1-1.7-1.7V5.2Z" fill="rgba(37, 99, 235, 0.14)" stroke="#2563eb" stroke-width="1.35" stroke-linejoin="round" />
+                  <path d="M6.4 9.7 8.1 11.4 11.7 7.8" stroke="#2563eb" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </span>
+              <span class="rp-export-text">
+                <strong>方案库</strong>
+                <small>保存当前方案与历史检索</small>
+              </span>
+            </span>
           </button>
+
           <button
             type="button"
             role="menuitem"
-            class="rp-menu-btn"
+            class="rp-menu-btn is-export-item"
             :disabled="!props.sitePlanReady"
             @click="emit('export-site-plan'), openPanel = ''"
           >
-            <span>{{ props.sitePlanReady ? '导出当前方案 JSON' : '选址落点后可导出' }}</span>
+            <span class="rp-menu-left">
+              <span class="rp-sym-box is-json" aria-hidden="true">
+                <svg viewBox="0 0 18 18" width="15" height="15" fill="none">
+                  <path d="M4.5 2.6h5.7l3.3 3.3v8a1.5 1.5 0 0 1-1.5 1.5h-7.5A1.5 1.5 0 0 1 3 13.9V4.1a1.5 1.5 0 0 1 1.5-1.5Z" fill="rgba(13, 148, 136, 0.13)" stroke="#0d9488" stroke-width="1.35" stroke-linejoin="round" />
+                  <path d="M10.1 2.7V6h3.3" stroke="#0d9488" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+                  <path d="M8.8 8.3v4.4M6.9 10.9l1.9 1.9 1.9-1.9" stroke="#0d9488" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </span>
+              <span class="rp-export-text">
+                <strong>{{ props.sitePlanReady ? '导出当前方案' : '选址落点后可导出' }}</strong>
+                <small>{{ props.sitePlanReady ? '下载完整配置与指标文件' : '请先选择候选站点' }}</small>
+              </span>
+            </span>
+            <kbd v-if="props.sitePlanReady" class="rp-kbd">JSON</kbd>
           </button>
         </div>
       </div>
@@ -692,6 +738,35 @@ onBeforeUnmount(() => {
           </svg>
         </button>
         <span class="rail-tooltip" role="tooltip">服务分析</span>
+      </div>
+
+      <span class="rail-sep" aria-hidden="true"></span>
+
+      <!-- 站点回传工作台入口：切换至独立于新增选址的地图悬浮三区工作台（清单 / 底部站点实况 / 右侧多角色交互） -->
+      <div class="rail-item-wrap">
+        <button
+          type="button"
+          class="rail-btn"
+          :class="{ 'is-active': props.activeTab === 'inbox' }"
+          :aria-pressed="props.activeTab === 'inbox'"
+          title="站点回传工作台：以主地图为背景的移动端回传、车位实况与多角色交互"
+          aria-label="站点回传工作台"
+          @click="handleSelectAnalysisTab('inbox')"
+        >
+          <svg class="rail-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <rect x="2.6" y="3.2" width="12.8" height="11.6" rx="2.4" stroke="currentColor" stroke-width="1.42" />
+            <path d="M2.8 10.6h3.4l1.2 1.7h3.2l1.2-1.7h3.4" stroke="currentColor" stroke-width="1.38" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M9 5.6v3.1M7.4 7.3 9 8.9l1.6-1.6" stroke="currentColor" stroke-width="1.38" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span
+            v-if="props.stationInboxAlertCount > 0"
+            class="rail-count-badge is-inbox-alert"
+            aria-hidden="true"
+          >
+            {{ props.stationInboxAlertCount > 99 ? '99+' : props.stationInboxAlertCount }}
+          </span>
+        </button>
+        <span class="rail-tooltip" role="tooltip">站点回传</span>
       </div>
     </div>
   </aside>
@@ -816,6 +891,30 @@ onBeforeUnmount(() => {
   background: #2563eb;
 }
 
+.rail-btn.has-staged {
+  color: #059669;
+}
+
+.rail-count-badge {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: #059669;
+  color: #ffffff;
+  border: 1.5px solid #ffffff;
+  font-size: 9px;
+  font-weight: 800;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
+}
+
 .rail-sep {
   width: 22px;
   height: 1px;
@@ -843,6 +942,74 @@ onBeforeUnmount(() => {
 
 .rail-popover.is-layers-popover {
   width: 242px;
+}
+
+.rail-popover.is-export-popover {
+  width: 256px;
+}
+
+.rp-staged-pill {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(5, 150, 105, 0.28);
+  color: #047857;
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.rp-staged-summary {
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: rgba(16, 185, 129, 0.08);
+  border: 1px solid rgba(5, 150, 105, 0.2);
+  font-size: 11px;
+  font-weight: 600;
+  color: #065f46;
+  line-height: 1.35;
+  word-break: break-word;
+}
+
+.rp-sym-box.is-library {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: rgba(37, 99, 235, 0.09);
+  border: 1px solid rgba(37, 99, 235, 0.16);
+}
+
+.rp-sym-box.is-json {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: rgba(13, 148, 136, 0.09);
+  border: 1px solid rgba(13, 148, 136, 0.18);
+}
+
+.rp-menu-btn.is-export-item {
+  padding: 7px 8px;
+  border-radius: 9px;
+}
+
+.rp-export-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.rp-export-text strong {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary, #0f172a);
+  line-height: 1.25;
+}
+
+.rp-export-text small {
+  font-size: 10.5px;
+  color: var(--text-muted, #64748b);
+  line-height: 1.25;
 }
 
 .rp-seg.is-sub-seg {
@@ -1144,5 +1311,10 @@ onBeforeUnmount(() => {
   border: 1px solid rgba(15, 23, 42, 0.12);
   font-size: 10.5px;
   color: var(--text-muted, #64748b);
+}
+
+.rail-count-badge.is-inbox-alert {
+  background: #dc2626;
+  color: #ffffff;
 }
 </style>

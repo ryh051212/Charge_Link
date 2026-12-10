@@ -1,0 +1,2032 @@
+<script setup>
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { loadAMapSDK } from '../../map/config/amapLoader.js'
+import {
+  resolveAmapDisplayConfig,
+  toMapCoordinate,
+  toMapGeoJSON,
+  WEIDU_CENTER_WGS84,
+} from '../../map/config/basemaps.js'
+import Weidu3DCityCanvas from '../../map/components/Weidu3DCityCanvas.vue'
+import {
+  extractStationCoord,
+  findStationInList,
+} from '../../service/composables/useMobileCollabState.js'
+import {
+  findNearestIdleReliefStation,
+  INBOX_BAY_LABEL,
+  shortStationName,
+} from '../models/stationInboxModel.js'
+
+// 站点回传协同台 v13 2D / 3D 真实空间舞台：
+// - 2D 模式复用高德地图 JS API 2.0 + 魏都实测边界 + 全量去重真实充电站 + 脉冲报错/勘察地块/分流飞线/热力区，
+//   并完整实现 v13 紧凑可隐藏左下站点浮卡与沉浸式全屏切换（含全屏左上站点快捷切换条）；
+// - 3D 模式直接嵌入项目现有 Weidu3DCityCanvas.vue（37,071 栋魏都实测建筑 + 立体充电站车位与室内剖视）。
+
+const props = defineProps({
+  mode: {
+    type: String,
+    default: 'map', // 'map' | '3d'
+  },
+  isOverview: {
+    type: Boolean,
+    default: false,
+  },
+  scene3dScope: {
+    type: String,
+    default: 'station', // 'station' | 'city'
+  },
+  focusSnapshot: {
+    type: Object,
+    default: null,
+  },
+  currentBay: {
+    type: Object,
+    default: null,
+  },
+  allSnapshots: {
+    type: Array,
+    default: () => [],
+  },
+  stations: {
+    type: Array,
+    default: () => [],
+  },
+  boundaryGeojson: {
+    type: Object,
+    default: null,
+  },
+  fieldSurveys: {
+    type: Array,
+    default: () => [],
+  },
+  plots: {
+    type: Array,
+    default: () => [],
+  },
+  activeDispatch: {
+    type: Object,
+    default: null,
+  },
+  openFaultReports: {
+    type: Array,
+    default: () => [],
+  },
+  bayOverridesFor3D: {
+    type: Object,
+    default: () => ({}),
+  },
+  mapLayers: {
+    type: Object,
+    default: () => ({ errors: true, plots: true, arcs: true, heat: true }),
+  },
+  mapFullscreen: {
+    type: Boolean,
+    default: false,
+  },
+  mapCalloutHidden: {
+    type: Boolean,
+    default: false,
+  },
+  pendingFlyTo: {
+    type: Object,
+    default: null,
+  },
+  dayType: {
+    type: String,
+    default: 'weekday',
+  },
+  activeHour: {
+    type: Number,
+    default: 9,
+  },
+  darkTheme: {
+    type: Boolean,
+    default: false,
+  },
+  operationalImpact: {
+    type: Object,
+    default: null,
+  },
+})
+
+const emit = defineEmits([
+  'select-station',
+  'enter-station',
+  'fix-bay',
+  'fix-cover',
+  'open-survey',
+  'switch-to-bays',
+  'switch-to-3d',
+  'toggle-layer',
+  'toggle-fullscreen',
+  'update:mapCalloutHidden',
+  'select-3d-bay',
+  'set-bay-idle',
+  'update:scene3dScope',
+  'notify',
+])
+
+const map2dEl = ref(null)
+const map2dReady = ref(false)
+const map2dError = ref('')
+const map2dZoom = ref(13.3)
+const city3dRef = ref(null)
+
+// 3D 实时相机状态（与底部 Pitch / Yaw / Zoom 控制条双向同步）
+const cam3d = ref({
+  pitch: 54,
+  bearing: -16,
+  zoom: 19.2,
+})
+
+let AMapRef = null
+let amap = null
+let boundaryOverlays = []
+let heatOverlays = []
+let impactOverlays = []
+let stationOverlays = []
+let plotOverlays = []
+let arcOverlays = []
+let isUnmounted = false
+let initSeq = 0
+
+const focusStation = computed(() => props.focusSnapshot?.station || null)
+
+const focusStationImpact = computed(() => {
+  const sid = focusStation.value?.id
+  if (!sid || !props.operationalImpact?.stationImpactsById) return null
+  return props.operationalImpact.stationImpactsById[sid] || null
+})
+
+function pickPriorityErrorSnapshot() {
+  if (!props.isOverview && props.focusSnapshot) {
+    return props.focusSnapshot
+  }
+  const ranked = (props.allSnapshots || [])
+    .filter(s => s && (s.fault > 0 || s.uploadIssues > 0 || s.blocked > 0))
+    .slice()
+    .sort((a, b) => (
+      (b.fault * 4 + b.uploadIssues * 2 + b.blocked) - (a.fault * 4 + a.uploadIssues * 2 + a.blocked)
+      || b.reps.length - a.reps.length
+    ))
+  return ranked[0] || props.focusSnapshot || props.allSnapshots?.[0] || null
+}
+
+const focusDotTone = computed(() => {
+  const snap = props.focusSnapshot
+  if (!snap) return 'ok'
+  if (snap.fault > 0 || snap.uploadIssues > 0) return 'danger'
+  if (snap.blocked > 0) return 'warn'
+  return 'ok'
+})
+
+// 全屏态左上快捷切站列表：包含当前焦点站 + 异常优先的前 10 座真实站点
+const fullscreenQuickStations = computed(() => {
+  const ranked = (props.allSnapshots || [])
+    .slice()
+    .sort((a, b) => (
+      (b.fault * 3 + b.uploadIssues * 2 + b.blocked) - (a.fault * 3 + a.uploadIssues * 2 + a.blocked)
+      || b.reps.length - a.reps.length
+      || b.station.totalGuns - a.station.totalGuns
+    ))
+  const list = ranked.slice(0, 10)
+  if (props.focusSnapshot && !list.some(item => item.station.id === props.focusSnapshot.station.id)) {
+    list.unshift(props.focusSnapshot)
+  }
+  return list
+})
+
+const zoomDisplayPct = computed(() => {
+  const pct = Math.round(((map2dZoom.value - 11) / 8) * 140 + 80)
+  return Math.max(80, Math.min(240, pct))
+})
+
+const selectedBayObj = computed(() => {
+  if (props.currentBay) return props.currentBay
+  const bays = props.focusSnapshot?.bays || []
+  return bays.find(b => b.conflict || b.st === 'fault' || b.st === 'blocked') || bays[0] || null
+})
+
+const focusHasErrorBay = computed(() => {
+  const b = selectedBayObj.value
+  return Boolean(b && (b.conflict || b.st === 'fault' || b.st === 'blocked'))
+})
+
+const initial3DCamera = computed(() => {
+  const errSnap = pickPriorityErrorSnapshot()
+  const st = props.scene3dScope === 'station' ? (errSnap?.station || focusStation.value) : null
+  if (props.scene3dScope === 'station' && st && Number.isFinite(st.lng) && Number.isFinite(st.lat)) {
+    return {
+      lng: st.lng,
+      lat: st.lat,
+      zoom: 19.2,
+      pitch: 54,
+      bearing: -16,
+    }
+  }
+  return {
+    lng: WEIDU_CENTER_WGS84[0],
+    lat: WEIDU_CENTER_WGS84[1],
+    zoom: 13.4,
+    pitch: 50,
+    bearing: -16,
+  }
+})
+
+function escapeHtml(text) {
+  return String(text ?? '').replace(/[&<>"']/g, ch => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  }[ch]))
+}
+
+function buildArcPathWgs84(start, end, steps = 26) {
+  const [x1, y1] = start
+  const [x2, y2] = end
+  const dx = x2 - x1
+  const dy = y2 - y1
+  const dist = Math.hypot(dx, dy)
+  if (!Number.isFinite(dist) || dist < 1e-6) return [start, end]
+  const mx = (x1 + x2) / 2
+  const my = (y1 + y2) / 2
+  const bend = Math.min(0.01, Math.max(0.002, dist * 0.24))
+  const cx = mx - (dy / dist) * bend
+  const cy = my + (dx / dist) * bend
+  const pts = []
+  for (let i = 0; i <= steps; i += 1) {
+    const t = i / steps
+    const inv = 1 - t
+    pts.push([
+      inv * inv * x1 + 2 * inv * t * cx + t * t * x2,
+      inv * inv * y1 + 2 * inv * t * cy + t * t * y2,
+    ])
+  }
+  return pts
+}
+
+function removeOverlayGroup(list) {
+  if (!list.length) return
+  for (const ov of list) {
+    try {
+      ov?.setMap?.(null)
+    } catch {
+      // 忽略已销毁覆盖物
+    }
+  }
+  if (amap) {
+    try {
+      amap.remove(list)
+    } catch {
+      // 地图销毁期间静默忽略
+    }
+  }
+  list.length = 0
+}
+
+function destroy2DMap() {
+  removeOverlayGroup(boundaryOverlays)
+  removeOverlayGroup(heatOverlays)
+  removeOverlayGroup(impactOverlays)
+  removeOverlayGroup(stationOverlays)
+  removeOverlayGroup(plotOverlays)
+  removeOverlayGroup(arcOverlays)
+  if (amap) {
+    try {
+      amap.destroy()
+    } catch {
+      // 忽略销毁异常
+    }
+    amap = null
+  }
+  map2dReady.value = false
+}
+
+async function init2DMap() {
+  if (props.mode !== 'map' || !map2dEl.value) return
+  const seq = ++initSeq
+  map2dError.value = ''
+
+  try {
+    const AMap = await loadAMapSDK()
+    if (isUnmounted || seq !== initSeq || props.mode !== 'map' || !map2dEl.value) return
+    AMapRef = AMap
+    destroy2DMap()
+
+    const displayCfg = resolveAmapDisplayConfig('light', { darkTheme: props.darkTheme })
+    const st = focusStation.value
+    const pending = props.pendingFlyTo
+    const centerWgs = pending && Number.isFinite(pending.lng) && Number.isFinite(pending.lat)
+      ? [pending.lng, pending.lat]
+      : ((!props.isOverview && st && Number.isFinite(st.lng) && Number.isFinite(st.lat))
+          ? [st.lng, st.lat]
+          : WEIDU_CENTER_WGS84)
+    const zoom = pending?.zoom || (props.isOverview ? 13.3 : 15.8)
+
+    amap = new AMap.Map(map2dEl.value, {
+      viewMode: '2D',
+      center: toMapCoordinate(centerWgs, 'street'),
+      zoom,
+      minZoom: 11,
+      maxZoom: 19,
+      mapStyle: displayCfg.mapStyle,
+      features: displayCfg.features,
+      resizeEnable: true,
+    })
+
+    map2dZoom.value = zoom
+    amap.on('zoomend', () => {
+      if (amap) map2dZoom.value = Number(amap.getZoom()) || 13.3
+    })
+
+    map2dReady.value = true
+    render2DBoundary()
+    render2DHeat()
+    render2DImpactRings()
+    render2DStations()
+    render2DPlots()
+    render2DArcs()
+  } catch (err) {
+    if (isUnmounted || seq !== initSeq) return
+    map2dError.value = err?.message || '高德 2D 地图暂不可用，请先切至离线 3D 魏都城市沙盘'
+  }
+}
+
+function apply2DTheme() {
+  if (!amap) return
+  const displayCfg = resolveAmapDisplayConfig('light', { darkTheme: props.darkTheme })
+  amap.setMapStyle(displayCfg.mapStyle)
+  render2DBoundary()
+  render2DHeat()
+  render2DStations()
+}
+
+function render2DBoundary() {
+  removeOverlayGroup(boundaryOverlays)
+  if (!amap || !AMapRef || !props.boundaryGeojson) return
+  const gcj = toMapGeoJSON(props.boundaryGeojson, 'street')
+  const features = gcj?.type === 'FeatureCollection' ? gcj.features : [gcj]
+  const strokeColor = props.darkTheme ? '#475569' : '#64748b'
+  const added = []
+
+  for (const feat of features) {
+    const geom = feat?.geometry
+    if (!geom) continue
+    const polyList = geom.type === 'Polygon'
+      ? [geom.coordinates]
+      : (geom.type === 'MultiPolygon' ? geom.coordinates : [])
+    for (const rings of polyList) {
+      if (!Array.isArray(rings) || !rings.length) continue
+      added.push(new AMapRef.Polygon({
+        path: rings,
+        fillColor: strokeColor,
+        fillOpacity: props.darkTheme ? 0.04 : 0.025,
+        strokeColor,
+        strokeWeight: 1.4,
+        strokeStyle: 'dashed',
+        strokeOpacity: 0.72,
+        bubble: true,
+        zIndex: 8,
+      }))
+    }
+  }
+  if (added.length) {
+    amap.add(added)
+    boundaryOverlays.push(...added)
+  }
+}
+
+function render2DHeat() {
+  removeOverlayGroup(heatOverlays)
+  if (!amap || !AMapRef || !props.mapLayers?.heat) return
+  const snaps = props.allSnapshots || []
+  const hotStations = snaps
+    .filter(s => s.queue > 0 || s.loadPct >= 74 || s.fault > 0)
+    .slice(0, 14)
+  const added = []
+
+  for (const snap of hotStations) {
+    const st = snap.station
+    if (!Number.isFinite(st.lng) || !Number.isFinite(st.lat)) continue
+    const radiusM = snap.queue > 0 ? 480 : 340
+    added.push(new AMapRef.Circle({
+      center: toMapCoordinate([st.lng, st.lat], 'street'),
+      radius: radiusM,
+      fillColor: props.darkTheme ? '#f43f5e' : '#dc2626',
+      fillOpacity: props.darkTheme ? 0.13 : 0.09,
+      strokeColor: props.darkTheme ? '#fb7185' : '#dc2626',
+      strokeOpacity: 0.36,
+      strokeWeight: 1.2,
+      strokeStyle: 'dashed',
+      bubble: true,
+      zIndex: 14,
+    }))
+  }
+
+  if (added.length) {
+    amap.add(added)
+    heatOverlays.push(...added)
+  }
+}
+
+function render2DImpactRings() {
+  removeOverlayGroup(impactOverlays)
+  if (!amap || !AMapRef || !props.mapLayers?.errors) return
+  const impact = props.operationalImpact
+  if (!impact) return
+  const added = []
+
+  // 服务重度收缩/全站封锁圈（红虚线，提示 10 分钟覆盖受影响）
+  for (const st of (impact.outageStations || []).slice(0, 8)) {
+    if (!Number.isFinite(st.lng) || !Number.isFinite(st.lat)) continue
+    added.push(new AMapRef.Circle({
+      center: toMapCoordinate([st.lng, st.lat], 'street'),
+      radius: st.fullStationSealed ? 950 : 680,
+      fillColor: '#ef4444',
+      fillOpacity: props.darkTheme ? 0.11 : 0.08,
+      strokeColor: '#dc2626',
+      strokeOpacity: 0.72,
+      strokeWeight: 1.6,
+      strokeStyle: 'dashed',
+      zIndex: 14,
+      bubble: true,
+    }))
+  }
+
+  // 频繁不可用需求受抑 800m 圈（洋红虚线，仅累计封锁 >= 3 次站点绘制）
+  for (const st of (impact.chronicDemandStations || []).slice(0, 8)) {
+    if (!Number.isFinite(st.lng) || !Number.isFinite(st.lat)) continue
+    added.push(new AMapRef.Circle({
+      center: toMapCoordinate([st.lng, st.lat], 'street'),
+      radius: st.demandRadiusM || 800,
+      fillColor: '#c026d3',
+      fillOpacity: props.darkTheme ? 0.08 : 0.055,
+      strokeColor: '#a21caf',
+      strokeOpacity: 0.78,
+      strokeWeight: 1.6,
+      strokeStyle: 'dashed',
+      zIndex: 15,
+      bubble: true,
+    }))
+  }
+
+  if (added.length) {
+    amap.add(added)
+    impactOverlays.push(...added)
+  }
+}
+
+function render2DStations() {
+  removeOverlayGroup(stationOverlays)
+  if (!amap || !AMapRef) return
+  const snaps = props.allSnapshots || []
+  const curId = focusStation.value?.id || ''
+  const showErrors = props.mapLayers?.errors !== false
+  const added = []
+
+  // 先用轻量化 CircleMarker 渲染全量去重物理站，保证 170+ 站毫秒级流畅
+  for (const snap of snaps) {
+    const st = snap.station
+    if (!Number.isFinite(st.lng) || !Number.isFinite(st.lat)) continue
+    const isCur = st.id === curId
+    const hasDanger = snap.fault > 0 || snap.uploadIssues > 0
+    const hasWarn = !hasDanger && (snap.blocked > 0 || snap.queue > 0)
+    const fillColor = hasDanger
+      ? '#c96f7e'
+      : (hasWarn ? '#c99748' : (isCur ? '#181d27' : (props.darkTheme ? '#7cc5ad' : '#387562')))
+
+    const circle = new AMapRef.CircleMarker({
+      center: toMapCoordinate([st.lng, st.lat], 'street'),
+      radius: isCur ? 8 : (hasDanger || hasWarn ? 6.5 : 4.5),
+      fillColor,
+      fillOpacity: isCur ? 1 : 0.88,
+      strokeColor: props.darkTheme ? '#0f172a' : '#ffffff',
+      strokeWeight: isCur ? 2.6 : 1.5,
+      strokeOpacity: 0.96,
+      cursor: 'pointer',
+      zIndex: isCur ? 120 : (hasDanger ? 90 : 40),
+    })
+    circle.on('click', (ev) => {
+      ev?.originEvent?.stopPropagation?.()
+      emit('select-station', st.id)
+    })
+    added.push(circle)
+  }
+
+  // 对当前聚焦站 + 最多 18 座异常告警站叠加脉冲标签，确保一眼定位异常目标点
+  const pinTargets = []
+  const seen = new Set()
+  if (props.focusSnapshot) {
+    pinTargets.push(props.focusSnapshot)
+    seen.add(props.focusSnapshot.station.id)
+  }
+  if (showErrors) {
+    const issueList = snaps
+      .filter(s => !seen.has(s.station.id) && (s.fault > 0 || s.uploadIssues > 0 || s.blocked > 0))
+      .slice(0, 18)
+    for (const item of issueList) {
+      pinTargets.push(item)
+      seen.add(item.station.id)
+    }
+  }
+
+  for (const snap of pinTargets) {
+    const st = snap.station
+    if (!Number.isFinite(st.lng) || !Number.isFinite(st.lat)) continue
+    const isCur = st.id === curId
+    const hasDanger = snap.fault > 0 || snap.uploadIssues > 0
+    const hasWarn = !hasDanger && snap.blocked > 0
+    const toneCls = hasDanger ? 'is-danger' : (hasWarn ? 'is-warn' : 'is-ok')
+    const badgeText = snap.fault > 0
+      ? `${snap.fault}故障`
+      : snap.uploadIssues > 0
+        ? `${snap.uploadIssues}待纠错`
+        : snap.blocked > 0
+          ? `${snap.blocked}占位`
+          : `闲${snap.idle}`
+    const shortName = st.name.length > 12 ? `${st.name.slice(0, 12)}…` : st.name
+
+    const marker = new AMapRef.Marker({
+      position: toMapCoordinate([st.lng, st.lat], 'street'),
+      anchor: 'bottom-center',
+      offset: new AMapRef.Pixel(0, -10),
+      zIndex: isCur ? 170 : 145,
+      cursor: 'pointer',
+      bubble: false,
+      content: `
+        <div class="ib-amap-pin ${toneCls} ${isCur ? 'is-cur' : ''}" title="${escapeHtml(st.name)} · ${escapeHtml(badgeText)}">
+          ${(isCur || (showErrors && (hasDanger || hasWarn))) ? `<span class="ib-amap-pulse ${toneCls}"></span>` : ''}
+          <span class="ib-amap-badge ${toneCls}">${escapeHtml(badgeText)}</span>
+          ${isCur ? `<span class="ib-amap-name">${escapeHtml(shortName)}</span>` : ''}
+        </div>
+      `,
+    })
+    marker.on('click', (ev) => {
+      ev?.originEvent?.stopPropagation?.()
+      emit('select-station', st.id)
+    })
+    added.push(marker)
+  }
+
+  if (added.length) {
+    amap.add(added)
+    stationOverlays.push(...added)
+  }
+}
+
+function render2DPlots() {
+  removeOverlayGroup(plotOverlays)
+  if (!amap || !AMapRef || !props.mapLayers?.plots) return
+  const list = Array.isArray(props.plots) && props.plots.length > 0
+    ? props.plots
+    : (Array.isArray(props.fieldSurveys) ? props.fieldSurveys : [])
+  const added = []
+
+  for (const item of list) {
+    if (!item) continue
+    const lng = Number(item.lng ?? item.spatial_snapshot?.lng)
+    const lat = Number(item.lat ?? item.spatial_snapshot?.lat)
+    if (!Number.isFinite(lng) || !Number.isFinite(lat)) continue
+    const isErr = item.fenceStatus === 'drift_out' || String(item.status || '').toUpperCase() === 'REJECTED'
+    const label = item.id || item.survey_id || 'P-01'
+
+    const marker = new AMapRef.Marker({
+      position: toMapCoordinate([lng, lat], 'street'),
+      anchor: 'center',
+      zIndex: 135,
+      cursor: 'pointer',
+      bubble: false,
+      content: `
+        <div class="ib-amap-plot ${isErr ? 'is-err' : ''}" title="候选地块 ${escapeHtml(label)}">
+          <span class="ib-plot-sq"></span>
+          <span>${escapeHtml(label)}${isErr ? ' · 围栏外' : ''}</span>
+        </div>
+      `,
+    })
+    marker.on('click', (ev) => {
+      ev?.originEvent?.stopPropagation?.()
+      emit('open-survey', label)
+    })
+    added.push(marker)
+  }
+
+  if (added.length) {
+    amap.add(added)
+    plotOverlays.push(...added)
+  }
+}
+
+function render2DArcs() {
+  removeOverlayGroup(arcOverlays)
+  if (!amap || !AMapRef || !props.mapLayers?.arcs) return
+  const added = []
+
+  let drawnRealDispatch = false
+  const disp = props.activeDispatch
+  if (disp?.active && disp.from_station && disp.to_station) {
+    const fromSt = findStationInList(props.stations, { station_name: disp.from_station })
+    const toSt = findStationInList(props.stations, { station_name: disp.to_station })
+    const fromCoord = extractStationCoord(fromSt)
+    const toCoord = extractStationCoord(toSt)
+    if (fromCoord && toCoord) {
+      const path = buildArcPathWgs84(fromCoord, toCoord).map(pt => toMapCoordinate(pt, 'street'))
+      added.push(new AMapRef.Polyline({
+        path,
+        strokeColor: '#387562',
+        strokeOpacity: 0.92,
+        strokeWeight: 3.4,
+        strokeStyle: 'dashed',
+        strokeDasharray: [8, 6],
+        showDir: true,
+        zIndex: 130,
+      }))
+      drawnRealDispatch = true
+    }
+  }
+
+  if (!drawnRealDispatch && props.focusSnapshot && (props.focusSnapshot.queue > 0 || props.focusSnapshot.fault > 0)) {
+    const relief = findNearestIdleReliefStation(props.focusSnapshot.station, props.allSnapshots)
+    if (relief) {
+      const fromCoord = [props.focusSnapshot.station.lng, props.focusSnapshot.station.lat]
+      const toCoord = [relief.station.lng, relief.station.lat]
+      const path = buildArcPathWgs84(fromCoord, toCoord).map(pt => toMapCoordinate(pt, 'street'))
+      const mid = path[Math.floor(path.length / 2)]
+      added.push(
+        new AMapRef.Polyline({
+          path,
+          strokeColor: '#387562',
+          strokeOpacity: 0.88,
+          strokeWeight: 3.1,
+          strokeStyle: 'dashed',
+          strokeDasharray: [8, 6],
+          showDir: true,
+          zIndex: 128,
+        }),
+        new AMapRef.Marker({
+          position: mid,
+          anchor: 'top-center',
+          offset: new AMapRef.Pixel(0, 18),
+          zIndex: 132,
+          content: `<div class="ib-amap-arc-tip">分流 → ${escapeHtml(shortStationName(relief.station.name).slice(0, 7))} · 闲${relief.idle} · ${(relief.distanceM / 1000).toFixed(1)}km</div>`,
+        }),
+      )
+    }
+  }
+
+  if (added.length) {
+    amap.add(added)
+    arcOverlays.push(...added)
+  }
+}
+
+// ==================== 2D 视图动作 ====================
+// 系统开启减少动态效果时，地图与 3D 视角直接切换而不做位移动画
+function prefersReducedMotion() {
+  return typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches)
+}
+
+function pan2DTo(zoom, coords, durationMs = 380) {
+  if (!amap) return
+  const reduced = prefersReducedMotion()
+  amap.setZoomAndCenter(zoom, coords, reduced, reduced ? 0 : durationMs)
+}
+
+function focusTargetStation() {
+  const st = focusStation.value
+  if (props.mode === 'map') {
+    if (!amap || !st) return
+    pan2DTo(16.2, toMapCoordinate([st.lng, st.lat], 'street'), 380)
+    emit('notify', `已定位到 ${st.name}`)
+    return
+  }
+  if (props.mode === '3d') {
+    if (!st) return
+    emit('update:scene3dScope', 'station')
+    nextTick(() => {
+      city3dRef.value?.focusStationFrom2D?.(st)
+      const bayNum = Number.parseInt(selectedBayObj.value?.no, 10)
+      if (Number.isFinite(bayNum) && bayNum > 0) {
+        city3dRef.value?.selectBayByNumber?.(st.id, bayNum)
+      }
+      emit('notify', `已拉近 3D 视角聚焦 ${st.name}${selectedBayObj.value ? ` · ${selectedBayObj.value.no} 枪` : ''}`)
+    })
+  }
+}
+
+function focusFirstErrorStation() {
+  const errSnap = props.allSnapshots.find(s => s.fault > 0 || s.uploadIssues > 0 || s.blocked > 0) || props.allSnapshots[0]
+  if (!errSnap) return
+  emit('select-station', errSnap.station.id)
+  if (props.mode === 'map' && amap) {
+    pan2DTo(16.0, toMapCoordinate([errSnap.station.lng, errSnap.station.lat], 'street'), 400)
+    emit('notify', `已定位异常目标站点 · ${errSnap.station.name}`)
+  } else if (props.mode === '3d') {
+    emit('update:scene3dScope', 'station')
+    nextTick(() => {
+      city3dRef.value?.focusStationFrom2D?.(errSnap.station)
+      emit('notify', `已拉近 3D 异常目标站点 · ${errSnap.station.name}`)
+    })
+  }
+}
+
+function zoomAll2D() {
+  if (!amap) return
+  pan2DTo(13.2, toMapCoordinate(WEIDU_CENTER_WGS84, 'street'), 380)
+}
+
+function zoomIn2D() {
+  amap?.zoomIn?.()
+}
+
+function zoomOut2D() {
+  amap?.zoomOut?.()
+}
+
+function stepFullscreenStation(delta) {
+  const list = fullscreenQuickStations.value
+  if (!list.length) return
+  const curId = focusStation.value?.id
+  const idx = list.findIndex(item => item.station.id === curId)
+  const next = list[(idx + delta + list.length) % list.length]
+  if (next) {
+    emit('select-station', next.station.id)
+  }
+}
+
+// ==================== 3D 真实建模交互与相机联动 ====================
+function sync3DScopeView({ autoFlyError = false } = {}) {
+  if (props.mode !== '3d' || !city3dRef.value) return
+  if (props.scene3dScope === 'city' && !autoFlyError) {
+    city3dRef.value.closeStationDetail?.()
+    city3dRef.value.applyCameraPreset?.('overview')
+    return
+  }
+  const targetSnap = autoFlyError ? pickPriorityErrorSnapshot() : (props.focusSnapshot || pickPriorityErrorSnapshot())
+  const st = targetSnap?.station || focusStation.value
+  if (!st) return
+  if (props.isOverview && targetSnap?.station?.id && targetSnap.station.id !== focusStation.value?.id) {
+    emit('select-station', targetSnap.station.id)
+  }
+  city3dRef.value.focusStationFrom2D?.(st)
+  const errBay = targetSnap?.errorBays?.[0] || selectedBayObj.value
+  const bayNum = Number.parseInt(errBay?.no, 10)
+  if (Number.isFinite(bayNum) && bayNum > 0) {
+    city3dRef.value.selectBayByNumber?.(st.id, bayNum)
+  }
+  if (autoFlyError) {
+    emit('notify', `3D 已直飞异常站点 · ${st.name}${errBay ? ` ${errBay.no} 枪` : ''}`)
+  }
+}
+
+function handle3DCameraChange(cam) {
+  if (!cam) return
+  if (Number.isFinite(cam.pitch)) cam3d.value.pitch = Math.round(cam.pitch)
+  if (Number.isFinite(cam.bearing)) cam3d.value.bearing = Math.round(cam.bearing)
+  if (Number.isFinite(cam.zoom)) cam3d.value.zoom = Number(cam.zoom.toFixed(2))
+}
+
+function handle3DSliderInput(field, rawValue) {
+  const num = Number(rawValue)
+  if (!Number.isFinite(num)) return
+  cam3d.value[field] = field === 'zoom' ? Number(num.toFixed(2)) : Math.round(num)
+  city3dRef.value?.setCameraView?.({
+    pitch: cam3d.value.pitch,
+    bearing: cam3d.value.bearing,
+    zoom: cam3d.value.zoom,
+  })
+}
+
+function set3DPresetIso() {
+  const st = focusStation.value
+  if (props.scene3dScope === 'station' && st) {
+    city3dRef.value?.flyToLocation?.({
+      lng: st.lng,
+      lat: st.lat,
+      zoom: 19.2,
+      pitch: 54,
+      bearing: -16,
+      duration: prefersReducedMotion() ? 0 : undefined,
+    })
+  } else {
+    city3dRef.value?.applyCameraPreset?.('overview')
+  }
+}
+
+function set3DPresetTop() {
+  if (props.scene3dScope === 'station') {
+    city3dRef.value?.setStationTopView?.()
+  } else {
+    city3dRef.value?.flyToLocation?.({
+      lng: WEIDU_CENTER_WGS84[0],
+      lat: WEIDU_CENTER_WGS84[1],
+      zoom: 13.6,
+      pitch: 20,
+      bearing: 0,
+      duration: prefersReducedMotion() ? 0 : undefined,
+    })
+  }
+}
+
+function focus3DErrorTarget() {
+  const snap = props.focusSnapshot
+  const errBay = snap?.errorBays?.[0]
+  if (props.isOverview || !snap) {
+    focusFirstErrorStation()
+    return
+  }
+  emit('update:scene3dScope', 'station')
+  nextTick(() => {
+    city3dRef.value?.focusStationFrom2D?.(snap.station)
+    if (errBay) {
+      const num = Number.parseInt(errBay.no, 10)
+      if (Number.isFinite(num)) {
+        city3dRef.value?.selectBayByNumber?.(snap.station.id, num)
+      }
+      emit('select-3d-bay', { stationId: snap.station.id, bayNo: errBay.no, openPlan: false })
+      emit('notify', `3D 视角已特写报错点 · ${snap.station.name} ${errBay.no} 枪`)
+    } else {
+      emit('notify', `3D 视角已聚焦 ${snap.station.name}`)
+    }
+  })
+}
+
+function handle3DSelectStation(stationId) {
+  if (!stationId) return
+  if (props.isOverview) {
+    emit('enter-station', { stationId, mode: '3d' })
+    return
+  }
+  emit('select-station', stationId)
+}
+
+function handle3DSelectBay(payload) {
+  if (!payload) return
+  emit('select-3d-bay', { ...payload, openPlan: false })
+}
+
+// ==================== 生命周期与响应监听 ====================
+watch(
+  () => props.mode,
+  async (nextMode) => {
+    if (nextMode === 'map') {
+      await nextTick()
+      void init2DMap()
+    } else {
+      destroy2DMap()
+      await nextTick()
+      sync3DScopeView({ autoFlyError: true })
+    }
+  },
+)
+
+watch(
+  () => props.mapFullscreen,
+  () => {
+    if (props.mode === 'map' && amap) {
+      nextTick(() => {
+        window.setTimeout(() => amap?.resize?.(), 60)
+      })
+    }
+  },
+)
+
+watch(
+  () => props.darkTheme,
+  () => {
+    if (props.mode === 'map') apply2DTheme()
+  },
+)
+
+watch(
+  [
+    () => props.allSnapshots,
+    () => props.focusSnapshot,
+    () => props.mapLayers,
+    () => props.fieldSurveys,
+    () => props.plots,
+    () => props.activeDispatch,
+    () => props.operationalImpact,
+  ],
+  () => {
+    if (props.mode !== 'map' || !map2dReady.value) return
+    render2DHeat()
+    render2DImpactRings()
+    render2DStations()
+    render2DPlots()
+    render2DArcs()
+  },
+  { deep: false },
+)
+
+watch(
+  () => props.boundaryGeojson,
+  () => {
+    if (props.mode === 'map' && map2dReady.value) {
+      render2DBoundary()
+    }
+  },
+)
+
+watch(
+  () => props.pendingFlyTo?.seq,
+  () => {
+    const target = props.pendingFlyTo
+    if (props.mode === 'map' && amap && target && Number.isFinite(target.lng) && Number.isFinite(target.lat)) {
+      pan2DTo(target.zoom || 16.2, toMapCoordinate([target.lng, target.lat], 'street'), 420)
+    }
+  },
+)
+
+watch(
+  () => [props.focusSnapshot?.station?.id, props.scene3dScope],
+  ([nextId]) => {
+    if (props.mode === 'map' && amap && nextId && focusStation.value) {
+      if (!props.isOverview || props.mapFullscreen) {
+        pan2DTo(
+          Math.max(amap.getZoom(), 15.4),
+          toMapCoordinate([focusStation.value.lng, focusStation.value.lat], 'street'),
+          360,
+        )
+      }
+    } else if (props.mode === '3d') {
+      nextTick(() => sync3DScopeView())
+    }
+  },
+)
+
+watch(
+  () => selectedBayObj.value?.no,
+  (nextNo) => {
+    if (props.mode === '3d' && props.scene3dScope === 'station' && focusStation.value && nextNo) {
+      const bayNum = Number.parseInt(nextNo, 10)
+      if (Number.isFinite(bayNum) && bayNum > 0) {
+        city3dRef.value?.selectBayByNumber?.(focusStation.value.id, bayNum)
+      }
+    }
+  },
+)
+
+onMounted(() => {
+  if (props.mode === 'map') {
+    void init2DMap()
+  } else {
+    nextTick(() => sync3DScopeView({ autoFlyError: true }))
+  }
+})
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+  destroy2DMap()
+})
+
+defineExpose({
+  focusTargetStation,
+  focusFirstErrorStation,
+})
+</script>
+
+<template>
+  <!-- 模式 1：真实高德 2D 魏都站点地图（支持 v13 紧凑隐藏浮卡 + 沉浸式全屏切换） -->
+  <div v-if="props.mode === 'map'" class="ib-spatial-stage">
+    <div ref="map2dEl" class="ib-amap-canvas"></div>
+
+    <!-- 若未配置高德 Key 或离线，清晰引导切至本地离线 3D 沙盘 -->
+    <div v-if="map2dError" class="ib-map-fallback">
+      <p>{{ map2dError }}</p>
+      <button type="button" class="ib-pill sm primary" @click="emit('switch-to-3d')">
+        切至离线 3D 魏都城市沙盘
+      </button>
+    </div>
+
+    <!-- 顶部单行固定 HUD（2 列栅格不折行不漂移：左为返回/目标/全屏切站条，右为图层与缩放工具条） -->
+    <div class="ib-map-hud-top" :class="{ 'is-fs': props.mapFullscreen }">
+      <div class="ib-map-hud-left">
+        <div
+          v-if="props.mapFullscreen"
+          class="ib-map-fs-switcher"
+          role="tablist"
+          aria-label="全屏导航与站点切换"
+        >
+          <button
+            type="button"
+            class="ib-map-fs-back-btn"
+            title="退出全屏返回工作台 (Esc)"
+            @click="emit('toggle-fullscreen')"
+          >
+            <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M8.8 3.2 5 7l3.8 3.8" />
+            </svg>
+            <span>返回</span>
+          </button>
+          <span class="ib-map-sep" aria-hidden="true"></span>
+          <button
+            type="button"
+            class="ib-map-fs-nav-btn"
+            title="上一站点"
+            aria-label="上一站点"
+            @click="stepFullscreenStation(-1)"
+          >
+            <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M8.8 3.2 5 7l3.8 3.8" />
+            </svg>
+          </button>
+          <div class="ib-map-fs-strip">
+            <button
+              v-for="item in fullscreenQuickStations"
+              :key="item.station.id"
+              type="button"
+              class="ib-map-fs-st-btn"
+              :class="{ on: item.station.id === focusStation?.id }"
+              role="tab"
+              :aria-selected="item.station.id === focusStation?.id"
+              :title="item.station.name"
+              @click="emit('select-station', item.station.id)"
+            >
+              <span
+                class="ib-dot"
+                :class="(item.fault || item.uploadIssues) ? 'danger' : (item.blocked ? 'warn' : 'ok')"
+              ></span>
+              <span>{{ shortStationName(item.station.name) }}</span>
+            </button>
+          </div>
+          <button
+            type="button"
+            class="ib-map-fs-nav-btn"
+            title="下一站点"
+            aria-label="下一站点"
+            @click="stepFullscreenStation(1)"
+          >
+            <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5.2 3.2 9 7l-3.8 3.8" />
+            </svg>
+          </button>
+        </div>
+
+        <span v-else class="ib-hud-pill" :title="focusStation?.name || '魏都区全网'">
+          <span class="ib-dot" :class="focusDotTone"></span>
+          <span class="ib-hud-pill-tx">{{ focusStation?.name || '魏都区全网' }}</span>
+        </span>
+      </div>
+
+      <div class="ib-map-tools">
+        <button
+          type="button"
+          :class="{ on: props.mapLayers.errors }"
+          title="显示/隐藏报错与封锁影响圈"
+          @click="emit('toggle-layer', 'errors')"
+        >
+          报错
+        </button>
+        <button
+          type="button"
+          :class="{ on: props.mapLayers.plots }"
+          title="显示/隐藏候选地块"
+          @click="emit('toggle-layer', 'plots')"
+        >
+          地块
+        </button>
+        <button
+          type="button"
+          :class="{ on: props.mapLayers.arcs }"
+          title="显示/隐藏建议分流飞线"
+          @click="emit('toggle-layer', 'arcs')"
+        >
+          飞线
+        </button>
+        <button
+          v-if="props.mapFullscreen"
+          type="button"
+          :class="{ on: props.mapLayers.heat }"
+          title="显示/隐藏高负荷热力区"
+          @click="emit('toggle-layer', 'heat')"
+        >
+          热力
+        </button>
+        <span class="ib-map-sep" aria-hidden="true"></span>
+        <button type="button" title="飞镜定位当前站点" @click="focusTargetStation">定位</button>
+        <button type="button" title="重置为全区视图" @click="zoomAll2D">全览</button>
+        <button type="button" aria-label="放大地图" @click="zoomIn2D">+</button>
+        <button type="button" class="ib-map-zoom-tag" title="点击复位全览" @click="zoomAll2D">
+          {{ zoomDisplayPct }}%
+        </button>
+        <button type="button" aria-label="缩小地图" @click="zoomOut2D">-</button>
+        <span class="ib-map-sep" aria-hidden="true"></span>
+        <button
+          type="button"
+          class="ib-btn-map-fs"
+          :title="props.mapFullscreen ? '退出沉浸式地图 (Esc)' : '隐藏侧边栏放大至全屏地图'"
+          @click="emit('toggle-fullscreen')"
+        >
+          <svg v-if="props.mapFullscreen" width="12" height="12" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 5.2H8.8V2M2 8.8h3.2V12M8.8 5.2 12.2 1.8M5.2 8.8 1.8 12.2" />
+          </svg>
+          <svg v-else width="12" height="12" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8.8 2H12v3.2M5.2 12H2V8.8M12 2 8.2 5.8M2 12l3.8-3.8" />
+          </svg>
+          <span>{{ props.mapFullscreen ? '退出' : '全屏' }}</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- 左下角紧凑可隐藏站点浮卡（v13 释放底部中右视域） -->
+    <template v-if="props.focusSnapshot && focusStation">
+      <button
+        v-if="props.mapCalloutHidden"
+        type="button"
+        class="ib-map-callout-pill"
+        title="展开当前站点信息卡"
+        @click="emit('update:mapCalloutHidden', false)"
+      >
+        <span class="ib-dot" :class="focusDotTone"></span>
+        <span>{{ focusStation.name }}</span>
+        <span class="ib-pill-sub">
+          闲 {{ props.focusSnapshot.idle }}{{ props.focusSnapshot.fault ? ` · 障 ${props.focusSnapshot.fault}` : props.focusSnapshot.blocked ? ` · 占 ${props.focusSnapshot.blocked}` : '' }}
+        </span>
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 7.5 6 4.5l3 3" />
+        </svg>
+      </button>
+
+      <div v-else class="ib-map-callout">
+        <div class="ib-callout-hd">
+          <span class="ib-callout-title" :title="focusStation.name">
+            <span class="ib-dot" :class="focusDotTone"></span>
+            <span class="ib-callout-name">{{ focusStation.name }}</span>
+          </span>
+          <button
+            type="button"
+            class="ib-callout-hide-btn"
+            title="收起信息卡释放地图视野"
+            @click="emit('update:mapCalloutHidden', true)"
+          >
+            <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 4.5 6 7.5l3-3" />
+            </svg>
+            <span>隐藏</span>
+          </button>
+        </div>
+
+        <!-- 拆出独立站型与坐标行，避免长标题或状态标签与按钮互相挤压 -->
+        <div class="ib-callout-subrow">
+          <span class="ib-callout-kind ib-num">
+            {{ focusStation.kindLabel }} {{ focusStation.installedKw ? `${focusStation.installedKw}kW` : `${focusStation.totalGuns}枪` }}
+          </span>
+          <span class="ib-callout-coord ib-num">
+            {{ focusStation.lng.toFixed(3) }}, {{ focusStation.lat.toFixed(3) }}
+          </span>
+        </div>
+
+        <div class="ib-callout-metrics">
+          <span class="ib-tag ok">闲 {{ props.focusSnapshot.idle }}</span>
+          <span class="ib-tag">充 {{ props.focusSnapshot.charging }}</span>
+          <span v-if="props.focusSnapshot.fault" class="ib-tag danger">故障 {{ props.focusSnapshot.fault }}</span>
+          <span v-if="props.focusSnapshot.blocked" class="ib-tag warn">占位 {{ props.focusSnapshot.blocked }}</span>
+        </div>
+
+        <div v-if="focusStationImpact?.badges?.length" class="ib-callout-impact-strip">
+          <span
+            v-for="badge in focusStationImpact.badges"
+            :key="badge"
+            class="ib-impact-chip"
+            :class="{
+              'is-danger': /归零|重度|需求-/.test(badge),
+              'is-warn': /局部|补盲|替代/.test(badge) && !/归零|重度|需求-/.test(badge),
+              'is-muted': /不受影响/.test(badge),
+            }"
+          >
+            {{ badge }}
+          </span>
+        </div>
+
+        <div
+          v-if="props.focusSnapshot.errorBays.length || props.focusSnapshot.cover?.issue"
+          class="ib-callout-errs"
+        >
+          <button
+            v-for="eb in props.focusSnapshot.errorBays.slice(0, 2)"
+            :key="eb.no"
+            type="button"
+            class="ib-err-chip"
+            :class="{ warn: eb.st === 'blocked' && !eb.conflict }"
+            @click="emit('fix-bay', { stationId: focusStation.id, bayNo: eb.no })"
+          >
+            <span class="ib-err-chip-tx">
+              {{ eb.conflict ? `${eb.no} 枪 · 误报冲突` : eb.st === 'fault' ? `${eb.no} 枪故障 · ${eb.err || '待修'}` : `${eb.no} 枪 · 油车占位` }}
+            </span>
+            <span class="ib-err-chip-go">处理 →</span>
+          </button>
+        </div>
+        <div v-else class="ib-callout-ok">
+          <span class="ib-dot ok"></span>
+          <span>当前站点无未处理故障或误传</span>
+        </div>
+
+        <div class="ib-callout-acts">
+          <button
+            v-if="props.isOverview"
+            type="button"
+            class="ib-pill xs primary"
+            @click="emit('enter-station', { stationId: focusStation.id, mode: 'bays' })"
+          >
+            查看站点
+          </button>
+          <button
+            v-else
+            type="button"
+            class="ib-pill xs primary"
+            @click="emit('switch-to-bays')"
+          >
+            车位实况
+          </button>
+          <button
+            type="button"
+            class="ib-pill xs card-bg"
+            @click="emit('switch-to-3d')"
+          >
+            3D 近景
+          </button>
+          <button
+            type="button"
+            class="ib-pill xs ghost ib-callout-center-btn"
+            @click="focusTargetStation"
+          >
+            居中
+          </button>
+        </div>
+      </div>
+    </template>
+  </div>
+
+  <!-- 模式 2：真实 MapLibre 3D 魏都城市实景沙盘（37,071 栋建筑 + 立体充电站建模） -->
+  <div v-else class="ib-stage3d-wrap">
+    <div class="ib-stage3d-real">
+      <Weidu3DCityCanvas
+        ref="city3dRef"
+        :active="props.mode === '3d'"
+        :embedded="true"
+        active-tab="inbox"
+        :day-type="props.dayType"
+        :active-hour="props.activeHour"
+        :stations="props.stations"
+        :selected-station-id="focusStation?.id || ''"
+        :initial-camera="initial3DCamera"
+        :dark-mode="props.darkTheme"
+        :open-fault-reports="props.openFaultReports"
+        :bay-overrides-by-station="props.bayOverridesFor3D"
+        @camera-change="handle3DCameraChange"
+        @select-station="handle3DSelectStation"
+        @select-bay="handle3DSelectBay"
+      />
+
+      <div class="ib-map-hud-top">
+        <span class="ib-hud-pill">
+          <span class="ib-dot accent"></span>
+          <template v-if="props.scene3dScope === 'city'">
+            魏都站网 3D · 点击实景站点进入
+          </template>
+          <template v-else>
+            {{ focusStation?.name || '充电站' }}{{ selectedBayObj ? ` · ${selectedBayObj.no} 枪（${INBOX_BAY_LABEL[selectedBayObj.st]?.label || selectedBayObj.st}）` : '' }}
+          </template>
+        </span>
+
+        <div class="ib-map-tools">
+          <button type="button" @click="set3DPresetIso">45° 实景</button>
+          <button type="button" @click="set3DPresetTop">鸟瞰</button>
+          <button type="button" @click="focus3DErrorTarget">特写报错点</button>
+        </div>
+      </div>
+
+      <!-- 3D 聚焦枪位存在异常时，底部弹出快捷处置条 -->
+      <div
+        v-if="props.scene3dScope === 'station' && focusStation && selectedBayObj && focusHasErrorBay"
+        class="ib-map-callout is-wide-3d"
+      >
+        <div class="ib-callout-hd">
+          <span
+            class="ib-callout-title is-danger"
+            :title="`${selectedBayObj.no} 枪异常：${selectedBayObj.conflict ? '上报与实时心跳冲突' : (selectedBayObj.err || selectedBayObj.note || '需处置')}`"
+          >
+            <span class="ib-callout-name">
+              {{ selectedBayObj.no }} 枪异常：{{ selectedBayObj.conflict ? '上报与实时心跳冲突' : (selectedBayObj.err || selectedBayObj.note || '需处置') }}
+            </span>
+          </span>
+          <span class="ib-callout-right-acts">
+            <button
+              type="button"
+              class="ib-pill xs primary"
+              @click="emit('fix-bay', { stationId: focusStation.id, bayNo: selectedBayObj.no })"
+            >
+              展开方案处理
+            </button>
+            <button
+              type="button"
+              class="ib-pill xs soft-ok"
+              @click="emit('set-bay-idle', { stationId: focusStation.id, bayNo: selectedBayObj.no })"
+            >
+              恢复空闲
+            </button>
+          </span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 3D 真实相机滑块联动条 -->
+    <div class="ib-ctrl3d-bar">
+      <div>
+        <label>
+          <span>俯仰 Pitch</span>
+          <span class="ib-num">{{ cam3d.pitch }}°</span>
+        </label>
+        <input
+          type="range"
+          min="20"
+          max="75"
+          :value="cam3d.pitch"
+          @input="handle3DSliderInput('pitch', $event.target.value)"
+        >
+      </div>
+      <div>
+        <label>
+          <span>方位 Yaw</span>
+          <span class="ib-num">{{ cam3d.bearing }}°</span>
+        </label>
+        <input
+          type="range"
+          min="-180"
+          max="180"
+          :value="cam3d.bearing"
+          @input="handle3DSliderInput('bearing', $event.target.value)"
+        >
+      </div>
+      <div>
+        <label>
+          <span>缩放 Zoom</span>
+          <span class="ib-num">{{ cam3d.zoom.toFixed(1) }}</span>
+        </label>
+        <input
+          type="range"
+          min="12"
+          max="20"
+          step="0.2"
+          :value="cam3d.zoom"
+          @input="handle3DSliderInput('zoom', $event.target.value)"
+        >
+      </div>
+      <div>
+        <button type="button" class="ib-pill xs" @click="set3DPresetIso">复位</button>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.ib-spatial-stage,
+.ib-stage3d-real {
+  position: relative;
+  height: 100%;
+  min-height: 360px;
+  border-radius: var(--ib-radius-inner);
+  overflow: hidden;
+  background: var(--ib-map-bg);
+  border: 1px solid var(--ib-border-hairline);
+}
+
+.ib-stage3d-wrap {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ib-stage3d-real {
+  flex: 1;
+  min-height: 0;
+}
+
+.ib-amap-canvas {
+  width: 100%;
+  height: 100%;
+}
+
+.ib-map-fallback {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 20px;
+  background: var(--ib-surface-panel);
+  color: var(--ib-text-secondary);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+.ib-map-hud-top {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  top: 10px;
+  z-index: 20;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.ib-map-hud-top > * {
+  pointer-events: auto;
+}
+
+.ib-map-hud-left {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+.ib-hud-pill {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: var(--ib-radius-control);
+  background: color-mix(in srgb, var(--ib-surface-card) 94%, transparent);
+  border: 1px solid var(--ib-border-strong);
+  box-shadow: var(--ib-shadow-float);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 640;
+  color: var(--ib-text-primary);
+  max-width: 100%;
+  min-width: 0;
+}
+
+.ib-hud-pill-tx {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 全屏态左上固定导航与站点快捷切换浮条（绝不换行漂移） */
+.ib-map-fs-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border-radius: var(--ib-radius-pill);
+  background: color-mix(in srgb, var(--ib-surface-card) 94%, transparent);
+  border: 1px solid var(--ib-border-strong);
+  box-shadow: var(--ib-shadow-popover);
+  backdrop-filter: blur(18px) saturate(155%);
+  -webkit-backdrop-filter: blur(18px) saturate(155%);
+  max-width: 100%;
+  min-width: 0;
+}
+
+.ib-map-fs-back-btn {
+  height: 26px;
+  padding: 0 9px 0 6px;
+  flex: none;
+  border: 0;
+  background: var(--ib-ink-pill);
+  color: var(--ib-ink-pill-text);
+  border-radius: var(--ib-radius-pill);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 12px;
+  font-weight: 660;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ib-map-fs-back-btn:hover {
+  background: var(--ib-ink-pill-hover);
+}
+
+.ib-map-fs-strip {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.ib-map-fs-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.ib-map-fs-nav-btn {
+  width: 26px;
+  height: 26px;
+  flex: none;
+  border: 0;
+  background: transparent;
+  border-radius: var(--ib-radius-pill);
+  display: grid;
+  place-items: center;
+  color: var(--ib-text-secondary);
+  cursor: pointer;
+}
+
+.ib-map-fs-nav-btn:hover {
+  background: var(--ib-surface-subtle);
+  color: var(--ib-text-primary);
+}
+
+.ib-map-fs-st-btn {
+  height: 26px;
+  padding: 0 10px;
+  flex: none;
+  border: 0;
+  background: transparent;
+  border-radius: var(--ib-radius-pill);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 620;
+  color: var(--ib-text-secondary);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ib-map-fs-st-btn:hover {
+  background: var(--ib-surface-subtle);
+  color: var(--ib-text-primary);
+}
+
+.ib-map-fs-st-btn.on {
+  background: var(--ib-ink-pill);
+  color: var(--ib-ink-pill-text);
+  box-shadow: 0 3px 10px -2px rgba(17, 24, 39, 0.28);
+}
+
+.ib-map-tools {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--ib-radius-control);
+  background: color-mix(in srgb, var(--ib-surface-card) 92%, transparent);
+  border: 1px solid var(--ib-border-strong);
+  box-shadow: var(--ib-shadow-float);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.ib-map-tools button {
+  height: 24px;
+  min-width: 24px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  font-size: 12px;
+  font-weight: 620;
+  color: var(--ib-text-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ib-map-tools button:hover {
+  background: var(--ib-surface-subtle);
+}
+
+.ib-map-tools button.on {
+  background: var(--ib-accent-soft);
+  color: var(--ib-accent);
+}
+
+.ib-map-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--ib-border-hairline);
+  margin: 0 2px;
+}
+
+.ib-map-tools button.ib-map-zoom-tag {
+  font-family: var(--ib-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  color: var(--ib-text-muted);
+  padding: 0 2px;
+  width: 42px;
+  min-width: 42px;
+  text-align: center;
+}
+
+.ib-callout-impact-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ib-impact-chip {
+  font-size: 12px;
+  font-weight: 640;
+  padding: 2px 7px;
+  border-radius: var(--ib-radius-pill);
+  background: var(--ib-surface-subtle);
+  color: var(--ib-text-secondary);
+  border: 1px solid var(--ib-border-hairline);
+}
+
+.ib-impact-chip.is-danger {
+  background: var(--ib-status-danger-fill);
+  color: var(--ib-on-danger);
+  border-color: var(--ib-status-danger-border);
+}
+
+.ib-impact-chip.is-warn {
+  background: var(--ib-status-warn-fill);
+  color: var(--ib-on-warn);
+  border-color: var(--ib-status-warn-border);
+}
+
+.ib-impact-chip.is-muted {
+  background: var(--ib-surface-subtle);
+  color: var(--ib-text-muted);
+}
+
+.ib-map-tools button.ib-btn-map-fs {
+  background: var(--ib-ink-pill);
+  color: var(--ib-ink-pill-text);
+  padding: 0 9px;
+  border-radius: 7px;
+  box-shadow: 0 2px 8px -2px rgba(17, 24, 39, 0.26);
+}
+
+.ib-map-tools button.ib-btn-map-fs:hover {
+  background: var(--ib-ink-pill-hover);
+}
+
+/* 左下角紧凑可隐藏站点浮卡：实色不透明底 + 1px 描边，防止底图路名与 POI 穿透 */
+.ib-map-callout {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  z-index: 16;
+  width: 316px;
+  max-width: calc(100% - 20px);
+  background: var(--ib-modal-surface, #fbfcfe);
+  border: 1px solid var(--ib-border-strong);
+  border-radius: var(--ib-radius-card);
+  box-shadow: var(--ib-shadow-popover);
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ib-map-callout.is-wide-3d {
+  width: auto;
+  right: 10px;
+  padding: 8px 12px;
+}
+
+.ib-callout-hd {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ib-callout-title {
+  flex: 1;
+  font-weight: 740;
+  font-size: 12.5px;
+  color: var(--ib-text-primary);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.ib-callout-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ib-callout-subrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ib-callout-title.is-danger {
+  color: var(--ib-status-danger);
+}
+
+.ib-callout-kind {
+  font-size: 12px;
+  color: var(--ib-text-muted);
+  font-weight: 600;
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--ib-radius-pill);
+  background: var(--ib-surface-subtle);
+  border: 1px solid var(--ib-border-hairline);
+}
+
+.ib-callout-hide-btn {
+  margin-left: auto;
+  height: 22px;
+  padding: 0 7px;
+  border: 0;
+  background: transparent;
+  border-radius: var(--ib-radius-pill);
+  font-size: 12px;
+  font-weight: 620;
+  color: var(--ib-text-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  cursor: pointer;
+}
+
+.ib-callout-hide-btn:hover {
+  background: var(--ib-surface-subtle);
+  color: var(--ib-text-primary);
+}
+
+.ib-callout-metrics {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.ib-callout-metrics .ib-tag {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 12px;
+}
+
+.ib-callout-coord {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--ib-text-muted);
+  white-space: nowrap;
+}
+
+.ib-callout-errs {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ib-err-chip {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: var(--ib-radius-control);
+  font-size: 12px;
+  font-weight: 620;
+  background: var(--ib-status-danger-soft);
+  color: var(--ib-status-danger);
+  border: 1px solid var(--ib-status-danger-border);
+  text-align: left;
+  width: 100%;
+  cursor: pointer;
+}
+
+.ib-err-chip-tx {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+.ib-err-chip-go {
+  flex: none;
+  opacity: 0.82;
+  font-size: 12px;
+}
+
+.ib-err-chip.warn {
+  background: var(--ib-status-warn-soft);
+  color: var(--ib-status-warn);
+  border-color: var(--ib-status-warn-border);
+}
+
+.ib-callout-ok {
+  font-size: 12px;
+  color: var(--ib-status-ok);
+  font-weight: 620;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ib-callout-acts {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding-top: 2px;
+}
+
+.ib-callout-center-btn {
+  margin-left: auto;
+}
+
+.ib-callout-right-acts {
+  margin-left: auto;
+  display: inline-flex;
+  gap: 6px;
+}
+
+/* 隐藏后的极简唤醒胶囊：实色底避免与底图文字重叠 */
+.ib-map-callout-pill {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  z-index: 16;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--ib-radius-pill);
+  background: var(--ib-modal-surface, #fbfcfe);
+  border: 1px solid var(--ib-border-strong);
+  box-shadow: var(--ib-shadow-float);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 660;
+  color: var(--ib-text-primary);
+  cursor: pointer;
+}
+
+.ib-map-callout-pill:hover {
+  background: var(--ib-surface-card);
+  box-shadow: var(--ib-shadow-popover);
+}
+
+.ib-pill-sub {
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--ib-text-muted);
+}
+
+.ib-ctrl3d-bar {
+  flex: none;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) auto;
+  gap: 10px;
+  align-items: center;
+  padding: 7px 12px;
+  border-radius: var(--ib-radius-inner);
+  background: var(--ib-surface-subtle);
+  border: 1px solid var(--ib-border-hairline);
+}
+
+.ib-ctrl3d-bar label {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--ib-text-secondary);
+  margin-bottom: 3px;
+}
+
+.ib-ctrl3d-bar input[type="range"] {
+  width: 100%;
+  accent-color: var(--ib-accent);
+  margin: 0;
+}
+
+/* 高德自定义 HTML 标记样式（非 scoped，因 AMap 将标记挂在内部 DOM） */
+:global(.ib-amap-pin) {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  user-select: none;
+}
+
+:global(.ib-amap-badge) {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 720;
+  color: #1d4a3c;
+  background: #d8efe3;
+  border: 1px solid rgba(20, 32, 56, 0.14);
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.18);
+}
+
+:global(.ib-amap-badge.is-danger) {
+  background: #f5e6e8;
+  color: #763e47;
+}
+
+:global(.ib-amap-badge.is-warn) {
+  background: #f6ecda;
+  color: #6b4e27;
+}
+
+:global(.ib-amap-name) {
+  padding: 2px 7px;
+  border-radius: 7px;
+  background: #fdfeff;
+  border: 1px solid rgba(15, 23, 42, 0.16);
+  color: #141a26;
+  font-size: 12px;
+  font-weight: 700;
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.14);
+}
+
+:global(.ib-amap-pulse) {
+  position: absolute;
+  left: 50%;
+  bottom: -14px;
+  width: 18px;
+  height: 18px;
+  margin-left: -9px;
+  border-radius: 999px;
+  border: 2px solid #181d27;
+  pointer-events: none;
+  animation: ibMapPulse 1.8s ease-out infinite;
+}
+
+:global(.ib-amap-pulse.is-danger) {
+  border-color: #d799a3;
+}
+
+:global(.ib-amap-pulse.is-warn) {
+  border-color: #dab982;
+}
+
+@keyframes ibMapPulse {
+  0% { transform: scale(0.75); opacity: 0.9; }
+  100% { transform: scale(2.1); opacity: 0; }
+}
+
+:global(.ib-amap-plot) {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 7px;
+  background: #ffffff;
+  border: 1.5px solid #387562;
+  color: #1d4a3c;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.14);
+}
+
+:global(.ib-amap-plot.is-err) {
+  border-color: #d799a3;
+  color: #763e47;
+  background: #f5e6e8;
+}
+
+:global(.ib-plot-sq) {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  background: currentColor;
+}
+
+:global(.ib-amap-arc-tip) {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #181d27;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: #f8fafc;
+  font-size: 12px;
+  font-weight: 660;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.28);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :global(.ib-amap-pulse) {
+    animation: none !important;
+  }
+}
+</style>

@@ -1,6 +1,8 @@
 import { fileURLToPath } from 'node:url'
 // 导入官方 Vue 插件，用于把 .vue 单文件组件编译成浏览器可执行的 JS/CSS
 import vue from '@vitejs/plugin-vue'
+// 导入 Tailwind CSS v4 Vite 插件，供站点回传工作台等模块使用原子化工具类
+import tailwindcss from '@tailwindcss/vite'
 // 导入 Vite 配置辅助函数
 import { defineConfig } from 'vite'
 
@@ -16,7 +18,7 @@ const FASTAPI_PROXY_ROUTES = {
 
 export default defineConfig({
   root: configDir,
-  plugins: [vue()],
+  plugins: [vue(), tailwindcss()],
   server: { proxy: FASTAPI_PROXY_ROUTES },
   preview: { proxy: FASTAPI_PROXY_ROUTES },
 })

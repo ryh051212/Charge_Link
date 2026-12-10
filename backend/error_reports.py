@@ -47,6 +47,9 @@ CREATE TABLE IF NOT EXISTS mobile_error_reports (
     fault_codes_json TEXT NOT NULL DEFAULT '[]',
     fault_labels_json TEXT NOT NULL DEFAULT '[]',
     photo_urls_json TEXT NOT NULL DEFAULT '[]',
+    after_photo_urls_json TEXT NOT NULL DEFAULT '[]',
+    repair_actions_json TEXT NOT NULL DEFAULT '[]',
+    operator_id VARCHAR(60) NOT NULL DEFAULT '',
     device_id VARCHAR(80) NOT NULL DEFAULT '',
     device_info_json TEXT NOT NULL DEFAULT '{}',
     scenario VARCHAR(40) NOT NULL DEFAULT '',
@@ -62,6 +65,9 @@ ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS alt_bay VARCHAR(30) NO
 ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS fault_codes_json TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS fault_labels_json TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS photo_urls_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS after_photo_urls_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS repair_actions_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS operator_id VARCHAR(60) NOT NULL DEFAULT '';
 ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS device_id VARCHAR(80) NOT NULL DEFAULT '';
 ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS device_info_json TEXT NOT NULL DEFAULT '{}';
 ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS scenario VARCHAR(40) NOT NULL DEFAULT '';
@@ -101,6 +107,9 @@ _REPORT_COLUMNS = (
     "fault_codes_json",
     "fault_labels_json",
     "photo_urls_json",
+    "after_photo_urls_json",
+    "repair_actions_json",
+    "operator_id",
     "device_id",
     "device_info_json",
     "scenario",
@@ -110,7 +119,17 @@ _REPORT_COLUMNS = (
     "updated_at",
 )
 
-_UPDATABLE_COLUMNS = frozenset({"status", "dispatch_stage", "is_read", "handle_note", "photo_urls_json", "ticket_code"})
+_UPDATABLE_COLUMNS = frozenset({
+    "status",
+    "dispatch_stage",
+    "is_read",
+    "handle_note",
+    "photo_urls_json",
+    "after_photo_urls_json",
+    "repair_actions_json",
+    "operator_id",
+    "ticket_code",
+})
 
 
 def _safe_json_loads(raw: Any, fallback: Any) -> Any:
@@ -156,6 +175,9 @@ def _row_to_report_dict(row: tuple) -> dict[str, Any]:
         fault_codes_json,
         fault_labels_json,
         photo_urls_json,
+        after_photo_urls_json,
+        repair_actions_json,
+        operator_id,
         device_id,
         device_info_json,
         scenario,
@@ -182,6 +204,9 @@ def _row_to_report_dict(row: tuple) -> dict[str, Any]:
         "fault_codes": _safe_json_loads(fault_codes_json, []),
         "fault_labels": _safe_json_loads(fault_labels_json, []),
         "photo_urls": _safe_json_loads(photo_urls_json, []),
+        "after_photo_urls": _safe_json_loads(after_photo_urls_json, []),
+        "repair_actions": _safe_json_loads(repair_actions_json, []),
+        "operator_id": operator_id or "",
         "device_id": device_id or "",
         "device_info": _safe_json_loads(device_info_json, {}),
         "scenario": scenario or "",
@@ -271,6 +296,9 @@ def create_error_report(
     fault_codes: list[str] | None = None,
     fault_labels: list[str] | None = None,
     photo_urls: list[str] | None = None,
+    after_photo_urls: list[str] | None = None,
+    repair_actions: list[str] | None = None,
+    operator_id: str = "",
     device_id: str = "",
     device_info: dict[str, Any] | None = None,
     scenario: str = "",
@@ -295,6 +323,7 @@ def create_error_report(
             status, is_read, handle_note,
             ticket_code, client_msg_id, bay_id, alt_bay,
             fault_codes_json, fault_labels_json, photo_urls_json,
+            after_photo_urls_json, repair_actions_json, operator_id,
             device_id, device_info_json, scenario, reward_kwh, dispatch_stage,
             created_at, updated_at
         )
@@ -303,6 +332,7 @@ def create_error_report(
             %s, %s, %s, %s, %s,
             %s, %s, %s,
             %s, %s, %s, %s,
+            %s, %s, %s,
             %s, %s, %s,
             %s, %s, %s, %s, %s,
             {ts_expr}, {ts_expr}
@@ -330,6 +360,9 @@ def create_error_report(
         json.dumps(list(fault_codes or []), ensure_ascii=False),
         json.dumps(list(fault_labels or []), ensure_ascii=False),
         json.dumps(list(photo_urls or []), ensure_ascii=False),
+        json.dumps(list(after_photo_urls or []), ensure_ascii=False),
+        json.dumps(list(repair_actions or []), ensure_ascii=False),
+        operator_id.strip()[:60],
         device_id.strip(),
         json.dumps(dict(device_info or {}), ensure_ascii=False),
         scenario.strip(),
@@ -496,6 +529,81 @@ def mark_all_error_reports_read(conn) -> int:
         return int(cur.rowcount or 0)
 
 
+def _normalize_bay_key(raw: str) -> str:
+    clean = str(raw or "").strip().upper().replace(" ", "")
+    if not clean:
+        return ""
+    for prefix, norm in (("DC-", "DC-"), ("DC_", "DC-"), ("DC", "DC-"), ("D-", "DC-"), ("D", "DC-"), ("AC-", "AC-"), ("AC_", "AC-"), ("AC", "AC-"), ("A-", "AC-"), ("A", "AC-")):
+        if clean.startswith(prefix):
+            rest = clean[len(prefix):]
+            if rest.isdigit():
+                return f"{norm}{int(rest):02d}"
+    return clean
+
+
+def resolve_sibling_bay_reports(conn, resolved_report: dict[str, Any]) -> list[dict[str, Any]]:
+    """当某站某枪位工单标记为 RESOLVED 时，联动闭环同站同枪位的历史未解决重复工单，避免地图与枪位残留幽灵封锁。"""
+    ensure_error_reports_table(conn)
+    target_bay = _normalize_bay_key(resolved_report.get("bay_id") or "")
+    target_station_id = str(resolved_report.get("station_id") or "").strip()
+    target_station_name = str(resolved_report.get("station_name") or "").strip()
+    source_id = int(resolved_report.get("id") or 0)
+    source_code = str(resolved_report.get("ticket_code") or f"#{source_id}")
+    if not target_bay or (not target_station_id and not target_station_name):
+        return []
+
+    cols_sql = ", ".join(_REPORT_COLUMNS)
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT {cols_sql}
+            FROM mobile_error_reports
+            WHERE id <> %s
+              AND (status <> 'resolved' OR dispatch_stage <> 'RESOLVED');
+            """,
+            (source_id,),
+        )
+        candidates = [_row_to_report_dict(r) for r in cur.fetchall()]
+
+    sibling_ids: list[int] = []
+    for item in candidates:
+        if _normalize_bay_key(item.get("bay_id") or "") != target_bay:
+            continue
+        st_id = str(item.get("station_id") or "").strip()
+        st_name = str(item.get("station_name") or "").strip()
+        same_station = (
+            (target_station_id and st_id and target_station_id == st_id)
+            or (target_station_name and st_name and target_station_name == st_name)
+        )
+        if same_station:
+            sibling_ids.append(int(item["id"]))
+
+    if not sibling_ids:
+        return []
+
+    note = f"同枪位联动解封（随工单 {source_code} 修复闭环）"
+    updated_siblings: list[dict[str, Any]] = []
+    with conn.cursor() as cur:
+        for sid in sibling_ids:
+            cur.execute(
+                f"""
+                UPDATE mobile_error_reports
+                SET status = 'resolved',
+                    dispatch_stage = 'RESOLVED',
+                    is_read = TRUE,
+                    handle_note = CASE WHEN handle_note = '' THEN %s ELSE handle_note END,
+                    updated_at = NOW()
+                WHERE id = %s
+                RETURNING {cols_sql};
+                """,
+                (note, sid),
+            )
+            row = cur.fetchone()
+            if row:
+                updated_siblings.append(_row_to_report_dict(row))
+    return updated_siblings
+
+
 def delete_error_report(conn, report_id: int) -> bool:
     """删除单条报错单。"""
     ensure_error_reports_table(conn)
@@ -556,6 +664,9 @@ def import_legacy_bridge_reports(conn, reports_file: Path) -> dict[str, Any]:
             fault_codes=fault_codes,
             fault_labels=fault_labels,
             photo_urls=list(raw.get("photo_urls") or []),
+            after_photo_urls=list(raw.get("after_photo_urls") or []),
+            repair_actions=list(raw.get("repair_actions") or []),
+            operator_id=str(raw.get("operator_id") or ""),
             device_id=str(dev.get("device_id") or ""),
             device_info=dev,
             scenario=str(raw.get("scenario") or ""),

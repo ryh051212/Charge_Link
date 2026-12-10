@@ -1357,6 +1357,7 @@ export function buildComparisonPlans({
   demandByGridId = {},
   greedyResult = null,
   exactResult = null,
+  stagedCandidateIds = [],
   maxStations = 5,
   travelLimitMinutes = FIXED_SITE_TRAVEL_LIMIT_MIN,
 }) {
@@ -1381,6 +1382,41 @@ export function buildComparisonPlans({
       travelLimitMinutes,
     }),
   })
+
+  // 1b. 用户主动暂存到「当前方案」的自选站点集合（支持单站/多站自由增删，不自动落库，需主动点击保存）
+  const normalizedStagedIds = []
+  const seenStaged = new Set()
+  for (const rawId of Array.isArray(stagedCandidateIds) ? stagedCandidateIds : []) {
+    if (!rawId || seenStaged.has(rawId) || !candidateById.has(rawId)) continue
+    seenStaged.add(rawId)
+    normalizedStagedIds.push(rawId)
+  }
+  if (normalizedStagedIds.length > 0) {
+    const stagedCodes = normalizedStagedIds.map(id => candidateById.get(id)?.code || id)
+    const stagedJoined = stagedCodes.join(' + ')
+    const stagedHasExcluded = normalizedStagedIds.some(id => {
+      const c = candidateById.get(id)
+      return c ? !evaluateCandidateVerification(c, checklistByCandidateId[id]).eligible : false
+    })
+    plans.push({
+      key: 'staged_current',
+      label: `当前方案（${stagedJoined}）`,
+      shortLabel: `当前方案 ${stagedJoined}`,
+      selectedIds: normalizedStagedIds,
+      isStagedCustom: true,
+      isGreedyMatch: false,
+      hasExcluded: stagedHasExcluded,
+      siteStatusLabel: summarizePlanSiteStatus(normalizedStagedIds, candidateById, checklistByCandidateId),
+      evaluation: evaluateSitePlan({
+        zoneGridIds,
+        gridBaselines,
+        candidateTravelMinutes,
+        demandByGridId,
+        selectedCandidateIds: normalizedStagedIds,
+        travelLimitMinutes,
+      }),
+    })
+  }
 
   // 2. 每个候选都可从列表或详情进入单站对比，自选位置优先列出。
   const singleCandidates = [

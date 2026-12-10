@@ -6,6 +6,15 @@ import {
 import { DEFAULT_TRAVEL_TIME_MIN } from '../models/serviceNav.js'
 import StationGunTwinPanel from './StationGunTwinPanel.vue'
 import stationEntranceGuideImg from '../../../assets/station-entrance-guide.jpg'
+import {
+  findRecommendedRerouteTarget,
+  matchStationToRecord,
+} from '../composables/useMobileCollabState.js'
+import {
+  cancelCollabDispatch,
+  patchErrorReport,
+  pushCollabDispatch,
+} from '../../auth/api/errorReportsApi.js'
 
 // Atlas × Felt 右侧按需滑出「单站详情抽屉」：
 // 1. 仅在选中充电站时出现，集中呈现单站核心维度（排队 Hero、2×2 基础参数、交直流枪位、泰森服务区与入口导视），彻底零重复；
@@ -52,9 +61,34 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  lockedBays: {
+    type: Array,
+    default: () => [],
+  },
+  stationSurvey: {
+    type: Object,
+    default: null,
+  },
+  activeDispatch: {
+    type: Object,
+    default: null,
+  },
+  operationalImpact: {
+    type: Object,
+    default: null,
+  },
 })
 
-const emit = defineEmits(['close', 'change-hour', 'open-full-24h'])
+const emit = defineEmits(['close', 'change-hour', 'open-full-24h', 'dispatch-updated', 'fault-resolved'])
+
+const stationOpsImpact = computed(() => (
+  props.operationalImpact?.stationImpactsById?.[props.station?.id] || null
+))
+// 单站封锁联动详情默认收起，点击才展开完整联动明细
+const opsDetailOpen = ref(false)
+watch(() => props.station?.id, () => {
+  opsDetailOpen.value = false
+})
 
 // 抽屉左边缘调宽
 const customWidth = ref(null)
@@ -96,8 +130,123 @@ function resetWidth() {
   customWidth.value = null
 }
 
-// 入口位置导视占位弹窗状态
+// 入口位置导视弹窗与单站快捷改道状态
 const entryPreviewOpen = ref(false)
+const quickDispatchOpen = ref(false)
+const quickDispatchBusy = ref(false)
+const quickUnlockBusy = ref(false)
+const quickDispatchFeedback = ref('')
+const quickTargetName = ref('')
+const quickVoucherYuan = ref(8)
+const quickSaveMin = ref(16)
+
+const effectiveEntryImageSrc = computed(() => (
+  props.stationSurvey?.photoUrl || stationEntranceGuideImg
+))
+
+const hasRealSurveyPhoto = computed(() => Boolean(props.stationSurvey?.photoUrl))
+
+const isStationInActiveDispatch = computed(() => {
+  const disp = props.activeDispatch
+  if (!disp?.active) return false
+  return matchStationToRecord(props.station, { station_name: disp.from_station })
+})
+
+const rerouteCandidates = computed(() => {
+  const list = (props.stations || [])
+    .filter(st => st && String(st.id) !== String(props.station?.id) && st.publicAccess !== false)
+  const rec = findRecommendedRerouteTarget(props.station, props.stations)
+  const sorted = rec ? [rec.station, ...list.filter(s => String(s.id) !== String(rec.station.id))] : list
+  return sorted.slice(0, 12)
+})
+
+watch(
+  () => props.station?.id,
+  () => {
+    quickDispatchOpen.value = false
+    quickDispatchFeedback.value = ''
+    const rec = findRecommendedRerouteTarget(props.station, props.stations)
+    quickTargetName.value = rec?.station?.name || rerouteCandidates.value[0]?.name || ''
+  },
+  { immediate: true },
+)
+
+async function handleSubmitQuickDispatch() {
+  if (quickDispatchBusy.value) return
+  const target = quickTargetName.value.trim() || rerouteCandidates.value[0]?.name || ''
+  if (!target) {
+    quickDispatchFeedback.value = '未找到可用的临近分流目标站'
+    return
+  }
+  quickDispatchBusy.value = true
+  quickDispatchFeedback.value = ''
+  const firstBay = props.lockedBays?.[0]?.rawBayId || props.lockedBays?.[0]?.bayCode || ''
+  const loadPct = Math.round(snapshot.value.currentLoadPct ?? 92)
+  const waitMin = Math.round(queueInfo.value.estimatedMinutes ?? 20)
+  const reason = firstBay
+    ? `${firstBay} 枪移动端实况封锁且当前负荷 ${loadPct}%，建议改道免排队`
+    : `当前站点负荷 ${loadPct}%（预估排队 ${waitMin} 分），建议分流至周边空闲站`
+  try {
+    const res = await pushCollabDispatch({
+      from_station: props.station.name,
+      to_station: target,
+      bay_id: firstBay,
+      load_pct: Math.max(10, Math.min(100, loadPct)),
+      wait_min: Math.max(0, Math.min(120, waitMin)),
+      save_min: Math.max(1, Math.min(90, Number(quickSaveMin.value) || 15)),
+      voucher_yuan: Math.max(0, Math.min(50, Number(quickVoucherYuan.value) || 0)),
+      reason,
+      operator: 'PC 服务监控台',
+    })
+    if (res?.dispatch) emit('dispatch-updated', res.dispatch)
+    quickDispatchFeedback.value = `已推送改道至车主端 → ${target}`
+    quickDispatchOpen.value = false
+  } catch (err) {
+    quickDispatchFeedback.value = err?.message || '推送改道失败，请检查后端连接'
+  } finally {
+    quickDispatchBusy.value = false
+  }
+}
+
+async function handleCancelActiveDispatch() {
+  if (quickDispatchBusy.value || !props.activeDispatch?.active) return
+  quickDispatchBusy.value = true
+  try {
+    const res = await cancelCollabDispatch(props.activeDispatch.id || null)
+    if (res?.dispatch) emit('dispatch-updated', res.dispatch)
+    quickDispatchFeedback.value = '已撤销本站改道指令'
+  } catch (err) {
+    quickDispatchFeedback.value = err?.message || '撤销改道失败'
+  } finally {
+    quickDispatchBusy.value = false
+  }
+}
+
+async function handleUnlockStationFaults() {
+  if (quickUnlockBusy.value || !props.lockedBays?.length) return
+  quickUnlockBusy.value = true
+  quickDispatchFeedback.value = ''
+  const ids = [...new Set(
+    props.lockedBays.flatMap(b => (Array.isArray(b.reportIds) && b.reportIds.length > 0 ? b.reportIds : [b.reportId])).filter(Boolean),
+  )]
+  try {
+    const resolvedReports = []
+    for (const rid of ids) {
+      const updated = await patchErrorReport(rid, {
+        dispatch_stage: 'RESOLVED',
+        is_read: true,
+        handle_note: 'PC 服务监控台已核验修复并解除枪位封锁',
+      })
+      resolvedReports.push(updated)
+    }
+    emit('fault-resolved', { reports: resolvedReports, stationId: props.station?.id })
+    quickDispatchFeedback.value = `已解除 ${props.lockedBays.map(b => b.bayCode).join(' / ')} 枪封锁并同步回手机端`
+  } catch (err) {
+    quickDispatchFeedback.value = err?.message || '解除枪位封锁失败，请重试'
+  } finally {
+    quickUnlockBusy.value = false
+  }
+}
 // 切换至「道路耗时」模式时自动折叠「泰森服务区」，切回非道路耗时模式自动展开
 const voronoiCollapsed = ref(props.serviceMapMode === 'travel_time')
 
@@ -139,12 +288,69 @@ const snapshot = computed(() => buildServiceLiveStatusSnapshot({
   stations: props.stations,
 }))
 
-const queueInfo = computed(() => snapshot.value.queue || {
-  estimatedMinutes: null,
-  level: 'unknown',
-  label: '数据待补',
-  displayValue: '未知',
-  detail: '缺少枪数或负荷参数',
+const effectiveBadge = computed(() => {
+  const ops = stationOpsImpact.value
+  if (ops?.fullStationSealed) return { label: '全站封锁', tone: 'danger' }
+  if (ops?.serviceLevel === 'outage') return { label: `封锁 ${ops.sealedGuns}/${ops.totalGuns}枪`, tone: 'danger' }
+  if (ops?.serviceAffected) return { label: `降容 ${ops.sealedGuns}/${ops.totalGuns}枪`, tone: 'warn' }
+  return snapshot.value.badge
+})
+
+const effectiveLoadPct = computed(() => {
+  const ops = stationOpsImpact.value
+  if (ops?.fullStationSealed) return 100
+  const base = snapshot.value.currentLoadPct
+  if (typeof base !== 'number' || !Number.isFinite(base)) return null
+  if (ops?.serviceAffected) {
+    return Math.min(99.5, Number((base / Math.max(0.38, ops.serviceCapacityFactor)).toFixed(1)))
+  }
+  return base
+})
+
+const queueInfo = computed(() => {
+  const base = snapshot.value.queue || {
+    estimatedMinutes: null,
+    level: 'unknown',
+    label: '数据待补',
+    displayValue: '未知',
+    detail: '缺少枪数或负荷参数',
+  }
+  const ops = stationOpsImpact.value
+  if (ops?.fullStationSealed) {
+    return {
+      estimatedMinutes: null,
+      level: 'congested',
+      label: '全站封锁停服',
+      displayValue: '暂停服务',
+      detail: `全站 ${ops.totalGuns} 枪已封锁，10 分钟有效服务覆盖归零，请分流至周边可用站`,
+    }
+  }
+  if (ops?.serviceAffected && effectiveLoadPct.value != null) {
+    const availGuns = Math.max(1, ops.totalGuns - ops.sealedGuns)
+    const factor = 1 / Math.max(0.4, ops.serviceCapacityFactor)
+    const estMin = base.estimatedMinutes != null
+      ? Math.max(base.estimatedMinutes, Math.round((base.estimatedMinutes + 3) * factor))
+      : Math.round(4 * factor)
+    const level = effectiveLoadPct.value >= 85 ? 'congested' : (effectiveLoadPct.value >= 72 ? 'busy' : 'mild')
+    return {
+      estimatedMinutes: estMin,
+      level,
+      label: level === 'congested' ? '降容拥堵' : '封枪降容',
+      displayValue: `约 ${estMin} 分钟`,
+      detail: `封锁 ${ops.sealedGuns}/${ops.totalGuns} 枪（余 ${availGuns} 枪在服），有效负荷上浮至 ${effectiveLoadPct.value.toFixed(1)}%`,
+    }
+  }
+  return base
+})
+
+const effectiveAvailabilityRate = computed(() => {
+  const base = props.station.availabilityRate
+  const ops = stationOpsImpact.value
+  if (ops?.fullStationSealed) return 0
+  if (ops?.serviceAffected && typeof base === 'number' && Number.isFinite(base)) {
+    return Number(Math.max(0, base * ops.serviceCapacityFactor).toFixed(3))
+  }
+  return base
 })
 
 const accentColor = computed(() => {
@@ -156,9 +362,41 @@ const accentColor = computed(() => {
 })
 
 const loadBarWidth = computed(() => {
-  const pct = snapshot.value.currentLoadPct
+  const pct = effectiveLoadPct.value
   if (typeof pct !== 'number' || !Number.isFinite(pct)) return '0%'
   return `${Math.max(0, Math.min(100, pct))}%`
+})
+
+const effectiveVoronoiAreaKm2 = computed(() => {
+  const raw = props.voronoiAnalysis?.voronoiAreaKm2
+  if (raw == null || !Number.isFinite(Number(raw))) return null
+  const ops = stationOpsImpact.value
+  if (!ops?.serviceAffected) return raw
+  return Number((Number(raw) * ops.coverageRetention).toFixed(2))
+})
+
+const effectiveServiceAreaKm2 = computed(() => {
+  const raw = props.voronoiAnalysis?.serviceAreaKm2
+  if (raw == null || !Number.isFinite(Number(raw))) return null
+  const ops = stationOpsImpact.value
+  if (!ops?.serviceAffected) return raw
+  return Number((Number(raw) * ops.coverageRetention).toFixed(2))
+})
+
+const effectiveVoronoiSharePct = computed(() => {
+  const raw = props.voronoiAnalysis?.voronoiSharePct
+  if (raw == null || !Number.isFinite(Number(raw))) return null
+  const ops = stationOpsImpact.value
+  if (!ops?.serviceAffected) return raw
+  return Number((Number(raw) * ops.coverageRetention).toFixed(1))
+})
+
+const effectiveCoveragePct = computed(() => {
+  const raw = props.voronoiAnalysis?.serviceCoveragePct
+  if (raw == null || !Number.isFinite(Number(raw))) return null
+  const ops = stationOpsImpact.value
+  if (!ops?.serviceAffected) return raw
+  return Number((Number(raw) * ops.coverageRetention).toFixed(1))
 })
 
 const parkingSummaryText = computed(() => {
@@ -194,13 +432,13 @@ const displayedPlaces = computed(() => (
 ))
 
 const voronoiBarWidth = computed(() => {
-  const pct = props.voronoiAnalysis?.voronoiSharePct
+  const pct = effectiveVoronoiSharePct.value
   if (typeof pct !== 'number' || !Number.isFinite(pct) || pct <= 0) return '0%'
   return `${Math.min(100, Math.max(8, pct * 8)).toFixed(1)}%`
 })
 
 const coverageBarWidth = computed(() => {
-  const pct = props.voronoiAnalysis?.serviceCoveragePct
+  const pct = effectiveCoveragePct.value
   if (typeof pct !== 'number' || !Number.isFinite(pct) || pct <= 0) return '0%'
   return `${Math.min(100, Math.max(8, pct)).toFixed(1)}%`
 })
@@ -239,8 +477,8 @@ const entryPreviewRoadLabel = computed(() => (
       <div class="drawer-identity">
         <div class="drawer-title-row">
           <h2 class="drawer-title" :title="props.station.name">{{ props.station.name }}</h2>
-          <span class="status-badge" :class="`is-${snapshot.badge.tone}`">
-            {{ snapshot.badge.label }}
+          <span class="status-badge" :class="`is-${effectiveBadge.tone}`">
+            {{ effectiveBadge.label }}
           </span>
         </div>
         <p class="drawer-address" :title="props.station.address || ''">
@@ -263,6 +501,42 @@ const entryPreviewRoadLabel = computed(() => (
     </header>
 
     <div class="drawer-scroll">
+      <!-- 单站封锁联动详情（默认折叠隐藏，点击展开具体封锁次数、需求判定与替代站） -->
+      <section
+        v-if="stationOpsImpact && (stationOpsImpact.serviceAffected || stationOpsImpact.demandAffected)"
+        class="ops-station-fold"
+        :class="{ 'is-open': opsDetailOpen }"
+        aria-label="单站封锁联动影响"
+      >
+        <button
+          type="button"
+          class="ops-st-toggle"
+          :aria-expanded="opsDetailOpen"
+          @click="opsDetailOpen = !opsDetailOpen"
+        >
+          <span class="ops-st-left">
+            <span class="ops-st-dot" aria-hidden="true"></span>
+            <span>{{ stationOpsImpact.fullStationSealed ? '全站封锁联动' : `封枪 ${stationOpsImpact.sealedGuns}/${stationOpsImpact.totalGuns} 联动` }}</span>
+          </span>
+          <span class="ops-st-right">
+            <span class="ops-st-pill">
+              覆盖 {{ stationOpsImpact.fullStationSealed ? '归零' : `-${stationOpsImpact.coverageLossPct}%` }}
+            </span>
+            <svg class="ops-st-chevron" :class="{ 'is-open': opsDetailOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+        </button>
+        <div v-if="opsDetailOpen" class="ops-st-body">
+          <p class="ops-st-desc">
+            累计封锁 {{ stationOpsImpact.sealCount }} 次 · {{ stationOpsImpact.demandReason }}
+          </p>
+          <p v-if="stationOpsImpact.reliefStation?.station" class="ops-st-desc">
+            建议溢出接管站：<strong>{{ stationOpsImpact.reliefStation.station.name }}</strong><template v-if="Number.isFinite(stationOpsImpact.reliefStation.distanceM)">（距约 {{ stationOpsImpact.reliefStation.distanceM }}m）</template>
+          </p>
+        </div>
+      </section>
+
       <!-- 排队时长与负荷使用同一时刻的情景估算 -->
       <section class="queue-hero" :class="`is-${queueInfo.level}`" :style="{ '--hero-accent': accentColor }">
         <div class="queue-top-row">
@@ -283,16 +557,16 @@ const entryPreviewRoadLabel = computed(() => (
 
         <div class="queue-main-row">
           <strong class="queue-duration">{{ queueInfo.estimatedMinutes === 0 ? '预计无需排队' : queueInfo.displayValue }}</strong>
-          <span v-if="snapshot.currentLoadPct !== null" class="queue-load-text">
+          <span v-if="effectiveLoadPct !== null" class="queue-load-text">
             <svg class="mini-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
               <path d="M2.2 9.8a5.2 5.2 0 1 1 9.6 0" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
               <path d="M7 9.4 9.6 6.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
             </svg>
-            <span>估算负荷 {{ snapshot.currentLoadPct.toFixed(1) }}%</span>
+            <span>{{ stationOpsImpact?.fullStationSealed ? '已封锁停服' : `估算负荷 ${effectiveLoadPct.toFixed(1)}%` }}</span>
           </span>
         </div>
 
-        <div v-if="snapshot.currentLoadPct !== null" class="load-track" aria-hidden="true">
+        <div v-if="effectiveLoadPct !== null" class="load-track" aria-hidden="true">
           <div class="load-fill" :style="{ width: loadBarWidth }"></div>
           <span class="load-warn-mark" title="85% 警戒阈值"></span>
         </div>
@@ -300,11 +574,104 @@ const entryPreviewRoadLabel = computed(() => (
         <p class="queue-subline">{{ queueInfo.detail }}</p>
       </section>
 
-      <!-- 1.5. 预估排队下方：分段圆环符号展示逐枪充电情况（数字详情 hover 显示） -->
+      <!-- 1.5. 预估排队下方：分段圆环符号展示逐枪充电情况（叠加移动端实况封枪） -->
+      <div v-if="props.lockedBays?.length" class="live-fault-banner">
+        <div class="live-fault-left">
+          <span class="live-fault-dot" aria-hidden="true"></span>
+          <span>
+            移动端实况封锁 <strong>{{ props.lockedBays.map(b => b.bayCode).join(' / ') }}</strong>
+            · 工单 {{ props.lockedBays[0].ticketCode }}
+          </span>
+        </div>
+        <div class="live-fault-actions">
+          <button
+            type="button"
+            class="live-fault-unlock-btn"
+            :disabled="quickUnlockBusy"
+            title="标记修复并解除该站所有实况封锁枪位"
+            @click="handleUnlockStationFaults"
+          >
+            {{ quickUnlockBusy ? '解封中…' : '修复解封' }}
+          </button>
+          <button
+            type="button"
+            class="live-fault-dispatch-btn"
+            @click="quickDispatchOpen = !quickDispatchOpen"
+          >
+            {{ quickDispatchOpen ? '收起' : '推改道' }}
+          </button>
+        </div>
+      </div>
+
+      <!-- 活跃改道回执条（若本站正在执行动态分流） -->
+      <div v-if="isStationInActiveDispatch" class="live-dispatch-banner">
+        <div class="live-dispatch-text">
+          <strong>改道生效中 → {{ props.activeDispatch.to_station }}</strong>
+          <span>
+            ¥{{ props.activeDispatch.voucher_yuan }} 券 ·
+            {{
+              props.activeDispatch.driver_ack?.action === 'accepted'
+                ? '车主已滑块领券改道'
+                : props.activeDispatch.driver_ack?.action === 'dismissed'
+                  ? '车主已忽略'
+                  : '已推手机弹窗，等待响应…'
+            }}
+          </span>
+        </div>
+        <button
+          type="button"
+          class="live-dispatch-cancel"
+          :disabled="quickDispatchBusy"
+          @click="handleCancelActiveDispatch"
+        >
+          撤销
+        </button>
+      </div>
+
+      <!-- 单站内联快捷下发改道卡片 -->
+      <section v-if="quickDispatchOpen" class="quick-dispatch-card" aria-label="向周边车主推送动态改道">
+        <div class="qd-head">
+          <strong>向车主推送动态改道</strong>
+          <span>SSE 毫秒弹窗 + 地图红绿飞线</span>
+        </div>
+        <label class="qd-field">
+          <span>推荐分流目标站</span>
+          <select v-model="quickTargetName">
+            <option v-for="st in rerouteCandidates" :key="st.id" :value="st.name">
+              {{ st.name }}
+            </option>
+          </select>
+        </label>
+        <div class="qd-row">
+          <label class="qd-field">
+            <span>省时 (分)</span>
+            <input v-model.number="quickSaveMin" type="number" min="1" max="60" />
+          </label>
+          <label class="qd-field">
+            <span>削峰券 (元)</span>
+            <input v-model.number="quickVoucherYuan" type="number" min="0" max="50" />
+          </label>
+        </div>
+        <div class="qd-foot">
+          <button type="button" class="qd-btn" @click="quickDispatchOpen = false">取消</button>
+          <button
+            type="button"
+            class="qd-btn is-primary"
+            :disabled="quickDispatchBusy"
+            @click="handleSubmitQuickDispatch"
+          >
+            {{ quickDispatchBusy ? '推送中…' : '立即推送至车主手机' }}
+          </button>
+        </div>
+      </section>
+
+      <div v-if="quickDispatchFeedback" class="qd-toast">{{ quickDispatchFeedback }}</div>
+
       <StationGunTwinPanel
         :station="props.station"
         :day-type="props.dayType"
         :active-hour="props.activeHour"
+        :locked-bays="props.lockedBays"
       />
 
       <!-- 2. 2×2 符号化基础参数 + 停车与入口导视 -->
@@ -355,8 +722,8 @@ const entryPreviewRoadLabel = computed(() => (
               </svg>
             </span>
             <div class="metric-content">
-              <dt title="站点资料中的设备可用率">资料可用率</dt>
-              <dd>{{ formatAvailability(props.station.availabilityRate) }}</dd>
+              <dt title="站点实时可用率（叠加封锁枪位折算）">{{ stationOpsImpact?.serviceAffected ? '实时可用率' : '资料可用率' }}</dt>
+              <dd>{{ formatAvailability(effectiveAvailabilityRate) }}</dd>
             </div>
           </div>
         </dl>
@@ -366,17 +733,30 @@ const entryPreviewRoadLabel = computed(() => (
             <span class="parking-badge" aria-hidden="true">P</span>
             <span>{{ parkingSummaryText }}</span>
           </span>
-          <button
-            type="button"
-            class="entry-preview-btn"
-            @click="entryPreviewOpen = true"
-          >
-            <svg class="btn-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-              <path d="M7 1.6a3.8 3.8 0 0 0-3.8 3.8c0 2.7 3.8 6.8 3.8 6.8s3.8-4.1 3.8-6.8A3.8 3.8 0 0 0 7 1.6Z" stroke="currentColor" stroke-width="1.25" />
-              <circle cx="7" cy="5.4" r="1.25" stroke="currentColor" stroke-width="1.2" />
-            </svg>
-            <span>入口导视</span>
-          </button>
+          <div class="drawer-action-btns">
+            <button
+              type="button"
+              class="entry-preview-btn is-dispatch"
+              :class="{ 'is-active': quickDispatchOpen || isStationInActiveDispatch }"
+              title="向周边车主手机下发改道分流与削峰电券"
+              @click="quickDispatchOpen = !quickDispatchOpen"
+            >
+              <span>推改道</span>
+            </button>
+            <button
+              type="button"
+              class="entry-preview-btn"
+              :class="{ 'has-real-photo': hasRealSurveyPhoto }"
+              @click="entryPreviewOpen = true"
+            >
+              <i v-if="hasRealSurveyPhoto" class="survey-verified-dot" title="已接入勘察端实景水印照"></i>
+              <svg v-else class="btn-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                <path d="M7 1.6a3.8 3.8 0 0 0-3.8 3.8c0 2.7 3.8 6.8 3.8 6.8s3.8-4.1 3.8-6.8A3.8 3.8 0 0 0 7 1.6Z" stroke="currentColor" stroke-width="1.25" />
+                <circle cx="7" cy="5.4" r="1.25" stroke="currentColor" stroke-width="1.2" />
+              </svg>
+              <span>{{ hasRealSurveyPhoto ? '实景导视' : '入口导视' }}</span>
+            </button>
+          </div>
         </div>
       </section>
 
@@ -432,12 +812,17 @@ const entryPreviewRoadLabel = computed(() => (
                 <span title="路网泰森分区中分配给本站的面积">分区面积</span>
               </span>
               <div class="v-val-line">
-                <strong>{{ props.voronoiAnalysis.voronoiAreaKm2 ?? '—' }}</strong>
-                <span v-if="props.voronoiAnalysis.voronoiAreaKm2 != null">km²</span>
+                <strong>{{ effectiveVoronoiAreaKm2 ?? '—' }}</strong>
+                <span v-if="effectiveVoronoiAreaKm2 != null">km²</span>
               </div>
               <div class="v-bar"><span :style="{ width: voronoiBarWidth }"></span></div>
               <span class="v-sub">
-                {{ props.voronoiAnalysis.voronoiSharePct != null ? `占全区 ${props.voronoiAnalysis.voronoiSharePct}%` : '紧邻更近站' }}
+                <template v-if="stationOpsImpact?.serviceAffected && props.voronoiAnalysis.voronoiAreaKm2 != null">
+                  原 {{ props.voronoiAnalysis.voronoiAreaKm2 }} km² · {{ stationOpsImpact.fullStationSealed ? '封锁归零' : `-${stationOpsImpact.coverageLossPct}%` }}
+                </template>
+                <template v-else>
+                  {{ effectiveVoronoiSharePct != null ? `占全区 ${effectiveVoronoiSharePct}%` : '紧邻更近站' }}
+                </template>
               </span>
             </div>
 
@@ -450,12 +835,17 @@ const entryPreviewRoadLabel = computed(() => (
                 <span title="能在车程阈值内抵达本站的面积，可与其他站重叠">可达面积</span>
               </span>
               <div class="v-val-line">
-                <strong>{{ props.voronoiAnalysis.serviceAreaKm2 ?? '—' }}</strong>
-                <span v-if="props.voronoiAnalysis.serviceAreaKm2 != null">km²</span>
+                <strong>{{ effectiveServiceAreaKm2 ?? '—' }}</strong>
+                <span v-if="effectiveServiceAreaKm2 != null">km²</span>
               </div>
               <div class="v-bar"><span :style="{ width: coverageBarWidth }"></span></div>
               <span class="v-sub">
-                {{ props.voronoiAnalysis.serviceCoveragePct != null ? `占全区 ${props.voronoiAnalysis.serviceCoveragePct}%` : '暂无可达面积' }}
+                <template v-if="stationOpsImpact?.serviceAffected && props.voronoiAnalysis.serviceAreaKm2 != null">
+                  原 {{ props.voronoiAnalysis.serviceAreaKm2 }} km² · {{ stationOpsImpact.fullStationSealed ? '封锁归零' : `-${stationOpsImpact.coverageLossPct}%` }}
+                </template>
+                <template v-else>
+                  {{ effectiveCoveragePct != null ? `占全区 ${effectiveCoveragePct}%` : '暂无可达面积' }}
+                </template>
               </span>
             </div>
 
@@ -528,12 +918,26 @@ const entryPreviewRoadLabel = computed(() => (
           <div class="entry-image-stage">
             <img
               class="entry-photo-img"
-              :src="stationEntranceGuideImg"
+              :src="effectiveEntryImageSrc"
               :alt="`${props.station.name} 充电站入口实景导视`"
             />
-            <span class="entry-photo-badge">
-              实景入口导视 · {{ entryPreviewRoadLabel }}
+            <span class="entry-photo-badge" :class="{ 'is-verified': hasRealSurveyPhoto }">
+              <template v-if="hasRealSurveyPhoto">
+                {{ props.stationSurvey.isApproved ? '外业实勘水印图 · 已审核入库' : '外业实勘水印图 · 待审核' }}
+                · {{ props.stationSurvey.survey.survey_id }}
+              </template>
+              <template v-else>
+                示意入口导视 · {{ entryPreviewRoadLabel }}（等待勘察端实拍替换）
+              </template>
             </span>
+          </div>
+
+          <div v-if="props.stationSurvey?.survey" class="entry-survey-meta">
+            <span>
+              实勘核验：直流 <strong>{{ props.stationSurvey.survey.dc_count }}</strong> 枪（S08 原 {{ props.stationSurvey.survey.s08_dc }}）·
+              交流 <strong>{{ props.stationSurvey.survey.ac_count }}</strong> 枪
+            </span>
+            <span>勘察员 {{ props.stationSurvey.survey.surveyor_id }}</span>
           </div>
         </div>
       </div>
@@ -1266,5 +1670,336 @@ const entryPreviewRoadLabel = computed(() => (
   font-size: 11px;
   font-weight: 500;
   pointer-events: none;
+}
+
+.entry-photo-badge.is-verified {
+  background: rgba(5, 150, 105, 0.88);
+}
+
+.entry-survey-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 16px 12px;
+  background: #ecfdf5;
+  border-top: 1px solid #a7f3d0;
+  font-size: 11.5px;
+  color: #065f46;
+}
+
+.live-fault-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: #fef2f2;
+  border: 1px solid rgba(220, 38, 38, 0.25);
+  font-size: 11px;
+  color: #991b1b;
+}
+
+.live-fault-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.live-fault-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #ef4444;
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.22);
+  flex-shrink: 0;
+}
+
+.live-fault-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.live-fault-unlock-btn {
+  flex-shrink: 0;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(5, 150, 105, 0.35);
+  background: #ecfdf5;
+  color: #047857;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.live-fault-unlock-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.live-fault-dispatch-btn {
+  flex-shrink: 0;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: none;
+  background: #dc2626;
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.live-dispatch-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  font-size: 11px;
+  color: #1e40af;
+}
+
+.live-dispatch-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.live-dispatch-text span {
+  font-size: 10.5px;
+  color: #3b82f6;
+}
+
+.live-dispatch-cancel {
+  flex-shrink: 0;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid #fca5a5;
+  background: #ffffff;
+  color: #dc2626;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.quick-dispatch-card {
+  padding: 10px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid #bfdbfe;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.qd-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.qd-head strong {
+  font-size: 11.5px;
+  color: #0f172a;
+}
+
+.qd-head span {
+  font-size: 10px;
+  color: #64748b;
+}
+
+.qd-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.qd-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.qd-field span {
+  font-size: 10px;
+  font-weight: 600;
+  color: #475569;
+}
+
+.qd-field select,
+.qd-field input {
+  height: 28px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  padding: 0 7px;
+  font-size: 11px;
+  color: #0f172a;
+}
+
+.qd-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.qd-btn {
+  height: 27px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.qd-btn.is-primary {
+  border-color: #2563eb;
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.qd-toast {
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: #ecfdf5;
+  border: 1px solid #a7f3d0;
+  color: #047857;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.drawer-action-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.entry-preview-btn.is-dispatch.is-active {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+}
+
+.entry-preview-btn.has-real-photo {
+  border-color: rgba(16, 185, 129, 0.35);
+  color: #047857;
+}
+
+.survey-verified-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #10b981;
+}
+
+.ops-station-fold {
+  margin-bottom: 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(15, 23, 42, 0.025);
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.ops-station-fold.is-open {
+  border-color: rgba(220, 38, 38, 0.24);
+  background: rgba(239, 68, 68, 0.04);
+}
+
+.ops-st-toggle {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 7px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  color: var(--text-primary, #0f172a);
+}
+
+.ops-st-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.ops-st-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #dc2626;
+  flex: none;
+}
+
+.ops-st-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ops-st-pill {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #b91c1c;
+}
+
+.ops-st-chevron {
+  width: 12px;
+  height: 12px;
+  color: var(--text-muted, #64748b);
+  transition: transform 160ms ease;
+}
+
+.ops-st-chevron.is-open {
+  transform: rotate(180deg);
+}
+
+.ops-st-body {
+  padding: 6px 10px 8px;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ops-st-desc {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-secondary, #475569);
+}
+
+:global(:root[data-theme='dark']) .ops-station-fold {
+  border-color: rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+:global(:root[data-theme='dark']) .ops-station-fold.is-open {
+  border-color: rgba(248, 113, 113, 0.30);
+  background: rgba(239, 68, 68, 0.08);
+}
+
+:global(:root[data-theme='dark']) .ops-st-pill {
+  color: #fca5a5;
 }
 </style>

@@ -63,6 +63,7 @@ export function useDemandMapLayers({
   rawStationsWgs84,
   getActiveGridOrigin,
   getSiteShowDemandHex,
+  getOperationalImpact = null,
   getLocating,
   userLocationWgs84,
   fitDistrictBounds,
@@ -178,7 +179,12 @@ export function useDemandMapLayers({
 
     const isDark = Boolean(darkTheme())
     const isDarkBasemap = getIsDarkBasemapActive()
-    const baseFill = getHexDemandFillStyle(demandIndex, { darkTheme: isDark })
+    const demandOps = getOperationalImpact?.()?.demandImpactByGridId?.get(gridId) || null
+    // 受常障站需求受抑影响时，直接按有效释放指数重新计算地图六边形热力色阶
+    const effectiveDemandIndex = (demandIndex !== null && demandOps)
+      ? demandIndex * demandOps.effectiveScaleFactor
+      : demandIndex
+    const baseFill = getHexDemandFillStyle(effectiveDemandIndex, { darkTheme: isDark })
     const isSelected = selectedGrid()?.gridId === gridId
     const isHovered = hoverGridId === gridId
 
@@ -186,9 +192,10 @@ export function useDemandMapLayers({
       return {
         fillColor: baseFill.fillColor,
         fillOpacity: is3DMode.value ? 0.26 : Math.max(baseFill.fillOpacity, 0.46),
-        strokeColor: isDark ? '#10e8a0' : '#4f46e5',
+        strokeColor: demandOps ? '#c026d3' : (isDark ? '#10e8a0' : '#4f46e5'),
         strokeWeight: 2.8,
         strokeOpacity: 0.98,
+        strokeStyle: demandOps ? 'dashed' : 'solid',
         zIndex: 35,
       }
     }
@@ -197,10 +204,23 @@ export function useDemandMapLayers({
       return {
         fillColor: baseFill.fillColor,
         fillOpacity: Math.max(baseFill.fillOpacity, 0.36),
-        strokeColor: isDark ? '#34f5b5' : (isDarkBasemap ? '#a5b4fc' : '#4f46e5'),
+        strokeColor: demandOps ? '#c026d3' : (isDark ? '#34f5b5' : (isDarkBasemap ? '#a5b4fc' : '#4f46e5')),
         strokeWeight: 1.8,
         strokeOpacity: 0.92,
+        strokeStyle: demandOps ? 'dashed' : 'solid',
         zIndex: 30,
+      }
+    }
+
+    if (demandOps) {
+      return {
+        fillColor: baseFill.fillColor,
+        fillOpacity: Math.max(0.24, baseFill.fillOpacity * 0.85),
+        strokeColor: isDark ? '#e879f9' : '#a21caf',
+        strokeWeight: 2.2,
+        strokeOpacity: 0.95,
+        strokeStyle: 'dashed',
+        zIndex: 27,
       }
     }
 
@@ -210,6 +230,7 @@ export function useDemandMapLayers({
       strokeColor: isDark ? 'rgba(255, 255, 255, 0.16)' : (isDarkBasemap ? '#cbd5e1' : '#64748b'),
       strokeWeight: 1,
       strokeOpacity: isDark ? 0.52 : (isDarkBasemap ? 0.45 : 0.28),
+      strokeStyle: 'solid',
       zIndex: 20,
     }
   }
@@ -226,6 +247,14 @@ export function useDemandMapLayers({
     for (const [gridId, polygon] of hexPolygonsById.entries()) {
       polygon.setOptions(computeHexPolygonOptions(gridId))
     }
+  }
+
+  if (typeof getOperationalImpact === 'function') {
+    watch(
+      () => getOperationalImpact(),
+      () => syncHexDemandColors(),
+      { deep: false },
+    )
   }
 
   function syncBoundaryStrokeColor(strokeColor) {
@@ -266,7 +295,7 @@ export function useDemandMapLayers({
 
   function handleHexPolygonClick(gridId) {
     if (activeMeasureTool()) return
-    if (isMonitoringTab.value || isSitesTab.value) return
+    if (!isDemandTab.value) return
     const summary = hexSummariesById.get(gridId)
     if (!summary) return
     lastHexClickTimestamp = typeof performance !== 'undefined' ? performance.now() : Date.now()
@@ -290,7 +319,7 @@ export function useDemandMapLayers({
 
     const hexGridGcj02 = toMapGeoJSON(hexGridWgs84, 'street')
     const polygonsToAdd = []
-    const shouldShowHex = isSitesTab.value ? getSiteShowDemandHex() : (hexGridVisible.value && !isMonitoringTab.value)
+    const shouldShowHex = isSitesTab.value ? getSiteShowDemandHex() : (isDemandTab.value && hexGridVisible.value)
 
     for (const feature of hexGridGcj02.features) {
       const summary = extractGridFeatureSummary(feature)
@@ -417,7 +446,7 @@ export function useDemandMapLayers({
           boundaryPolygons.push(new AMapRef.Polyline({
             path: ring,
             strokeColor: boundaryStrokeColor,
-            strokeWeight: 2.5,
+            strokeWeight: 5,
             strokeOpacity: 0.95,
             lineJoin: 'round',
             zIndex: 40,

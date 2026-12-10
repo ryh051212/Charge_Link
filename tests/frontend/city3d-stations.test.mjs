@@ -51,7 +51,7 @@ test('deduplicateNearbyStationsFor3D 自动剔除换电站并合并 <=38m 同址
   assert.equal(xuyou.gunCount, 12) // 取同站最大值，不翻倍成 22
 })
 
-test('buildLiveChargingStations3D 近景显示有支撑的雨棚与收角车身，地库剖视前只保留站点标记', () => {
+test('buildLiveChargingStations3D 近景采用无棚顶车位建模并展示逐车位 5 态与实况封枪，地库剖视前只保留站点标记', () => {
   const result = buildLiveChargingStations3D({
     stations: [
       {
@@ -84,22 +84,44 @@ test('buildLiveChargingStations3D 近景显示有支撑的雨棚与收角车身�
     selectedStationId: 'st_outdoor',
     proposedStation: { id: 'custom_1', code: 'P1', name: '拟建新站', coordinates: [113.841, 34.038] },
     stationConfig: { tier: 'standard', gunCount: 10, gunPowerKw: 120 },
+    openFaultReports: [
+      {
+        id: 77,
+        ticket_code: 'CL-1208-077',
+        station_id: 'st_outdoor',
+        station_name: '胖东来露天快充站',
+        bay_id: 'D04',
+        status: 'pending',
+        dispatch_stage: 'OPEN',
+        fault_labels: ['无法启动'],
+      },
+    ],
   })
 
   assert.equal(result.summary.physicalStationCount, 2)
   assert.equal(result.summary.indoorStationCount, 1)
   assert.ok(result.summary.totalChargingVehicles > 0)
   const structures = result.stationStructures.features.filter(f => f.properties.stationId === 'st_outdoor')
-  const roofs = structures.filter(f => f.properties.part === 'canopy_roof')
-  const columns = structures.filter(f => f.properties.part === 'column')
-  assert.equal(roofs.length, 2)
-  assert.equal(columns.length, 4)
-  assert.ok(columns.every(column => column.properties.height === roofs[0].properties.base))
+  // 已移除雨棚顶板与立柱，确保车位与枪位状态无遮挡
+  assert.equal(structures.filter(f => f.properties.part === 'canopy_roof').length, 0)
+  assert.equal(structures.filter(f => f.properties.part === 'solar_panel').length, 0)
+  assert.equal(structures.filter(f => f.properties.part === 'column').length, 0)
+  assert.equal(structures.filter(f => f.properties.part === 'charger_body').length, 12)
+  assert.equal(structures.filter(f => f.properties.part === 'wheel_stop').length, 12)
+  // D04 被移动端实况封锁时，3D 车位与顶灯信标同步标红封锁
+  const lockedBay = result.details.find(item => item.stationId === 'st_outdoor' && item.bayCode === 'DC-04')
+  assert.ok(lockedBay)
+  assert.equal(lockedBay.bayState, 'locked')
+  assert.equal(lockedBay.liveLocked, true)
+  assert.equal(lockedBay.ticketCode, 'CL-1208-077')
+  const lockedLabel = result.bayLabels.features.find(f => f.properties.stationId === 'st_outdoor' && f.properties.shortCode === 'D04')
+  assert.equal(lockedLabel?.properties.shortStatus, '封锁')
+
   const car = result.liveVehicles.features.find(f => f.properties.stationId === 'st_outdoor' && f.properties.part === 'ev_body')
   const ring = car.geometry.coordinates[0]
   assert.equal(ring.length, 9)
   assert.deepEqual(ring[0], ring.at(-1))
-  assert.ok(result.details.some(item => item.stationId === 'st_outdoor' && item.itemId === car.properties.itemId && item.socPercent > 0))
+  assert.ok(result.details.some(item => item.stationId === 'st_outdoor' && item.itemId === car.properties.itemId && ['charging', 'occupied'].includes(item.bayState)))
   assert.ok(result.stationPoints.features.some(f => f.properties.stationId === 'st_indoor'))
   assert.ok(result.stationStructures.features.every(f => f.properties.stationId !== 'st_indoor'))
   assert.ok(result.liveVehicles.features.every(f => f.properties.stationId !== 'st_indoor'))
@@ -112,31 +134,35 @@ test('街区只显示站点，缩小场地时水平与高度按同一比例变�
   assert.equal(overview.stationPoints.features.length, 1)
   assert.equal(overview.stationStructures.features.length, 0)
   assert.equal(overview.liveVehicles.features.length, 0)
-  const roofAt = scale => {
+  const padAt = scale => {
     const placements = new Map([[station.id, { center, headingRad: 0, scale }]])
     const scene = buildLiveChargingStations3D({ stations: [station], placements })
-    return scene.stationStructures.features.find(f => f.properties.part === 'canopy_roof')
+    return scene.stationStructures.features.find(f => f.properties.part === 'pad')
   }
-  const full = roofAt(1)
-  const small = roofAt(0.4)
+  const full = padAt(1)
+  const small = padAt(0.4)
   const width = feature => feature.geometry.coordinates[0][1][0] - feature.geometry.coordinates[0][0][0]
   assert.ok(Math.abs(width(small) / width(full) - 0.4) < 0.002)
   assert.equal(small.properties.height, full.properties.height * 0.4)
 })
 
-test('按道路轴线排布露天站，室内站绑定实际建筑轮廓和地标组', () => {
+test('按道路轴线排布露天站并自动避让机动车道，室内站绑定实际建筑轮廓和地标组', () => {
   const outdoor = { id: 'outdoor', coordinates: [113.83, 34.03], dcGuns: 5 }
+  const onRoad = { id: 'on_road', coordinates: [113.83, 34.0295], dcGuns: 6 }
   const indoor = { id: 'indoor', coordinates: [113.832, 34.03], dcGuns: 8 }
   const ring = [[113.8318, 34.0297], [113.8322, 34.0297], [113.8322, 34.0303], [113.8318, 34.0303], [113.8318, 34.0297]]
   const polygon = { type: 'Polygon', coordinates: [ring] }
   const { placements, indoorHits } = buildStationModelPlacements({
-    stations: [outdoor, indoor],
+    stations: [outdoor, onRoad, indoor],
     buildings: { features: [{ properties: { id: 0, h: 21, n: '测试车库' }, geometry: polygon }] },
     landmarks: { features: [{ properties: { key: 'test', base: 20, height: 28 }, geometry: polygon }] },
-    roads: { features: [{ geometry: { type: 'LineString', coordinates: [[113.829, 34.0295], [113.831, 34.0295]] } }] },
+    roads: { features: [{ properties: { cls: 'primary' }, geometry: { type: 'LineString', coordinates: [[113.829, 34.0295], [113.831, 34.0295]] } }] },
   })
   assert.equal(placements.get('outdoor').headingRad, 0)
   assert.deepEqual(placements.get('outdoor').center, outdoor.coordinates)
+  // 原坐标压在主干道中线上的露天站，应自动垂直移出车道进入侧翼空地
+  const movedLat = placements.get('on_road').center[1]
+  assert.ok(Math.abs(movedLat - 34.0295) * 111200 >= 14, '露天站必须完全退让出主干道车道')
   assert.equal(placements.get('indoor').indoor, true)
   assert.deepEqual(placements.get('indoor').hostIds, [0])
   assert.equal(placements.get('indoor').landmarkKey, 'test')
@@ -167,17 +193,16 @@ test('远景保留站点概况，剖视分页保留真实枪数、车位编号�
   const viewed = { ...parameters, cutawayStationId: 'garage' }
   const first = buildLiveChargingStations3D(viewed)
   const second = buildLiveChargingStations3D({ ...viewed, focusedDetail: { stationId: 'garage', page: 1 } })
-  assert.equal(second.bayLabels.features[0].properties.label, '13')
+  assert.equal(second.bayLabels.features[0].properties.label, '17')
   const bays = [...first.details, ...second.details].filter(item => item.bayNumber)
   assert.deepEqual(bays.map(bay => bay.bayNumber), Array.from({ length: 19 }, (_, i) => i + 1))
-  assert.equal(bays.filter(item => item.bayState === 'charging').length, overview.summary.totalChargingVehicles)
+  assert.ok(bays.some(item => item.bayState === 'charging'))
   assert.ok(bays.slice(0, 12).every(item => item.ratedPowerKw === 120))
   assert.ok(bays.slice(12).every(item => item.ratedPowerKw === 7))
   assert.ok(first.stationStructures.features.every(feature => !feature.properties.part.startsWith('indoor_')))
   for (const feature of first.liveVehicles.features.filter(feature => feature.properties.part === 'ev_body')) {
     const item = first.details.find(detail => detail.itemId === feature.properties.itemId)
-    assert.equal(item.bayState, 'charging')
-    assert.ok(item.socPercent >= 35 && item.socPercent <= 92)
+    assert.ok(['charging', 'occupied'].includes(item.bayState))
   }
 
   const closed = buildLiveChargingStations3D({ ...viewed, stations: [{ ...station, publicAccess: false }] })

@@ -25,9 +25,11 @@ const props = defineProps({
   selectedContourRegionId: { type: String, default: '' },
   candidates: { type: Array, default: () => [] },
   selectedCandidateId: { type: String, default: '' },
+  stagedCandidateIds: { type: Array, default: () => [] },
   bestCandidateId: { type: String, default: '' },
   postImpact: { type: Object, default: null },
   spatialImpact: { type: Object, default: null },
+  operationalImpact: { type: Object, default: null },
   loading: { type: Boolean, default: false },
 })
 
@@ -38,6 +40,9 @@ const emit = defineEmits([
   'select-contour-region',
   'place-in-region',
   'select-candidate',
+  'toggle-stage-candidate',
+  'clear-staged-plan',
+  'open-site-plans',
   'open-params-tab',
 ])
 
@@ -54,6 +59,8 @@ const filterMode = ref('all') // 'all' | 'high_demand' | 'high_value'
 const filterMenuOpen = ref(false)
 const filterMenuRef = ref(null)
 const currentPage = ref(1)
+// 选址补盲联动明细默认折叠隐藏，点击展开受影响站数与受加权候选清单
+const opsPanelOpen = ref(false)
 
 const activeFilterLabel = computed(() => (
   FILTER_OPTIONS.find(opt => opt.value === filterMode.value)?.label || '全部'
@@ -114,6 +121,13 @@ const rawBufferRegions = computed(() => (
     : []
 ))
 
+const stagedIdSet = computed(() => new Set(Array.isArray(props.stagedCandidateIds) ? props.stagedCandidateIds : []))
+
+const stagedCandidates = computed(() => {
+  const byId = new Map((props.candidates || []).map(c => [c.id, c]))
+  return (props.stagedCandidateIds || []).map(id => byId.get(id)).filter(Boolean)
+})
+
 const buildableCandidates = computed(() => (
   (props.candidates || []).filter(c => c.feasible !== false)
 ))
@@ -133,13 +147,19 @@ const filteredCandidates = computed(() => {
     return true
   })
 
-  // 将最优或当前选中优先靠前，方便一眼定位
+  // 优先按综合分值（含 CL-OPS-STD v1.0 双因子补盲加权）降序排序，体现运营联动对候选优先级的真实调整
   return [...list].sort((a, b) => {
+    const scoreDiff = (b.score ?? b.compositeScore ?? 0) - (a.score ?? a.compositeScore ?? 0)
+    if (Math.abs(scoreDiff) > 0.05) return scoreDiff
     if (a.id === props.bestCandidateId) return -1
     if (b.id === props.bestCandidateId) return 1
-    return (b.score ?? b.compositeScore ?? 0) - (a.score ?? a.compositeScore ?? 0)
+    return (b.opsImpact?.totalBoost || 0) - (a.opsImpact?.totalBoost || 0)
   })
 })
+
+const opsBoostedCandidates = computed(() => (
+  filteredCandidates.value.filter(c => Boolean(c.opsImpact)).slice(0, 4)
+))
 
 function formatCandidateCode(cand, index) {
   const code = String(cand.code || '').trim()
@@ -182,6 +202,12 @@ const displayItems = computed(() => {
     if (typeof cand.estimatedLandPricePerM2 === 'number') {
       parts.push(`¥${cand.estimatedLandPricePerM2}/㎡`)
     }
+    const hasNativeScore = typeof cand.baseScore === 'number'
+      ? cand.baseScore > 0
+      : (typeof cand.score === 'number' && cand.score > 0)
+    if (hasNativeScore && typeof cand.score === 'number' && Number.isFinite(cand.score)) {
+      parts.push(`综合 ${cand.score.toFixed(1)}`)
+    }
     const fullName = cand.name || cand.label || cand.id
     return {
       kind: 'candidate',
@@ -191,7 +217,11 @@ const displayItems = computed(() => {
       address: parts.join(' · ') || '魏都区候选点位',
       badgeText: badge.text,
       badgeTone: badge.tone,
+      opsTag: cand.opsImpact?.tag || '',
+      opsMode: cand.opsImpact?.mode || '',
+      opsReason: (cand.opsImpact?.reasons || []).join('；'),
       isSelected: props.selectedCandidateId === cand.id,
+      isInPlan: stagedIdSet.value.has(cand.id),
       raw: cand,
     }
   })
@@ -378,7 +408,115 @@ function goNextPage() {
         </div>
       </div>
 
+      <!-- 当前方案已选站点高亮暂存条（可继续多选其他站点，主动点击「保存方案」才打开方案库保存） -->
+      <div v-if="stagedCandidates.length > 0" class="staged-plan-tray" role="region" aria-label="当前方案已选站点">
+        <div class="spt-head">
+          <span class="spt-title">
+            <span class="spt-dot" aria-hidden="true"></span>
+            <span>当前方案已选 {{ stagedCandidates.length }} 站</span>
+          </span>
+          <div class="spt-actions">
+            <button
+              type="button"
+              class="spt-save-btn"
+              title="打开方案库保存当前方案"
+              @click="emit('open-site-plans')"
+            >
+              保存方案
+            </button>
+            <button
+              type="button"
+              class="spt-clear-btn"
+              title="清空当前已选站点"
+              @click="emit('clear-staged-plan')"
+            >
+              清空
+            </button>
+          </div>
+        </div>
+        <div class="spt-chips">
+          <span
+            v-for="cand in stagedCandidates"
+            :key="cand.id"
+            class="spt-chip"
+            :class="{ 'is-active': props.selectedCandidateId === cand.id }"
+          >
+            <button
+              type="button"
+              class="spt-chip-focus"
+              :title="`查看 ${cand.name || cand.code}`"
+              @click="emit('select-candidate', cand)"
+            >
+              ✓ {{ cand.code || cand.id }}
+            </button>
+            <button
+              type="button"
+              class="spt-chip-remove"
+              :aria-label="`从当前方案移除 ${cand.code || cand.id}`"
+              title="移出当前方案"
+              @click="emit('toggle-stage-candidate', cand.id)"
+            >
+              ×
+            </button>
+          </span>
+        </div>
+      </div>
+
       <p v-if="props.bufferError" class="inline-error">{{ props.bufferError }}</p>
+
+      <!-- CL-OPS-STD v1.0 选址补盲联动（融入选址轻卡片风：默认折叠单行，点击才展开受影响站数与加权候选清单） -->
+      <section
+        v-if="!hasActiveBuffer && props.operationalImpact?.hasAnyImpact"
+        class="site-ops-fold"
+        :class="{ 'is-open': opsPanelOpen }"
+        aria-label="运营封锁选址补盲联动"
+      >
+        <button
+          type="button"
+          class="sob-toggle"
+          :aria-expanded="opsPanelOpen"
+          :title="opsPanelOpen ? '收起选址联动明细' : '点击查看服务覆盖收缩与常障站对选址排序的联动影响'"
+          @click="opsPanelOpen = !opsPanelOpen"
+        >
+          <span class="sob-left">
+            <span class="sob-dot" aria-hidden="true"></span>
+            <span class="sob-title">补盲联动</span>
+          </span>
+          <span class="sob-right">
+            <span class="sob-summary">
+              <template v-if="props.operationalImpact.boostedCandidateCount > 0">
+                已加权 {{ props.operationalImpact.boostedCandidateCount }} 个候选点
+              </template>
+              <template v-else>
+                服务收缩 {{ props.operationalImpact.serviceAffectedStations.length }} 站 · 常障 {{ props.operationalImpact.chronicDemandStations.length }} 站
+              </template>
+            </span>
+            <svg class="sob-chevron" :class="{ 'is-open': opsPanelOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+        </button>
+
+        <div v-if="opsPanelOpen" class="sob-body">
+          <p class="sob-desc">
+            服务覆盖收缩 <strong>{{ props.operationalImpact.serviceAffectedStations.length }}</strong> 站、常障抑需求
+            <strong>{{ props.operationalImpact.chronicDemandStations.length }}</strong> 站，下方候选列表综合分与排序已同步加权。
+          </p>
+          <div v-if="opsBoostedCandidates.length" class="sob-cand-list">
+            <button
+              v-for="cand in opsBoostedCandidates"
+              :key="cand.id"
+              type="button"
+              class="sob-cand-btn"
+              :title="(cand.opsImpact?.reasons || []).join('；')"
+              @click="emit('select-candidate', cand)"
+            >
+              <span class="sob-cand-code">{{ cand.code || cand.id }}</span>
+              <span class="sob-cand-tag">{{ cand.opsImpact?.tag }}</span>
+            </button>
+          </div>
+        </div>
+      </section>
 
       <!-- 候选站点卡片列表 -->
       <div v-if="props.loading" class="empty-stage">正在加载候选站点…</div>
@@ -390,12 +528,23 @@ function goNextPage() {
           <button
             type="button"
             class="site-item-card"
-            :class="{ 'is-selected': item.isSelected }"
+            :class="{ 'is-selected': item.isSelected, 'is-in-plan': item.isInPlan }"
             :title="item.fullName"
             @click="handleCardClick(item)"
           >
             <div class="sic-left">
-              <div class="sic-title">{{ item.title }}</div>
+              <div class="sic-title-row">
+                <span class="sic-title">{{ item.title }}</span>
+                <span v-if="item.isInPlan" class="sic-staged-tag">✓ 已入方案</span>
+                <span
+                  v-if="item.opsTag"
+                  class="sic-ops-tag"
+                  :class="item.opsMode === 'dual' ? 'is-dual' : 'is-single'"
+                  :title="item.opsReason"
+                >
+                  {{ item.opsTag }}
+                </span>
+              </div>
               <div class="sic-address">
                 <svg class="sic-pin" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true">
                   <path d="M7 1.2a4.1 4.1 0 0 0-4.1 4.1c0 3 4.1 7.5 4.1 7.5s4.1-4.5 4.1-7.5A4.1 4.1 0 0 0 7 1.2Zm0 5.6a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3Z" />
@@ -729,6 +878,127 @@ function goNextPage() {
   color: #dc2626;
 }
 
+/* 当前方案多站高亮暂存条 */
+.staged-plan-tray {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 11px;
+  border: 1px solid rgba(5, 150, 105, 0.34);
+  background: linear-gradient(180deg, rgba(16, 185, 129, 0.1), rgba(16, 185, 129, 0.05));
+}
+
+.spt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.spt-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #047857;
+}
+
+.spt-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #059669;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.24);
+  flex-shrink: 0;
+}
+
+.spt-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.spt-save-btn {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(5, 150, 105, 0.42);
+  background: #059669;
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+
+.spt-save-btn:hover {
+  background: #047857;
+}
+
+.spt-clear-btn {
+  border: none;
+  background: transparent;
+  padding: 0 2px;
+  font-size: 11px;
+  font-weight: 500;
+  color: #64748b;
+  cursor: pointer;
+}
+
+.spt-clear-btn:hover {
+  color: #dc2626;
+}
+
+.spt-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.spt-chip {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  border: 1px solid rgba(5, 150, 105, 0.34);
+  background: rgba(255, 255, 255, 0.92);
+  color: #065f46;
+  overflow: hidden;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.spt-chip.is-active {
+  border-color: #059669;
+  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.22);
+}
+
+.spt-chip-focus {
+  border: none;
+  background: transparent;
+  padding: 2px 6px 2px 8px;
+  font-size: 11px;
+  font-weight: 700;
+  color: inherit;
+  cursor: pointer;
+}
+
+.spt-chip-remove {
+  border: none;
+  border-left: 1px solid rgba(5, 150, 105, 0.16);
+  background: transparent;
+  padding: 2px 6px 2px 5px;
+  font-size: 12px;
+  line-height: 1;
+  color: #64748b;
+  cursor: pointer;
+}
+
+.spt-chip-remove:hover {
+  background: rgba(220, 38, 38, 0.1);
+  color: #dc2626;
+}
+
 .inline-error {
   margin: 0;
   padding: 6px 8px;
@@ -786,11 +1056,42 @@ function goNextPage() {
   box-shadow: none;
 }
 
+.site-item-card.is-in-plan {
+  background: rgba(16, 185, 129, 0.095);
+  border-color: rgba(5, 150, 105, 0.56);
+  box-shadow: inset 3px 0 0 #059669;
+}
+
+.site-item-card.is-in-plan.is-selected {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: #059669;
+  box-shadow: inset 3px 0 0 #059669, 0 0 0 2px rgba(16, 185, 129, 0.18);
+}
+
 .sic-left {
   display: flex;
   flex-direction: column;
   gap: 4px;
   min-width: 0;
+}
+
+.sic-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sic-staged-tag {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #059669;
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.45;
+  white-space: nowrap;
 }
 
 .sic-title {
@@ -1050,5 +1351,162 @@ function goNextPage() {
   font-size: 11.5px;
   color: #475569;
   line-height: 1.5;
+}
+
+.site-ops-fold {
+  margin: 0 12px 8px;
+  border-radius: 9px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(15, 23, 42, 0.025);
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.site-ops-fold.is-open {
+  border-color: rgba(234, 88, 12, 0.24);
+  background: rgba(234, 88, 12, 0.04);
+}
+
+.sob-toggle {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 6px 9px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  color: var(--text-primary, #0f172a);
+}
+
+.sob-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sob-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #ea580c;
+  flex: none;
+}
+
+.sob-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.sob-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.sob-summary {
+  font-size: 11px;
+  font-weight: 600;
+  color: #c2410c;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sob-chevron {
+  width: 12px;
+  height: 12px;
+  color: #64748b;
+  flex: none;
+  transition: transform 160ms ease;
+}
+
+.sob-chevron.is-open {
+  transform: rotate(180deg);
+}
+
+.sob-body {
+  padding: 6px 9px 8px;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sob-desc {
+  margin: 0;
+  font-size: 11px;
+  color: #475569;
+  line-height: 1.45;
+}
+
+.sob-desc strong {
+  color: #c2410c;
+}
+
+.sob-cand-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.sob-cand-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 7px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(255, 255, 255, 0.78);
+  color: #0f172a;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sob-cand-btn:hover {
+  border-color: rgba(234, 88, 12, 0.42);
+}
+
+.sob-cand-tag {
+  color: #c2410c;
+  font-weight: 700;
+}
+
+:global(:root[data-theme='dark']) .site-ops-fold {
+  border-color: rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+:global(:root[data-theme='dark']) .sob-summary,
+:global(:root[data-theme='dark']) .sob-desc strong,
+:global(:root[data-theme='dark']) .sob-cand-tag {
+  color: #fdba74;
+}
+
+:global(:root[data-theme='dark']) .sob-cand-btn {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.10);
+  color: #f1f5f9;
+}
+
+.sic-ops-tag {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.sic-ops-tag.is-dual {
+  background: rgba(234, 88, 12, 0.16);
+  color: #c2410c;
+}
+
+.sic-ops-tag.is-single {
+  background: rgba(217, 119, 6, 0.14);
+  color: #b45309;
 }
 </style>

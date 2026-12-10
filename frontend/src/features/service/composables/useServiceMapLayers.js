@@ -57,14 +57,17 @@ export function useServiceMapLayers({
   activeMeasureTool,
   isMonitoringTab,
   isSitesTab,
+  isInboxTab = null,
   is3DMode,
   getWeidu3DRef,
   getSiteSelectionContext,
   getSiteShowRoads,
   getSiteShowServiceVoronoi,
+  getOperationalImpact = null,
   rawStationsWgs84: externalRawStationsWgs84 = null,
   rawPoisWgs84,
   focusStation,
+  onSelectInboxStation = null,
   updateSelectedServiceStationProjection,
 }) {
   const serviceActiveMode = ref('partition')
@@ -182,8 +185,8 @@ export function useServiceMapLayers({
       map.remove(selectedServiceHaloMarker)
       selectedServiceHaloMarker = null
     }
-    if (!isMonitoringTab.value || !station) return
-    const statusVisible = visibleServiceStatusKeys.value.includes(station.statusKey)
+    if ((!isMonitoringTab.value && !isInboxTab?.value) || !station) return
+    const statusVisible = isInboxTab?.value || visibleServiceStatusKeys.value.includes(station.statusKey)
     if (!stationsVisible.value || !statusVisible) return
     const gcj02 = toMapCoordinate([station.lng, station.lat], 'street')
     selectedServiceHaloMarker = new AMapRef.CircleMarker({
@@ -203,11 +206,13 @@ export function useServiceMapLayers({
 
   function syncStationMarkerStyles() {
     const monitoring = isMonitoringTab.value
+    const inbox = Boolean(isInboxTab?.value)
     const sites = isSitesTab.value
     const sitesHasBuffer = Boolean(getSiteSelectionContext()?.hasSavedRange)
     const visibleStatusKeys = visibleServiceStatusKeys.value
     const dark = Boolean(darkTheme())
     const primaryStationFill = dark ? '#d91b6b' : '#2563eb'
+    const inboxStationFill = dark ? '#5e8cff' : '#2554c7'
     const primaryStationStroke = dark ? '#fce7f3' : '#ffffff'
 
     for (const item of stationMarkerItems) {
@@ -228,6 +233,26 @@ export function useServiceMapLayers({
         } else {
           item.marker.hide()
         }
+        continue
+      }
+      if (inbox) {
+        const status = classifyServiceStation(item.feature)
+        const isSelected = selectedServiceStationId.value === item.stationId
+        const markerFill = status.key === 'unavailable'
+          ? '#b9382c'
+          : (status.key === 'review' ? '#a86408' : inboxStationFill)
+        item.marker.setOptions({
+          radius: isSelected ? 7.8 : (status.key === 'available' ? 5.6 : 5.0),
+          fillColor: markerFill,
+          fillOpacity: isSelected ? 1 : 0.9,
+          strokeColor: isSelected ? (dark ? '#ecf1f8' : '#111827') : (dark ? '#e2e8f0' : '#ffffff'),
+          strokeWeight: isSelected ? 2.4 : 1.5,
+          zIndex: isSelected ? 66 : (status.key === 'unavailable' ? 62 : 58),
+          cursor: 'pointer',
+          bubble: Boolean(activeMeasureTool()),
+        })
+        if (stationsVisible.value) item.marker.show()
+        else item.marker.hide()
         continue
       }
       if (monitoring) {
@@ -267,7 +292,7 @@ export function useServiceMapLayers({
         else item.marker.hide()
       }
     }
-    if (!monitoring) {
+    if (!monitoring && !inbox) {
       syncSelectedServiceHalo(null)
     } else if (selectedServiceStation.value) {
       syncSelectedServiceHalo(selectedServiceStation.value)
@@ -276,15 +301,22 @@ export function useServiceMapLayers({
 
   function handleStationMarkerClick(stationId) {
     if (activeMeasureTool()) return
-    if (!isMonitoringTab.value || !stationId) return
+    const allowClick = isMonitoringTab.value || Boolean(isInboxTab?.value)
+    if (!allowClick || !stationId) return
     lastStationClickTimestamp = typeof performance !== 'undefined' ? performance.now() : Date.now()
     selectedServiceStationId.value = stationId
-    const metrics = extractStationVoronoiMetrics(serviceVoronoiPayload.value, stationId)
-    if (metrics?.hasVoronoiRegion || metrics?.hasServiceArea) {
-      activeSingleVoronoiId.value = stationId
+    if (isMonitoringTab.value) {
+      const metrics = extractStationVoronoiMetrics(serviceVoronoiPayload.value, stationId)
+      if (metrics?.hasVoronoiRegion || metrics?.hasServiceArea) {
+        activeSingleVoronoiId.value = stationId
+      }
     }
     const matched = serviceStationSummary.value.stations.find(item => item.id === stationId) || null
     syncSelectedServiceHalo(matched)
+    if (isInboxTab?.value && matched) {
+      syncStationMarkerStyles()
+      onSelectInboxStation?.(matched)
+    }
   }
 
   function clearSelectedServiceStation() {
@@ -486,15 +518,19 @@ export function useServiceMapLayers({
     const targetFeat = vorFeat || areaFeat
     if (!targetFeat) return
 
+    const stImpact = getOperationalImpact?.()?.stationImpactsById?.[sid] || null
+    const isOutage = stImpact?.serviceLevel === 'outage'
+    const isDegraded = stImpact?.serviceLevel === 'degraded'
+
     const overlays = buildAmapPolygonsFromFeature(
       targetFeat,
       {
-        fillColor: '#ddd6fe',
-        fillOpacity: 0.46,
-        strokeColor: '#7c3aed',
-        strokeWeight: 2.2,
-        strokeOpacity: 0.94,
-        strokeStyle: vorFeat ? 'solid' : 'dashed',
+        fillColor: isOutage ? '#fecaca' : (isDegraded ? '#fde68a' : '#ddd6fe'),
+        fillOpacity: isOutage ? 0.48 : (isDegraded ? 0.44 : 0.46),
+        strokeColor: isOutage ? '#dc2626' : (isDegraded ? '#d97706' : '#7c3aed'),
+        strokeWeight: isOutage || isDegraded ? 2.6 : 2.2,
+        strokeOpacity: 0.96,
+        strokeStyle: (isOutage || isDegraded || !vorFeat) ? 'dashed' : 'solid',
         lineJoin: 'round',
         zIndex: 24,
         cursor: 'pointer',
@@ -535,20 +571,28 @@ export function useServiceMapLayers({
 
     const voronoiPolys = []
     const voronoiFeatures = payload.voronoi?.features || []
+    const impactsById = getOperationalImpact?.()?.stationImpactsById || {}
     for (let idx = 0; idx < voronoiFeatures.length; idx += 1) {
       const feat = voronoiFeatures[idx]
       const sid = String(feat?.properties?.stationId || '')
-      const fillColor = pickVoronoiPastelFill(sid, idx)
+      const stImpact = impactsById[sid] || null
+      const isOutage = stImpact?.serviceLevel === 'outage'
+      const isDegraded = stImpact?.serviceLevel === 'degraded'
+      const fillColor = isOutage ? '#fca5a5' : (isDegraded ? '#fde68a' : pickVoronoiPastelFill(sid, idx))
+      const baseStroke = isOutage ? '#dc2626' : (isDegraded ? '#d97706' : '#475569')
+      const baseWeight = isOutage ? 2.2 : (isDegraded ? 1.8 : 1.25)
+      const baseOpacity = isOutage ? 0.54 : (isDegraded ? 0.50 : 0.48)
       const polys = buildAmapPolygonsFromFeature(
         feat,
         {
           fillColor,
-          fillOpacity: 0.48,
-          strokeColor: '#475569',
-          strokeWeight: 1.25,
-          strokeOpacity: 0.78,
+          fillOpacity: baseOpacity,
+          strokeColor: baseStroke,
+          strokeWeight: baseWeight,
+          strokeOpacity: isOutage || isDegraded ? 0.94 : 0.78,
+          strokeStyle: isOutage || isDegraded ? 'dashed' : 'solid',
           lineJoin: 'round',
-          zIndex: 18,
+          zIndex: isOutage ? 22 : (isDegraded ? 20 : 18),
           cursor: 'pointer',
           bubble: false,
         },
@@ -559,10 +603,10 @@ export function useServiceMapLayers({
       )
       for (const poly of polys) {
         poly.on('mouseover', () => {
-          poly.setOptions({ fillOpacity: 0.68, strokeWeight: 1.9, strokeColor: '#0f172a' })
+          poly.setOptions({ fillOpacity: Math.min(0.74, baseOpacity + 0.18), strokeWeight: baseWeight + 0.7, strokeColor: '#0f172a' })
         })
         poly.on('mouseout', () => {
-          poly.setOptions({ fillOpacity: 0.48, strokeWeight: 1.25, strokeColor: '#475569' })
+          poly.setOptions({ fillOpacity: baseOpacity, strokeWeight: baseWeight, strokeColor: baseStroke })
         })
       }
       voronoiPolys.push(...polys)
@@ -575,6 +619,18 @@ export function useServiceMapLayers({
     }
 
     syncVoronoiVisibility()
+  }
+
+  if (typeof getOperationalImpact === 'function') {
+    watch(
+      () => getOperationalImpact(),
+      () => {
+        if (serviceVoronoiPayload.value) {
+          rebuildVoronoiPolygonsIfReady()
+        }
+      },
+      { deep: false },
+    )
   }
 
   async function loadServiceVoronoiData({ force = false } = {}) {

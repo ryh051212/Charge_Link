@@ -528,10 +528,12 @@ export function useSiteMapLayers({
     }
 
     const selectedIdsSet = new Set(activePlan?.selectedIds || [])
+    const stagedIdsSet = new Set(Array.isArray(ctx.stagedCandidateIds) ? ctx.stagedCandidateIds : [])
     for (const cand of ctx.candidates || []) {
       if (!Array.isArray(cand.coordinates) || cand.coordinates.length < 2) continue
       const isCustom = cand.sourceType === 'custom_map_pick'
       const isInPlan = selectedIdsSet.has(cand.id)
+      const isStaged = stagedIdsSet.has(cand.id)
       const isFocused = cand.id === ctx.selectedCandidateId
 
       const ver = evaluateCandidateVerification(cand, ctx.checklistByCandidateId?.[cand.id])
@@ -540,7 +542,7 @@ export function useSiteMapLayers({
       const isBest = Boolean(ctx.bestCandidateId && cand.id === ctx.bestCandidateId && !isExcluded)
       const pos = toMapCoordinate(cand.coordinates, 'street')
 
-      if (isCustom && !isInfeasible) {
+      if (isCustom && !isInfeasible && !isStaged) {
         const centerDot = new AMapRef.CircleMarker({
           center: pos,
           radius: 4.5,
@@ -564,6 +566,7 @@ export function useSiteMapLayers({
         'site-cand-pin-wrap',
         isFocused ? 'is-focused' : '',
         isInPlan ? 'is-in-plan' : '',
+        isStaged ? 'is-staged' : '',
         isCustom ? 'is-custom' : '',
         isBest ? 'is-best' : '',
         isExcluded ? 'is-excluded' : '',
@@ -572,16 +575,20 @@ export function useSiteMapLayers({
 
       const cleanCode = String(cand.code || '').replace(/^S/i, '') || cand.code
       const circleText = isInfeasible ? '✕' : cleanCode
+      const stagedBadge = isStaged ? '<span class="site-cand-check" aria-hidden="true">✓</span>' : ''
+      const markerTitle = isStaged
+        ? `${cand.name}（已加入当前方案）`
+        : `${cand.name}（${cand.sourceLabel}）`
 
       const marker = new AMapRef.Marker({
         position: pos,
         content: `
-        <div class="${classes}" title="${cand.name}（${cand.sourceLabel}）">
-          <span class="site-cand-circle">${circleText}</span>
+        <div class="${classes}" title="${escapeTooltipText(markerTitle)}">
+          <span class="site-cand-circle">${escapeTooltipText(circleText)}</span>${stagedBadge}
         </div>
       `,
         offset: new AMapRef.Pixel(-14, -14),
-        zIndex: isFocused ? 76 : (isBest ? 72 : 66),
+        zIndex: isStaged ? (isFocused ? 86 : 82) : (isFocused ? 76 : (isBest ? 72 : 66)),
         cursor: 'pointer',
         bubble: false,
       })

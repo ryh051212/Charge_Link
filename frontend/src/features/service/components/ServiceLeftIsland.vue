@@ -82,6 +82,10 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  operationalImpact: {
+    type: Object,
+    default: null,
+  },
 })
 
 const emit = defineEmits([
@@ -93,6 +97,7 @@ const emit = defineEmits([
   'toggle-status-visibility',
   'select-basemap',
   'toggle-3d',
+  'open-inbox',
 ])
 
 // 默认停留在「全区总览」，与「站点清单」互换位置
@@ -107,6 +112,8 @@ const hoveredRoadKey = ref(null)
 // - 非道路耗时（单站/全区泰森）：展开「监控告警与瓶颈」，折叠「当前路网态势」（收拢为单行 TTI 条）
 const alertsCollapsed = ref(props.serviceMapMode === 'travel_time')
 const roadCollapsed = ref(props.serviceMapMode !== 'travel_time')
+// 运营封锁覆盖联动详情：默认收起为单行，点击后展开受影响站点明细
+const opsPanelOpen = ref(false)
 
 watch(
   () => props.serviceMapMode,
@@ -170,18 +177,44 @@ onBeforeUnmount(() => {
   activeResizeCleanup = null
 })
 
-// ==================== 全区汇总模型（完全复用 S02 / S04 / S06 口径） ====================
+// ==================== 全区汇总模型（融合 CL-OPS-STD v1.0 实时封锁联动，同步修改自身供给/告警/清单指标） ====================
+const effectiveStationsForService = computed(() => {
+  const list = Array.isArray(props.stations) ? props.stations : []
+  const byId = props.operationalImpact?.stationImpactsById || null
+  if (!byId) return list
+  return list.map((st) => {
+    const ops = byId[String(st.id)] || byId[st.id]
+    if (!ops || !ops.serviceAffected) return st
+    if (ops.fullStationSealed) {
+      return {
+        ...st,
+        publicAccess: false,
+        accessPolicy: '暂停开放',
+        openingHours: '暂停开放',
+        availabilityRate: 0,
+      }
+    }
+    const baseAvail = typeof st.availabilityRate === 'number' && Number.isFinite(st.availabilityRate)
+      ? st.availabilityRate
+      : 0.92
+    return {
+      ...st,
+      availabilityRate: Number(Math.max(0.08, baseAvail * ops.serviceCapacityFactor).toFixed(3)),
+    }
+  })
+})
+
 const districtSnapshot = computed(() => buildServiceLiveStatusSnapshot({
   dayType: props.dayType,
   activeHour: props.activeHour,
   selectedStation: null,
-  stations: props.stations,
+  stations: effectiveStationsForService.value,
 }))
 
-const overview = computed(() => buildStationOverviewSummary(props.stations, props.activeHour))
+const overview = computed(() => buildStationOverviewSummary(effectiveStationsForService.value, props.activeHour))
 
 const alertSummary = computed(() => buildMonitoringAlerts({
-  stations: props.stations,
+  stations: effectiveStationsForService.value,
   dayType: props.dayType,
   activeHour: props.activeHour,
   travelTimeMinutes: DEFAULT_TRAVEL_TIME_MIN,
@@ -385,16 +418,25 @@ const enrichedStations = computed(() => {
   const baseLoad = districtSnapshot.value.currentLoadPct ?? 0
   const hour = Math.max(0, Math.min(23, Math.floor(Number(props.activeHour) || 0)))
   const list = Array.isArray(props.stations) ? props.stations : []
+  const opsById = props.operationalImpact?.stationImpactsById || {}
 
   return list.map(st => {
+    const ops = opsById[String(st.id)] || opsById[st.id] || null
     const mask = parseOpeningHoursMask({
       openingHours: st.openingHours,
       dailyOpenHours: st.dailyOpenHours,
       publicAccess: st.publicAccess,
     })
-    const isUnavailable = st.statusKey === 'unavailable'
+    const isFullSealed = Boolean(ops?.fullStationSealed)
+    const isUnavailable = st.statusKey === 'unavailable' || isFullSealed
     const isOpen = !isUnavailable && mask.hours[hour] !== false
-    const loadPct = isOpen ? estimateStationLoadPct(baseLoad, st.availabilityRate) : null
+    const effectiveAvail = (ops?.serviceAffected && !isFullSealed)
+      ? Math.max(0.08, (st.availabilityRate ?? 0.92) * ops.serviceCapacityFactor)
+      : st.availabilityRate
+    const rawLoadPct = isOpen ? estimateStationLoadPct(baseLoad, effectiveAvail) : null
+    const loadPct = rawLoadPct != null && ops?.serviceAffected && !isFullSealed
+      ? Math.min(99, Number((rawLoadPct / Math.max(0.42, ops.serviceCapacityFactor)).toFixed(1)))
+      : rawLoadPct
     const isHighLoad = loadPct != null && loadPct >= 75
     const isCongestedRoad = st.roadAnnotation?.nearbyStatusKey === 'congested'
       || st.roadAnnotation?.nearbyStatusKey === 'severe'
@@ -406,7 +448,16 @@ const enrichedStations = computed(() => {
 
     let tagLabel = '平稳'
     let tagTone = 'normal'
-    if (isUnavailable) {
+    if (isFullSealed) {
+      tagLabel = '全站封锁'
+      tagTone = 'danger'
+    } else if (ops?.serviceLevel === 'outage') {
+      tagLabel = `重度封锁 ${ops.sealedGuns}/${ops.totalGuns}`
+      tagTone = 'danger'
+    } else if (ops?.serviceAffected) {
+      tagLabel = `封枪 ${ops.sealedGuns}/${ops.totalGuns}`
+      tagTone = 'warn'
+    } else if (isUnavailable) {
       tagLabel = st.accessPolicy || '暂停'
       tagTone = 'closed'
     } else if (!isOpen) {
@@ -428,6 +479,7 @@ const enrichedStations = computed(() => {
       ? (st.dcGuns ?? 0) + (st.acGuns ?? 0)
       : (st.gunCount ?? 0)
     const priority = (st.id === props.selectedStationId ? 1000 : 0)
+      + (isFullSealed ? 160 : (ops?.serviceAffected ? 90 : 0))
       + (st.insideBoundary ? 50 : 0)
       + (isOpen && loadPct != null && loadPct >= 85 ? 40 : 0)
       + (isOpen ? 15 : 0)
@@ -658,6 +710,58 @@ function openFilteredSites(filterKey) {
       </div>
 
       <div class="editorial-divider" aria-hidden="true"></div>
+
+      <!-- 运营封锁跨模块联动（融入本界面发丝线风格：默认折叠为单行，点击才展开具体受影响站点与折损明细） -->
+      <section
+        v-if="props.operationalImpact?.serviceAffectedStations?.length"
+        class="ops-fold-section"
+        :class="{ 'is-open': opsPanelOpen }"
+        aria-label="封锁联动影响 10 分钟服务覆盖"
+      >
+        <button
+          type="button"
+          class="ops-fold-trigger"
+          :aria-expanded="opsPanelOpen"
+          :title="opsPanelOpen ? '收起覆盖联动明细' : '点击查看封锁对 10 分钟服务覆盖的具体影响'"
+          @click="opsPanelOpen = !opsPanelOpen"
+        >
+          <span class="ops-fold-left">
+            <span class="ops-fold-dot is-danger" aria-hidden="true"></span>
+            <span class="ops-fold-title">覆盖联动</span>
+          </span>
+          <span class="ops-fold-right">
+            <span class="ops-fold-summary">
+              {{ props.operationalImpact.serviceAffectedStations.length }} 站受影响 · -{{ props.operationalImpact.totalLostCoverageKm2 }} km²
+            </span>
+            <svg class="ops-fold-chevron" :class="{ 'is-open': opsPanelOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+        </button>
+
+        <div v-if="opsPanelOpen" class="ops-fold-body">
+          <div class="ops-link-list">
+            <button
+              v-for="item in props.operationalImpact.serviceAffectedStations.slice(0, 5)"
+              :key="item.stationId"
+              type="button"
+              class="ops-link-row"
+              :title="item.demandReason"
+              @click="emit('select-station', props.stations.find(s => String(s.id) === String(item.stationId)) || { id: item.stationId, name: item.stationName, lng: item.lng, lat: item.lat })"
+            >
+              <span class="ops-link-dot" :class="item.serviceLevel === 'outage' ? 'is-danger' : 'is-warn'"></span>
+              <span class="ops-link-name">{{ item.shortName }}</span>
+              <span class="ops-link-tag">
+                {{ item.fullStationSealed ? '全站封锁·归零' : `覆盖-${item.coverageLossPct}%` }}
+              </span>
+            </button>
+          </div>
+          <div class="ops-link-foot">
+            <span>下方在服站数与清单已同步更新</span>
+            <button type="button" class="ops-link-go" @click="emit('open-inbox')">回传台调整 →</button>
+          </div>
+        </div>
+      </section>
 
       <!-- 板块 1：站点供给总览（210° 敞口半圆分段仪表弧 + 2×2 无框指标格） -->
       <section class="editorial-block" aria-label="站点供给总览">
@@ -2918,5 +3022,179 @@ function openFilteredSites(filterKey) {
   .congestion-pct {
     font-size: 11.5px;
   }
+}
+
+.ops-fold-section {
+  border-radius: 9px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(15, 23, 42, 0.025);
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.ops-fold-section.is-open {
+  border-color: rgba(220, 38, 38, 0.22);
+  background: rgba(239, 68, 68, 0.035);
+}
+
+.ops-fold-trigger {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  padding: 7px 9px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  color: var(--text-primary, #0f172a);
+}
+
+.ops-fold-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ops-fold-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex: none;
+}
+
+.ops-fold-dot.is-danger { background: #dc2626; }
+
+.ops-fold-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-primary, #0f172a);
+  white-space: nowrap;
+}
+
+.ops-fold-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.ops-fold-summary {
+  font-size: 11px;
+  font-weight: 600;
+  color: #b91c1c;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.ops-fold-chevron {
+  width: 12px;
+  height: 12px;
+  color: var(--text-muted, #64748b);
+  flex: none;
+  transition: transform 160ms ease;
+}
+
+.ops-fold-chevron.is-open {
+  transform: rotate(180deg);
+}
+
+.ops-fold-body {
+  padding: 2px 9px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
+}
+
+.ops-link-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 5px;
+}
+
+.ops-link-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border: 1px solid rgba(15, 23, 42, 0.07);
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.68);
+  color: var(--text-primary, #0f172a);
+  font-size: 11px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.ops-link-row:hover {
+  border-color: rgba(220, 38, 38, 0.36);
+}
+
+.ops-link-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex: none;
+}
+
+.ops-link-dot.is-danger { background: #dc2626; }
+.ops-link-dot.is-warn { background: #d97706; }
+
+.ops-link-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.ops-link-tag {
+  flex: none;
+  font-size: 10px;
+  font-weight: 700;
+  color: #b91c1c;
+}
+
+.ops-link-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: var(--text-muted, #64748b);
+}
+
+.ops-link-go {
+  border: 0;
+  background: transparent;
+  color: #b91c1c;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  padding: 0;
+}
+
+:global(:root[data-theme='dark']) .ops-fold-section {
+  border-color: rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+:global(:root[data-theme='dark']) .ops-fold-section.is-open {
+  border-color: rgba(248, 113, 113, 0.30);
+  background: rgba(239, 68, 68, 0.08);
+}
+
+:global(:root[data-theme='dark']) .ops-fold-summary,
+:global(:root[data-theme='dark']) .ops-link-tag,
+:global(:root[data-theme='dark']) .ops-link-go {
+  color: #fca5a5;
+}
+
+:global(:root[data-theme='dark']) .ops-link-row {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.08);
+  color: #f1f5f9;
 }
 </style>

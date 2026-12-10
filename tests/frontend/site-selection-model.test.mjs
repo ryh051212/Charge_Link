@@ -341,3 +341,37 @@ test('compareSitingSolvers 校验前端分支定界全局精确解胜过局部�
   assert.ok(exactPlan)
   assert.deepEqual(exactPlan.selectedIds, ['B', 'C'])
 })
+
+test('buildComparisonPlans 支持将用户多选暂存站点聚合为当前方案且自动去重与过滤无效ID', () => {
+  const zoneGridIds = ['G1', 'G2', 'G3']
+  const gridBaselines = {
+    G1: { minMinutes: 15 },
+    G2: { minMinutes: 16 },
+    G3: { minMinutes: 18 },
+  }
+  const demandByGridId = { G1: 10, G2: 20, G3: 10 }
+  const candidates = [
+    { id: 'c_a', code: 'S01', defaultChecklist: { parking: 'passed', land: 'passed', roadAccess: 'passed', power: 'passed' } },
+    { id: 'c_b', code: 'S02', defaultChecklist: { parking: 'passed', land: 'passed', roadAccess: 'passed', power: 'passed' } },
+  ]
+  const candidateTravelMinutes = {
+    c_a: { G1: 5, G2: 14, G3: 15 },
+    c_b: { G1: 14, G2: 6, G3: 15 },
+  }
+
+  const plans = buildComparisonPlans({
+    zoneGridIds,
+    candidates,
+    gridBaselines,
+    candidateTravelMinutes,
+    demandByGridId,
+    stagedCandidateIds: ['c_a', 'unknown_id', 'c_b', 'c_a'],
+    maxStations: 2,
+  })
+  const stagedPlan = plans.find(p => p.key === 'staged_current')
+  assert.ok(stagedPlan)
+  assert.equal(stagedPlan.isStagedCustom, true)
+  assert.deepEqual(stagedPlan.selectedIds, ['c_a', 'c_b'])
+  assert.equal(stagedPlan.label, '当前方案（S01 + S02）')
+  assert.equal(stagedPlan.evaluation.planCoveragePct, 75)
+})
