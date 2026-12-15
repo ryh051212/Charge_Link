@@ -21,9 +21,14 @@ import RegionCompareModal from './features/map/components/RegionCompareModal.vue
 import {
   evaluateSiteSelectionPoint,
   fetchDistrictBuildableOverview,
+  fetchLiveTrafficStatus,
   fetchRegions,
   fetchSiteSelectionScenario,
 } from './features/map/api/mapData.js'
+import {
+  formatLiveTrafficSummary,
+  resolveBeijingTimeSnapshot,
+} from './features/service/models/liveClock.js'
 import { pointInPolygonRings } from './features/map/models/hexGrid.js'
 import { createDefault3DConfig } from './features/map/models/map3dStyle.js'
 import {
@@ -2704,12 +2709,118 @@ function selectTab(tabKey) {
 }
 
 // 更新日型筛选状态（响应子组件 change-day-type 事件）
+// 实时北京时间动态模式 + 高德实时路况状态（默认关闭，保持原有情景分析与测试口径不变）
+const liveMode = ref(false)
+const liveClockSnapshot = ref(resolveBeijingTimeSnapshot())
+const liveSimTick = ref(0)
+const liveTrafficVisible = ref(false)
+const liveTrafficData = ref(null)
+const liveTrafficSummary = computed(() => formatLiveTrafficSummary(liveTrafficData.value))
+
+let liveClockTimer = null
+let liveSimTimer = null
+let liveTrafficTimer = null
+let liveTrafficController = null
+
+function applyBeijingClockToScenario(snap) {
+  if (!snap) return
+  if (dayType.value !== snap.dayType) dayType.value = snap.dayType
+  if (timePeriod.value !== snap.timePeriod) timePeriod.value = snap.timePeriod
+  if (analysisHour.value !== snap.hour) analysisHour.value = snap.hour
+}
+
+function stopLiveModeTimers() {
+  if (liveClockTimer !== null) {
+    window.clearInterval(liveClockTimer)
+    liveClockTimer = null
+  }
+  if (liveSimTimer !== null) {
+    window.clearInterval(liveSimTimer)
+    liveSimTimer = null
+  }
+}
+
+function setLiveMode(enabled) {
+  const next = Boolean(enabled)
+  liveMode.value = next
+  stopLiveModeTimers()
+  if (!next) return
+  const nowSnap = resolveBeijingTimeSnapshot()
+  liveClockSnapshot.value = nowSnap
+  applyBeijingClockToScenario(nowSnap)
+  liveClockTimer = window.setInterval(() => {
+    const snap = resolveBeijingTimeSnapshot()
+    liveClockSnapshot.value = snap
+    applyBeijingClockToScenario(snap)
+  }, 1000)
+  liveSimTimer = window.setInterval(() => {
+    liveSimTick.value += 1
+  }, 6000)
+}
+
+function toggleLiveMode() {
+  setLiveMode(!liveMode.value)
+}
+
+function stopLiveTrafficRefresh() {
+  if (liveTrafficTimer !== null) {
+    window.clearInterval(liveTrafficTimer)
+    liveTrafficTimer = null
+  }
+  liveTrafficController?.abort()
+  liveTrafficController = null
+}
+
+async function refreshLiveTrafficData({ force = false } = {}) {
+  liveTrafficController?.abort()
+  const controller = new AbortController()
+  liveTrafficController = controller
+  const targetRegion = activeRegionId.value
+  try {
+    const payload = await fetchLiveTrafficStatus({
+      region: targetRegion,
+      force,
+      signal: controller.signal,
+    })
+    if (controller.signal.aborted || targetRegion !== activeRegionId.value) return
+    liveTrafficData.value = payload
+  } catch (err) {
+    if (controller.signal.aborted || err?.name === 'AbortError') return
+    liveTrafficData.value = { ok: false, configured: false }
+  } finally {
+    if (liveTrafficController === controller) liveTrafficController = null
+  }
+}
+
+function toggleLiveTraffic() {
+  const next = !liveTrafficVisible.value
+  liveTrafficVisible.value = next
+  demandMapRef.value?.setLiveTrafficVisible?.(next)
+  stopLiveTrafficRefresh()
+  if (next) {
+    void refreshLiveTrafficData()
+    liveTrafficTimer = window.setInterval(() => {
+      if (liveTrafficVisible.value) {
+        void refreshLiveTrafficData()
+      }
+    }, 180000)
+  }
+}
+
+watch(activeRegionId, () => {
+  if (liveTrafficVisible.value) {
+    void refreshLiveTrafficData()
+  }
+})
+
 function changeDayType(nextDayType) {
+  if (liveMode.value) setLiveMode(false)
   dayType.value = nextDayType
 }
 
 // 更新时段筛选状态（响应子组件 change-time-period 事件）
 function changeTimePeriod(nextPeriod) {
+  if (liveMode.value) setLiveMode(false)
   timePeriod.value = nextPeriod
   if (hourToTimePeriod(analysisHour.value) !== nextPeriod) {
     analysisHour.value = getTimePeriodHourRange(nextPeriod).defaultHour
@@ -2718,6 +2829,7 @@ function changeTimePeriod(nextPeriod) {
 
 function changeAnalysisHour(nextHour) {
   if (!Number.isFinite(nextHour)) return
+  if (liveMode.value) setLiveMode(false)
   analysisHour.value = Math.max(0, Math.min(23, Math.floor(nextHour)))
   timePeriod.value = hourToTimePeriod(analysisHour.value)
 }
@@ -2974,6 +3086,7 @@ function exportAnalysis() {
 
 // 处理需求页「重置」点击事件：留在当前页签恢复默认日型/时段、网格边长、POI 筛选、选中网格与测量结果
 function resetFilters() {
+  if (liveMode.value) setLiveMode(false)
   // 恢复默认日型与时段（不强行切走当前需求页签）
   dayType.value = DEFAULT_STATE.dayType
   timePeriod.value = DEFAULT_STATE.timePeriod
@@ -3002,6 +3115,8 @@ onBeforeUnmount(() => {
   // 移除挂载时注册的全局事件监听，防止内存泄漏或卸载后误触发回调
   window.removeEventListener('hashchange', syncHashFromUrl)
   window.removeEventListener('keydown', handleSiteKeydown)
+  stopLiveModeTimers()
+  stopLiveTrafficRefresh()
   authCheckController?.abort()
   authCheckController = null
   inboxState.dispose()
@@ -3072,9 +3187,15 @@ onBeforeUnmount(() => {
     :profile-workspace="profileWorkspaceSummary"
     :regions="availableRegions"
     :active-region-id="activeRegionId"
+    :live-mode="liveMode"
+    :live-clock-text="liveClockSnapshot.shortClockText"
+    :live-traffic-visible="liveTrafficVisible"
+    :live-traffic-summary="liveTrafficSummary"
     @select-tab="selectTab"
     @select-region="handleSelectRegion"
     @open-region-compare="regionCompareOpen = true"
+    @toggle-live-mode="toggleLiveMode"
+    @toggle-live-traffic="toggleLiveTraffic"
     @change-day-type="changeDayType"
     @change-time-period="changeTimePeriod"
     @refresh-service="refreshServiceView"
@@ -3121,6 +3242,8 @@ onBeforeUnmount(() => {
         :operational-impact="operationalImpact"
         :active-region-id="activeRegionId"
         :active-region-meta="activeRegionMeta"
+        :live-traffic-visible="liveTrafficVisible"
+        :live-traffic-summary="liveTrafficSummary"
         @change-hour="changeAnalysisHour"
         @select-grid="selectGrid"
         @select-inbox-station="inboxState.selectStationFromMap"
@@ -3228,6 +3351,8 @@ onBeforeUnmount(() => {
           :station-survey="selectedStationSurvey"
           :active-dispatch="collabActiveDispatch"
           :operational-impact="operationalImpact"
+          :live-mode="liveMode"
+          :live-tick="liveSimTick"
           @close="clearServiceStation"
           @change-hour="changeAnalysisHour"
           @open-full-24h="handleOpenFull24hStationView"

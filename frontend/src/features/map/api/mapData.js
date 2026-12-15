@@ -144,6 +144,22 @@ export async function fetchStationRoadAnnotations({ region = null, signal } = {}
   return data
 }
 
+// 请求高德实时交通态势摘要（180 秒缓存；未配置 Web 服务 Key 时返回 amap_tile_only 状态）
+export async function fetchLiveTrafficStatus({ region = null, force = false, signal } = {}) {
+  const base = force ? '/api/traffic/live?force=true' : '/api/traffic/live'
+  const response = await fetch(appendRegionQuery(base, region), {
+    method: 'GET',
+    signal,
+    headers: {
+      Accept: 'application/json',
+    },
+  })
+  if (!response.ok) {
+    throw new Error(`加载高德实时路况摘要失败（HTTP ${response.status}）`)
+  }
+  return response.json()
+}
+
 // 请求指定日型×时段情景的纯道路耗时（不计排队）10 分钟路网泰森分区与可重叠影响范围 JSON
 export async function fetchServiceVoronoi(scenarioKey = 'weekday_morning', { region = null, signal } = {}) {
   const safeKey = encodeURIComponent(String(scenarioKey || 'weekday_morning'))

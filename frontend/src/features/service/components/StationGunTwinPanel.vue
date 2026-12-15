@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   createStationTwinState,
   GUN_STATES,
+  stepStationTwinState,
 } from '../models/stationTwinSim.js'
 import { normalizeBayCode } from '../composables/useMobileCollabState.js'
 
@@ -41,6 +42,14 @@ const props = defineProps({
     type: Array,
     default: () => [],
   },
+  liveMode: {
+    type: Boolean,
+    default: false,
+  },
+  liveTick: {
+    type: Number,
+    default: 0,
+  },
 })
 
 const simState = ref(createStationTwinState({
@@ -62,6 +71,17 @@ watch(
     })
     hoveredGun.value = null
     tooltipStyle.value = null
+  },
+)
+
+// 实时模式心跳：每次 liveTick 推进数字孪生 1 步（SOC / 功率 / 枪位忙闲动态演进），同时叠加上层真实封枪
+watch(
+  () => props.liveTick,
+  (nextTick, prevTick) => {
+    if (!props.liveMode || nextTick === prevTick || !simState.value?.hasKnownGuns || !simState.value?.stationOpen) {
+      return
+    }
+    simState.value = stepStationTwinState(simState.value, 1)
   },
 )
 
@@ -237,6 +257,11 @@ onBeforeUnmount(() => {
         当前闭站（{{ simState.closedReason || '非营业' }}）：暂无在充车辆
       </div>
 
+      <div v-if="props.liveMode && simState.stationOpen" class="twin-live-strip" role="status">
+        <span class="twin-live-dot" aria-hidden="true"></span>
+        <span>实时动态推演中 · 功率与 SOC 持续演进（叠加真实移动端封枪）</span>
+      </div>
+
       <div class="groups-stack">
         <div v-for="group in gunGroups" :key="group.key" class="gun-group">
           <div class="group-head">
@@ -341,6 +366,29 @@ onBeforeUnmount(() => {
   color: #b45309;
   background: #fffbeb;
   border-color: #fde68a;
+}
+
+.twin-live-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 8px;
+  background: rgba(16, 185, 129, 0.1);
+  border: 1px solid rgba(16, 185, 129, 0.25);
+  color: #047857;
+  font-size: 11px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+
+.twin-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #10b981;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.22);
+  flex-shrink: 0;
 }
 
 .groups-stack {

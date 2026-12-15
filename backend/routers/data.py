@@ -22,6 +22,7 @@ from backend.paths import (
     resolve_scenario_asset_key,
 )
 from backend.siting import solve_greedy_max_coverage
+from backend.traffic_live import get_live_traffic_status
 
 router = APIRouter(tags=["data"])
 
@@ -482,3 +483,12 @@ def read_local_city3d_scene(
 ) -> dict[str, Any]:
     """按坐标、半径与研究区裁剪局部 3D 建筑、地标、路网与水系，返回轻量场景与统计。"""
     return clip_local_city3d_scene(lng=lng, lat=lat, radius_m=radiusM, region=region)
+
+
+@router.get("/api/traffic/live")
+def read_live_traffic_status(
+    region: str | None = Query(default=None, description="研究区 ID"),
+    force: bool = Query(default=False, description="是否跳过 3 分钟缓存强制刷新"),
+) -> dict[str, Any]:
+    """读取研究区高德实时交通态势摘要（未配 AMAP_WEB_SERVICE_KEY 时如实返回 tile_only）。"""
+    return get_live_traffic_status(region=region, force_refresh=force)

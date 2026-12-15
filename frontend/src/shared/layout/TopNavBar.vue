@@ -107,6 +107,22 @@ const props = defineProps({
     type: String,
     default: 'weidu',
   },
+  liveMode: {
+    type: Boolean,
+    default: false,
+  },
+  liveClockText: {
+    type: String,
+    default: '',
+  },
+  liveTrafficVisible: {
+    type: Boolean,
+    default: false,
+  },
+  liveTrafficSummary: {
+    type: String,
+    default: '',
+  },
 })
 
 const emit = defineEmits([
@@ -133,6 +149,8 @@ const emit = defineEmits([
   'logout',
   'select-region',
   'open-region-compare',
+  'toggle-live-mode',
+  'toggle-live-traffic',
 ])
 
 const isMonitoringTab = computed(() => props.activeTab === 'monitoring')
@@ -540,8 +558,46 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- 中区：左置平铺「工作日/周末 + 4 节点拖拉时间滑条」 + 右置 Felt 空间测量下拉菜单 -->
+    <!-- 中区：左置平铺「实时模式 + 实时路况 + 工作日/周末 + 4 节点拖拉时间滑条」 + 右置 Felt 空间测量下拉菜单 -->
     <div class="nav-center" aria-label="研究时段与空间测量工具">
+      <!-- 0. 实时北京时间联动 + 高德实时路况双开关 -->
+      <div class="live-controls-group">
+        <div class="felt-tip-host">
+          <button
+            type="button"
+            class="live-pill-btn"
+            :class="{ 'is-active': props.liveMode }"
+            :aria-pressed="props.liveMode"
+            aria-label="切换实时北京时间动态模式"
+            @click="emit('toggle-live-mode')"
+          >
+            <span class="live-pill-dot" aria-hidden="true"></span>
+            <span>{{ props.liveMode && props.liveClockText ? `实时 ${props.liveClockText}` : '实时' }}</span>
+          </button>
+          <div class="felt-hover-tip" role="tooltip">
+            <strong>{{ props.liveMode ? '正在按真实北京时间实时运行' : '开启真实时钟实时动态模式' }}</strong>
+            <span>自动对齐北京时间日型与时段，单站逐枪功率/SOC 持续动态推演，并叠加真实手机端 SSE 封枪</span>
+          </div>
+        </div>
+
+        <div class="felt-tip-host">
+          <button
+            type="button"
+            class="live-pill-btn is-traffic"
+            :class="{ 'is-active': props.liveTrafficVisible }"
+            :aria-pressed="props.liveTrafficVisible"
+            aria-label="切换高德实时路况图层"
+            @click="emit('toggle-live-traffic')"
+          >
+            <span>实时路况</span>
+          </button>
+          <div class="felt-hover-tip" role="tooltip">
+            <strong>高德官方实时交通路况</strong>
+            <span>{{ props.liveTrafficSummary || '叠加高德实时拥堵红黄绿瓦片，每 3 分钟自动刷新' }}</span>
+          </div>
+        </div>
+      </div>
+
       <!-- 1. 左侧平铺时间条件：日型切换 + 4 节点拖拉时间滑轨 -->
       <div class="day-capsule" role="radiogroup" aria-label="日型选择">
         <button
@@ -2106,5 +2162,79 @@ onBeforeUnmount(() => {
 
 :global(:root[data-theme="dark"]) .region-compare-entry {
   color: #60a5fa;
+}
+
+.live-controls-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.live-pill-btn {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  background: rgba(255, 255, 255, 0.88);
+  color: #334155;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.live-pill-btn:hover {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.24);
+  color: #0f172a;
+}
+
+.live-pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #94a3b8;
+  flex-shrink: 0;
+}
+
+.live-pill-btn.is-active {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.45);
+  color: #047857;
+}
+
+.live-pill-btn.is-active .live-pill-dot {
+  background: #10b981;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.25);
+}
+
+.live-pill-btn.is-traffic.is-active {
+  background: rgba(245, 158, 11, 0.15);
+  border-color: rgba(245, 158, 11, 0.5);
+  color: #b45309;
+}
+
+:global(:root[data-theme="dark"]) .live-pill-btn {
+  background: rgba(39, 39, 42, 0.86);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #cbd5e1;
+}
+
+:global(:root[data-theme="dark"]) .live-pill-btn.is-active {
+  background: rgba(16, 185, 129, 0.22);
+  border-color: rgba(52, 211, 153, 0.5);
+  color: #6ee7b7;
+}
+
+:global(:root[data-theme="dark"]) .live-pill-btn.is-traffic.is-active {
+  background: rgba(245, 158, 11, 0.24);
+  border-color: rgba(251, 191, 36, 0.55);
+  color: #fde68a;
 }
 </style>

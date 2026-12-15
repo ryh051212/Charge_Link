@@ -129,6 +129,14 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  liveTrafficVisible: {
+    type: Boolean,
+    default: false,
+  },
+  liveTrafficSummary: {
+    type: String,
+    default: '',
+  },
 })
 
 const emit = defineEmits([
@@ -211,6 +219,7 @@ let map = null
 let gridOriginMarker = null
 let satelliteLayer = null
 let roadNetLayer = null
+let trafficLayer = null
 let buildings3DLayer = null
 let selected2DStationHighlightMarker = null
 let resizeObserver = null
@@ -1722,6 +1731,26 @@ function focus3DStation(station) {
   }
 }
 
+function syncLiveTrafficLayer(visible = props.liveTrafficVisible) {
+  if (!trafficLayer) return
+  if (visible && !is3DMode.value) {
+    trafficLayer.show()
+  } else {
+    trafficLayer.hide()
+  }
+}
+
+function setLiveTrafficVisible(nextVisible) {
+  syncLiveTrafficLayer(Boolean(nextVisible))
+}
+
+watch(
+  [() => props.liveTrafficVisible, is3DMode],
+  ([visible]) => {
+    syncLiveTrafficLayer(visible)
+  },
+)
+
 function resetDemandFilters() {
   resetPoiFilters()
   setHexSideLength(HEX_SIDE_DEFAULT_M)
@@ -1748,6 +1777,7 @@ defineExpose({
   togglePoiVisibility,
   togglePoiCategory,
   resetDemandFilters,
+  setLiveTrafficVisible,
   handleSelectSearchSuggestion,
   setServiceMapMode,
   setVoronoiMode,
@@ -1818,6 +1848,12 @@ onMounted(async () => {
 
     satelliteLayer = new AMap.TileLayer.Satellite({ zIndex: 2, visible: false })
     roadNetLayer = new AMap.TileLayer.RoadNet({ zIndex: 3, visible: false })
+    trafficLayer = new AMap.TileLayer.Traffic({
+      zIndex: 12,
+      autoRefresh: true,
+      interval: 180,
+      visible: Boolean(props.liveTrafficVisible && !is3DMode.value),
+    })
     buildings3DLayer = new AMap.Buildings({
       zooms: [14, 20],
       zIndex: 45,
@@ -1843,6 +1879,7 @@ onMounted(async () => {
         AMap.createDefaultLayer(),
         satelliteLayer,
         roadNetLayer,
+        trafficLayer,
         buildings3DLayer,
       ],
     })
@@ -1939,6 +1976,7 @@ onBeforeUnmount(() => {
   }
   satelliteLayer = null
   roadNetLayer = null
+  trafficLayer = null
   buildings3DLayer = null
 })
 
@@ -2336,6 +2374,21 @@ onBeforeUnmount(() => {
           {{ selectedRoadDetail.reasons.join(' · ') }}
         </div>
       </aside>
+
+      <div
+        v-if="props.liveTrafficVisible && !is3DMode && !isInboxTab"
+        class="live-traffic-hud"
+        role="status"
+        aria-label="高德实时路况状态"
+      >
+        <span class="live-traffic-swatches" aria-hidden="true">
+          <i style="background:#10b981"></i>
+          <i style="background:#f59e0b"></i>
+          <i style="background:#ef4444"></i>
+          <i style="background:#991b1b"></i>
+        </span>
+        <span>{{ props.liveTrafficSummary || '高德实时路况 · 每 3 分钟自动刷新' }}</span>
+      </div>
 
       <!-- 仿 Felt 风格左下角统一比例尺（2D 高德与 3D MapLibre 实景模式共用，置于左侧浮岛右缘下方，与图例胶囊上下错开零遮挡） -->
       <div class="felt-scale-bar" aria-label="地图比例尺">
@@ -3151,6 +3204,47 @@ onBeforeUnmount(() => {
   text-shadow:
     0 0 3px rgba(255, 255, 255, 0.95),
     0 1px 2px rgba(255, 255, 255, 0.9);
+}
+
+.live-traffic-hud {
+  position: absolute;
+  top: 112px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 26;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.09);
+  backdrop-filter: blur(12px);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #0f172a;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.live-traffic-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.live-traffic-swatches i {
+  width: 8px;
+  height: 4px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+:global(:root[data-theme="dark"]) .live-traffic-hud {
+  background: rgba(24, 34, 48, 0.9);
+  border-color: rgba(148, 163, 184, 0.24);
+  color: #e2e8f0;
 }
 
 /* 仿 Felt 右下角横向地图控制条：微缩底图 + 3D + 蓝纸飞机定位 + 横向 − / + + 悬浮纯白圆 ? 按钮 */

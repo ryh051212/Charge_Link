@@ -985,3 +985,18 @@ L01 v3 的八组资产位于 `Cl资产整理/99_新数据待整理/魏都区新�
 - **本轮验证**（`D:\jstrae\项目学习\ChargeLink` 执行 `npm run quality` + 1440×900 真机全项复测）：
   - 自动化质量检查：项目结构、Vite 生产构建、前端测试（194 passed / 0 failed）、后端测试（94 passed / 0 failed）全部通过。
   - 真机浏览器回归验证：15 项真机复测点 **15/15 全部 FIXED/PASS**（`console.error: 0`、`pageerror: 0`、`HTTP >= 400: 0`）。
+
+### 实时北京时间动态模式、高德官方实时路况与阿里云生产部署（2026-12-15）
+
+在保留原有全部手动情景分析与离线口径的前提下，新增「实时北京时间动态模式」与「高德官方实时交通路况」，并完成阿里云 ECS（Ubuntu 22.04）生产上线：
+
+```text
+① 实时北京时间动态推演模式（顶部「● 实时」一键开关）
+   ├─ frontend/src/features/service/models/liveClock.js :: resolveBeijingTimeSnapshot()：严格按 Asia/Shanghai（UTC+8）解析真实日型、四时段与精确时分秒
+   ├─ frontend/src/shared/layout/TopNavBar.vue + frontend/src/App.vue：开启后自动对齐北京时间并每 1s 刷新时钟、每 6s 推进 liveSimTick；手动操作日型/时段/小时或重置时自动退出实时模式并在 onBeforeUnmount 完整清理定时器
+   └─ frontend/src/features/service/components/ServiceStationDrawer.vue + StationGunTwinPanel.vue：实时模式下每 6s 调用 stepStationTwinState 推进单站逐枪 SOC/功率/忙闲状态，并实时叠加手机端 SSE 真实封枪
+↓
+② 高德官方实时交通路况接入（顶部「实时路况」一键开关）
+   ├─ frontend/src/features/map/components/DemandMapCard.vue：实例化 AMap.TileLayer.Traffic（每 180s 自动刷新官方红黄绿实时拥堵瓦片）并展示顶部轻量路况 HUD
+   └─ backend/traffic_live.py + backend/routers/data.py :: GET /api/traffic/live + frontend/src/features/map/api/mapData.js：按研究区中心矩形调用高德矩形态势 API（180s 内存缓存）；未配置 AMAP_WEB_SERVICE_KEY 时如实返回 amap_tile_only，不编造虚假拥堵数值
+```

@@ -77,6 +77,14 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  liveMode: {
+    type: Boolean,
+    default: false,
+  },
+  liveTick: {
+    type: Number,
+    default: 0,
+  },
 })
 
 const emit = defineEmits(['close', 'change-hour', 'open-full-24h', 'dispatch-updated', 'fault-resolved'])
@@ -672,6 +680,8 @@ const entryPreviewRoadLabel = computed(() => (
         :day-type="props.dayType"
         :active-hour="props.activeHour"
         :locked-bays="props.lockedBays"
+        :live-mode="props.liveMode"
+        :live-tick="props.liveTick"
       />
 
       <!-- 2. 2×2 符号化基础参数 + 停车与入口导视 -->
