@@ -294,7 +294,6 @@ export function generateWeiduHexGrid(boundaryGeoJSON, requestedSideLengthM = HEX
           col,
           row,
           sideLengthM: s,
-          perimeterM:Number((6*s).toFixed(4)),
           areaKm2: Number(hexAreaKm2(s).toFixed(4)),
           centerLng: Number(centerLngLat[0].toFixed(6)),
           centerLat: Number(centerLngLat[1].toFixed(6)),
@@ -337,7 +336,6 @@ export function extractGridFeatureSummary(feature) {
   return {
     gridId: props.gridId.trim(),
     sideLengthM: toFiniteNumberOrNull(props.sideLengthM),
-    perimeterM:toFiniteNumberOrNull(props.perimeterM),
     areaKm2: toFiniteNumberOrNull(props.areaKm2),
     centerLng: toFiniteNumberOrNull(props.centerLng),
     centerLat: toFiniteNumberOrNull(props.centerLat),

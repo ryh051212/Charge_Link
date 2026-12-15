@@ -103,7 +103,7 @@ const stationSensitivity = computed(() => {
   return buildStationCountSensitivity({
     ...props.sensitivityInput,
     maxK: 5,
-    thresholdMinutes: 10,
+    thresholdMinutes: props.sensitivityInput.thresholdMinutes ?? 10,
     anchoredCandidateIds: sensitivityAnchor.value.ids,
     anchoredLabel: sensitivityAnchor.value.label,
   })
@@ -124,7 +124,7 @@ const budgetSensitivity = computed(() => {
   return buildBudgetSensitivity({
     ...props.sensitivityInput,
     maxStations: 5,
-    thresholdMinutes: 10,
+    thresholdMinutes: props.sensitivityInput.thresholdMinutes ?? 10,
     anchoredCandidateIds: sensitivityAnchor.value.ids,
     anchoredLabel: sensitivityAnchor.value.label,
   })
@@ -169,7 +169,7 @@ const sensitivitySummaryRows = computed(() => {
       {
         label: '当前覆盖',
         value: cur?.coveragePct != null ? `${cur.coveragePct}%` : '—',
-        delta: cur?.cumulativeGainPct > 0 ? `+${cur.cumulativeGainPct}%` : '无净增',
+        delta: cur?.cumulativeGainPct > 0 ? `+${cur.cumulativeGainPct} 百分点` : '无净增',
         accent: true,
       },
       {
@@ -194,13 +194,13 @@ const sensitivitySummaryRows = computed(() => {
       {
         label: '10 分覆盖',
         value: t10?.coveragePct != null ? `${t10.coveragePct}%` : '—',
-        delta: t10?.marginalGainPct > 0 ? `+${t10.marginalGainPct}%` : '无净增',
+        delta: t10?.marginalGainPct > 0 ? `+${t10.marginalGainPct} 百分点` : '无净增',
         accent: true,
       },
       {
         label: '最敏感标准',
         value: peak ? `${peak.thresholdMinutes} 分钟` : '—',
-        delta: peak?.marginalGainPct > 0 ? `净增 +${peak.marginalGainPct}%` : '增益平稳',
+        delta: peak?.marginalGainPct > 0 ? `净增 +${peak.marginalGainPct} 百分点` : '增益平稳',
         accent: false,
       },
       {
@@ -228,8 +228,8 @@ const sensitivitySummaryRows = computed(() => {
     },
     {
       label: '资金效率',
-      value: best?.gainPer100Wan != null ? `+${best.gainPer100Wan}%` : '—',
-      delta: '每百万元增幅',
+      value: best?.gainPer100Wan != null ? `+${best.gainPer100Wan} pp` : '—',
+      delta: '每百万元百分点',
       accent: false,
     },
   ]
@@ -251,7 +251,7 @@ const sensitivityShortConclusion = computed(() => {
   if (model.dimension === 'threshold') {
     const peak = model.peakPoint
     return peak
-      ? `${peak.thresholdMinutes} 分钟标准下补盲拉动最大（+${peak.marginalGainPct}%）`
+      ? `${peak.thresholdMinutes} 分钟标准下补盲拉动最大（+${peak.marginalGainPct} 个百分点）`
       : '不同车程标准下覆盖变化平稳'
   }
   const best = model.bestEffPoint
@@ -461,7 +461,7 @@ const stationRows = computed(() => {
 })
 
 function expandDock(tab = 'area') {
-  activeViewTab.value = tab === 'econ' ? 'econ' : 'area'
+  activeViewTab.value = ['area', 'econ', 'sensitivity'].includes(tab) ? tab : 'area'
   expanded.value = true
 }
 

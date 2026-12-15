@@ -484,9 +484,9 @@ def query_nearby_stations_for_ai(
     limit: int = 5,
     region: str | None = None,
 ) -> dict[str, Any]:
-    """查询指定地点或坐标附近的充电站（优先走 PostGIS 空间索引，不可用时安全回退 GeoJSON）。"""
-    safe_radius = max(100.0, min(10000.0, float(radius_m) if math.isfinite(float(radius_m)) else 1000.0))
-    safe_limit = max(1, min(10, int(limit or 5)))
+    """查询指定地点或坐标附近的充电站（优先走 PostGIS 按 region_id 隔离检索，不可用或未入库时安全回退 GeoJSON）。"""
+    safe_radius = max(100.0, min(10000.0, _safe_float(radius_m, 1000.0)))
+    safe_limit = max(1, min(10, _safe_int(limit, 5)))
     center_name = ""
 
     cleaned_kw = str(keyword or "").strip()
@@ -508,21 +508,24 @@ def query_nearby_stations_for_ai(
 
     source = "postgis"
     items: list[dict[str, Any]] = []
-    if effective_region == default_region:
-        try:
-            with get_db_connection() as conn:
-                items = find_nearby_stations(
-                    conn,
-                    lng=float(lng),
-                    lat=float(lat),
-                    radius_m=safe_radius,
-                    limit=safe_limit,
-                    public_only=bool(public_only),
-                )
-        except (DatabaseUnavailableError, psycopg2.Error):
-            items = []
+    db_queried_ok = False
+    try:
+        with get_db_connection() as conn:
+            items = find_nearby_stations(
+                conn,
+                lng=float(lng),
+                lat=float(lat),
+                radius_m=safe_radius,
+                limit=safe_limit,
+                public_only=bool(public_only),
+                region_id=effective_region,
+            )
+            db_queried_ok = True
+    except (DatabaseUnavailableError, psycopg2.Error):
+        items = []
 
-    if not items:
+    # 数据库不可用时强制回退 GeoJSON；非默认区在 PostGIS 查无结果时（可能尚未导入该区站点）亦尝试回退
+    if not db_queried_ok or (not items and effective_region != default_region):
         fallback_items = _find_nearby_stations_from_geojson(
             lng=float(lng),
             lat=float(lat),
@@ -531,7 +534,7 @@ def query_nearby_stations_for_ai(
             public_only=bool(public_only),
             region=effective_region,
         )
-        if fallback_items:
+        if not db_queried_ok or fallback_items:
             items = fallback_items
             source = "geojson_fallback"
 
@@ -782,10 +785,14 @@ def run_siting_plan_for_ai(
     }
 
 
+# 与前端 site-selection-router.mjs / siteSelection.js 同口径站型参数（同时率 0.60 / 功率因数 0.90）：
+# - micro: 4 枪 × 60 kW = 240 kW -> 160 kVA
+# - standard: 10 枪 × 120 kW = 1200 kW -> 800 kVA
+# - hub: 20 枪 × 240 kW = 4800 kW -> 3500 kVA（满足 3200 kVA 需求）
 _STATION_TIER_COST_PROFILE: dict[str, dict[str, float]] = {
-    "micro": {"capex_wan": 48.0, "transformer_kva": 200.0, "queue_min": 6.5},
-    "standard": {"capex_wan": 115.0, "transformer_kva": 800.0, "queue_min": 4.2},
-    "hub": {"capex_wan": 320.0, "transformer_kva": 3150.0, "queue_min": 2.4},
+    "micro": {"capex_wan": 48.0, "transformer_kva": 160.0, "gun_count": 4.0, "gun_power_kw": 60.0},
+    "standard": {"capex_wan": 115.0, "transformer_kva": 800.0, "gun_count": 10.0, "gun_power_kw": 120.0},
+    "hub": {"capex_wan": 320.0, "transformer_kva": 3500.0, "gun_count": 20.0, "gun_power_kw": 240.0},
 }
 
 _REJECT_REASON_LABELS: dict[str, str] = {
@@ -824,7 +831,7 @@ def optimize_siting_plan_for_ai(
         region=region,
     )
 
-    # 结合片区参考系数为各候选点填充估算单站投资、配变负荷与高峰排队时长
+    # 结合片区地价系数与候选点覆盖需求负荷，估算单站建设投资、配变容量与高峰排队时长
     zone_cost_factor = {
         "zone_center": 1.12,
         "zone_east": 1.05,
@@ -832,12 +839,21 @@ def optimize_siting_plan_for_ai(
         "zone_north": 0.94,
         "zone_west": 0.90,
     }
+    demand_by_grid_id = {g.grid_id: g.demand for g in grids}
+    gun_count = max(1.0, profile["gun_count"])
     enriched_candidates: list[SitingCandidateInput] = []
     for cand in base_candidates:
         meta = candidate_by_id.get(cand.candidate_id) or {}
         factor = zone_cost_factor.get(str(meta.get("zoneId") or ""), 1.0)
         est_capex = round(profile["capex_wan"] * factor, 1)
-        est_queue = round(profile["queue_min"] * (1.15 if factor > 1.05 else 0.95), 1)
+        # 按候选点阈值内可覆盖网格需求之和与枪位供给估算相对负荷率与排队分钟
+        covered_demand = sum(
+            demand_by_grid_id.get(gid, 0.0)
+            for gid, mins in cand.travel_minutes_by_grid.items()
+            if mins is not None and 0.0 <= mins <= safe_threshold
+        )
+        load_ratio = min(0.95, covered_demand / max(1.0, gun_count * 12.0))
+        est_queue = round(max(0.0, (load_ratio - 0.55) * 28.0), 1) if load_ratio > 0.55 else 0.0
         enriched_candidates.append(
             SitingCandidateInput(
                 candidate_id=cand.candidate_id,
@@ -1012,8 +1028,8 @@ def compare_regions_for_ai(
                     baseline_cov_pct = round(b_rate * 100, 1)
                 if isinstance(f_rate, (int, float)):
                     after_two_cov_pct = round(f_rate * 100, 1)
-                if baseline_cov_pct is not None and after_two_cov_pct is not None:
-                    two_gain_pct = round(after_two_cov_pct - baseline_cov_pct, 1)
+                if isinstance(b_rate, (int, float)) and isinstance(f_rate, (int, float)):
+                    two_gain_pct = round((f_rate - b_rate) * 100, 1)
                 selected_names = [
                     str((cand_by_id.get(cid) or {}).get("shortName") or (cand_by_id.get(cid) or {}).get("name") or cid)
                     for cid in (greedy.get("selected_candidate_ids") or [])
@@ -1089,15 +1105,21 @@ def inspect_station_ops_for_ai(
             "message": "数据库当前未连接，暂无法读取实时故障与封枪工单，请确认 PostgreSQL 已启动。",
         }
 
+    default_region, _ = load_regions_registry()
+    # 先汇总当前研究区全量异常站点 ID（避免按关键词过滤后把周边其他故障/封枪站误推为改道替代站）
+    all_abnormal_ids: set[str] = set()
     grouped: dict[str, dict[str, Any]] = {}
     for rep in active_reports:
         st_id = str(rep.get("station_id") or "").strip()
         st_name = str(rep.get("station_name") or "").strip() or st_id or "未命名站点"
-        if cleaned_kw and cleaned_kw not in st_name.lower() and cleaned_kw not in st_id.lower():
-            continue
-        # 若当前不是默认区且站表已加载，仅保留属于当前研究区的站点（防止混入其他城市工单）
         matched_st = stations_by_id.get(st_id) or stations_by_name.get(st_name)
-        if effective_region != DEFAULT_REGION_ID and stations_by_id and matched_st is None:
+        if effective_region != default_region and stations_by_id and matched_st is None:
+            continue
+        if st_id:
+            all_abnormal_ids.add(st_id)
+        if matched_st and matched_st.get("station_id"):
+            all_abnormal_ids.add(str(matched_st["station_id"]))
+        if cleaned_kw and cleaned_kw not in st_name.lower() and cleaned_kw not in st_id.lower():
             continue
 
         key = st_id or st_name
@@ -1123,7 +1145,7 @@ def inspect_station_ops_for_ai(
         if not entry["fault_labels"] and rep.get("category"):
             entry["fault_labels"].add(str(rep.get("category")))
 
-    abnormal_ids = {item["station_id"] for item in grouped.values()}
+    abnormal_ids = all_abnormal_ids | {item["station_id"] for item in grouped.values()}
     candidates_list = list(grouped.values())
     if only_sealed:
         candidates_list = [item for item in candidates_list if len(item["sealed_bays"]) > 0]
@@ -1216,6 +1238,35 @@ def save_siting_plan_for_ai(
             candidate_ids = [site["id"] for site in computed_plan.get("sites") or []]
             if coverage_rate is None:
                 coverage_rate = computed_plan.get("final_coverage_rate")
+    elif candidate_ids and coverage_rate is None and not load_err and raw is not None:
+        # 显式传入 selected_candidate_ids 且未提供 coverage_rate 时，按当前需求权重精确复算覆盖率
+        grids, cand_inputs, _, _ = _build_weighted_siting_inputs(
+            raw,
+            actual_scenario,
+            region=region,
+            require_coordinates=False,
+        )
+        selected_set = set(candidate_ids)
+        cand_map = {c.candidate_id: c.travel_minutes_by_grid for c in cand_inputs if c.candidate_id in selected_set}
+        total_w = sum(g.demand for g in grids if g.demand >= 0)
+        covered_w = 0.0
+        for g in grids:
+            if g.demand < 0:
+                continue
+            is_cov = (
+                g.baseline_travel_minutes is not None
+                and 0.0 <= g.baseline_travel_minutes <= safe_threshold
+            )
+            if not is_cov:
+                for mins_map in cand_map.values():
+                    m = mins_map.get(g.grid_id)
+                    if m is not None and 0.0 <= m <= safe_threshold:
+                        is_cov = True
+                        break
+            if is_cov:
+                covered_w += g.demand
+        if total_w > 0:
+            coverage_rate = covered_w / total_w
 
     safe_cov: float | None = None
     if coverage_rate is not None and not isinstance(coverage_rate, bool):
@@ -1246,6 +1297,7 @@ def save_siting_plan_for_ai(
     snapshot = {
         "source": "ai_assistant",
         "scenario": actual_scenario,
+        "candidates": snapshot_sites,
         "presetSites": snapshot_sites,
     }
 

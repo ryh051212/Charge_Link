@@ -77,6 +77,14 @@ const props = defineProps({
     type: Number,
     default: 0,
   },
+  stationCount: {
+    type: Number,
+    default: null,
+  },
+  substationCount: {
+    type: Number,
+    default: null,
+  },
 })
 
 const emit = defineEmits([
@@ -103,7 +111,7 @@ const emit = defineEmits([
 const POI_SHORT_LABELS = {
   residential: '居住',
   work: '工作',
-  shopping: '购物',
+  commercial: '购物',
   leisure: '休闲',
   public_service: '公服',
 }
@@ -426,7 +434,7 @@ onBeforeUnmount(() => {
               </svg>
             </span>
             <span class="rp-layer-name">电网变电站</span>
-            <span class="rp-layer-count">21</span>
+            <span v-if="props.substationCount != null" class="rp-layer-count">{{ props.substationCount }}</span>
             <span class="rp-eye" :class="{ 'is-on': props.layerState?.showSubstations }" aria-hidden="true">
               <svg v-if="props.layerState?.showSubstations" viewBox="0 0 16 16" width="14" height="14" fill="none">
                 <path d="M1.8 8s2.4-4 6.2-4 6.2 4 6.2 4-2.4 4-6.2 4-6.2-4-6.2-4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
@@ -452,7 +460,7 @@ onBeforeUnmount(() => {
               </svg>
             </span>
             <span class="rp-layer-name">既有充电站</span>
-            <span class="rp-layer-count">247</span>
+            <span v-if="props.stationCount != null" class="rp-layer-count">{{ props.stationCount }}</span>
             <span class="rp-eye" :class="{ 'is-on': props.layerState?.stationsVisible }" aria-hidden="true">
               <svg v-if="props.layerState?.stationsVisible" viewBox="0 0 16 16" width="14" height="14" fill="none">
                 <path d="M1.8 8s2.4-4 6.2-4 6.2 4 6.2 4-2.4 4-6.2 4-6.2-4-6.2-4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
@@ -513,7 +521,7 @@ onBeforeUnmount(() => {
                   <rect x="2.5" y="5" width="11" height="8" rx="1.5" stroke="currentColor" stroke-width="1.4" />
                   <path d="M6 5V3.6A1.1 1.1 0 0 1 7.1 2.5h1.8A1.1 1.1 0 0 1 10 3.6V5" stroke="currentColor" stroke-width="1.35" />
                 </svg>
-                <svg v-else-if="cat.id === 'shopping'" viewBox="0 0 16 16" width="13" height="13" fill="none">
+                <svg v-else-if="cat.id === 'commercial'" viewBox="0 0 16 16" width="13" height="13" fill="none">
                   <path d="M3.5 5.8h9l-.7 7.2H4.2l-.7-7.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
                   <path d="M6 5.8V4.4a2 2 0 1 1 4 0v1.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
                 </svg>

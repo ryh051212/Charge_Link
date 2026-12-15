@@ -195,24 +195,38 @@ function extractGridCategoryShares(gridDetail) {
   return shares
 }
 
-// 将 S04 已估算的公共充电次数按网格 POI 份额分配，保留精度供全日累计。
-export function getGridChargingStartsByPeriod(gridDetail, dayType = 'weekday') {
+// 将 S04 已估算的公共充电次数按网格 POI 份额分配，支持按研究区 EV 保有量等比缩放。
+export function getGridChargingStartsByPeriod(
+  gridDetail,
+  dayType = 'weekday',
+  { evTotalVehicles = null, vehicleScaleFactor = null } = {},
+) {
   if (!Array.isArray(gridDetail?.ownerScaleBreakdown) || gridDetail.ownerScaleBreakdown.length === 0) return null
   const safeDay = DAY_TYPES.includes(dayType) ? dayType : 'weekday'
+  const scaleFactor = typeof vehicleScaleFactor === 'number' && Number.isFinite(vehicleScaleFactor) && vehicleScaleFactor > 0
+    ? vehicleScaleFactor
+    : resolveRegionVehicleScaleFactor(evTotalVehicles)
   const shares = extractGridCategoryShares(gridDetail)
   const startsByPeriod = {}
   for (const period of TIME_PERIODS) {
     startsByPeriod[period] = CATEGORY_IDS.reduce(
-      (sum, id) => sum + PERIOD_CHARGING_DEMAND_VEHICLES[id][safeDay][period] * shares[id],
+      (sum, id) => sum + PERIOD_CHARGING_DEMAND_VEHICLES[id][safeDay][period] * scaleFactor * shares[id],
       0,
     )
   }
   return startsByPeriod
 }
 
-// 组装单网格「时段功能区需求」雷达图数据（单位：辆，按格内五类 POI 守恒比例从 S04 全区需求拆分）
-export function getGridChargingDemandRadarData(gridDetail, dayType = 'weekday') {
+// 组装单网格「时段功能区需求」雷达图数据（单位：辆，按格内五类 POI 守恒比例与研究区保有量拆分）
+export function getGridChargingDemandRadarData(
+  gridDetail,
+  dayType = 'weekday',
+  { evTotalVehicles = null, vehicleScaleFactor = null } = {},
+) {
   const safeDay = DAY_TYPES.includes(dayType) ? dayType : 'weekday'
+  const scaleFactor = typeof vehicleScaleFactor === 'number' && Number.isFinite(vehicleScaleFactor) && vehicleScaleFactor > 0
+    ? vehicleScaleFactor
+    : resolveRegionVehicleScaleFactor(evTotalVehicles)
   const shares = extractGridCategoryShares(gridDetail)
   const axes = POI_CATEGORIES.map(category => ({
     id: category.id,
@@ -223,7 +237,7 @@ export function getGridChargingDemandRadarData(gridDetail, dayType = 'weekday') 
   let maxAxisVal = 0
   const series = TIME_PERIODS.map(periodId => {
     const points = axes.map(axis => {
-      const districtVehicles = PERIOD_CHARGING_DEMAND_VEHICLES[axis.id]?.[safeDay]?.[periodId] ?? 0
+      const districtVehicles = (PERIOD_CHARGING_DEMAND_VEHICLES[axis.id]?.[safeDay]?.[periodId] ?? 0) * scaleFactor
       const vehicles = Number((districtVehicles * (shares[axis.id] ?? 0)).toFixed(2))
       if (vehicles > maxAxisVal) maxAxisVal = vehicles
       return {
@@ -362,14 +376,21 @@ export function getTimePeriodHourRange(timePeriod = 'morning') {
 }
 
 // 组装单网格「24 小时需求曲线」分小时堆叠面积与总需求折线数据（单位：辆/时，与单网格雷达图严格守恒）
-export function getGridHourlyDemandCurve(gridDetail, dayType = 'weekday') {
+export function getGridHourlyDemandCurve(
+  gridDetail,
+  dayType = 'weekday',
+  { evTotalVehicles = null, vehicleScaleFactor = null } = {},
+) {
   const safeDay = DAY_TYPES.includes(dayType) ? dayType : 'weekday'
+  const scaleFactor = typeof vehicleScaleFactor === 'number' && Number.isFinite(vehicleScaleFactor) && vehicleScaleFactor > 0
+    ? vehicleScaleFactor
+    : resolveRegionVehicleScaleFactor(evTotalVehicles)
   const shares = extractGridCategoryShares(gridDetail)
 
   const dailyVehiclesByCat = {}
   for (const cat of POI_CATEGORIES) {
     const periodValues = PERIOD_CHARGING_DEMAND_VEHICLES[cat.id]?.[safeDay] || {}
-    const districtDaily = TIME_PERIODS.reduce((sum, p) => sum + (periodValues[p] ?? 0), 0)
+    const districtDaily = TIME_PERIODS.reduce((sum, p) => sum + (periodValues[p] ?? 0) * scaleFactor, 0)
     dailyVehiclesByCat[cat.id] = districtDaily * (shares[cat.id] ?? 0)
   }
 
@@ -436,7 +457,7 @@ export function getDistrictHourlyDemandCurve(dayType = 'weekday', { evTotalVehic
     : resolveRegionVehicleScaleFactor(evTotalVehicles)
   const unitScale = 100
   const yMaxHundreds = scaleFactor === 1 ? 4 : computeNiceFourStepMax(4 * scaleFactor * 0.85, 0.4)
-  const yTicks = scaleFactor === 1 ? [0, 1, 2, 3, 4] : buildFourStepTicks(yMaxHundreds, false)
+  const yTicks = scaleFactor === 1 ? [0, 1, 2, 3, 4] : buildFourStepTicks(yMaxHundreds, true)
 
   const dailyVehiclesByCat = {}
   for (const cat of POI_CATEGORIES) {

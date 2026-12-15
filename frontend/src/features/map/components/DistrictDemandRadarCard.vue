@@ -52,7 +52,7 @@ const isGridMode = computed(() => chartScope.value === 'grid' && hasGridRadarDat
 // 【① 读取雷达图数据】选中六边形时按格内 POI 占比实时拆分（单位：辆），未选或切全区时展示全区（单位：百辆）
 const radarData = computed(() => (
   isGridMode.value
-    ? getGridChargingDemandRadarData(props.gridDetail, props.dayType)
+    ? getGridChargingDemandRadarData(props.gridDetail, props.dayType, { evTotalVehicles: props.evTotalVehicles })
     : getDistrictChargingDemandRadarData(props.dayType, { evTotalVehicles: props.evTotalVehicles })
 ))
 

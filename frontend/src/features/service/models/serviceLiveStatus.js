@@ -606,7 +606,7 @@ function computeDistrictAveragePriceByPeriod(stations) {
     for (const st of list) {
       if (st?.statusKey === 'unavailable') continue
       const price = st?.totalPriceByPeriod?.[period]
-      if (typeof price === 'number' && Number.isFinite(price) && price > 0) {
+      if (typeof price === 'number' && Number.isFinite(price) && price >= 0) {
         sum += price
         count += 1
       }

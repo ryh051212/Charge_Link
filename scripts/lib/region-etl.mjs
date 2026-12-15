@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { generateWeiduHexGrid, HEX_SIDE_DEFAULT_M, pointInPolygonRings } from '../../frontend/src/features/map/models/hexGrid.js'
+import { buildGridDemandSnapshot, spatialIndexPointsToHexGrid } from '../../frontend/src/features/map/models/gridDemand.js'
 import {
   classifyAmapTti,
   classifyStationServiceCapability,
@@ -233,14 +234,23 @@ export function convertStationsCsvToGeoJSON(csvText, boundaryGeoJSON = null) {
     const installedKw = (dcGuns ?? 0) * (dcKw ?? 0) + (acGuns ?? 0) * (acKw ?? 0)
     const elecFee = parseOptionalNumber(row.elec_fee_flat_cny_kwh)
     const svcFee = parseOptionalNumber(row.service_fee_cny_kwh)
-    const totalFee = elecFee !== null || svcFee !== null
-      ? roundTo((elecFee ?? 0.62) + (svcFee ?? 0.38), 2)
+    // 严格区分缺失值与默认价：仅在电费与服务费均已知时合成综合分时电价
+    const totalFee = elecFee !== null && svcFee !== null
+      ? roundTo(elecFee + svcFee, 2)
       : null
 
     let acDcType = null
-    if (dcGuns && acGuns) acDcType = 'DC/AC混充'
-    else if (dcGuns && dcGuns > 0) acDcType = 'DC直流'
-    else if (acGuns && acGuns > 0) acDcType = 'AC交流'
+    let chargeType = null
+    if (dcGuns && acGuns) {
+      acDcType = 'DC/AC混充'
+      chargeType = 'mixed'
+    } else if (dcGuns && dcGuns > 0) {
+      acDcType = 'DC直流'
+      chargeType = 'fast'
+    } else if (acGuns && acGuns > 0) {
+      acDcType = 'AC交流'
+      chargeType = 'slow'
+    }
 
     const publicAccess = parseOptionalBool(row.public_access, true)
     const isSimulated = parseOptionalBool(row.is_simulated, true)
@@ -262,7 +272,7 @@ export function convertStationsCsvToGeoJSON(csvText, boundaryGeoJSON = null) {
         dc_guns: dcGuns,
         ac_guns: acGuns,
         ac_dc_type: acDcType,
-        charge_type: dcGuns && dcGuns > 0 ? 'fast' : (acGuns && acGuns > 0 ? 'slow' : null),
+        charge_type: chargeType,
         dc_gun_rated_kw: dcKw,
         ac_gun_rated_kw: acKw,
         max_gun_power_kw: maxKw,
@@ -420,18 +430,21 @@ export function buildRoadTopologyFromGeoJSON(roadsGeoJSON, refCenter) {
 
 // ----------------- 情景计算：S06 路网速度 + S07 泰森等时圈 -----------------
 
-function isStationOpenAtPeriod(props, timePeriod) {
+export function isStationOpenAtPeriod(props, timePeriod) {
   if (props.inside_boundary === false || props.public_access !== true) return false
   const flags = Array.isArray(props.scope_review_flags) ? props.scope_review_flags.filter(Boolean) : []
   if (flags.length > 0) return false
-  const hour = SCENARIO_CLOCK_HOURS[timePeriod] ?? 9
+  const sampleHour = (SCENARIO_CLOCK_HOURS[timePeriod] ?? 9) + 0.5
   const rawHours = String(props.opening_hours || '').trim()
   if (rawHours === '暂停开放' || props.daily_open_hours === 0) return false
   const m = rawHours.match(/(\d{1,2}):(\d{2})\s*[-–~至]\s*(\d{1,2}):(\d{2})/)
   if (m) {
     const startH = Number(m[1]) + Number(m[2]) / 60
     const endH = Number(m[3]) + Number(m[4]) / 60
-    if (endH > startH) return hour + 0.5 >= startH && hour + 0.5 <= endH
+    if (startH === endH) return true
+    if (endH > startH) return sampleHour >= startH && sampleHour < endH
+    // 跨午夜时段（例如 18:00-06:00）：晚间起点之后或次日终点之前均在营业窗口内
+    return sampleHour >= startH || sampleHour < endH
   }
   return true
 }
@@ -535,6 +548,7 @@ function buildScenarioSpeedRoadsAndAnnotations({
   const segGrid = new SpatialGrid(250)
   const routableEdges = []
   const reverseAdj = Array.from({ length: roadNetwork.nodes.length }, () => [])
+  const segmentsByPair = new Map()
 
   for (const e of roadNetwork.edges) {
     if (!e.motorVehicleCandidate) continue
@@ -545,20 +559,45 @@ function buildScenarioSpeedRoadsAndAnnotations({
     const fallbackFree = computeFreeFlowSpeedKmh({ highway: e.highway })?.freeFlowKmh || 30
     const secBySc = {}
     const ttiBySc = {}
+    const speedBySc = {}
     for (const sc of SCENARIO_DEFINITIONS) {
       const spd = scMap?.[sc.key]?.speedKmh || fallbackFree
       secBySc[sc.key] = (e.lengthM || 10) / (spd / 3.6)
       ttiBySc[sc.key] = scMap?.[sc.key]?.tti || 1.05
+      speedBySc[sc.key] = spd
     }
     const edgeIdx = routableEdges.length
     const [ax, ay] = nodeCoordsMetric[aIdx]
     const [bx, by] = nodeCoordsMetric[bIdx]
-    routableEdges.push({ aIdx, bIdx, ax, ay, bx, by, secBySc, ttiBySc })
+    routableEdges.push({
+      edgeIdx,
+      aIdx,
+      bIdx,
+      ax,
+      ay,
+      bx,
+      by,
+      roadName: e.name || '',
+      highway: e.highway || '',
+      secBySc,
+      ttiBySc,
+      speedBySc,
+    })
     reverseAdj[bIdx].push(edgeIdx)
-    segGrid.insertPoint((ax + bx) / 2, (ay + by) / 2, edgeIdx)
+
+    // 按无向节点对聚合同一物理路段上的全部有向边（双向路 2 条、单行道 1 条）
+    const pairKey = aIdx < bIdx ? `${aIdx}|${bIdx}` : `${bIdx}|${aIdx}`
+    let seg = segmentsByPair.get(pairKey)
+    if (!seg) {
+      seg = { aIdx, bIdx, ax, ay, bx, by, edgeIndices: [] }
+      segmentsByPair.set(pairKey, seg)
+      segGrid.insertPoint((ax + bx) / 2, (ay + by) / 2, seg)
+    }
+    seg.edgeIndices.push(edgeIdx)
   }
 
   const stationAnnotations = {}
+  const capabilityCountsByScenario = Object.fromEntries(SCENARIO_DEFINITIONS.map(sc => [sc.key, {}]))
   for (const stFeat of stationsGeoJSON.features || []) {
     const sp = stFeat.properties || {}
     const stId = String(sp.id || sp.source_id)
@@ -569,21 +608,21 @@ function buildScenarioSpeedRoadsAndAnnotations({
     let bestEdge = null
     let bestDist = Infinity
     for (const h of hits) {
-      const edge = routableEdges[h.item]
-      const d = Math.hypot((edge.ax + edge.bx) / 2 - sx, (edge.ay + edge.by) / 2 - sy)
+      const seg = h.item
+      const d = Math.hypot((seg.ax + seg.bx) / 2 - sx, (seg.ay + seg.by) / 2 - sy)
       if (d < bestDist) {
         bestDist = d
-        bestEdge = edge
+        bestEdge = routableEdges[seg.edgeIndices[0]]
       }
     }
 
-    const scenarios = {}
+    const byScenario = {}
     for (const sc of SCENARIO_DEFINITIONS) {
-      const tti = bestEdge ? roundTo(bestEdge.ttiBySc[sc.key], 2) : 1.05
-      const ttiMeta = classifyAmapTti(tti)
-      const speedKmh = bestEdge ? roundTo(40 / tti, 1) : 32
+      const tti = bestEdge ? roundTo(bestEdge.ttiBySc[sc.key], 2) : null
+      const ttiMeta = tti !== null ? classifyAmapTti(tti) : { key: 'unknown', label: '未知' }
+      const speedKmh = bestEdge ? roundTo(bestEdge.speedBySc[sc.key], 1) : null
       const inService = isStationOpenAtPeriod(sp, sc.timePeriod)
-      const reachableKm = inService && bestEdge ? roundTo((speedKmh / 6) * 1.4, 1) : 0
+      const reachableKm = inService && speedKmh !== null ? roundTo((speedKmh / 6) * 1.2, 1) : 0
       const cap = classifyStationServiceCapability({
         insideBoundary: sp.inside_boundary !== false,
         publicAccess: inService ? true : (sp.public_access === false ? false : null),
@@ -594,21 +633,58 @@ function buildScenarioSpeedRoadsAndAnnotations({
         reachable10MinRoadKm: reachableKm,
         peakShrinkPct: null,
       })
-      scenarios[sc.key] = {
+      capabilityCountsByScenario[sc.key][cap.tierKey] = (capabilityCountsByScenario[sc.key][cap.tierKey] || 0) + 1
+      byScenario[sc.key] = {
         inService,
-        avgTti: tti,
-        congestionLevel: ttiMeta.label,
-        serviceRoadSpeedKmh: speedKmh,
-        serviceRoadLabel: cap.tierLabel,
-        serviceCapabilityKey: cap.tierKey,
+        nearbyAvgTti: tti,
+        nearbyAvgSpeedKmh: speedKmh,
+        nearbyStatusKey: ttiMeta.key,
+        nearbyStatusLabel: ttiMeta.label,
+        reachable10MinRoadKm: reachableKm,
+        peakShrinkPct: null,
+        serviceCapabilityTier: cap.tierKey,
+        serviceCapabilityLabel: cap.tierLabel,
         serviceCapabilityTone: cap.tone,
-        reachableGridCount10Min: inService && bestEdge ? 12 : 0,
+        serviceCapabilitySummary: cap.summary || '',
       }
     }
     stationAnnotations[stId] = {
-      id: stId,
+      stationId: stId,
       name: sp.name,
-      scenarios,
+      snapStatus: bestEdge ? 'snapped' : 'unmatched',
+      snapDistanceM: bestEdge ? Math.round(bestDist) : null,
+      snappedRoadName: bestEdge?.roadName || null,
+      snappedHighwayLabel: bestEdge?.highway || null,
+      snappedGovTags: [],
+      byScenario,
+    }
+  }
+
+  // 与前端 serviceRoadNetwork.js::buildDistrictRoadCapabilitySummary 保持同结构汇总
+  const districtSummaryByScenario = {}
+  for (const sc of SCENARIO_DEFINITIONS) {
+    let speedSum = 0
+    let ttiSum = 0
+    let validCount = 0
+    const statusCounts = { smooth: 0, slow: 0, congested: 0, severe: 0 }
+    for (const feat of speedFeatures) {
+      const scVal = feat?.properties?.scenarios?.[sc.key]
+      if (!scVal || !Number.isFinite(scVal.speedKmh) || !Number.isFinite(scVal.tti)) continue
+      speedSum += scVal.speedKmh
+      ttiSum += scVal.tti
+      validCount += 1
+      if (Object.hasOwn(statusCounts, scVal.statusKey)) {
+        statusCounts[scVal.statusKey] += 1
+      }
+    }
+    districtSummaryByScenario[sc.key] = {
+      label: sc.label,
+      studyRoadCount: validCount,
+      avgSpeedKmh: validCount > 0 ? roundTo(speedSum / validCount, 1) : null,
+      avgTti: validCount > 0 ? roundTo(ttiSum / validCount, 2) : null,
+      statusCounts,
+      topBottlenecks: [],
+      capabilityCounts: capabilityCountsByScenario[sc.key],
     }
   }
 
@@ -627,6 +703,7 @@ function buildScenarioSpeedRoadsAndAnnotations({
         generatedAt: new Date().toISOString(),
         stationCount: Object.keys(stationAnnotations).length,
       },
+      districtSummaryByScenario,
       stations: stationAnnotations,
     },
     graph: { proj, nodeCoordsMetric, routableEdges, reverseAdj, segGrid },
@@ -638,20 +715,27 @@ function snapMetricToEdge(sx, sy, maxDistM, graph) {
   let best = null
   let bestDist = maxDistM
   for (const h of hits) {
-    const edge = graph.routableEdges[h.item]
-    const dx = edge.bx - edge.ax
-    const dy = edge.by - edge.ay
+    const seg = h.item
+    const dx = seg.bx - seg.ax
+    const dy = seg.by - seg.ay
     const lenSq = dx * dx + dy * dy
-    const t = lenSq > 1e-9 ? Math.max(0, Math.min(1, ((sx - edge.ax) * dx + (sy - edge.ay) * dy) / lenSq)) : 0
-    const px = edge.ax + t * dx
-    const py = edge.ay + t * dy
+    const t = lenSq > 1e-9 ? Math.max(0, Math.min(1, ((sx - seg.ax) * dx + (sy - seg.ay) * dy) / lenSq)) : 0
+    const px = seg.ax + t * dx
+    const py = seg.ay + t * dy
     const d = Math.hypot(sx - px, sy - py)
     if (d <= bestDist) {
       bestDist = d
-      best = { edge, fraction: t, distM: d }
+      best = { seg, fraction: t, distM: d }
     }
   }
-  return best
+  if (!best) return null
+  // 保留该物理路段上的全部合法有向边分支（双向路含正反两条，单行道仅含顺行一条）
+  const branches = best.seg.edgeIndices.map(edgeIdx => {
+    const edge = graph.routableEdges[edgeIdx]
+    const fraction = edge.aIdx === best.seg.aIdx ? best.fraction : 1 - best.fraction
+    return { edgeIdx, edge, fraction }
+  })
+  return { distM: best.distM, branches }
 }
 
 function buildSmoothVoronoiScenarios({
@@ -730,25 +814,23 @@ function buildSmoothVoronoiScenarios({
 
     for (let stIdx = 0; stIdx < available.length; stIdx += 1) {
       const stSnap = available[stIdx].snap
-      const edgeSec = stSnap.edge.secBySc[sc.key]
-      const baseCostA = stSnap.distM / accessWalkMps + stSnap.fraction * edgeSec
-      const baseCostB = stSnap.distM / accessWalkMps + (1 - stSnap.fraction) * edgeSec
-      if (baseCostA <= TRAVEL_LIMIT_SEC && baseCostA < multiDist[stSnap.edge.aIdx]) {
-        multiDist[stSnap.edge.aIdx] = baseCostA
-        multiOwner[stSnap.edge.aIdx] = stIdx
-        multiHeap.push(stSnap.edge.aIdx, baseCostA)
+      const stWalkSec = stSnap.distM / accessWalkMps
+      for (const br of stSnap.branches) {
+        const edgeSec = br.edge.secBySc[sc.key]
+        // 仅允许沿有向边 aIdx -> bIdx 顺行 fraction 段抵达站点，绝不逆行单行道
+        const baseCostA = stWalkSec + br.fraction * edgeSec
+        if (baseCostA <= TRAVEL_LIMIT_SEC && baseCostA < multiDist[br.edge.aIdx]) {
+          multiDist[br.edge.aIdx] = baseCostA
+          multiOwner[br.edge.aIdx] = stIdx
+          multiHeap.push(br.edge.aIdx, baseCostA)
+        }
+        let list = stationsByEdge.get(br.edgeIdx)
+        if (!list) {
+          list = []
+          stationsByEdge.set(br.edgeIdx, list)
+        }
+        list.push({ stIdx, fraction: br.fraction, walkSec: stWalkSec })
       }
-      if (baseCostB <= TRAVEL_LIMIT_SEC && baseCostB < multiDist[stSnap.edge.bIdx]) {
-        multiDist[stSnap.edge.bIdx] = baseCostB
-        multiOwner[stSnap.edge.bIdx] = stIdx
-        multiHeap.push(stSnap.edge.bIdx, baseCostB)
-      }
-      let list = stationsByEdge.get(stSnap.edge)
-      if (!list) {
-        list = []
-        stationsByEdge.set(stSnap.edge, list)
-      }
-      list.push(stIdx)
     }
 
     while (multiHeap.size > 0) {
@@ -771,32 +853,30 @@ function buildSmoothVoronoiScenarios({
       const cell = cells[idx]
       if (!cell.snap) continue
       const cs = cell.snap
-      const edgeSec = cs.edge.secBySc[sc.key]
       const walkSec = cs.distM / accessWalkMps
 
       let bestSec = Infinity
       let bestOwner = -1
 
-      const viaA = multiDist[cs.edge.aIdx] + (1 - cs.fraction) * edgeSec + walkSec
-      if (viaA < bestSec && multiOwner[cs.edge.aIdx] >= 0) {
-        bestSec = viaA
-        bestOwner = multiOwner[cs.edge.aIdx]
-      }
-      const viaB = multiDist[cs.edge.bIdx] + cs.fraction * edgeSec + walkSec
-      if (viaB < bestSec && multiOwner[cs.edge.bIdx] >= 0) {
-        bestSec = viaB
-        bestOwner = multiOwner[cs.edge.bIdx]
-      }
+      for (const oBr of cs.branches) {
+        const edgeSec = oBr.edge.secBySc[sc.key]
+        // 从采样格出发沿有向边 aIdx -> bIdx 顺行剩余 (1 - fraction) 段到达终点 bIdx
+        const viaB = multiDist[oBr.edge.bIdx] + (1 - oBr.fraction) * edgeSec + walkSec
+        if (viaB < bestSec && multiOwner[oBr.edge.bIdx] >= 0) {
+          bestSec = viaB
+          bestOwner = multiOwner[oBr.edge.bIdx]
+        }
 
-      // 补充同路段直达情形（站点与采样格落在同一条边上）
-      const sameEdgeStations = stationsByEdge.get(cs.edge)
-      if (sameEdgeStations) {
-        for (const stIdx of sameEdgeStations) {
-          const stSnap = available[stIdx].snap
-          const directSec = Math.abs(stSnap.fraction - cs.fraction) * edgeSec + walkSec + stSnap.distM / accessWalkMps
-          if (directSec < bestSec) {
-            bestSec = directSec
-            bestOwner = stIdx
+        // 同有向边直达情形：仅当站点位于车辆顺行前方（fraction >= oBr.fraction）时可直达
+        const sameEdgeStations = stationsByEdge.get(oBr.edgeIdx)
+        if (sameEdgeStations) {
+          for (const stEntry of sameEdgeStations) {
+            if (stEntry.fraction < oBr.fraction) continue
+            const directSec = (stEntry.fraction - oBr.fraction) * edgeSec + walkSec + stEntry.walkSec
+            if (directSec < bestSec) {
+              bestSec = directSec
+              bestOwner = stEntry.stIdx
+            }
           }
         }
       }
@@ -815,15 +895,15 @@ function buildSmoothVoronoiScenarios({
         const distNode = new Float64Array(nodeCount).fill(Infinity)
         const heap = new MinHeap()
         const stSnap = st.snap
-        const baseCostA = stSnap.distM / accessWalkMps + stSnap.fraction * stSnap.edge.secBySc[sc.key]
-        const baseCostB = stSnap.distM / accessWalkMps + (1 - stSnap.fraction) * stSnap.edge.secBySc[sc.key]
-        if (baseCostA <= TRAVEL_LIMIT_SEC) {
-          distNode[stSnap.edge.aIdx] = baseCostA
-          heap.push(stSnap.edge.aIdx, baseCostA)
-        }
-        if (baseCostB <= TRAVEL_LIMIT_SEC && baseCostB < distNode[stSnap.edge.bIdx]) {
-          distNode[stSnap.edge.bIdx] = baseCostB
-          heap.push(stSnap.edge.bIdx, baseCostB)
+        const stWalkSec = stSnap.distM / accessWalkMps
+        const stBranchByEdgeIdx = new Map()
+        for (const br of stSnap.branches) {
+          const baseCostA = stWalkSec + br.fraction * br.edge.secBySc[sc.key]
+          if (baseCostA <= TRAVEL_LIMIT_SEC && baseCostA < distNode[br.edge.aIdx]) {
+            distNode[br.edge.aIdx] = baseCostA
+            heap.push(br.edge.aIdx, baseCostA)
+          }
+          stBranchByEdgeIdx.set(br.edgeIdx, br)
         }
 
         while (heap.size > 0) {
@@ -845,9 +925,18 @@ function buildSmoothVoronoiScenarios({
           const cell = cells[idx]
           if (!cell.snap) continue
           const cs = cell.snap
-          const viaA = distNode[cs.edge.aIdx] + (1 - cs.fraction) * cs.edge.secBySc[sc.key] + cs.distM / accessWalkMps
-          const viaB = distNode[cs.edge.bIdx] + cs.fraction * cs.edge.secBySc[sc.key] + cs.distM / accessWalkMps
-          const sec = Math.min(viaA, viaB)
+          const cellWalkSec = cs.distM / accessWalkMps
+          let sec = Infinity
+          for (const oBr of cs.branches) {
+            const edgeSec = oBr.edge.secBySc[sc.key]
+            const viaB = distNode[oBr.edge.bIdx] + (1 - oBr.fraction) * edgeSec + cellWalkSec
+            if (viaB < sec) sec = viaB
+            const sameStBr = stBranchByEdgeIdx.get(oBr.edgeIdx)
+            if (sameStBr && sameStBr.fraction >= oBr.fraction) {
+              const directSec = (sameStBr.fraction - oBr.fraction) * edgeSec + cellWalkSec + stWalkSec
+              if (directSec < sec) sec = directSec
+            }
+          }
           if (sec <= TRAVEL_LIMIT_SEC) {
             scalarField[cell.gridIdx] = sec
             reachableCount += 1
@@ -1170,16 +1259,50 @@ export function upsertRegionInManifest(assetRootDir, regionEntry) {
   fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
 }
 
-function solveQuickTwoStationSummary(hexItems, gridBaselines, candidates, candidateTravelMinutes) {
+function solveQuickTwoStationSummary(
+  hexItems,
+  gridBaselines,
+  candidates,
+  candidateTravelMinutes,
+  demandByGridId = null,
+) {
   const totalGrids = hexItems.length
   if (totalGrids === 0) {
     return { baselineGridCoveragePct: null, afterTwoGridCoveragePct: null, twoStationGainPct: null, recommended2Sites: [] }
   }
-  const covered = new Set()
+
+  // 与 backend/routers/data.py 和 backend/ai.py 保持一致的需求加权覆盖口径（盲区总需求为 0 时回退等权网格数）
+  const hasDemandMap = demandByGridId && typeof demandByGridId === 'object'
+  let rawTotalDemand = 0
+  let rawBlindDemand = 0
+  let hasAnyBlind = false
   for (const h of hexItems) {
-    if (gridBaselines[h.gridId]?.baselineCovered) covered.add(h.gridId)
+    const val = hasDemandMap ? Number(demandByGridId[h.gridId]) : NaN
+    const d = Number.isFinite(val) && val >= 0 ? val : 0
+    rawTotalDemand += d
+    if (!gridBaselines[h.gridId]?.baselineCovered) {
+      hasAnyBlind = true
+      rawBlindDemand += d
+    }
   }
-  const baselineCount = covered.size
+  const useDemandWeight = hasDemandMap && rawTotalDemand > 1e-6 && (!hasAnyBlind || rawBlindDemand > 1e-6)
+
+  const weightByGridId = new Map()
+  let totalWeight = 0
+  const covered = new Set()
+  let baselineWeight = 0
+  for (const h of hexItems) {
+    const raw = hasDemandMap ? Number(demandByGridId[h.gridId]) : 0
+    const w = useDemandWeight ? (Number.isFinite(raw) && raw >= 0 ? raw : 0) : 1
+    weightByGridId.set(h.gridId, w)
+    totalWeight += w
+    if (gridBaselines[h.gridId]?.baselineCovered) {
+      covered.add(h.gridId)
+      baselineWeight += w
+    }
+  }
+
+  let currentCoveredWeight = baselineWeight
   const selectedNames = []
   const usedIds = new Set()
 
@@ -1191,29 +1314,33 @@ function solveQuickTwoStationSummary(hexItems, gridBaselines, candidates, candid
       if (usedIds.has(cand.id)) continue
       const minsMap = candidateTravelMinutes[cand.id] || {}
       const newlyCovered = []
+      let gain = 0
       for (const [gid, mins] of Object.entries(minsMap)) {
-        if (mins <= FIXED_TRAVEL_LIMIT_MIN && !covered.has(gid)) {
+        if (mins <= FIXED_TRAVEL_LIMIT_MIN && !covered.has(gid) && weightByGridId.has(gid)) {
           newlyCovered.push(gid)
+          gain += weightByGridId.get(gid) || 0
         }
       }
-      if (newlyCovered.length > bestGain) {
-        bestGain = newlyCovered.length
+      if (gain > bestGain + 1e-9) {
+        bestGain = gain
         bestCand = cand
         bestNewIds = newlyCovered
       }
     }
-    if (!bestCand || bestGain <= 0) break
+    if (!bestCand || bestGain <= 1e-9) break
     usedIds.add(bestCand.id)
     selectedNames.push(bestCand.shortName || bestCand.name || bestCand.id)
     for (const gid of bestNewIds) covered.add(gid)
+    currentCoveredWeight += bestGain
   }
 
-  const baselinePct = roundTo((baselineCount / totalGrids) * 100, 1)
-  const afterPct = roundTo((covered.size / totalGrids) * 100, 1)
+  const baseRate = totalWeight > 0 ? baselineWeight / totalWeight : 0
+  const afterRate = totalWeight > 0 ? currentCoveredWeight / totalWeight : 0
   return {
-    baselineGridCoveragePct: baselinePct,
-    afterTwoGridCoveragePct: afterPct,
-    twoStationGainPct: roundTo(afterPct - baselinePct, 1),
+    baselineGridCoveragePct: roundTo(baseRate * 100, 1),
+    afterTwoGridCoveragePct: roundTo(afterRate * 100, 1),
+    // 基于未舍入覆盖率差值舍入，避免二次舍入误差
+    twoStationGainPct: roundTo((afterRate - baseRate) * 100, 1),
     recommended2Sites: selectedNames,
   }
 }
@@ -1341,6 +1468,10 @@ function generateSiteSelectionForRegion({ regionId, regionName, outDir, assetRoo
       }
     }
 
+    // 预建六边形 POI 空间索引，供 region_summary.json 按与后端/前端完全一致的 S04 需求指数加权核算覆盖率
+    const hexGridForDemand = generateWeiduHexGrid(router.boundaryGeoJSON, analysisGridSideM, { allowLargeScale: true })
+    const hexDemandSpatialIndex = spatialIndexPointsToHexGrid(hexGridForDemand, router.poisGeoJSON, null)
+
     let morningCoveredCount = 0
     const scenarioStats = {}
     for (const sc of SCENARIO_DEFINITIONS) {
@@ -1435,7 +1566,20 @@ function generateSiteSelectionForRegion({ regionId, regionName, outDir, assetRoo
         baselineBlindGridCount: z.gridIds.filter(id => !gridBaselines[id]?.baselineCovered).length,
       }))
 
-      const twoSta = solveQuickTwoStationSummary(router.hexItems, gridBaselines, serializableCands, candidateTravelMinutes)
+      const demandSnap = buildGridDemandSnapshot(hexDemandSpatialIndex, sc.dayType, sc.timePeriod)
+      const demandByGridId = {}
+      for (const [gid, detail] of Object.entries(demandSnap?.detailsByGridId || {})) {
+        if (typeof detail?.demandIndex === 'number' && Number.isFinite(detail.demandIndex)) {
+          demandByGridId[gid] = detail.demandIndex
+        }
+      }
+      const twoSta = solveQuickTwoStationSummary(
+        router.hexItems,
+        gridBaselines,
+        serializableCands,
+        candidateTravelMinutes,
+        demandByGridId,
+      )
       scenarioStats[sc.key] = {
         blindGridCount: router.hexItems.length - coveredCount,
         candidateCount: serializableCands.length,

@@ -1,6 +1,13 @@
 // 新增选址贪心计算前端请求层（对接 FastAPI POST /api/siting/greedy）
 import { evaluateCandidateVerification, FIXED_SITE_TRAVEL_LIMIT_MIN } from '../models/siteSelection.js'
 
+// 仅转换真实非负有限数字，严格拦截 null / undefined / 空串 / 布尔值，防止 Number(null) 静默变 0
+function toNonNegativeOrNull(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null
+  const num = Number(value)
+  return Number.isFinite(num) && num >= 0 ? num : null
+}
+
 export function buildGreedySitingPayload({
   zoneGridIds = [],
   candidates = [],
@@ -19,13 +26,15 @@ export function buildGreedySitingPayload({
   const grids = (zoneGridIds || []).map((gid) => {
     const rawDemand = demandByGridId?.[gid]
     const baseline = gridBaselines?.[gid]
-    const baselineMinutes = baseline?.baselineMinutes
-    // L01 还要求严格吸附，不能只按四舍五入后的车程把未覆盖格传给后端。
-    const coveredBaseline = baseline?.baselineCovered === true && Number.isFinite(baselineMinutes) && baselineMinutes >= 0
+    const baselineMinutes = toNonNegativeOrNull(baseline?.baselineMinutes)
+    // 10 分钟标准严格沿用 L01 baselineCovered（已含严格吸附判定）；其余阈值剔除 distant_snap 后保留真实车程
+    const useBaselineMinutes = Math.abs(threshold - FIXED_SITE_TRAVEL_LIMIT_MIN) < 1e-6
+      ? (baseline?.baselineCovered === true && baselineMinutes !== null)
+      : (baseline?.routeStatus !== 'distant_snap' && baselineMinutes !== null)
     return {
       grid_id: String(gid),
-      demand: rawDemand == null || !Number.isFinite(Number(rawDemand)) ? null : Math.max(0, Number(rawDemand)),
-      baseline_travel_minutes: coveredBaseline ? baselineMinutes : null,
+      demand: toNonNegativeOrNull(rawDemand),
+      baseline_travel_minutes: useBaselineMinutes ? baselineMinutes : null,
     }
   })
 
@@ -132,10 +141,10 @@ export function buildOptimizeSitingPayload({
     const res = resourceByCandidateId?.[item.candidate_id] || {}
     return {
       ...item,
-      capex_wan: Number.isFinite(Number(res.capexWan)) ? Math.max(0, Number(res.capexWan)) : null,
-      transformer_load_kva: Number.isFinite(Number(res.transformerLoadKva)) ? Math.max(0, Number(res.transformerLoadKva)) : null,
-      transformer_capacity_kva: Number.isFinite(Number(res.transformerCapacityKva)) ? Math.max(0, Number(res.transformerCapacityKva)) : null,
-      estimated_queue_minutes: Number.isFinite(Number(res.estimatedQueueMinutes)) ? Math.max(0, Number(res.estimatedQueueMinutes)) : null,
+      capex_wan: toNonNegativeOrNull(res.capexWan),
+      transformer_load_kva: toNonNegativeOrNull(res.transformerLoadKva),
+      transformer_capacity_kva: toNonNegativeOrNull(res.transformerCapacityKva),
+      estimated_queue_minutes: toNonNegativeOrNull(res.estimatedQueueMinutes),
     }
   })
 

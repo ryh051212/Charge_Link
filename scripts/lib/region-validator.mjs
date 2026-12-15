@@ -59,10 +59,17 @@ export function parseCsvRows(csvText) {
   return rows
 }
 
+function parseStrictCoordNumber(value) {
+  if (value === null || value === undefined || typeof value === 'boolean') return null
+  if (typeof value === 'string' && value.trim() === '') return null
+  const num = Number(value)
+  return Number.isFinite(num) ? num : null
+}
+
 export function normalizeCoordToWgs84(lng, lat, coordSystem = 'WGS84') {
-  const numLng = Number(lng)
-  const numLat = Number(lat)
-  if (!Number.isFinite(numLng) || !Number.isFinite(numLat)) return null
+  const numLng = parseStrictCoordNumber(lng)
+  const numLat = parseStrictCoordNumber(lat)
+  if (numLng === null || numLat === null) return null
   if (numLng < -180 || numLng > 180 || numLat < -90 || numLat > 90) return null
 
   const crs = String(coordSystem || 'WGS84').trim().toUpperCase()

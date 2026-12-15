@@ -235,32 +235,46 @@ def clip_local_city3d_scene(
     buildings: list[dict[str, Any]] = []
     named_building_count = 0
     height_sum = 0.0
+    valid_height_count = 0
     max_height_m = 0.0
     tallest_name = ""
     total_footprint_area_m2 = 0.0
+    building_clip_radius_m = clamped_radius_m + 60
 
     for item in _query_spatial_layer(idx["buildings"], query_box):
         bbox = item["bbox"]
-        if _distance_meters(bbox["c_lng"], bbox["c_lat"], lng, lat) > clamped_radius_m + 60:
+        if _distance_meters(bbox["c_lng"], bbox["c_lat"], lng, lat) > building_clip_radius_m:
             continue
 
         feat = item["feat"]
         buildings.append(feat)
         props = feat.get("properties") or {}
         raw_h = props.get("h") if props.get("h") is not None else props.get("height")
-        h = float(raw_h) if isinstance(raw_h, (int, float)) and math.isfinite(raw_h) else 0.0
+        has_valid_h = (
+            not isinstance(raw_h, bool)
+            and isinstance(raw_h, (int, float))
+            and math.isfinite(raw_h)
+            and raw_h > 0
+        )
+        h = float(raw_h) if has_valid_h else None
         raw_a = props.get("a") if props.get("a") is not None else props.get("area")
-        area = float(raw_a) if isinstance(raw_a, (int, float)) and math.isfinite(raw_a) else 0.0
+        area = (
+            float(raw_a)
+            if not isinstance(raw_a, bool) and isinstance(raw_a, (int, float)) and math.isfinite(raw_a) and raw_a > 0
+            else 0.0
+        )
         raw_n = props.get("n") if props.get("n") is not None else props.get("name")
         name = raw_n.strip() if isinstance(raw_n, str) else ""
 
         if name:
             named_building_count += 1
-        height_sum += h
+        if h is not None:
+            height_sum += h
+            valid_height_count += 1
+            if h > max_height_m:
+                max_height_m = h
+                tallest_name = name or str(props.get("cl") or "")
         total_footprint_area_m2 += area
-        if h > max_height_m:
-            max_height_m = h
-            tallest_name = name or str(props.get("cl") or "")
 
     # 2. 分层地标：外扩 1.25 倍半径保证标志性建筑不被切半
     landmark_box = {
@@ -283,8 +297,9 @@ def clip_local_city3d_scene(
     water = [item["feat"] for item in _query_spatial_layer(idx["water"], query_box)]
     landuse = [item["feat"] for item in _query_spatial_layer(idx["landuse"], query_box)]
 
-    avg_height_m = round(height_sum / len(buildings), 1) if buildings else 0.0
-    circle_area_m2 = math.pi * clamped_radius_m * clamped_radius_m
+    # 仅对有真实高度数据的建筑求均值，不把缺失高度当 0m 拉低均值；建筑密度分母与建筑筛选半径同口径
+    avg_height_m = round(height_sum / valid_height_count, 1) if valid_height_count > 0 else 0.0
+    circle_area_m2 = math.pi * building_clip_radius_m * building_clip_radius_m
     building_density_pct = (
         round(min(100.0, (total_footprint_area_m2 / circle_area_m2) * 100.0), 1)
         if circle_area_m2 > 0

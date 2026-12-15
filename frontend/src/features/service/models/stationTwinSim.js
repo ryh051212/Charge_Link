@@ -654,7 +654,8 @@ function advanceOneMinute(state) {
         batteryKwh: gun.batteryKwh ?? 60,
       })
       const targetSoc = gun.targetSocPct ?? 90
-      const nextSoc = round1(Math.min(targetSoc, (gun.socPct ?? 0) + deltaSoc))
+      // 保留 3 位小数推进 SOC，避免 7kW 慢充在 >=95% 降功率阶段（每分钟约 +0.028%）被 1 位舍入锁死
+      const nextSoc = Number(Math.min(targetSoc, (gun.socPct ?? 0) + deltaSoc).toFixed(3))
 
       if (nextSoc >= targetSoc) {
         const stayRoll = nextPrng(seed)

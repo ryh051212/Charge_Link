@@ -105,7 +105,7 @@ const isGridMode = computed(() => chartScope.value === 'grid' && hasGridCurveDat
 
 const curveData = computed(() => (
   isGridMode.value
-    ? getGridHourlyDemandCurve(props.gridDetail, props.dayType)
+    ? getGridHourlyDemandCurve(props.gridDetail, props.dayType, { evTotalVehicles: props.evTotalVehicles })
     : getDistrictHourlyDemandCurve(props.dayType, { evTotalVehicles: props.evTotalVehicles })
 ))
 
@@ -113,7 +113,7 @@ const compareDayType = computed(() => (props.dayType === 'weekday' ? 'weekend' :
 
 const compareCurveData = computed(() => (
   isGridMode.value
-    ? getGridHourlyDemandCurve(props.gridDetail, compareDayType.value)
+    ? getGridHourlyDemandCurve(props.gridDetail, compareDayType.value, { evTotalVehicles: props.evTotalVehicles })
     : getDistrictHourlyDemandCurve(compareDayType.value, { evTotalVehicles: props.evTotalVehicles })
 ))
 

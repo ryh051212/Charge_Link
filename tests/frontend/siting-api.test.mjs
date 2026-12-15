@@ -92,6 +92,8 @@ test('buildOptimizeSitingPayload 与 solveOptimizeSitingRemote 对接 /api/sitin
   })
   assert.equal(payload.constraints.max_budget_wan, 200)
   assert.equal(payload.candidates[0].capex_wan, 110)
+  // 缺失字段不得经 Number(null) 静默转为 0
+  assert.equal(payload.candidates[0].transformer_capacity_kva, null)
 
   const originalFetch = globalThis.fetch
   globalThis.fetch = async (url, init) => {

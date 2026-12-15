@@ -38,6 +38,7 @@ import {
   DEFAULT_SITE_STATION_CLEARANCE_M,
   DISTRICT_ALL_ZONE_ID,
   enrichCandidatesWithPlanningSignals,
+  estimateCandidateCapexBreakdown,
   estimateCandidateSitingResources,
   evaluateCandidateVerification,
   findNearbyParkingCarriers,
@@ -1220,23 +1221,37 @@ const siteCurrentPlanDraft = computed(() => {
     ? Math.max(0, Math.min(1, Number((rawPct / 100).toFixed(4))))
     : null
   const selectedIds = siteActivePlan.value.selectedIds
+  const substations = serviceMapContext.value?.substationsGeojson || []
   const snapshotCandidates = sitePlanCandidates.value
-    .map(cand => ({
-      id: cand.id,
-      name: cand.name || cand.shortName || cand.id,
-      coordinates: Array.isArray(cand.coordinates) ? cand.coordinates : null,
-      isCustom: cand.sourceType === 'custom_map_pick' || String(cand.id).startsWith('custom_'),
-      searchRadiusM: cand.searchRadiusM || siteSearchRadiusM.value,
-      stationConfig: cand.stationConfig || siteStationConfig.value,
-      estimatedTotalCostWan: cand.estimatedTotalCostWan ?? cand.stationConfig?.equipmentCostWan ?? null,
-    }))
+    .map(cand => {
+      const cfg = cand.stationConfig || siteStationConfig.value
+      const capexBreakdown = estimateCandidateCapexBreakdown({
+        candidate: cand,
+        stationConfig: cfg,
+        landMode: siteLandMode.value,
+        substations,
+      })
+      const capexTotalWan = Number.isFinite(capexBreakdown?.capexWan)
+        ? capexBreakdown.capexWan
+        : (cand.estimatedTotalCostWan ?? null)
+      return {
+        id: cand.id,
+        name: cand.name || cand.shortName || cand.id,
+        coordinates: Array.isArray(cand.coordinates) ? cand.coordinates : null,
+        isCustom: cand.sourceType === 'custom_map_pick' || String(cand.id).startsWith('custom_'),
+        searchRadiusM: cand.searchRadiusM || siteSearchRadiusM.value,
+        stationConfig: cfg,
+        capexTotalWan,
+        estimatedTotalCostWan: capexTotalWan,
+      }
+    })
 
   const totalTransformerKva = snapshotCandidates.reduce(
     (sum, item) => sum + (Number(item?.stationConfig?.transformerKva) || 0),
     0,
   )
-  const relievedRows = (decision?.neighbors?.list || sitePlanStationRelief.value?.relievedStations || [])
-    .slice(0, 6)
+  // 先基于全量受分流老站计算总数与解压站数，再取前 6 项供报告明细展示，避免统计截断
+  const allRelievedRows = (decision?.neighbors?.list || sitePlanStationRelief.value?.relievedStations || [])
     .map(st => ({
       id: st.id,
       name: st.name,
@@ -1245,6 +1260,7 @@ const siteCurrentPlanDraft = computed(() => {
       loadDropPct: st.loadDropPct ?? null,
       queueDropMin: st.queueDropMin ?? null,
     }))
+  const relievedRows = allRelievedRows.slice(0, 6)
 
   const dailyAddedKwh = invest?.financeStatus === 'ready'
     ? (Number.isFinite(invest.dailyAddedKwh) ? invest.dailyAddedKwh : null)
@@ -1252,8 +1268,10 @@ const siteCurrentPlanDraft = computed(() => {
   const annualNetRevenueWan = invest?.financeStatus === 'ready'
     ? (Number.isFinite(invest.annualNetRevenueWan) ? invest.annualNetRevenueWan : null)
     : (Number.isFinite(decision?.finance?.annualNetRevenueWan) ? decision.finance.annualNetRevenueWan : null)
-  const paybackYears = invest?.financeStatus === 'ready'
-    ? (Number.isFinite(invest.paybackYears) ? invest.paybackYears : null)
+  const hasStaticPayback = invest?.financeStatus === 'ready' && Number.isFinite(invest.paybackYears)
+  const paybackMode = hasStaticPayback ? 'static' : (Number.isFinite(decision?.finance?.dynamicPaybackYears) ? 'dynamic' : 'static')
+  const paybackYears = hasStaticPayback
+    ? invest.paybackYears
     : (Number.isFinite(decision?.finance?.dynamicPaybackYears) ? decision.finance.dynamicPaybackYears : null)
 
   return {
@@ -1292,8 +1310,9 @@ const siteCurrentPlanDraft = computed(() => {
         dailyAddedKwh,
         annualNetRevenueWan,
         paybackYears,
-        relievedStationCount: relievedRows.length,
-        overloadRelievedCount: relievedRows.filter(st => st.beforeLoadPct >= 80 && st.afterLoadPct < 80).length,
+        paybackMode,
+        relievedStationCount: allRelievedRows.length,
+        overloadRelievedCount: allRelievedRows.filter(st => st.beforeLoadPct >= 80 && st.afterLoadPct < 80).length,
         relievedStations: relievedRows,
         isGreedyOptimal: siteSolverComparison.value?.isGreedyOptimal ?? null,
         optimalityGapRatePct: siteSolverComparison.value?.optimalityGapRatePct ?? null,
@@ -1303,17 +1322,45 @@ const siteCurrentPlanDraft = computed(() => {
   }
 })
 
-// L5 敏感性分析输入包：直接复用当前研究区与情景的 L01 耗时矩阵、S04 需求权重与候选站成本
+// L5 敏感性分析输入包：复用当前片区范围、L01 耗时矩阵、S04 需求权重与三模式全口径 CAPEX
 const siteSensitivityInput = computed(() => {
   const data = siteScenarioData.value
   if (!data?.gridBaselines) return null
+  const substations = serviceMapContext.value?.substationsGeojson || []
+  const activeZone = siteActiveZone.value
+  const zoneGridIds = activeZone && !activeZone.isDistrictAll && Array.isArray(activeZone.gridIds)
+    ? activeZone.gridIds
+    : null
+  const costedCandidates = siteZoneCandidates.value.map(cand => {
+    const cfg = cand.stationConfig || siteStationConfig.value
+    const capex = estimateCandidateCapexBreakdown({
+      candidate: cand,
+      stationConfig: cfg,
+      landMode: siteLandMode.value,
+      substations,
+    })
+    return {
+      ...cand,
+      capexTotalWan: Number.isFinite(capex?.capexWan) ? capex.capexWan : cand.estimatedTotalCostWan,
+    }
+  })
+  const fallbackCapex = estimateCandidateCapexBreakdown({
+    candidate: {},
+    stationConfig: siteStationConfig.value,
+    landMode: siteLandMode.value,
+    substations,
+  })
   return {
     gridBaselines: data.gridBaselines,
     candidateTravelMinutes: siteMergedTravelMinutes.value,
     demandByGridId: siteDemandByGridId.value,
-    candidates: siteZoneCandidates.value,
+    candidates: costedCandidates,
+    zoneGridIds,
+    thresholdMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
     maxBudgetWan: siteMaxBudgetWan.value,
-    defaultCapexWan: Number(siteStationConfig.value?.equipmentCostWan) || 110,
+    defaultCapexWan: Number.isFinite(fallbackCapex?.capexWan)
+      ? fallbackCapex.capexWan
+      : (Number(siteStationConfig.value?.equipmentCostWan) || 110),
   }
 })
 
@@ -3060,6 +3107,8 @@ onBeforeUnmount(() => {
         :curtain-open="siteCurtainOpen"
         :curtain-enabled="siteCurtainEnabled"
         :station-inbox-alert-count="stationInboxAlertCount"
+        :station-count="serviceMapContext.stations?.length ?? null"
+        :substation-count="serviceMapContext.substationsGeojson?.length ?? null"
         @select-tab="selectTab"
         @toggle-left-island="siteLeftIslandOpen = !siteLeftIslandOpen"
         @close-left-island="siteLeftIslandOpen = false"

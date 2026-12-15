@@ -598,10 +598,14 @@ function signedDistanceToMetricPolygon(px, py, poly, margin) {
   return inside ? -minDist : minDist
 }
 
-// 栅格像元级情景参考地价估算（与 estimateScenarioLandEconomics 同口径，保证地价上限能平滑裁切蓝区）
+// 栅格像元级情景参考地价估算（与 estimateScenarioLandEconomics 同口径，支持非默认城市自定义地价）
 function estimateCellScenarioLandPrice(ptWgs, roadDistM) {
   const zoneId = classifyWeiduInternalZone(ptWgs[0], ptWgs[1])
-  const basePrice = ZONE_BASE_LAND_PRICE_PER_M2[zoneId] ?? 2150
+  const customZonePrices = activeRegionContext?.landPriceByZone
+  const customPrice = customZonePrices && Number.isFinite(Number(customZonePrices[zoneId]))
+    ? Number(customZonePrices[zoneId])
+    : null
+  const basePrice = customPrice ?? ZONE_BASE_LAND_PRICE_PER_M2[zoneId] ?? 2150
   const coreCoords = activeRegionContext.coreWgs84 || WEIDU_CORE_WGS84
   const distToCoreKm = metricDistance(ptWgs, coreCoords) / 1000
   const distFactor = Math.max(0.86, Math.min(1.12, 1.12 - distToCoreKm * 0.045))
@@ -2108,7 +2112,7 @@ export function evaluateCustomSitePoint({
   const zoneId = insideAnyBoundary
     ? (targetHex?.zoneId || classifyWeiduInternalZone(recommendedCoords[0], recommendedCoords[1]))
     : null
-  const zoneMeta = WEIDU_INTERNAL_ZONES.find(z => z.id === zoneId) || null
+  const zoneMeta = (activeRegionContext.zones || WEIDU_INTERNAL_ZONES).find(z => z.id === zoneId) || null
 
   // 计算推荐点（或点击点）距最近既有公开站的距离用于证据说明
   let nearestStation = null
@@ -2351,7 +2355,7 @@ export function evaluateDistrictBuildableOverview({
   scenario = 'weekday_morning',
   stationClearanceM = DEFAULT_STATION_CLEARANCE_M,
   roadCorridorM = BUILDABLE_ROAD_CORRIDOR_M,
-  stationTier = 'medium',
+  stationTier = 'standard',
   excludeBuildings = true,
   avoidCongestedRoads = false,
 } = {}) {
@@ -2368,8 +2372,10 @@ export function evaluateDistrictBuildableOverview({
   const safeExcludeBuildings = Boolean(excludeBuildings)
   const safeAvoidCongestedRoads = Boolean(avoidCongestedRoads)
   const normalizedStationConfig = normalizeStationConfig({ tier: stationTier })
-  const buildingSetbackM = normalizedStationConfig.buildingSetbackM ?? 6
-  const excludeResidentialZones = Boolean(normalizedStationConfig.excludeResidentialZones)
+  // 与单点可建性评估保持同一站型退距和居住区避让口径
+  const buildingSetbackM = computeBuildingSetbackM(normalizedStationConfig)
+  const excludeResidentialZones = normalizedStationConfig.tier !== 'micro'
+  const residentialPolySetbackM = normalizedStationConfig.tier === 'hub' ? 20 : 10
 
   const cacheKey = [
     router.regionId || DEFAULT_REGION_ID,
@@ -2456,13 +2462,13 @@ export function evaluateDistrictBuildableOverview({
 
       let dResidential = -200
       if (safeExcludeBuildings && excludeResidentialZones) {
-        const resCandidates = queryPolygonBuckets(router.residentialBucketIndex, px, py, RESIDENTIAL_SETBACK_M + step)
+        const resCandidates = queryPolygonBuckets(router.residentialBucketIndex, px, py, residentialPolySetbackM + step)
         let minRd = Infinity
         for (let i = 0; i < resCandidates.length; i += 1) {
-          const sd = signedDistanceToMetricPolygon(px, py, resCandidates[i], RESIDENTIAL_SETBACK_M + step)
+          const sd = signedDistanceToMetricPolygon(px, py, resCandidates[i], residentialPolySetbackM + step)
           if (sd < minRd) minRd = sd
         }
-        if (Number.isFinite(minRd)) dResidential = RESIDENTIAL_SETBACK_M - minRd
+        if (Number.isFinite(minRd)) dResidential = residentialPolySetbackM - minRd
       }
 
       let dHazard = -200
@@ -2510,7 +2516,7 @@ export function evaluateDistrictBuildableOverview({
         }
       }
       const dRoad = Number.isFinite(minNormalRoadDist) ? minNormalRoadDist - safeRoadCorridorM : 220
-      const dCongestion = safeAvoidCongestedRoads && nearestRoadTti >= 1.85 ? 60 : -120
+      const dCongestion = safeAvoidCongestedRoads && nearestRoadTti > CONGESTED_ROAD_TTI_THRESHOLD ? 60 : -120
 
       const sdf = Math.max(-90, dBuilding, dWater, dResidential, dHazard, dStation, dRoad, dCongestion)
       sdfField[idx] = sdf

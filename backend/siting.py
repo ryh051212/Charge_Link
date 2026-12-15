@@ -184,18 +184,16 @@ def _check_single_candidate_feasibility(
         and cand.estimated_queue_minutes > constraints.max_queue_minutes + 1e-6
     ):
         reasons.append("queue_limit_exceeded")
-    if (
-        constraints.max_budget_wan is not None
-        and cand.capex_wan is not None
-        and cand.capex_wan > constraints.max_budget_wan + 1e-6
-    ):
-        reasons.append("budget_exceeded")
-    if (
-        constraints.max_total_transformer_kva is not None
-        and cand.transformer_load_kva is not None
-        and cand.transformer_load_kva > constraints.max_total_transformer_kva + 1e-6
-    ):
-        reasons.append("total_transformer_exceeded")
+    if constraints.max_budget_wan is not None:
+        if cand.capex_wan is None:
+            reasons.append("missing_capex_for_budget")
+        elif cand.capex_wan > constraints.max_budget_wan + 1e-6:
+            reasons.append("budget_exceeded")
+    if constraints.max_total_transformer_kva is not None:
+        if cand.transformer_load_kva is None:
+            reasons.append("missing_transformer_load")
+        elif cand.transformer_load_kva > constraints.max_total_transformer_kva + 1e-6:
+            reasons.append("total_transformer_exceeded")
     return reasons
 
 
@@ -204,8 +202,12 @@ def _summarize_resource_usage(
     candidate_by_id: dict[str, SitingCandidateInput],
     constraints: SitingConstraints,
 ) -> dict:
-    total_capex = sum(float(candidate_by_id[cid].capex_wan or 0.0) for cid in selected_ids)
-    total_kva = sum(float(candidate_by_id[cid].transformer_load_kva or 0.0) for cid in selected_ids)
+    capex_vals = [candidate_by_id[cid].capex_wan for cid in selected_ids]
+    kva_vals = [candidate_by_id[cid].transformer_load_kva for cid in selected_ids]
+    all_capex_known = all(v is not None for v in capex_vals)
+    all_kva_known = all(v is not None for v in kva_vals)
+    total_capex = round(sum(float(v) for v in capex_vals), 2) if all_capex_known else None
+    total_kva = round(sum(float(v) for v in kva_vals), 2) if all_kva_known else None
     max_queue = max(
         (
             float(candidate_by_id[cid].estimated_queue_minutes)
@@ -216,9 +218,9 @@ def _summarize_resource_usage(
     )
     return {
         "station_count": len(selected_ids),
-        "total_capex_wan": round(total_capex, 2),
+        "total_capex_wan": total_capex,
         "max_budget_wan": constraints.max_budget_wan,
-        "total_transformer_kva": round(total_kva, 2),
+        "total_transformer_kva": total_kva,
         "max_total_transformer_kva": constraints.max_total_transformer_kva,
         "max_station_queue_minutes": round(max_queue, 2) if max_queue is not None else None,
         "max_queue_minutes": constraints.max_queue_minutes,

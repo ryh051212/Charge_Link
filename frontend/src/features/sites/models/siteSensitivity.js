@@ -23,7 +23,8 @@ function toFiniteOrNull(value) {
 
 function normalizeCandidateCost(cand, defaultCapexWan = 110) {
   const raw = toFiniteOrNull(
-    cand?.estimatedTotalCostWan
+    cand?.capexTotalWan
+    ?? cand?.estimatedTotalCostWan
     ?? cand?.capexWan
     ?? cand?.capex_wan
     ?? cand?.stationConfig?.estimatedTotalCostWan
@@ -54,6 +55,7 @@ export function solveSensitivityGreedy({
   candidateTravelMinutes = {},
   demandByGridId = {},
   candidates = [],
+  zoneGridIds = null,
   maxStations = 5,
   thresholdMinutes = 10,
   maxBudgetWan = null,
@@ -65,26 +67,42 @@ export function solveSensitivityGreedy({
     : 10
   const safeMaxK = Math.max(0, Math.min(20, Math.floor(Number(maxStations) || 0)))
   const safeBudget = toFiniteOrNull(maxBudgetWan)
+  const scopedGridSet = Array.isArray(zoneGridIds) && zoneGridIds.length > 0
+    ? new Set(zoneGridIds.map(String))
+    : null
 
   const demandMap = new Map()
   const baselineCovered = new Set()
-  let totalValidDemand = 0
-  let baselineCoveredDemand = 0
+  const scopedEntries = []
 
   for (const [gridId, base] of Object.entries(gridBaselines || {})) {
+    if (scopedGridSet && !scopedGridSet.has(String(gridId))) continue
     const rawDemand = toFiniteOrNull(demandByGridId?.[gridId])
     if (rawDemand === null || rawDemand < 0) continue
-    demandMap.set(gridId, rawDemand)
-    totalValidDemand += rawDemand
 
     const baseMin = toFiniteOrNull(base?.baselineMinutes)
-    // 当阈值等于 10 分钟时严格兼容 L01 baselineCovered 判定；其他阈值按 baselineMinutes <= thresholdMinutes 计算
+    // 与主选址引擎保持同一口径：未严格吸附（distant_snap）不计为既有站覆盖；10 分标准直接沿用 baselineCovered
     const isCovered = Math.abs(safeThreshold - 10) < 1e-6 && typeof base?.baselineCovered === 'boolean'
       ? base.baselineCovered
-      : (baseMin !== null && baseMin <= safeThreshold)
-    if (isCovered) {
-      baselineCovered.add(gridId)
-      baselineCoveredDemand += rawDemand
+      : (base?.routeStatus !== 'distant_snap' && baseMin !== null && baseMin >= 0 && baseMin <= safeThreshold)
+    scopedEntries.push({ gridId, rawDemand, isCovered })
+  }
+
+  // 与 evaluateSitePlan / backend/ai.py 保持一致：若盲区需求总和为 0 且存在盲区，则回退等权网格计数
+  const rawTotalDemand = scopedEntries.reduce((sum, item) => sum + item.rawDemand, 0)
+  const hasAnyBlind = scopedEntries.some(item => !item.isCovered)
+  const rawBlindDemand = scopedEntries.reduce((sum, item) => sum + (item.isCovered ? 0 : item.rawDemand), 0)
+  const useDemandWeight = rawTotalDemand > 1e-6 && (!hasAnyBlind || rawBlindDemand > 1e-6)
+
+  let totalValidDemand = 0
+  let baselineCoveredDemand = 0
+  for (const item of scopedEntries) {
+    const weight = useDemandWeight ? item.rawDemand : 1
+    demandMap.set(item.gridId, weight)
+    totalValidDemand += weight
+    if (item.isCovered) {
+      baselineCovered.add(item.gridId)
+      baselineCoveredDemand += weight
     }
   }
 
@@ -96,7 +114,7 @@ export function solveSensitivityGreedy({
       const coverSet = new Set()
       for (const [gid, mins] of Object.entries(minsMap)) {
         const m = toFiniteOrNull(mins)
-        if (m !== null && m <= safeThreshold && demandMap.has(gid)) {
+        if (m !== null && m >= 0 && m <= safeThreshold && demandMap.has(gid)) {
           coverSet.add(gid)
         }
       }
@@ -256,6 +274,7 @@ export function buildStationCountSensitivity({
   candidateTravelMinutes,
   demandByGridId,
   candidates,
+  zoneGridIds = null,
   maxK = DEFAULT_SENSITIVITY_MAX_K,
   thresholdMinutes = 10,
   maxBudgetWan = null,
@@ -272,6 +291,7 @@ export function buildStationCountSensitivity({
     candidateTravelMinutes,
     demandByGridId,
     candidates,
+    zoneGridIds,
     maxStations: effectiveMaxK,
     thresholdMinutes,
     maxBudgetWan,
@@ -455,17 +475,17 @@ export function buildStationCountSensitivity({
     if (kneePoint && kneePoint.k > curPt.k) {
       const extraAdd = kneePoint.k - curPt.k
       const extraGain = roundTo((kneePoint.cumulativeGainPct ?? 0) - (curPt.cumulativeGainPct ?? 0), 1)
-      insightText = `当前所选「${targetLabel}」覆盖 ${baselinePct.toFixed(1)}% → ${curPt.coveragePct.toFixed(1)}%（+${curPt.cumulativeGainPct}%）；再补建 ${extraAdd} 站可达拐点 ${kneePoint.coveragePct.toFixed(1)}%（再增 +${extraGain}%），继续扩建边际趋缓。`
+      insightText = `当前所选「${targetLabel}」覆盖 ${baselinePct.toFixed(1)}% → ${curPt.coveragePct.toFixed(1)}%（+${curPt.cumulativeGainPct} 个百分点）；再补建 ${extraAdd} 站可达拐点 ${kneePoint.coveragePct.toFixed(1)}%（再增 +${extraGain} 个百分点），继续扩建边际趋缓。`
     } else {
-      insightText = `当前所选「${targetLabel}」已覆盖 ${baselinePct.toFixed(1)}% → ${curPt.coveragePct.toFixed(1)}%（+${curPt.cumulativeGainPct}%，清盲 ${curPt.blindClearedCount} 格），已接近该片区补盲拐点。`
+      insightText = `当前所选「${targetLabel}」已覆盖 ${baselinePct.toFixed(1)}% → ${curPt.coveragePct.toFixed(1)}%（+${curPt.cumulativeGainPct} 个百分点，清盲 ${curPt.blindClearedCount} 格），已接近该片区补盲拐点。`
     }
   } else if (kneePoint) {
     const shareOfTotal = totalGain > 0 ? Math.round((kneePoint.cumulativeGainPct / totalGain) * 100) : 100
     const nextPt = points[kneeIndex + 1]
     const tailText = nextPt && nextPt.marginalGainPct > 0
-      ? `第 ${kneeK + 1} 站边际增益回落至 +${nextPt.marginalGainPct}%`
+      ? `第 ${kneeK + 1} 站边际增益回落至 +${nextPt.marginalGainPct} 个百分点`
       : `继续增加至 ${Math.min(effectiveMaxK, kneeK + 1)} 站已无新增有效覆盖`
-    insightText = `建议优先建 ${kneeK} 站（性价比拐点）：覆盖率由 ${baselinePct.toFixed(1)}% 升至 ${kneePoint.coveragePct.toFixed(1)}%（+${kneePoint.cumulativeGainPct}%），以约 ${kneePoint.cumulativeCapexWan} 万元拿下总可拓展增量的 ${shareOfTotal}%；${tailText}。`
+    insightText = `建议优先建 ${kneeK} 站（性价比拐点）：覆盖率由 ${baselinePct.toFixed(1)}% 升至 ${kneePoint.coveragePct.toFixed(1)}%（+${kneePoint.cumulativeGainPct} 个百分点），以约 ${kneePoint.cumulativeCapexWan} 万元拿下总可拓展增量的 ${shareOfTotal}%；${tailText}。`
   }
 
   return {
@@ -493,6 +513,7 @@ export function buildThresholdSensitivity({
   candidateTravelMinutes,
   demandByGridId,
   candidates,
+  zoneGridIds = null,
   thresholds = DEFAULT_SENSITIVITY_THRESHOLDS,
   maxStations = 3,
   maxBudgetWan = null,
@@ -516,6 +537,7 @@ export function buildThresholdSensitivity({
       candidateTravelMinutes,
       demandByGridId,
       candidates,
+      zoneGridIds,
       maxStations: effectiveMaxStations,
       thresholdMinutes: t,
       maxBudgetWan: isAnchored ? null : maxBudgetWan,
@@ -549,8 +571,8 @@ export function buildThresholdSensitivity({
   const targetLabel = isAnchored ? (resolvedTargetLabel || '当前所选方案') : `全区 ${maxStations} 站寻优`
   const insightText = peakGainPoint && t10
     ? (isAnchored
-      ? `当前所选「${targetLabel}」在 10 分钟标准下净增 +${t10.marginalGainPct}%（至 ${t10.coveragePct ?? '—'}%）；在 ${peakGainPoint.thresholdMinutes} 分钟标准下补盲拉动最大（+${peakGainPoint.marginalGainPct}%，清盲 ${peakGainPoint.blindClearedCount} 格）。`
-      : `在 ${maxStations} 站规模下，10 分钟标准净增 +${t10.marginalGainPct}%（至 ${t10.coveragePct ?? '—'}%）；当标准收紧/调整至 ${peakGainPoint.thresholdMinutes} 分钟时补盲弹性最大（净增 +${peakGainPoint.marginalGainPct}%）。`)
+      ? `当前所选「${targetLabel}」在 10 分钟标准下净增 +${t10.marginalGainPct} 个百分点（至 ${t10.coveragePct ?? '—'}%）；在 ${peakGainPoint.thresholdMinutes} 分钟标准下补盲拉动最大（+${peakGainPoint.marginalGainPct} 个百分点，清盲 ${peakGainPoint.blindClearedCount} 格）。`
+      : `在 ${maxStations} 站规模下，10 分钟标准净增 +${t10.marginalGainPct} 个百分点（至 ${t10.coveragePct ?? '—'}%）；当标准收紧/调整至 ${peakGainPoint.thresholdMinutes} 分钟时补盲弹性最大（净增 +${peakGainPoint.marginalGainPct} 个百分点）。`)
     : '暂无足够路网耗时数据评估车程阈值敏感性。'
 
   return {
@@ -574,6 +596,7 @@ export function buildBudgetSensitivity({
   candidateTravelMinutes,
   demandByGridId,
   candidates,
+  zoneGridIds = null,
   budgetsWan = null,
   maxStations = 5,
   thresholdMinutes = 10,
@@ -616,6 +639,7 @@ export function buildBudgetSensitivity({
       candidateTravelMinutes,
       demandByGridId,
       candidates,
+      zoneGridIds,
       maxStations,
       thresholdMinutes,
       maxBudgetWan: budget,
@@ -654,8 +678,8 @@ export function buildBudgetSensitivity({
 
   const insightText = bestEff
     ? (isAnchored
-      ? `锚定「${targetLabel}」（约 ${anchorCostWan} 万）：预算设在 ${bestEff.budgetWan} 万（落地 ${bestEff.selectedCount} 站，实耗 ${bestEff.actualCapexWan} 万）时资金效率最高，每百万元拉动覆盖 +${bestEff.gainPer100Wan}%。`
-      : `预算设为 ${bestEff.budgetWan} 万元（可建 ${bestEff.selectedCount} 站，实耗 ${bestEff.actualCapexWan} 万）时资金效率最高，每百万元拉动需求覆盖 +${bestEff.gainPer100Wan}%。`)
+      ? `锚定「${targetLabel}」（约 ${anchorCostWan} 万）：预算设在 ${bestEff.budgetWan} 万（落地 ${bestEff.selectedCount} 站，实耗 ${bestEff.actualCapexWan} 万）时资金效率最高，每百万元拉动覆盖 +${bestEff.gainPer100Wan} 个百分点。`
+      : `预算设为 ${bestEff.budgetWan} 万元（可建 ${bestEff.selectedCount} 站，实耗 ${bestEff.actualCapexWan} 万）时资金效率最高，每百万元拉动需求覆盖 +${bestEff.gainPer100Wan} 个百分点。`)
     : '当前预算梯度内暂无可落地的有效补盲方案。'
 
   return {
@@ -677,7 +701,9 @@ export function buildSavedPlansComparison(plans = [], regionLabelMap = {}) {
   const normalizedPlans = (Array.isArray(plans) ? plans : []).slice(0, 3).map(plan => {
     const snap = plan?.snapshot && typeof plan.snapshot === 'object' ? plan.snapshot : {}
     const metrics = snap.metrics && typeof snap.metrics === 'object' ? snap.metrics : {}
-    const candidates = Array.isArray(snap.candidates) ? snap.candidates : []
+    const candidates = Array.isArray(snap.candidates) && snap.candidates.length > 0
+      ? snap.candidates
+      : (Array.isArray(snap.presetSites) ? snap.presetSites : [])
     const selectedIds = Array.isArray(plan?.selected_candidate_ids) ? plan.selected_candidate_ids : []
 
     const afterCovPct = toFiniteOrNull(metrics.afterCoveragePct)
@@ -686,10 +712,10 @@ export function buildSavedPlansComparison(plans = [], regionLabelMap = {}) {
     const addedCovPct = toFiniteOrNull(metrics.addedCoveragePct)
       ?? (afterCovPct !== null && baselineCovPct !== null ? roundTo(afterCovPct - baselineCovPct, 1) : null)
 
+    const kvaValues = candidates.map(c => toFiniteOrNull(c?.stationConfig?.transformerKva))
+    const allKvaKnown = candidates.length > 0 && kvaValues.every(v => v !== null)
     const estimatedTransformer = toFiniteOrNull(metrics.totalTransformerKva)
-      ?? (candidates.length > 0
-        ? candidates.reduce((sum, c) => sum + (toFiniteOrNull(c?.stationConfig?.transformerKva) || 0), 0) || null
-        : null)
+      ?? (allKvaKnown ? kvaValues.reduce((sum, v) => sum + v, 0) : null)
 
     return {
       id: plan.id,
@@ -718,7 +744,7 @@ export function buildSavedPlansComparison(plans = [], regionLabelMap = {}) {
     { key: 'stationCount', label: '拟新增站数', format: v => (v !== null ? `${v} 站` : '—'), prefer: null },
     { key: 'thresholdMinutes', label: '车程阈值', format: v => (v !== null ? `${v} 分钟` : '—'), prefer: null },
     { key: 'afterCoveragePct', label: '建后需求覆盖率', format: v => (v !== null ? `${v.toFixed(1)}%` : '—'), prefer: 'max' },
-    { key: 'addedCoveragePct', label: '覆盖净增益', format: v => (v !== null ? `+${v.toFixed(1)}%` : '—'), prefer: 'max' },
+    { key: 'addedCoveragePct', label: '覆盖净增益', format: v => (v !== null ? `+${v.toFixed(1)} 个百分点` : '—'), prefer: 'max' },
     { key: 'blindClearedCount', label: '盲区清零网格', format: v => (v !== null ? `${Math.round(v)} 格` : '—'), prefer: 'max' },
     { key: 'totalCapexWan', label: '估算总投资', format: v => (v !== null ? `${v.toFixed(1)} 万元` : '—'), prefer: 'min' },
     { key: 'totalTransformerKva', label: '新增配变负荷', format: v => (v !== null ? `${Math.round(v)} kVA` : '—'), prefer: 'min' },
@@ -736,7 +762,14 @@ export function buildSavedPlansComparison(plans = [], regionLabelMap = {}) {
 
   const rows = rowSpecs.map(spec => {
     const validNums = normalizedPlans
-      .map(p => ({ id: p.id, val: toFiniteOrNull(p[spec.key]) }))
+      .map(p => {
+        const rawVal = toFiniteOrNull(p[spec.key])
+        // 全局最优方案即便未显式存储 optimalityGapRatePct，比较口径也应视为 0
+        const compareVal = spec.key === 'optimalityGapRatePct' && rawVal === null && p.isGreedyOptimal === true
+          ? 0
+          : rawVal
+        return { id: p.id, val: compareVal }
+      })
       .filter(item => item.val !== null)
 
     const bestIds = new Set()

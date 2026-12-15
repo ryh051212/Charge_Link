@@ -27,7 +27,8 @@ import {
   LAND_ACQUISITION_MODES,
 } from './siteSelection.js'
 
-const DC_SIMULTANEITY_FACTOR = 0.58
+// 与 siteSelection.js / site-selection-router.mjs / siteReportBuilder.js 统一同时率 0.60 与华中电网减排系数
+const DC_SIMULTANEITY_FACTOR = 0.6
 const NET_SERVICE_MARGIN_YUAN_PER_KWH = 0.38
 const ANNUAL_OPEX_RETENTION = 0.78
 const CHARGING_SESSION_ENERGY_KWH = 36
@@ -37,10 +38,11 @@ const DAYS_PER_WEEK_BY_TYPE = { weekday: 5, weekend: 2 }
 export const PLAN_FINANCE_SCENARIOS = Object.keys(DAYS_PER_WEEK_BY_TYPE).flatMap(dayType =>
   Object.keys(TIME_PERIOD_LABELS).map(timePeriod => ({ dayType, timePeriod, key: `${dayType}_${timePeriod}` })),
 )
-// 情景估算：华中电网排放因子 0.5703 kg/kWh、电耗 16 kWh/100km vs 燃油车 7.8L/100km * 2.30 kg/L，折算每度电净减碳约 0.55 kg CO2
-const NET_CO2_KG_PER_KWH = 0.55
+// 情景估算（与 siteReportBuilder.js 同源）：华中电网 0.5703 kg/kWh、电耗 16 kWh/100km vs 燃油 7.8L/100km * 2.30 kg/L -> 0.5510 kgCO2/kWh
+const NET_CO2_KG_PER_KWH = 0.551
 const DETOUR_CO2_KG_PER_KM = 0.145
 const LAND_COOP_AMORTIZATION_FACTOR = 0.35
+const METERS_PER_DEG_LAT = (Math.PI * 6371008.8) / 180
 
 function roundTo(value, digits = 1) {
   if (!Number.isFinite(value)) return 0
@@ -54,8 +56,9 @@ function clamp(value, min, max) {
 
 function approxMetersBetween(a, b) {
   if (!Array.isArray(a) || !Array.isArray(b) || a.length < 2 || b.length < 2) return Infinity
-  const dx = (a[0] - b[0]) * 92200
-  const dy = (a[1] - b[1]) * 111200
+  const midLatRad = (((a[1] + b[1]) / 2) * Math.PI) / 180
+  const dx = (a[0] - b[0]) * METERS_PER_DEG_LAT * Math.max(0.1, Math.cos(midLatRad))
+  const dy = (a[1] - b[1]) * METERS_PER_DEG_LAT
   return Math.hypot(dx, dy)
 }
 
@@ -880,8 +883,10 @@ function computeTrafficAndCarbon({
     adviceTone = 'slow'
   }
 
-  // 估算减少车主绕行里程：基于新站日服务车次（日充电量 / 单车均充 36 kWh）与平均缩短车程折算往返公里
-  const dailyVehiclesServed = Math.max(12, Math.round(loadEcon.dailyEnergyKwh / CHARGING_SESSION_ENERGY_KWH))
+  // 估算减少车主绕行里程：日充电量为 0 时保持 0 辆/天，不强行托底虚构车次
+  const dailyVehiclesServed = loadEcon.dailyEnergyKwh > 0
+    ? Math.max(1, Math.round(loadEcon.dailyEnergyKwh / CHARGING_SESSION_ENERGY_KWH))
+    : 0
   const effectiveSavedMinPerTrip = Math.max(
     0.6,
     spatial.avgMinutesDrop * 3.5 + (spatial.newlyCoveredGridCount > 0 ? 1.8 : 0.4),
@@ -1221,8 +1226,9 @@ export function computeLocalHexImpact({
   if (hasAddedPlan) {
     for (const g of localGrids) {
       if (g.isAnchor || g.reliefPct < 3) continue
-      const dxM = (g.centroid[0] - primarySite.coordinates[0]) * 92200
-      const dyM = (g.centroid[1] - primarySite.coordinates[1]) * 111200
+      const midLatRad = (((g.centroid[1] + primarySite.coordinates[1]) / 2) * Math.PI) / 180
+      const dxM = (g.centroid[0] - primarySite.coordinates[0]) * METERS_PER_DEG_LAT * Math.max(0.1, Math.cos(midLatRad))
+      const dyM = (g.centroid[1] - primarySite.coordinates[1]) * METERS_PER_DEG_LAT
       if (Math.hypot(dxM, dyM) < 80) continue
       const sector = resolveCompassSector(dxM, dyM)
       const bucket = sectorBuckets.get(sector.key)
@@ -1387,6 +1393,21 @@ export function buildSitePostConstructionImpact({
     timePeriod,
   })
 
+  const relievedWithQueue = (relief?.relievedStations || []).filter(
+    st => typeof st?.afterQueueMin === 'number' && Number.isFinite(st.afterQueueMin),
+  )
+  const beforeQueueList = (relief?.relievedStations || []).filter(
+    st => typeof st?.beforeQueueMin === 'number' && Number.isFinite(st.beforeQueueMin),
+  )
+  const queueSummary = {
+    beforeAvgQueueMin: beforeQueueList.length > 0
+      ? roundTo(beforeQueueList.reduce((sum, st) => sum + st.beforeQueueMin, 0) / beforeQueueList.length, 1)
+      : null,
+    afterAvgQueueMin: relievedWithQueue.length > 0
+      ? roundTo(relievedWithQueue.reduce((sum, st) => sum + st.afterQueueMin, 0) / relievedWithQueue.length, 1)
+      : null,
+  }
+
   return {
     candidateId: candidate.id,
     candidateCode: candidate.code,
@@ -1395,6 +1416,7 @@ export function buildSitePostConstructionImpact({
     relief,
     loadEcon,
     trafficCarbon,
+    queueSummary,
   }
 }
 

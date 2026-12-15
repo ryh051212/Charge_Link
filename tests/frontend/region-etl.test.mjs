@@ -8,6 +8,7 @@ import {
   buildRoadTopologyFromGeoJSON,
   convertPoisCsvToGeoJSON,
   convertStationsCsvToGeoJSON,
+  isStationOpenAtPeriod,
   normalizeCoordToWgs84,
   parseCsvRows,
 } from '../../scripts/lib/region-etl.mjs'
@@ -34,6 +35,24 @@ test('normalizeCoordToWgs84 converts GCJ-02 and preserves WGS84', () => {
   const converted = normalizeCoordToWgs84(113.802, 34.787, 'GCJ-02')
   assert.ok(Math.abs(converted[0] - 113.802) > 0.001)
   assert.ok(Math.abs(converted[1] - 34.787) < 0.01)
+
+  // 空单元格、null、boolean 不得静默转成合法的 [0, 0] 坐标
+  assert.equal(normalizeCoordToWgs84('', '', 'WGS84'), null)
+  assert.equal(normalizeCoordToWgs84('   ', '34.788', 'WGS84'), null)
+  assert.equal(normalizeCoordToWgs84(null, 34.788, 'WGS84'), null)
+  assert.equal(normalizeCoordToWgs84(false, true, 'WGS84'), null)
+})
+
+test('isStationOpenAtPeriod supports overnight opening windows', () => {
+  const overnightStation = {
+    inside_boundary: true,
+    public_access: true,
+    opening_hours: '18:00-06:00',
+  }
+  assert.equal(isStationOpenAtPeriod(overnightStation, 'early_morning'), true)
+  assert.equal(isStationOpenAtPeriod(overnightStation, 'night'), true)
+  assert.equal(isStationOpenAtPeriod(overnightStation, 'morning'), false)
+  assert.equal(isStationOpenAtPeriod(overnightStation, 'afternoon'), false)
 })
 
 test('convertStationsCsvToGeoJSON preserves missing numeric fields as null instead of zero', () => {

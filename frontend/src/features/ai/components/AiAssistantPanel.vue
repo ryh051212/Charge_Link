@@ -103,6 +103,12 @@ async function saveGeneratedPlan(act, msgId, actIdx) {
   try {
     const scenarioLabel = act.scenario_label || act.scenario || '当前情景'
     const ids = (act.sites || []).map(site => site.id).filter(Boolean)
+    const formattedSites = (act.sites || []).map(site => ({
+      id: site.id,
+      code: site.code,
+      name: site.name,
+      coordinates: [site.lng, site.lat],
+    }))
     const created = await createPlan({
       region: act.region || props.activeRegionId || 'weidu',
       name: `AI · ${scenarioLabel} ${ids.length}站方案`,
@@ -115,12 +121,8 @@ async function saveGeneratedPlan(act, msgId, actIdx) {
       snapshot: {
         source: 'ai_assistant',
         scenario: act.scenario || 'weekday_morning',
-        presetSites: (act.sites || []).map(site => ({
-          id: site.id,
-          code: site.code,
-          name: site.name,
-          coordinates: [site.lng, site.lat],
-        })),
+        candidates: formattedSites,
+        presetSites: formattedSites,
         metrics: {
           baselineCoveragePct: typeof act.baseline_coverage_rate === 'number' ? Number((act.baseline_coverage_rate * 100).toFixed(1)) : null,
           afterCoveragePct: typeof act.final_coverage_rate === 'number' ? Number((act.final_coverage_rate * 100).toFixed(1)) : null,
@@ -402,7 +404,7 @@ async function submitPrompt(presetText) {
                     精确最优 Gap {{ act.comparison.optimality_gap_rate_pct }}%
                   </span>
                   <span v-if="act.resource_usage" class="ai-plan-meta-pill">
-                    约 {{ act.resource_usage.total_capex_wan }} 万 · {{ Math.round(act.resource_usage.total_transformer_kva || 0) }} kVA
+                    约 {{ act.resource_usage.total_capex_wan ?? '—' }} 万 · {{ act.resource_usage.total_transformer_kva != null ? `${Math.round(act.resource_usage.total_transformer_kva)} kVA` : '—' }}
                   </span>
                   <span v-if="act.rejected_count > 0" class="ai-plan-meta-pill">
                     约束筛 {{ act.rejected_count }} 处
@@ -467,7 +469,7 @@ async function submitPrompt(presetText) {
                       </span>
                     </span>
                     <span class="ai-site-meta">
-                      {{ reg.two_station_gain_pct != null ? `2站 +${reg.two_station_gain_pct}%` : '切换' }} ↗
+                      {{ reg.two_station_gain_pct != null ? `2站 +${reg.two_station_gain_pct}pp` : '切换' }} ↗
                     </span>
                   </button>
                 </div>

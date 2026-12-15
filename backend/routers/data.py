@@ -16,6 +16,7 @@ from backend.paths import (
     PROJECT_ROOT,
     asset_root,
     list_regions_summary,
+    load_regions_registry,
     resolve_region_asset_file,
     resolve_region_asset_info,
     resolve_scenario_asset_key,
@@ -114,6 +115,15 @@ def _geometry_intersects_bbox(geometry: dict[str, Any] | None, bbox: tuple[float
         if len(coords) < 2:
             return False
         lng, lat = coords[0], coords[1]
+        if (
+            isinstance(lng, bool)
+            or isinstance(lat, bool)
+            or not isinstance(lng, (int, float))
+            or not isinstance(lat, (int, float))
+            or not math.isfinite(lng)
+            or not math.isfinite(lat)
+        ):
+            return False
         return min_lng <= lng <= max_lng and min_lat <= lat <= max_lat
 
     g_min_x = math.inf
@@ -273,8 +283,8 @@ def compare_regions(
                     baseline_cov_pct = round(b_rate * 100, 1)
                 if isinstance(f_rate, (int, float)):
                     after_two_cov_pct = round(f_rate * 100, 1)
-                if baseline_cov_pct is not None and after_two_cov_pct is not None:
-                    two_station_gain_pct = round(after_two_cov_pct - baseline_cov_pct, 1)
+                if isinstance(b_rate, (int, float)) and isinstance(f_rate, (int, float)):
+                    two_station_gain_pct = round((f_rate - b_rate) * 100, 1)
                 cand_name_map = {
                     str(c.get("id")): str(c.get("shortName") or c.get("name") or c.get("id"))
                     for c in candidates_raw
@@ -292,6 +302,7 @@ def compare_regions(
             "is_default": reg["is_default"],
             "is_simulated": reg["is_simulated"],
             "ev_total_vehicles": reg.get("ev_total_vehicles"),
+            "analysis_grid_side_m": reg.get("analysis_grid_side_m", 500),
             "area_km2": voronoi_meta.get("totalBoundaryAreaKm2"),
             "grid_count": demand_snap.get("total_grid_count") if demand_snap.get("ok") else site_meta.get("totalGridCount"),
             "poi_count": len(poi_features) if pois_json else None,
@@ -364,19 +375,16 @@ def read_substations(
     """读取变电站 GeoJSON（points 或 polygons，支持 ?region= 切换；已注册非默认区缺失可选变电站图层时返回空集合）。"""
     asset_key = "substationsPolygons" if shape == "polygons" else "substationsPoints"
     resp = serve_region_asset(region, asset_key, GEOJSON_MEDIA_TYPE)
-    if (
-        resp.status_code == 404
-        and region is not None
-        and region.strip()
-        and region.strip() != "weidu"
-    ):
-        file_path, _, err_msg = resolve_region_asset_info(region, "boundary")
-        if err_msg is None or (file_path is not None and file_path.is_file()):
-            return Response(
-                content='{"type":"FeatureCollection","features":[]}',
-                status_code=200,
-                media_type=GEOJSON_MEDIA_TYPE,
-            )
+    if resp.status_code == 404 and region is not None and region.strip():
+        default_region, _ = load_regions_registry()
+        if region.strip() != default_region:
+            file_path, _, err_msg = resolve_region_asset_info(region, "boundary")
+            if err_msg is None or (file_path is not None and file_path.is_file()):
+                return Response(
+                    content='{"type":"FeatureCollection","features":[]}',
+                    status_code=200,
+                    media_type=GEOJSON_MEDIA_TYPE,
+                )
     return resp
 
 
@@ -437,16 +445,17 @@ def read_city3d_layer(
         resp.status_code == 404
         and region is not None
         and region.strip()
-        and region.strip() != "weidu"
         and layer_name in _OPTIONAL_CITY3D_LAYERS
     ):
-        file_path, _, err_msg = resolve_region_asset_info(region, "boundary")
-        if err_msg is None or (file_path is not None and file_path.is_file()):
-            return Response(
-                content='{"type":"FeatureCollection","features":[]}',
-                status_code=200,
-                media_type=GEOJSON_MEDIA_TYPE,
-            )
+        default_region, _ = load_regions_registry()
+        if region.strip() != default_region:
+            file_path, _, err_msg = resolve_region_asset_info(region, "boundary")
+            if err_msg is None or (file_path is not None and file_path.is_file()):
+                return Response(
+                    content='{"type":"FeatureCollection","features":[]}',
+                    status_code=200,
+                    media_type=GEOJSON_MEDIA_TYPE,
+                )
     if resp.status_code == 200:
         resp.headers["Cache-Control"] = "public, max-age=3600"
     return resp

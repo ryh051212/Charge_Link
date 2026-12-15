@@ -245,7 +245,8 @@ export function buildStationVoronoiAnalysis({
   const sid = String(station.id || '')
   if (!sid) return null
 
-  const totalBoundaryAreaKm2 = Number(voronoiPayload?.metadata?.totalBoundaryAreaKm2) || 90.08
+  const rawBoundaryArea = Number(voronoiPayload?.metadata?.totalBoundaryAreaKm2)
+  const totalBoundaryAreaKm2 = Number.isFinite(rawBoundaryArea) && rawBoundaryArea > 0 ? rawBoundaryArea : null
   const vorFeat = voronoiPayload?.voronoi?.features?.find(
     f => String(f?.properties?.stationId) === sid,
   ) || null

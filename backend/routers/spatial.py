@@ -1,6 +1,7 @@
 """PostGIS 空间查询路由（按球面米距查询附近充电站，支持 ?region= 切换研究区）。"""
 from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse
+import psycopg2
 from pydantic import BaseModel
 
 from backend.db import DatabaseUnavailableError, get_db_connection
@@ -46,45 +47,46 @@ def read_nearby_stations(
     public_only: bool = Query(default=False, description="是否仅返回公开可用的充电站"),
     region: str | None = Query(default=None, description="可选研究区 ID；默认区走 PostGIS，其余已注册区按受控站点资产检索"),
 ):
-    """查询某点指定半径内的最近充电站（默认区使用 PostGIS ST_DWithin + ST_Distance）。"""
+    """查询某点指定半径内的最近充电站（优先使用 PostGIS 按 region_id 隔离检索，非默认区未入库时平滑回退 GeoJSON）。"""
+    default_region, registry = load_regions_registry()
     cleaned_region = (region or "").strip()
-    if cleaned_region:
-        default_region, registry = load_regions_registry()
-        if not is_valid_region_id(cleaned_region) or cleaned_region not in registry:
-            return JSONResponse(status_code=404, content={"error": f"未注册的研究区：{cleaned_region}"})
-        if cleaned_region != default_region:
-            # 非默认研究区优先尝试按 region_id 走 PostGIS 空间索引，尚未入库或库离线时平滑回退受控 GeoJSON
-            items: list[dict] = []
-            try:
-                with get_db_connection() as conn:
-                    items = find_nearby_stations(
-                        conn,
-                        lng=lng,
-                        lat=lat,
-                        radius_m=radius_m,
-                        limit=limit,
-                        public_only=public_only,
-                        region_id=cleaned_region,
-                    )
-            except DatabaseUnavailableError:
-                items = []
-            if not items:
-                items = find_nearby_stations_from_geojson(
+    if cleaned_region and (not is_valid_region_id(cleaned_region) or cleaned_region not in registry):
+        return JSONResponse(status_code=404, content={"error": f"未注册的研究区：{cleaned_region}"})
+
+    effective_region = cleaned_region or default_region
+    if effective_region != default_region:
+        # 非默认研究区优先尝试按 region_id 走 PostGIS 空间索引，尚未入库或库异常时平滑回退受控 GeoJSON
+        items: list[dict] = []
+        try:
+            with get_db_connection() as conn:
+                items = find_nearby_stations(
+                    conn,
                     lng=lng,
                     lat=lat,
                     radius_m=radius_m,
                     limit=limit,
                     public_only=public_only,
-                    region=cleaned_region,
+                    region_id=effective_region,
                 )
-            return NearbyStationsResponse(
-                query_lng=lng,
-                query_lat=lat,
+        except (DatabaseUnavailableError, psycopg2.Error):
+            items = []
+        if not items:
+            items = find_nearby_stations_from_geojson(
+                lng=lng,
+                lat=lat,
                 radius_m=radius_m,
+                limit=limit,
                 public_only=public_only,
-                total=len(items),
-                items=[NearbyStationItem(**item) for item in items],
+                region=effective_region,
             )
+        return NearbyStationsResponse(
+            query_lng=lng,
+            query_lat=lat,
+            radius_m=radius_m,
+            public_only=public_only,
+            total=len(items),
+            items=[NearbyStationItem(**item) for item in items],
+        )
 
     with get_db_connection() as conn:
         items = find_nearby_stations(
@@ -94,6 +96,7 @@ def read_nearby_stations(
             radius_m=radius_m,
             limit=limit,
             public_only=public_only,
+            region_id=effective_region,
         )
     return NearbyStationsResponse(
         query_lng=lng,

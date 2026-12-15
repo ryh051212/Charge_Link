@@ -66,8 +66,8 @@ class _FakeSpatialCursor:
                 lng,
                 lat,
             ) = params
-            # ON CONFLICT (station_id) DO UPDATE：同 ID 直接覆盖，不会产生重复行
-            self._store["stations"][station_id] = {
+            # ON CONFLICT (region_id, station_id) DO UPDATE：按研究区与站点复合主键幂等更新，跨区同 ID 不互相覆盖
+            self._store["stations"][(region_id, station_id)] = {
                 "station_id": station_id,
                 "region_id": region_id,
                 "name": name,
@@ -294,3 +294,42 @@ def test_nearby_stations_api_returns_503_when_database_unavailable(monkeypatch):
     response = client.get("/api/stations/nearby", params={"lng": 113.826, "lat": 34.028})
     assert response.status_code == 503
     assert "error" in response.json()
+
+
+def test_import_stations_isolates_duplicate_station_ids_across_regions(monkeypatch):
+    """回归：多研究区导入相同 station_id 时互不覆盖，且默认区查询按 region_id 严格隔离。"""
+    store = _install_fake_spatial_db(monkeypatch)
+    conn = _FakeSpatialConnection(store)
+
+    geojson = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [113.827, 34.028]},
+                "properties": {"id": "S1", "name": "魏都测试站", "gun_count": 8, "public_access": True},
+            },
+        ],
+    }
+    other_geojson = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [113.827, 34.028]},
+                "properties": {"id": "S1", "name": "外区同名站", "gun_count": 12, "public_access": True},
+            },
+        ],
+    }
+
+    assert import_stations_from_geojson(conn, geojson, region_id="weidu") == 1
+    assert import_stations_from_geojson(conn, other_geojson, region_id="other_city") == 1
+    assert len(store["stations"]) == 2
+    assert store["stations"][("weidu", "S1")]["name"] == "魏都测试站"
+    assert store["stations"][("other_city", "S1")]["name"] == "外区同名站"
+
+    resp = client.get("/api/stations/nearby", params={"lng": 113.826, "lat": 34.028, "radius_m": 1000})
+    assert resp.status_code == 200
+    items = resp.json()["items"]
+    assert len(items) == 1
+    assert items[0]["name"] == "魏都测试站"

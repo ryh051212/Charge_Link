@@ -6,16 +6,19 @@
 
 import { sanitizeExportFilename } from './planExport.js'
 
-// 双碳情景测算公开基准参数（明确写进报告附录）：
-// - 纯电百公里综合电耗 15 kWh -> 每充 1 kWh 约支撑行驶 6.67 km
-// - 同级燃油乘用车平均尾气排放 0.180 kgCO2/km -> 替代燃油排放 1.20 kgCO2/kWh
-// - 全国电网平均碳排放因子（生态环境部 2022 公告基准）0.5366 kgCO2/kWh
-// - 净减排系数 = 1.20 - 0.5366 = 0.6634 kgCO2/kWh
+// 双碳情景测算公开基准参数（与 sitePostImpact.js 保持同一华中电网与车耗口径）：
+// - 纯电百公里综合电耗 16 kWh -> 每充 1 kWh 约支撑行驶 6.25 km
+// - 同级燃油乘用车百公里油耗 7.8 L × 2.30 kgCO2/L = 0.1794 kgCO2/km -> 替代燃油排放约 1.1213 kgCO2/kWh
+// - 华中区域电网平均碳排放因子 0.5703 kgCO2/kWh
+// - 净减排系数 = 1.12125 - 0.5703 = 0.5510 kgCO2/kWh；单吨 CO2 折合 54 棵成年乔木年固碳量
 export const CARBON_SCENARIO_PARAMS = {
-  kwhPer100Km: 15,
-  iceKgCo2PerKm: 0.18,
-  gridKgCo2PerKwh: 0.5366,
-  netKgCo2SavedPerKwh: Number(((100 / 15) * 0.18 - 0.5366).toFixed(4)),
+  kwhPer100Km: 16,
+  fuelLitersPer100Km: 7.8,
+  fuelKgCo2PerLiter: 2.3,
+  iceKgCo2PerKm: Number(((7.8 * 2.3) / 100).toFixed(4)),
+  gridKgCo2PerKwh: 0.5703,
+  treesPerTonCo2: 54,
+  netKgCo2SavedPerKwh: Number(((100 / 16) * ((7.8 * 2.3) / 100) - 0.5703).toFixed(4)),
 }
 
 const SCENARIO_LABELS = {
@@ -65,9 +68,9 @@ export function estimateCarbonSavings(annualAddedKwh) {
   if (kwh === null || kwh <= 0) return null
   const kmReplaced = kwh * (100 / CARBON_SCENARIO_PARAMS.kwhPer100Km)
   const netCo2Tons = (kwh * CARBON_SCENARIO_PARAMS.netKgCo2SavedPerKwh) / 1000
-  const gasolineLitersAvoided = (kmReplaced / 100) * 7.8
-  // 按单株成年乔木年均固碳约 18.3 kgCO2 折算直观等效植树量
-  const equivalentTrees = Math.round((netCo2Tons * 1000) / 18.3)
+  const gasolineLitersAvoided = (kmReplaced / 100) * CARBON_SCENARIO_PARAMS.fuelLitersPer100Km
+  // 与 sitePostImpact.js 统一：按每吨 CO2 折合 54 棵成年乔木年固碳量
+  const equivalentTrees = Math.round(netCo2Tons * CARBON_SCENARIO_PARAMS.treesPerTonCo2)
   return {
     annualAddedKwh: Math.round(kwh),
     kmReplacedWan: roundTo(kmReplaced / 10000, 2),
@@ -112,7 +115,8 @@ export function buildSitingAssessmentReportData(planOrDraft, options = {}) {
       gunCount: toFiniteOrNull(cfg.gunCount),
       gunPowerKw: toFiniteOrNull(cfg.gunPowerKw),
       transformerKva: toFiniteOrNull(cfg.transformerKva),
-      capexWan: toFiniteOrNull(detail.estimatedTotalCostWan ?? cfg.estimatedTotalCostWan ?? cfg.equipmentCostWan),
+      capexWan: toFiniteOrNull(detail.capexTotalWan ?? detail.estimatedTotalCostWan ?? cfg.estimatedTotalCostWan),
+      equipmentCostWan: toFiniteOrNull(cfg.equipmentCostWan),
     }
   })
 
@@ -171,8 +175,10 @@ export function buildSitingAssessmentReportData(planOrDraft, options = {}) {
       totalCapexWan: toFiniteOrNull(metrics.totalCapexWan),
       totalTransformerKva: toFiniteOrNull(metrics.totalTransformerKva),
       dailyAddedKwh: toFiniteOrNull(metrics.dailyAddedKwh),
+      annualAddedKwh: toFiniteOrNull(annualAddedKwh),
       annualNetRevenueWan: toFiniteOrNull(metrics.annualNetRevenueWan),
       paybackYears: toFiniteOrNull(metrics.paybackYears),
+      paybackMode: metrics.paybackMode === 'dynamic' ? 'dynamic' : 'static',
     },
     carbon,
     optimality: {
@@ -212,7 +218,7 @@ export function renderReportToMarkdown(report) {
     '',
     '| 指标 | 建前现状 | 建后规划 | 净变化 |',
     '| --- | --- | --- | --- |',
-    `| 需求覆盖率 | ${fmtNum(report.coverage.baselineCoveragePct, 1, '%')} | ${fmtNum(report.coverage.afterCoveragePct, 1, '%')} | ${report.coverage.addedCoveragePct !== null ? `+${report.coverage.addedCoveragePct.toFixed(1)}%` : '—'} |`,
+    `| 需求覆盖率 | ${fmtNum(report.coverage.baselineCoveragePct, 1, '%')} | ${fmtNum(report.coverage.afterCoveragePct, 1, '%')} | ${report.coverage.addedCoveragePct !== null ? `+${report.coverage.addedCoveragePct.toFixed(1)} 个百分点` : '—'} |`,
     `| 空间公平性 Gini 系数（越低越均衡） | ${fmtNum(report.coverage.beforeGini, 3)} | ${fmtNum(report.coverage.afterGini, 3)} | ${fmtNum(report.coverage.giniDelta, 3)} |`,
     `| 盲区清零网格数 | — | ${report.coverage.blindClearedCount !== null ? `${Math.round(report.coverage.blindClearedCount)} 格` : '—'} | 剩余盲区 ${report.coverage.remainingBlindCount !== null ? `${Math.round(report.coverage.remainingBlindCount)} 格` : '—'} |`,
     `| 寻桩与等待平均省时 | — | — | ${report.coverage.savedJourneyMin !== null ? `-${report.coverage.savedJourneyMin.toFixed(1)} 分钟` : '—'} |`,
@@ -258,22 +264,29 @@ export function renderReportToMarkdown(report) {
     }
   }
 
+  const paybackTitle = report.finance.paybackMode === 'dynamic'
+    ? '动态折现回收期（6% 折现率）'
+    : '静态投资回收期'
+  const paybackDesc = report.finance.paybackMode === 'dynamic'
+    ? '10 年折现累计净现金流回正年限'
+    : '总投资 / 年净收益'
+
   lines.push(
     '',
-    '## 5. 投资测算、静态回本与双碳情景估算',
+    '## 5. 投资测算、回收期与双碳情景估算',
     '',
     '| 测算项目 | 情景估算值 | 说明 |',
     '| --- | --- | --- |',
     `| 估算总投资（CAPEX） | ${fmtNum(report.finance.totalCapexWan, 1, ' 万元')} | 含充电设备、配变、土建及外线/用地折算 |`,
     `| 新增配变总负荷 | ${report.finance.totalTransformerKva !== null ? `${Math.round(report.finance.totalTransformerKva)} kVA` : '—'} | 按同时率 0.60、功率因数 0.90 核算 |`,
-    `| 估算日增公共充电量 | ${report.finance.dailyAddedKwh !== null ? `${Math.round(report.finance.dailyAddedKwh).toLocaleString('zh-CN')} kWh/日` : '—'} | 补盲与分流需求去重折算（情景估算） |`,
-    `| 估算年净收益 | ${fmtNum(report.finance.annualNetRevenueWan, 1, ' 万元/年')} | 按工作日/周末 5:2 折算 |`,
-    `| 静态投资回收期 | ${fmtNum(report.finance.paybackYears, 1, ' 年')} | 总投资 / 年净收益 |`,
+    `| 估算日均新增公共充电量 | ${report.finance.dailyAddedKwh !== null ? `${Math.round(report.finance.dailyAddedKwh).toLocaleString('zh-CN')} kWh/日` : '—'} | 补盲与分流需求去重折算（情景估算） |`,
+    `| 估算年净收益 | ${fmtNum(report.finance.annualNetRevenueWan, 1, ' 万元/年')} | 按全口径年充电量与净服务费边际折算 |`,
+    `| ${paybackTitle} | ${fmtNum(report.finance.paybackYears, 1, ' 年')} | ${paybackDesc} |`,
   )
 
   if (report.carbon) {
     lines.push(
-      `| 年新增公共充电量 | ${report.carbon.annualAddedKwh.toLocaleString('zh-CN')} kWh/年 | 日增充电量 × 365 |`,
+      `| 年新增公共充电量 | ${report.carbon.annualAddedKwh.toLocaleString('zh-CN')} kWh/年 | 日均新增充电量 × 365（或 5:2 加权年化） |`,
       `| 替代燃油车行驶里程 | ${report.carbon.kmReplacedWan} 万公里/年 | 按百公里电耗 ${CARBON_SCENARIO_PARAMS.kwhPer100Km} kWh 折算 |`,
       `| **年净减碳量（情景估算）** | **${report.carbon.netCo2TonsPerYear} tCO2/年** | 等效节油约 ${report.carbon.gasolineLitersAvoided.toLocaleString('zh-CN')} 升、植树约 ${report.carbon.equivalentTrees.toLocaleString('zh-CN')} 棵 |`,
     )
@@ -297,8 +310,8 @@ export function renderReportToMarkdown(report) {
     '',
     '## 7. 口径边界与外业踏勘提示',
     '',
-    '1. 需求指数与充电量均基于功能 POI 与情景参数测算，**不代表当地真实实测订单**；几何 10 分钟覆盖不等于高峰期容量完全满足。',
-    `2. 双碳估算采用公开情景系数：燃油排放 ${CARBON_SCENARIO_PARAMS.iceKgCo2PerKm} kgCO2/km，电网因子 ${CARBON_SCENARIO_PARAMS.gridKgCo2PerKwh} kgCO2/kWh，净减排 ${CARBON_SCENARIO_PARAMS.netKgCo2SavedPerKwh} kgCO2/kWh。`,
+    `1. 需求指数与充电量均基于功能 POI 与情景参数测算，**不代表当地真实实测订单**；几何 ${report.thresholdMinutes} 分钟覆盖不等于高峰期容量完全满足。`,
+    `2. 双碳估算采用华中区域电网统一情景系数：纯电 ${CARBON_SCENARIO_PARAMS.kwhPer100Km} kWh/100km，燃油 ${CARBON_SCENARIO_PARAMS.iceKgCo2PerKm} kgCO2/km，电网因子 ${CARBON_SCENARIO_PARAMS.gridKgCo2PerKwh} kgCO2/kWh，净减排 ${CARBON_SCENARIO_PARAMS.netKgCo2SavedPerKwh} kgCO2/kWh。`,
     '3. 拟选址候选位置仅为空间可达性与初步红线筛查结果，正式立项前须完成现场用地权属、配电台区余量与消防退距实测核验。',
   )
 

@@ -116,7 +116,7 @@ function formatNum(value, suffix = '', digits = 0) {
             <span class="rcm-eyebrow">MULTI-REGION MIGRATION BENCHMARK</span>
             <h2 class="rcm-title">跨区模型迁移对比 · {{ props.scenarioLabel }}</h2>
             <p class="rcm-subtitle">
-              基于统一 500m 六边形网格、OSM 有向路网与最大覆盖贪心引擎，实时验证模型在不同城市结构下的适用性。
+              基于自适应六边形网格（500–2000m）、OSM 有向路网与最大覆盖贪心引擎，实时验证模型在不同城市结构下的适用性。
             </p>
           </div>
           <button
@@ -160,7 +160,7 @@ function formatNum(value, suffix = '', digits = 0) {
 
               <dl class="rcm-metrics">
                 <div class="rcm-metric-row">
-                  <dt>研究区面积 / 500m 网格</dt>
+                  <dt>研究区面积 / {{ row.analysis_grid_side_m || 500 }}m 网格</dt>
                   <dd>{{ formatNum(row.area_km2, ' km²', 1) }} · {{ formatNum(row.grid_count, ' 格') }}</dd>
                 </div>
                 <div class="rcm-metric-row">
@@ -188,7 +188,7 @@ function formatNum(value, suffix = '', digits = 0) {
                   <dd v-if="row.capabilities?.has_site_selection !== false && (row.candidate_count ?? 0) > 0 && row.demand_coverage_after_2_pct != null">
                     <strong>{{ formatNum(row.demand_coverage_after_2_pct, '%', 1) }}</strong>
                     <span v-if="typeof row.two_station_gain_pct === 'number'" class="rcm-gain-pill">
-                      +{{ row.two_station_gain_pct.toFixed(1) }}%
+                      +{{ row.two_station_gain_pct.toFixed(1) }} 个百分点
                     </span>
                     <span class="rcm-muted">（候选 {{ formatNum(row.candidate_count, ' 处') }}）</span>
                   </dd>

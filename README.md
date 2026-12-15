@@ -782,3 +782,63 @@ L01 v3 的八组资产位于 `Cl资产整理/99_新数据待整理/魏都区新�
 ```
 
 学习记录与手算样例见 [L5 敏感性、评估报告与 AI 扩展学习记录](docs/learning/2026-12-14-L5敏感性报告与AI优化工具.md)。
+
+### 第一轮内部错误修复（2026-12-15）
+
+集中修复核查出的第一类程序内部错误、失败测试与多区域隔离隐患（未改动既有业务口径与 `hexGrid.js` 的 `500~800m` 守卫）：
+
+```text
+① 前端六边形摘要与图层键名修正
+   ├─ frontend/src/features/map/models/hexGrid.js：移除临时测试字段 perimeterM，恢复 extractGridFeatureSummary 契约并保留 metadata.maxSideM 守卫
+   └─ frontend/src/features/sites/components/SiteLeftToolRail.vue：将购物类 POI 键名由 shopping 修正为 commercial，修复图标与简称错配
+↓
+② 离线 ETL、数据校验与全区可建空间引擎修正
+   ├─ scripts/lib/region-validator.mjs :: normalizeCoordToWgs84()：拦截空字符串、null 与 boolean，避免空白 CSV 坐标经 Number("") 变成有效 [0, 0]
+   ├─ scripts/lib/site-selection-router.mjs :: evaluateDistrictBuildableOverview()：改为调用 computeBuildingSetbackM()、按 tier !== 'micro' 避让居住区并替换未定义常量 RESIDENTIAL_SETBACK_M 为 residentialPolySetbackM，同时统一拥堵阈值为 CONGESTED_ROAD_TTI_THRESHOLD
+   └─ scripts/lib/region-etl.mjs :: isStationOpenAtPeriod() / snapMetricToEdge() / buildSmoothVoronoiScenarios()：支持跨午夜营业时段，改按物理路段聚合有向边分支并修正多源/单站反向 Dijkstra 的顺行方向与 (1 - fraction) 插值
+↓
+③ 后端多区域 PostGIS 隔离与边界校验修正
+   ├─ backend/spatial.py：charging_stations 升级为复合主键 (region_id, station_id) 并附旧库幂等迁移与 ON CONFLICT (region_id, station_id) DO UPDATE，避免跨区同名站点覆盖
+   ├─ backend/routers/spatial.py & backend/ai.py：默认区与 AI 查站均传入 region_id 隔离，捕获 psycopg2.Error 并在非默认区未入库时平滑回退 GeoJSON；同时用 _safe_float 防护 radius_m 非数字输入
+   └─ backend/routers/data.py :: _geometry_intersects_bbox()：Point 分支补齐数值类型与有限性校验
+```
+
+- **本轮验证**（`D:\jstrae\项目学习\ChargeLink` 执行 `npm run quality`）：项目结构（372 条引用）、生产构建、前端测试（185 passed / 0 failed，含空坐标与跨午夜营业新增回归用例）、后端测试（89 passed / 0 failed，含多区同名站点隔离新增回归用例）全部通过。
+
+### 第二、三轮口径、单位与数据传输全面统一（2026-12-15）
+
+在第一轮内部错误修复之后，依次统一 L5 敏感性、规划评估报告、跨研究区对比、AI 扩展工具、选址求解器与服务实况/孪生/运维联动中的口径分歧、缺失值陷阱与硬编码常量：
+
+```text
+① L5 敏感性与规划评估报告口径统一
+   ├─ frontend/src/features/sites/models/siteSensitivity.js + SiteBottomDock.vue + App.vue：
+   │  ├─ 非 10 分车程阈值与主引擎统一剔除 distant_snap 网格；支持按当前子片区 zoneGridIds 裁剪分母与盲区 0 需求等权回退
+   │  ├─ 预算敏感性与报告单站 CAPEX 改用三模式 estimateCandidateCapexBreakdown 全口径总投资（不再用纯设备费），与「成本回本」页一致
+   │  ├─ 方案对比兼容 AI 保存的 presetSites，配变仅在全站有效时累加，全局最优缺 Gap 值亦参与高亮；覆盖净增统一标注「个百分点 / pp」
+   └─ frontend/src/features/sites/models/siteReportBuilder.js + App.vue：
+      ├─ 双碳情景系数与 sitePostImpact.js 统一采用华中电网 0.5703 kgCO2/kWh、16 kWh/100km、0.5510 kgCO2/kWh 净减排与 54 棵/吨折算
+      ├─ 先基于全量受分流老站统计总数与过载解压数再截取前 6 项明细；区分静态/动态回本模式标注，动态展示阈值与年化说明
+↓
+② 跨研究区对比、AI 工具与多城市适配断层修复
+   ├─ scripts/lib/region-etl.mjs + backend/routers/data.py + backend/ai.py：
+   │  ├─ region_summary.json 改为复用 gridDemand.js 的 S04 需求指数加权覆盖率，与后端现场计算保持同口径并基于未舍入差值算 two_station_gain_pct
+   │  ├─ station_service_road_annotations.json 对齐前端 serviceRoadNetwork.js（byScenario + districtSummaryByScenario + 真实路网情景车速），CSV 缺电费/服务费之一时不静默填默认价，混充站标注 charge_type='mixed'
+   │  ├─ AI optimize_siting_plan 站型配变对齐 160 / 800 / 3500 kVA 且按覆盖需求估算排队；save_siting_plan 带候选点未传覆盖率时自动复算并落盘标准 candidates；inspect_station_ops 先构建全区异常站集合再按关键词筛选，杜绝推荐周边故障站改道
+   │  └─ backend/routers/data.py 改比对动态 default_region；backend/city3d_clip.py 缺高度建筑不计入均值分母，建筑密度分母半径对齐 R+60m
+   └─ frontend/src/features/map/models/gridDemand.js + HourlyDemandCurveCard.vue + DistrictDemandRadarCard.vue + RegionCompareModal.vue + SiteLeftToolRail.vue + AiAssistantPanel.vue + scripts/lib/site-selection-router.mjs：
+      ├─ 单网格雷达图/24h 曲线/充电启动次数补齐研究区 EV 保有量缩放；非默认区 24h 曲线 Y 轴保留 0 刻度
+      ├─ 跨区弹窗动态展示 analysis_grid_side_m，左侧图层栏读取实时站点与变电站计数，蓝区地价裁切与片区名对齐 activeRegionContext
+↓
+③ 选址求解器、建后评估、服务实况、数字孪生与运维联动修正
+   ├─ frontend/src/features/sites/api/sitingApi.js + siteSelection.js + backend/siting.py：
+   │  ├─ 全面消除 Number(null) === 0 陷阱（缺失 transformerCapacityKva 不再误触发淘汰，缺失 capex/kVA 在开启预算/总配变硬约束时不按 0 免费绕过）
+   │  ├─ 统一配变单价 0.032 万/kVA 与同时率 0.60；非 10 分阈值保留非 distant_snap 既有基线车程；动态纬度换算替代硬编码 92200
+   ├─ frontend/src/features/sites/models/sitePostImpact.js + site3dParams.js + SiteParamsPanel.vue：
+   │  └─ 取消零电量站 12 辆/天托底；buildSitePostConstructionImpact 补齐真实 queueSummary，告别 3D 预览硬编码 4.5 分钟
+   └─ frontend/src/features/service/models/stationTwinSim.js + serviceLiveStatus.js + serviceMonitoringSummary.js + serviceRoadNetwork.js + operationalImpactStandard.js：
+      ├─ 慢充 SOC 步进保留 3 位小数，消除 7kW 慢充 >=95% 时 1 位舍入死锁；全区均价允许 0 元免费站计入
+      ├─ 监控摘要文案对齐底层固定 10 分钟覆盖阈值；泰森面积占比移除魏都 90.08 km² 硬编码回退
+      └─ 运维联动在 sealedGuns === 0 恢复正常后自动解除需求受抑，并显式输出 adjustedScore
+```
+
+- **本轮验证**（`D:\jstrae\项目学习\ChargeLink` 执行 `npm run quality`）：项目结构（373 条引用）、生产构建（Vite 1.80s）、前端测试（185 passed / 0 failed）、后端测试（89 passed / 0 failed）全部通过。

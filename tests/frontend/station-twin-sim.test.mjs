@@ -56,6 +56,22 @@ test('CC-CV power factor, SOC delta formula, and station capacity power cap matc
   const delta1 = computeSocDeltaPct({ actualPowerKw: 60, stepMinutes: 1, batteryKwh: 60 })
   assert.ok(Math.abs(delta1 - (0.92 / 60) * 100) < 1e-6)
 
+  // 回归：7kW 交流慢充在 >=95% 降功率阶段步进 1 分钟必须前进，不得被 1 位舍入死锁在 95.0%
+  const slowBase = createStationTwinState({
+    station: MINI_TEACHING_STATION,
+    dayType: 'weekday',
+    activeHour: 9,
+    baseLoadPctOverride: 60,
+  })
+  const slowStalledCandidate = {
+    ...slowBase,
+    guns: slowBase.guns.map((g, idx) => (idx === 3
+      ? { ...g, state: 'charging', socPct: 95.0, targetSocPct: 100, batteryKwh: 60, ratedKw: 7, actualPowerKw: 1.05 }
+      : { ...g, state: 'idle', socPct: null, actualPowerKw: 0 })),
+  }
+  const slowNext = stepStationTwinState(slowStalledCandidate)
+  assert.ok(slowNext.guns[3].socPct > 95.0, `慢充在 95% 后应继续增长，实际 ${slowNext.guns[3].socPct}`)
+
   // 站级容量上限限流：两把 60 kW 恒流枪共请求 120 kW > 100 kW → 各限流至 50.0 kW
   const balanced = rebalanceStationPower([
     { id: 'DC-01', state: 'charging', ratedKw: 60, socPct: 50, targetSocPct: 90, batteryKwh: 60 },

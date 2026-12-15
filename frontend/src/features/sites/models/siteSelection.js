@@ -481,6 +481,12 @@ export const SITE_HEX_COLORS = {
   },
 }
 
+function toNonNegativeFiniteOrNull(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null
+  const num = Number(value)
+  return Number.isFinite(num) && num >= 0 ? num : null
+}
+
 function roundTo(value, digits = 1) {
   if (!Number.isFinite(value)) return 0
   const factor = 10 ** digits
@@ -675,10 +681,12 @@ export function evaluateSitePlan({
     const gridDemand = typeof rawDemand === 'number' && Number.isFinite(rawDemand) ? Math.max(0, rawDemand) : 0
     const weight = useDemandWeight ? gridDemand : 1
 
-    const baselineCovered = Boolean(base.baselineCovered)
     const baselineMinutes = typeof base.baselineMinutes === 'number' && Number.isFinite(base.baselineMinutes)
       ? base.baselineMinutes
       : null
+    const baselineCovered = Math.abs(limit - FIXED_SITE_TRAVEL_LIMIT_MIN) < 1e-6
+      ? Boolean(base.baselineCovered)
+      : (base.routeStatus !== 'distant_snap' && baselineMinutes !== null && baselineMinutes >= 0 && baselineMinutes <= limit)
 
     let bestCandidateId = null
     let bestCandidateMinutes = null
@@ -815,8 +823,9 @@ export function estimateCandidateCapexBreakdown({
   const modeMeta = LAND_ACQUISITION_MODES.find(m => m.key === landMode) || LAND_ACQUISITION_MODES[0]
   const nearestSubstation = findNearestSubstationInfo(candidate?.coordinates, substations)
 
-  const transformerCostWan = roundTo(cfg.transformerKva * 0.036, 1)
-  const gunEquipWan = roundTo(Math.max(0, cfg.equipmentCostWan - cfg.transformerKva * 0.032), 1)
+  // 统一与 computeStationConfigMetrics 使用 0.032 万/kVA 配变单价，确保设备费 = 桩体 + 配变精确守恒
+  const transformerCostWan = roundTo(cfg.transformerKva * 0.032, 1)
+  const gunEquipWan = roundTo(Math.max(0, cfg.equipmentCostWan - transformerCostWan), 1)
   const lineCostWan = nearestSubstation ? nearestSubstation.lineCostWan : 16.5
   const civilCostWan = roundTo(cfg.gunCount * CIVIL_COST_WAN_PER_GUN, 1)
   const landCapexWan = roundTo((cfg.requiredAreaM2 * landEcon.estimatedLandPricePerM2 * modeMeta.capexFactor) / 10000, 1)
@@ -847,21 +856,18 @@ export function estimateCandidateSitingResources({
 } = {}) {
   if (!candidate) return null
   const breakdown = estimateCandidateCapexBreakdown({ candidate, stationConfig, landMode, substations })
-  const explicitCapex = Number(candidate.capexWan)
-  const capexWan = Number.isFinite(explicitCapex) && explicitCapex >= 0 ? explicitCapex : breakdown.capexWan
+  const explicitCapex = toNonNegativeFiniteOrNull(candidate.capexWan)
+  const capexWan = explicitCapex !== null ? explicitCapex : breakdown.capexWan
 
-  const explicitLoad = Number(candidate.transformerLoadKva)
-  const transformerLoadKva = Number.isFinite(explicitLoad) && explicitLoad >= 0
+  const explicitLoad = toNonNegativeFiniteOrNull(candidate.transformerLoadKva)
+  const transformerLoadKva = explicitLoad !== null
     ? explicitLoad
     : breakdown.cfg.transformerKva
 
-  const explicitCap = Number(candidate.transformerCapacityKva)
-  const transformerCapacityKva = Number.isFinite(explicitCap) && explicitCap >= 0
-    ? explicitCap
-    : null
+  const transformerCapacityKva = toNonNegativeFiniteOrNull(candidate.transformerCapacityKva)
 
-  let estimatedQueueMinutes = Number(candidate.estimatedQueueMinutes)
-  if (!Number.isFinite(estimatedQueueMinutes) || estimatedQueueMinutes < 0) {
+  let estimatedQueueMinutes = toNonNegativeFiniteOrNull(candidate.estimatedQueueMinutes)
+  if (estimatedQueueMinutes === null) {
     const times = candidateTravelMinutes?.[candidate.id] || {}
     let reachableDemand = 0
     for (const gid of zoneGridIds) {
@@ -892,26 +898,28 @@ export function estimateCandidateSitingResources({
 
 function checkCandidateResourceConstraints(cand, resource, constraints = {}) {
   const reasons = []
-  const capex = Number(resource?.capexWan ?? cand?.capexWan)
-  const kvaLoad = Number(resource?.transformerLoadKva ?? cand?.transformerLoadKva)
-  const kvaCap = Number(resource?.transformerCapacityKva ?? cand?.transformerCapacityKva)
-  const queueMin = Number(resource?.estimatedQueueMinutes ?? cand?.estimatedQueueMinutes)
+  const capex = toNonNegativeFiniteOrNull(resource?.capexWan ?? cand?.capexWan)
+  const kvaLoad = toNonNegativeFiniteOrNull(resource?.transformerLoadKva ?? cand?.transformerLoadKva)
+  const kvaCap = toNonNegativeFiniteOrNull(resource?.transformerCapacityKva ?? cand?.transformerCapacityKva)
+  const queueMin = toNonNegativeFiniteOrNull(resource?.estimatedQueueMinutes ?? cand?.estimatedQueueMinutes)
 
-  const maxBudget = constraints?.maxBudgetWan
-  const maxTotalKva = constraints?.maxTotalTransformerKva
-  const maxQueue = constraints?.maxQueueMinutes
+  const maxBudget = toNonNegativeFiniteOrNull(constraints?.maxBudgetWan)
+  const maxTotalKva = toNonNegativeFiniteOrNull(constraints?.maxTotalTransformerKva)
+  const maxQueue = toNonNegativeFiniteOrNull(constraints?.maxQueueMinutes)
 
-  if (Number.isFinite(kvaLoad) && Number.isFinite(kvaCap) && kvaLoad > kvaCap + 1e-6) {
+  if (kvaLoad !== null && kvaCap !== null && kvaLoad > kvaCap + 1e-6) {
     reasons.push('transformer_capacity_exceeded')
   }
-  if (maxQueue != null && Number.isFinite(maxQueue) && Number.isFinite(queueMin) && queueMin > maxQueue + 1e-6) {
+  if (maxQueue !== null && queueMin !== null && queueMin > maxQueue + 1e-6) {
     reasons.push('queue_limit_exceeded')
   }
-  if (maxBudget != null && Number.isFinite(maxBudget) && Number.isFinite(capex) && capex > maxBudget + 1e-6) {
-    reasons.push('budget_exceeded')
+  if (maxBudget !== null) {
+    if (capex === null) reasons.push('missing_capex_for_budget')
+    else if (capex > maxBudget + 1e-6) reasons.push('budget_exceeded')
   }
-  if (maxTotalKva != null && Number.isFinite(maxTotalKva) && Number.isFinite(kvaLoad) && kvaLoad > maxTotalKva + 1e-6) {
-    reasons.push('total_transformer_exceeded')
+  if (maxTotalKva !== null) {
+    if (kvaLoad === null) reasons.push('missing_transformer_load')
+    else if (kvaLoad > maxTotalKva + 1e-6) reasons.push('total_transformer_exceeded')
   }
   return reasons
 }
@@ -919,21 +927,27 @@ function checkCandidateResourceConstraints(cand, resource, constraints = {}) {
 function summarizeResourceUsage(selectedIds, resourceByCandidateId, constraints = {}) {
   let totalCapexWan = 0
   let totalTransformerKva = 0
+  let allCapexKnown = true
+  let allKvaKnown = true
   let maxStationQueueMinutes = null
   for (const cid of selectedIds) {
     const res = resourceByCandidateId?.[cid] || {}
-    if (Number.isFinite(Number(res.capexWan))) totalCapexWan += Number(res.capexWan)
-    if (Number.isFinite(Number(res.transformerLoadKva))) totalTransformerKva += Number(res.transformerLoadKva)
-    if (Number.isFinite(Number(res.estimatedQueueMinutes))) {
-      const q = Number(res.estimatedQueueMinutes)
+    const c = toNonNegativeFiniteOrNull(res.capexWan)
+    const k = toNonNegativeFiniteOrNull(res.transformerLoadKva)
+    const q = toNonNegativeFiniteOrNull(res.estimatedQueueMinutes)
+    if (c !== null) totalCapexWan += c
+    else allCapexKnown = false
+    if (k !== null) totalTransformerKva += k
+    else allKvaKnown = false
+    if (q !== null) {
       maxStationQueueMinutes = maxStationQueueMinutes === null ? q : Math.max(maxStationQueueMinutes, q)
     }
   }
   return {
     stationCount: selectedIds.length,
-    totalCapexWan: roundTo(totalCapexWan, 1),
+    totalCapexWan: allCapexKnown ? roundTo(totalCapexWan, 1) : null,
     maxBudgetWan: constraints?.maxBudgetWan ?? null,
-    totalTransformerKva: roundTo(totalTransformerKva, 1),
+    totalTransformerKva: allKvaKnown ? roundTo(totalTransformerKva, 1) : null,
     maxTotalTransformerKva: constraints?.maxTotalTransformerKva ?? null,
     maxStationQueueMinutes: maxStationQueueMinutes === null ? null : roundTo(maxStationQueueMinutes, 1),
     maxQueueMinutes: constraints?.maxQueueMinutes ?? null,
@@ -1729,10 +1743,13 @@ export function buildSiteExportPayload({
   }
 }
 
+const METERS_PER_DEG_LAT = (Math.PI * 6371008.8) / 180
+
 function approxMetersBetween(a, b) {
   if (!Array.isArray(a) || !Array.isArray(b) || a.length < 2 || b.length < 2) return Infinity
-  const dx = (a[0] - b[0]) * 92200
-  const dy = (a[1] - b[1]) * 111200
+  const midLatRad = (((a[1] + b[1]) / 2) * Math.PI) / 180
+  const dx = (a[0] - b[0]) * METERS_PER_DEG_LAT * Math.max(0.1, Math.cos(midLatRad))
+  const dy = (a[1] - b[1]) * METERS_PER_DEG_LAT
   return Math.hypot(dx, dy)
 }
 

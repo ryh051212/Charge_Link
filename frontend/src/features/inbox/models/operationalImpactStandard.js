@@ -180,8 +180,8 @@ export function computeStationOperationalImpact(snapshot, {
   const lostAreaKm2 = serviceAffected ? round2(baselineAreaKm2 * (1 - coverageRetention)) : 0
   const reliefStation = serviceAffected ? findNearestIdleReliefStation(st, allSnapshots) : null
 
-  // 2. 需求分析影响（仅「经常不能工作」即累计封锁 >= 3 次且当前仍在封锁/频繁故障时生效）
-  const isChronic = safeSealCount >= CHRONIC_SEAL_THRESHOLD && (sealedGuns >= 1 || safeSealCount >= CHRONIC_SEAL_THRESHOLD + 1)
+  // 2. 需求分析影响（仅「当前仍在封锁且累计封锁 >= 3 次频繁不可用」时生效，全站恢复运行后即解除受抑）
+  const isChronic = safeSealCount >= CHRONIC_SEAL_THRESHOLD && sealedGuns >= 1
   const demandAffected = Boolean(isChronic)
   const demandSuppressionPct = demandAffected
     ? clamp(8 + (safeSealCount - CHRONIC_SEAL_THRESHOLD) * 4 + Math.round(sealedRatio * 12), 8, 28)
@@ -452,7 +452,7 @@ export function buildOperationalImpactSnapshot({
 }
 
 /**
- * 将运营联动双因子加权合入候选站点列表（保留原始 score 字段，附加 opsImpact 与 adjustedScore 供排序与标注）。
+ * 将运营联动双因子加权合入候选站点列表（baseScore 保留原始得分，score / adjustedScore 为联动加权后得分）。
  */
 export function applyOperationalImpactToCandidates(candidates = [], impactSnapshot = null) {
   if (!Array.isArray(candidates)) return []
@@ -463,10 +463,12 @@ export function applyOperationalImpactToCandidates(candidates = [], impactSnapsh
     const ops = byId.get(String(cand?.id || ''))
     if (!ops) return cand
     const baseScore = Number(cand.score ?? cand.compositeScore ?? 0)
+    const adjustedScore = Math.min(100, Number((baseScore + ops.totalBoost * 0.65).toFixed(1)))
     return {
       ...cand,
       baseScore,
-      score: Math.min(100, Number((baseScore + ops.totalBoost * 0.65).toFixed(1))),
+      adjustedScore,
+      score: adjustedScore,
       opsImpact: ops,
     }
   })

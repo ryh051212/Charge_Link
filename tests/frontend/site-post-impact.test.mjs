@@ -138,7 +138,8 @@ test('组合按分时车程区分补盲和分流，去重后折算全天用电�
   // 两类需求使用同一承接上限，低功率方案由时段电量上限约束。
   financeScenarios.weekday_morning.candidateTravelMinutes.b = {}
   const limited = computePlanInvestment({ ...options, stationConfig: { gunCount: 2, gunPowerKw: 60 } })
-  assert.ok(Math.abs(limited.dailyEnergyKwh - 2 * 60 * 0.58 * 6) < 1e-10)
+  // 同站同时率已全项目统一为 0.60：单日限流上限为 2 * 60 * 0.60 * 6 kWh
+  assert.ok(Math.abs(limited.dailyEnergyKwh - 2 * 60 * 0.6 * 6) < 1e-10)
   assert.ok(limited.infillStarts > 0 && limited.divertedStarts > 0)
   assert.ok(Math.abs(limited.infillStarts / limited.divertedStarts - weekdayInfill / (weekdayDiverted / 2)) < 1e-10)
 

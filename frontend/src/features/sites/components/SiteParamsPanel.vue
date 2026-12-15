@@ -264,7 +264,8 @@ function buildConstraintMeter(cap, est) {
 const constraintRows = computed(() => {
   const estBudget = Number(props.decisionImpact?.finance?.totalCapexWan ?? props.postImpact?.loadEcon?.totalInvestWan ?? props.candidate?.estimatedTotalCostWan ?? 220)
   const estKva = Number(props.postImpact?.loadEcon?.transformerKva ?? activeStationConfig.value.transformerKva ?? 800)
-  const estQueue = Number(props.postImpact?.queueSummary?.afterAvgQueueMin ?? 4.5)
+  const rawQueue = props.postImpact?.queueSummary?.afterAvgQueueMin ?? props.decisionImpact?.journey?.afterQueue
+  const estQueue = typeof rawQueue === 'number' && Number.isFinite(rawQueue) ? rawQueue : 0
 
   return [
     {

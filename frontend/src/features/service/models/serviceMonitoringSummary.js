@@ -215,14 +215,15 @@ export function buildPeriodEfficiencySummary(
     ? Number(Math.min(100, (avgReachableMin / travelTimeMinutes) * 100).toFixed(1))
     : null
 
+  const coverageThresholdMin = Number(hexCov?.travelTimeLimitMin) || 10
   const voronoiStatus = roadSummary?.loaded
     ? {
         ready: true,
-        label: `${travelTimeMinutes} 分钟路网覆盖`,
+        label: `${coverageThresholdMin} 分钟路网覆盖`,
         statusText: hexCov?.covered10MinPct != null
           ? `${hexCov.covered10MinPct}% · ${roadSummary.avgSpeedKmh}km/h`
           : `均速 ${roadSummary.avgSpeedKmh}km/h`,
-        note: `OSM 有向路网 + 政府规范/治堵 + 高德 POI/TTI 情景（非实时遥测）：${hexCov?.covered10MinCount ?? '—'}/${hexCov?.totalGrids ?? '—'} 个网格在 ${travelTimeMinutes} 分钟内可达公开在服站，全区均速 ${roadSummary.avgSpeedKmh} km/h（TTI ${roadSummary.avgTti?.toFixed(2) ?? '--'}）；点击切换道路耗时视图。`,
+        note: `OSM 有向路网 + 政府规范/治堵 + 高德 POI/TTI 情景（非实时遥测）：${hexCov?.covered10MinCount ?? '—'}/${hexCov?.totalGrids ?? '—'} 个网格在 ${coverageThresholdMin} 分钟内可达公开在服站，全区均速 ${roadSummary.avgSpeedKmh} km/h（TTI ${roadSummary.avgTti?.toFixed(2) ?? '--'}）；点击切换道路耗时视图。`,
       }
     : {
         ready: false,
@@ -460,6 +461,7 @@ export function buildMonitoringAlerts({
     const topRoad = roadSummary.topBottlenecks[0] || null
     const congestedRoadCount = (roadSummary.statusCounts.congested || 0) + (roadSummary.statusCounts.severe || 0)
     const uncoveredCount = roadSummary.hexCoverage?.uncoveredCount ?? 0
+    const covThresholdMin = Number(roadSummary.hexCoverage?.travelTimeLimitMin) || 10
 
     if (congestedRoadCount > 0 && topRoad) {
       blindSpotAlert = {
@@ -470,7 +472,7 @@ export function buildMonitoringAlerts({
         pendingS2: false,
         title: `拥堵受限 · ${topRoad.name}`,
         statusText: `TTI ${topRoad.avgTti.toFixed(2)} · 盲区${uncoveredCount}格`,
-        detail: `${topRoad.name}当前均速 ${topRoad.avgSpeedKmh} km/h、延时指数 TTI ${topRoad.avgTti.toFixed(2)}（${topRoad.reasons.join('、')}）；全区共 ${congestedRoadCount} 条路段拥堵、${roadSummary.constrainedStationCount} 座在服站受缓行/拥堵制约、${uncoveredCount} 个网格车程 > ${travelTimeMinutes} 分钟。点击定位至该路段。`,
+        detail: `${topRoad.name}当前均速 ${topRoad.avgSpeedKmh} km/h、延时指数 TTI ${topRoad.avgTti.toFixed(2)}（${topRoad.reasons.join('、')}）；全区共 ${congestedRoadCount} 条路段拥堵、${roadSummary.constrainedStationCount} 座在服站受缓行/拥堵制约、${uncoveredCount} 个网格车程 > ${covThresholdMin} 分钟。点击定位至该路段。`,
         station: null,
         roadSummary: topRoad,
         actionType: 'focus_road',
@@ -484,7 +486,7 @@ export function buildMonitoringAlerts({
         pendingS2: false,
         title: `路网畅通 · 边缘盲区`,
         statusText: `均速${roadSummary.avgSpeedKmh} · 盲区${uncoveredCount}格`,
-        detail: `当前时段全区路网整体畅通（均速 ${roadSummary.avgSpeedKmh} km/h，TTI ${roadSummary.avgTti?.toFixed(2) ?? '--'}），仅外缘 ${uncoveredCount} 个网格到在服充电站车程 > ${travelTimeMinutes} 分钟；点击切至道路耗时视图。`,
+        detail: `当前时段全区路网整体畅通（均速 ${roadSummary.avgSpeedKmh} km/h，TTI ${roadSummary.avgTti?.toFixed(2) ?? '--'}），仅外缘 ${uncoveredCount} 个网格到在服充电站车程 > ${covThresholdMin} 分钟；点击切至道路耗时视图。`,
         station: null,
         roadSummary: null,
         actionType: 'open_travel_mode',

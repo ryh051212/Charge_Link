@@ -19,12 +19,12 @@ _EARTH_RADIUS_M = 6371008.8
 _spatial_schema_lock = threading.Lock()
 _spatial_schema_dsns: set[str] = set()
 
-# 初始化 PostGIS 扩展、充电站空间表与 GIST 空间索引（兼容旧库自动补 region_id 分区列）
+# 初始化 PostGIS 扩展、充电站空间表与 GIST 空间索引（复合主键按 region_id 隔离，兼容旧库平滑迁移）
 INIT_SPATIAL_SQL = """
 CREATE EXTENSION IF NOT EXISTS postgis;
 
 CREATE TABLE IF NOT EXISTS charging_stations (
-    station_id VARCHAR(120) PRIMARY KEY,
+    station_id VARCHAR(120) NOT NULL,
     region_id VARCHAR(64) NOT NULL DEFAULT 'weidu',
     name VARCHAR(200) NOT NULL,
     address TEXT,
@@ -34,11 +34,28 @@ CREATE TABLE IF NOT EXISTS charging_stations (
     public_access BOOLEAN,
     inside_boundary BOOLEAN,
     geom geometry(Point, 4326) NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (region_id, station_id)
 );
 
 ALTER TABLE charging_stations
     ADD COLUMN IF NOT EXISTS region_id VARCHAR(64) NOT NULL DEFAULT 'weidu';
+
+DO $$
+DECLARE
+    pk_name text;
+    pk_cols int;
+BEGIN
+    SELECT c.conname, array_length(c.conkey, 1)
+      INTO pk_name, pk_cols
+      FROM pg_constraint c
+      JOIN pg_class t ON t.oid = c.conrelid
+     WHERE t.relname = 'charging_stations' AND c.contype = 'p';
+    IF pk_name IS NOT NULL AND pk_cols = 1 THEN
+        EXECUTE format('ALTER TABLE charging_stations DROP CONSTRAINT %I', pk_name);
+        ALTER TABLE charging_stations ADD PRIMARY KEY (region_id, station_id);
+    END IF;
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_charging_stations_region
     ON charging_stations (region_id);
@@ -173,8 +190,7 @@ def import_stations_from_geojson(conn, geojson: dict, *, region_id: str = "weidu
         %s, %s, %s, %s,
         ST_SetSRID(ST_MakePoint(%s, %s), 4326)
     )
-    ON CONFLICT (station_id) DO UPDATE SET
-        region_id = EXCLUDED.region_id,
+    ON CONFLICT (region_id, station_id) DO UPDATE SET
         name = EXCLUDED.name,
         address = EXCLUDED.address,
         charge_type = EXCLUDED.charge_type,

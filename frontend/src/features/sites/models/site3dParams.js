@@ -112,12 +112,13 @@ export function buildSite3dEstimateSummary({
     : '—'
 
   const estKva = Number(loadEcon?.transformerKva ?? cfg.transformerKva)
-  const estQueue = Number(postImpact?.queueSummary?.afterAvgQueueMin ?? 4.5)
+  const rawQueue = postImpact?.queueSummary?.afterAvgQueueMin ?? decisionImpact?.journey?.afterQueue
+  const estQueue = typeof rawQueue === 'number' && Number.isFinite(rawQueue) ? rawQueue : null
 
   const checks = [
     { cap: maxBudgetWan, est: costWan },
     { cap: maxTransformerKva, est: estKva },
-    { cap: maxQueueMinutes, est: estQueue },
+    ...(estQueue !== null ? [{ cap: maxQueueMinutes, est: estQueue }] : []),
   ].filter(item => typeof item.cap === 'number' && Number.isFinite(item.cap) && item.cap > 0)
 
   let tone = 'ok'
@@ -138,7 +139,7 @@ export function buildSite3dEstimateSummary({
     reliefText,
     tone,
     estKva: Math.round(estKva),
-    estQueue: Math.round(estQueue * 10) / 10,
+    estQueue: estQueue !== null ? Math.round(estQueue * 10) / 10 : null,
   }
 }
 
