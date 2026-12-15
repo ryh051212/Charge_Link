@@ -6,7 +6,6 @@ import {
   deleteErrorReport,
   dispatchProspectSurvey,
   fetchErrorReportPairInfo,
-  fetchErrorReports,
   patchErrorReport,
   pushCollabDispatch,
   reviewCollabSurvey,
@@ -23,6 +22,7 @@ import {
   buildInboxStations,
   buildInboxTasks,
   buildShiftSummaryText,
+  collectInboxRecordsForCleanup,
   computeFiveHourArrivals,
   computeInboxStationSnapshot,
   DEFAULT_FENCE_MAX_OFFSET,
@@ -39,6 +39,7 @@ import {
   INBOX_NAV_CHANNELS,
   INBOX_ROLES,
   INBOX_TASK_RANK,
+  isActiveBackendErrorReport,
   OWNER_REPORT_GATE,
 } from '../models/stationInboxModel.js'
 import {
@@ -48,6 +49,13 @@ import {
 
 const GALLERY_PAGE_STEP = 24
 const QUICK_LIST_LIMIT = 18
+const RECORD_ARRIVAL_MS = 2600
+
+function getMobileRecordTime(record) {
+  const { created_at, updated_at } = record.raw.backend
+  const timestamp = record.sourceKind === 'backend_survey' ? updated_at || created_at : created_at
+  return Date.parse(timestamp) || 0
+}
 
 function formatTodayMmDd(date = new Date()) {
   const m = String(date.getMonth() + 1).padStart(2, '0')
@@ -59,7 +67,7 @@ function formatTodayMmDd(date = new Date()) {
  * 站点回传协同台 v13 统一响应式状态：
  * - 六模块导航：站点实况 / 回传与纠错 / 协同工单 / 候选地块核验 / 值班复盘 / 通道与规则；
  * - 复用真实去重充电站、后端报错单/锁桩/外业勘察与实时 SSE，无缝驱动真实高德 2D 地图与魏都 3D 沙盘；
- * - 完整承接 5 类二次确认选人弹窗、逐枪处置回执日志、2D 沉浸式全屏与可折叠右侧信息流。
+ * - 完整承接 5 类二次确认选人弹窗、逐枪处置回执日志、2D / 3D 沉浸式全屏与可折叠右侧信息流。
  */
 export function useStationInboxState({
   stations,
@@ -82,7 +90,7 @@ export function useStationInboxState({
   const navCollapsed = ref(false)
   const mobileRailCollapsed = ref(false)
   const activeView = ref('main') // 'main' | 'triage' | 'tasks' | 'plots' | 'review' | 'bridge'
-  const gridMode = ref('cards') // 'cards' | 'map' | '3d'
+  const gridMode = ref('cards') // 'cards' | 'list' | 'map' | '3d'
   const detailMode = ref('bays') // 'bays' | 'map' | '3d'
   const scene3dScope = ref('station') // 'station' | 'city'
   const mapLayers = ref({ errors: true, plots: true, arcs: true, heat: true })
@@ -120,7 +128,7 @@ export function useStationInboxState({
   const selectedStationId = ref('')
   const selectedBayNo = ref('')
   const bayFocused = ref(false)
-  const bayPlanTab = ref('actions') // 'actions' | 'shots' | 'logs'
+  const bayPlanTab = ref('actions') // 'actions' | 'logs'
   const donutFilterState = ref('')
   const selectedRecId = ref('')
   const pushBanner = ref('')
@@ -129,7 +137,8 @@ export function useStationInboxState({
   const bayActionLogs = ref({})
   const freshReceiptId = ref('')
   const flashConfirmId = ref('')
-  const arriveRecordId = ref('')
+  const recordArrivals = ref(new Map())
+  const recordArrivalTimers = new Map()
 
   // 5. 7 类弹窗与灯箱态
   const quickFixRecId = ref('')
@@ -137,9 +146,7 @@ export function useStationInboxState({
   const confirmModal = ref(null)
 
   // 6. 后端拉取与本地纠错/演练覆写态
-  const allBackendReports = ref([])
   const dismissedRecordIds = ref({})
-  const syncingData = ref(false)
   const localRecords = ref([])
   const recordPatches = ref({})
   const bayOverridesByStation = ref({})
@@ -161,7 +168,7 @@ export function useStationInboxState({
   let toastRemaining = 0
   let toastStartedAt = 0
   let flashTimer = null
-  let reportsAbortController = null
+  let pairInfoAbortController = null
 
   // 每 30 秒检查本地时钟是否跨入下一整点，自动推进近 5 小时柱状图窗口
   let hourClockTimer = null
@@ -177,25 +184,14 @@ export function useStationInboxState({
   // ==================== 核心派生数据集 ====================
   const inboxStations = computed(() => buildInboxStations(stations.value || []))
 
-  // 合并历史拉取与 SSE 实时未解决报错单（按 id 去重并限制默认 20 条，避免百余条旧单淹没工作台）
-  const mergedBackendReports = computed(() => {
-    if (coldStartDemo.value) return []
-    const byId = new Map()
-    for (const item of allBackendReports.value) {
-      if (item && item.id != null) byId.set(item.id, item)
-    }
-    for (const item of (openFaultReports.value || [])) {
-      if (item && item.id != null) byId.set(item.id, item)
-    }
-    return [...byId.values()].slice(0, 20)
-  })
+  const recentBackendReports = computed(() => (openFaultReports.value || []).slice(0, 20))
 
   // 精简多类型运营基线（每类错误仅保留 2–3 处代表站点，避免假数据过多；冷启动演示时自动置空）
   const curatedBaseline = computed(() => {
     if (coldStartDemo.value) {
       return { records: [], coverOverrides: {}, plots: [], baselineSealCounts: {} }
     }
-    const existingCount = mergedBackendReports.value.length + (bayLocks.value || []).length + (fieldSurveys.value || []).length
+    const existingCount = recentBackendReports.value.length + (bayLocks.value || []).length + (fieldSurveys.value || []).length
     return buildCuratedInboxBaseline(inboxStations.value, {
       entrancePhoto: entrancePhotoUrl,
       topdownPhoto: topdownPhotoUrl,
@@ -213,7 +209,7 @@ export function useStationInboxState({
     if (coldStartDemo.value) return []
     const baseRecords = buildInboxRecords({
       stations: inboxStations.value,
-      errorReports: mergedBackendReports.value,
+      errorReports: recentBackendReports.value,
       bayLocks: bayLocks.value || [],
       fieldSurveys: fieldSurveys.value || [],
       localRecords: [...curatedBaseline.value.records, ...localRecords.value],
@@ -529,19 +525,29 @@ export function useStationInboxState({
     return bayReps[0] || null
   })
 
-  // 右侧 300px 移动端信息窄栏
+  const currentSiteRecord = computed(() => (
+    currentSnapshot.value?.reps.find(r => r.id === selectedRecId.value && r.status !== 'closed') || null
+  ))
+
+  // 右侧信息流只显示待处理记录，按角色和站点筛选。
   const mobileRailRecords = computed(() => {
     const curId = selectedStationId.value
     return allRecords.value
+      .filter(r => r.status !== 'closed')
       .filter(r => mobileRailRole.value === 'all' || r.role === mobileRailRole.value)
       .filter(r => !(curId && mobileRailOnlyCurStation.value) || r.stationId === curId)
-      .slice()
-      .sort((a, b) => (
-        (b.status !== 'closed' ? 1 : 0) - (a.status !== 'closed' ? 1 : 0)
-        || (b.uploadIssue ? 1 : 0) - (a.uploadIssue ? 1 : 0)
-        || (b.unread ? 1 : 0) - (a.unread ? 1 : 0)
-        || String(b.recvAt || '').localeCompare(String(a.recvAt || ''))
-      ))
+      .sort((a, b) => {
+        // 真回传按完整时间排序，避免旧的未读演练卡把新消息挤出默认三条。
+        const backendOrder = Number(Boolean(b.raw?.backend)) - Number(Boolean(a.raw?.backend))
+        if (backendOrder) return backendOrder
+        if (a.raw?.backend && b.raw?.backend) {
+          const timeOrder = getMobileRecordTime(b) - getMobileRecordTime(a)
+          if (timeOrder) return timeOrder
+        }
+        return Number(Boolean(b.uploadIssue)) - Number(Boolean(a.uploadIssue))
+          || Number(Boolean(b.unread)) - Number(Boolean(a.unread))
+          || String(b.recvAt || '').localeCompare(String(a.recvAt || ''))
+      })
   })
 
   // 图一底部双图表数据
@@ -563,10 +569,10 @@ export function useStationInboxState({
     quickFixRecId.value ? (allRecords.value.find(r => r.id === quickFixRecId.value) || null) : null
   ))
 
-  const isInMapView = computed(() => (
-    activeView.value === 'main'
-    && ((!selectedStationId.value && gridMode.value === 'map') || (Boolean(selectedStationId.value) && detailMode.value === 'map'))
-  ))
+  const isInMapView = computed(() => {
+    const mode = selectedStationId.value ? detailMode.value : gridMode.value
+    return activeView.value === 'main' && (mode === 'map' || mode === '3d')
+  })
 
   const isAnyModalOpen = computed(() => (
     Boolean(quickFixRecord.value || lightboxData.value || confirmModal.value)
@@ -684,6 +690,7 @@ export function useStationInboxState({
         taskPatches: JSON.parse(JSON.stringify(taskPatches.value)),
         plotPatches: JSON.parse(JSON.stringify(plotPatches.value)),
         sealHistoryByStation: JSON.parse(JSON.stringify(sealHistoryByStation.value)),
+        dismissedRecordIds: { ...dismissedRecordIds.value },
         selectedStationId: selectedStationId.value,
         selectedBayNo: selectedBayNo.value,
         bayFocused: bayFocused.value,
@@ -703,6 +710,7 @@ export function useStationInboxState({
     taskPatches.value = snap.taskPatches || {}
     plotPatches.value = snap.plotPatches || {}
     sealHistoryByStation.value = snap.sealHistoryByStation || {}
+    dismissedRecordIds.value = snap.dismissedRecordIds || {}
     selectedStationId.value = snap.selectedStationId
     selectedBayNo.value = snap.selectedBayNo
     bayFocused.value = snap.bayFocused
@@ -712,47 +720,38 @@ export function useStationInboxState({
     showToast(`已撤销：${label}`, false)
   }
 
-  // 接收来自后端 SSE 的实时手机端事件，即时同步至站点回传工作台并触发到达高亮与提示
+  function showRecordArrival(id, severity = 'low') {
+    window.clearTimeout(recordArrivalTimers.get(id))
+    recordArrivals.value.set(id, { severity, startedAt: performance.now() })
+    recordArrivalTimers.set(id, window.setTimeout(() => {
+      recordArrivals.value.delete(id)
+      recordArrivalTimers.delete(id)
+    }, RECORD_ARRIVAL_MS))
+  }
+
+  // 双端协同状态接收数据，此处按同一事件触发右栏提示。
   function handleLiveMobileEvent(evt) {
     if (!evt || !evt.name || sseSimOffline.value) return
     const { name, payload } = evt
     lastSyncAt.value = formatClockNow()
 
-    if ((name === 'fault.created' || name === 'fault.updated') && payload?.report) {
+    if (name === 'fault.created' && isActiveBackendErrorReport(payload?.report)) {
       const rep = payload.report
-      const repId = String(rep.id ?? rep.ticket_code ?? '')
-      const next = allBackendReports.value.slice()
-      const idx = next.findIndex(item => (
-        String(item.id ?? '') === repId
-        || (rep.ticket_code && item.ticket_code === rep.ticket_code)
-      ))
-      if (idx >= 0) next[idx] = { ...next[idx], ...rep }
-      else next.unshift(rep)
-      allBackendReports.value = next.slice(0, 60)
-
-      const recKey = rep.ticket_code || `ER-${rep.id}`
-      if (name === 'fault.created') {
-        arriveRecordId.value = recKey
-        showToast(`手机端实时上报：${rep.station_name || '充电站'}${rep.bay_id ? ` ${rep.bay_id}` : ''}`)
-      }
-      return
-    }
-
-    if (name === 'fault.deleted' && payload?.id != null) {
-      allBackendReports.value = allBackendReports.value.filter(item => String(item.id ?? '') !== String(payload.id))
+      showRecordArrival(rep.ticket_code || `ER-${rep.id}`, rep.severity || 'medium')
+      showToast(`手机端实时上报：${rep.station_name || '充电站'}${rep.bay_id ? ` ${rep.bay_id}` : ''}`)
       return
     }
 
     if (name === 'bay_lock.created' && payload?.bay_lock) {
       const lk = payload.bay_lock
-      arriveRecordId.value = lk.lock_code || `LK-${lk.id}`
+      showRecordArrival(lk.lock_code || `LK-${lk.id}`)
       showToast(`手机车主锁桩：${lk.station_name || '充电站'} ${lk.bay_id || ''}`)
       return
     }
 
     if ((name === 'survey.created' || name === 'survey.returned' || name === 'survey.replied') && payload?.survey) {
       const sv = payload.survey
-      arriveRecordId.value = sv.survey_id || `SV-${sv.id}`
+      showRecordArrival(sv.survey_id || `SV-${sv.id}`)
       showToast(`手机勘察回传：${sv.station_name || sv.survey_id || '现场核验'}`)
       return
     }
@@ -764,31 +763,17 @@ export function useStationInboxState({
     }
   }
 
-  async function loadAllBackendReports() {
-    reportsAbortController?.abort()
+  async function loadPairInfo() {
+    pairInfoAbortController?.abort()
     const controller = new AbortController()
-    reportsAbortController = controller
-    syncingData.value = true
+    pairInfoAbortController = controller
     try {
-      const [reportsRes, pairRes] = await Promise.allSettled([
-        fetchErrorReports({ limit: 20, offset: 0, signal: controller.signal }),
-        fetchErrorReportPairInfo({ signal: controller.signal }),
-      ])
-      if (!controller.signal.aborted) {
-        if (reportsRes.status === 'fulfilled' && Array.isArray(reportsRes.value?.items)) {
-          allBackendReports.value = reportsRes.value.items
-          lastSyncAt.value = formatClockNow()
-        }
-        if (pairRes.status === 'fulfilled' && pairRes.value) {
-          pairInfo.value = pairRes.value
-        }
-      }
-    } catch (err) {
-      if (err?.name === 'AbortError') return
+      const info = await fetchErrorReportPairInfo({ signal: controller.signal })
+      if (!controller.signal.aborted && info) pairInfo.value = info
+    } catch {
+      // 配对接口暂不可用时保留上一份连接信息。
     } finally {
-      if (!controller.signal.aborted) {
-        syncingData.value = false
-      }
+      if (pairInfoAbortController === controller) pairInfoAbortController = null
     }
   }
 
@@ -796,7 +781,7 @@ export function useStationInboxState({
     sseSimOffline.value = false
     lastSyncAt.value = formatClockNow()
     onCollabRefresh?.()
-    void loadAllBackendReports()
+    void loadPairInfo()
     showToast(`已同步 ${inboxStations.value.length} 座真实站点与移动端回传`)
   }
 
@@ -815,7 +800,7 @@ export function useStationInboxState({
     const next = typeof forceVal === 'boolean' ? forceVal : !mapFullscreen.value
     mapFullscreen.value = next
     if (next) {
-      showToast('已进入全屏地图 · 可在左上切换站点，按 Esc 退出')
+      showToast('已进入全屏 · 按 Esc 退出')
     } else {
       showToast('已退出全屏地图')
     }
@@ -867,7 +852,7 @@ export function useStationInboxState({
     bayFocused.value = Boolean(focusBay && snap.bays.length > 0)
     bayPlanTab.value = 'actions'
     donutFilterState.value = ''
-    selectedRecId.value = recId || ''
+    selectedRecId.value = recId || (focusBay && matchedBay?.rec) || ''
     pushBanner.value = ''
     activeView.value = 'main'
     if (mode) detailMode.value = mode
@@ -909,11 +894,12 @@ export function useStationInboxState({
 
   function selectBay(bayNo, { focus = true, sync3D = true } = {}) {
     if (!bayNo) return
+    const sameRecord = currentSiteRecord.value?.bayNo === bayNo
     selectedBayNo.value = bayNo
     bayPlanTab.value = 'actions'
     if (focus) bayFocused.value = true
     const picked = currentSnapshot.value?.bays.find(b => b.no === bayNo)
-    selectedRecId.value = picked?.rec || ''
+    if (!sameRecord) selectedRecId.value = picked?.rec || ''
     pushBanner.value = ''
     if (sync3D && currentStation.value) {
       const bayNumber = Number.parseInt(bayNo, 10)
@@ -942,10 +928,12 @@ export function useStationInboxState({
       })
       return
     }
-    if (rawNo) {
+    const picked = currentSnapshot.value?.bays.find(b => b.no === rawNo)
+    if (picked) {
+      if (rawNo !== selectedBayNo.value) {
+        selectedRecId.value = picked.rec || ''
+      }
       selectedBayNo.value = rawNo
-      const picked = currentSnapshot.value?.bays.find(b => b.no === rawNo)
-      selectedRecId.value = picked?.rec || ''
       if (openPlan) {
         detailMode.value = 'bays'
         bayFocused.value = true
@@ -959,10 +947,11 @@ export function useStationInboxState({
     if (r.unread) {
       patchRecordLocal(r.id, { unread: false })
     }
-    if (r.stationId && snapshotsById.value[r.stationId]) {
+    const snapshot = snapshotsById.value[r.stationId]
+    if (snapshot) {
       openStation(r.stationId, {
         mode: 'bays',
-        focusBay: true,
+        focusBay: snapshot.bays.some(bay => bay.no === r.bayNo),
         bayNo: r.bayNo || null,
         recId: r.id,
       })
@@ -1088,7 +1077,7 @@ export function useStationInboxState({
       at: formatClockNow(),
     }
     if (newState === 'idle') {
-      Object.assign(nextPatch, { plate: '', soc: null, kw: 0, err: '', note: reason || '已确认完成 · 恢复空闲' })
+      Object.assign(nextPatch, { plate: '', soc: null, kw: 0, err: '', rec: '', note: reason || '已确认完成 · 恢复空闲' })
     } else if (newState === 'charging') {
       Object.assign(nextPatch, {
         plate: bay.plate || DEMO_PLATES[numIdx % DEMO_PLATES.length],
@@ -1194,6 +1183,12 @@ export function useStationInboxState({
       showToast(`已封锁「${snap.station.name}」全站 ${snap.bays.length} 枪${extra}`, true)
     } else {
       const firstBayNo = selectedBayNo.value || snap.bays[0].no
+      const openStationRecords = allRecords.value.filter(r => (
+        r.stationId === stationId && r.status !== 'closed' && r.sourceKind !== 'backend_survey'
+      ))
+      if (openStationRecords.length > 0) {
+        void removeResolvedRecords({ records: openStationRecords, releaseLocks: false })
+      }
       recordBayReceipt(stationId, firstBayNo, {
         tone: 'ok',
         title: `全站恢复运营 · ${snap.bays.length} 枪解封`,
@@ -1201,6 +1196,118 @@ export function useStationInboxState({
       })
       showToast(`已恢复「${snap.station.name}」全站正常运营`, true)
     }
+  }
+
+  // 统一清理已处理通过/恢复空闲对应的移动端报错单与回传条目，避免残留占用队列与右侧信息流
+  async function removeResolvedRecords({
+    records = [],
+    stationId = '',
+    bayNo = '',
+    releaseLocks = true,
+    resolveTasks = true,
+    skipBackendDelete = false,
+    resolveFaultViaPatch = false,
+    faultHandleNote = '',
+  } = {}) {
+    const cleanup = collectInboxRecordsForCleanup({
+      records: allRecords.value,
+      explicitRecords: records,
+      stationId,
+      bayNo,
+      stations: inboxStations.value,
+      backendReports: openFaultReports.value || [],
+    })
+
+    // 先落后端再清本地：工单结单/删除与释放锁桩全部成功后才清理界面，
+    // 否则会出现“界面已清空、后端工单仍在”的假成功，刷新后工单又冒出来。
+    const backendErrors = []
+    if (!skipBackendDelete && !sseSimOffline.value) {
+      const requests = []
+      for (const fid of cleanup.backendFaultIds) {
+        const req = resolveFaultViaPatch
+          ? patchErrorReport(fid, {
+              status: 'resolved',
+              dispatch_stage: 'RESOLVED',
+              is_read: true,
+              ...(faultHandleNote ? { handle_note: faultHandleNote } : {}),
+            })
+          : deleteErrorReport(fid)
+        requests.push(req.catch((err) => {
+          backendErrors.push(`报错单 #${fid}：${err?.message || (resolveFaultViaPatch ? '结单失败' : '删除失败')}`)
+        }))
+      }
+      if (releaseLocks) {
+        for (const lid of cleanup.backendLockIds) {
+          requests.push(updateBayLock(lid, { action: 'release' }).catch((err) => {
+            backendErrors.push(`锁桩 ${lid}：${err?.message || '释放失败'}`)
+          }))
+        }
+      }
+      if (requests.length > 0) {
+        await Promise.all(requests)
+        onCollabRefresh?.()
+      }
+    }
+    if (backendErrors.length > 0) {
+      showToast(`后端未同步，本地记录保持不变 · ${backendErrors[0]}`)
+      return { ...cleanup, ok: false, errors: backendErrors }
+    }
+
+    if (cleanup.recordIds.length > 0) {
+      const removedSet = new Set(cleanup.recordIds)
+      const nextDismissed = { ...dismissedRecordIds.value }
+      for (const id of cleanup.recordIds) {
+        nextDismissed[id] = true
+      }
+      dismissedRecordIds.value = nextDismissed
+      localRecords.value = localRecords.value.filter(item => !removedSet.has(item.id))
+
+      if (removedSet.has(selectedRecId.value)) {
+        selectedRecId.value = ''
+      }
+      if (removedSet.has(quickFixRecId.value)) {
+        quickFixRecId.value = ''
+      }
+
+      const nextOverrides = { ...bayOverridesByStation.value }
+      let overridesChanged = false
+      for (const r of cleanup.matchedRecords) {
+        if (!r.stationId || !r.bayNo) continue
+        const stPatch = nextOverrides[r.stationId]
+        if (stPatch?.[r.bayNo]) {
+          nextOverrides[r.stationId] = {
+            ...stPatch,
+            [r.bayNo]: { ...stPatch[r.bayNo], conflict: '', rec: '' },
+          }
+          overridesChanged = true
+        }
+      }
+      if (overridesChanged) {
+        bayOverridesByStation.value = nextOverrides
+      }
+    }
+
+    if (resolveTasks && stationId && bayNo) {
+      const nextLocalTasks = localTasks.value.map(t => (
+        t.stationId === stationId && t.bay === bayNo && t.to !== 'survey' && t.status !== '已完成'
+          ? { ...t, status: '已完成' }
+          : t
+      ))
+      localTasks.value = nextLocalTasks
+      const nextTaskPatches = { ...taskPatches.value }
+      let patchedAnyTask = false
+      for (const t of allTasks.value) {
+        if (t.stationId === stationId && t.bay === bayNo && t.to !== 'survey' && t.status !== '已完成') {
+          nextTaskPatches[t.id] = { ...(nextTaskPatches[t.id] || {}), status: '已完成' }
+          patchedAnyTask = true
+        }
+      }
+      if (patchedAnyTask) {
+        taskPatches.value = nextTaskPatches
+      }
+    }
+
+    return { ...cleanup, ok: true, errors: [] }
   }
 
   // 左侧 6 态快捷点击：封锁故障或中断在充车辆时触发二次校验弹窗（与 v13 保持一致）
@@ -1220,6 +1327,9 @@ export function useStationInboxState({
       return
     }
     quickSetBayState(stationId, bayNo, targetState, '左侧快捷矩阵修正状态')
+    if (targetState === 'idle') {
+      void removeResolvedRecords({ stationId, bayNo })
+    }
   }
 
   async function quickMarkFalseAlarm(recId) {
@@ -1228,13 +1338,10 @@ export function useStationInboxState({
     saveUndoSnapshot(`标为误报 · ${r.id}`)
     triggerFlashConfirm(r.id)
 
-    patchRecordLocal(r.id, {
-      status: 'closed',
-      unread: false,
-      uploadIssue: null,
-      flags: [...new Set([...(r.flags || []), '已标误报'])],
-      events: [...(r.events || []), { t: formatClockNow(), name: 'PC 一键纠错 · 标为误报', note: '已恢复车位正常状态' }],
-    })
+    // 后端删除成功后才改本地状态，失败时保持原样并由 removeResolvedRecords 提示原因
+    const removed = await removeResolvedRecords({ records: [r], stationId: r.stationId, bayNo: r.bayNo })
+    if (!removed.ok) return
+
     if (r.stationId && r.bayNo) {
       clearBayOverride(r.stationId, r.bayNo)
       recordBayReceipt(r.stationId, r.bayNo, {
@@ -1243,18 +1350,10 @@ export function useStationInboxState({
         detail: '已撤销误报并恢复基线遥测状态',
       })
     }
-    if (r.sourceKind === 'backend_fault' && r.backendId != null) {
-      try {
-        await patchErrorReport(r.backendId, { dispatch_stage: 'RESOLVED', is_read: true, handle_note: 'PC 回传台核验标为误报并恢复' })
-        onCollabRefresh?.()
-      } catch {
-        // 离线保留本地状态
-      }
-    }
     selectedRecId.value = ''
     quickFixRecId.value = ''
-    pushBanner.value = `${r.id} 已标为误报，枪位恢复基线并回执移动端`
-    showToast('已标为误报并恢复枪位正常状态', true)
+    pushBanner.value = `${r.id} 已标为误报，枪位恢复基线并移除对应回传信息`
+    showToast('已标为误报并删除对应回传信息', true)
   }
 
   function quickReassignBay(recId, newBayNo) {
@@ -1471,16 +1570,30 @@ export function useStationInboxState({
   }
 
   async function executeRecordActionDirect(r, actionKey) {
-    if (!r) return
+    if (!r) return false
     if (actionKey === 'revertCover') {
       revertStationCover(r.stationId)
-      return
+      return true
     }
     const meta = (r.actions || []).find(a => a.key === actionKey) || { label: actionKey }
     saveUndoSnapshot(`${meta.label} · ${r.id}`)
     triggerFlashConfirm(r.id)
 
-    const nextStatus = actionKey === 'needmore' ? 'needmore' : 'closed'
+    // 解封 / 释放 / 核销要先让后端处理成功，失败时界面保持原样，避免“界面已清、后端仍在”
+    const needsBackendCleanup = actionKey === 'unseal' || actionKey === 'release' || actionKey === 'redeem'
+    if (needsBackendCleanup) {
+      const removed = await removeResolvedRecords({
+        records: [r],
+        stationId: r.stationId,
+        bayNo: r.bayNo,
+        releaseLocks: actionKey === 'release',
+        resolveFaultViaPatch: actionKey === 'unseal',
+        faultHandleNote: actionKey === 'unseal' ? 'PC 回传台确认修复并解封' : '',
+      })
+      if (!removed.ok) return false
+    }
+
+    const nextStatus = actionKey === 'needmore' ? 'needmore' : (actionKey === 'seal' ? 'awaiting' : 'closed')
     patchRecordLocal(r.id, {
       status: nextStatus,
       unread: false,
@@ -1492,9 +1605,9 @@ export function useStationInboxState({
       if (actionKey === 'seal') {
         setBayOverride(r.stationId, r.bayNo, { st: 'fault', conflict: '', err: '已封枪 · 分流券已下发', plate: '', soc: null, kw: 0, at: formatClockNow() })
       } else if (actionKey === 'unseal' || actionKey === 'release') {
-        setBayOverride(r.stationId, r.bayNo, { st: 'idle', conflict: '', err: '', note: actionKey === 'unseal' ? '已解封 · 分流令已撤销' : '已释放锁桩', plate: '', soc: null, kw: 0, at: formatClockNow() })
+        setBayOverride(r.stationId, r.bayNo, { st: 'idle', conflict: '', err: '', rec: '', note: actionKey === 'unseal' ? '已解封 · 分流令已撤销' : '已释放锁桩', plate: '', soc: null, kw: 0, at: formatClockNow() })
       } else if (actionKey === 'redeem') {
-        setBayOverride(r.stationId, r.bayNo, { st: 'charging', conflict: '', plate: r.origin?.who || '豫K·D81203', soc: 22, kw: 84, note: '已核销入充', at: formatClockNow() })
+        setBayOverride(r.stationId, r.bayNo, { st: 'charging', conflict: '', rec: '', plate: r.origin?.who || '豫K·D81203', soc: 22, kw: 84, note: '已核销入充', at: formatClockNow() })
       }
     }
 
@@ -1505,39 +1618,48 @@ export function useStationInboxState({
       }
     }
 
-    try {
-      if (r.sourceKind === 'backend_fault' && r.backendId != null) {
+    // 同步结果决定回执措辞：后端不可达时必须明说“仅本地生效”，不能继续宣称已同步
+    let syncNote = '已执行并同步移动端'
+    if (needsBackendCleanup) {
+      if (actionKey === 'redeem' && r.sourceKind === 'backend_lock' && r.backendId != null) {
+        try {
+          await updateBayLock(r.backendId, { action: 'checkin' })
+          onCollabRefresh?.()
+        } catch (err) {
+          syncNote = `已在本地执行，但到站核销未同步后端：${err?.message || '请求失败'}`
+        }
+      }
+    } else if (r.sourceKind === 'backend_fault' && r.backendId != null) {
+      try {
         if (actionKey === 'seal') {
-          await patchErrorReport(r.backendId, { dispatch_stage: 'DISPATCHED', is_read: true, handle_note: 'PC 回传台确认封枪并派修' })
-        } else if (actionKey === 'unseal') {
-          await patchErrorReport(r.backendId, { dispatch_stage: 'RESOLVED', is_read: true, handle_note: 'PC 回传台确认完成并解封' })
+          await patchErrorReport(r.backendId, { dispatch_stage: 'DISPATCHED', bay_sealed: true, is_read: true, handle_note: 'PC 回传台确认封枪并派修' })
         } else {
           await patchErrorReport(r.backendId, { dispatch_stage: 'ACKED', is_read: true, handle_note: meta.label })
         }
         onCollabRefresh?.()
-      } else if (r.sourceKind === 'backend_lock' && r.backendId != null) {
-        if (actionKey === 'redeem') {
-          await updateBayLock(r.backendId, { action: 'checkin' })
-          onCollabRefresh?.()
-        } else if (actionKey === 'release') {
-          await updateBayLock(r.backendId, { action: 'release' })
-          onCollabRefresh?.()
-        }
-      } else if (r.sourceKind === 'backend_survey' && r.backendId != null) {
+      } catch (err) {
+        syncNote = `已在本地执行，但未同步后端：${err?.message || '请求失败'}`
+      }
+    } else if (r.sourceKind === 'backend_survey' && r.backendId != null) {
+      try {
         if (actionKey === 'adopt') {
           await reviewCollabSurvey(r.backendId, { status: 'APPROVED' })
+          await removeResolvedRecords({ records: [r], releaseLocks: false, resolveTasks: false, skipBackendDelete: true })
           onCollabRefresh?.()
         } else if (actionKey === 'needmore') {
           await reviewCollabSurvey(r.backendId, { status: 'REJECTED' })
           onCollabRefresh?.()
         }
+      } catch (err) {
+        syncNote = `已在本地执行，但未同步后端：${err?.message || '请求失败'}`
       }
-    } catch {
-      // 后端不可达时保留本地状态
+    } else {
+      syncNote = '已执行（本地记录，无需同步）'
     }
 
-    pushBanner.value = `${meta.label} 已执行并同步移动端`
-    showToast(`${meta.label} 已生效`, true)
+    pushBanner.value = `${meta.label} ${syncNote}`
+    showToast(syncNote.startsWith('已执行并同步') ? `${meta.label} 已生效` : `${meta.label} · ${syncNote}`, true)
+    return true
   }
 
   // 1) 现场复核选人弹窗
@@ -1554,6 +1676,7 @@ export function useStationInboxState({
       status: '已接单',
     })
     let syncedRemote = false
+    let syncError = ''
     try {
       await dispatchProspectSurvey({
         station_id: String(station.id || ''),
@@ -1569,18 +1692,22 @@ export function useStationInboxState({
       })
       syncedRemote = true
       onCollabRefresh?.()
-    } catch {
-      // 后端离线时保留本地工单记录，不阻塞值班操作
+    } catch (err) {
+      syncError = err?.message || '请求失败'
     }
     recordBayReceipt(station.id, bay.no, {
-      tone: 'ok',
-      title: `已指派现场复核 · ${cleanWho}${syncedRemote ? '（已推手机勘察端）' : ''}`,
+      tone: syncedRemote ? 'ok' : 'warn',
+      title: `已指派现场复核 · ${cleanWho}${syncedRemote ? '（已推手机勘察端）' : '（仅本地工单，未推手机勘察端）'}`,
       taskId: t.id,
-      detail: `核验项：${checks.join('、')} · 时限 ${t.due}${note ? ` · ${note}` : ''}`,
+      detail: `核验项：${checks.join('、')} · 时限 ${t.due}${note ? ` · ${note}` : ''}${syncError ? ` · 未同步原因：${syncError}` : ''}`,
     })
-    pushBanner.value = `已指派 ${cleanWho} 前往现场复核（${t.id} · 时限 ${t.due}）`
+    pushBanner.value = syncedRemote
+      ? `已指派 ${cleanWho} 前往现场复核（${t.id} · 时限 ${t.due}）`
+      : `复核工单 ${t.id} 仅在本地指派，未推送手机勘察端：${syncError}`
     confirmModal.value = null
-    showToast(`已指派 ${cleanWho} 现场复核${syncedRemote ? '并同步至手机勘察端' : ''} · 工单 ${t.id}`)
+    showToast(syncedRemote
+      ? `已指派 ${cleanWho} 现场复核并同步至手机勘察端 · 工单 ${t.id}`
+      : `已指派本地复核工单 ${t.id}，但未推送手机勘察端：${syncError}`)
   }
 
   // 2) 派单二次确认弹窗
@@ -1614,10 +1741,11 @@ export function useStationInboxState({
       patchRecordLocal(linkedRec.id, { status: 'pending', unread: false })
     }
     let syncedRemote = false
-    const targetBackendReportId = linkedRec?.sourceKind === 'backend_report' && linkedRec?.backendId
+    let syncError = ''
+    const targetBackendReportId = linkedRec?.sourceKind === 'backend_fault' && linkedRec?.backendId
       ? linkedRec.backendId
       : (allRecords.value.find(r => (
-        r.sourceKind === 'backend_report'
+        r.sourceKind === 'backend_fault'
         && r.backendId
         && r.stationId === station.id
         && r.bayNo === bay.no
@@ -1648,18 +1776,22 @@ export function useStationInboxState({
         syncedRemote = true
       }
       onCollabRefresh?.()
-    } catch {
-      // 后端不可达时静默降级为本地工单
+    } catch (err) {
+      syncError = err?.message || '请求失败'
     }
     recordBayReceipt(station.id, bay.no, {
-      tone: 'accent',
-      title: `已派发「${taskTitle}」· ${isPool ? '抢单池' : whoName}${syncedRemote ? '（已同步手机端）' : ''}`,
+      tone: syncedRemote ? 'accent' : 'warn',
+      title: `已派发「${taskTitle}」· ${isPool ? '抢单池' : whoName}${syncedRemote ? '（已同步手机端）' : '（仅本地工单，未同步手机端）'}`,
       taskId: t.id,
-      detail: `优先级 ${prio} · 时限 ${t.due}（${slaMin}m）${note ? ` · ${note}` : ''}`,
+      detail: `优先级 ${prio} · 时限 ${t.due}（${slaMin}m）${note ? ` · ${note}` : ''}${syncError ? ` · 未同步原因：${syncError}` : ''}`,
     })
-    pushBanner.value = `已派发工单 ${t.id} 给 ${isPool ? '运维抢单池' : whoName} · 时限 ${t.due}`
+    pushBanner.value = syncedRemote
+      ? `已派发工单 ${t.id} 给 ${isPool ? '运维抢单池' : whoName} · 时限 ${t.due}`
+      : `工单 ${t.id} 仅在本地派发，未同步手机端：${syncError}`
     confirmModal.value = null
-    showToast(`已派发 ${t.id}${syncedRemote ? '并同步至手机端' : ''}（${isPool ? '抢单池' : whoName} · 时限 ${t.due}）`)
+    showToast(syncedRemote
+      ? `已派发 ${t.id} 并同步至手机端（${isPool ? '抢单池' : whoName} · 时限 ${t.due}）`
+      : `已派发本地工单 ${t.id}，但未同步手机端：${syncError}`)
   }
 
   // 3) 车主通知 / 回复 / 锁桩保障二次确认弹窗
@@ -1679,18 +1811,28 @@ export function useStationInboxState({
     }
   }
 
+  // 车主触达 / 锁桩类操作失败时的统一回执：只写失败原因，不改动枪位状态
+  function reportNotifyFailure(station, bay, actionLabel, reason) {
+    recordBayReceipt(station.id, bay.no, {
+      tone: 'danger',
+      title: `未执行「${actionLabel}」`,
+      detail: reason,
+    })
+    pushBanner.value = `「${actionLabel}」未执行 · ${reason}`
+    confirmModal.value = null
+    showToast(`未执行「${actionLabel}」：${reason}`)
+  }
+
   async function submitNotifyConfirm({ station, bay, actionKey, actionLabel, targetWho, channels, extraChoice, holdPlate, holdDur, guaranteeBayNo, message, linkedRec }) {
     let suffix = channels.join(' + ')
     if (extraChoice) suffix += ` · ${extraChoice}`
-    let syncedRemote = false
 
+    // 全部分支都先让后端落库成功，再改本地枪位状态；
+    // 失败时直接返回并提示原因，避免“界面显示已锁桩、数据库里没有记录”。
     if (actionKey === 'holdForOwner') {
       const plate = (holdPlate || '豫K·D81203').trim()
       const dur = holdDur || '15 分钟'
       const durMin = Math.max(5, Math.min(60, Number.parseInt(dur, 10) || 15))
-      saveUndoSnapshot(`代客锁桩 ${bay.no} 枪`)
-      setBayOverride(station.id, bay.no, { st: 'locked', conflict: '', plate, soc: null, kw: 0, err: '', note: `代客预锁 ${dur}`, at: formatClockNow() })
-      suffix += ` · 车牌 ${plate}（${dur}）`
       try {
         await createBayLock({
           station_id: String(station.id || ''),
@@ -1701,29 +1843,49 @@ export function useStationInboxState({
           source: 'PC工作台代客锁桩',
           note: message || `PC 值班台代客预锁 ${dur}`,
         })
-        syncedRemote = true
-        onCollabRefresh?.()
-      } catch {
-        // 离线保留本地锁桩
+      } catch (err) {
+        reportNotifyFailure(station, bay, actionLabel, `代客锁桩未写入后端：${err?.message || '请求失败'}`)
+        return
       }
+      onCollabRefresh?.()
+      saveUndoSnapshot(`代客锁桩 ${bay.no} 枪`)
+      setBayOverride(station.id, bay.no, { st: 'locked', conflict: '', plate, soc: null, kw: 0, err: '', note: `代客预锁 ${dur}`, at: formatClockNow() })
+      suffix += ` · 车牌 ${plate}（${dur}）`
     } else if (actionKey === 'extendLock') {
       const extMin = Math.max(5, Math.min(30, Number.parseInt(extraChoice || '10', 10) || 10))
-      setBayOverride(station.id, bay.no, { note: `已延锁 ${extraChoice || '+10 分钟'}`, at: formatClockNow() })
       const activeLock = (bayLocks.value || []).find(lk => (
         String(lk.status || '').toUpperCase() === 'ACTIVE'
         && (String(lk.station_id || '') === String(station.id) || lk.station_name === station.name)
       ))
-      if (activeLock) {
-        try {
-          await updateBayLock(activeLock.lock_code || activeLock.id, { action: 'extend', extend_min: extMin })
-          syncedRemote = true
-          onCollabRefresh?.()
-        } catch {
-          // 离线保留本地延锁
-        }
+      if (!activeLock) {
+        reportNotifyFailure(station, bay, actionLabel, '本站当前没有生效中的锁桩记录，无法延锁')
+        return
       }
+      try {
+        await updateBayLock(activeLock.lock_code || activeLock.id, { action: 'extend', extend_min: extMin })
+      } catch (err) {
+        reportNotifyFailure(station, bay, actionLabel, `延锁未写入后端：${err?.message || '请求失败'}`)
+        return
+      }
+      onCollabRefresh?.()
+      setBayOverride(station.id, bay.no, { note: `已延锁 ${extraChoice || '+10 分钟'}`, at: formatClockNow() })
     } else if (actionKey === 'guarantee' && guaranteeBayNo) {
       const targetPlate = bay.plate || '豫K·D81203'
+      try {
+        await createBayLock({
+          station_id: String(station.id || ''),
+          station_name: station.name,
+          bay_id: guaranteeBayNo,
+          plate: targetPlate,
+          duration_min: 15,
+          source: 'PC工作台保底转锁',
+          note: message || `原 ${bay.no} 枪故障/占位，已保底转锁至 ${guaranteeBayNo} 枪`,
+        })
+      } catch (err) {
+        reportNotifyFailure(station, bay, actionLabel, `保底转锁未写入后端：${err?.message || '请求失败'}`)
+        return
+      }
+      onCollabRefresh?.()
       saveUndoSnapshot(`保底转锁至 ${guaranteeBayNo} 枪`)
       setBayOverride(station.id, guaranteeBayNo, {
         st: 'locked',
@@ -1736,21 +1898,6 @@ export function useStationInboxState({
         at: formatClockNow(),
       })
       suffix += ` · 转锁至 ${guaranteeBayNo} 枪`
-      try {
-        await createBayLock({
-          station_id: String(station.id || ''),
-          station_name: station.name,
-          bay_id: guaranteeBayNo,
-          plate: targetPlate,
-          duration_min: 15,
-          source: 'PC工作台保底转锁',
-          note: message || `原 ${bay.no} 枪故障/占位，已保底转锁至 ${guaranteeBayNo} 枪`,
-        })
-        syncedRemote = true
-        onCollabRefresh?.()
-      } catch {
-        // 离线保留本地转锁
-      }
     } else {
       // 其余车主触达（发安抚券 / 提醒取车 / 提醒挪车 / 推送进度 / 回复）走实时调度推送接口直达手机端
       const relief = findNearestIdleReliefStation(station, allSnapshots.value)
@@ -1768,11 +1915,11 @@ export function useStationInboxState({
           operator: 'PC 站点回传台',
           dispatch_kind: actionKey === 'pushCoupon' ? 'OFFPEAK' : 'RECOMMEND',
         })
-        syncedRemote = true
-        onCollabRefresh?.()
-      } catch {
-        // 离线降级为本地回执
+      } catch (err) {
+        reportNotifyFailure(station, bay, actionLabel, `未推送至手机端：${err?.message || '请求失败'}`)
+        return
       }
+      onCollabRefresh?.()
     }
     if (linkedRec) {
       patchRecordLocal(linkedRec.id, { unread: false })
@@ -1781,12 +1928,12 @@ export function useStationInboxState({
     const preview = message ? ` · 「${message.slice(0, 34)}${message.length > 34 ? '…' : ''}」` : ''
     recordBayReceipt(station.id, bay.no, {
       tone: 'ok',
-      title: `已执行「${actionLabel}」${syncedRemote ? '（已直推手机端）' : ''}`,
+      title: `已执行「${actionLabel}」（已直推手机端）`,
       detail: `对象：${targetWho} · 通道：${suffix}${preview}`,
     })
     pushBanner.value = `已向 ${targetWho} 发送「${actionLabel}」（${channels.join('+')}）`
     confirmModal.value = null
-    showToast(`已发送「${actionLabel}」${syncedRemote ? '至手机端' : ''} · ${channels.join(' + ')}`, actionKey === 'holdForOwner' || actionKey === 'guarantee')
+    showToast(`已发送「${actionLabel}」至手机端 · ${channels.join(' + ')}`, actionKey === 'holdForOwner' || actionKey === 'guarantee')
   }
 
   // 4) 状态控制二次校验弹窗
@@ -1808,7 +1955,8 @@ export function useStationInboxState({
     confirmModal.value = null
 
     if (linkedRec && linkedActKey) {
-      await executeRecordActionDirect(linkedRec, linkedActKey)
+      const applied = await executeRecordActionDirect(linkedRec, linkedActKey)
+      if (!applied) return
       recordBayReceipt(station.id, bay.no, {
         tone: targetState === 'fault' ? 'danger' : 'ok',
         title: `${actionLabel} · ${linkedRec.id}`,
@@ -1816,42 +1964,43 @@ export function useStationInboxState({
       })
     } else {
       quickSetBayState(station.id, bay.no, targetState, fullReason)
-      // 同步落库并广播至手机端，确保 PC 端封锁/解封单枪手机侧实时可见
-      try {
+      // 当人工验收通过 / 恢复空闲时，直接删除对应的移动端报错单与回传信息；封枪时补写或保留工单
+      if (targetState === 'idle') {
+        const removed = await removeResolvedRecords({ stationId: station.id, bayNo: bay.no })
+        if (!removed.ok) {
+          pushBanner.value = `${bay.no} 枪仅在本地恢复空闲，后端工单尚未清理`
+          return
+        }
+      } else if (targetState === 'fault') {
         const openBayReports = allRecords.value.filter(r => (
-          r.sourceKind === 'backend_report'
+          r.sourceKind === 'backend_fault'
           && r.backendId
           && r.stationId === station.id
           && r.bayNo === bay.no
           && r.status !== 'closed'
         ))
-        if (targetState === 'idle' && openBayReports.length > 0) {
-          for (const rep of openBayReports) {
-            await patchErrorReport(rep.backendId, {
-              dispatch_stage: 'RESOLVED',
-              is_read: true,
-              handle_note: `PC 回传台${actionLabel}：${fullReason}`,
+        if (openBayReports.length === 0) {
+          try {
+            await submitMobileErrorReport({
+              station_id: String(station.id || ''),
+              station_name: station.name,
+              category: 'device_fault',
+              severity: 'high',
+              description: `PC 回传台封锁 ${bay.no} 枪：${fullReason}`,
+              reporter_name: 'PC 值班台',
+              source: 'pc_seal',
+              lng: Number.isFinite(station.lng) ? station.lng : null,
+              lat: Number.isFinite(station.lat) ? station.lat : null,
+              bay_id: bay.bayCode || bay.no,
+              fault_labels: [reason || '封枪管控'],
             })
+            onCollabRefresh?.()
+          } catch (err) {
+            showToast(`${bay.no} 枪已本地封锁，但封枪工单未写入后端：${err?.message || '请求失败'}`)
+            pushBanner.value = `${bay.no} 枪已本地封锁，后端未生成封枪工单`
+            return
           }
-          onCollabRefresh?.()
-        } else if (targetState === 'fault' && openBayReports.length === 0) {
-          await submitMobileErrorReport({
-            station_id: String(station.id || ''),
-            station_name: station.name,
-            category: 'device_fault',
-            severity: 'high',
-            description: `PC 回传台封锁 ${bay.no} 枪：${fullReason}`,
-            reporter_name: 'PC 值班台',
-            source: 'pc_seal',
-            lng: Number.isFinite(station.lng) ? station.lng : null,
-            lat: Number.isFinite(station.lat) ? station.lat : null,
-            bay_id: bay.bayCode || bay.no,
-            fault_labels: [reason || '封枪管控'],
-          })
-          onCollabRefresh?.()
         }
-      } catch {
-        // 离线保留本地状态控制
       }
     }
 
@@ -1884,10 +2033,11 @@ export function useStationInboxState({
           dispatch_kind: 'REROUTE',
         })
         onCollabRefresh?.()
-      } catch {
-        // 离线保留横幅提示
+        pushBanner.value = `${bay.no} 枪已封锁并向排队车主下发分流引导`
+      } catch (err) {
+        pushBanner.value = `${bay.no} 枪已封锁，但分流引导未下发至手机端：${err?.message || '请求失败'}`
+        showToast(`分流引导未同步手机端：${err?.message || '请求失败'}`)
       }
-      pushBanner.value = `${bay.no} 枪已封锁并向排队车主下发分流引导`
     }
   }
 
@@ -1904,7 +2054,8 @@ export function useStationInboxState({
 
   async function submitNeedmoreConfirm({ record, station, bay, reasons, note }) {
     confirmModal.value = null
-    await executeRecordActionDirect(record, 'needmore')
+    const applied = await executeRecordActionDirect(record, 'needmore')
+    if (!applied) return
     recordBayReceipt(station.id, bay.no, {
       tone: 'warn',
       title: `已退回补件 · ${record.id}`,
@@ -1961,11 +2112,13 @@ export function useStationInboxState({
       })
       return
     }
-    void executeRecordActionDirect(r, actionKey)
-    recordBayReceipt(station.id, bay.no, {
-      tone: 'ok',
-      title: `${meta.label} · ${r.id}`,
-      detail: '已确认生效并同步移动端',
+    void executeRecordActionDirect(r, actionKey).then((applied) => {
+      if (!applied) return
+      recordBayReceipt(station.id, bay.no, {
+        tone: 'ok',
+        title: `${meta.label} · ${r.id}`,
+        detail: '已确认生效并同步移动端',
+      })
     })
   }
 
@@ -2071,6 +2224,17 @@ export function useStationInboxState({
     if (!plot) return
     saveUndoSnapshot(`采纳候选地块 ${plot.id}`)
     triggerFlashConfirm(plot.id)
+    // 勘察端审核先落库，失败时不改本地采纳状态
+    if (plot.sourceKind === 'backend_survey' && plot.backendId != null) {
+      try {
+        await reviewCollabSurvey(plot.backendId, { status: 'APPROVED' })
+      } catch (err) {
+        showToast(`${plot.id} 采纳未同步勘察端：${err?.message || '请求失败'}`)
+        pushBanner.value = `${plot.id} 采纳失败，勘察端仍为待审`
+        return
+      }
+      onCollabRefresh?.()
+    }
     plotPatches.value = {
       ...plotPatches.value,
       [plot.id]: {
@@ -2081,14 +2245,11 @@ export function useStationInboxState({
       },
     }
     if (plot.recId) {
-      patchRecordLocal(plot.recId, { status: 'closed', uploadIssue: null, unread: false })
-    }
-    if (plot.sourceKind === 'backend_survey' && plot.backendId != null) {
-      try {
-        await reviewCollabSurvey(plot.backendId, { status: 'APPROVED' })
-        onCollabRefresh?.()
-      } catch {
-        // 离线保留本地状态
+      const targetRec = allRecords.value.find(r => r.id === plot.recId)
+      if (targetRec && targetRec.sourceKind !== 'backend_survey') {
+        void removeResolvedRecords({ records: [targetRec], releaseLocks: false, resolveTasks: false, skipBackendDelete: true })
+      } else {
+        patchRecordLocal(plot.recId, { status: 'closed', uploadIssue: null, unread: false })
       }
     }
     showToast(`${plot.id} 已校准并采纳入库`, true)
@@ -2098,16 +2259,18 @@ export function useStationInboxState({
     const plot = allPlots.value.find(p => p.id === plotId)
     if (!plot) return
     triggerFlashConfirm(plot.id)
-    if (plot.recId) {
-      patchRecordLocal(plot.recId, { status: 'needmore', unread: false })
-    }
     if (plot.sourceKind === 'backend_survey' && plot.backendId != null) {
       try {
         await reviewCollabSurvey(plot.backendId, { status: 'REJECTED' })
-        onCollabRefresh?.()
-      } catch {
-        // 离线保留本地状态
+      } catch (err) {
+        showToast(`${plot.id} 退回未同步勘察端：${err?.message || '请求失败'}`)
+        pushBanner.value = `${plot.id} 退回失败，勘察端仍显示待审`
+        return
       }
+      onCollabRefresh?.()
+    }
+    if (plot.recId) {
+      patchRecordLocal(plot.recId, { status: 'needmore', unread: false })
     }
     showToast(`已退回勘察端重拍 · 要求在 ${plot.id} 围栏内重新定位`)
   }
@@ -2142,9 +2305,9 @@ export function useStationInboxState({
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       navigator.clipboard.writeText(txt)
         .then(() => showToast('已复制交接班摘要至剪贴板'))
-        .catch(() => showToast('交接班摘要已生成'))
+        .catch(() => showToast('复制到剪贴板失败，摘要未复制'))
     } else {
-      showToast('交接班摘要已生成')
+      showToast('当前环境不支持剪贴板，摘要未复制')
     }
   }
 
@@ -2224,7 +2387,7 @@ export function useStationInboxState({
         raw: { event: 'station.cover_uploaded', data: { station_id: st.id } },
       }, ...localRecords.value]
 
-      arriveRecordId.value = id
+      showRecordArrival(id, 'medium')
       openStation(st.id, { mode: 'bays', focusBay: true, recId: id })
       showToast('已模拟移动端误传封面 · 右侧移动端信息与方案区已同步')
       return
@@ -2292,7 +2455,7 @@ export function useStationInboxState({
       raw: { event: 'owner.feedback', data: { feedback_id: id, station_id: st.id, bay_id: chargingBay.no } },
     }, ...localRecords.value]
 
-    arriveRecordId.value = id
+    showRecordArrival(id, 'medium')
     openStation(st.id, { mode: 'bays', focusBay: true, bayNo: chargingBay.no, recId: id })
     showToast('已收到疑似错误上传 · 方案区可直接一键改绑或标为误报')
   }
@@ -2352,7 +2515,7 @@ export function useStationInboxState({
       raw: { event: 'survey.replied', data: { survey_id: recId, plot_id: plotNo, gps_offset_m: 38 } },
     }, ...localRecords.value]
 
-    arriveRecordId.value = recId
+    showRecordArrival(recId, 'medium')
     navModule.value = 'plots'
     activeView.value = 'plots'
     selectedStationId.value = ''
@@ -2486,7 +2649,7 @@ export function useStationInboxState({
     }
 
     localRecords.value = [recObj, ...localRecords.value]
-    arriveRecordId.value = id
+    showRecordArrival(id, 'medium')
     clearBayOverride(st.id, targetBayNo)
     openStation(st.id, { mode: 'bays', focusBay: true, bayNo: targetBayNo, recId: id })
 
@@ -2546,37 +2709,60 @@ export function useStationInboxState({
     if (!record) return
     const cleanNote = String(note || '').trim()
     const stageMeta = {
-      ACKED: { status: 'pending', backendStatus: 'reviewing', label: '已确认收到' },
-      DISPATCHED: { status: 'awaiting', backendStatus: 'reviewing', label: '已派单维修' },
+      ACKED: { status: 'pending', backendStatus: 'processing', label: '已确认收到' },
+      DISPATCHED: { status: 'awaiting', backendStatus: 'processing', label: '已派单维修' },
       RESOLVED: { status: 'closed', backendStatus: 'resolved', label: '已标记解决' },
-    }[stage] || { status: 'pending', backendStatus: 'reviewing', label: '已更新处理进度' }
+    }[stage] || { status: 'pending', backendStatus: 'processing', label: '已更新处理进度' }
 
-    patchRecordLocal(record.id, {
-      status: stageMeta.status,
-      unread: false,
-      ...(cleanNote ? { desc: `${record.desc ? `${record.desc} · ` : ''}备注：${cleanNote}` } : {}),
-    })
-    if (stage === 'RESOLVED' && record.stationId && record.bayNo) {
-      setBayOverride(record.stationId, record.bayNo, { st: 'idle', err: '', note: cleanNote || '已解决恢复空闲' })
+    if (stage === 'RESOLVED') {
+      // 先让后端标记已解决并触发同枪兄弟单联动，再清本地队列与恢复枪位；失败时界面保持原样
+      const removed = await removeResolvedRecords({
+        records: [record],
+        stationId: record.stationId,
+        bayNo: record.bayNo,
+        resolveFaultViaPatch: true,
+        faultHandleNote: cleanNote || 'PC 回传台确认已解决并恢复空闲',
+      })
+      if (!removed.ok) return
+      if (record.stationId && record.bayNo) {
+        setBayOverride(record.stationId, record.bayNo, { st: 'idle', err: '', rec: '', conflict: '', note: cleanNote || '已解决恢复空闲' })
+      }
+      triggerFlashConfirm(record.id)
+      showToast(`已通过并同步「已解决」状态 · ${record.stationName || record.id}`)
+      return
     }
-    triggerFlashConfirm(record.id)
 
-    if (record.backendId && !sseSimOffline.value) {
+    const applyLocalStage = () => {
+      patchRecordLocal(record.id, {
+        status: stageMeta.status,
+        unread: false,
+        ...(cleanNote ? { desc: `${record.desc ? `${record.desc} · ` : ''}备注：${cleanNote}` } : {}),
+      })
+      triggerFlashConfirm(record.id)
+    }
+
+    if (record.sourceKind === 'backend_fault' && record.backendId && !sseSimOffline.value) {
       try {
         await patchErrorReport(record.backendId, {
           status: stageMeta.backendStatus,
           dispatch_stage: stage,
           is_read: true,
-          ...(cleanNote ? { handling_note: cleanNote } : {}),
+          ...(stage === 'DISPATCHED' && record.raw?.event !== 'owner.feedback' ? { bay_sealed: true } : {}),
+          ...(cleanNote ? { handle_note: cleanNote } : {}),
         })
-        onCollabRefresh?.()
-        showToast(`${stageMeta.label} · 已同步回手机端「近期上报进度」`)
+      } catch (err) {
+        showToast(`${stageMeta.label}未同步后端：${err?.message || '请求失败'}`)
+        pushBanner.value = `${record.stationName || record.id} ${stageMeta.label}未同步后端，界面状态保持不变`
         return
-      } catch {
-        // 离线时保留本地状态更新
       }
+      onCollabRefresh?.()
+      applyLocalStage()
+      showToast(`${stageMeta.label} · 已同步回手机端「近期上报进度」`)
+      return
     }
-    showToast(`${stageMeta.label} · ${record.stationName || record.id}`)
+
+    applyLocalStage()
+    showToast(`${stageMeta.label} · ${record.stationName || record.id}（未同步后端）`)
   }
 
   async function handleTriagePushReroute({ record, note = '' }) {
@@ -2599,28 +2785,47 @@ export function useStationInboxState({
         onCollabRefresh?.()
         showToast(`已向手机端推送改道 → ${toStationName}`)
         return
-      } catch {
-        // 离线降级提示
+      } catch (err) {
+        showToast(`改道未推送至手机端：${err?.message || '请求失败'}`)
+        return
       }
     }
-    showToast(`已生成改道引导 → ${toStationName}`)
+    showToast(`已生成改道引导 → ${toStationName}（离线快照，未推送手机端）`)
   }
 
   async function handleTriageDelete(record) {
     if (!record) return
-    if (record.backendId && !sseSimOffline.value) {
+    if (record.sourceKind === 'backend_fault' && record.backendId && !sseSimOffline.value) {
       try {
         await deleteErrorReport(record.backendId)
-        allBackendReports.value = allBackendReports.value.filter(item => String(item.id ?? '') !== String(record.backendId))
-        onCollabRefresh?.()
-        showToast(`已删除报错单 ${record.id}`)
+      } catch (err) {
+        // 删除失败时不能只在界面隐藏，否则刷新后工单会重新出现
+        showToast(`删除报错单 ${record.id} 失败：${err?.message || '请求失败'}`)
         return
-      } catch {
-        // 离线降级本地隐藏
       }
+      dismissedRecordIds.value = { ...dismissedRecordIds.value, [record.id]: true }
+      onCollabRefresh?.()
+      showToast(`已删除报错单 ${record.id}`)
+      return
+    }
+    if (record.sourceKind === 'backend_lock' && record.backendId && !sseSimOffline.value) {
+      try {
+        await updateBayLock(record.backendId, { action: 'release' })
+      } catch (err) {
+        showToast(`释放锁桩 ${record.id} 失败：${err?.message || '请求失败'}`)
+        return
+      }
+      dismissedRecordIds.value = { ...dismissedRecordIds.value, [record.id]: true }
+      onCollabRefresh?.()
+      showToast(`已释放并移除锁桩记录 ${record.id}`)
+      return
     }
     dismissedRecordIds.value = { ...dismissedRecordIds.value, [record.id]: true }
-    showToast(`已移除处理单 ${record.id}`)
+    showToast(
+      record.sourceKind === 'backend_survey'
+        ? `已从待办列表隐藏勘察记录 ${record.id}（后端档案保留）`
+        : `已移除处理单 ${record.id}（离线快照，未删除后端工单）`,
+    )
   }
 
   function openRecordInTriage(recId) {
@@ -2648,8 +2853,11 @@ export function useStationInboxState({
   }
 
   function dispose() {
-    reportsAbortController?.abort()
-    reportsAbortController = null
+    pairInfoAbortController?.abort()
+    pairInfoAbortController = null
+    for (const timer of recordArrivalTimers.values()) window.clearTimeout(timer)
+    recordArrivalTimers.clear()
+    recordArrivals.value.clear()
     if (toastTimer !== null) {
       window.clearTimeout(toastTimer)
       toastTimer = null
@@ -2717,12 +2925,11 @@ export function useStationInboxState({
     bayActionLogs,
     freshReceiptId,
     flashConfirmId,
-    arriveRecordId,
+    recordArrivals,
     quickFixRecId,
     lightboxData,
     confirmModal,
     isAnyModalOpen,
-    syncingData,
     toastState,
 
     // 计算数据
@@ -2762,6 +2969,7 @@ export function useStationInboxState({
     currentBayActions,
     currentBayLogs,
     currentBayActiveRecord,
+    currentSiteRecord,
     mobileRailRecords,
     currentFiveHourArrivals,
     currentDonutData,
@@ -2770,7 +2978,7 @@ export function useStationInboxState({
 
     // 动作
     handleLiveMobileEvent,
-    loadAllBackendReports,
+    loadPairInfo,
     syncNow,
     toggleNavPanel,
     toggleMobileRail,

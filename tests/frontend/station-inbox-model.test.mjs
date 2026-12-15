@@ -11,6 +11,7 @@ import {
   buildInboxTasks,
   buildShiftSummaryText,
   buildStationMicroBar,
+  collectInboxRecordsForCleanup,
   computeFiveHourArrivals,
   computeInboxStationSnapshot,
   computeRoundedPercents,
@@ -22,6 +23,7 @@ import {
   INBOX_BRIDGE_MODULE,
   INBOX_NAV_CHANNELS,
   INBOX_RAIL_MODULES,
+  isActiveBackendErrorReport,
   OWNER_REPORT_GATE,
 } from '../../frontend/src/features/inbox/models/stationInboxModel.js'
 import {
@@ -90,6 +92,8 @@ test('buildInboxStations 与 buildInboxRecords 融合真实站点与后端报错
         dispatch_stage: 'OPEN',
         is_read: false,
         fault_labels: ['枪头线缆破损'],
+        photo_urls: ['/before.jpg'],
+        after_photo_urls: ['/after.jpg'],
         created_at: '2026-12-09T02:15:00Z',
       },
     ],
@@ -120,6 +124,11 @@ test('buildInboxStations 与 buildInboxRecords 融合真实站点与后端报错
   })
 
   assert.equal(records.length, 3)
+  const fault = records.find(record => record.sourceKind === 'backend_fault')
+  assert.deepEqual(fault.shots.map(shot => [shot.label, shot.src]), [
+    ['现场实拍 1', '/before.jpg'],
+    ['修后实拍 1', '/after.jpg'],
+  ])
 
   const snapHeneng = computeInboxStationSnapshot(stations[0], {
     dayType: 'weekday',
@@ -138,8 +147,14 @@ test('buildInboxStations 与 buildInboxRecords 融合真实站点与后端报错
 
   assert.equal(snapHeneng.bays.length, 12)
   const bay03 = snapHeneng.bays.find(b => b.no === '03')
-  assert.equal(bay03?.st, 'fault')
+  const baseline = computeInboxStationSnapshot(stations[0], { dayType: 'weekday', activeHour: 10 })
+  assert.equal(bay03?.st, baseline.bays.find(b => b.no === '03')?.st)
   assert.equal(bay03?.rec, 'CL-1209-001')
+  const confirmed = records.map(record => record.id === 'CL-1209-001'
+    ? { ...record, raw: { ...record.raw, backend: { ...record.raw.backend, bay_sealed: true } } }
+    : record)
+  const snapConfirmed = computeInboxStationSnapshot(stations[0], { dayType: 'weekday', activeHour: 10, records: confirmed })
+  assert.equal(snapConfirmed.bays.find(b => b.no === '03')?.st, 'fault')
   assert.equal(snapHeneng.cover?.src, '/api/v1/surveys/SV-1209-001/photos/0')
 
   const snapXpeng = computeInboxStationSnapshot(stations[1], {
@@ -151,7 +166,7 @@ test('buildInboxStations 与 buildInboxRecords 融合真实站点与后端报错
   assert.equal(bay02?.st, 'locked')
 
   // 排序与筛选：故障站排首位
-  const sorted = filterAndSortInboxSnapshots([snapXpeng, snapHeneng], { channel: 'all', sort: 'fault' })
+  const sorted = filterAndSortInboxSnapshots([snapXpeng, snapConfirmed], { channel: 'all', sort: 'fault' })
   assert.equal(sorted[0].station.id, 'st_heneng')
 })
 
@@ -459,4 +474,89 @@ test('仿真逻辑边界：暂停开放站车位应为 offline 而非空闲可�
   })
   assert.equal(sealedSnap.fullStationSealed, true)
   assert.equal(sealedSnap.isOpen, false)
+})
+
+test('处理通过或恢复空闲时应收集并删除同枪位关联回传与后端报错记录', () => {
+  const stations = buildInboxStations(SAMPLE_STATIONS)
+  const targetStation = stations[0]
+  const records = buildInboxRecords({
+    stations,
+    errorReports: [
+      {
+        id: 101,
+        ticket_code: 'CL-1211-101',
+        station_id: targetStation.id,
+        station_name: targetStation.name,
+        bay_id: 'D04',
+        status: 'pending',
+        dispatch_stage: 'OPEN',
+        description: '04 枪故障待检修',
+      },
+      {
+        id: 102,
+        ticket_code: 'CL-1211-102',
+        station_id: targetStation.id,
+        station_name: targetStation.name,
+        bay_id: 'D02',
+        status: 'resolved',
+        dispatch_stage: 'RESOLVED',
+        description: '已验收通过历史单',
+      },
+    ],
+    bayLocks: [
+      {
+        id: 501,
+        lock_code: 'LK-501',
+        station_id: targetStation.id,
+        station_name: targetStation.name,
+        bay_id: '04',
+        status: 'ACTIVE',
+      },
+    ],
+    fieldSurveys: [
+      {
+        id: 88,
+        survey_id: 'SV-88',
+        station_id: targetStation.id,
+        station_name: targetStation.name,
+        status: 'SUBMITTED',
+      },
+    ],
+  })
+
+  assert.equal(isActiveBackendErrorReport({ status: 'pending', dispatch_stage: 'OPEN' }), true)
+  assert.equal(isActiveBackendErrorReport({ status: 'resolved', dispatch_stage: 'RESOLVED' }), false)
+  assert.equal(isActiveBackendErrorReport({ status: 'pending', dispatch_stage: 'RESOLVED' }), false)
+
+  const cleanup = collectInboxRecordsForCleanup({
+    records,
+    stationId: targetStation.id,
+    bayNo: '04',
+    stations,
+    backendReports: [
+      { id: 101, station_id: targetStation.id, station_name: targetStation.name, bay_id: 'D04', status: 'pending' },
+    ],
+  })
+
+  assert.deepEqual(cleanup.recordIds.sort(), ['CL-1211-101', 'LK-501'])
+  assert.deepEqual(cleanup.backendFaultIds, ['101'])
+  assert.deepEqual(cleanup.backendLockIds, ['LK-501'])
+  assert.equal(cleanup.recordIds.includes('SV-88'), false)
+})
+
+test('充电枪锁止或维修完成后，处置台和三维详情不再沿用原来的电量和功率', () => {
+  const [station] = buildInboxStations(SAMPLE_STATIONS)
+  const baseline = computeInboxStationSnapshot(station, { activeHour: 10 })
+  const charging = baseline.bays.find(bay => bay.st === 'charging' && bay.kw > 0)
+  assert.ok(charging)
+  for (const [event, state] of [['bay_lock.created', 'locked'], ['fault.repaired', 'idle']]) {
+    const snapshot = computeInboxStationSnapshot(station, {
+      activeHour: 10,
+      records: [{ id: 'test', stationId: station.id, bayNo: charging.no, title: '现场回传', raw: { event } }],
+    })
+    const bay = snapshot.bays.find(item => item.no === charging.no)
+    assert.equal(bay.st, state)
+    assert.equal(bay.soc, null)
+    assert.equal(bay.kw, 0)
+  }
 })

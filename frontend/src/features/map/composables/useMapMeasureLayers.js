@@ -22,6 +22,7 @@ export function useMapMeasureLayers({
   is3DMode,
   toggle3DMode,
   stationsList,
+  regionId = () => '',
   emitMeasureStateChange,
   onMeasureToolChange,
 }) {
@@ -139,6 +140,7 @@ export function useMapMeasureLayers({
         lat: wgsCoord[1],
         radiusM: safeRadius,
         limit: 5,
+        region: regionId(),
         signal: controller.signal,
       })
       if (controller.signal.aborted || isUnmounted()) return

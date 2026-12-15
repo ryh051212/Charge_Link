@@ -133,6 +133,33 @@ test('useMobileCollabState 实时响应 SSE 封枪、解封、改道回执与外
   assert.equal(getStationOwnerLockedBays(ST_HENENG, collab.bayLocks.value).length, 0)
 })
 
+test('刷新期间保留新收到的报错和勘察，并防止旧快照恢复已删除或释放的记录', async (t) => {
+  const responses = new Map()
+  t.mock.method(globalThis, 'fetch', url => new Promise(resolve => {
+    responses.set(String(url).split('?')[0], body => resolve(Response.json(body)))
+  }))
+  const collab = useMobileCollabState()
+  const refresh = collab.refreshCollabState()
+  const newReport = { id: 3, severity: 'high', status: 'pending' }
+  const survey = { id: 4, status: 'SUBMITTED', photo_urls: ['/after.jpg'] }
+  const releasedLock = { id: 5, status: 'RELEASED' }
+  collab.applyLiveCollabEvent({ name: 'fault.created', payload: { report: newReport } })
+  collab.applyLiveCollabEvent({ name: 'fault.deleted', payload: { id: '2' } })
+  collab.applyLiveCollabEvent({ name: 'survey.returned', payload: { survey } })
+  collab.applyLiveCollabEvent({ name: 'bay_lock.updated', payload: { bay_lock: releasedLock } })
+  assert.deepEqual(collab.openFaultReports.value, [newReport])
+
+  responses.get('/api/error-reports')({ items: [{ id: 2 }, { id: 1 }] })
+  responses.get('/api/collab/dispatch')({ active: null })
+  responses.get('/api/collab/surveys')({ items: [{ id: 4, status: 'DISPATCHED' }] })
+  responses.get('/api/collab/bay-locks')({ items: [{ id: 5, status: 'ACTIVE' }] })
+  await refresh
+
+  assert.deepEqual(collab.openFaultReports.value, [newReport, { id: 1 }])
+  assert.deepEqual(collab.fieldSurveys.value, [survey])
+  assert.deepEqual(collab.bayLocks.value, [releasedLock])
+})
+
 test('computeSmartStationRecommendations 按策略对真实公开站点评分并避开来源站与非公开站', () => {
   const ranked = computeSmartStationRecommendations([ST_HENENG, ST_PRIVATE, ST_XPENG], {
     strategy: 'fastest',

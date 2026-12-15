@@ -20,7 +20,8 @@ from backend.paths import PROJECT_ROOT
 logger = logging.getLogger(__name__)
 
 _WORKER_SCRIPT = PROJECT_ROOT / "scripts" / "cli" / "eval-site-point.mjs"
-_WORKER_TIMEOUT_SECONDS = 30.0
+# 兼容大城市首次冷启动加载大路网/建筑，默认 60s 并允许通过环境变量调节
+_WORKER_TIMEOUT_SECONDS = max(10.0, float(os.environ.get("CHARGELINK_SITE_EVAL_TIMEOUT", "60.0")))
 _lock = threading.Lock()
 _proc: subprocess.Popen[str] | None = None
 _proc_asset_root: str | None = None

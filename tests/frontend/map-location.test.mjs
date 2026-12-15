@@ -67,7 +67,7 @@ test('useMapLocation locates user on WGS84, converts to GCJ-02, flies map and di
   assert.equal(created[0].addedTo, fakeMap)
   assert.equal(flyCalls.length, 1)
   assert.deepEqual(flyCalls[0].center, expectedGcj02)
-  assert.equal(flyCalls[0].zoom, 15)
+  assert.equal(flyCalls[0].zoom, 17)
 
   location.disposeLocation()
   assert.equal(created[0].removed, true)

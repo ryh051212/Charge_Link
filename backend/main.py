@@ -12,6 +12,7 @@ import math
 from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 import psycopg2
@@ -30,6 +31,8 @@ from backend.routers import siting as siting_router
 from backend.routers import spatial as spatial_router
 
 app = FastAPI(title="ChargeLink Backend", version="0.1.0")
+# 大城市 GeoJSON / 选址 JSON 往往数 MB 至数十 MB，启用 GZip 可压缩 80%~90% 传输体积
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 _MOBILE_CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",

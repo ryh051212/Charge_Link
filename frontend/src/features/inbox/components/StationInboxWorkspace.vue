@@ -206,6 +206,19 @@ const watchGroupOpen = ref({
 
 // 右侧移动端信息流默认仅展示前 3 条，点击底部按钮可展开全部
 const mobileRailExpanded = ref(false)
+const pendingTriageRecords = ref(new Set())
+
+async function updateTriageStatus(payload) {
+  const id = payload.record.id
+  if (pendingTriageRecords.value.has(id)) return
+  pendingTriageRecords.value.add(id)
+  try {
+    await st.value.handleTriageStatusUpdate(payload)
+  } finally {
+    pendingTriageRecords.value.delete(id)
+  }
+}
+
 const MOBILE_RAIL_DEFAULT_LIMIT = 3
 
 const displayedMobileRailRecords = computed(() => {
@@ -336,7 +349,7 @@ function mobileCardStatusMeta(recItem) {
 }
 
 function openStationAndScrollTop({ stationId, mode = 'bays', focusBay = false, bayNo = null }) {
-  st.value.mapFullscreen.value = false
+  if (mode !== '3d') st.value.mapFullscreen.value = false
   st.value.openStation(stationId, { mode, focusBay, bayNo })
   closeHoverSubpanelNow()
   if (mainScrollRef.value) mainScrollRef.value.scrollTop = 0
@@ -351,7 +364,7 @@ function handleSelectStationInMap(stationId, isOverview) {
     st.value.mapOverviewStationId.value = stationId
     return
   }
-  st.value.openStation(stationId, { mode: 'map', focusBay: false })
+  st.value.openStation(stationId, { mode: st.value.detailMode.value, focusBay: false })
 }
 
 function handleOpenSurvey(surveyId) {
@@ -546,8 +559,8 @@ onBeforeUnmount(() => {
           @mouseenter="closeHoverSubpanelNow"
           @click="emit('select-app-tab', 'monitoring')"
         >
-          <svg width="19" height="19" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M8.1 1.5 3.3 7.8h3.3l-.7 4.7 4.8-6.3H7.4z" />
+          <svg class="ib-rail-brand-bolt" viewBox="0 0 14 18" fill="none" aria-hidden="true">
+            <path d="M8.6 1.2 2.4 9.8h4.2L5.4 16.8l6.2-8.6H7.4L8.6 1.2Z" fill="currentColor" />
           </svg>
         </button>
 
@@ -958,13 +971,17 @@ onBeforeUnmount(() => {
             title="回到站点实况"
             @click="handleRailHome"
           >
-            <span>Charge</span>
-            <span class="ib-brand-bolt">
-              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M8.1 1.5 3.3 7.8h3.3l-.7 4.7 4.8-6.3H7.4z" />
-              </svg>
-            </span>
-            <span class="ib-brand-link">Link</span>
+            <span class="ib-brand-charge">Charge</span><svg
+              class="ib-brand-bolt"
+              viewBox="0 0 14 18"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M8.6 1.2 2.4 9.8h4.2L5.4 16.8l6.2-8.6H7.4L8.6 1.2Z"
+                fill="currentColor"
+              />
+            </svg><span class="ib-brand-link">Link</span>
           </button>
 
           <template v-if="st.activeView.value !== 'main'">
@@ -1220,7 +1237,7 @@ onBeforeUnmount(() => {
             @quick-false-alarm="recId => st.quickMarkFalseAlarm(recId)"
             @revert-cover="sid => st.revertStationCover(sid)"
             @adopt-record="recObj => st.handleRecordAction(recObj, 'adopt')"
-            @update-status="payload => st.handleTriageStatusUpdate(payload)"
+            @update-status="updateTriageStatus"
             @push-reroute="payload => st.handleTriagePushReroute(payload)"
             @delete-record="recObj => st.handleTriageDelete(recObj)"
             @open-lightbox="payload => { st.lightboxData.value = payload }"
@@ -1291,6 +1308,8 @@ onBeforeUnmount(() => {
             :bay-condition="st.currentBayCondition.value"
             :bay-actions="st.currentBayActions.value"
             :active-record="st.currentBayActiveRecord.value"
+            :site-record="st.currentSiteRecord.value"
+            :site-record-busy="pendingTriageRecords.has(st.currentSiteRecord.value?.id)"
             :owner-fb-count="st.currentBayOwnerFbCount.value"
             :owner-gate="st.ownerGate.value"
             :push-banner="st.pushBanner.value"
@@ -1328,6 +1347,7 @@ onBeforeUnmount(() => {
             @bay-action="key => st.handleBayAction(key)"
             @dispatch-gate-repair="st.handleDispatchGateRepair()"
             @record-action="({ record, actionKey }) => st.handleRecordAction(record, actionKey)"
+            @update-record-status="updateTriageStatus"
             @jump-task="taskId => st.jumpToTaskFromReceipt(taskId)"
             @quick-reassign="({ recordId, newBayNo }) => st.quickReassignBay(recordId, newBayNo)"
             @quick-false-alarm="recId => st.quickMarkFalseAlarm(recId)"
@@ -1486,11 +1506,17 @@ onBeforeUnmount(() => {
               {
                 'is-urgent': Boolean(recItem.uploadIssue && recItem.status !== 'closed'),
                 'is-sel': st.selectedRecId.value === recItem.id,
-                'is-card-arrive': st.arriveRecordId.value === recItem.id,
               },
             ]"
             @click="st.openRecordContext(recItem.id)"
           >
+            <span
+              v-if="st.recordArrivals.value.has(recItem.id)"
+              :key="st.recordArrivals.value.get(recItem.id).startedAt"
+              class="ib-mcard-arrival"
+              :data-severity="st.recordArrivals.value.get(recItem.id).severity"
+              aria-hidden="true"
+            ></span>
             <div class="ib-mcard-top">
               <span class="ib-mcard-id-badge">
                 <InboxRoleIcon :role="recItem.role" :size="12" />
@@ -1661,15 +1687,20 @@ onBeforeUnmount(() => {
   --ib-subpanel-shadow: 0 18px 42px -10px rgba(15, 23, 42, 0.18), 0 4px 14px -4px rgba(15, 23, 42, 0.08);
 
   --ib-rail-bg: rgba(225, 231, 241, 0.46);
-  --ib-rail-hover: rgba(17, 20, 26, 0.08);
-  --ib-rail-active-bg: #141820;
-  --ib-rail-active-ring: rgba(17, 20, 26, 0.28);
+  --ib-rail-hover: rgba(37, 99, 235, 0.08);
+  --ib-rail-active-bg: #2563eb;
+  --ib-rail-active-ring: rgba(37, 99, 235, 0.30);
   --ib-rail-border: rgba(20, 32, 56, 0.08);
   --ib-rail-ink: #5a6678;
-  --ib-rail-ink-hover: #141820;
-  --ib-rail-ink-active: #fcfdff;
+  --ib-rail-ink-hover: #1d4ed8;
+  --ib-rail-ink-active: #ffffff;
   --ib-rail-badge-bg: var(--ib-status-danger-fill);
   --ib-rail-badge-text: var(--ib-on-danger);
+
+  /* 品牌字标对齐全站 TopNavBar（Charge 深灰 + 实心蓝闪电 + Link 灰） */
+  --ib-brand-charge: #111827;
+  --ib-brand-bolt: #2563eb;
+  --ib-brand-link: #6b7280;
 
   --ib-border-hairline: var(--border-hairline);
   --ib-border-strong: var(--border-strong);
@@ -1680,7 +1711,7 @@ onBeforeUnmount(() => {
   --ib-shadow-btn: 0 2px 6px -1px rgba(15, 23, 42, 0.12), 0 1px 2px rgba(15, 23, 42, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.72);
   --ib-shadow-float: 0 12px 28px -4px rgba(20, 32, 56, 0.16), 0 3px 8px rgba(20, 32, 56, 0.07);
   --ib-shadow-popover: 0 18px 42px rgba(15, 23, 42, 0.18), 0 2px 8px rgba(15, 23, 42, 0.08);
-  --ib-shadow-cta: 0 6px 16px -4px rgba(17, 21, 29, 0.34), 0 2px 4px rgba(17, 21, 29, 0.18);
+  --ib-shadow-cta: 0 6px 16px -4px rgba(37, 99, 235, 0.36), 0 2px 4px rgba(37, 99, 235, 0.18);
   --ib-shadow-badge: 0 2px 8px rgba(15, 23, 42, 0.16);
   /* 弹窗半透明中性遮罩与不透明实底，隔绝底层页面重影 */
   --ib-modal-backdrop: rgba(15, 23, 42, 0.45);
@@ -1709,16 +1740,16 @@ onBeforeUnmount(() => {
   --ib-hook-sim-bg: rgba(226, 232, 241, 0.56);
   --ib-hook-sim-ink: #3c475a;
 
-  /* 原版 v13 雾化玻璃分段控件（通透磨砂轨 + 纯黑镜面高光滑块） */
+  /* 雾化玻璃分段控件（通透磨砂轨 + 钴蓝高光滑块） */
   --ib-glass-seg-bg: linear-gradient(155deg, rgba(255, 255, 255, 0.60) 0%, rgba(244, 247, 252, 0.32) 55%, rgba(255, 255, 255, 0.52) 100%);
   --ib-glass-seg-border: rgba(255, 255, 255, 0.88);
   --ib-glass-seg-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), inset 0 -1px 0 rgba(17, 20, 26, 0.06), 0 8px 22px -8px rgba(15, 23, 42, 0.14), 0 1px 2px rgba(15, 23, 42, 0.05), 0 0 0 1px rgba(17, 20, 26, 0.07);
   --ib-glass-seg-hover: rgba(255, 255, 255, 0.56);
-  --ib-glass-thumb-bg: linear-gradient(180deg, rgba(31, 36, 46, 0.96) 0%, rgba(12, 15, 20, 0.95) 100%);
-  --ib-glass-thumb-ink: #fcfdff;
-  --ib-glass-thumb-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), inset 0 -1px 0 rgba(0, 0, 0, 0.44), 0 5px 14px -3px rgba(12, 15, 20, 0.36);
+  --ib-glass-thumb-bg: linear-gradient(180deg, #3b82f6 0%, #2563eb 100%);
+  --ib-glass-thumb-ink: #ffffff;
+  --ib-glass-thumb-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), inset 0 -1px 0 rgba(29, 78, 216, 0.35), 0 5px 14px -3px rgba(37, 99, 235, 0.38);
 
-  /* 原版 v13 单色黑/白站点微缩枪位条（黑块空闲、白框非空闲、柔粉斜纹报错）与右栏白底黑线胶囊 */
+  /* 单色黑/白站点微缩枪位条（黑块空闲、白框非空闲、柔粉斜纹报错）与右栏白底胶囊 */
   --ib-mono-idle-fill: #141820;
   --ib-mono-busy-fill: #fcfdff;
   --ib-mono-busy-border: rgba(20, 24, 32, 0.24);
@@ -1728,22 +1759,22 @@ onBeforeUnmount(() => {
   --ib-mchip-bg: #fcfdff;
   --ib-mchip-stroke: #181c24;
   --ib-mchip-shadow: 0 3px 10px -3px rgba(15, 23, 42, 0.14), 0 1px 2px rgba(15, 23, 42, 0.08);
-  --ib-mchip-shadow-on: 0 5px 14px -3px rgba(15, 23, 42, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  --ib-mchip-shadow-on: 0 5px 14px -3px rgba(37, 99, 235, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.22);
 
   --ib-text-primary: var(--text-primary);
   --ib-text-secondary: var(--text-secondary);
   --ib-text-muted: var(--text-muted);
 
-  --ib-accent: #181c23;
-  --ib-accent-hover: #2a303c;
-  --ib-accent-soft: rgba(24, 28, 35, 0.06);
-  --ib-accent-border: rgba(24, 28, 35, 0.18);
+  --ib-accent: #2563eb;
+  --ib-accent-hover: #1d4ed8;
+  --ib-accent-soft: rgba(37, 99, 235, 0.10);
+  --ib-accent-border: rgba(37, 99, 235, 0.28);
   --ib-on-accent: #ffffff;
-  --ib-ink-pill: #181c23;
-  --ib-ink-pill-hover: #2a303c;
+  --ib-ink-pill: #2563eb;
+  --ib-ink-pill-hover: #1d4ed8;
   --ib-ink-pill-text: #ffffff;
-  --ib-bay-sel-border: #181c23;
-  --ib-bay-sel-ring: rgba(24, 28, 35, 0.12);
+  --ib-bay-sel-border: #2563eb;
+  --ib-bay-sel-ring: rgba(37, 99, 235, 0.16);
 
   /* 状态色统一映射全站 --status-ok / --status-warn / --status-danger，浅底、描边与圆点均由主色派生（浅/暗自动联动） */
   --ib-status-ok: var(--status-ok);
@@ -1823,13 +1854,16 @@ onBeforeUnmount(() => {
   --ib-subpanel-shadow: 0 20px 44px -8px rgba(0, 0, 0, 0.64), 0 4px 12px -2px rgba(0, 0, 0, 0.44);
 
   --ib-rail-bg: rgba(22, 22, 25, 0.56);
-  --ib-rail-hover: rgba(255, 255, 255, 0.09);
-  --ib-rail-active-bg: #07090e;
-  --ib-rail-active-ring: rgba(0, 0, 0, 0.48);
+  --ib-rail-hover: rgba(59, 130, 246, 0.16);
+  --ib-rail-active-bg: #2563eb;
+  --ib-rail-active-ring: rgba(37, 99, 235, 0.45);
   --ib-rail-border: rgba(255, 255, 255, 0.10);
   --ib-rail-ink: #a1a1aa;
   --ib-rail-ink-hover: #f4f4f5;
-  --ib-rail-ink-active: #fcfdff;
+  --ib-rail-ink-active: #ffffff;
+  --ib-brand-charge: #f4f4f5;
+  --ib-brand-bolt: #10e8a0;
+  --ib-brand-link: #a1a1aa;
 
   --ib-shadow-sidebar: 0 14px 32px -8px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.07);
   --ib-shadow-card: 0 6px 18px -3px rgba(0, 0, 0, 0.52), 0 2px 5px rgba(0, 0, 0, 0.34);
@@ -1863,9 +1897,9 @@ onBeforeUnmount(() => {
   --ib-glass-seg-border: rgba(255, 255, 255, 0.16);
   --ib-glass-seg-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), inset 0 -1px 0 rgba(0, 0, 0, 0.34), 0 8px 22px -6px rgba(2, 6, 18, 0.56), 0 0 0 1px rgba(148, 163, 184, 0.12);
   --ib-glass-seg-hover: rgba(255, 255, 255, 0.09);
-  --ib-glass-thumb-bg: linear-gradient(180deg, rgba(16, 19, 27, 0.96) 0%, rgba(6, 8, 13, 0.98) 100%);
-  --ib-glass-thumb-ink: #fcfdff;
-  --ib-glass-thumb-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 0 0 1px rgba(255, 255, 255, 0.16), 0 5px 16px -3px rgba(0, 0, 0, 0.58);
+  --ib-glass-thumb-bg: linear-gradient(180deg, #3b82f6 0%, #2563eb 100%);
+  --ib-glass-thumb-ink: #ffffff;
+  --ib-glass-thumb-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 0 0 1px rgba(96, 165, 250, 0.35), 0 5px 16px -3px rgba(37, 99, 235, 0.48);
 
   --ib-mono-idle-fill: #f1f5f9;
   --ib-mono-busy-fill: #121722;
@@ -1876,18 +1910,18 @@ onBeforeUnmount(() => {
   --ib-mchip-bg: rgba(245, 248, 255, 0.94);
   --ib-mchip-stroke: #141820;
   --ib-mchip-shadow: 0 3px 10px -2px rgba(0, 0, 0, 0.44);
-  --ib-mchip-shadow-on: 0 5px 14px -2px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(255, 255, 255, 0.20);
+  --ib-mchip-shadow-on: 0 5px 14px -2px rgba(37, 99, 235, 0.52), 0 0 0 1px rgba(96, 165, 250, 0.32);
 
-  --ib-accent: #e5e9f0;
-  --ib-accent-hover: #ffffff;
-  --ib-accent-soft: rgba(255, 255, 255, 0.08);
-  --ib-accent-border: rgba(255, 255, 255, 0.20);
-  --ib-on-accent: #111317;
-  --ib-ink-pill: #e5e9f0;
-  --ib-ink-pill-hover: #ffffff;
-  --ib-ink-pill-text: #111317;
-  --ib-bay-sel-border: #cbd5e1;
-  --ib-bay-sel-ring: rgba(203, 213, 225, 0.16);
+  --ib-accent: #3b82f6;
+  --ib-accent-hover: #2563eb;
+  --ib-accent-soft: rgba(59, 130, 246, 0.16);
+  --ib-accent-border: rgba(96, 165, 250, 0.34);
+  --ib-on-accent: #ffffff;
+  --ib-ink-pill: #2563eb;
+  --ib-ink-pill-hover: #1d4ed8;
+  --ib-ink-pill-text: #ffffff;
+  --ib-bay-sel-border: #60a5fa;
+  --ib-bay-sel-ring: rgba(96, 165, 250, 0.24);
 
   --ib-status-sky: #83acc7;
   --ib-status-sky-soft: rgba(131, 172, 199, 0.12);
@@ -2010,6 +2044,28 @@ onBeforeUnmount(() => {
   border-color: var(--ib-border-strong);
   transform: translateY(-0.5px);
   box-shadow: var(--ib-shadow-card);
+}
+
+/* 图标工具的提示同时响应鼠标和键盘，整块按钮都可以点。 */
+.inbox-v13-shell :deep([data-ib-tip]) {
+  position: relative;
+}
+
+.inbox-v13-shell :deep([data-ib-tip]:is(:hover, :focus-visible)::after) {
+  content: attr(data-ib-tip);
+  position: absolute;
+  left: 50%;
+  top: calc(100% + 7px);
+  transform: translateX(-50%);
+  z-index: 30;
+  padding: 6px 9px;
+  border-radius: 6px;
+  color: var(--ib-ink-pill-text);
+  background: var(--ib-ink-pill);
+  font: 550 13px/1.4 var(--ib-font-sans);
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: var(--ib-shadow-float);
 }
 
 .inbox-v13-shell :deep(.ib-pill.ghost) { background: var(--ib-btn-ghost-bg); }
@@ -2282,13 +2338,19 @@ onBeforeUnmount(() => {
   border-radius: 13px;
   background: var(--ib-surface-card);
   border: 1px solid var(--ib-rail-border);
-  color: var(--ib-text-primary);
+  color: var(--ib-brand-bolt);
   display: grid;
   place-items: center;
   margin-bottom: 14px;
   box-shadow: var(--ib-shadow-card);
   cursor: pointer;
   transition: background-color 140ms var(--ib-ease-out), color 140ms var(--ib-ease-out), transform 110ms var(--ib-ease-out);
+}
+
+.ib-rail-brand-bolt {
+  width: 14px;
+  height: 18px;
+  display: block;
 }
 
 .ib-rail-brand:hover {
@@ -2823,24 +2885,31 @@ onBeforeUnmount(() => {
   padding: 0;
   display: inline-flex;
   align-items: center;
-  gap: 2px;
   font-family: var(--ib-font-display);
-  font-size: 14.5px;
-  font-weight: 760;
-  letter-spacing: -0.02em;
-  color: var(--ib-text-primary);
+  font-size: 15.5px;
+  line-height: 1;
+  letter-spacing: -0.028em;
+  user-select: none;
   cursor: pointer;
 }
 
+.ib-brand-charge {
+  font-weight: 800;
+  color: var(--ib-brand-charge);
+}
+
 .ib-brand-bolt {
-  color: var(--ib-accent);
-  display: inline-flex;
-  align-items: center;
+  width: 10.5px;
+  height: 14px;
+  margin: 0 1.5px;
+  color: var(--ib-brand-bolt);
+  flex-shrink: 0;
+  transform: translateY(0.5px);
 }
 
 .ib-brand-link {
-  color: var(--ib-text-secondary);
-  font-weight: 620;
+  color: var(--ib-brand-link);
+  font-weight: 500;
 }
 
 .ib-crumb-sep {
@@ -2969,7 +3038,11 @@ onBeforeUnmount(() => {
 }
 
 .inbox-v13-shell.is-map-fullscreen .ib-workspace-body {
-  padding: var(--ib-sidebar-gap);
+  padding: 0;
+}
+
+.inbox-v13-shell.is-map-fullscreen :deep(.ib-panel-bd.is-fs-bd) {
+  padding: 0;
 }
 
 .ib-main-stage {
@@ -3343,6 +3416,46 @@ button.ib-hook-clause:hover {
 .ib-mcard.is-sel {
   border-color: var(--ib-ink-pill);
   box-shadow: 0 0 0 2px var(--ib-ink-pill), var(--ib-shadow-float);
+}
+
+.ib-mcard-arrival {
+  --arrival-color: #d97706;
+  --arrival-width: 1px;
+  --arrival-strength: 66%;
+  --arrival-blur: 17px;
+  --arrival-glow: 27%;
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow:
+    inset 0 0 0 var(--arrival-width) color-mix(in srgb, var(--arrival-color) var(--arrival-strength), transparent),
+    inset 0 0 var(--arrival-blur) color-mix(in srgb, var(--arrival-color) var(--arrival-glow), transparent);
+  animation: ib-mobile-arrival 2600ms ease-out both;
+}
+
+.ib-mcard-arrival[data-severity='high'] {
+  --arrival-color: #dc2626;
+  --arrival-width: 2px;
+  --arrival-strength: 95%;
+  --arrival-blur: 24px;
+  --arrival-glow: 38%;
+}
+
+.ib-mcard-arrival[data-severity='low'] {
+  --arrival-color: #3b82f6;
+  --arrival-strength: 44%;
+  --arrival-blur: 9px;
+  --arrival-glow: 18%;
+}
+
+@keyframes ib-mobile-arrival {
+  0%, 77% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ib-mcard-arrival { animation: none; }
 }
 
 .ib-mcard-top {

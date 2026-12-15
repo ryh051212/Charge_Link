@@ -52,6 +52,7 @@ export const ASSET_FILES = {
   // OSM 真实用地、居住区、加油站安全红线与停车载体（EPSG:4326 / WGS84，460 要素）
   sitingContext: '01_业务数据/processed/weidu-siting-context.geojson',
   // S06 多源融合路网速度规划与拥堵情景 GeoJSON + 247 座充电站路网服务能力标注（只读访问）
+  roadNetwork: '02_研究区基础数据/roads/road_network.json',
   roadSpeeds: '99_新数据待整理/魏都区路网速度与拥堵情景_S06_20261124/weidu_roads_speed_scenarios.geojson',
   stationRoadAnnotations: '99_新数据待整理/魏都区路网速度与拥堵情景_S06_20261124/station_service_road_annotations.json',
   // S07 纯道路耗时（不计排队）10 分钟路网时间泰森分区与可重叠影响范围（8 情景白名单）
@@ -86,9 +87,106 @@ export const ASSET_FILES = {
   city3dMask: '08_魏都区3D城市建模/weidu_mask.geojson',
 }
 
+// 默认研究区与区域注册表路径（与 backend/paths.py 保持同口径）
+export const DEFAULT_REGION_ID = 'weidu'
+export const REGIONS_MANIFEST_REL_PATH = '01_业务数据/managed/regions.json'
+const REGION_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
+
 // 根据白名单键名解析对应的绝对文件路径；未登记的键名直接返回 null
 export function resolveAssetFile(assetKey) {
   const relativePath = ASSET_FILES[assetKey]
   if (!relativePath) return null
   return path.join(assetRoot(), relativePath)
+}
+
+function isWithinRoot(rootDir, targetPath) {
+  const rel = path.relative(rootDir, targetPath)
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel)
+}
+
+export function isValidRegionId(regionId) {
+  return typeof regionId === 'string' && REGION_ID_RE.test(regionId.trim())
+}
+
+// 读取多区域注册表；缺失时回退内置 weidu 配置
+export function loadRegionsRegistry() {
+  const rootDir = path.resolve(assetRoot())
+  const registry = {
+    [DEFAULT_REGION_ID]: {
+      id: DEFAULT_REGION_ID,
+      name: '魏都区',
+      city: '许昌市',
+      district: '魏都区',
+      center_wgs84: [113.85, 34.04],
+      default_zoom: 12,
+      ev_total_vehicles: 13311.1,
+      is_simulated: false,
+      assets: { ...ASSET_FILES },
+    },
+  }
+  let defaultRegion = DEFAULT_REGION_ID
+
+  const manifestPath = path.resolve(rootDir, REGIONS_MANIFEST_REL_PATH)
+  if (!isWithinRoot(rootDir, manifestPath) || !fs.existsSync(manifestPath)) {
+    return { defaultRegion, regions: registry }
+  }
+
+  try {
+    const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+    if (parsed && typeof parsed.regions === 'object' && parsed.regions !== null) {
+      for (const [key, item] of Object.entries(parsed.regions)) {
+        if (!isValidRegionId(key) || !item || typeof item !== 'object') continue
+        const regionId = key.trim()
+        registry[regionId] = {
+          ...item,
+          id: regionId,
+          assets: item.assets && typeof item.assets === 'object' ? { ...item.assets } : {},
+        }
+      }
+    }
+    if (typeof parsed?.default_region === 'string' && registry[parsed.default_region.trim()]) {
+      defaultRegion = parsed.default_region.trim()
+    }
+  } catch {
+    // 注册表 JSON 解析失败时保留内置默认配置
+  }
+
+  return { defaultRegion, regions: registry }
+}
+
+// 按研究区与资产键名解析绝对文件路径；防路径穿越越权读取
+export function resolveRegionAssetFile(regionId, assetKey) {
+  const { defaultRegion, regions } = loadRegionsRegistry()
+  const targetId = typeof regionId === 'string' && regionId.trim() ? regionId.trim() : defaultRegion
+  if (!isValidRegionId(targetId) || !regions[targetId]) return null
+
+  const entry = regions[targetId]
+  const assets = entry.assets || {}
+  let relPath = typeof assets[assetKey] === 'string' ? assets[assetKey].trim() : ''
+
+  if (!relPath && assetKey.startsWith('serviceVoronoi_') && typeof assets.serviceVoronoiPattern === 'string') {
+    const scenario = assetKey.slice('serviceVoronoi_'.length)
+    relPath = assets.serviceVoronoiPattern.replace('{scenario}', scenario).trim()
+  }
+  if (!relPath && assetKey.startsWith('siteSelection_') && typeof assets.siteSelectionPattern === 'string') {
+    const scenario = assetKey.slice('siteSelection_'.length)
+    relPath = assets.siteSelectionPattern.replace('{scenario}', scenario).trim()
+  }
+  if (!relPath && targetId === DEFAULT_REGION_ID) {
+    relPath = ASSET_FILES[assetKey] || ''
+  }
+  if (!relPath) return null
+
+  const rootDir = path.resolve(assetRoot())
+  const resolved = path.resolve(rootDir, relPath)
+  if (!isWithinRoot(rootDir, resolved)) return null
+  return resolved
+}
+
+export function listRegisteredRegions() {
+  const { defaultRegion, regions } = loadRegionsRegistry()
+  return {
+    defaultRegion,
+    regions: Object.values(regions),
+  }
 }

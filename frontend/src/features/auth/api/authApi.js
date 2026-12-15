@@ -4,6 +4,7 @@
 // 3. 把纯路线守卫判断（resolveAuthRedirect）抽成纯函数，方便单元测试覆盖所有跳页边界。
 
 export const LOGIN_ROUTE_HASH = '#/login'
+export const CHECK_AUTH_TIMEOUT_MS = 8000
 
 // 统一从非 2xx 响应提取清晰中文错误信息
 async function extractAuthError(response, fallbackLabel) {
@@ -66,15 +67,47 @@ export function resolveAuthGuardTarget({
 }
 
 // 向后端校验当前 Cookie 会话是否有效：
-// 返回 { authenticated: true, user } 或 { authenticated: false, user: null, error }
-export async function checkAuth({ signal } = {}) {
-  const response = await fetch('/api/check-auth', {
-    method: 'GET',
-    credentials: 'same-origin',
-    cache: 'no-store',
-    signal,
-    headers: { Accept: 'application/json' },
-  })
+// 返回 { authenticated: true, user } 或 { authenticated: false, user: null, message }
+export async function checkAuth({ signal, timeoutMs = CHECK_AUTH_TIMEOUT_MS } = {}) {
+  // 合并外部取消信号与内部超时保护，防止后端僵死时页面永久停留在「正在校验登录状态…」
+  const timeoutController = new AbortController()
+  let timedOut = false
+  const handleExternalAbort = () => timeoutController.abort()
+
+  if (signal) {
+    if (signal.aborted) {
+      timeoutController.abort()
+    } else {
+      signal.addEventListener('abort', handleExternalAbort, { once: true })
+    }
+  }
+
+  let timer = null
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    timer = setTimeout(() => {
+      timedOut = true
+      timeoutController.abort()
+    }, timeoutMs)
+  }
+
+  let response
+  try {
+    response = await fetch('/api/check-auth', {
+      method: 'GET',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      signal: timeoutController.signal,
+      headers: { Accept: 'application/json' },
+    })
+  } catch (error) {
+    if (timedOut) {
+      throw new Error('校验登录状态超时：后端服务无响应，请检查或重启 npm run dev:backend')
+    }
+    throw error
+  } finally {
+    if (timer !== null) clearTimeout(timer)
+    signal?.removeEventListener('abort', handleExternalAbort)
+  }
 
   if (response.status === 401) {
     let message = '身份认证信息未提供，请先登录'

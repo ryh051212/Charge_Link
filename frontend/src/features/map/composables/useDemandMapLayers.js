@@ -61,6 +61,9 @@ export function useDemandMapLayers({
   map3dConfig,
   rawPoisWgs84: externalRawPoisWgs84 = null,
   rawStationsWgs84,
+  regionId = () => '',
+  evTotalVehicles = () => null,
+  analysisGridSideM = () => HEX_SIDE_DEFAULT_M,
   getActiveGridOrigin,
   getSiteShowDemandHex,
   getOperationalImpact = null,
@@ -114,11 +117,25 @@ export function useDemandMapLayers({
   } = useDemandGrids({
     boundary: rawBoundaryGeojson,
     displaySideM: hexSideLengthM,
+    analysisSideM: analysisGridSideM,
     pois: rawPoisWgs84,
     stations: rawStationsWgs84,
     dayType,
     timePeriod,
+    evTotalVehicles,
   })
+
+  // 切换研究区时，大城市默认对齐至 region.analysis_grid_side_m，小区域恢复 500m
+  watch(
+    () => Number(analysisGridSideM?.()) || HEX_SIDE_DEFAULT_M,
+    (nextBaseSide) => {
+      const safeSide = clampHexSideLength(nextBaseSide, { allowLargeScale: true })
+      if (hexSideLengthM.value !== safeSide) {
+        hexSideLengthM.value = safeSide
+      }
+    },
+    { immediate: true },
+  )
 
   const selectedGridDetail = computed(() => {
     const sel = selectedGrid()
@@ -401,7 +418,7 @@ export function useDemandMapLayers({
     rebuildHexGrid()
   }
 
-  async function loadWeiduBoundary() {
+  async function loadWeiduBoundary({ forceFit = false } = {}) {
     const map = getMap()
     const AMapRef = getAMap()
     if (!map || !AMapRef) return
@@ -413,9 +430,13 @@ export function useDemandMapLayers({
     boundaryLoading.value = true
     boundaryError.value = ''
 
+    const requestedRegion = regionId()
     try {
-      const rawWgs84GeoJSON = await fetchWeiduBoundary({ signal: controller.signal })
-      if (controller.signal.aborted || !getMap() || !getAMap()) return
+      const rawWgs84GeoJSON = await fetchWeiduBoundary({
+        region: requestedRegion,
+        signal: controller.signal,
+      })
+      if (controller.signal.aborted || requestedRegion !== regionId() || !getMap() || !getAMap()) return
 
       rawBoundaryWgs84 = rawWgs84GeoJSON
       rawBoundaryGeojson.value = rawWgs84GeoJSON
@@ -446,7 +467,7 @@ export function useDemandMapLayers({
           boundaryPolygons.push(new AMapRef.Polyline({
             path: ring,
             strokeColor: boundaryStrokeColor,
-            strokeWeight: 5,
+            strokeWeight:5,
             strokeOpacity: 0.95,
             lineJoin: 'round',
             zIndex: 40,
@@ -461,7 +482,7 @@ export function useDemandMapLayers({
       }
 
       boundaryBoundsGcj02 = computeGeoJSONBounds(displayGcj02GeoJSON)
-      if (boundaryBoundsGcj02 && !getActiveGridOrigin() && !getLocating() && !userLocationWgs84.value) {
+      if (boundaryBoundsGcj02 && (forceFit || (!getActiveGridOrigin() && !getLocating() && !userLocationWgs84.value))) {
         fitDistrictBounds({ immediate: false })
       }
 
@@ -481,6 +502,13 @@ export function useDemandMapLayers({
     }
   }
 
+  const POI_MASS_MARKS_THRESHOLD = 800
+
+  function createPoiDotIconDataUrl(fillColor) {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10"><circle cx="5" cy="5" r="3.6" fill="${fillColor}" stroke="#ffffff" stroke-width="1.2"/></svg>`
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`
+  }
+
   function ensurePoiCategoryGroup(categoryId) {
     const map = getMap()
     const AMapRef = getAMap()
@@ -490,6 +518,31 @@ export function useDemandMapLayers({
     }
     const features = poiGcj02FeaturesByCategory.get(categoryId) || []
     const color = POI_COLOR_BY_CATEGORY[categoryId] || '#64748b'
+
+    // 大城市海量 POI（单类 > 800 点）优先使用高德原生 WebGL MassMarks，避免数万个 CircleMarker 卡死浏览器
+    if (features.length > POI_MASS_MARKS_THRESHOLD && typeof AMapRef.MassMarks === 'function') {
+      const data = []
+      for (const feature of features) {
+        const coords = feature?.geometry?.coordinates
+        if (!Array.isArray(coords) || coords.length < 2) continue
+        data.push({ lnglat: [coords[0], coords[1]], name: feature?.properties?.name || '' })
+      }
+      const massLayer = new AMapRef.MassMarks(data, {
+        opacity: 0.9,
+        zIndex: 50,
+        cursor: 'pointer',
+        style: {
+          url: createPoiDotIconDataUrl(color),
+          anchor: new AMapRef.Pixel(5, 5),
+          size: new AMapRef.Size(10, 10),
+        },
+      })
+      massLayer.setMap(map)
+      massLayer.hide()
+      poiOverlayGroupsByCategory.set(categoryId, massLayer)
+      return massLayer
+    }
+
     const markers = []
     for (const feature of features) {
       const coords = feature?.geometry?.coordinates
@@ -551,7 +604,8 @@ export function useDemandMapLayers({
     const map = getMap()
     if (map) {
       for (const group of poiOverlayGroupsByCategory.values()) {
-        map.remove(group)
+        if (typeof group?.setMap === 'function') group.setMap(null)
+        else map.remove(group)
       }
     }
     poiOverlayGroupsByCategory.clear()
@@ -570,9 +624,13 @@ export function useDemandMapLayers({
     poiLoading.value = true
     poiError.value = ''
 
+    const requestedRegion = regionId()
     try {
-      const rawWgs84Pois = await fetchWeiduPois({ signal: controller.signal })
-      if (controller.signal.aborted || !getMap() || !getAMap() || isUnmounted()) return
+      const rawWgs84Pois = await fetchWeiduPois({
+        region: requestedRegion,
+        signal: controller.signal,
+      })
+      if (controller.signal.aborted || requestedRegion !== regionId() || !getMap() || !getAMap() || isUnmounted()) return
 
       rawPoisWgs84.value = rawWgs84Pois
       const stats = countPoiCategories(rawWgs84Pois)
@@ -621,6 +679,34 @@ export function useDemandMapLayers({
       updateSelectedGridProjection()
     },
   )
+
+  function resetDemandOverlaysForRegionChange() {
+    boundaryAbortController?.abort()
+    boundaryAbortController = null
+    poiAbortController?.abort()
+    poiAbortController = null
+    autoSelectionMode = ''
+    userHasManuallyChangedGrid = false
+    calloutOpen.value = false
+    boundaryLoaded.value = false
+    boundaryError.value = ''
+    poiLoaded.value = false
+    poiError.value = ''
+    poiCounts.value = {}
+    poiTotalCount.value = 0
+    hexGridStats.value = null
+    rawBoundaryWgs84 = null
+    rawBoundaryGeojson.value = null
+    rawPoisWgs84.value = null
+    boundaryBoundsGcj02 = null
+    clearHexGridOverlays()
+    clearPoiOverlays()
+    const map = getMap()
+    if (map && boundaryPolygons.length > 0) {
+      map.remove(boundaryPolygons)
+      boundaryPolygons = []
+    }
+  }
 
   function dispose() {
     boundaryAbortController?.abort()
@@ -696,6 +782,7 @@ export function useDemandMapLayers({
     closeCalloutPopup,
     clearHexGridOverlays,
     clearPoiOverlays,
+    resetDemandOverlaysForRegionChange,
     dispose,
   }
 }

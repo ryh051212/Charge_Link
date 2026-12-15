@@ -127,3 +127,41 @@ test('login and logout send expected methods and surface 503/401/502 errors', as
     },
   )
 })
+
+test('checkAuth throws timeout error when backend hangs and preserves external abort', async () => {
+  // 1) 后端连接成功但永不响应 -> 超时后抛出普通 Error（非 AbortError），确保路由守卫退出 checking
+  await withMockFetch(
+    (_url, options) => new Promise((_resolve, reject) => {
+      options.signal.addEventListener('abort', () => {
+        const abortErr = new Error('The operation was aborted')
+        abortErr.name = 'AbortError'
+        reject(abortErr)
+      }, { once: true })
+    }),
+    async () => {
+      await assert.rejects(
+        () => checkAuth({ timeoutMs: 25 }),
+        error => error.name !== 'AbortError' && /校验登录状态超时/.test(error.message),
+      )
+    },
+  )
+
+  // 2) 调用方主动 abort -> 仍按 AbortError 抛出，供组件卸载/重入时静默忽略
+  const externalController = new AbortController()
+  await withMockFetch(
+    (_url, options) => new Promise((_resolve, reject) => {
+      options.signal.addEventListener('abort', () => {
+        const abortErr = new Error('The operation was aborted')
+        abortErr.name = 'AbortError'
+        reject(abortErr)
+      }, { once: true })
+      setTimeout(() => externalController.abort(), 15)
+    }),
+    async () => {
+      await assert.rejects(
+        () => checkAuth({ signal: externalController.signal, timeoutMs: 500 }),
+        error => error.name === 'AbortError',
+      )
+    },
+  )
+})

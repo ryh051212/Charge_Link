@@ -103,10 +103,11 @@ def test_plans_write_endpoints_require_valid_session_cookie(monkeypatch):
                     params[1],
                     params[2],
                     params[3],
-                    json.loads(params[4]),
-                    params[5],
+                    params[4],
+                    json.loads(params[5]),
                     params[6],
-                    json.loads(params[7]),
+                    params[7],
+                    json.loads(params[8]),
                     datetime.now(timezone.utc),
                 )
                 rows[1] = row

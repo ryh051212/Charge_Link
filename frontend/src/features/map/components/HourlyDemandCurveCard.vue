@@ -52,6 +52,10 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  evTotalVehicles: {
+    type: Number,
+    default: null,
+  },
 })
 
 const emit = defineEmits(['change-hour', 'change-day-type'])
@@ -102,7 +106,7 @@ const isGridMode = computed(() => chartScope.value === 'grid' && hasGridCurveDat
 const curveData = computed(() => (
   isGridMode.value
     ? getGridHourlyDemandCurve(props.gridDetail, props.dayType)
-    : getDistrictHourlyDemandCurve(props.dayType)
+    : getDistrictHourlyDemandCurve(props.dayType, { evTotalVehicles: props.evTotalVehicles })
 ))
 
 const compareDayType = computed(() => (props.dayType === 'weekday' ? 'weekend' : 'weekday'))
@@ -110,7 +114,7 @@ const compareDayType = computed(() => (props.dayType === 'weekday' ? 'weekend' :
 const compareCurveData = computed(() => (
   isGridMode.value
     ? getGridHourlyDemandCurve(props.gridDetail, compareDayType.value)
-    : getDistrictHourlyDemandCurve(compareDayType.value)
+    : getDistrictHourlyDemandCurve(compareDayType.value, { evTotalVehicles: props.evTotalVehicles })
 ))
 
 const styledCategories = computed(() => (

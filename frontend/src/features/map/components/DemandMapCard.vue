@@ -39,6 +39,7 @@ import { createDefault3DConfig, filterStationsInViewport } from '../models/map3d
 import { formatStationShortTitle } from '../../service/models/serviceLiveStatus.js'
 import { SERVICE_STATION_STATUS } from '../../service/models/serviceMap.js'
 import {
+  buildDistrictRoadCapabilitySummary,
   pointInGeoJSONGeometry,
   ROAD_CONGESTION_STATUS,
   SERVICE_VORONOI_MODES,
@@ -118,9 +119,19 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  // 多城市研究区切换（默认 weidu 许昌魏都区）
+  activeRegionId: {
+    type: String,
+    default: 'weidu',
+  },
+  activeRegionMeta: {
+    type: Object,
+    default: null,
+  },
 })
 
 const emit = defineEmits([
+  'change-hour',
   'select-grid',
   'return-to-demand-grid',
   'clear-demand-grid-origin',
@@ -360,6 +371,9 @@ demandLayers = useDemandMapLayers({
   map3dConfig: () => props.map3dConfig,
   rawPoisWgs84,
   rawStationsWgs84,
+  regionId: () => props.activeRegionId,
+  evTotalVehicles: () => props.activeRegionMeta?.ev_total_vehicles ?? null,
+  analysisGridSideM: () => props.activeRegionMeta?.analysis_grid_side_m ?? 500,
   getActiveGridOrigin: () => activeGridOrigin.value,
   getSiteShowDemandHex: () => siteLayers?.siteShowDemandHex.value ?? false,
   getOperationalImpact: () => props.operationalImpact,
@@ -490,6 +504,7 @@ serviceLayers = useServiceMapLayers({
   getOperationalImpact: () => props.operationalImpact,
   rawStationsWgs84,
   rawPoisWgs84,
+  regionId: () => props.activeRegionId,
   focusStation,
   onSelectInboxStation: (station) => {
     if (!station) return
@@ -545,6 +560,10 @@ const {
   setVoronoiMode,
 } = serviceLayers
 
+const roadSpeedKmh = computed(() => buildDistrictRoadCapabilitySummary(
+  stationRoadAnnotations.value, props.dayType, props.timePeriod,
+).avgSpeedKmh)
+
 // 4. 新增选址图层 composable
 function syncAmapDisplayLayers() {
   if (!map) return
@@ -585,6 +604,7 @@ siteLayers = useSiteMapLayers({
   isSitesTab,
   is3DMode,
   getWeidu3DRef: () => weidu3dRef.value,
+  regionId: () => props.activeRegionId,
   siteSelectionContext: () => props.siteSelectionContext,
   siteGrid,
   getActiveGridOrigin: () => activeGridOrigin.value,
@@ -645,6 +665,7 @@ const measureLayers = useMapMeasureLayers({
   is3DMode,
   toggle3DMode,
   stationsList: computed(() => serviceStationSummary.value.stations || []),
+  regionId: () => props.activeRegionId,
   emitMeasureStateChange: payload => emit('measure-state-change', payload),
   onMeasureToolChange: () => syncStationMarkerStyles(),
 })
@@ -998,11 +1019,11 @@ function toggleRoadNetVisibility() {
   roadNetVisible.value = !roadNetVisible.value
   syncAmapDisplayLayers()
 }
-
 function toggleBasemapVisibility() {
-  basemapVisible.value = !basemapVisible.value
+ basemapVisible .value = !basemapVisible.value
   syncAmapDisplayLayers()
 }
+
 
 function resolveCurrent2DCameraWgs84() {
   if (!map) {
@@ -1531,10 +1552,48 @@ function resetDistrictView() {
   }
   if (!map) return
   if (fitDistrictBounds({ immediate: false })) return
-  map.setZoomAndCenter(DEFAULT_MAP_ZOOM, toMapCoordinate(WEIDU_CENTER_WGS84, 'street'), false, 500)
+  const fallbackCenter = Array.isArray(props.activeRegionMeta?.center_wgs84) && props.activeRegionMeta.center_wgs84.length >= 2
+    ? props.activeRegionMeta.center_wgs84
+    : WEIDU_CENTER_WGS84
+  const fallbackZoom = Number.isFinite(Number(props.activeRegionMeta?.default_zoom))
+    ? Number(props.activeRegionMeta.default_zoom)
+    : DEFAULT_MAP_ZOOM
+  map.setZoomAndCenter(fallbackZoom, toMapCoordinate(fallbackCenter, 'street'), false, 500)
   map.setPitch(0, false, 450)
   map.setRotation(0, false, 450)
 }
+
+watch(
+  () => props.activeRegionId,
+  (nextRegion, prevRegion) => {
+    if (!nextRegion || nextRegion === prevRegion) return
+    selected3DStationId.value = ''
+    sync2DSelectedStationHighlight(null)
+    demandLayers?.resetDemandOverlaysForRegionChange?.()
+    serviceLayers?.resetServiceOverlaysForRegionChange?.()
+    siteLayers?.resetSubstationsForRegionChange?.()
+    siteLayers?.clearSiteSelectionOverlays?.()
+    siteLayers?.clearSiteCompareFocusMarker?.()
+    siteLayers?.resetLastFittedSiteZoneId?.()
+    emit('select-grid', null)
+
+    if (mapLoaded.value) {
+      void loadWeiduBoundary({ forceFit: true })
+      void loadWeiduPois()
+      void loadWeiduStations()
+      if (isMonitoringTab.value) {
+        void loadServiceRoadData({ force: true })
+        void loadServiceVoronoiData({ force: true })
+      } else if (isSitesTab.value) {
+        void loadServiceRoadData({ force: true })
+        void loadWeiduSubstations()
+        if (siteLayers?.siteShowServiceVoronoi.value) {
+          void loadServiceVoronoiData({ force: true })
+        }
+      }
+    }
+  },
+)
 
 function resetNorthBearing() {
   if (is3DMode.value) {
@@ -1891,6 +1950,8 @@ onBeforeUnmount(() => {
         ref="weidu3dRef"
         :active="is3DMode"
         :embedded="isInboxTab"
+        :road-speed-kmh="roadSpeedKmh"
+        @change-hour="hour => emit('change-hour', hour)"
         :dark-mode="props.darkTheme"
         :active-tab="props.activeTab"
         :day-type="props.dayType"
@@ -1906,6 +1967,9 @@ onBeforeUnmount(() => {
         :map3d-config="props.map3dConfig"
         :open-fault-reports="props.collabOverlay?.openFaultReports || []"
         :bay-overrides-by-station="isInboxTab ? props.bayOverridesByStation : null"
+        :region-id="props.activeRegionId"
+        :region-center="props.activeRegionMeta?.center_wgs84 || null"
+        :is-large-city="Boolean(props.activeRegionMeta?.is_large_city)"
         @bearing-change="handle3DBearingChange"
         @pitch-change="pitch => emit('3d-pitch-change', pitch)"
         @zoom-change="handle3DZoomChange"
@@ -2558,6 +2622,7 @@ onBeforeUnmount(() => {
           @toggle-basemap="toggleBasemapVisibility"
           @toggle-road-net="toggleRoadNetVisibility"
           @toggle-3d="toggle3DMode"
+          @toggle-boundary="toggleBoundaryVisibility"
         />
 
         <button

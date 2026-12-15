@@ -151,6 +151,7 @@ class ErrorReportResponse(BaseModel):
     device_info: dict[str, Any] = Field(default_factory=dict)
     scenario: str = ""
     reward_kwh: int = 10
+    bay_sealed: bool = False
     description: str
     reporter_name: str
     reporter_phone: str
@@ -174,6 +175,7 @@ class ErrorReportListResponse(BaseModel):
 
 
 class ErrorReportUpdateRequest(BaseModel):
+    bay_sealed: bool | None = None
     status: ReportStatus | None = None
     dispatch_stage: DispatchStage | None = None
     is_read: bool | None = None
@@ -427,7 +429,7 @@ def patch_error_report(
 ):
     """更新报错单状态、流转阶段、已读标记或处理备注。"""
     updates = payload.model_dump(exclude_unset=True)
-    for non_null_field in ("status", "dispatch_stage", "is_read", "handle_note"):
+    for non_null_field in ("status", "dispatch_stage", "is_read", "handle_note", "bay_sealed"):
         if non_null_field in updates and updates[non_null_field] is None:
             return JSONResponse(
                 status_code=422,
@@ -676,10 +678,18 @@ def cl_proto_patch_fault_report(
     """CL-PROTO/1.0 按工单编号或 ID 推进处置状态（需桌面登录或有效配对码）。"""
     if not _authorize_pair_token_or_session(request):
         return JSONResponse(status_code=401, content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "UNAUTHORIZED"})
-    updates: dict[str, Any] = {
-        "dispatch_stage": payload.status,
-        "is_read": payload.status != "OPEN",
-    }
+    desktop = read_session_from_request(request) is not None
+    if payload.status == "RESOLVED" and not desktop:
+        return JSONResponse(
+            status_code=403,
+            content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "PC_CONFIRMATION_REQUIRED"},
+        )
+    # 只有桌面端会话才能推进流转阶段并消除未读红点；手机/运维端仅入库处置材料。
+    # 否则会出现“返回成功但状态没变”，且 PC 端未读提醒被手机端提前清掉。
+    updates: dict[str, Any] = {}
+    if desktop:
+        updates["is_read"] = payload.status != "OPEN"
+        updates["dispatch_stage"] = payload.status
     if payload.pc_remark.strip():
         updates["handle_note"] = payload.pc_remark.strip()
     if payload.repair_actions:
@@ -704,7 +714,16 @@ def cl_proto_patch_fault_report(
     publish_sse_event("fault.updated", {"report": updated, "ticket": ticket, "unread_count": unread_count})
     for sib in siblings:
         publish_sse_event("fault.updated", {"report": sib, "ticket": to_cl_proto_ticket(sib), "unread_count": unread_count})
-    return {"protocol": PROTOCOL_VERSION, "ok": True, "item": ticket}
+    # ok 只表示“请求已受理”；状态是否真的推进由 stage_applied 明示，
+    # 避免调用方把“材料入库”误读成“工单已流转”。
+    return {
+        "protocol": PROTOCOL_VERSION,
+        "ok": True,
+        "item": ticket,
+        "stage_applied": desktop,
+        "pending_pc_confirmation": not desktop,
+        "requested_status": payload.status,
+    }
 
 
 @router.get("/api/v1/fault-reports/{ticket_ref}/after-photos/{idx}")
@@ -745,6 +764,11 @@ def cl_proto_push_dispatch(request: Request, payload: DispatchPushRequest):
     """PC 端或运维端向车主下发动态改道/智能推荐/错峰引导，可选联动预锁保障枪位。"""
     if not _authorize_pair_token_or_session(request):
         return JSONResponse(status_code=401, content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "UNAUTHORIZED"})
+    if payload.auto_lock_bay_id.strip() and read_session_from_request(request) is None:
+        return JSONResponse(
+            status_code=403,
+            content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "PC_CONFIRMATION_REQUIRED"},
+        )
     auto_lock: dict[str, Any] | None = None
     with get_db_connection() as conn:
         created = create_dispatch_task(
@@ -1034,8 +1058,11 @@ def desktop_list_bay_locks(
 @router.post("/api/collab/bay-locks", status_code=201)
 def create_mobile_bay_lock(request: Request, payload: BayLockCreateRequest):
     """车主端发起 15 分钟预约锁桩，或 PC 3D 枪位为车主代锁。"""
-    if not _authorize_pair_token_or_session(request):
-        return JSONResponse(status_code=401, content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "UNAUTHORIZED"})
+    if read_session_from_request(request) is None:
+        return JSONResponse(
+            status_code=403,
+            content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "PC_CONFIRMATION_REQUIRED"},
+        )
     with get_db_connection() as conn:
         created = create_bay_lock(
             conn,
@@ -1059,8 +1086,11 @@ def create_mobile_bay_lock(request: Request, payload: BayLockCreateRequest):
 @router.patch("/api/collab/bay-locks/{lock_ref}")
 def patch_mobile_bay_lock(request: Request, lock_ref: str, payload: BayLockUpdateRequest):
     """延锁 / 释放 / 到站插枪核销 / 故障保底转锁。"""
-    if not _authorize_pair_token_or_session(request):
-        return JSONResponse(status_code=401, content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "UNAUTHORIZED"})
+    if read_session_from_request(request) is None:
+        return JSONResponse(
+            status_code=403,
+            content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "PC_CONFIRMATION_REQUIRED"},
+        )
     with get_db_connection() as conn:
         updated = update_bay_lock(
             conn,

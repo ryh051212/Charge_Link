@@ -132,6 +132,11 @@ const map2dReady = ref(false)
 const map2dError = ref('')
 const map2dZoom = ref(13.3)
 const city3dRef = ref(null)
+const overviewBayNo = ref('')
+const cameraToolsOpen = ref(false)
+const chargeCardOpen = ref(true)
+const fullscreenLabel = computed(() => props.mapFullscreen ? '退出全屏 (Esc)' : '全屏查看')
+const scopeLabel = computed(() => props.scene3dScope === 'city' ? '返回单站' : '查看全区站网')
 
 // 3D 实时相机状态（与底部 Pitch / Yaw / Zoom 控制条双向同步）
 const cam3d = ref({
@@ -205,7 +210,10 @@ const zoomDisplayPct = computed(() => {
 const selectedBayObj = computed(() => {
   if (props.currentBay) return props.currentBay
   const bays = props.focusSnapshot?.bays || []
-  return bays.find(b => b.conflict || b.st === 'fault' || b.st === 'blocked') || bays[0] || null
+  return bays.find(b => b.no === overviewBayNo.value)
+    || props.focusSnapshot?.errorBays?.[0]
+    || bays[0]
+    || null
 })
 
 const focusHasErrorBay = computed(() => {
@@ -726,7 +734,7 @@ function focusFirstErrorStation() {
   } else if (props.mode === '3d') {
     emit('update:scene3dScope', 'station')
     nextTick(() => {
-      city3dRef.value?.focusStationFrom2D?.(errSnap.station)
+      sync3DScopeView()
       emit('notify', `已拉近 3D 异常目标站点 · ${errSnap.station.name}`)
     })
   }
@@ -759,24 +767,26 @@ function stepFullscreenStation(delta) {
 // ==================== 3D 真实建模交互与相机联动 ====================
 function sync3DScopeView({ autoFlyError = false } = {}) {
   if (props.mode !== '3d' || !city3dRef.value) return
-  if (props.scene3dScope === 'city' && !autoFlyError) {
+  if (props.scene3dScope === 'city') {
     city3dRef.value.closeStationDetail?.()
     city3dRef.value.applyCameraPreset?.('overview')
     return
   }
-  const targetSnap = autoFlyError ? pickPriorityErrorSnapshot() : (props.focusSnapshot || pickPriorityErrorSnapshot())
+  const targetSnap = autoFlyError && props.isOverview ? pickPriorityErrorSnapshot() : props.focusSnapshot
   const st = targetSnap?.station || focusStation.value
   if (!st) return
   if (props.isOverview && targetSnap?.station?.id && targetSnap.station.id !== focusStation.value?.id) {
     emit('select-station', targetSnap.station.id)
   }
   city3dRef.value.focusStationFrom2D?.(st)
-  const errBay = targetSnap?.errorBays?.[0] || selectedBayObj.value
+  const errBay = props.isOverview && autoFlyError
+    ? targetSnap?.errorBays?.[0] || targetSnap?.bays?.[0]
+    : selectedBayObj.value
   const bayNum = Number.parseInt(errBay?.no, 10)
   if (Number.isFinite(bayNum) && bayNum > 0) {
     city3dRef.value.selectBayByNumber?.(st.id, bayNum)
   }
-  if (autoFlyError) {
+  if (autoFlyError && props.isOverview && targetSnap?.errorBays?.length) {
     emit('notify', `3D 已直飞异常站点 · ${st.name}${errBay ? ` ${errBay.no} 枪` : ''}`)
   }
 }
@@ -831,6 +841,8 @@ function set3DPresetTop() {
 }
 
 function focus3DErrorTarget() {
+  overviewBayNo.value = ''
+  chargeCardOpen.value = true
   const snap = props.focusSnapshot
   const errBay = snap?.errorBays?.[0]
   if (props.isOverview || !snap) {
@@ -855,6 +867,8 @@ function focus3DErrorTarget() {
 
 function handle3DSelectStation(stationId) {
   if (!stationId) return
+  chargeCardOpen.value = true
+  emit('update:scene3dScope', 'station')
   if (props.isOverview) {
     emit('enter-station', { stationId, mode: '3d' })
     return
@@ -863,8 +877,26 @@ function handle3DSelectStation(stationId) {
 }
 
 function handle3DSelectBay(payload) {
-  if (!payload) return
-  emit('select-3d-bay', { ...payload, openPlan: false })
+  if (!payload?.bayNumber) return
+  const { stationId } = payload
+  const bayNo = String(payload.bayNumber).padStart(2, '0')
+  const sameStation = stationId === focusStation.value?.id
+  const snapshot = sameStation ? props.focusSnapshot : props.allSnapshots.find(s => s.station.id === stationId)
+  if (!snapshot?.bays.some(bay => bay.no === bayNo)) return
+
+  chargeCardOpen.value = true
+  if (props.scene3dScope !== 'station') emit('update:scene3dScope', 'station')
+  if (!props.isOverview) {
+    emit('select-3d-bay', { stationId, bayNo })
+  } else if (sameStation) {
+    overviewBayNo.value = bayNo
+  } else {
+    emit('enter-station', { stationId, mode: '3d', bayNo })
+  }
+}
+
+function toggle3DScope() {
+  emit('update:scene3dScope', props.scene3dScope === 'city' ? 'station' : 'city')
 }
 
 // ==================== 生命周期与响应监听 ====================
@@ -883,14 +915,12 @@ watch(
 )
 
 watch(
-  () => props.mapFullscreen,
+  [() => props.mapFullscreen, cameraToolsOpen],
   () => {
-    if (props.mode === 'map' && amap) {
-      nextTick(() => {
-        window.setTimeout(() => amap?.resize?.(), 60)
-      })
-    }
+    if (props.mode === '3d') city3dRef.value?.resize()
+    else amap?.resize?.()
   },
+  { flush: 'post' },
 )
 
 watch(
@@ -941,8 +971,10 @@ watch(
 )
 
 watch(
-  () => [props.focusSnapshot?.station?.id, props.scene3dScope],
-  ([nextId]) => {
+  [() => props.focusSnapshot?.station?.id, () => props.scene3dScope],
+  ([nextId], [previousId]) => {
+    if (nextId !== previousId) overviewBayNo.value = ''
+    chargeCardOpen.value = true
     if (props.mode === 'map' && amap && nextId && focusStation.value) {
       if (!props.isOverview || props.mapFullscreen) {
         pan2DTo(
@@ -1282,59 +1314,80 @@ defineExpose({
       />
 
       <div class="ib-map-hud-top">
-        <span class="ib-hud-pill">
-          <span class="ib-dot accent"></span>
-          <template v-if="props.scene3dScope === 'city'">
-            魏都站网 3D · 点击实景站点进入
-          </template>
-          <template v-else>
-            {{ focusStation?.name || '充电站' }}{{ selectedBayObj ? ` · ${selectedBayObj.no} 枪（${INBOX_BAY_LABEL[selectedBayObj.st]?.label || selectedBayObj.st}）` : '' }}
-          </template>
-        </span>
-
-        <div class="ib-map-tools">
-          <button type="button" @click="set3DPresetIso">45° 实景</button>
-          <button type="button" @click="set3DPresetTop">鸟瞰</button>
-          <button type="button" @click="focus3DErrorTarget">特写报错点</button>
-        </div>
-      </div>
-
-      <!-- 3D 聚焦枪位存在异常时，底部弹出快捷处置条 -->
-      <div
-        v-if="props.scene3dScope === 'station' && focusStation && selectedBayObj && focusHasErrorBay"
-        class="ib-map-callout is-wide-3d"
-      >
-        <div class="ib-callout-hd">
-          <span
-            class="ib-callout-title is-danger"
-            :title="`${selectedBayObj.no} 枪异常：${selectedBayObj.conflict ? '上报与实时心跳冲突' : (selectedBayObj.err || selectedBayObj.note || '需处置')}`"
-          >
-            <span class="ib-callout-name">
-              {{ selectedBayObj.no }} 枪异常：{{ selectedBayObj.conflict ? '上报与实时心跳冲突' : (selectedBayObj.err || selectedBayObj.note || '需处置') }}
+        <div class="ib-map-hud-left">
+          <span class="ib-hud-pill">
+            <span class="ib-hud-pill-tx" :title="focusStation?.name">
+              {{ props.scene3dScope === 'city' ? '魏都站网' : focusStation?.name || '充电站' }}
+            </span>
+            <span v-if="props.scene3dScope === 'station' && props.focusSnapshot" class="ib-station-count">
+              在充 {{ props.focusSnapshot.charging }} · 空闲 {{ props.focusSnapshot.idle }}
             </span>
           </span>
-          <span class="ib-callout-right-acts">
-            <button
-              type="button"
-              class="ib-pill xs primary"
-              @click="emit('fix-bay', { stationId: focusStation.id, bayNo: selectedBayObj.no })"
-            >
-              展开方案处理
-            </button>
-            <button
-              type="button"
-              class="ib-pill xs soft-ok"
-              @click="emit('set-bay-idle', { stationId: focusStation.id, bayNo: selectedBayObj.no })"
-            >
-              恢复空闲
-            </button>
-          </span>
+        </div>
+        <div class="ib-map-tools ib-camera-tools" role="group" aria-label="三维视角控制">
+          <button type="button" :aria-label="scopeLabel" :data-ib-tip="scopeLabel" @click="toggle3DScope">
+            <svg viewBox="0 0 24 24"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3zM9 3v15m6-12v15"/></svg>
+          </button>
+          <button type="button" aria-label="斜视复位" data-ib-tip="斜视复位" @click="set3DPresetIso">
+            <svg viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10"/></svg>
+          </button>
+          <button type="button" aria-label="鸟瞰" data-ib-tip="鸟瞰" @click="set3DPresetTop">
+            <svg viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6"/><rect x="8" y="8" width="8" height="8" rx="1"/></svg>
+          </button>
+          <button type="button" aria-label="定位异常" data-ib-tip="定位异常" @click="focus3DErrorTarget">
+            <svg viewBox="0 0 24 24"><path d="M10.3 4a2 2 0 0 1 3.4 0l8 14a2 2 0 0 1-1.7 3H4a2 2 0 0 1-1.7-3zM12 9v5m0 3v.2"/></svg>
+          </button>
+          <button type="button" aria-label="相机参数" data-ib-tip="相机参数" :aria-expanded="cameraToolsOpen" :class="{ on: cameraToolsOpen }" @click="cameraToolsOpen = !cameraToolsOpen">
+            <svg viewBox="0 0 24 24"><path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></svg>
+          </button>
+          <button type="button" :aria-label="fullscreenLabel" :data-ib-tip="fullscreenLabel" :aria-pressed="props.mapFullscreen" @click="emit('toggle-fullscreen')">
+            <svg viewBox="0 0 24 24">
+              <path v-if="props.mapFullscreen" d="M9 3v6H3m12-6v6h6M3 15h6v6m6 0v-6h6"/>
+              <path v-else d="M9 3H3v6m12-6h6v6M3 15v6h6m6 0h6v-6"/>
+            </svg>
+          </button>
         </div>
       </div>
+
+      <section
+        v-if="props.scene3dScope === 'station' && focusStation && selectedBayObj && chargeCardOpen"
+        class="ib-map-callout ib-charge-card"
+        aria-label="枪位充电情况"
+      >
+        <div class="ib-callout-hd" role="status">
+          <strong>{{ selectedBayObj.no }} 枪</strong>
+          <i class="ib-dot" :class="INBOX_BAY_LABEL[selectedBayObj.st]?.dot"></i>
+          <span>{{ INBOX_BAY_LABEL[selectedBayObj.st]?.label || selectedBayObj.st }}</span>
+          <span class="ib-charge-time">情景 {{ String(props.activeHour).padStart(2, '0') }}:00</span>
+          <button type="button" aria-label="收起充电情况" title="收起充电情况" @click="chargeCardOpen = false">×</button>
+        </div>
+        <div class="ib-charge-values">
+          <span>电量 <b>{{ selectedBayObj.soc == null ? '—' : selectedBayObj.soc + '%' }}</b></span>
+          <span>当前 <b>{{ selectedBayObj.kw == null ? '—' : selectedBayObj.kw + ' kW' }}</b></span>
+          <span>额定 <b>{{ selectedBayObj.ratedKw == null ? '—' : selectedBayObj.ratedKw + ' kW' }}</b></span>
+        </div>
+        <progress v-if="selectedBayObj.soc != null" :value="selectedBayObj.soc" max="100" aria-label="情景电量"></progress>
+        <span v-if="selectedBayObj.conflict || selectedBayObj.err || selectedBayObj.note">
+          {{ selectedBayObj.conflict ? '上报与心跳冲突' : selectedBayObj.err || selectedBayObj.note }}
+        </span>
+        <div class="ib-callout-hd">
+          <button type="button" class="ib-pill sm primary" @click="emit('fix-bay', { stationId: focusStation.id, bayNo: selectedBayObj.no })">
+            处置与实拍
+          </button>
+          <button
+            v-if="!props.isOverview && focusHasErrorBay"
+            type="button"
+            class="ib-pill sm card-bg"
+            @click="emit('set-bay-idle', { stationId: focusStation.id, bayNo: selectedBayObj.no })"
+          >
+            恢复空闲
+          </button>
+        </div>
+      </section>
     </div>
 
     <!-- 3D 真实相机滑块联动条 -->
-    <div class="ib-ctrl3d-bar">
+    <div v-if="cameraToolsOpen" class="ib-ctrl3d-bar">
       <div>
         <label>
           <span>俯仰 Pitch</span>
@@ -1342,8 +1395,9 @@ defineExpose({
         </label>
         <input
           type="range"
-          min="20"
+          min="0"
           max="75"
+          aria-label="俯仰"
           :value="cam3d.pitch"
           @input="handle3DSliderInput('pitch', $event.target.value)"
         >
@@ -1357,6 +1411,7 @@ defineExpose({
           type="range"
           min="-180"
           max="180"
+          aria-label="方位"
           :value="cam3d.bearing"
           @input="handle3DSliderInput('bearing', $event.target.value)"
         >
@@ -1368,9 +1423,10 @@ defineExpose({
         </label>
         <input
           type="range"
-          min="12"
-          max="20"
+          min="11.6"
+          max="20.2"
           step="0.2"
+          aria-label="缩放"
           :value="cam3d.zoom"
           @input="handle3DSliderInput('zoom', $event.target.value)"
         >
@@ -1695,10 +1751,85 @@ defineExpose({
   gap: 6px;
 }
 
-.ib-map-callout.is-wide-3d {
-  width: auto;
-  right: 10px;
-  padding: 8px 12px;
+.ib-station-count {
+  flex: none;
+  white-space: nowrap;
+  color: var(--ib-text-secondary);
+  border-left: 1px solid var(--ib-border-strong);
+  padding-left: 9px;
+}
+
+.ib-camera-tools button {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+}
+
+.ib-camera-tools svg {
+  width: 19px;
+  height: 19px;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+}
+
+.ib-camera-tools button:last-child[data-ib-tip]:is(:hover, :focus-visible)::after {
+  left: auto;
+  right: 0;
+  transform: none;
+}
+
+.ib-charge-card {
+  width: 306px;
+  padding: 12px 14px;
+  gap: 10px;
+  max-height: calc(100% - 76px);
+  overflow: auto;
+  font-size: 13px;
+  color: var(--ib-text-primary);
+}
+
+.ib-charge-card strong {
+  font-size: 17px;
+}
+
+.ib-charge-time {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--ib-text-secondary);
+}
+
+.ib-charge-time + button {
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--ib-surface-subtle);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.ib-charge-values {
+  display: flex;
+  justify-content: space-between;
+  color: var(--ib-text-secondary);
+}
+
+.ib-charge-values b {
+  display: block;
+  margin-top: 3px;
+  font-size: 15px;
+  color: var(--ib-text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.ib-charge-card progress {
+  width: 100%;
+  height: 7px;
+  accent-color: var(--ib-accent);
 }
 
 .ib-callout-hd {

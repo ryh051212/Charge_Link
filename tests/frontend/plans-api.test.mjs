@@ -57,6 +57,24 @@ test('fetchPlans builds query string with scenario, keyword, limit and offset', 
   )
 })
 
+test('fetchPlans 按研究区筛选时把 region 放在查询串最前面，未传时省略该参数', async () => {
+  let capturedUrl = ''
+
+  await withMockFetch(
+    async (url) => {
+      capturedUrl = String(url)
+      return jsonResponse(200, { items: [], total: 0, limit: 10, offset: 0 })
+    },
+    async () => {
+      await fetchPlans({ region: 'zhengzhou_longzihu', scenario: 'weekday_morning' })
+      assert.equal(capturedUrl, '/api/plans?region=zhengzhou_longzihu&scenario=weekday_morning&limit=10&offset=0')
+
+      await fetchPlans({ region: '   ' })
+      assert.equal(capturedUrl, '/api/plans?limit=10&offset=0')
+    },
+  )
+})
+
 test('createPlan, patchPlan and deletePlan send correct HTTP methods and JSON payloads', async () => {
   const calls = []
 

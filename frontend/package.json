@@ -12,6 +12,7 @@
     "@amap/amap-jsapi-loader": "^1.0.1",
     "coordtransform": "^2.1.2",
     "maplibre-gl": "^6.19.0",
+    "three": "0.180.0",
     "vue": "^3.5.45"
   },
   "devDependencies": {

@@ -30,6 +30,7 @@ test('serializePlanToJson 保留方案元信息与 snapshot 坐标', () => {
 
   const parsed = JSON.parse(serializePlanToJson(plan))
   assert.equal(parsed.id, 12)
+  assert.equal(parsed.region, '')
   assert.equal(parsed.coverage_pct, '84.2%')
   assert.equal(parsed.candidates.length, 2)
   assert.equal(parsed.candidates[1].lng, '113.825600')
@@ -39,6 +40,7 @@ test('serializePlanToJson 保留方案元信息与 snapshot 坐标', () => {
 test('serializePlanToCsv 输出 UTF-8 BOM 并正确转义逗号与双引号', () => {
   const plan = {
     id: 7,
+    region: 'zhengzhou_longzihu',
     name: '测试, "A1" 方案',
     scenario: 'weekend_morning',
     threshold_minutes: 10,
@@ -54,9 +56,11 @@ test('serializePlanToCsv 输出 UTF-8 BOM 并正确转义逗号与双引号', ()
   const lines = csv.slice(1).split('\r\n')
   assert.equal(lines.length, 2)
   assert.ok(lines[0].startsWith('方案ID,方案名称,情景'))
+  assert.ok(lines[0].endsWith(',所属研究区'))
   assert.ok(lines[1].includes('"测试, ""A1"" 方案"'))
   assert.ok(lines[1].includes('未计算'))
   assert.ok(lines[1].includes('"含,逗号备注"'))
+  assert.ok(lines[1].endsWith(',zhengzhou_longzihu'))
 })
 
 test('sanitizeExportFilename 清理非法路径字符', () => {
@@ -68,11 +72,13 @@ test('sanitizeExportFilename 清理非法路径字符', () => {
 test('buildPlanExportPayload 兼容无站点与无 snapshot 的旧记录', () => {
   const payload = buildPlanExportPayload({
     id: 1,
+    region: 'zhengzhou_longzihu',
     name: '基线方案',
     scenario: 'weekday_morning',
     selected_candidate_ids: [],
     coverage_rate: 0.5,
   })
+  assert.equal(payload.region, 'zhengzhou_longzihu')
   assert.equal(payload.candidates.length, 0)
   assert.deepEqual(payload.snapshot, {})
 })

@@ -1,15 +1,19 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { deletePlan, fetchPlans, patchPlan } from '../../sites/api/plansApi.js'
-import { downloadPlanReport } from '../../sites/models/planExport.js'
+import { fetchPlans } from '../../sites/api/plansApi.js'
+import {
+  downloadMarkdownAssessmentReport,
+  openPrintablePdfAssessmentReport,
+} from '../../sites/models/siteReportBuilder.js'
 import { fetchErrorReports } from '../api/errorReportsApi.js'
 import ErrorReportsPanel from './ErrorReportsPanel.vue'
 
 // 个人选址工作台大面板（Carrow 冰蓝视觉风格）：
-// 从 TopNavBar 右上角头像弹窗点击「查看更多」打开，聚焦 3 个真实视图：
-// 1. 选址总览：10 格覆盖率柱状图、选址与完成明细表及右侧最终选址定稿单；
-// 2. 选址对比：不对称 Bento 多维图表（空间增量覆盖、洛伦兹曲线、分片区耗时、边际递增）；
-// 3. 方案库：直连 FastAPI + PostgreSQL `/api/plans`（查询、情景筛选、关键词搜索、分页、备注编辑、导出与删除）。
+// 从 TopNavBar 右上角头像弹窗打开，聚焦 3 个真实视图：
+// 1. 选址分析：不对称 Bento 多维图表（空间增量覆盖、洛伦兹曲线、分圈层耗时、边际递增），默认视图；
+// 2. 方案对比：勾选 2–3 套已归档方案与当前草稿并排比较；
+// 3. 双端协同：移动端报错单接收与工单处理。
+// 方案的新增、导入、备注、导出与删除统一在「新增选址」的方案库弹窗完成，这里只提供跳转。
 
 const props = defineProps({
   open: {
@@ -30,7 +34,7 @@ const props = defineProps({
   },
   initialNav: {
     type: String,
-    default: 'overview',
+    default: 'analysis',
   },
   unreadReportCount: {
     type: Number,
@@ -44,24 +48,26 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  // 已注册研究区列表（{ id, name }）与当前研究区：方案库默认只看当前地区，并显示归属标签
+  regions: {
+    type: Array,
+    default: () => [],
+  },
+  activeRegionId: {
+    type: String,
+    default: '',
+  },
 })
 
-const emit = defineEmits(['close', 'unread-count-change', 'focus-report-location', 'collab-event'])
+const emit = defineEmits(['close', 'unread-count-change', 'focus-report-location', 'collab-event', 'open-plans-library'])
 
-const activeNav = ref('overview')
-const tableFilter = ref('all') // 'all' | 'proposed'
+const activeNav = ref('analysis')
 const searchQuery = ref('')
-const selectedGridKey = ref('')
-const hoveredGridBarKey = ref('')
-const selectedRowId = ref('')
-const detailTab = ref('summary') // 'summary' | 'params'
-const signedOff = ref(false)
 const hoveredSpatialTip = ref(null) // { title, subtitle, meta, tone, xPct, yPct }
 
 const NAV_TITLE_MAP = {
-  overview: '选址总览',
-  compare: '选址对比',
-  plans: '方案库',
+  analysis: '选址分析',
+  plans: '方案对比',
   reports: '双端协同',
 }
 
@@ -77,20 +83,18 @@ const PLAN_SCENARIO_OPTIONS = [
 ]
 
 const PLAN_SCENARIO_LABEL_MAP = Object.fromEntries(PLAN_SCENARIO_OPTIONS.map(item => [item.key, item.label]))
-const PLAN_PAGE_SIZE = 6
+const PLAN_FETCH_LIMIT = 50
+const MAX_COMPARE_PLANS = 3
 
-// 「方案库」PostgreSQL 实时状态
+// 「方案对比」用到的 PostgreSQL 方案列表（只读：新增、导入、备注、导出、删除都在方案库弹窗）
 const plansItems = ref([])
 const plansTotal = ref(0)
-const plansOffset = ref(0)
+const plansRegionFilter = ref('')
 const plansScenarioFilter = ref('')
 const plansLoading = ref(false)
 const plansError = ref('')
-const plansNotice = ref('')
-const selectedPlanId = ref(null)
-const editingPlanNote = ref('')
-const savingPlanNote = ref(false)
-const busyPlanId = ref(null)
+const comparePlanIds = ref([])
+let compareSeeded = false
 
 let plansAbortController = null
 let plansSearchTimer = null
@@ -122,9 +126,8 @@ function handleFocusReportFromPanel(payload) {
 }
 
 const navItems = computed(() => [
-  { key: 'overview', label: '选址总览', badge: hasAddedStations.value ? String(liveAddedStations.value.length) : '', hasDot: false },
-  { key: 'compare', label: '选址对比', badge: '4', hasDot: false },
-  { key: 'plans', label: '方案库', badge: plansTotal.value > 0 ? String(plansTotal.value) : '', hasDot: false },
+  { key: 'analysis', label: '选址分析', badge: '4', hasDot: false },
+  { key: 'plans', label: '方案对比', badge: plansTotal.value > 0 ? String(plansTotal.value) : '', hasDot: false },
   {
     key: 'reports',
     label: '双端协同',
@@ -133,29 +136,17 @@ const navItems = computed(() => [
   },
 ])
 
-const selectedPlan = computed(() => (
-  plansItems.value.find(item => item.id === selectedPlanId.value) || plansItems.value[0] || null
-))
-
-const plansCurrentPage = computed(() => Math.floor(plansOffset.value / PLAN_PAGE_SIZE) + 1)
-const plansTotalPages = computed(() => Math.max(1, Math.ceil(plansTotal.value / PLAN_PAGE_SIZE)))
-
-const plansBestCoverageText = computed(() => {
-  const rates = plansItems.value
-    .filter(item => item?.coverage_rate != null)
-    .map(item => Number(item.coverage_rate))
-    .filter(val => Number.isFinite(val))
-  if (rates.length === 0) return '—'
-  return `${(Math.max(...rates) * 100).toFixed(1)}%`
-})
-
-const plansLatestTimeText = computed(() => {
-  const first = plansItems.value[0]
-  return first?.created_at ? formatPlanTime(first.created_at) : '暂无记录'
-})
-
 function formatPlanScenario(key) {
   return PLAN_SCENARIO_LABEL_MAP[key] || key || '默认情景'
+}
+
+const planRegionLabelMap = computed(() => Object.fromEntries(
+  props.regions.map(item => [item.id, item.name || item.id]),
+))
+
+function formatPlanRegion(regionId) {
+  if (!regionId) return '未标注地区'
+  return planRegionLabelMap.value[regionId] || regionId
 }
 
 function formatPlanCoverage(rate) {
@@ -171,13 +162,23 @@ function formatPlanTime(iso) {
   return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`
 }
 
-function syncSelectedPlan(plan) {
-  selectedPlanId.value = plan?.id ?? null
-  editingPlanNote.value = plan?.note || ''
+function formatStationConfigText(config) {
+  const gunCount = Number(config?.gunCount)
+  const gunPowerKw = Number(config?.gunPowerKw)
+  if (!Number.isFinite(gunCount) || !Number.isFinite(gunPowerKw)) return '未记录'
+  return `${gunCount} 枪 × ${gunPowerKw} kW`
 }
 
-async function loadPlansList({ resetOffset = false } = {}) {
-  if (resetOffset) plansOffset.value = 0
+function formatPlanSiteNames(plan) {
+  const candidates = Array.isArray(plan?.snapshot?.candidates) ? plan.snapshot.candidates : []
+  const names = candidates.map((cand, idx) => extractReadableLabel(cand?.name, `站位 P${idx + 1}`))
+  if (names.length > 0) return names.join('、')
+  const ids = Array.isArray(plan?.selected_candidate_ids) ? plan.selected_candidate_ids : []
+  if (ids.length === 0) return '—'
+  return `候选点 ${ids.map(id => `#${id}`).join('、')}`
+}
+
+async function loadPlansList() {
   plansAbortController?.abort()
   const controller = new AbortController()
   plansAbortController = controller
@@ -186,17 +187,17 @@ async function loadPlansList({ resetOffset = false } = {}) {
 
   try {
     const data = await fetchPlans({
+      region: plansRegionFilter.value,
       scenario: plansScenarioFilter.value,
       keyword: activeNav.value === 'plans' ? searchQuery.value.trim() : '',
-      limit: PLAN_PAGE_SIZE,
-      offset: plansOffset.value,
+      limit: PLAN_FETCH_LIMIT,
+      offset: 0,
       signal: controller.signal,
     })
     if (controller.signal.aborted) return
     plansItems.value = data.items
     plansTotal.value = data.total
-    const matched = data.items.find(item => item.id === selectedPlanId.value) || data.items[0] || null
-    syncSelectedPlan(matched)
+    syncCompareSelection()
   } catch (err) {
     if (err?.name === 'AbortError' || controller.signal.aborted) return
     plansError.value = err?.message || '加载方案列表失败'
@@ -207,58 +208,24 @@ async function loadPlansList({ resetOffset = false } = {}) {
   }
 }
 
-async function handleSavePlanNote() {
-  const target = selectedPlan.value
-  if (!target || savingPlanNote.value) return
-  savingPlanNote.value = true
-  plansError.value = ''
-  plansNotice.value = ''
-  const draftNote = editingPlanNote.value.trim()
-  try {
-    const updated = await patchPlan(target.id, { note: draftNote })
-    plansItems.value = plansItems.value.map(item => (item.id === target.id ? { ...item, ...updated } : item))
-    if (selectedPlanId.value === target.id) {
-      editingPlanNote.value = updated?.note ?? draftNote
-    }
-    plansNotice.value = `已保存「${target.name}」的备注`
-  } catch (err) {
-    plansError.value = err?.message || '保存备注失败'
-  } finally {
-    savingPlanNote.value = false
+// 选中项只保留仍在当前列表里的方案；切区/换情景或重开面板时若无勾选则自动补全最新两套
+function syncCompareSelection() {
+  const present = new Set(plansItems.value.map(item => item.id))
+  comparePlanIds.value = comparePlanIds.value.filter(id => present.has(id))
+  if (comparePlanIds.value.length > 0 || compareSeeded || plansItems.value.length === 0) return
+  compareSeeded = true
+  comparePlanIds.value = plansItems.value.slice(0, 2).map(item => item.id)
+}
+
+function toggleComparePlan(plan) {
+  const id = plan?.id
+  if (id == null || id === '') return
+  if (comparePlanIds.value.includes(id)) {
+    comparePlanIds.value = comparePlanIds.value.filter(item => item !== id)
+    return
   }
-}
-
-async function handleDeletePlan(plan) {
-  if (!plan || busyPlanId.value !== null) return
-  busyPlanId.value = plan.id
-  plansError.value = ''
-  plansNotice.value = ''
-  try {
-    await deletePlan(plan.id)
-    plansNotice.value = `已删除方案「${plan.name}」`
-    const nextOffset = plansItems.value.length <= 1 && plansOffset.value > 0
-      ? Math.max(0, plansOffset.value - PLAN_PAGE_SIZE)
-      : plansOffset.value
-    plansOffset.value = nextOffset
-    await loadPlansList()
-  } catch (err) {
-    plansError.value = err?.message || '删除方案失败'
-  } finally {
-    busyPlanId.value = null
-  }
-}
-
-function handleExportPlan(plan, format) {
-  if (!plan) return
-  downloadPlanReport(plan, format)
-  plansNotice.value = `已导出「${plan.name}」(${format.toUpperCase()})`
-}
-
-function goPlansPage(delta) {
-  const next = plansOffset.value + delta * PLAN_PAGE_SIZE
-  if (next < 0 || next >= plansTotal.value) return
-  plansOffset.value = next
-  loadPlansList()
+  if (comparePlanIds.value.length >= MAX_COMPARE_PLANS) return
+  comparePlanIds.value = [...comparePlanIds.value, id]
 }
 
 // ==================== 主工作区真实实时数据绑定（绝不独立造假） ====================
@@ -273,12 +240,6 @@ function toggleLockedCompareStep(step) {
 
 function formatSafePct(val, fallback = '—') {
   return Number.isFinite(val) ? `${Number(val).toFixed(1)}%` : fallback
-}
-
-function formatSafeSignedPct(val) {
-  if (!Number.isFinite(val)) return '—'
-  const sign = val > 0 ? '+' : ''
-  return `${sign}${Number(val).toFixed(1)}%`
 }
 
 const searchPlaceholder = computed(() => {
@@ -705,253 +666,156 @@ const lorenzCompareChart = computed(() => {
   }
 })
 
-// ==================== 「选址总览」真实 10 格柱状图 & 关联站点明细 ====================
-const overviewGridBars = computed(() => {
-  const changes = liveSpatialImpact.value?.gridDemandChanges || []
-  if (changes.length === 0) return []
-  const addedByGrid = new Map(
-    liveAddedStations.value
-      .filter(st => st.gridId)
-      .map(st => [st.gridId, st]),
-  )
+// ==================== 「方案对比」并排表格（极简 6 项核心决策行） ====================
+// 列 = 当前草稿（有新增站时）+ 已勾选的归档方案；只保留决策最核心的 6 项指标，
+// 旧版未记录字段统一以轻灰「—」呈现，绝不把缺失值写成 0。
+const COMPARE_ROWS = [
+  { key: 'coverage', label: '需求覆盖率', better: 'high' },
+  { key: 'stations', label: '规划站点' },
+  { key: 'investment', label: '总投资', better: 'low' },
+  { key: 'payback', label: '回本周期', better: 'low' },
+  { key: 'blindCleared', label: '盲区清零', better: 'high' },
+  { key: 'transformerKva', label: '配变负荷', better: 'low' },
+]
 
-  const sorted = [...changes].sort((a, b) => {
-    if (hasAddedStations.value) {
-      const aScore = (addedByGrid.has(a.gridId) ? 1000 : 0) + (a.newlyCovered ? 300 : 0) + (a.dropMin || 0) * 20 + (a.demand || 0) * 0.1
-      const bScore = (addedByGrid.has(b.gridId) ? 1000 : 0) + (b.newlyCovered ? 300 : 0) + (b.dropMin || 0) * 20 + (b.demand || 0) * 0.1
-      return bScore - aScore
-    }
-    return (b.demand || 0) - (a.demand || 0)
-  })
-
-  return sorted.slice(0, 10).map((item) => {
-    const added = addedByGrid.get(item.gridId) || null
-    const baseAccess = item.beforeMinutes != null
-      ? Math.max(12, Math.min(96, Math.round((1 - Math.min(item.beforeMinutes, 12) / 13) * 100)))
-      : 14
-    const afterAccess = hasAddedStations.value && item.afterMinutes != null
-      ? Math.max(baseAccess, Math.min(98, Math.round((1 - Math.min(item.afterMinutes, 12) / 13) * 100)))
-      : baseAccess
-    const gain = Math.max(0, afterAccess - baseAccess)
-    return {
-      key: item.gridId,
-      label: added ? `${item.gridId} · ${added.code || added.shortCode || '新'}` : item.gridId,
-      base: baseAccess,
-      gain,
-      demand: item.demand,
-      beforeMin: item.beforeMinutes,
-      afterMin: item.afterMinutes,
-      dropMin: item.dropMin,
-      locationText: formatGridLocationText(item.gridId),
-      rowId: added?.id || '',
-    }
-  })
-})
-
-const latestSavedPlan = computed(() => plansItems.value[0] || null)
-const overviewSourceMode = ref('saved') // 'saved' | 'live'
-const overviewUsingSavedPlan = computed(() => (
-  Boolean(latestSavedPlan.value) && (overviewSourceMode.value === 'saved' || !hasAddedStations.value)
+const selectedComparePlans = computed(() => (
+  plansItems.value.filter(item => comparePlanIds.value.includes(item.id))
 ))
 
-const overviewDisplayCoveragePct = computed(() => {
-  if (overviewUsingSavedPlan.value && latestSavedPlan.value?.coverage_rate != null) {
-    const pct = Number(latestSavedPlan.value.coverage_rate) * 100
-    if (Number.isFinite(pct)) return pct
+const compareReportNotice = ref('')
+
+function toFiniteNumber(val) {
+  if (val === null || val === undefined || typeof val === 'boolean') return null
+  if (typeof val === 'string' && val.trim() === '') return null
+  const num = Number(val)
+  return Number.isFinite(num) ? num : null
+}
+
+function buildDraftCompareColumn() {
+  const impact = liveSpatialImpact.value
+  const investment = liveInvestment.value
+  const stations = liveAddedStations.value
+  const draftMetrics = props.workspace?.currentDraft?.snapshot?.metrics || {}
+
+  const coveragePct = toFiniteNumber(impact?.afterCoveragePct)
+  const addedCoveragePct = toFiniteNumber(impact?.gainPctPoints ?? draftMetrics.addedCoveragePct)
+  const blindCleared = toFiniteNumber(impact?.newlyCoveredGridCount ?? draftMetrics.blindClearedCount)
+  const investmentWan = toFiniteNumber(
+    investment?.totalCapexWan ?? investment?.totalInvestmentWan ?? draftMetrics.totalCapexWan,
+  )
+  const transformerKva = toFiniteNumber(
+    draftMetrics.totalTransformerKva
+    ?? (stations.reduce((sum, st) => sum + (toFiniteNumber(st?.stationConfig?.transformerKva) || 0), 0) || null),
+  )
+  const paybackYears = toFiniteNumber(investment?.paybackYears ?? draftMetrics.paybackYears)
+  const siteSummary = stations
+    .slice(0, 2)
+    .map((st, idx) => extractReadableLabel(st.shortName || st.name, `P${idx + 1}`))
+    .join('、')
+  const covText = coveragePct != null
+    ? `${coveragePct.toFixed(1)}%${addedCoveragePct != null && addedCoveragePct > 0 ? ` (+${addedCoveragePct.toFixed(1)}%)` : ''}`
+    : '—'
+
+  return {
+    key: 'draft',
+    title: '当前草稿',
+    sub: `${liveScenarioLabel.value} · ${livePlanTitle.value}`,
+    isDraft: true,
+    reportSource: props.workspace?.currentDraft || null,
+    reportRegionName: props.workspace?.regionName || '',
+    values: {
+      coverage: { text: covText, num: coveragePct },
+      stations: { text: `${stations.length} 站${siteSummary ? ` · ${siteSummary}` : ''}` },
+      investment: { text: investmentWan != null ? `¥${investmentWan.toFixed(1)} 万` : '—', num: investmentWan },
+      payback: { text: paybackYears != null ? `${paybackYears.toFixed(1)} 年` : '—', num: paybackYears },
+      blindCleared: { text: blindCleared != null ? `${Math.round(blindCleared)} 格` : '—', num: blindCleared },
+      transformerKva: { text: transformerKva != null ? `${Math.round(transformerKva)} kVA` : '—', num: transformerKva },
+    },
   }
-  return hasAddedStations.value
-    ? liveSpatialImpact.value?.afterCoveragePct
-    : liveSpatialImpact.value?.beforeCoveragePct
-})
+}
 
-const overviewSavedSiteRows = computed(() => {
-  const plan = latestSavedPlan.value
-  if (!plan) return []
-  const snapCandidates = Array.isArray(plan.snapshot?.candidates) ? plan.snapshot.candidates : []
-  const stationCfg = plan.snapshot?.stationConfig || {}
-  const covText = formatPlanCoverage(plan.coverage_rate)
-  const scenText = formatPlanScenario(plan.scenario)
-  const savedAt = formatPlanTime(plan.created_at)
-
-  if (snapCandidates.length > 0) {
-    return snapCandidates.map((cand, idx) => {
-      const cfg = cand.stationConfig || stationCfg || {}
-      const guns = cfg.gunCount ?? 10
-      const powerKw = cfg.gunPowerKw ?? 120
-      const cleanName = extractReadableLabel(cand.name, `已保存站位 P${idx + 1}`)
-      return {
-        id: `saved-${plan.id}-${cand.id || idx}`,
-        code: `P${idx + 1}`,
-        isExisting: false,
-        name: cleanName,
-        address: cleanName,
-        grid: cand.gridId || `方案 #${plan.id}`,
-        investOrLoad: `${guns}枪`,
-        effect: `${guns}枪×${powerKw}kW`,
-        effectTone: 'is-normal',
-        status: '已保存方案',
-        statusTone: 'is-ok',
-        spec: `${scenText} · ${guns}枪×${powerKw}kW`,
-        redline: `覆盖 ${covText}`,
-        redlineTone: 'is-ok',
-        summary: plan.note
-          ? `保存方案「${plan.name}」备注：${plan.note}`
-          : `已归档方案「${plan.name}」（${scenText}），建后 10 分钟覆盖率达 ${covText}，配置 ${guns} 枪 × ${powerKw} kW。`,
-        paramsText: `归档编号 #${plan.id} · 保存于 ${savedAt} · 装机 ${guns} 枪 × ${powerKw} kW · 目标覆盖 ${covText}`,
-      }
-    })
-  }
-
+function buildPlanCompareColumn(plan) {
   const ids = Array.isArray(plan.selected_candidate_ids) ? plan.selected_candidate_ids : []
-  const list = ids.length > 0 ? ids : ['P1']
-  return list.map((cid, idx) => ({
-    id: `saved-${plan.id}-${cid}`,
-    code: `P${idx + 1}`,
-    isExisting: false,
-    name: `${plan.name} · 站位 ${idx + 1}`,
-    address: plan.name,
-    grid: `方案 #${plan.id}`,
-    investOrLoad: `${stationCfg.gunCount ?? 10}枪`,
-    effect: `覆盖 ${covText}`,
-    effectTone: 'is-normal',
-    status: '已保存方案',
-    statusTone: 'is-ok',
-    spec: `${scenText} · 归档于 ${savedAt}`,
-    redline: `覆盖 ${covText}`,
-    redlineTone: 'is-ok',
-    summary: plan.note
-      ? `保存方案「${plan.name}」备注：${plan.note}`
-      : `最新保存方案「${plan.name}」（${scenText}），建后 10 分钟覆盖率 ${covText}，共包含 ${list.length} 座规划站点。`,
-    paramsText: `归档编号 #${plan.id} · 保存于 ${savedAt} · 车程阈值 ${plan.threshold_minutes ?? 10} 分 · 覆盖率 ${covText}`,
-  }))
+  const snap = plan.snapshot && typeof plan.snapshot === 'object' ? plan.snapshot : {}
+  const metrics = snap.metrics && typeof snap.metrics === 'object' ? snap.metrics : {}
+  const snapCandidates = Array.isArray(snap.candidates) ? snap.candidates : []
+
+  const coveragePct = toFiniteNumber(metrics.afterCoveragePct)
+    ?? (toFiniteNumber(plan.coverage_rate) != null ? Number(plan.coverage_rate) * 100 : null)
+  const baselineCovPct = toFiniteNumber(metrics.baselineCoveragePct)
+  const addedCoveragePct = toFiniteNumber(metrics.addedCoveragePct)
+    ?? (coveragePct !== null && baselineCovPct !== null ? Number((coveragePct - baselineCovPct).toFixed(1)) : null)
+  const blindCleared = toFiniteNumber(metrics.blindClearedCount)
+  const investmentWan = toFiniteNumber(metrics.totalCapexWan)
+  const transformerKva = toFiniteNumber(metrics.totalTransformerKva)
+    ?? (snapCandidates.length > 0
+      ? snapCandidates.reduce((sum, c) => sum + (toFiniteNumber(c?.stationConfig?.transformerKva) || 0), 0) || null
+      : null)
+  const paybackYears = toFiniteNumber(metrics.paybackYears)
+  const covText = coveragePct != null
+    ? `${coveragePct.toFixed(1)}%${addedCoveragePct != null && addedCoveragePct > 0 ? ` (+${addedCoveragePct.toFixed(1)}%)` : ''}`
+    : formatPlanCoverage(plan.coverage_rate)
+
+  return {
+    key: `plan-${plan.id}`,
+    title: plan.name || `方案 #${plan.id}`,
+    sub: `#${plan.id} · ${formatPlanRegion(plan.region)} · ${formatPlanScenario(plan.scenario)}`,
+    isDraft: false,
+    reportSource: plan,
+    reportRegionName: formatPlanRegion(plan.region),
+    values: {
+      coverage: { text: covText, num: coveragePct },
+      stations: { text: `${ids.length} 站 · ${formatPlanSiteNames(plan)}` },
+      investment: { text: investmentWan != null ? `¥${investmentWan.toFixed(1)} 万` : '—', num: investmentWan },
+      payback: { text: paybackYears != null ? `${paybackYears.toFixed(1)} 年` : '—', num: paybackYears },
+      blindCleared: { text: blindCleared != null ? `${Math.round(blindCleared)} 格` : '—', num: blindCleared },
+      transformerKva: { text: transformerKva != null ? `${Math.round(transformerKva)} kVA` : '—', num: transformerKva },
+    },
+  }
+}
+
+function handleExportCompareColumnReport(col, format) {
+  if (!col?.reportSource) return
+  compareReportNotice.value = ''
+  const opts = {
+    regionName: col.reportRegionName || '',
+    planTitle: col.title,
+  }
+  if (format === 'pdf') {
+    const res = openPrintablePdfAssessmentReport(col.reportSource, opts)
+    if (res.blocked) {
+      compareReportNotice.value = '浏览器拦截了 PDF 打印窗口，请允许弹窗后重试。'
+    }
+    return
+  }
+  const res = downloadMarkdownAssessmentReport(col.reportSource, opts)
+  compareReportNotice.value = `已导出 Markdown 报告：${res.filename}`
+}
+
+const compareColumns = computed(() => {
+  const cols = []
+  if (hasAddedStations.value) cols.push(buildDraftCompareColumn())
+  for (const plan of selectedComparePlans.value) cols.push(buildPlanCompareColumn(plan))
+
+  // 只在两列以上都有数值时标出该指标的最优列，避免单列时满屏高亮
+  for (const row of COMPARE_ROWS) {
+    if (!row.better) continue
+    const nums = cols.map(col => col.values[row.key]?.num).filter(val => Number.isFinite(val))
+    if (nums.length < 2) continue
+    const best = row.better === 'high' ? Math.max(...nums) : Math.min(...nums)
+    for (const col of cols) {
+      const cell = col.values[row.key]
+      if (cell && Number.isFinite(cell.num)) cell.isBest = cell.num === best
+    }
+  }
+  return cols
 })
 
-const overviewSiteRows = computed(() => {
-  if (overviewUsingSavedPlan.value) {
-    return overviewSavedSiteRows.value
-  }
-  const rows = []
-  if (hasAddedStations.value) {
-    const costById = new Map(
-      (liveInvestment.value?.stationCosts || []).map(c => [String(c.id), c]),
-    )
-    for (const cand of liveAddedStations.value) {
-      const cost = costById.get(String(cand.id))
-      const cfg = cand.stationConfig || {}
-      const invWan = cost?.investmentWan ?? cand.investmentWan ?? null
-      const guns = cfg.gunCount ?? cand.gunCount ?? 10
-      const powerKw = cfg.gunPowerKw ?? 120
-      const loc = cand.address || (cand.gridId ? formatGridLocationText(cand.gridId) : '魏都区拟建点')
-      rows.push({
-        id: String(cand.id),
-        code: cand.code || cand.shortCode || '新',
-        isExisting: false,
-        name: cand.name || cand.shortName || '新增候选站',
-        address: loc,
-        grid: cand.gridId || '—',
-        investOrLoad: invWan != null ? `¥${Number(invWan).toFixed(1)}万` : `${guns}枪`,
-        effect: `${guns}枪×${powerKw}kW`,
-        effectTone: 'is-normal',
-        status: '拟建方案',
-        statusTone: 'is-blue',
-        spec: `${cand.gridId || '魏都区'} · ${guns}枪×${powerKw}kW${invWan != null ? ` · ¥${Number(invWan).toFixed(1)}万` : ''}`,
-        redline: '已纳入当前方案',
-        redlineTone: 'is-blue',
-        summary: `位于 ${loc}，已纳入当前「${livePlanTitle.value}」（${liveScenarioLabel.value}），配置 ${guns} 枪 × ${powerKw} kW 补强区域供给能力。`,
-        paramsText: `地点：${loc} · 网格 ${cand.gridId || '—'} · 装机 ${guns} 枪 × ${powerKw} kW${invWan != null ? ` · 静态投资 ¥${Number(invWan).toFixed(1)}万` : ''}`,
-      })
-    }
-
-    for (const st of liveRelievedStations.value.slice(0, 8)) {
-      const beforeL = Number.isFinite(st.beforeLoadPct) ? `${st.beforeLoadPct.toFixed(0)}%` : '—'
-      const afterL = Number.isFinite(st.afterLoadPct) ? `${st.afterLoadPct.toFixed(0)}%` : '—'
-      const dropQ = Number.isFinite(st.beforeQueueMin) && Number.isFinite(st.afterQueueMin)
-        ? Math.max(0, st.beforeQueueMin - st.afterQueueMin)
-        : 0
-      rows.push({
-        id: `rel-${st.id}`,
-        code: '既',
-        isExisting: true,
-        name: st.name || '既有充电站',
-        address: st.address || '魏都区既有站',
-        grid: st.gridId || '—',
-        investOrLoad: `${beforeL} → ${afterL}`,
-        effect: dropQ > 0 ? `排队 -${dropQ.toFixed(1)} 分` : `分流 ${Math.round(st.shiftedOwners || 0)} 车`,
-        effectTone: 'is-normal',
-        status: '受分流',
-        statusTone: 'is-ok',
-        spec: `${st.address || '魏都区'} · 既有站分流`,
-        redline: '负荷回落',
-        redlineTone: 'is-ok',
-        summary: `新建站点分流后，${st.name} 高峰负荷由 ${beforeL} 降至 ${afterL}${dropQ > 0 ? `，预估排队缩短 ${dropQ.toFixed(1)} 分钟` : ''}（既有站物理枪数保持不变）。`,
-        paramsText: `既有站物理枪数不变 · 负荷 ${beforeL} → ${afterL} · 估算分流 ${Math.round(st.shiftedOwners || 0)} 人`,
-      })
-    }
-    return rows
-  }
-
-  // 未新增站点时：展示全区真实主力既有站基线（绝不虚构新增站）
-  const topExisting = [...liveExistingStations.value]
-    .sort((a, b) => (Number(b.totalGuns || b.gunCount || 0) - Number(a.totalGuns || a.gunCount || 0)))
-    .slice(0, 8)
-  return topExisting.map((st) => {
-    const guns = st.totalGuns ?? st.gunCount ?? null
-    const kw = st.installedPowerKw != null ? `${Math.round(st.installedPowerKw)} kW` : '功率待补'
-    const addr = st.address || '魏都区既有充电站'
-    return {
-      id: `ex-${st.id}`,
-      code: '既',
-      isExisting: true,
-      name: st.name || '既有充电站',
-      address: addr,
-      grid: st.gridId || '—',
-      investOrLoad: guns != null ? `${guns} 枪` : '枪数待补',
-      effect: kw,
-      effectTone: 'is-normal',
-      status: st.statusLabel || '在运',
-      statusTone: 'is-ok',
-      spec: `${addr} · ${guns != null ? `${guns}枪` : '枪数待补'} · ${kw}`,
-      redline: '现状基线站',
-      redlineTone: 'is-ok',
-      summary: `当前尚未在地图新增站点，展示魏都区真实在运既有站：${st.name}（${addr}），装机 ${kw}。在「新增选址」地图落点或生成方案后，此处将实时同步拟建站与分流影响。`,
-      paramsText: `地址：${addr} · 枪数 ${guns ?? '未知'} · 装机功率 ${kw}`,
-    }
-  })
-})
+const compareGridStyle = computed(() => ({
+  gridTemplateColumns: `168px repeat(${Math.max(1, compareColumns.value.length)}, minmax(0, 1fr))`,
+}))
 
 const plannerName = computed(() => props.authUser?.username || '林致远')
-
-const filteredRows = computed(() => {
-  const q = searchQuery.value.trim().toLowerCase()
-  return overviewSiteRows.value.filter((row) => {
-    if (tableFilter.value === 'proposed' && row.isExisting) return false
-    if (!q) return true
-    return (
-      row.name.toLowerCase().includes(q)
-      || row.grid.toLowerCase().includes(q)
-      || row.address.toLowerCase().includes(q)
-      || row.code.toLowerCase().includes(q)
-    )
-  })
-})
-
-const selectedRow = computed(() => (
-  filteredRows.value.find(r => r.id === selectedRowId.value) || filteredRows.value[0] || null
-))
-
-function selectRow(row) {
-  selectedRowId.value = row.id
-  if (overviewGridBars.value.some(b => b.key === row.grid)) {
-    selectedGridKey.value = row.grid
-  }
-}
-
-function selectBar(bar) {
-  selectedGridKey.value = bar.key
-  if (bar.rowId) {
-    selectedRowId.value = bar.rowId
-  }
-}
 
 function handleKeydown(event) {
   if (!props.open) return
@@ -962,7 +826,7 @@ function handleKeydown(event) {
     return
   }
   if ((event.metaKey || event.ctrlKey) && String(event.key || '').toLowerCase() === 'k') {
-    if (activeNav.value !== 'compare') {
+    if (activeNav.value !== 'analysis') {
       event.preventDefault()
       event.stopPropagation()
       searchInputRef.value?.focus?.()
@@ -975,8 +839,9 @@ watch(
   (isOpen) => {
     if (isOpen) {
       window.addEventListener('keydown', handleKeydown, true)
-      plansNotice.value = ''
       plansError.value = ''
+      compareSeeded = false
+      plansRegionFilter.value = props.activeRegionId
       lockedCompareStep.value = null
       hoveredCompareStep.value = null
       const targetNav = props.initialNav && NAV_TITLE_MAP[props.initialNav] ? props.initialNav : activeNav.value
@@ -1003,14 +868,21 @@ watch(
 watch(activeNav, (nav) => {
   searchQuery.value = ''
   if (nav === 'plans' && props.open) {
-    plansNotice.value = ''
-    loadPlansList({ resetOffset: true })
+    loadPlansList()
   }
 })
 
 watch(plansScenarioFilter, () => {
+  compareSeeded = false
   if (activeNav.value === 'plans' && props.open) {
-    loadPlansList({ resetOffset: true })
+    loadPlansList()
+  }
+})
+
+watch(plansRegionFilter, () => {
+  compareSeeded = false
+  if (activeNav.value === 'plans' && props.open) {
+    loadPlansList()
   }
 })
 
@@ -1020,7 +892,7 @@ watch(searchQuery, () => {
     if (plansSearchTimer) window.clearTimeout(plansSearchTimer)
     plansSearchTimer = window.setTimeout(() => {
       plansSearchTimer = null
-      loadPlansList({ resetOffset: true })
+      loadPlansList()
     }, 240)
   }
 })
@@ -1125,10 +997,10 @@ onBeforeUnmount(() => {
             <div class="cm-crumb">
               <span>{{ plannerName }} · 魏都规划组</span>
               <i>/</i>
-              <strong>{{ NAV_TITLE_MAP[activeNav] || '选址总览' }}</strong>
+              <strong>{{ NAV_TITLE_MAP[activeNav] || '选址分析' }}</strong>
             </div>
             <div class="cm-utils">
-              <label v-if="activeNav !== 'compare'" class="cm-search">
+              <label v-if="activeNav !== 'analysis'" class="cm-search">
                 <input
                   ref="searchInputRef"
                   v-model="searchQuery"
@@ -1152,11 +1024,11 @@ onBeforeUnmount(() => {
           </header>
 
           <div class="cm-scroll-body">
-            <!-- 「选址对比」真实数据不对称 Bento 多维图表视图 -->
-            <template v-if="activeNav === 'compare'">
+            <!-- 「选址分析」真实数据不对称 Bento 多维图表视图 -->
+            <template v-if="activeNav === 'analysis'">
               <div class="cm-page-head">
                 <div class="cm-title-wrap">
-                  <h2>选址对比</h2>
+                  <h2>选址分析</h2>
                   <span>{{ liveScenarioLabel }} · {{ livePlanTitle }} · 实时同步主地图数据</span>
                 </div>
                 <div class="cm-filters">
@@ -1560,14 +1432,24 @@ onBeforeUnmount(() => {
               </div>
             </template>
 
-            <!-- 「方案库」PostgreSQL 实时归档管理视图 -->
+            <!-- 「方案对比」已归档方案并排比较视图（只读；新增、导入、备注、导出与删除都在方案库弹窗） -->
             <template v-else-if="activeNav === 'plans'">
               <div class="cm-page-head">
                 <div class="cm-title-wrap">
-                  <h2>方案库</h2>
-                  <span>PostgreSQL 持久化档案 · 共 {{ plansTotal }} 套已保存选址方案</span>
+                  <h2>方案对比</h2>
+                  <span>勾选 2–3 套已归档方案，与当前草稿并排比较 · 共 {{ plansTotal }} 套已保存方案</span>
                 </div>
                 <div class="cm-filters">
+                  <select
+                    v-model="plansRegionFilter"
+                    class="cp-select"
+                    aria-label="按地区筛选方案"
+                  >
+                    <option value="">全部地区</option>
+                    <option v-for="reg in props.regions" :key="reg.id" :value="reg.id">
+                      {{ reg.name || reg.id }}
+                    </option>
+                  </select>
                   <select
                     v-model="plansScenarioFilter"
                     class="cp-select"
@@ -1586,179 +1468,128 @@ onBeforeUnmount(() => {
                   >
                     {{ plansLoading ? '加载中…' : '刷新' }}
                   </button>
+                  <button type="button" class="cm-sign-btn" @click="emit('open-plans-library')">
+                    去方案库管理
+                  </button>
                 </div>
-              </div>
-
-              <!-- 顶部 3 列摘要卡 -->
-              <div class="cp-summary-row">
-                <article class="cmp-kpi-card is-featured">
-                  <div class="cmp-kpi-top">
-                    <span class="cmp-kpi-label">已归档方案</span>
-                    <span class="cmp-kpi-delta is-blue tnum">PostgreSQL</span>
-                  </div>
-                  <strong class="cmp-kpi-val tnum">{{ plansTotal }} 套</strong>
-                  <span class="cmp-kpi-sub">支持跨时段检索、备注编辑与 JSON / CSV 导出</span>
-                </article>
-                <article class="cmp-kpi-card">
-                  <div class="cmp-kpi-top">
-                    <span class="cmp-kpi-label">当前页最高覆盖</span>
-                    <span class="cmp-kpi-delta is-ok tnum">10 分钟</span>
-                  </div>
-                  <strong class="cmp-kpi-val tnum">{{ plansBestCoverageText }}</strong>
-                  <span class="cmp-kpi-sub">按当前筛选结果实时统计</span>
-                </article>
-                <article class="cmp-kpi-card">
-                  <div class="cmp-kpi-top">
-                    <span class="cmp-kpi-label">最近归档时间</span>
-                  </div>
-                  <strong class="cmp-kpi-val cp-time-val tnum">{{ plansLatestTimeText }}</strong>
-                  <span class="cmp-kpi-sub">点击下方任意方案查看明细与编辑备注</span>
-                </article>
               </div>
 
               <div v-if="plansError" class="cp-banner is-error" role="alert">
                 <span>{{ plansError }}</span>
                 <button type="button" class="cp-inline-btn" @click="loadPlansList()">重试</button>
               </div>
-              <div v-else-if="plansNotice" class="cp-banner is-ok" role="status">
-                <span>{{ plansNotice }}</span>
-              </div>
 
-              <!-- 不对称双栏：左侧方案清单（1.52fr） + 右侧选中方案详情与备注编辑（1fr） -->
-              <div class="cp-main-grid">
-                <section class="cp-list-card">
-                  <div class="cm-tp-head">
-                    <div class="cm-tp-title">
-                      <strong>方案档案清单</strong>
-                      <span>第 {{ plansCurrentPage }} / {{ plansTotalPages }} 页 · 本页 {{ plansItems.length }} 套</span>
-                    </div>
+              <section class="cp-list-card">
+                <div class="cm-tp-head">
+                  <div class="cm-tp-title">
+                    <strong>方案档案清单</strong>
+                    <span>
+                      已选 {{ comparePlanIds.length }} / {{ MAX_COMPARE_PLANS }} 套
+                      <template v-if="comparePlanIds.length >= MAX_COMPARE_PLANS">· 已达上限，先取消一套再换</template>
+                      <template v-else>· 点击行勾选或取消</template>
+                      <template v-if="plansTotal > plansItems.length">· 仅展示最新 {{ plansItems.length }} 套</template>
+                    </span>
                   </div>
+                </div>
 
-                  <div v-if="plansLoading && plansItems.length === 0" class="cp-empty">
-                    正在从数据库加载方案列表…
+                <div v-if="plansLoading && plansItems.length === 0" class="cp-empty">
+                  正在从数据库加载方案列表…
+                </div>
+                <div v-else-if="plansItems.length === 0" class="cp-empty">
+                  暂无匹配的选址方案；可在「新增选址」地图工具栏保存当前方案，或在方案库导入 JSON。
+                </div>
+                <div v-else class="cp-table">
+                  <div class="cp-tr is-head is-compare">
+                    <span>对比</span>
+                    <span>方案名称</span>
+                    <span>情景</span>
+                    <span>站点</span>
+                    <span>覆盖率</span>
+                    <span>归档时间</span>
                   </div>
-                  <div v-else-if="plansItems.length === 0" class="cp-empty">
-                    暂无匹配的选址方案；可在「新增选址」地图工具栏保存当前方案到此档案库。
+                  <div
+                    v-for="plan in plansItems"
+                    :key="plan.id"
+                    class="cp-tr is-body is-compare"
+                    :class="{ 'is-selected': comparePlanIds.includes(plan.id) }"
+                    role="checkbox"
+                    :aria-checked="comparePlanIds.includes(plan.id)"
+                    tabindex="0"
+                    @click="toggleComparePlan(plan)"
+                    @keydown.enter="toggleComparePlan(plan)"
+                    @keydown.space.prevent="toggleComparePlan(plan)"
+                  >
+                    <span><i class="pc-check" :class="{ 'is-on': comparePlanIds.includes(plan.id) }"></i></span>
+                    <span class="cp-name-cell">
+                      <em class="cp-id-pill tnum">#{{ plan.id }}</em>
+                      <em class="cp-region-pill">{{ formatPlanRegion(plan.region) }}</em>
+                      <strong :title="plan.name">{{ plan.name }}</strong>
+                    </span>
+                    <span class="cp-scen-cell">{{ formatPlanScenario(plan.scenario) }}</span>
+                    <span class="tnum">{{ (plan.selected_candidate_ids || []).length }} / {{ plan.max_stations ?? 5 }} 站</span>
+                    <strong class="cp-cov-cell tnum">{{ formatPlanCoverage(plan.coverage_rate) }}</strong>
+                    <span class="tnum cp-time-cell">{{ formatPlanTime(plan.created_at) }}</span>
                   </div>
-                  <div v-else class="cp-table">
-                    <div class="cp-tr is-head">
-                      <span>方案名称</span>
-                      <span>情景</span>
-                      <span>站点</span>
-                      <span>覆盖率</span>
-                      <span>操作</span>
-                    </div>
-                    <div
-                      v-for="plan in plansItems"
-                      :key="plan.id"
-                      class="cp-tr is-body"
-                      :class="{ 'is-selected': selectedPlan?.id === plan.id }"
-                      role="button"
-                      tabindex="0"
-                      @click="syncSelectedPlan(plan)"
-                      @keydown.enter="syncSelectedPlan(plan)"
-                    >
-                      <span class="cp-name-cell">
-                        <em class="cp-id-pill tnum">#{{ plan.id }}</em>
-                        <strong :title="plan.name">{{ plan.name }}</strong>
-                      </span>
-                      <span class="cp-scen-cell">{{ formatPlanScenario(plan.scenario) }}</span>
-                      <span class="tnum">{{ (plan.selected_candidate_ids || []).length }} / {{ plan.max_stations ?? 5 }} 站</span>
-                      <strong class="cp-cov-cell tnum">{{ formatPlanCoverage(plan.coverage_rate) }}</strong>
-                      <span class="cp-row-acts" @click.stop>
-                        <button type="button" class="cp-mini-btn" title="导出 JSON" @click="handleExportPlan(plan, 'json')">JSON</button>
-                        <button type="button" class="cp-mini-btn" title="导出 CSV" @click="handleExportPlan(plan, 'csv')">CSV</button>
-                        <button
-                          type="button"
-                          class="cp-mini-btn is-danger"
-                          :disabled="busyPlanId === plan.id"
-                          @click="handleDeletePlan(plan)"
-                        >
-                          {{ busyPlanId === plan.id ? '…' : '删除' }}
-                        </button>
-                      </span>
-                    </div>
+                </div>
+              </section>
+
+              <section class="pc-compare-card">
+                <div class="cm-tp-head">
+                  <div class="cm-tp-title">
+                    <strong>并排对比</strong>
+                    <span>蓝字为该项最优；— 表示旧方案未记录</span>
                   </div>
+                </div>
+                <div v-if="compareReportNotice" class="cp-banner is-ok">
+                  <span>{{ compareReportNotice }}</span>
+                </div>
 
-                  <div v-if="plansTotal > PLAN_PAGE_SIZE" class="cp-pager">
-                    <button
-                      type="button"
-                      class="cp-mini-btn"
-                      :disabled="plansOffset === 0 || plansLoading"
-                      @click="goPlansPage(-1)"
-                    >
-                      上一页
-                    </button>
-                    <span class="tnum">{{ plansCurrentPage }} / {{ plansTotalPages }}</span>
-                    <button
-                      type="button"
-                      class="cp-mini-btn"
-                      :disabled="plansOffset + PLAN_PAGE_SIZE >= plansTotal || plansLoading"
-                      @click="goPlansPage(1)"
-                    >
-                      下一页
-                    </button>
-                  </div>
-                </section>
-
-                <aside class="cp-detail-card">
-                  <template v-if="selectedPlan">
-                    <div class="cm-fc-head">
-                      <strong>✦ 方案详情 #{{ selectedPlan.id }}</strong>
-                      <span class="tnum">{{ formatPlanTime(selectedPlan.created_at) }}</span>
-                    </div>
-
-                    <div class="cp-detail-title">
-                      <h4>{{ selectedPlan.name }}</h4>
-                      <span class="cm-fc-pill is-blue">{{ formatPlanScenario(selectedPlan.scenario) }}</span>
-                    </div>
-
-                    <dl class="cp-detail-dl">
-                      <div>
-                        <dt>10 分钟覆盖率</dt>
-                        <dd class="tnum">{{ formatPlanCoverage(selectedPlan.coverage_rate) }}</dd>
-                      </div>
-                      <div>
-                        <dt>车程 / 预算上限</dt>
-                        <dd class="tnum">{{ selectedPlan.threshold_minutes ?? 10 }} 分 · 最多 {{ selectedPlan.max_stations ?? 5 }} 站</dd>
-                      </div>
-                      <div>
-                        <dt>包含站位</dt>
-                        <dd class="tnum">
-                          {{ (selectedPlan.selected_candidate_ids || []).length > 0 ? selectedPlan.selected_candidate_ids.join(' / ') : '未记录站号' }}
-                        </dd>
-                      </div>
-                    </dl>
-
-                    <label class="cp-note-box">
-                      <span>方案备注（实时同步 PostgreSQL）</span>
-                      <textarea
-                        v-model="editingPlanNote"
-                        rows="3"
-                        placeholder="补充配电复核意见、建设优先级或评审结论…"
-                      ></textarea>
-                    </label>
-
-                    <div class="cp-detail-foot">
-                      <div class="cp-export-group">
-                        <button type="button" class="cp-mini-btn" @click="handleExportPlan(selectedPlan, 'json')">导出 JSON</button>
-                        <button type="button" class="cp-mini-btn" @click="handleExportPlan(selectedPlan, 'csv')">导出 CSV</button>
-                      </div>
+                <div v-if="compareColumns.length === 0" class="cp-empty">
+                  勾选上方至少 1 套方案开始对比。
+                </div>
+                <div v-else class="pc-grid" :style="compareGridStyle">
+                  <div class="pc-cell is-head">指标</div>
+                  <div
+                    v-for="col in compareColumns"
+                    :key="col.key"
+                    class="pc-cell is-head"
+                    :class="{ 'is-draft': col.isDraft }"
+                  >
+                    <strong :title="col.title">{{ col.title }}</strong>
+                    <span>{{ col.sub }}</span>
+                    <div v-if="col.reportSource" class="pc-head-actions">
                       <button
                         type="button"
-                        class="cm-sign-btn"
-                        :disabled="savingPlanNote"
-                        @click="handleSavePlanNote"
+                        class="pc-head-btn"
+                        title="导出 Markdown 选址评估报告"
+                        @click="handleExportCompareColumnReport(col, 'md')"
                       >
-                        {{ savingPlanNote ? '保存中…' : '保存备注' }}
+                        MD报告
+                      </button>
+                      <button
+                        type="button"
+                        class="pc-head-btn"
+                        title="打开可打印 A4 PDF 评估报告"
+                        @click="handleExportCompareColumnReport(col, 'pdf')"
+                      >
+                        PDF
                       </button>
                     </div>
-                  </template>
-                  <div v-else class="cp-empty">
-                    选择左侧任一方案查看详情与编辑备注。
                   </div>
-                </aside>
-              </div>
+
+                  <template v-for="row in COMPARE_ROWS" :key="row.key">
+                    <div class="pc-cell is-label">{{ row.label }}</div>
+                    <div
+                      v-for="col in compareColumns"
+                      :key="`${row.key}-${col.key}`"
+                      class="pc-cell"
+                      :class="{ 'is-best': col.values[row.key]?.isBest }"
+                    >
+                      {{ col.values[row.key]?.text ?? '—' }}
+                    </div>
+                  </template>
+                </div>
+              </section>
             </template>
 
             <!-- 「报错单」移动端错误提醒接收与工单处理视图（含 CL-PROTO/1.0 配对与 SSE 实时推送） -->
@@ -1777,254 +1608,6 @@ onBeforeUnmount(() => {
               />
             </template>
 
-            <!-- 默认：个人选址总览视图（实时同步主工作区，未新增不虚构增量） -->
-            <template v-else>
-            <!-- 标题与情景 -->
-            <div class="cm-page-head">
-              <div class="cm-title-wrap">
-                <h2>选址总览</h2>
-                <span>
-                  {{ overviewUsingSavedPlan
-                    ? `最新保存方案：${latestSavedPlan.name} · 保存于 ${formatPlanTime(latestSavedPlan.created_at)}`
-                    : `${livePlanTitle} · 与当前地图情景实时联动` }}
-                </span>
-              </div>
-              <div class="cm-filters">
-                <div v-if="latestSavedPlan && hasAddedStations" class="cm-seg is-sm" role="tablist" aria-label="总览数据来源">
-                  <button type="button" :class="{ 'is-active': overviewSourceMode === 'saved' }" @click="overviewSourceMode = 'saved'">最新保存方案</button>
-                  <button type="button" :class="{ 'is-active': overviewSourceMode === 'live' }" @click="overviewSourceMode = 'live'">当前新增草稿</button>
-                </div>
-                <span class="cm-pill-tag">{{ overviewUsingSavedPlan ? formatPlanScenario(latestSavedPlan.scenario) : liveScenarioLabel }}</span>
-              </div>
-            </div>
-
-            <!-- Hero KPI + 3 列摘要条 -->
-            <div class="cm-hero-row">
-              <div class="cm-hero-kpi">
-                <span class="cm-hk-label">
-                  {{ overviewUsingSavedPlan
-                    ? '最新保存方案 · 10 分钟需求覆盖率'
-                    : (hasAddedStations ? '建后 10 分钟需求覆盖率（当前草稿）' : '现状 10 分钟需求覆盖率（基线）') }}
-                </span>
-                <div class="cm-hk-val-line">
-                  <strong class="tnum">
-                    {{ formatSafePct(overviewDisplayCoveragePct) }}
-                  </strong>
-                  <span v-if="overviewUsingSavedPlan">
-                    方案 #{{ latestSavedPlan.id }} · 共 {{ (latestSavedPlan.selected_candidate_ids || []).length || overviewSavedSiteRows.length }} 站 · 已归档
-                  </span>
-                  <span v-else-if="liveSpatialImpact">
-                    {{ hasAddedStations
-                      ? `基线 ${formatSafePct(liveSpatialImpact.beforeCoveragePct)} · 净增 ${formatSafeSignedPct(liveSpatialImpact.gainPctPoints ?? 0)}`
-                      : `当前未新增站点 · 全区 ${liveHexFeatures.length || 182} 格实测基线` }}
-                  </span>
-                </div>
-                <div class="cm-hk-legend">
-                  <span v-if="hasAddedStations || overviewUsingSavedPlan"><i style="background: #2563eb"></i>新增可达性提升</span>
-                  <span><i style="background: #93c5fd"></i>当前选中片区</span>
-                  <span><i style="background: #cbd5e1"></i>重点片区现状可达性</span>
-                </div>
-              </div>
-
-              <div class="cm-summary-strip">
-                <div class="cm-ss-cell">
-                  <span>{{ overviewUsingSavedPlan ? '已归档方案数' : (hasAddedStations ? '盲区清零' : '现状盲区') }}</span>
-                  <strong class="tnum">
-                    {{ overviewUsingSavedPlan
-                      ? `${plansTotal} 套`
-                      : (liveSpatialImpact
-                        ? (hasAddedStations
-                          ? `${liveSpatialImpact.newlyCoveredGridCount} / ${liveSpatialImpact.baselineBlindCount} 格`
-                          : `${liveSpatialImpact.baselineBlindCount} 格`)
-                        : '—') }}
-                  </strong>
-                  <em class="is-blue">
-                    {{ overviewUsingSavedPlan
-                      ? `最新 #${latestSavedPlan.id} · ${formatPlanScenario(latestSavedPlan.scenario)}`
-                      : (hasAddedStations ? `剩余盲区 ${liveSpatialImpact?.afterBlindCount ?? 0} 格` : '超 10 分钟车程区域') }}
-                  </em>
-                </div>
-                <div class="cm-ss-cell">
-                  <span>{{ overviewUsingSavedPlan ? '保存方案站数' : '新增与分流' }}</span>
-                  <strong class="tnum">
-                    {{ overviewUsingSavedPlan
-                      ? `${(latestSavedPlan.selected_candidate_ids || []).length || overviewSavedSiteRows.length} / ${latestSavedPlan.max_stations ?? 5} 站`
-                      : `${liveAddedStations.length} / ${liveRelievedStations.length} 站` }}
-                  </strong>
-                  <em :class="(overviewUsingSavedPlan || hasAddedStations) ? 'is-ok' : 'is-blue'">
-                    {{ overviewUsingSavedPlan
-                      ? `车程阈值 ${latestSavedPlan.threshold_minutes ?? 10} 分钟`
-                      : (hasAddedStations ? `分流 ${liveRelievedStations.length} 座既有站` : '尚未新增候选站') }}
-                  </em>
-                </div>
-                <div class="cm-ss-cell">
-                  <span>{{ overviewUsingSavedPlan ? '方案目标覆盖' : '静态投资估算' }}</span>
-                  <strong class="tnum">
-                    {{ overviewUsingSavedPlan
-                      ? formatPlanCoverage(latestSavedPlan.coverage_rate)
-                      : (hasAddedStations && liveInvestment?.totalInvestmentWan != null
-                        ? `¥${Number(liveInvestment.totalInvestmentWan).toFixed(1)}万`
-                        : '—') }}
-                  </strong>
-                  <em class="is-ok">
-                    {{ overviewUsingSavedPlan
-                      ? '已同步至方案档案库'
-                      : (hasAddedStations && liveInvestment?.paybackYears != null
-                        ? `静态回本约 ${Number(liveInvestment.paybackYears).toFixed(1)} 年`
-                        : (hasAddedStations ? '按当前站型实时测算' : '未新增暂不计投资')) }}
-                  </em>
-                </div>
-              </div>
-            </div>
-
-            <!-- 真实前 10 重点网格可达性柱状图（悬停显示简洁地名与耗时，不暴露程序对象） -->
-            <div v-if="overviewGridBars.length > 0" class="cm-chart-box">
-              <div class="cm-y-axis tnum">
-                <span>100</span>
-                <span>60</span>
-                <span>30</span>
-                <span>0</span>
-              </div>
-              <div class="cm-bars">
-                <button
-                  v-for="bar in overviewGridBars"
-                  :key="bar.key"
-                  type="button"
-                  class="cm-bar-col"
-                  :class="{ 'is-selected': selectedGridKey === bar.key || hoveredGridBarKey === bar.key }"
-                  @mouseenter="hoveredGridBarKey = bar.key"
-                  @mouseleave="hoveredGridBarKey = ''"
-                  @click="selectBar(bar)"
-                >
-                  <span
-                    v-if="hoveredGridBarKey === bar.key || selectedGridKey === bar.key"
-                    class="cm-bar-float-pill tnum"
-                  >
-                    {{ bar.locationText }} · {{ bar.beforeMin != null ? `${bar.beforeMin}分` : '盲区' }}{{ hasAddedStations && bar.dropMin > 0 ? `→${bar.afterMin}分` : '' }}
-                  </span>
-                  <div class="cm-bar-track">
-                    <div
-                      class="cm-bar-stack"
-                      :style="{ height: `${Math.min(100, bar.base + bar.gain)}%` }"
-                    >
-                      <span
-                        v-if="bar.gain > 0"
-                        class="cm-bar-gain"
-                        :style="{ height: `${(bar.gain / (bar.base + bar.gain)) * 100}%` }"
-                      ></span>
-                      <span class="cm-bar-base"></span>
-                    </div>
-                  </div>
-                  <span class="cm-bar-label tnum">{{ bar.label }}</span>
-                </button>
-              </div>
-            </div>
-
-            <!-- 下半双栏：左侧保存方案/站点明细表 + 右侧保存方案成效卡 -->
-            <div class="cm-bottom-grid">
-              <section class="cm-table-panel">
-                <div class="cm-tp-head">
-                  <div class="cm-tp-title">
-                    <strong>{{ overviewUsingSavedPlan ? '最新保存方案站点明细' : (hasAddedStations ? '当前选址与受分流站点明细' : '魏都区主力既有站基线') }}</strong>
-                    <span>
-                      {{ overviewUsingSavedPlan
-                        ? `方案 #${latestSavedPlan.id} · 共 ${filteredRows.length} 座规划站`
-                        : (hasAddedStations
-                          ? `共 ${filteredRows.length} 项 · ${liveAddedStations.length} 座拟建`
-                          : `暂无已保存方案 · 共 ${liveExistingStations.length} 座既有站`) }}
-                    </span>
-                  </div>
-                  <div v-if="!overviewUsingSavedPlan && hasAddedStations" class="cm-seg is-sm" role="tablist">
-                    <button type="button" :class="{ 'is-active': tableFilter === 'all' }" @click="tableFilter = 'all'">全部关联</button>
-                    <button type="button" :class="{ 'is-active': tableFilter === 'proposed' }" @click="tableFilter = 'proposed'">仅拟建站</button>
-                  </div>
-                </div>
-
-                <div class="cm-table-wrap">
-                  <div class="cm-tr is-head">
-                    <span>站点名称</span>
-                    <span>网格</span>
-                    <span>{{ hasAddedStations ? '投资 / 峰荷' : '规模' }}</span>
-                    <span>{{ hasAddedStations ? '配置 / 成效' : '装机功率' }}</span>
-                    <span>状态</span>
-                  </div>
-                  <button
-                    v-for="row in filteredRows"
-                    :key="row.id"
-                    type="button"
-                    class="cm-tr is-body"
-                    :class="{ 'is-selected': selectedRow?.id === row.id }"
-                    :title="row.address"
-                    @click="selectRow(row)"
-                  >
-                    <span class="cm-cell-site">
-                      <i class="cm-code-badge" :class="{ 'is-existing': row.isExisting }">{{ row.code }}</i>
-                      <strong>{{ row.name }}</strong>
-                    </span>
-                    <span class="tnum">{{ row.grid }}</span>
-                    <span class="tnum">{{ row.investOrLoad }}</span>
-                    <span :class="row.effectTone">{{ row.effect }}</span>
-                    <span class="cm-status-pill" :class="row.statusTone">• {{ row.status }}</span>
-                  </button>
-                </div>
-              </section>
-
-              <aside class="cm-final-card">
-                <template v-if="selectedRow">
-                  <div class="cm-fc-head">
-                    <strong>{{ overviewUsingSavedPlan ? `最新保存方案成效 · #${latestSavedPlan.id}` : (hasAddedStations ? '当前新增草稿站卡' : '既有站基线卡') }}</strong>
-                    <span class="tnum">{{ overviewUsingSavedPlan ? formatPlanScenario(latestSavedPlan.scenario) : liveScenarioLabel }}</span>
-                  </div>
-
-                  <div class="cm-fc-site">
-                    <span class="cm-fc-badge">{{ selectedRow.code }}</span>
-                    <div class="cm-fc-title">
-                      <strong>{{ selectedRow.name }}</strong>
-                      <span>{{ selectedRow.spec }}</span>
-                    </div>
-                    <span class="cm-fc-pill" :class="selectedRow.redlineTone">• {{ selectedRow.redline }}</span>
-                  </div>
-
-                  <div class="cm-fc-box">
-                    {{ detailTab === 'summary' ? selectedRow.summary : selectedRow.paramsText }}
-                  </div>
-
-                  <div class="cm-fc-meta">
-                    <div><span>负责规划师</span><strong>{{ plannerName }} · CL-0418</strong></div>
-                    <div>
-                      <span>{{ overviewUsingSavedPlan ? '归档方案名称' : '当前同步方案' }}</span>
-                      <strong>{{ overviewUsingSavedPlan ? latestSavedPlan.name : livePlanTitle }}</strong>
-                    </div>
-                  </div>
-
-                  <div class="cm-fc-foot">
-                    <div class="cm-seg is-sm">
-                      <button type="button" :class="{ 'is-active': detailTab === 'summary' }" @click="detailTab = 'summary'">摘要</button>
-                      <button type="button" :class="{ 'is-active': detailTab === 'params' }" @click="detailTab = 'params'">参数</button>
-                    </div>
-                    <button
-                      v-if="overviewUsingSavedPlan"
-                      type="button"
-                      class="cm-sign-btn"
-                      @click="activeNav = 'plans'"
-                    >
-                      去方案库管理
-                    </button>
-                    <button
-                      v-else-if="hasAddedStations"
-                      type="button"
-                      class="cm-sign-btn"
-                      :class="{ 'is-done': signedOff }"
-                      @click="signedOff = !signedOff"
-                    >
-                      {{ signedOff ? '✓ 已标记复核' : '✓ 标记方案复核' }}
-                    </button>
-                  </div>
-                </template>
-                <div v-else class="cp-empty">暂无可展示的方案明细。</div>
-              </aside>
-            </div>
-            </template>
           </div>
         </main>
       </div>
@@ -2413,181 +1996,6 @@ onBeforeUnmount(() => {
   font-size: 11px;
   color: var(--cw-ink-2);
 }
-
-.cm-hero-row {
-  display: flex;
-  align-items: stretch;
-  justify-content: space-between;
-  gap: 14px;
-  padding: 14px 16px;
-  border-radius: 20px;
-  background: var(--cw-glass-bg);
-  backdrop-filter: blur(18px) saturate(160%);
-  border: 1.5px solid var(--cw-glass-border);
-  box-shadow: var(--cw-glass-shadow);
-}
-
-.cm-hero-kpi {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.cm-hk-label { font-size: 11px; color: var(--cw-ink-3); }
-.cm-hk-val-line { display: flex; align-items: baseline; gap: 10px; }
-.cm-hk-val-line strong { font-size: 32px; font-weight: 800; letter-spacing: -0.02em; }
-.cm-hk-val-line span { font-size: 11.5px; color: var(--cw-ink-3); }
-.cm-hk-legend { display: flex; gap: 12px; font-size: 10.5px; color: var(--cw-ink-3); margin-top: 2px; }
-.cm-hk-legend span { display: inline-flex; align-items: center; gap: 4px; }
-.cm-hk-legend i { width: 6px; height: 6px; border-radius: 50%; }
-
-.cm-summary-strip {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(112px, 1fr));
-  gap: 10px;
-  padding: 10px 14px;
-  border-radius: 18px;
-  background: rgba(241, 246, 255, 0.82);
-  border: 1.5px solid rgba(37, 99, 235, 0.18);
-}
-
-.cm-ss-cell { display: flex; flex-direction: column; gap: 2px; }
-.cm-ss-cell span { font-size: 10.5px; color: var(--cw-ink-3); }
-.cm-ss-cell strong { font-size: 16px; font-weight: 700; }
-.cm-ss-cell em { font-style: normal; font-size: 10px; font-weight: 600; }
-.cm-ss-cell em.is-blue { color: var(--cw-blue-deep); }
-.cm-ss-cell em.is-danger { color: var(--cw-danger); }
-.cm-ss-cell em.is-ok { color: var(--cw-ok); }
-
-/* 柱状图（大圆角玻璃拟态模块） */
-.cm-chart-box {
-  display: grid;
-  grid-template-columns: 34px minmax(0, 1fr);
-  gap: 8px;
-  height: 176px;
-  padding: 28px 16px 12px 12px;
-  border-radius: 20px;
-  background: var(--cw-glass-bg);
-  backdrop-filter: blur(18px) saturate(160%);
-  border: 1.5px solid var(--cw-glass-border);
-  box-shadow: var(--cw-glass-shadow);
-}
-
-.cm-y-axis {
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  padding-bottom: 22px;
-  font-size: 10px;
-  color: var(--cw-ink-3);
-  text-align: right;
-}
-
-.cm-bars {
-  display: grid;
-  grid-template-columns: repeat(10, minmax(0, 1fr));
-  gap: 10px;
-  align-items: end;
-}
-
-.cm-bar-col {
-  position: relative;
-  height: 100%;
-  border: none;
-  background: transparent;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 6px;
-  cursor: pointer;
-}
-
-.cm-bar-float-pill {
-  position: absolute;
-  top: -24px;
-  left: 50%;
-  transform: translateX(-50%);
-  max-width: 172px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  padding: 3px 9px;
-  border-radius: 99px;
-  background: rgba(255, 255, 255, 0.96);
-  border: 1.5px solid rgba(37, 99, 235, 0.34);
-  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.12);
-  font-size: 10.5px;
-  font-weight: 700;
-  color: var(--cw-blue-deep);
-  white-space: nowrap;
-  z-index: 4;
-}
-
-.cm-bar-track {
-  flex: 1;
-  width: 100%;
-  max-width: 38px;
-  display: flex;
-  align-items: flex-end;
-}
-
-.cm-bar-stack {
-  width: 100%;
-  border-radius: 8px 8px 4px 4px;
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-  background: linear-gradient(180deg, #b8c8df 0%, #d9e3f0 100%);
-  border: 1px solid rgba(100, 116, 139, 0.25);
-  transition: transform 0.14s ease;
-}
-
-.cm-bar-col.is-selected .cm-bar-stack {
-  background: linear-gradient(180deg, #93c5fd 0%, #cfe3fe 100%);
-  border-color: rgba(37, 99, 235, 0.45);
-}
-
-.cm-bar-gain {
-  width: 100%;
-  background: linear-gradient(180deg, #4c8bf5, #3574e2);
-  flex-shrink: 0;
-}
-
-.cm-bar-base {
-  flex: 1;
-  width: 100%;
-}
-
-.cm-bar-label {
-  font-size: 10px;
-  color: var(--cw-ink-3);
-  white-space: nowrap;
-}
-.cm-bar-col.is-selected .cm-bar-label {
-  color: var(--cw-blue-deep);
-  font-weight: 700;
-}
-
-/* 底部双栏 */
-.cm-bottom-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1.38fr) minmax(260px, 0.92fr);
-  gap: 14px;
-  flex: 1;
-  min-height: 0;
-}
-
-.cm-table-panel {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 14px 15px;
-  border-radius: 20px;
-  background: var(--cw-glass-bg);
-  backdrop-filter: blur(18px) saturate(160%);
-  border: 1.5px solid var(--cw-glass-border);
-  box-shadow: var(--cw-glass-shadow);
-}
-
 .cm-tp-head {
   display: flex;
   align-items: center;
@@ -2597,162 +2005,7 @@ onBeforeUnmount(() => {
 .cm-tp-title strong { font-size: 13px; }
 .cm-tp-title span { font-size: 11px; color: var(--cw-ink-3); }
 
-.cm-table-wrap {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.cm-tr {
-  display: grid;
-  grid-template-columns: 1.55fr 0.65fr 0.85fr 1.25fr 0.8fr;
-  align-items: center;
-  gap: 6px;
-  padding: 7px 9px;
-  border-radius: 9px;
-  font-size: 11.5px;
-  text-align: left;
-}
-
-.cm-tr.is-head {
-  font-size: 10.5px;
-  color: var(--cw-ink-3);
-  padding-bottom: 4px;
-  border-bottom: 1px solid #eef2f7;
-}
-
-.cm-tr.is-body {
-  border: none;
-  background: transparent;
-  color: var(--cw-ink-2);
-  cursor: pointer;
-}
-.cm-tr.is-body:hover { background: #f6f9fe; }
-.cm-tr.is-body.is-selected { background: #eef5ff; }
-
-.cm-cell-site {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  color: var(--cw-ink-1);
-  min-width: 0;
-}
-.cm-cell-site strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-
-.cm-code-badge {
-  font-style: normal;
-  width: 20px;
-  height: 20px;
-  border-radius: 6px;
-  background: #e8f1fe;
-  color: var(--cw-blue-deep);
-  font-size: 10px;
-  font-weight: 700;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-.cm-code-badge.is-existing { background: #f1f5f9; color: var(--cw-ink-2); }
-
 .is-danger { color: var(--cw-danger); }
-.cm-status-pill { font-size: 11px; font-weight: 600; }
-.cm-status-pill.is-blue { color: var(--cw-blue-deep); }
-.cm-status-pill.is-danger { color: var(--cw-danger); }
-.cm-status-pill.is-ok { color: var(--cw-ok); }
-
-/* 右侧保存方案成效卡（大圆角玻璃拟态） */
-.cm-final-card {
-  padding: 14px 15px;
-  border-radius: 20px;
-  background: var(--cw-glass-bg);
-  backdrop-filter: blur(18px) saturate(160%);
-  border: 1.5px solid var(--cw-glass-border);
-  box-shadow: var(--cw-glass-shadow);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.cm-fc-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 12px;
-}
-.cm-fc-head strong { color: var(--cw-blue-deep); }
-.cm-fc-head span { font-size: 10.5px; color: var(--cw-ink-3); }
-
-.cm-fc-site {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.cm-fc-badge {
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  background: #e8f1fe;
-  color: var(--cw-blue-deep);
-  font-weight: 800;
-  font-size: 12px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.cm-fc-title {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-}
-.cm-fc-title strong { font-size: 13px; }
-.cm-fc-title span { font-size: 10px; color: var(--cw-ink-3); }
-
-.cm-fc-pill {
-  padding: 2px 8px;
-  border-radius: 99px;
-  font-size: 10px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-.cm-fc-pill.is-blue { background: #e8f1fe; color: var(--cw-blue-deep); }
-.cm-fc-pill.is-danger { background: #fdecec; color: var(--cw-danger); }
-.cm-fc-pill.is-ok { background: #e6f7f0; color: var(--cw-ok); }
-
-.cm-fc-box {
-  padding: 10px 11px;
-  border-radius: 10px;
-  background: #ffffff;
-  border: 1px solid #edf2f8;
-  font-size: 11.5px;
-  line-height: 1.55;
-  color: var(--cw-ink-2);
-}
-
-.cm-fc-meta {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  font-size: 11px;
-}
-.cm-fc-meta > div {
-  display: flex;
-  justify-content: space-between;
-  color: var(--cw-ink-3);
-}
-.cm-fc-meta strong { color: var(--cw-ink-1); font-weight: 600; }
-
-.cm-fc-foot {
-  margin-top: auto;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
 
 .cm-sign-btn {
   height: 30px;
@@ -2766,13 +2019,8 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 .cm-sign-btn:hover { background: #dfeefe; }
-.cm-sign-btn.is-done {
-  background: #e6f7f0;
-  border-color: #a7e3ca;
-  color: var(--cw-ok);
-}
 
-/* ===== 「选址对比」不对称 Bento 视图（复用 Carrow 冰蓝配色体系） ===== */
+/* ===== 「选址分析」不对称 Bento 视图（复用 Carrow 冰蓝配色体系） ===== */
 .cmp-kpi-strip {
   display: grid;
   grid-template-columns: 1.48fr 1fr 1fr 1fr;
@@ -3080,12 +2328,6 @@ onBeforeUnmount(() => {
   font-weight: 800;
 }
 
-.cmp-new-sub {
-  fill: #c2410c;
-  font-size: 9px;
-  font-weight: 700;
-}
-
 /* 通用坐标与图例 */
 .cmp-grid-line {
   stroke: #e6edf7;
@@ -3203,11 +2445,6 @@ onBeforeUnmount(() => {
   font-weight: 700;
 }
 
-.cmp-cov-label.is-end {
-  fill: var(--cw-blue-deep);
-  font-weight: 800;
-}
-
 .cmp-legend {
   display: flex;
   flex-wrap: wrap;
@@ -3281,17 +2518,6 @@ onBeforeUnmount(() => {
 .cp-refresh-btn:hover:not(:disabled) { background: #dfeefe; }
 .cp-refresh-btn:disabled { opacity: 0.55; cursor: not-allowed; }
 
-.cp-summary-row {
-  display: grid;
-  grid-template-columns: 1.35fr 1fr 1.15fr;
-  gap: 12px;
-}
-
-.cp-time-val {
-  font-size: 16px !important;
-  padding-top: 4px;
-}
-
 .cp-banner {
   display: flex;
   align-items: center;
@@ -3325,15 +2551,8 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 
-.cp-main-grid {
-  display: grid;
-  grid-template-columns: 1.52fr 1fr;
-  gap: 14px;
-  align-items: start;
-}
-
 .cp-list-card,
-.cp-detail-card {
+.pc-compare-card {
   padding: 14px 16px;
   border-radius: 20px;
   border: 1.5px solid var(--cw-glass-border);
@@ -3344,10 +2563,6 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 10px;
   min-width: 0;
-}
-
-.cp-detail-card {
-  background: rgba(240, 246, 255, 0.86);
 }
 
 .cp-empty {
@@ -3424,6 +2639,17 @@ onBeforeUnmount(() => {
   color: var(--cw-blue-deep);
 }
 
+.cp-region-pill {
+  flex-shrink: 0;
+  font-style: normal;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: #e6f6f3;
+  color: #0f766e;
+}
+
 .cp-scen-cell {
   font-size: 11px;
   color: var(--cw-ink-3);
@@ -3437,32 +2663,106 @@ onBeforeUnmount(() => {
   font-weight: 700;
 }
 
-.cp-row-acts {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 4px;
-  flex-wrap: nowrap;
+.cp-tr.is-compare {
+  grid-template-columns: 26px minmax(0, 1.7fr) 92px 64px 58px 104px;
 }
 
-.cp-mini-btn {
-  height: 24px;
-  padding: 0 7px;
-  border-radius: 6px;
-  border: 1px solid #dbe5f4;
-  background: #ffffff;
-  color: var(--cw-ink-2);
-  font-size: 10.5px;
-  font-weight: 600;
+.cp-time-cell {
+  font-size: 11px;
+  color: var(--cw-ink-3);
   white-space: nowrap;
-  flex-shrink: 0;
-  cursor: pointer;
 }
 
-.cp-mini-btn:hover:not(:disabled) {
-  border-color: #9dc2f9;
+.pc-check {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  border: 1.5px solid #c3d4ec;
+  background: #ffffff;
+  vertical-align: middle;
+}
+
+.pc-check.is-on {
+  border-color: var(--cw-blue);
+  background: var(--cw-blue);
+  box-shadow: inset 0 0 0 2.5px #ffffff;
+}
+
+.pc-grid {
+  display: grid;
+  gap: 1px;
+  background: #e3ebf7;
+  border: 1px solid #e3ebf7;
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.pc-cell {
+  padding: 8px 10px;
+  background: #ffffff;
+  font-size: 11.5px;
+  color: var(--cw-ink-2);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.pc-cell.is-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  background: #f4f8ff;
+  font-size: 11px;
+  color: var(--cw-ink-3);
+}
+
+.pc-cell.is-head strong {
+  font-size: 12px;
+  color: var(--cw-ink-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pc-cell.is-head.is-draft {
+  background: #e9f2ff;
+}
+
+.pc-cell.is-label {
+  background: #f8fafd;
+  font-weight: 600;
+  color: var(--cw-ink-1);
+}
+
+.pc-cell.is-best {
+  background: #f3f8ff;
   color: var(--cw-blue-deep);
-  background: #f0f6ff;
+  font-weight: 700;
+}
+
+.pc-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.pc-head-btn {
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #334155;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.pc-head-btn:hover {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
 }
 
 .cp-mini-btn.is-danger {
@@ -3472,111 +2772,6 @@ onBeforeUnmount(() => {
 .cp-mini-btn.is-danger:hover:not(:disabled) {
   background: #fef2f2;
   border-color: #fca5a5;
-}
-
-.cp-mini-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.cp-pager {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  padding-top: 6px;
-  border-top: 1px solid #edf2fa;
-  font-size: 11px;
-  color: var(--cw-ink-3);
-}
-
-.cp-detail-title {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.cp-detail-title h4 {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 700;
-  color: var(--cw-ink-1);
-}
-
-.cp-detail-dl {
-  margin: 0;
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: #ffffff;
-  border: 1px solid #edf2f8;
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  font-size: 11.5px;
-}
-
-.cp-detail-dl > div {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.cp-detail-dl dt {
-  color: var(--cw-ink-3);
-  flex-shrink: 0;
-}
-
-.cp-detail-dl dd {
-  margin: 0;
-  font-weight: 600;
-  color: var(--cw-ink-1);
-  text-align: right;
-  word-break: break-all;
-}
-
-.cp-note-box {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--cw-ink-3);
-}
-
-.cp-note-box textarea {
-  width: 100%;
-  resize: vertical;
-  min-height: 68px;
-  padding: 8px 10px;
-  border-radius: 10px;
-  border: 1px solid #dce6f5;
-  background: #ffffff;
-  color: var(--cw-ink-1);
-  font-family: inherit;
-  font-size: 11.5px;
-  line-height: 1.5;
-  box-sizing: border-box;
-}
-
-.cp-note-box textarea:focus {
-  outline: none;
-  border-color: #60a5fa;
-  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
-}
-
-.cp-detail-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding-top: 2px;
-}
-
-.cp-export-group {
-  display: inline-flex;
-  gap: 6px;
 }
 
 /* 左侧导航报错单未读红点 */
@@ -3645,13 +2840,10 @@ onBeforeUnmount(() => {
 :global(:root[data-theme="dark"]) .cm-search,
 :global(:root[data-theme="dark"]) .cm-close-btn,
 :global(:root[data-theme="dark"]) .cm-seg,
-:global(:root[data-theme="dark"]) .cm-final-card,
 :global(:root[data-theme="dark"]) .cmp-kpi-card,
 :global(:root[data-theme="dark"]) .cmp-card,
-:global(:root[data-theme="dark"]) .cp-detail-card,
 :global(:root[data-theme="dark"]) .cp-list-card,
-:global(:root[data-theme="dark"]) .cm-summary-strip,
-:global(:root[data-theme="dark"]) .cm-chart-box {
+:global(:root[data-theme="dark"]) .pc-compare-card {
   background: #202026;
   border-color: rgba(255, 255, 255, 0.09);
   color: var(--cw-ink-1);
@@ -3664,22 +2856,34 @@ onBeforeUnmount(() => {
   color: #f4f4f5;
 }
 
-:global(:root[data-theme="dark"]) .cm-tr.is-head {
-  border-bottom-color: rgba(255, 255, 255, 0.08);
+:global(:root[data-theme="dark"]) .pc-grid {
+  background: rgba(148, 163, 184, 0.18);
+  border-color: rgba(148, 163, 184, 0.22);
 }
 
-:global(:root[data-theme="dark"]) .cm-tr.is-body:hover {
-  background: rgba(255, 255, 255, 0.05);
+:global(:root[data-theme="dark"]) .pc-cell {
+  background: #1b1b22;
+  color: #d4d4d8;
 }
 
-:global(:root[data-theme="dark"]) .cm-tr.is-body.is-selected {
-  background: rgba(59, 130, 246, 0.18);
+:global(:root[data-theme="dark"]) .pc-cell.is-head,
+:global(:root[data-theme="dark"]) .pc-cell.is-label {
+  background: #23232c;
+  color: #e4e4e7;
 }
 
-:global(:root[data-theme="dark"]) .cp-note-box textarea,
-:global(:root[data-theme="dark"]) .cp-mini-btn {
-  background: #27272e;
-  border-color: rgba(255, 255, 255, 0.12);
+:global(:root[data-theme="dark"]) .pc-cell.is-head.is-draft {
+  background: rgba(37, 99, 235, 0.22);
+}
+
+:global(:root[data-theme="dark"]) .pc-cell.is-best {
+  background: rgba(59, 130, 246, 0.2);
+  color: #93c5fd;
+}
+
+:global(:root[data-theme="dark"]) .pc-head-btn {
+  background: #2c2c34;
+  border-color: rgba(148, 163, 184, 0.28);
   color: #e4e4e7;
 }
 </style>

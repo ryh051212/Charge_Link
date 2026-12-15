@@ -1,0 +1,524 @@
+// 一键生成「选址规划评估报告」纯模型模块（Markdown + 可打印 A4 PDF HTML）：
+// - 统一接收「方案库已存方案」或「当前地图实时方案草稿」，自动提取研究区现状、参数约束、推荐站点表、
+//   建前/建后覆盖与 Gini 公平性、既有老站减压、投资与静态回本、双碳情景减排与精确最优 Gap；
+// - 严守缺失值不填零口径：任意缺测项保持 null 并在报告中渲染为「—（暂缺）」；
+// - 双碳减排显式标注情景假设与排放因子公式，不冒充实测碳核算。
+
+import { sanitizeExportFilename } from './planExport.js'
+
+// 双碳情景测算公开基准参数（明确写进报告附录）：
+// - 纯电百公里综合电耗 15 kWh -> 每充 1 kWh 约支撑行驶 6.67 km
+// - 同级燃油乘用车平均尾气排放 0.180 kgCO2/km -> 替代燃油排放 1.20 kgCO2/kWh
+// - 全国电网平均碳排放因子（生态环境部 2022 公告基准）0.5366 kgCO2/kWh
+// - 净减排系数 = 1.20 - 0.5366 = 0.6634 kgCO2/kWh
+export const CARBON_SCENARIO_PARAMS = {
+  kwhPer100Km: 15,
+  iceKgCo2PerKm: 0.18,
+  gridKgCo2PerKwh: 0.5366,
+  netKgCo2SavedPerKwh: Number(((100 / 15) * 0.18 - 0.5366).toFixed(4)),
+}
+
+const SCENARIO_LABELS = {
+  weekday_early_morning: '工作日 · 凌晨（00:00–06:00）',
+  weekday_morning: '工作日 · 上午（06:00–12:00）',
+  weekday_afternoon: '工作日 · 下午（12:00–18:00）',
+  weekday_night: '工作日 · 夜间（18:00–24:00）',
+  weekend_early_morning: '周末 · 凌晨（00:00–06:00）',
+  weekend_morning: '周末 · 上午（06:00–12:00）',
+  weekend_afternoon: '周末 · 下午（12:00–18:00）',
+  weekend_night: '周末 · 夜间（18:00–24:00）',
+}
+
+function toFiniteOrNull(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null
+  const num = Number(value)
+  return Number.isFinite(num) ? num : null
+}
+
+function roundTo(value, digits = 2) {
+  const num = toFiniteOrNull(value)
+  if (num === null) return null
+  const f = 10 ** digits
+  return Math.round(num * f) / f
+}
+
+function fmtNum(value, digits = 1, suffix = '') {
+  const num = toFiniteOrNull(value)
+  if (num === null) return '—'
+  return `${num.toFixed(digits)}${suffix}`
+}
+
+function escapeHtml(text) {
+  return String(text ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+/**
+ * 基于年新增公共充电量（kWh）估算双碳减排情景指标；无充电量时返回 null，不虚构数字。
+ */
+export function estimateCarbonSavings(annualAddedKwh) {
+  const kwh = toFiniteOrNull(annualAddedKwh)
+  if (kwh === null || kwh <= 0) return null
+  const kmReplaced = kwh * (100 / CARBON_SCENARIO_PARAMS.kwhPer100Km)
+  const netCo2Tons = (kwh * CARBON_SCENARIO_PARAMS.netKgCo2SavedPerKwh) / 1000
+  const gasolineLitersAvoided = (kmReplaced / 100) * 7.8
+  // 按单株成年乔木年均固碳约 18.3 kgCO2 折算直观等效植树量
+  const equivalentTrees = Math.round((netCo2Tons * 1000) / 18.3)
+  return {
+    annualAddedKwh: Math.round(kwh),
+    kmReplacedWan: roundTo(kmReplaced / 10000, 2),
+    netCo2TonsPerYear: roundTo(netCo2Tons, 1),
+    gasolineLitersAvoided: Math.round(gasolineLitersAvoided),
+    equivalentTrees,
+  }
+}
+
+/**
+ * 从已存方案或当前地图草稿中归一化提取全量评估报告数据。
+ */
+export function buildSitingAssessmentReportData(planOrDraft, options = {}) {
+  const src = planOrDraft || {}
+  const snap = src.snapshot && typeof src.snapshot === 'object' ? src.snapshot : {}
+  const metrics = snap.metrics && typeof snap.metrics === 'object' ? snap.metrics : {}
+  const constraints = snap.constraints && typeof snap.constraints === 'object' ? snap.constraints : {}
+  const scenarioKey = src.scenario || snap.scenario || 'weekday_morning'
+  const regionId = src.region || src.regionId || options.regionId || 'weidu'
+  const regionName = options.regionName || snap.regionName || regionId
+
+  const rawCandidates = Array.isArray(snap.candidates) && snap.candidates.length > 0
+    ? snap.candidates
+    : (Array.isArray(snap.presetSites) ? snap.presetSites : [])
+  const selectedIds = Array.isArray(src.selected_candidate_ids)
+    ? src.selected_candidate_ids
+    : (Array.isArray(src.selectedCandidateIds) ? src.selectedCandidateIds : rawCandidates.map(c => c.id))
+
+  const byId = new Map(rawCandidates.filter(c => c && c.id).map(c => [String(c.id), c]))
+  const orderedIds = selectedIds.length > 0 ? selectedIds.map(String) : [...byId.keys()]
+  const sites = orderedIds.map((id, idx) => {
+    const detail = byId.get(id) || {}
+    const cfg = detail.stationConfig || snap.stationConfig || {}
+    const coords = Array.isArray(detail.coordinates) && detail.coordinates.length >= 2 ? detail.coordinates : null
+    return {
+      index: idx + 1,
+      id,
+      name: detail.name || detail.shortName || id,
+      tierLabel: cfg.tierLabel || (detail.isCustom ? '自定义站点' : '标准站点'),
+      lng: coords ? Number(coords[0]).toFixed(6) : '—',
+      lat: coords ? Number(coords[1]).toFixed(6) : '—',
+      gunCount: toFiniteOrNull(cfg.gunCount),
+      gunPowerKw: toFiniteOrNull(cfg.gunPowerKw),
+      transformerKva: toFiniteOrNull(cfg.transformerKva),
+      capexWan: toFiniteOrNull(detail.estimatedTotalCostWan ?? cfg.estimatedTotalCostWan ?? cfg.equipmentCostWan),
+    }
+  })
+
+  const afterCoveragePct = toFiniteOrNull(metrics.afterCoveragePct)
+    ?? (toFiniteOrNull(src.coverage_rate ?? src.coverageRate) !== null
+      ? roundTo(Number(src.coverage_rate ?? src.coverageRate) * 100, 1)
+      : null)
+  const baselineCoveragePct = toFiniteOrNull(metrics.baselineCoveragePct)
+  const addedCoveragePct = toFiniteOrNull(metrics.addedCoveragePct)
+    ?? (afterCoveragePct !== null && baselineCoveragePct !== null
+      ? roundTo(afterCoveragePct - baselineCoveragePct, 1)
+      : null)
+
+  const annualAddedKwh = toFiniteOrNull(metrics.annualAddedKwh)
+    ?? (toFiniteOrNull(metrics.dailyAddedKwh) !== null ? Number(metrics.dailyAddedKwh) * 365 : null)
+  const carbon = estimateCarbonSavings(annualAddedKwh)
+
+  const relievedStations = Array.isArray(metrics.relievedStations) ? metrics.relievedStations.slice(0, 6) : []
+
+  return {
+    generatedAt: options.generatedAt || new Date().toISOString(),
+    planId: src.id ?? null,
+    planName: src.name || options.planTitle || '新增充电站选址规划评估方案',
+    regionId,
+    regionName,
+    scenarioKey,
+    scenarioLabel: SCENARIO_LABELS[scenarioKey] || src.scenarioLabel || scenarioKey,
+    thresholdMinutes: toFiniteOrNull(src.threshold_minutes ?? src.thresholdMinutes) ?? 10,
+    maxStations: toFiniteOrNull(src.max_stations ?? src.maxStations) ?? sites.length,
+    note: src.note || '',
+    constraints: {
+      maxBudgetWan: toFiniteOrNull(constraints.maxBudgetWan),
+      maxTotalTransformerKva: toFiniteOrNull(constraints.maxTotalTransformerKva),
+      maxQueueMinutes: toFiniteOrNull(constraints.maxQueueMinutes),
+      landModeLabel: constraints.landModeLabel || null,
+      stationClearanceM: toFiniteOrNull(constraints.stationClearanceM),
+    },
+    sites,
+    coverage: {
+      baselineCoveragePct,
+      afterCoveragePct,
+      addedCoveragePct,
+      blindClearedCount: toFiniteOrNull(metrics.blindClearedCount),
+      remainingBlindCount: toFiniteOrNull(metrics.remainingBlindCount),
+      beforeGini: toFiniteOrNull(metrics.beforeGini),
+      afterGini: toFiniteOrNull(metrics.afterGini),
+      giniDelta: toFiniteOrNull(metrics.giniDelta),
+      savedJourneyMin: toFiniteOrNull(metrics.savedJourneyMin),
+    },
+    relief: {
+      relievedStationCount: toFiniteOrNull(metrics.relievedStationCount),
+      overloadRelievedCount: toFiniteOrNull(metrics.overloadRelievedCount),
+      relievedStations,
+    },
+    finance: {
+      totalCapexWan: toFiniteOrNull(metrics.totalCapexWan),
+      totalTransformerKva: toFiniteOrNull(metrics.totalTransformerKva),
+      dailyAddedKwh: toFiniteOrNull(metrics.dailyAddedKwh),
+      annualNetRevenueWan: toFiniteOrNull(metrics.annualNetRevenueWan),
+      paybackYears: toFiniteOrNull(metrics.paybackYears),
+    },
+    carbon,
+    optimality: {
+      isGreedyOptimal: typeof metrics.isGreedyOptimal === 'boolean' ? metrics.isGreedyOptimal : null,
+      optimalityGapRatePct: toFiniteOrNull(metrics.optimalityGapRatePct),
+      rejectedCount: toFiniteOrNull(metrics.rejectedCount),
+      sensitivityInsight: options.sensitivityInsight || metrics.sensitivityInsight || '',
+    },
+  }
+}
+
+/**
+ * 将结构化评估数据渲染为整洁的 Markdown 文档（.md）。
+ */
+export function renderReportToMarkdown(report) {
+  const lines = [
+    `# ${report.planName} — 选址规划评估报告`,
+    '',
+    `- **研究区**：${report.regionName}（\`${report.regionId}\`）`,
+    `- **评估情景**：${report.scenarioLabel}`,
+    `- **生成时间**：${report.generatedAt.slice(0, 19).replace('T', ' ')}`,
+    report.planId != null ? `- **方案库编号**：#${report.planId}` : `- **方案来源**：当前地图实时方案草稿`,
+    report.note ? `- **方案备注**：${report.note}` : null,
+    '',
+    '## 1. 分析参数与工程约束',
+    '',
+    '| 参数项 | 设定值 |',
+    '| --- | --- |',
+    `| 车程覆盖阈值 | ${report.thresholdMinutes} 分钟（纯道路耗时，不计排队） |`,
+    `| 拟新增站数 / 站数上限 | ${report.sites.length} 站 / 上限 ${report.maxStations} 站 |`,
+    `| 总建设预算上限 | ${report.constraints.maxBudgetWan !== null ? `${report.constraints.maxBudgetWan} 万元` : '不限'} |`,
+    `| 新增配变总容量上限 | ${report.constraints.maxTotalTransformerKva !== null ? `${report.constraints.maxTotalTransformerKva} kVA` : '不限'} |`,
+    `| 单站高峰排队上限 | ${report.constraints.maxQueueMinutes !== null ? `${report.constraints.maxQueueMinutes} 分钟` : '不限'} |`,
+    report.constraints.landModeLabel ? `| 用地合作模式 | ${report.constraints.landModeLabel} |` : null,
+    '',
+    '## 2. 覆盖成效与空间公平性（建前 vs 建后）',
+    '',
+    '| 指标 | 建前现状 | 建后规划 | 净变化 |',
+    '| --- | --- | --- | --- |',
+    `| 需求覆盖率 | ${fmtNum(report.coverage.baselineCoveragePct, 1, '%')} | ${fmtNum(report.coverage.afterCoveragePct, 1, '%')} | ${report.coverage.addedCoveragePct !== null ? `+${report.coverage.addedCoveragePct.toFixed(1)}%` : '—'} |`,
+    `| 空间公平性 Gini 系数（越低越均衡） | ${fmtNum(report.coverage.beforeGini, 3)} | ${fmtNum(report.coverage.afterGini, 3)} | ${fmtNum(report.coverage.giniDelta, 3)} |`,
+    `| 盲区清零网格数 | — | ${report.coverage.blindClearedCount !== null ? `${Math.round(report.coverage.blindClearedCount)} 格` : '—'} | 剩余盲区 ${report.coverage.remainingBlindCount !== null ? `${Math.round(report.coverage.remainingBlindCount)} 格` : '—'} |`,
+    `| 寻桩与等待平均省时 | — | — | ${report.coverage.savedJourneyMin !== null ? `-${report.coverage.savedJourneyMin.toFixed(1)} 分钟` : '—'} |`,
+    '',
+    '## 3. 推荐新增站点明细表',
+    '',
+  ].filter(line => line !== null)
+
+  if (report.sites.length > 0) {
+    lines.push(
+      '| 序号 | 站点编号 | 站点名称 | 站型 | 经度 (WGS84) | 纬度 (WGS84) | 规模配置 | 估算投资 |',
+      '| --- | --- | --- | --- | --- | --- | --- | --- |',
+    )
+    for (const s of report.sites) {
+      const gunText = s.gunCount !== null
+        ? `${s.gunCount} 枪${s.gunPowerKw !== null ? ` × ${s.gunPowerKw} kW` : ''}`
+        : '—'
+      lines.push(
+        `| ${s.index} | \`${s.id}\` | ${s.name} | ${s.tierLabel} | ${s.lng} | ${s.lat} | ${gunText} | ${fmtNum(s.capexWan, 1, ' 万元')} |`,
+      )
+    }
+  } else {
+    lines.push('> 当前方案未包含新增站点（维持现状）。')
+  }
+
+  lines.push(
+    '',
+    '## 4. 既有充电站减压与分流评估',
+    '',
+    `- **受分流既有站数量**：${report.relief.relievedStationCount !== null ? `${Math.round(report.relief.relievedStationCount)} 座` : '—'}`,
+    `- **退出高负荷过载（≥80%）站数**：${report.relief.overloadRelievedCount !== null ? `${Math.round(report.relief.overloadRelievedCount)} 座` : '—'}`,
+  )
+  if (report.relief.relievedStations.length > 0) {
+    lines.push(
+      '',
+      '| 既有站名称 | 建前负荷率 | 建后负荷率 | 负荷降幅 | 排队降幅 |',
+      '| --- | --- | --- | --- | --- |',
+    )
+    for (const st of report.relief.relievedStations) {
+      lines.push(
+        `| ${st.name || st.id} | ${fmtNum(st.beforeLoadPct, 1, '%')} | ${fmtNum(st.afterLoadPct, 1, '%')} | ${fmtNum(st.loadDropPct, 1, '%')} | ${fmtNum(st.queueDropMin, 1, ' 分')} |`,
+      )
+    }
+  }
+
+  lines.push(
+    '',
+    '## 5. 投资测算、静态回本与双碳情景估算',
+    '',
+    '| 测算项目 | 情景估算值 | 说明 |',
+    '| --- | --- | --- |',
+    `| 估算总投资（CAPEX） | ${fmtNum(report.finance.totalCapexWan, 1, ' 万元')} | 含充电设备、配变、土建及外线/用地折算 |`,
+    `| 新增配变总负荷 | ${report.finance.totalTransformerKva !== null ? `${Math.round(report.finance.totalTransformerKva)} kVA` : '—'} | 按同时率 0.60、功率因数 0.90 核算 |`,
+    `| 估算日增公共充电量 | ${report.finance.dailyAddedKwh !== null ? `${Math.round(report.finance.dailyAddedKwh).toLocaleString('zh-CN')} kWh/日` : '—'} | 补盲与分流需求去重折算（情景估算） |`,
+    `| 估算年净收益 | ${fmtNum(report.finance.annualNetRevenueWan, 1, ' 万元/年')} | 按工作日/周末 5:2 折算 |`,
+    `| 静态投资回收期 | ${fmtNum(report.finance.paybackYears, 1, ' 年')} | 总投资 / 年净收益 |`,
+  )
+
+  if (report.carbon) {
+    lines.push(
+      `| 年新增公共充电量 | ${report.carbon.annualAddedKwh.toLocaleString('zh-CN')} kWh/年 | 日增充电量 × 365 |`,
+      `| 替代燃油车行驶里程 | ${report.carbon.kmReplacedWan} 万公里/年 | 按百公里电耗 ${CARBON_SCENARIO_PARAMS.kwhPer100Km} kWh 折算 |`,
+      `| **年净减碳量（情景估算）** | **${report.carbon.netCo2TonsPerYear} tCO2/年** | 等效节油约 ${report.carbon.gasolineLitersAvoided.toLocaleString('zh-CN')} 升、植树约 ${report.carbon.equivalentTrees.toLocaleString('zh-CN')} 棵 |`,
+    )
+  } else {
+    lines.push('| 年净减碳量（情景估算） | — | 缺少日增充电量数据时不虚构减碳数值 |')
+  }
+
+  const gapText = report.optimality.isGreedyOptimal === true
+    ? '0.00%（贪心解已达分支定界全局精确最优）'
+    : (report.optimality.optimalityGapRatePct !== null
+      ? `${report.optimality.optimalityGapRatePct.toFixed(2)}%（分支定界对照）`
+      : '—（未执行精确对照）')
+
+  lines.push(
+    '',
+    '## 6. 算法质量与 L5 敏感性核验',
+    '',
+    `- **贪心 vs 分支定界全局最优 Gap**：${gapText}`,
+    `- **工程硬约束筛除候选项**：${report.optimality.rejectedCount !== null ? `${Math.round(report.optimality.rejectedCount)} 处` : '—'}`,
+    report.optimality.sensitivityInsight ? `- **L5 性价比拐点分析**：${report.optimality.sensitivityInsight}` : null,
+    '',
+    '## 7. 口径边界与外业踏勘提示',
+    '',
+    '1. 需求指数与充电量均基于功能 POI 与情景参数测算，**不代表当地真实实测订单**；几何 10 分钟覆盖不等于高峰期容量完全满足。',
+    `2. 双碳估算采用公开情景系数：燃油排放 ${CARBON_SCENARIO_PARAMS.iceKgCo2PerKm} kgCO2/km，电网因子 ${CARBON_SCENARIO_PARAMS.gridKgCo2PerKwh} kgCO2/kWh，净减排 ${CARBON_SCENARIO_PARAMS.netKgCo2SavedPerKwh} kgCO2/kWh。`,
+    '3. 拟选址候选位置仅为空间可达性与初步红线筛查结果，正式立项前须完成现场用地权属、配电台区余量与消防退距实测核验。',
+  )
+
+  return `${lines.filter(line => line !== null).join('\n')}\n`
+}
+
+/**
+ * 将评估报告渲染为支持 @media print A4 排版与浏览器「另存为 PDF」的独立 HTML 页面。
+ */
+export function renderReportToPrintableHtml(report) {
+  const siteRowsHtml = report.sites.length > 0
+    ? report.sites.map(s => `
+        <tr>
+          <td>${s.index}</td>
+          <td><code>${escapeHtml(s.id)}</code></td>
+          <td><strong>${escapeHtml(s.name)}</strong></td>
+          <td>${escapeHtml(s.tierLabel)}</td>
+          <td>${escapeHtml(s.lng)}, ${escapeHtml(s.lat)}</td>
+          <td>${s.gunCount !== null ? `${s.gunCount} 枪${s.gunPowerKw !== null ? ` × ${s.gunPowerKw} kW` : ''}` : '—'}</td>
+          <td>${escapeHtml(fmtNum(s.capexWan, 1, ' 万'))}</td>
+        </tr>`).join('')
+    : '<tr><td colspan="7" class="muted">当前方案未包含新增站点（维持现状）。</td></tr>'
+
+  const reliefRowsHtml = report.relief.relievedStations.length > 0
+    ? `
+      <table>
+        <thead>
+          <tr><th>既有站名称</th><th>建前负荷</th><th>建后负荷</th><th>负荷降幅</th><th>排队降幅</th></tr>
+        </thead>
+        <tbody>
+          ${report.relief.relievedStations.map(st => `
+            <tr>
+              <td>${escapeHtml(st.name || st.id)}</td>
+              <td>${escapeHtml(fmtNum(st.beforeLoadPct, 1, '%'))}</td>
+              <td>${escapeHtml(fmtNum(st.afterLoadPct, 1, '%'))}</td>
+              <td>${escapeHtml(fmtNum(st.loadDropPct, 1, '%'))}</td>
+              <td>${escapeHtml(fmtNum(st.queueDropMin, 1, ' 分'))}</td>
+            </tr>`).join('')}
+        </tbody>
+      </table>`
+    : '<p class="muted">暂未附带既有站逐站分流明细（可在地图完成全区测算后重新保存导出）。</p>'
+
+  const gapText = report.optimality.isGreedyOptimal === true
+    ? '0.00%（已达全局最优）'
+    : (report.optimality.optimalityGapRatePct !== null ? `${report.optimality.optimalityGapRatePct.toFixed(2)}%` : '—')
+
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>${escapeHtml(report.planName)} - ChargeLink 选址规划评估报告</title>
+  <style>
+    @page { size: A4 portrait; margin: 16mm 15mm; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: "Microsoft YaHei", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
+      color: #0f172a;
+      background: #f8fafc;
+      line-height: 1.55;
+      font-size: 13px;
+    }
+    .sheet {
+      max-width: 820px;
+      margin: 0 auto;
+      background: #ffffff;
+      padding: 28px 32px;
+      border-radius: 12px;
+      box-shadow: 0 10px 30px rgba(15, 23, 42, 0.08);
+    }
+    .toolbar {
+      max-width: 820px;
+      margin: 0 auto 14px;
+      display: flex;
+      justify-content: flex-end;
+      gap: 10px;
+    }
+    .print-btn {
+      padding: 8px 16px;
+      border: none;
+      border-radius: 8px;
+      background: #2563eb;
+      color: #fff;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .report-header {
+      border-bottom: 2px solid #0f172a;
+      padding-bottom: 12px;
+      margin-bottom: 18px;
+    }
+    .brand { font-size: 11px; letter-spacing: 0.08em; color: #2563eb; font-weight: 700; text-transform: uppercase; }
+    h1 { margin: 4px 0 8px; font-size: 20px; color: #0f172a; }
+    .meta-bar { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: #475569; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 16px 0 20px; }
+    .kpi-card { border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 12px; background: #f8fafc; }
+    .kpi-label { font-size: 11px; color: #64748b; }
+    .kpi-val { font-size: 18px; font-weight: 700; color: #0f172a; margin-top: 2px; }
+    .kpi-sub { font-size: 11px; color: #2563eb; margin-top: 2px; }
+    h2 { font-size: 14px; margin: 18px 0 8px; padding-left: 8px; border-left: 3px solid #2563eb; color: #0f172a; }
+    table { width: 100%; border-collapse: collapse; margin: 6px 0 12px; font-size: 12px; }
+    th, td { border: 1px solid #e2e8f0; padding: 6px 8px; text-align: left; }
+    th { background: #f1f5f9; font-weight: 600; color: #334155; }
+    code { font-family: ui-monospace, Consolas, monospace; font-size: 11px; background: #f1f5f9; padding: 1px 4px; border-radius: 4px; }
+    .callout { background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 8px; padding: 10px 12px; font-size: 12px; color: #1e3a8a; margin: 8px 0; }
+    .muted { color: #64748b; font-size: 12px; }
+    .footer-note { margin-top: 18px; padding-top: 10px; border-top: 1px dashed #cbd5e1; font-size: 11px; color: #64748b; }
+    @media print {
+      body { background: #ffffff; padding: 0; }
+      .toolbar { display: none; }
+      .sheet { box-shadow: none; padding: 0; max-width: none; }
+      .kpi-card, th, .callout { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    }
+  </style>
+</head>
+<body>
+  <div class="toolbar">
+    <button class="print-btn" onclick="window.print()">打印 / 另存为 PDF</button>
+  </div>
+  <article class="sheet">
+    <header class="report-header">
+      <div class="brand">ChargeLink · 新能源充电设施选址规划评估报告</div>
+      <h1>${escapeHtml(report.planName)}</h1>
+      <div class="meta-bar">
+        <span>研究区：<strong>${escapeHtml(report.regionName)}</strong>（${escapeHtml(report.regionId)}）</span>
+        <span>情景：<strong>${escapeHtml(report.scenarioLabel)}</strong></span>
+        <span>车程阈值：<strong>${report.thresholdMinutes} 分钟</strong></span>
+        <span>生成时间：${escapeHtml(report.generatedAt.slice(0, 19).replace('T', ' '))}</span>
+      </div>
+    </header>
+
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">建后需求覆盖率</div>
+        <div class="kpi-val">${escapeHtml(fmtNum(report.coverage.afterCoveragePct, 1, '%'))}</div>
+        <div class="kpi-sub">净增 ${report.coverage.addedCoveragePct !== null ? `+${report.coverage.addedCoveragePct.toFixed(1)}%` : '—'} · 清零 ${report.coverage.blindClearedCount !== null ? Math.round(report.coverage.blindClearedCount) : '—'} 格</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">估算总投资 / 回本</div>
+        <div class="kpi-val">${escapeHtml(fmtNum(report.finance.totalCapexWan, 1, ' 万'))}</div>
+        <div class="kpi-sub">静态回本 ${escapeHtml(fmtNum(report.finance.paybackYears, 1, ' 年'))}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">情景年净减碳</div>
+        <div class="kpi-val">${report.carbon ? `${report.carbon.netCo2TonsPerYear} t` : '—'}</div>
+        <div class="kpi-sub">${report.carbon ? `约等效植树 ${report.carbon.equivalentTrees} 棵` : '缺充电量暂未估算'}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">算法最优 Gap</div>
+        <div class="kpi-val">${escapeHtml(gapText)}</div>
+        <div class="kpi-sub">Gini ${escapeHtml(fmtNum(report.coverage.beforeGini, 3))} → ${escapeHtml(fmtNum(report.coverage.afterGini, 3))}</div>
+      </div>
+    </section>
+
+    <h2>1. 推荐新增站点明细（共 ${report.sites.length} 站）</h2>
+    <table>
+      <thead>
+        <tr><th>#</th><th>站点编号</th><th>站点名称</th><th>站型</th><th>WGS84 坐标</th><th>枪数配置</th><th>估算投资</th></tr>
+      </thead>
+      <tbody>${siteRowsHtml}</tbody>
+    </table>
+
+    <h2>2. 既有充电站减压与分流评估</h2>
+    <p class="muted">受分流既有站：<strong>${report.relief.relievedStationCount !== null ? Math.round(report.relief.relievedStationCount) : '—'} 座</strong> · 退出过载（≥80%）：<strong>${report.relief.overloadRelievedCount !== null ? Math.round(report.relief.overloadRelievedCount) : '—'} 座</strong> · 寻桩与等待平均省时：<strong>${report.coverage.savedJourneyMin !== null ? `-${report.coverage.savedJourneyMin.toFixed(1)} 分钟` : '—'}</strong></p>
+    ${reliefRowsHtml}
+
+    <h2>3. 投资测算、配变容量与双碳情景效益</h2>
+    <table>
+      <tbody>
+        <tr><th>估算总投资</th><td>${escapeHtml(fmtNum(report.finance.totalCapexWan, 1, ' 万元'))}</td><th>新增配变负荷</th><td>${report.finance.totalTransformerKva !== null ? `${Math.round(report.finance.totalTransformerKva)} kVA` : '—'}</td></tr>
+        <tr><th>估算日增充电量</th><td>${report.finance.dailyAddedKwh !== null ? `${Math.round(report.finance.dailyAddedKwh).toLocaleString('zh-CN')} kWh/日` : '—'}</td><th>估算年净收益</th><td>${escapeHtml(fmtNum(report.finance.annualNetRevenueWan, 1, ' 万元/年'))}</td></tr>
+        <tr><th>年替代燃油里程</th><td>${report.carbon ? `${report.carbon.kmReplacedWan} 万公里/年` : '—'}</td><th>年净减碳量（情景）</th><td>${report.carbon ? `${report.carbon.netCo2TonsPerYear} tCO2/年（节油 ${report.carbon.gasolineLitersAvoided.toLocaleString('zh-CN')} L）` : '—'}</td></tr>
+      </tbody>
+    </table>
+
+    ${report.optimality.sensitivityInsight ? `<h2>4. L5 参数敏感性与拐点结论</h2><div class="callout">${escapeHtml(report.optimality.sensitivityInsight)}</div>` : ''}
+
+    <footer class="footer-note">
+      口径声明：需求指数、负荷与双碳减排均为情景估算（电网碳排因子 ${CARBON_SCENARIO_PARAMS.gridKgCo2PerKwh} kgCO2/kWh，净减排 ${CARBON_SCENARIO_PARAMS.netKgCo2SavedPerKwh} kgCO2/kWh），非当地实测订单与实测碳核算；候选站点立项前需开展用地权属、配变余量与消防退距外业核验。
+    </footer>
+  </article>
+</body>
+</html>`
+}
+
+export function downloadMarkdownAssessmentReport(planOrDraft, options = {}) {
+  const report = buildSitingAssessmentReportData(planOrDraft, options)
+  const md = renderReportToMarkdown(report)
+  const filename = sanitizeExportFilename(`评估报告_${report.regionId}_${report.planName}`, 'md')
+  const blob = new Blob([`\uFEFF${md}`], { type: 'text/markdown;charset=utf-8;' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  URL.revokeObjectURL(url)
+  return { report, filename }
+}
+
+export function openPrintablePdfAssessmentReport(planOrDraft, options = {}) {
+  const report = buildSitingAssessmentReportData(planOrDraft, options)
+  const html = renderReportToPrintableHtml(report)
+  if (typeof window === 'undefined') return { ok: false, report }
+  const popup = window.open('', '_blank', 'width=960,height=840')
+  if (!popup) {
+    return { ok: false, blocked: true, report }
+  }
+  popup.document.open()
+  popup.document.write(html)
+  popup.document.close()
+  popup.focus()
+  setTimeout(() => {
+    try {
+      popup.print()
+    } catch {
+      // 用户可手动点击右上角打印按钮
+    }
+  }, 260)
+  return { ok: true, report }
+}

@@ -342,6 +342,7 @@ def _parse_bool_flag(raw: str | None, default: bool) -> bool:
 def evaluate_site_selection_point(
     lng: float = Query(ge=-180, le=180, allow_inf_nan=False, description="点击位置经度（WGS84）"),
     lat: float = Query(ge=-90, le=90, allow_inf_nan=False, description="点击位置纬度（WGS84）"),
+    region: str | None = Query(default=None, description="研究区 ID"),
     scenario: str = Query(default="weekday_morning", description="情景键"),
     radiusM: float | None = Query(default=None, gt=0, allow_inf_nan=False, description="搜索半径（米）"),
     roadCorridorM: float | None = Query(default=None, gt=0, allow_inf_nan=False, description="道路接入走廊（米）"),
@@ -385,6 +386,8 @@ def evaluate_site_selection_point(
         eval_params["maxLandPricePerM2"] = maxLandPricePerM2
     if station_config is not None:
         eval_params["stationConfig"] = station_config
+    if region is not None and region.strip():
+        eval_params["region"] = region.strip()
 
     try:
         result = evaluate_site_point(eval_params)
@@ -397,6 +400,7 @@ def evaluate_site_selection_point(
 
 @router.get("/api/site-selection/buildable-overview")
 def get_site_selection_buildable_overview(
+    region: str | None = Query(default=None, description="研究区 ID"),
     scenario: str = Query(default="weekday_morning", description="情景键"),
     stationClearanceM: float | None = Query(default=None, ge=0, allow_inf_nan=False, description="既有站避让半径（米）"),
     roadCorridorM: float | None = Query(default=None, gt=0, allow_inf_nan=False, description="道路走廊半径（米）"),
@@ -404,13 +408,15 @@ def get_site_selection_buildable_overview(
     excludeBuildings: bool = Query(default=True, description="是否扣除建筑与水体"),
     avoidCongestedRoads: bool = Query(default=False, description="是否避开拥堵路段"),
 ) -> JSONResponse:
-    """返回全魏都区满足当前空间约束的可建设区域光滑轮廓 GeoJSON。"""
+    """返回指定研究区满足当前空间约束的可建设区域光滑轮廓 GeoJSON。"""
     eval_params: dict[str, Any] = {
         "scenario": scenario,
         "stationTier": stationTier,
         "excludeBuildings": excludeBuildings,
         "avoidCongestedRoads": avoidCongestedRoads,
     }
+    if region is not None and region.strip():
+        eval_params["region"] = region.strip()
     if stationClearanceM is not None:
         eval_params["stationClearanceM"] = stationClearanceM
     if roadCorridorM is not None:

@@ -8,15 +8,23 @@
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import math
 import threading
 from typing import Any
 
-from backend.paths import SCENARIO_KEYS, asset_root, resolve_asset_file
+from backend.paths import (
+    DEFAULT_REGION_ID,
+    SCENARIO_KEYS,
+    asset_root,
+    load_regions_registry,
+    resolve_region_asset_file,
+)
 
 EARTH_RADIUS_M = 6371008.8
 HEX_SIDE_M = 500.0
+DEFAULT_EV_TOTAL_VEHICLES = 13311.1
 DAY_TYPES: tuple[str, ...] = ("weekday", "weekend")
 TIME_PERIODS: tuple[str, ...] = ("early_morning", "morning", "afternoon", "night")
 CATEGORY_IDS: tuple[str, ...] = ("residential", "work", "commercial", "leisure", "public_service")
@@ -397,18 +405,58 @@ def _compute_grid_raw_period_score(
     return total
 
 
+def _build_grid_spatial_buckets(
+    grids: list[dict[str, Any]],
+) -> tuple[float, float, dict[tuple[int, int], list[dict[str, Any]]]]:
+    """为六边形网格构建经纬度空间哈希桶，将大城市 POI 落格从 O(P × G) 降为 O(P)。"""
+    if not grids:
+        return 0.01, 0.01, {}
+    sample_bbox = grids[0]["bbox"]
+    step_lng = max(0.002, (sample_bbox[2] - sample_bbox[0]) * 1.2)
+    step_lat = max(0.002, (sample_bbox[3] - sample_bbox[1]) * 1.2)
+    buckets: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    for g in grids:
+        min_lng, min_lat, max_lng, max_lat = g["bbox"]
+        x0 = math.floor(min_lng / step_lng)
+        x1 = math.floor(max_lng / step_lng)
+        y0 = math.floor(min_lat / step_lat)
+        y1 = math.floor(max_lat / step_lat)
+        for bx in range(x0, x1 + 1):
+            for by in range(y0, y1 + 1):
+                buckets.setdefault((bx, by), []).append(g)
+    return step_lng, step_lat, buckets
+
+
 def build_grid_demand_snapshot(
     boundary_geojson: dict[str, Any] | None,
     pois_geojson: dict[str, Any] | None,
     stations_geojson: dict[str, Any] | None = None,
     day_type: str = "weekday",
     time_period: str = "morning",
+    ev_total_vehicles: float | None = None,
+    side_length_m: float = HEX_SIDE_M,
 ) -> dict[str, Any]:
-    """构建指定「日型 × 时段」的 500m 网格需求指数与格内统计快照。"""
+    """构建指定「日型 × 时段」的六边形网格需求指数与格内统计快照（支持大城市自适应边长）。"""
     safe_day = day_type if day_type in DAY_TYPES else "weekday"
     safe_period = time_period if time_period in TIME_PERIODS else "morning"
+    safe_side_m = (
+        float(side_length_m)
+        if isinstance(side_length_m, (int, float))
+        and not isinstance(side_length_m, bool)
+        and math.isfinite(side_length_m)
+        and 500.0 <= float(side_length_m) <= 2000.0
+        else HEX_SIDE_M
+    )
+    scale_factor = 1.0
+    if (
+        isinstance(ev_total_vehicles, (int, float))
+        and not isinstance(ev_total_vehicles, bool)
+        and math.isfinite(ev_total_vehicles)
+        and ev_total_vehicles > 0
+    ):
+        scale_factor = float(ev_total_vehicles) / DEFAULT_EV_TOTAL_VEHICLES
 
-    grids = generate_weidu_hex_grid(boundary_geojson, HEX_SIDE_M)
+    grids = generate_weidu_hex_grid(boundary_geojson, safe_side_m)
     if not grids:
         return {"ok": False, "error": "研究区边界为空，无法生成需求网格", "details_by_grid_id": {}}
 
@@ -421,9 +469,14 @@ def build_grid_demand_snapshot(
     stations_by_grid: dict[str, list[str]] = {g["grid_id"]: [] for g in grids}
     total_counts_by_cat: dict[str, int] = {cat: 0 for cat in CATEGORY_IDS}
 
+    step_lng, step_lat, grid_buckets = _build_grid_spatial_buckets(grids)
+
     def locate_grid(lng: float, lat: float) -> str | None:
         pt = (lng, lat)
-        for g in grids:
+        candidates = grid_buckets.get((math.floor(lng / step_lng), math.floor(lat / step_lat)))
+        if not candidates:
+            return None
+        for g in candidates:
             min_lng, min_lat, max_lng, max_lat = g["bbox"]
             if lng < min_lng or lng > max_lng or lat < min_lat or lat > max_lat:
                 continue
@@ -534,6 +587,7 @@ def build_grid_demand_snapshot(
             if cat_total > 0:
                 district_scale = PERIOD_EV_OWNER_SCALE[cat_id][safe_day][safe_period]
                 owner_scale += district_scale * (counts[cat_id] / cat_total)
+        owner_scale *= scale_factor
 
         dominant_label = "无功能 POI"
         if total_poi > 0:
@@ -562,26 +616,32 @@ def build_grid_demand_snapshot(
 
     sorted_scores = sorted(scores_list, reverse=True)
     district_mean = round(sum(scores_list) / len(scores_list), 1) if scores_list else None
+    rank_by_score: dict[float, int] = {}
+    for idx, val in enumerate(sorted_scores):
+        rank_by_score.setdefault(val, idx + 1)
     for detail in details_by_grid_id.values():
-        detail["demand_rank"] = sorted_scores.index(detail["demand_index"]) + 1
+        detail["demand_rank"] = rank_by_score[detail["demand_index"]]
 
     return {
         "ok": True,
         "day_type": safe_day,
         "time_period": safe_period,
+        "hex_side_length_m": safe_side_m,
+        "ev_total_vehicles": round(DEFAULT_EV_TOTAL_VEHICLES * scale_factor, 1),
         "total_grid_count": len(grids),
         "district_mean_index": district_mean,
         "details_by_grid_id": details_by_grid_id,
     }
 
 
+_MAX_CACHED_SNAPSHOTS = 16
 _cache_lock = threading.Lock()
 _cached_root: str | None = None
-_cached_snapshots: dict[str, dict[str, Any]] = {}
+_cached_snapshots: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
 
 
-def _read_json_asset(asset_key: str) -> dict[str, Any] | None:
-    path = resolve_asset_file(asset_key)
+def _read_json_asset(asset_key: str, region: str | None = None) -> dict[str, Any] | None:
+    path = resolve_region_asset_file(region, asset_key)
     if path is None or not path.is_file():
         return None
     try:
@@ -590,33 +650,73 @@ def _read_json_asset(asset_key: str) -> dict[str, Any] | None:
         return None
 
 
-def get_scenario_demand_snapshot(scenario: str | None) -> dict[str, Any]:
-    """按资产根目录缓存并读取指定情景（8 情景之一）的 500m 需求快照。"""
+def _resolve_effective_region(region: str | None) -> tuple[str, float | None, float]:
+    default_region, registry = load_regions_registry()
+    cleaned = (region or "").strip()
+    effective_id = cleaned or default_region
+    entry = registry.get(effective_id)
+    if not isinstance(entry, dict):
+        return effective_id, None, HEX_SIDE_M
+
+    ev_total = entry.get("ev_total_vehicles")
+    resolved_ev = (
+        float(ev_total)
+        if isinstance(ev_total, (int, float))
+        and not isinstance(ev_total, bool)
+        and math.isfinite(ev_total)
+        and ev_total > 0
+        else None
+    )
+    raw_side = entry.get("analysis_grid_side_m")
+    resolved_side = (
+        float(raw_side)
+        if isinstance(raw_side, (int, float))
+        and not isinstance(raw_side, bool)
+        and math.isfinite(raw_side)
+        and 500.0 <= float(raw_side) <= 2000.0
+        else HEX_SIDE_M
+    )
+    return effective_id, resolved_ev, resolved_side
+
+
+def get_scenario_demand_snapshot(
+    scenario: str | None,
+    region: str | None = None,
+) -> dict[str, Any]:
+    """按资产根目录与研究区缓存并读取指定情景（8 情景之一）的需求快照（带 LRU 上限）。"""
     global _cached_root
     day_type, time_period = parse_scenario_key(scenario)
     canonical = f"{day_type}_{time_period}"
+    effective_region, ev_total, side_m = _resolve_effective_region(region)
+    cache_key = (effective_region or DEFAULT_REGION_ID, canonical)
     current_root = str(asset_root())
 
     with _cache_lock:
-        if _cached_root == current_root and canonical in _cached_snapshots:
-            return _cached_snapshots[canonical]
+        if _cached_root == current_root and cache_key in _cached_snapshots:
+            _cached_snapshots.move_to_end(cache_key)
+            return _cached_snapshots[cache_key]
 
-    boundary = _read_json_asset("boundary")
-    pois = _read_json_asset("pois")
-    stations = _read_json_asset("stations")
+    boundary = _read_json_asset("boundary", effective_region)
+    pois = _read_json_asset("pois", effective_region)
+    stations = _read_json_asset("stations", effective_region)
     snapshot = build_grid_demand_snapshot(
         boundary_geojson=boundary,
         pois_geojson=pois,
         stations_geojson=stations,
         day_type=day_type,
         time_period=time_period,
+        ev_total_vehicles=ev_total,
+        side_length_m=side_m,
     )
     if snapshot.get("ok"):
         with _cache_lock:
             if _cached_root != current_root:
                 _cached_snapshots.clear()
                 _cached_root = current_root
-            _cached_snapshots[canonical] = snapshot
+            _cached_snapshots[cache_key] = snapshot
+            _cached_snapshots.move_to_end(cache_key)
+            while len(_cached_snapshots) > _MAX_CACHED_SNAPSHOTS:
+                _cached_snapshots.popitem(last=False)
     return snapshot
 
 
@@ -624,10 +724,12 @@ def find_grid_containing_point(
     lng: float,
     lat: float,
     scenario: str | None = "weekday_morning",
+    region: str | None = None,
 ) -> str | None:
-    """查找包含指定 WGS84 坐标点的 500m 六边形网格编号。"""
-    boundary = _read_json_asset("boundary")
-    grids = generate_weidu_hex_grid(boundary, HEX_SIDE_M)
+    """查找包含指定 WGS84 坐标点的六边形网格编号（对齐研究区 analysis_grid_side_m）。"""
+    effective_region, _, side_m = _resolve_effective_region(region)
+    boundary = _read_json_asset("boundary", effective_region)
+    grids = generate_weidu_hex_grid(boundary, side_m)
     pt = (lng, lat)
     for g in grids:
         min_lng, min_lat, max_lng, max_lat = g["bbox"]

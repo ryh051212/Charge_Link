@@ -5,28 +5,30 @@
 - 按受控白名单读取 08_魏都区3D城市建模 5 份 GeoJSON，按当前资产根目录缓存 BBox 索引；
 - 每次请求按给定经纬度与半径（400–1600m）执行「BBox 粗筛 + 距离精筛」，输出轻量局部 3D 场景与统计指标。
 """
+from collections import OrderedDict
 import json
 import math
 import threading
 from typing import Any
 
-from backend.paths import asset_root, resolve_asset_file
+from backend.paths import DEFAULT_REGION_ID, asset_root, load_regions_registry, resolve_region_asset_file
 
 METERS_PER_DEG_LAT = 111200.0
-METERS_PER_DEG_LNG = 92200.0
+_MAX_CACHED_REGIONS = 2
+_SPATIAL_BUCKET_DEG = 0.003
 
-# 按资产根目录路径缓存 BBox 索引：既保证生产环境一次加载毫秒复用，又避免测试切换临时目录时串缓存
+# 按资产根目录与研究区隔离缓存空间桶索引（带 LRU 上限，防止多大城市切换撑爆内存）
 _index_lock = threading.Lock()
 _cached_root_key: str | None = None
-_cached_index: dict[str, list[dict[str, Any]]] | None = None
+_cached_indexes_by_region: OrderedDict[str, dict[str, dict[str, Any]]] = OrderedDict()
 
 
 def reset_city3d_index_cache() -> None:
     """清空内存 BBox 索引缓存（仅供自动化测试或强制重载使用）。"""
-    global _cached_root_key, _cached_index
+    global _cached_root_key
     with _index_lock:
         _cached_root_key = None
-        _cached_index = None
+        _cached_indexes_by_region.clear()
 
 
 def _compute_feature_bbox(geometry: dict[str, Any] | None) -> dict[str, float] | None:
@@ -75,18 +77,74 @@ def _compute_feature_bbox(geometry: dict[str, Any] | None) -> dict[str, float] |
     }
 
 
-def _load_indexed_geojson(asset_key: str) -> list[dict[str, Any]]:
-    """读取单个白名单 GeoJSON 文件并为每个有效要素建立 BBox 索引。"""
-    file_path = resolve_asset_file(asset_key)
-    if file_path is None or not file_path.exists():
+def _build_spatial_layer_index(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """为单个图层要素构建约 300m 经纬度空间哈希桶，避免大城市几十万栋建筑线性全扫。"""
+    buckets: dict[tuple[int, int], list[int]] = {}
+    for idx, item in enumerate(items):
+        bbox = item["bbox"]
+        x0 = math.floor(bbox["min_lng"] / _SPATIAL_BUCKET_DEG)
+        x1 = math.floor(bbox["max_lng"] / _SPATIAL_BUCKET_DEG)
+        y0 = math.floor(bbox["min_lat"] / _SPATIAL_BUCKET_DEG)
+        y1 = math.floor(bbox["max_lat"] / _SPATIAL_BUCKET_DEG)
+        # 极端跨城巨型水系/路网要素跨度太大时限制桶写入数，放入 overflow 列表
+        if (x1 - x0 + 1) * (y1 - y0 + 1) > 64:
+            buckets.setdefault((-1_000_000, -1_000_000), []).append(idx)
+            continue
+        for bx in range(x0, x1 + 1):
+            for by in range(y0, y1 + 1):
+                buckets.setdefault((bx, by), []).append(idx)
+    return {"items": items, "buckets": buckets}
+
+
+def _query_spatial_layer(layer_index: dict[str, Any], query_box: dict[str, float]) -> list[dict[str, Any]]:
+    """按外包盒查空间桶并去重，返回候选要素列表。"""
+    items = layer_index["items"]
+    if not items:
         return []
+    buckets = layer_index["buckets"]
+    x0 = math.floor(query_box["min_lng"] / _SPATIAL_BUCKET_DEG)
+    x1 = math.floor(query_box["max_lng"] / _SPATIAL_BUCKET_DEG)
+    y0 = math.floor(query_box["min_lat"] / _SPATIAL_BUCKET_DEG)
+    y1 = math.floor(query_box["max_lat"] / _SPATIAL_BUCKET_DEG)
+
+    seen: set[int] = set()
+    hits: list[dict[str, Any]] = []
+    overflow = buckets.get((-1_000_000, -1_000_000))
+    if overflow:
+        for idx in overflow:
+            if idx not in seen:
+                seen.add(idx)
+                item = items[idx]
+                if _intersects_bbox(item["bbox"], query_box):
+                    hits.append(item)
+
+    for bx in range(x0, x1 + 1):
+        for by in range(y0, y1 + 1):
+            bucket = buckets.get((bx, by))
+            if not bucket:
+                continue
+            for idx in bucket:
+                if idx in seen:
+                    continue
+                seen.add(idx)
+                item = items[idx]
+                if _intersects_bbox(item["bbox"], query_box):
+                    hits.append(item)
+    return hits
+
+
+def _load_indexed_geojson(asset_key: str, region: str | None = None) -> dict[str, Any]:
+    """读取单个白名单 GeoJSON 文件并为每个有效要素建立空间桶 + BBox 索引。"""
+    file_path = resolve_region_asset_file(region, asset_key)
+    if file_path is None or not file_path.exists():
+        return {"items": [], "buckets": {}}
     try:
         raw = json.loads(file_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return []
+        return {"items": [], "buckets": {}}
     features = raw.get("features") if isinstance(raw, dict) else None
     if not isinstance(features, list):
-        return []
+        return {"items": [], "buckets": {}}
 
     indexed: list[dict[str, Any]] = []
     for feat in features:
@@ -96,28 +154,34 @@ def _load_indexed_geojson(asset_key: str) -> list[dict[str, Any]]:
         if bbox is None:
             continue
         indexed.append({"feat": feat, "bbox": bbox})
-    return indexed
+    return _build_spatial_layer_index(indexed)
 
 
-def _get_or_build_city3d_index() -> dict[str, list[dict[str, Any]]]:
-    """懒加载并缓存 5 类 3D 城市建模图层的 BBox 索引（双重检查锁防冷启动并发重算）。"""
-    global _cached_root_key, _cached_index
+def _get_or_build_city3d_index(region: str | None = None) -> dict[str, dict[str, Any]]:
+    """懒加载并 LRU 缓存指定研究区 3D 城市建模图层的空间桶索引（最多常驻 2 个城市）。"""
+    global _cached_root_key
     current_root = str(asset_root())
-    if _cached_index is not None and _cached_root_key == current_root:
-        return _cached_index
+    default_region, _ = load_regions_registry()
+    effective_region = (region or "").strip() or default_region or DEFAULT_REGION_ID
 
     with _index_lock:
-        if _cached_index is not None and _cached_root_key == current_root:
-            return _cached_index
+        if _cached_root_key == current_root and effective_region in _cached_indexes_by_region:
+            _cached_indexes_by_region.move_to_end(effective_region)
+            return _cached_indexes_by_region[effective_region]
         built = {
-            "buildings": _load_indexed_geojson("city3dBuildings"),
-            "landmarks": _load_indexed_geojson("city3dLandmarks"),
-            "roads": _load_indexed_geojson("city3dRoads"),
-            "water": _load_indexed_geojson("city3dWater"),
-            "landuse": _load_indexed_geojson("city3dLanduse"),
+            "buildings": _load_indexed_geojson("city3dBuildings", effective_region),
+            "landmarks": _load_indexed_geojson("city3dLandmarks", effective_region),
+            "roads": _load_indexed_geojson("city3dRoads", effective_region),
+            "water": _load_indexed_geojson("city3dWater", effective_region),
+            "landuse": _load_indexed_geojson("city3dLanduse", effective_region),
         }
-        _cached_index = built
-        _cached_root_key = current_root
+        if _cached_root_key != current_root:
+            _cached_indexes_by_region.clear()
+            _cached_root_key = current_root
+        _cached_indexes_by_region[effective_region] = built
+        _cached_indexes_by_region.move_to_end(effective_region)
+        while len(_cached_indexes_by_region) > _MAX_CACHED_REGIONS:
+            _cached_indexes_by_region.popitem(last=False)
         return built
 
 
@@ -131,9 +195,14 @@ def _intersects_bbox(a: dict[str, float], b: dict[str, float]) -> bool:
     )
 
 
+def _meters_per_deg_lng(ref_lat: float) -> float:
+    return METERS_PER_DEG_LAT * max(0.1, math.cos(math.radians(ref_lat)))
+
+
 def _distance_meters(lng_a: float, lat_a: float, lng_b: float, lat_b: float) -> float:
-    """魏都区局部平面近似距离（米）。"""
-    return math.hypot((lng_a - lng_b) * METERS_PER_DEG_LNG, (lat_a - lat_b) * METERS_PER_DEG_LAT)
+    """按参考纬度计算的局部平面近似距离（米）。"""
+    m_lng = _meters_per_deg_lng(lat_b)
+    return math.hypot((lng_a - lng_b) * m_lng, (lat_a - lat_b) * METERS_PER_DEG_LAT)
 
 
 def clip_local_city3d_scene(
@@ -141,15 +210,16 @@ def clip_local_city3d_scene(
     lng: float,
     lat: float,
     radius_m: float = 1000.0,
+    region: str | None = None,
 ) -> dict[str, Any]:
-    """按给定坐标与半径裁剪魏都区局部 3D 城市建模场景并输出统计指标。"""
+    """按给定坐标、半径与研究区裁剪局部 3D 城市建模场景并输出统计指标。"""
     if not (math.isfinite(lng) and math.isfinite(lat)):
         raise ValueError("缺少有效的经纬度坐标（lng / lat）")
 
     safe_radius = float(radius_m) if (radius_m is not None and math.isfinite(radius_m) and radius_m > 0) else 1000.0
     clamped_radius_m = max(400, min(1600, round(safe_radius)))
     pad_radius_m = clamped_radius_m + 120
-    d_lng = pad_radius_m / METERS_PER_DEG_LNG
+    d_lng = pad_radius_m / _meters_per_deg_lng(lat)
     d_lat = pad_radius_m / METERS_PER_DEG_LAT
 
     query_box = {
@@ -159,7 +229,7 @@ def clip_local_city3d_scene(
         "max_lat": lat + d_lat,
     }
 
-    idx = _get_or_build_city3d_index()
+    idx = _get_or_build_city3d_index(region=region)
 
     # 1. 建筑：BBox 粗筛 + 中心距离 <= radius + 60m 精筛，并统计高度与实名覆盖
     buildings: list[dict[str, Any]] = []
@@ -169,21 +239,19 @@ def clip_local_city3d_scene(
     tallest_name = ""
     total_footprint_area_m2 = 0.0
 
-    for item in idx["buildings"]:
+    for item in _query_spatial_layer(idx["buildings"], query_box):
         bbox = item["bbox"]
-        if not _intersects_bbox(bbox, query_box):
-            continue
         if _distance_meters(bbox["c_lng"], bbox["c_lat"], lng, lat) > clamped_radius_m + 60:
             continue
 
         feat = item["feat"]
         buildings.append(feat)
         props = feat.get("properties") or {}
-        raw_h = props.get("h")
+        raw_h = props.get("h") if props.get("h") is not None else props.get("height")
         h = float(raw_h) if isinstance(raw_h, (int, float)) and math.isfinite(raw_h) else 0.0
-        raw_a = props.get("a")
+        raw_a = props.get("a") if props.get("a") is not None else props.get("area")
         area = float(raw_a) if isinstance(raw_a, (int, float)) and math.isfinite(raw_a) else 0.0
-        raw_n = props.get("n")
+        raw_n = props.get("n") if props.get("n") is not None else props.get("name")
         name = raw_n.strip() if isinstance(raw_n, str) else ""
 
         if name:
@@ -203,9 +271,7 @@ def clip_local_city3d_scene(
     }
     landmarks: list[dict[str, Any]] = []
     landmark_names: set[str] = set()
-    for item in idx["landmarks"]:
-        if not _intersects_bbox(item["bbox"], landmark_box):
-            continue
+    for item in _query_spatial_layer(idx["landmarks"], landmark_box):
         feat = item["feat"]
         landmarks.append(feat)
         l_name = (feat.get("properties") or {}).get("name")
@@ -213,9 +279,9 @@ def clip_local_city3d_scene(
             landmark_names.add(str(l_name))
 
     # 3. 道路、水系、用地：按外扩包围盒裁剪保证边界衔接完整
-    roads = [item["feat"] for item in idx["roads"] if _intersects_bbox(item["bbox"], query_box)]
-    water = [item["feat"] for item in idx["water"] if _intersects_bbox(item["bbox"], query_box)]
-    landuse = [item["feat"] for item in idx["landuse"] if _intersects_bbox(item["bbox"], query_box)]
+    roads = [item["feat"] for item in _query_spatial_layer(idx["roads"], query_box)]
+    water = [item["feat"] for item in _query_spatial_layer(idx["water"], query_box)]
+    landuse = [item["feat"] for item in _query_spatial_layer(idx["landuse"], query_box)]
 
     avg_height_m = round(height_sum / len(buildings), 1) if buildings else 0.0
     circle_area_m2 = math.pi * clamped_radius_m * clamped_radius_m

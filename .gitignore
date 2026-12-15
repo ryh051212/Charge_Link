@@ -66,4 +66,8 @@ docs/learning/*
 !docs/learning/2026-12-04-组合方案回本.md
 !docs/learning/2026-12-04-选址三项核验修复.md
 !docs/learning/2026-12-05-单站逐枪监控与轻量孪生状态机.md
+!docs/learning/2026-12-12-许都大剧院三维样板.md
+!docs/learning/2026-12-12-魏都区全域三维细节.md
+!docs/learning/2026-12-12-全区车流与分时排队.md
+!docs/learning/2026-12-12-现场运维与移动端来信.md
 *.ai.md

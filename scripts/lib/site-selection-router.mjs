@@ -1,6 +1,12 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { ASSET_FILES, assetRoot } from './source-paths.mjs'
+import {
+  ASSET_FILES,
+  assetRoot,
+  DEFAULT_REGION_ID,
+  loadRegionsRegistry,
+  resolveRegionAssetFile,
+} from './source-paths.mjs'
 import {
   computeFreeFlowSpeedKmh,
   roundTo,
@@ -25,10 +31,10 @@ export const TRAVEL_LIMIT_SEC = FIXED_TRAVEL_LIMIT_MIN * 60
 export const MAX_EXPLORE_SEC = 1800
 
 const EARTH_RADIUS_M = 6371008.8
-const REF_LNG = 113.82
-const REF_LAT = 34.03
-const METERS_PER_DEG_LAT = (Math.PI * EARTH_RADIUS_M) / 180
-const METERS_PER_DEG_LNG = METERS_PER_DEG_LAT * Math.cos((REF_LAT * Math.PI) / 180)
+const DEFAULT_REF_LNG = 113.82
+const DEFAULT_REF_LAT = 34.03
+const DEFAULT_METERS_PER_DEG_LAT = (Math.PI * EARTH_RADIUS_M) / 180
+const DEFAULT_METERS_PER_DEG_LNG = DEFAULT_METERS_PER_DEG_LAT * Math.cos((DEFAULT_REF_LAT * Math.PI) / 180)
 
 export const STATION_SNAP_MAX_M = 300
 export const CANDIDATE_SNAP_MAX_M = 350
@@ -139,8 +145,13 @@ export function estimateScenarioLandEconomics({
   stationConfig = null,
 }) {
   const cfg = normalizeStationConfig(stationConfig || {})
-  const basePrice = ZONE_BASE_LAND_PRICE_PER_M2[zoneId] ?? 2150
-  const distToCoreKm = Array.isArray(coordsWgs84) ? metricDistance(coordsWgs84, WEIDU_CORE_WGS84) / 1000 : 3
+  const customZonePrices = activeRegionContext?.landPriceByZone
+  const customPrice = customZonePrices && Number.isFinite(Number(customZonePrices[zoneId]))
+    ? Number(customZonePrices[zoneId])
+    : null
+  const basePrice = customPrice ?? ZONE_BASE_LAND_PRICE_PER_M2[zoneId] ?? 2150
+  const coreCoords = activeRegionContext.coreWgs84 || WEIDU_CORE_WGS84
+  const distToCoreKm = Array.isArray(coordsWgs84) ? metricDistance(coordsWgs84, coreCoords) / 1000 : 3
   // 核心区越近地价越高，外围适度衰减（情景参考系数 0.86~1.12）
   const distFactor = Math.max(0.86, Math.min(1.12, 1.12 - distToCoreKm * 0.045))
   const roadFactor = roadDistM <= 65 ? 1.04 : (roadDistM <= 140 ? 1.0 : 0.94)
@@ -271,20 +282,214 @@ export const WEIDU_INTERNAL_ZONES = [
   },
 ]
 
+export function computeGeoJsonBBox(geojson) {
+  let minLng = Infinity
+  let minLat = Infinity
+  let maxLng = -Infinity
+  let maxLat = -Infinity
+
+  function visitCoords(node) {
+    if (!Array.isArray(node) || node.length === 0) return
+    if (typeof node[0] === 'number' && typeof node[1] === 'number') {
+      const [lng, lat] = node
+      if (Number.isFinite(lng) && Number.isFinite(lat)) {
+        if (lng < minLng) minLng = lng
+        if (lat < minLat) minLat = lat
+        if (lng > maxLng) maxLng = lng
+        if (lat > maxLat) maxLat = lat
+      }
+      return
+    }
+    for (const item of node) visitCoords(item)
+  }
+
+  function visitGeo(node) {
+    if (!node) return
+    if (node.type === 'FeatureCollection' && Array.isArray(node.features)) {
+      node.features.forEach(visitGeo)
+    } else if (node.type === 'Feature') {
+      visitGeo(node.geometry)
+    } else if (node.type === 'GeometryCollection' && Array.isArray(node.geometries)) {
+      node.geometries.forEach(visitGeo)
+    } else if (node.coordinates) {
+      visitCoords(node.coordinates)
+    }
+  }
+
+  visitGeo(geojson)
+  if (!Number.isFinite(minLng) || !Number.isFinite(minLat)) return null
+  return {
+    minLng,
+    minLat,
+    maxLng,
+    maxLat,
+    centerLng: (minLng + maxLng) / 2,
+    centerLat: (minLat + maxLat) / 2,
+  }
+}
+
+export function buildGenericRegionZones(regionName = '当前研究区') {
+  const label = String(regionName || '当前研究区').trim()
+  return [
+    {
+      id: 'zone_north',
+      code: '北区',
+      name: `${label} · 北部片区`,
+      subtitle: `${label}北部外围拓展片区`,
+      defaultBudget: 2,
+      maxRecommendedBudget: 3,
+      maxZoneCandidates: 4,
+    },
+    {
+      id: 'zone_west',
+      code: '西区',
+      name: `${label} · 西部片区`,
+      subtitle: `${label}西部连接通道片区`,
+      defaultBudget: 2,
+      maxRecommendedBudget: 3,
+      maxZoneCandidates: 4,
+    },
+    {
+      id: 'zone_south',
+      code: '南区',
+      name: `${label} · 南部片区`,
+      subtitle: `${label}南部片区`,
+      defaultBudget: 2,
+      maxRecommendedBudget: 3,
+      maxZoneCandidates: 4,
+    },
+    {
+      id: 'zone_center',
+      code: '中心区',
+      name: `${label} · 核心片区`,
+      subtitle: `${label}核心商业与居住集聚片区`,
+      defaultBudget: 2,
+      maxRecommendedBudget: 3,
+      maxZoneCandidates: 3,
+    },
+    {
+      id: 'zone_east',
+      code: '东区',
+      name: `${label} · 东部片区`,
+      subtitle: `${label}东部片区`,
+      defaultBudget: 2,
+      maxRecommendedBudget: 3,
+      maxZoneCandidates: 3,
+    },
+  ]
+}
+
+export function createRegionRouterContext({
+  regionId = DEFAULT_REGION_ID,
+  regionName = '魏都区',
+  boundaryGeoJSON = null,
+  coreWgs84 = null,
+  economics = null,
+  analysisGridSideM = HEX_SIDE_DEFAULT_M,
+} = {}) {
+  const safeId = String(regionId || DEFAULT_REGION_ID).trim() || DEFAULT_REGION_ID
+  const useWeiduThresholds = safeId === DEFAULT_REGION_ID
+  const landPriceByZone = economics && typeof economics.base_land_price_per_m2 === 'object'
+    ? economics.base_land_price_per_m2
+    : null
+  const resolvedGridSideM = Number.isFinite(Number(analysisGridSideM)) && Number(analysisGridSideM) >= HEX_SIDE_DEFAULT_M
+    ? Number(analysisGridSideM)
+    : HEX_SIDE_DEFAULT_M
+
+  if (useWeiduThresholds && !boundaryGeoJSON) {
+    return {
+      regionId: DEFAULT_REGION_ID,
+      regionName: '魏都区',
+      useWeiduThresholds: true,
+      refLng: DEFAULT_REF_LNG,
+      refLat: DEFAULT_REF_LAT,
+      metersPerDegLat: DEFAULT_METERS_PER_DEG_LAT,
+      metersPerDegLng: DEFAULT_METERS_PER_DEG_LNG,
+      coreWgs84: WEIDU_CORE_WGS84,
+      bbox: null,
+      zones: WEIDU_INTERNAL_ZONES,
+      landPriceByZone,
+      analysisGridSideM: resolvedGridSideM,
+    }
+  }
+
+  const bbox = boundaryGeoJSON ? computeGeoJsonBBox(boundaryGeoJSON) : null
+  const refLng = useWeiduThresholds ? DEFAULT_REF_LNG : (bbox?.centerLng ?? DEFAULT_REF_LNG)
+  const refLat = useWeiduThresholds ? DEFAULT_REF_LAT : (bbox?.centerLat ?? DEFAULT_REF_LAT)
+  const metersPerDegLat = (Math.PI * EARTH_RADIUS_M) / 180
+  const metersPerDegLng = metersPerDegLat * Math.cos((refLat * Math.PI) / 180)
+  const resolvedCore = Array.isArray(coreWgs84) && coreWgs84.length >= 2
+    ? coreWgs84
+    : (useWeiduThresholds ? WEIDU_CORE_WGS84 : [refLng, refLat])
+
+  return {
+    regionId: safeId,
+    regionName,
+    useWeiduThresholds,
+    refLng,
+    refLat,
+    metersPerDegLat,
+    metersPerDegLng,
+    coreWgs84: resolvedCore,
+    bbox,
+    zones: useWeiduThresholds ? WEIDU_INTERNAL_ZONES : buildGenericRegionZones(regionName),
+    landPriceByZone,
+    analysisGridSideM: resolvedGridSideM,
+  }
+}
+
+let activeRegionContext = createRegionRouterContext({ regionId: DEFAULT_REGION_ID })
+
+export function setActiveRegionRouterContext(context) {
+  if (context && typeof context === 'object') {
+    activeRegionContext = context
+  }
+  return activeRegionContext
+}
+
+export function getActiveRegionRouterContext() {
+  return activeRegionContext
+}
+
+export function classifyRegionInternalZone(lng, lat, context = activeRegionContext) {
+  if (context?.useWeiduThresholds !== false) {
+    if (lat >= 34.058) return 'zone_north'
+    if (lng < 113.785) return 'zone_west'
+    if (lat < 34.012) return 'zone_south'
+    if (lng >= 113.840) return 'zone_east'
+    return 'zone_center'
+  }
+  const bbox = context?.bbox
+  if (!bbox) return 'zone_center'
+  const spanLng = Math.max(1e-6, bbox.maxLng - bbox.minLng)
+  const spanLat = Math.max(1e-6, bbox.maxLat - bbox.minLat)
+  const normLng = (lng - bbox.centerLng) / (spanLng * 0.5)
+  const normLat = (lat - bbox.centerLat) / (spanLat * 0.5)
+  if (Math.abs(normLng) <= 0.35 && Math.abs(normLat) <= 0.35) {
+    return 'zone_center'
+  }
+  if (Math.abs(normLat) >= Math.abs(normLng)) {
+    return normLat >= 0 ? 'zone_north' : 'zone_south'
+  }
+  return normLng >= 0 ? 'zone_east' : 'zone_west'
+}
+
 export function classifyWeiduInternalZone(lng, lat) {
-  if (lat >= 34.058) return 'zone_north'
-  if (lng < 113.785) return 'zone_west'
-  if (lat < 34.012) return 'zone_south'
-  if (lng >= 113.840) return 'zone_east'
-  return 'zone_center'
+  return classifyRegionInternalZone(lng, lat, activeRegionContext)
 }
 
 export function toMeters([lng, lat]) {
-  return [(lng - REF_LNG) * METERS_PER_DEG_LNG, (lat - REF_LAT) * METERS_PER_DEG_LAT]
+  return [
+    (lng - activeRegionContext.refLng) * activeRegionContext.metersPerDegLng,
+    (lat - activeRegionContext.refLat) * activeRegionContext.metersPerDegLat,
+  ]
 }
 
 export function fromMeters([x, y]) {
-  return [REF_LNG + x / METERS_PER_DEG_LNG, REF_LAT + y / METERS_PER_DEG_LAT]
+  return [
+    activeRegionContext.refLng + x / activeRegionContext.metersPerDegLng,
+    activeRegionContext.refLat + y / activeRegionContext.metersPerDegLat,
+  ]
 }
 
 export function metricDistance(coordsA, coordsB) {
@@ -397,7 +602,8 @@ function signedDistanceToMetricPolygon(px, py, poly, margin) {
 function estimateCellScenarioLandPrice(ptWgs, roadDistM) {
   const zoneId = classifyWeiduInternalZone(ptWgs[0], ptWgs[1])
   const basePrice = ZONE_BASE_LAND_PRICE_PER_M2[zoneId] ?? 2150
-  const distToCoreKm = metricDistance(ptWgs, WEIDU_CORE_WGS84) / 1000
+  const coreCoords = activeRegionContext.coreWgs84 || WEIDU_CORE_WGS84
+  const distToCoreKm = metricDistance(ptWgs, coreCoords) / 1000
   const distFactor = Math.max(0.86, Math.min(1.12, 1.12 - distToCoreKm * 0.045))
   const roadFactor = roadDistM <= 65 ? 1.04 : (roadDistM <= 140 ? 1.0 : 0.94)
   return basePrice * distFactor * roadFactor
@@ -672,6 +878,8 @@ export function snapMetricPoint(px, py, maxDistM, segGrid, edges, { excludeMotor
 export function runReverseNodeCosts(targetSnap, router, scenarioKey, maxSec = MAX_EXPLORE_SEC) {
   if (!targetSnap) return null
   const { routableEdges: edges, reverseAdj, nodeIdsStr, nodeCount, restrictions } = router
+  // 动态步长防止大城市路网超过 65,535 条有向边时发生键冲突
+  const keyStride = Math.max(65536, edges.length + 2)
   const costs = new Map()
   const heap = new MinHeap()
   const reachedNodeCosts = new Float32Array(nodeCount)
@@ -681,7 +889,7 @@ export function runReverseNodeCosts(targetSnap, router, scenarioKey, maxSec = MA
     const edge = edges[branch.edgeIdx]
     const edgeTime = edge.secondsByScenario[scenarioKey]
     const nextIdx = branch.fraction > 1e-6 ? branch.edgeIdx : -1
-    const key = edge.aIdx * 65536 + (nextIdx + 1)
+    const key = edge.aIdx * keyStride + (nextIdx + 1)
     const cost = branch.fraction * edgeTime + targetSnap.connectorSeconds
     if (cost <= maxSec && cost < (costs.get(key) ?? Infinity)) {
       costs.set(key, cost)
@@ -691,7 +899,7 @@ export function runReverseNodeCosts(targetSnap, router, scenarioKey, maxSec = MA
 
   while (heap.size > 0) {
     const current = heap.pop()
-    const curKey = current.nodeIdx * 65536 + (current.nextIdx + 1)
+    const curKey = current.nodeIdx * keyStride + (current.nextIdx + 1)
     if (current.cost !== costs.get(curKey)) continue
 
     if (current.cost < reachedNodeCosts[current.nodeIdx]) {
@@ -707,7 +915,7 @@ export function runReverseNodeCosts(targetSnap, router, scenarioKey, maxSec = MA
       if (!allowedTurn(restrictions, nodeIdStr, inEdge, current.nextIdx, edges)) continue
       const total = current.cost + inEdge.secondsByScenario[scenarioKey]
       if (total > maxSec) continue
-      const nextKey = inEdge.aIdx * 65536 + (inIdx + 1)
+      const nextKey = inEdge.aIdx * keyStride + (inIdx + 1)
       if (total < (costs.get(nextKey) ?? Infinity)) {
         costs.set(nextKey, total)
         heap.push({ cost: total, nodeIdx: inEdge.aIdx, nextIdx: inIdx })
@@ -716,6 +924,70 @@ export function runReverseNodeCosts(targetSnap, router, scenarioKey, maxSec = MA
   }
 
   return reachedNodeCosts
+}
+
+/**
+ * 多源反向 Dijkstra：一次遍历同时求出全图各节点到最近目标点（如全部在营充电站）的最短车程与归属索引，
+ * 把大城市既有覆盖基线求解从 O(站点数 × 路网规模) 降至 O(路网规模)。
+ */
+export function runMultiSourceReverseNodeCosts(targetSnaps, router, scenarioKey, maxSec = MAX_EXPLORE_SEC) {
+  const { routableEdges: edges, reverseAdj, nodeIdsStr, nodeCount, restrictions } = router
+  const reachedNodeCosts = new Float32Array(nodeCount)
+  reachedNodeCosts.fill(Infinity)
+  const reachedNodeOwner = new Int32Array(nodeCount)
+  reachedNodeOwner.fill(-1)
+  if (!Array.isArray(targetSnaps) || targetSnaps.length === 0) {
+    return { nodeCosts: reachedNodeCosts, nodeOwnerIdx: reachedNodeOwner }
+  }
+
+  const keyStride = Math.max(65536, edges.length + 2)
+  const costs = new Map()
+  const heap = new MinHeap()
+
+  for (let ownerIdx = 0; ownerIdx < targetSnaps.length; ownerIdx += 1) {
+    const snap = targetSnaps[ownerIdx]
+    if (!snap) continue
+    for (const branch of snap.branches) {
+      const edge = edges[branch.edgeIdx]
+      const edgeTime = edge.secondsByScenario[scenarioKey]
+      const nextIdx = branch.fraction > 1e-6 ? branch.edgeIdx : -1
+      const key = edge.aIdx * keyStride + (nextIdx + 1)
+      const cost = branch.fraction * edgeTime + snap.connectorSeconds
+      if (cost <= maxSec && cost < (costs.get(key) ?? Infinity)) {
+        costs.set(key, cost)
+        heap.push({ cost, nodeIdx: edge.aIdx, nextIdx, ownerIdx })
+      }
+    }
+  }
+
+  while (heap.size > 0) {
+    const current = heap.pop()
+    const curKey = current.nodeIdx * keyStride + (current.nextIdx + 1)
+    if (current.cost !== costs.get(curKey)) continue
+
+    if (current.cost < reachedNodeCosts[current.nodeIdx]) {
+      reachedNodeCosts[current.nodeIdx] = current.cost
+      reachedNodeOwner[current.nodeIdx] = current.ownerIdx
+    }
+
+    const incomingIndices = reverseAdj[current.nodeIdx]
+    if (!incomingIndices) continue
+    const nodeIdStr = nodeIdsStr[current.nodeIdx]
+    for (let i = 0; i < incomingIndices.length; i += 1) {
+      const inIdx = incomingIndices[i]
+      const inEdge = edges[inIdx]
+      if (!allowedTurn(restrictions, nodeIdStr, inEdge, current.nextIdx, edges)) continue
+      const total = current.cost + inEdge.secondsByScenario[scenarioKey]
+      if (total > maxSec) continue
+      const nextKey = inEdge.aIdx * keyStride + (inIdx + 1)
+      if (total < (costs.get(nextKey) ?? Infinity)) {
+        costs.set(nextKey, total)
+        heap.push({ cost: total, nodeIdx: inEdge.aIdx, nextIdx: inIdx, ownerIdx: current.ownerIdx })
+      }
+    }
+  }
+
+  return { nodeCosts: reachedNodeCosts, nodeOwnerIdx: reachedNodeOwner }
 }
 
 export function computeTravelSecondsFromSnap(originSnap, targetSnap, reachedNodeCosts, edges, scenarioKey) {
@@ -773,33 +1045,66 @@ export function findNearestGrid(coords, hexItems) {
   return best
 }
 
-let cachedRouter = null
-let cachedAssetRoot = ''
+const MAX_CACHED_ROUTERS = 2
+const cachedRoutersByKey = new Map()
 
-export function getSiteSelectionRouter() {
+export function clearSiteSelectionRouterCache() {
+  cachedRoutersByKey.clear()
+}
+
+export function getSiteSelectionRouter(regionId = DEFAULT_REGION_ID) {
   const root = assetRoot()
-  if (cachedRouter && cachedAssetRoot === root) {
-    return cachedRouter
+  const { defaultRegion, regions } = loadRegionsRegistry()
+  const targetRegion = typeof regionId === 'string' && regionId.trim() ? regionId.trim() : defaultRegion
+  const cacheKey = `${root}::${targetRegion}`
+  if (cachedRoutersByKey.has(cacheKey)) {
+    const existing = cachedRoutersByKey.get(cacheKey)
+    // 刷新 LRU 顺序，避免频繁切大城市造成常驻进程内存堆积
+    cachedRoutersByKey.delete(cacheKey)
+    cachedRoutersByKey.set(cacheKey, existing)
+    if (existing?.regionContext) {
+      setActiveRegionRouterContext(existing.regionContext)
+    }
+    return existing
   }
 
-  const boundaryPath = path.join(root, '02_研究区基础数据/boundary/weidu_boundary.geojson')
-  const poisPath = path.join(root, '02_研究区基础数据/pois/pois.geojson')
-  const networkPath = path.join(root, '02_研究区基础数据/roads/road_network.json')
-  const s06RoadsPath = path.join(root, '99_新数据待整理/魏都区路网速度与拥堵情景_S06_20261124/weidu_roads_speed_scenarios.geojson')
-  const stationsPath = path.join(root, '99_新数据待整理/魏都区充电站247情景补全_S04_20261122/charging_stations_247_s04_enriched.geojson')
-  const buildingsPath = path.join(root, ASSET_FILES.buildings3d)
-  const waterPath = path.join(root, ASSET_FILES.waterPolygons)
-  const sitingContextPath = path.join(root, ASSET_FILES.sitingContext)
+  const boundaryPath = resolveRegionAssetFile(targetRegion, 'boundary')
+  const poisPath = resolveRegionAssetFile(targetRegion, 'pois')
+  const networkPath = resolveRegionAssetFile(targetRegion, 'roadNetwork')
+  const s06RoadsPath = resolveRegionAssetFile(targetRegion, 'roadSpeeds')
+  const stationsPath = resolveRegionAssetFile(targetRegion, 'stations')
+  const buildingsPath = resolveRegionAssetFile(targetRegion, 'buildings3d')
+  const waterPath = resolveRegionAssetFile(targetRegion, 'waterPolygons')
+  const sitingContextPath = resolveRegionAssetFile(targetRegion, 'sitingContext')
+
+  if (!boundaryPath || !poisPath || !networkPath || !s06RoadsPath || !stationsPath) {
+    throw new Error(`研究区 ${targetRegion} 缺少必要的选址核心资产配置`)
+  }
 
   const boundaryGeoJSON = JSON.parse(fs.readFileSync(boundaryPath, 'utf8'))
+  const regionMeta = regions[targetRegion] || {}
+  const analysisGridSideM = Number.isFinite(Number(regionMeta.analysis_grid_side_m))
+    && Number(regionMeta.analysis_grid_side_m) >= HEX_SIDE_DEFAULT_M
+    ? Number(regionMeta.analysis_grid_side_m)
+    : HEX_SIDE_DEFAULT_M
+  const regionContext = createRegionRouterContext({
+    regionId: targetRegion,
+    regionName: regionMeta.name || targetRegion,
+    boundaryGeoJSON,
+    coreWgs84: regionMeta.center_wgs84,
+    economics: regionMeta.economics || null,
+    analysisGridSideM,
+  })
+  setActiveRegionRouterContext(regionContext)
+
   const poisGeoJSON = JSON.parse(fs.readFileSync(poisPath, 'utf8'))
   const networkJSON = JSON.parse(fs.readFileSync(networkPath, 'utf8'))
   const s06RoadsGeoJSON = JSON.parse(fs.readFileSync(s06RoadsPath, 'utf8'))
   const stationsGeoJSON = JSON.parse(fs.readFileSync(stationsPath, 'utf8'))
-  const buildingPolys = fs.existsSync(buildingsPath)
+  const buildingPolys = buildingsPath && fs.existsSync(buildingsPath)
     ? indexGeoJsonPolygonsMetric(JSON.parse(fs.readFileSync(buildingsPath, 'utf8')))
     : []
-  const waterPolys = fs.existsSync(waterPath)
+  const waterPolys = waterPath && fs.existsSync(waterPath)
     ? indexGeoJsonPolygonsMetric(JSON.parse(fs.readFileSync(waterPath, 'utf8')))
     : []
 
@@ -808,7 +1113,7 @@ export function getSiteSelectionRouter() {
   const restrictedLandusePolys = []
   const fuelHazardPoints = []
   const osmParkingPoints = []
-  if (fs.existsSync(sitingContextPath)) {
+  if (sitingContextPath && fs.existsSync(sitingContextPath)) {
     const sitingGeo = JSON.parse(fs.readFileSync(sitingContextPath, 'utf8'))
     const resFeatures = []
     const restrictedFeatures = []
@@ -908,7 +1213,7 @@ export function getSiteSelectionRouter() {
 
   const segGrid = buildSegmentIndex(routableEdges, nodeCoordsMetric)
 
-  const hexGridGeo = generateWeiduHexGrid(boundaryGeoJSON, HEX_SIDE_DEFAULT_M)
+  const hexGridGeo = generateWeiduHexGrid(boundaryGeoJSON, analysisGridSideM, { allowLargeScale: true })
   const hexItems = (hexGridGeo.features || []).map(feat => {
     const p = feat.properties || {}
     const centerWgs84 = [p.centerLng, p.centerLat]
@@ -983,8 +1288,10 @@ export function getSiteSelectionRouter() {
     })
   }
 
-  cachedRouter = {
+  const routerObj = {
     root,
+    regionId: targetRegion,
+    regionContext,
     boundaryGeoJSON,
     poisGeoJSON,
     poiGrid,
@@ -1007,8 +1314,13 @@ export function getSiteSelectionRouter() {
     availableBaseStations,
     parkingPois,
   }
-  cachedAssetRoot = root
-  return cachedRouter
+  while (cachedRoutersByKey.size >= MAX_CACHED_ROUTERS) {
+    const oldestKey = cachedRoutersByKey.keys().next().value
+    if (oldestKey === undefined) break
+    cachedRoutersByKey.delete(oldestKey)
+  }
+  cachedRoutersByKey.set(cacheKey, routerObj)
+  return routerObj
 }
 
 function resolveLandUseContext(coordsWgs84, poiGrid) {
@@ -1039,6 +1351,7 @@ const VALID_SCENARIO_KEYS = new Set(SCENARIO_DEFINITIONS.map(s => s.key))
 export function evaluateCustomSitePoint({
   lng,
   lat,
+  region = DEFAULT_REGION_ID,
   scenarioKey = 'weekday_morning',
   radiusM = DEFAULT_SEARCH_RADIUS_M,
   roadCorridorM = BUILDABLE_ROAD_CORRIDOR_M,
@@ -1053,7 +1366,7 @@ export function evaluateCustomSitePoint({
 }) {
   const numLng = Number(lng)
   const numLat = Number(lat)
-  if (!Number.isFinite(numLng) || !Number.isFinite(numLat) || numLng < 110 || numLng > 120 || numLat < 30 || numLat > 38) {
+  if (!Number.isFinite(numLng) || !Number.isFinite(numLat) || numLng < -180 || numLng > 180 || numLat < -90 || numLat > 90) {
     throw new Error('选点经纬度参数无效')
   }
 
@@ -1090,7 +1403,7 @@ export function evaluateCustomSitePoint({
     : (normalizedStationConfig.tier === 'standard' ? 55 : 20)
 
   const safeScenario = VALID_SCENARIO_KEYS.has(scenarioKey) ? scenarioKey : 'weekday_morning'
-  const router = getSiteSelectionRouter()
+  const router = getSiteSelectionRouter(region)
   const clickCoords = [roundTo(numLng, 6), roundTo(numLat, 6)]
   const [cx, cy] = toMeters(clickCoords)
 
@@ -1105,7 +1418,7 @@ export function evaluateCustomSitePoint({
     const zoneId = insideBoundary
       ? (targetHex?.zoneId || classifyWeiduInternalZone(clickCoords[0], clickCoords[1]))
       : null
-    const zoneMeta = WEIDU_INTERNAL_ZONES.find(z => z.id === zoneId) || null
+    const zoneMeta = (activeRegionContext.zones || WEIDU_INTERNAL_ZONES).find(z => z.id === zoneId) || null
 
     let nearestStation = null
     let nearestStationDistM = Infinity
@@ -1599,7 +1912,7 @@ export function evaluateCustomSitePoint({
       const [rmx, rmy] = toMeters(centerWgs84)
       const rHex = findNearestGrid(centerWgs84, router.hexItems)
       const rZoneId = rHex?.zoneId || classifyWeiduInternalZone(centerWgs84[0], centerWgs84[1])
-      const rZoneMeta = WEIDU_INTERNAL_ZONES.find(z => z.id === rZoneId) || null
+      const rZoneMeta = (activeRegionContext.zones || WEIDU_INTERNAL_ZONES).find(z => z.id === rZoneId) || null
       const rSnap = snapMetricPoint(rmx, rmy, CANDIDATE_SNAP_MAX_M, router.segGrid, router.routableEdges, {
         excludeMotorway: true,
       })
@@ -2034,6 +2347,7 @@ const districtBuildableCache = new Map()
 // 全魏都区可建空间总览：复用与单点扫描一致的遥感建筑/水体/安全红线/既有站避让/路网走廊约束，
 // 一次性提取全区连续光滑可建轮廓，供「可建空间」模式一键高亮整个地图的可建区域。
 export function evaluateDistrictBuildableOverview({
+  region = DEFAULT_REGION_ID,
   scenario = 'weekday_morning',
   stationClearanceM = DEFAULT_STATION_CLEARANCE_M,
   roadCorridorM = BUILDABLE_ROAD_CORRIDOR_M,
@@ -2041,7 +2355,7 @@ export function evaluateDistrictBuildableOverview({
   excludeBuildings = true,
   avoidCongestedRoads = false,
 } = {}) {
-  const router = getSiteSelectionRouter()
+  const router = getSiteSelectionRouter(region)
   const safeScenario = typeof scenario === 'string' && scenario.trim() ? scenario.trim() : 'weekday_morning'
   const safeStationClearanceM = Math.max(
     MIN_EXISTING_STATION_CLEARANCE_M,
@@ -2058,6 +2372,7 @@ export function evaluateDistrictBuildableOverview({
   const excludeResidentialZones = Boolean(normalizedStationConfig.excludeResidentialZones)
 
   const cacheKey = [
+    router.regionId || DEFAULT_REGION_ID,
     safeScenario,
     safeStationClearanceM,
     safeRoadCorridorM,

@@ -6,10 +6,19 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend.db import get_db_connection
+from backend.paths import DEFAULT_REGION_ID, is_valid_region_id
 from backend.plans import create_plan, delete_plan, get_plan, list_plans, update_plan
 from backend.routers.auth import require_auth
 
 router = APIRouter(tags=["plans"])
+
+
+def _normalize_region_id(value: str) -> str:
+    """研究区 ID 统一去空白并校验字符范围，避免把非法字符串写进方案表。"""
+    cleaned = value.strip()
+    if not is_valid_region_id(cleaned):
+        raise ValueError("研究区 ID 只能包含小写字母、数字、下划线或短横线")
+    return cleaned
 
 
 class PlanCreateRequest(BaseModel):
@@ -17,6 +26,7 @@ class PlanCreateRequest(BaseModel):
 
     model_config = ConfigDict(allow_inf_nan=False)
 
+    region: str = Field(default=DEFAULT_REGION_ID, min_length=1, max_length=50, description="所属研究区 ID，如 weidu")
     name: str = Field(min_length=1, max_length=100, description="方案名称，如：工作日夜间3站补盲方案")
     scenario: str = Field(default="weekday_night", min_length=1, max_length=50, description="所属情景键")
     threshold_minutes: float = Field(default=10.0, gt=0, allow_inf_nan=False, description="车程阈值（分钟），默认 10")
@@ -34,11 +44,17 @@ class PlanCreateRequest(BaseModel):
             raise ValueError("方案名称与情景键不能为空白")
         return cleaned
 
+    @field_validator("region")
+    @classmethod
+    def validate_region(cls, value: str) -> str:
+        return _normalize_region_id(value)
+
 
 class PlanResponse(BaseModel):
     """单条选址方案的返回结构（含数据库自动生成的 id 与创建时间）。"""
 
     id: int
+    region: str
     name: str
     scenario: str
     threshold_minutes: float
@@ -64,6 +80,7 @@ class PlanUpdateRequest(BaseModel):
 
     model_config = ConfigDict(allow_inf_nan=False)
 
+    region: str | None = Field(default=None, min_length=1, max_length=50, description="新研究区 ID")
     name: str | None = Field(default=None, min_length=1, max_length=100, description="新方案名称")
     scenario: str | None = Field(default=None, min_length=1, max_length=50, description="新情景键")
     threshold_minutes: float | None = Field(default=None, gt=0, allow_inf_nan=False, description="新车程阈值（分钟）")
@@ -83,6 +100,13 @@ class PlanUpdateRequest(BaseModel):
             raise ValueError("方案名称与情景键不能为空白")
         return cleaned
 
+    @field_validator("region")
+    @classmethod
+    def validate_optional_region(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _normalize_region_id(value)
+
 
 class PlanDeleteResponse(BaseModel):
     """删除方案成功时的返回结构。"""
@@ -100,6 +124,7 @@ def create_siting_plan(
     with get_db_connection() as conn:
         saved = create_plan(
             conn,
+            region=payload.region,
             name=payload.name.strip(),
             scenario=payload.scenario.strip(),
             threshold_minutes=payload.threshold_minutes,
@@ -114,15 +139,17 @@ def create_siting_plan(
 
 @router.get("/api/plans", response_model=PlanListResponse)
 def read_siting_plans(
+    region: str | None = Query(default=None, description="按研究区精确筛选，如 weidu"),
     scenario: str | None = Query(default=None, description="按情景精确筛选，如 weekday_night"),
     keyword: str | None = Query(default=None, description="按方案名称或备注模糊搜索"),
     limit: int = Query(default=20, ge=1, le=100, description="每页最多返回条数（1..100）"),
     offset: int = Query(default=0, ge=0, description="跳过前面多少条记录，用于分页"),
 ) -> PlanListResponse:
-    """按情景与关键词分页查询已保存的选址方案（按创建时间倒序）。"""
+    """按研究区、情景与关键词分页查询已保存的选址方案（按创建时间倒序）。"""
     with get_db_connection() as conn:
         items, total = list_plans(
             conn,
+            region=region,
             scenario=scenario,
             keyword=keyword,
             limit=limit,
@@ -154,13 +181,13 @@ def patch_siting_plan(
 ) -> Response | PlanResponse:
     """局部更新单条方案（PATCH，受登录门禁保护）：仅修改请求体中显式传入的字段。"""
     updates = payload.model_dump(exclude_unset=True)
-    for non_null_field in ("name", "scenario", "threshold_minutes", "max_stations", "selected_candidate_ids", "note"):
+    for non_null_field in ("region", "name", "scenario", "threshold_minutes", "max_stations", "selected_candidate_ids", "note"):
         if non_null_field in updates and updates[non_null_field] is None:
             return JSONResponse(
                 status_code=422,
                 content={"error": f"字段 {non_null_field} 不能为空值 null"},
             )
-    for text_field in ("name", "scenario", "note"):
+    for text_field in ("region", "name", "scenario", "note"):
         if text_field in updates and isinstance(updates[text_field], str):
             updates[text_field] = updates[text_field].strip()
 

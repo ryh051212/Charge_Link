@@ -3,22 +3,26 @@
 核心学习点：
 1. 全部 SQL 均采用 psycopg2 的 %s 参数化占位符，绝不用 f-string 拼接用户输入，彻底防 SQL 注入。
 2. 建表与建索引使用 IF NOT EXISTS，首次调用自动初始化、重复调用安全幂等。
-3. 列表查询支持按情景筛选、关键词模糊搜索（ILIKE）与 LIMIT/OFFSET 分页，并同步用 COUNT(*) 查真实总数。
+3. 列表查询支持按研究区与情景筛选、关键词模糊搜索（ILIKE）与 LIMIT/OFFSET 分页，并同步用 COUNT(*) 查真实总数。
 4. 局部更新（PATCH）使用“列名白名单 + 只更新传入字段”，绝不误改未传字段，也防止注入非法列名。
 """
 import json
 import threading
+
+from backend.paths import DEFAULT_REGION_ID
 
 _plans_schema_lock = threading.Lock()
 _plans_schema_dsns: set[str] = set()
 
 # 建表 + 复合索引 SQL：
 # - id SERIAL PRIMARY KEY：自增主键
+# - region：方案所属研究区；旧表升级时用 ADD COLUMN IF NOT EXISTS 补列并把历史方案归到默认研究区
 # - selected_candidate_ids JSONB：PostgreSQL 原生二进制 JSON，直接存候选点列表
 # - idx_siting_plans_scenario_created：按情景查最近方案时走索引，避免全表扫描
 CREATE_PLANS_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS siting_plans (
     id SERIAL PRIMARY KEY,
+    region VARCHAR(50) NOT NULL DEFAULT 'weidu',
     name VARCHAR(100) NOT NULL,
     scenario VARCHAR(50) NOT NULL DEFAULT 'weekday_night',
     threshold_minutes DOUBLE PRECISION NOT NULL DEFAULT 10.0,
@@ -31,6 +35,8 @@ CREATE TABLE IF NOT EXISTS siting_plans (
 );
 ALTER TABLE siting_plans
     ADD COLUMN IF NOT EXISTS snapshot JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE siting_plans
+    ADD COLUMN IF NOT EXISTS region VARCHAR(50) NOT NULL DEFAULT 'weidu';
 CREATE INDEX IF NOT EXISTS idx_siting_plans_scenario_created
     ON siting_plans (scenario, created_at DESC);
 """
@@ -38,6 +44,7 @@ CREATE INDEX IF NOT EXISTS idx_siting_plans_scenario_created
 # 固定返回列顺序，保证各条 SELECT / RETURNING 映射到字典时字段一一对应
 _PLAN_COLUMNS = (
     "id",
+    "region",
     "name",
     "scenario",
     "threshold_minutes",
@@ -52,6 +59,7 @@ _PLAN_COLUMNS = (
 # 允许通过 PATCH 局部更新的列白名单（绝不允许改 id 和 created_at，也防止拼入非法列名）
 _UPDATABLE_COLUMNS = frozenset(
     {
+        "region",
         "name",
         "scenario",
         "threshold_minutes",
@@ -68,6 +76,7 @@ def _row_to_plan_dict(row: tuple) -> dict:
     """把数据库返回的一行元组转换成前端易读的普通字典。"""
     (
         plan_id,
+        region,
         name,
         scenario,
         threshold_min,
@@ -90,6 +99,7 @@ def _row_to_plan_dict(row: tuple) -> dict:
 
     return {
         "id": int(plan_id),
+        "region": region or DEFAULT_REGION_ID,
         "name": name,
         "scenario": scenario,
         "threshold_minutes": float(threshold_min),
@@ -128,18 +138,20 @@ def create_plan(
     coverage_rate: float | None,
     note: str = "",
     snapshot: dict | None = None,
+    region: str = DEFAULT_REGION_ID,
 ) -> dict:
     """新增一条选址方案（Create），利用 RETURNING 直接拿回数据库生成的自增 id 和时间。"""
     ensure_plans_table(conn)
     sql = f"""
     INSERT INTO siting_plans (
-        name, scenario, threshold_minutes, max_stations,
+        region, name, scenario, threshold_minutes, max_stations,
         selected_candidate_ids, coverage_rate, note, snapshot
     )
-    VALUES (%s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb)
+    VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb)
     RETURNING {', '.join(_PLAN_COLUMNS)};
     """
     params = (
+        region,
         name,
         scenario,
         threshold_minutes,
@@ -158,6 +170,7 @@ def create_plan(
 def list_plans(
     conn,
     *,
+    region: str | None = None,
     scenario: str | None = None,
     keyword: str | None = None,
     limit: int = 50,
@@ -169,6 +182,10 @@ def list_plans(
     # 动态拼接 WHERE 子句：条件片段全由后端代码写死，用户输入值一律放进 where_params 走 %s
     where_clauses: list[str] = []
     where_params: list = []
+
+    if region and region.strip():
+        where_clauses.append("region = %s")
+        where_params.append(region.strip())
 
     if scenario and scenario.strip():
         where_clauses.append("scenario = %s")

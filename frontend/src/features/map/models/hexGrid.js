@@ -6,19 +6,21 @@
 const EARTH_RADIUS_M = 6371008.8
 
 // 六边形边长限制范围（单位：米）：
-// - 限定在 500 ~ 800 m 之间，兼顾研究区尺度下的步行/短途可达粒度与空间统计稳定性。
+// - 默认研究区滑块限定在 500 ~ 800 m；大城市模式通过 allowLargeScale 放宽至 500 ~ 2000 m。
 export const HEX_SIDE_MIN_M = 500
 export const HEX_SIDE_MAX_M = 800
+export const HEX_SIDE_LARGE_MAX_M = 2000
 export const HEX_SIDE_STEP_M = 50
 export const HEX_SIDE_DEFAULT_M = 500
 
-// 把任意用户输入或程序传入的边长约束到 [HEX_SIDE_MIN_M, HEX_SIDE_MAX_M] 安全区间内
-export function clampHexSideLength(value) {
+// 把任意用户输入或程序传入的边长约束到安全区间内
+export function clampHexSideLength(value, options = {}) {
   const numeric = Number(value)
   if (!Number.isFinite(numeric)) return HEX_SIDE_DEFAULT_M
+  const maxSide = options?.allowLargeScale ? HEX_SIDE_LARGE_MAX_M : HEX_SIDE_MAX_M
   const rounded = Math.round(numeric)
   if (rounded < HEX_SIDE_MIN_M) return HEX_SIDE_MIN_M
-  if (rounded > HEX_SIDE_MAX_M) return HEX_SIDE_MAX_M
+  if (rounded > maxSide) return maxSide
   return rounded
 }
 
@@ -180,8 +182,8 @@ function hexIntersectsPolygons(hexCenter, hexRing, projectedPolygons) {
 }
 
 // 根据研究区边界（WGS84）和指定边长（米），生成覆盖边界内的平顶正六边形 GeoJSON（WGS84）
-export function generateWeiduHexGrid(boundaryGeoJSON, requestedSideLengthM = HEX_SIDE_DEFAULT_M) {
-  const sideLengthM = clampHexSideLength(requestedSideLengthM)
+export function generateWeiduHexGrid(boundaryGeoJSON, requestedSideLengthM = HEX_SIDE_DEFAULT_M, options = {}) {
+  const sideLengthM = clampHexSideLength(requestedSideLengthM, options)
   const rawPolygons = extractPolygonList(boundaryGeoJSON)
 
   if (rawPolygons.length === 0) {
@@ -292,6 +294,7 @@ export function generateWeiduHexGrid(boundaryGeoJSON, requestedSideLengthM = HEX
           col,
           row,
           sideLengthM: s,
+          perimeterM:Number((6*s).toFixed(4)),
           areaKm2: Number(hexAreaKm2(s).toFixed(4)),
           centerLng: Number(centerLngLat[0].toFixed(6)),
           centerLat: Number(centerLngLat[1].toFixed(6)),
@@ -334,6 +337,7 @@ export function extractGridFeatureSummary(feature) {
   return {
     gridId: props.gridId.trim(),
     sideLengthM: toFiniteNumberOrNull(props.sideLengthM),
+    perimeterM:toFiniteNumberOrNull(props.perimeterM),
     areaKm2: toFiniteNumberOrNull(props.areaKm2),
     centerLng: toFiniteNumberOrNull(props.centerLng),
     centerLat: toFiniteNumberOrNull(props.centerLat),

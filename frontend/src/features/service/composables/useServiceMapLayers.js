@@ -66,6 +66,7 @@ export function useServiceMapLayers({
   getOperationalImpact = null,
   rawStationsWgs84: externalRawStationsWgs84 = null,
   rawPoisWgs84,
+  regionId = () => '',
   focusStation,
   onSelectInboxStation = null,
   updateSelectedServiceStationProjection,
@@ -356,15 +357,16 @@ export function useServiceMapLayers({
     const controller = new AbortController()
     stationAbortController = controller
 
+    const requestedRegion = regionId()
     stationsLoading.value = true
     stationsError.value = ''
 
     try {
       const [rawStationsResult, dedupStationsResult] = await Promise.allSettled([
-        fetchWeiduStations({ signal: controller.signal }),
-        fetchWeiduDedupStations({ signal: controller.signal }),
+        fetchWeiduStations({ region: requestedRegion, signal: controller.signal }),
+        fetchWeiduDedupStations({ region: requestedRegion, signal: controller.signal }),
       ])
-      if (controller.signal.aborted || isUnmounted()) return
+      if (controller.signal.aborted || requestedRegion !== regionId() || isUnmounted()) return
       if (rawStationsResult.status !== 'fulfilled') {
         throw rawStationsResult.reason
       }
@@ -634,14 +636,16 @@ export function useServiceMapLayers({
   }
 
   async function loadServiceVoronoiData({ force = false } = {}) {
+    const activeRegion = regionId() || 'weidu'
     const scenarioKey = buildRoadScenarioKey(dayType(), timePeriod())
+    const cacheKey = `${activeRegion}::${scenarioKey}`
     voronoiAbortController?.abort()
     voronoiAbortController = null
     if (force) {
-      voronoiCacheByScenario.delete(scenarioKey)
+      voronoiCacheByScenario.delete(cacheKey)
     }
 
-    const cached = voronoiCacheByScenario.get(scenarioKey)
+    const cached = voronoiCacheByScenario.get(cacheKey)
     if (cached) {
       serviceVoronoiPayload.value = cached
       rebuildVoronoiPolygonsIfReady()
@@ -654,9 +658,9 @@ export function useServiceMapLayers({
     voronoiAbortController = controller
 
     try {
-      const payload = await fetchServiceVoronoi(scenarioKey, { signal: controller.signal })
-      if (controller.signal.aborted || isUnmounted()) return
-      voronoiCacheByScenario.set(scenarioKey, payload)
+      const payload = await fetchServiceVoronoi(scenarioKey, { region: activeRegion, signal: controller.signal })
+      if (controller.signal.aborted || activeRegion !== (regionId() || 'weidu') || isUnmounted()) return
+      voronoiCacheByScenario.set(cacheKey, payload)
       serviceVoronoiPayload.value = payload
       rebuildVoronoiPolygonsIfReady()
     } catch (error) {
@@ -743,12 +747,13 @@ export function useServiceMapLayers({
     const controller = new AbortController()
     roadAbortController = controller
 
+    const requestedRegion = regionId()
     try {
       const [roadGeo, annotations] = await Promise.all([
-        fetchWeiduRoadSpeeds({ signal: controller.signal }),
-        fetchStationRoadAnnotations({ signal: controller.signal }),
+        fetchWeiduRoadSpeeds({ region: requestedRegion, signal: controller.signal }),
+        fetchStationRoadAnnotations({ region: requestedRegion, signal: controller.signal }),
       ])
-      if (controller.signal.aborted || isUnmounted()) return
+      if (controller.signal.aborted || requestedRegion !== regionId() || isUnmounted()) return
 
       rawRoadSpeedsWgs84.value = roadGeo
       stationRoadAnnotations.value = annotations
@@ -833,6 +838,41 @@ export function useServiceMapLayers({
     },
   )
 
+  function resetServiceOverlaysForRegionChange() {
+    stationAbortController?.abort()
+    stationAbortController = null
+    roadAbortController?.abort()
+    roadAbortController = null
+    voronoiAbortController?.abort()
+    voronoiAbortController = null
+    voronoiCacheByScenario.clear()
+    stationsLoaded.value = false
+    stationTotalCount.value = 0
+    stationsError.value = ''
+    selectedServiceStationId.value = ''
+    activeSingleVoronoiId.value = ''
+    selectedRoadOsmId.value = ''
+    rawStationsWgs84.value = null
+    rawDedupStationsWgs84.value = null
+    rawRoadSpeedsWgs84.value = null
+    stationRoadAnnotations.value = null
+    serviceVoronoiPayload.value = null
+    clearRoadOverlays()
+    clearVoronoiOverlays()
+    const map = getMap()
+    if (map) {
+      if (selectedServiceHaloMarker) {
+        map.remove(selectedServiceHaloMarker)
+        selectedServiceHaloMarker = null
+      }
+      stationMarkerItems = []
+      if (stationOverlayGroup) {
+        map.remove(stationOverlayGroup)
+        stationOverlayGroup = null
+      }
+    }
+  }
+
   function dispose() {
     stationAbortController?.abort()
     stationAbortController = null
@@ -912,6 +952,7 @@ export function useServiceMapLayers({
     focusRoad,
     setServiceMapMode,
     setVoronoiMode,
+    resetServiceOverlaysForRegionChange,
     dispose,
   }
 }

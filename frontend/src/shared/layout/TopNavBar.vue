@@ -99,6 +99,14 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  regions: {
+    type: Array,
+    default: () => [],
+  },
+  activeRegionId: {
+    type: String,
+    default: 'weidu',
+  },
 })
 
 const emit = defineEmits([
@@ -123,6 +131,8 @@ const emit = defineEmits([
   'sse-status-change',
   'session-expired',
   'logout',
+  'select-region',
+  'open-region-compare',
 ])
 
 const isMonitoringTab = computed(() => props.activeTab === 'monitoring')
@@ -131,10 +141,31 @@ const isInboxTab = computed(() => props.activeTab === 'inbox')
 
 const toolsMenuOpen = ref(false)
 const toolsMenuRef = ref(null)
+const regionMenuOpen = ref(false)
+const regionMenuRef = ref(null)
 const userMenuOpen = ref(false)
+
+const activeRegionItem = computed(() => (
+  props.regions.find(item => item.id === props.activeRegionId)
+  || props.regions[0]
+  || { id: props.activeRegionId || 'weidu', name: '魏都区', city: '许昌市', is_simulated: false }
+))
+
+const activeRegionLabel = computed(() => activeRegionItem.value.name || '魏都区')
+
+function handleSelectRegion(regionId) {
+  regionMenuOpen.value = false
+  if (!regionId || regionId === props.activeRegionId) return
+  emit('select-region', regionId)
+}
+
+function handleOpenRegionCompare() {
+  regionMenuOpen.value = false
+  emit('open-region-compare')
+}
 const userMenuRef = ref(null)
 const profileModalOpen = ref(false)
-const profileInitialNav = ref('overview')
+const profileInitialNav = ref('analysis')
 const unreadReportCount = ref(0)
 const sseConnected = ref(false)
 const liveReportEvent = ref(null)
@@ -326,7 +357,7 @@ function toggleUserMenu() {
   }
 }
 
-function handleOpenProfileMore(initialNav = 'overview') {
+function handleOpenProfileMore(initialNav = 'analysis') {
   toolsMenuOpen.value = false
   userMenuOpen.value = false
   profileInitialNav.value = initialNav
@@ -368,6 +399,9 @@ function handleExitMeasureTool() {
 }
 
 function handleDocClick(event) {
+  if (regionMenuOpen.value && regionMenuRef.value && !regionMenuRef.value.contains(event.target)) {
+    regionMenuOpen.value = false
+  }
   if (toolsMenuOpen.value && toolsMenuRef.value && !toolsMenuRef.value.contains(event.target)) {
     toolsMenuOpen.value = false
   }
@@ -379,7 +413,8 @@ function handleDocClick(event) {
 function handleDocKeydown(event) {
   if (profileModalOpen.value) return
   if (event.key === 'Escape') {
-    if (toolsMenuOpen.value || userMenuOpen.value) {
+    if (regionMenuOpen.value || toolsMenuOpen.value || userMenuOpen.value) {
+      regionMenuOpen.value = false
       toolsMenuOpen.value = false
       userMenuOpen.value = false
       event.preventDefault()
@@ -445,6 +480,60 @@ onBeforeUnmount(() => {
           </svg><span class="brand-link">Link</span>
         </span>
       </a>
+
+      <!-- 研究区切换胶囊与跨区迁移对比入口 -->
+      <div ref="regionMenuRef" class="region-switcher">
+        <button
+          type="button"
+          class="region-pill-btn"
+          :class="{ 'is-open': regionMenuOpen, 'is-demo': activeRegionItem.is_simulated }"
+          :aria-expanded="regionMenuOpen"
+          aria-label="切换研究区或查看跨区对比"
+          @click="regionMenuOpen = !regionMenuOpen"
+        >
+          <svg class="region-pin-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M8 1.8a4.4 4.4 0 0 1 4.4 4.4c0 3-4.4 8-4.4 8S3.6 9.2 3.6 6.2A4.4 4.4 0 0 1 8 1.8Z" stroke="currentColor" stroke-width="1.35" />
+            <circle cx="8" cy="6.2" r="1.4" fill="currentColor" />
+          </svg>
+          <span class="region-pill-text">{{ activeRegionLabel }}</span>
+          <svg class="region-caret-ico" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <path d="m3 4.5 3 3 3-3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+
+        <div v-if="regionMenuOpen" class="region-dropdown" role="menu">
+          <div class="region-dropdown-head">切换分析研究区</div>
+          <button
+            v-for="reg in (props.regions.length ? props.regions : [activeRegionItem])"
+            :key="reg.id"
+            type="button"
+            role="menuitemradio"
+            class="region-option"
+            :class="{ 'is-active': reg.id === props.activeRegionId }"
+            :aria-checked="reg.id === props.activeRegionId"
+            @click="handleSelectRegion(reg.id)"
+          >
+            <div class="region-option-main">
+              <span class="region-option-name">{{ reg.name }}</span>
+              <span class="region-option-city">{{ reg.city }} {{ reg.district }}</span>
+            </div>
+            <span class="region-option-tag" :class="reg.is_simulated ? 'is-sim' : 'is-base'">
+              {{ reg.is_simulated ? '示范区' : '基准' }}
+            </span>
+          </button>
+
+          <div class="region-dropdown-divider"></div>
+          <button
+            type="button"
+            role="menuitem"
+            class="region-compare-entry"
+            @click="handleOpenRegionCompare"
+          >
+            <span>跨区迁移对比…</span>
+            <span class="region-compare-sub">覆盖率与选址增益</span>
+          </button>
+        </div>
+      </div>
     </div>
 
     <!-- 中区：左置平铺「工作日/周末 + 4 节点拖拉时间滑条」 + 右置 Felt 空间测量下拉菜单 -->
@@ -522,15 +611,7 @@ onBeforeUnmount(() => {
         
       </div>
       
-      <button
-  v-if="props.activeTab === 'monitoring'"
-  :disabled="props.dayType === 'weekend' && props.timePeriod === 'night'"
-  type="button"
-  style="background: #2563eb; color: white; padding: 8px; flex-shrink: 0;"
-  @click="switchWeekendNight"
->
-  周末夜间
-</button>
+      
       <span
       
         v-if="isMonitoringTab && props.roadScenario"
@@ -583,8 +664,8 @@ onBeforeUnmount(() => {
           </svg>
         </button>
         <div class="felt-hover-tip" role="tooltip">
-          <strong>复位魏都区全景</strong>
-          <span>重置地图居中并贴合许昌魏都区研究边界</span>
+          <strong>复位{{ activeRegionLabel }}全景</strong>
+          <span>重置地图居中并贴合当前研究区边界</span>
         </div>
       </div>
 
@@ -821,7 +902,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="gac-more-btn"
-                @click="handleOpenProfileMore('overview')"
+                @click="handleOpenProfileMore('analysis')"
               >
                 <svg class="gac-signout-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
                   <rect x="2.6" y="3.2" width="12.8" height="11.6" rx="2.4" stroke="currentColor" stroke-width="1.45" />
@@ -860,9 +941,12 @@ onBeforeUnmount(() => {
       :unread-report-count="unreadReportCount"
       :sse-connected="sseConnected"
       :live-report-event="liveReportEvent"
+      :regions="props.regions"
+      :active-region-id="props.activeRegionId"
       @unread-count-change="cnt => { unreadReportCount = cnt }"
       @focus-report-location="payload => emit('focus-report-location', payload)"
       @collab-event="evt => emit('collab-live-event', evt)"
+      @open-plans-library="() => { profileModalOpen = false; emit('open-site-plans') }"
       @close="() => { profileModalOpen = false; emit('collab-live-event', { name: 'collab.refresh', payload: {} }) }"
     />
   </div>
@@ -1808,5 +1892,215 @@ onBeforeUnmount(() => {
   color: var(--text-primary, #18181b);
   cursor: pointer;
   transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.region-switcher {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.region-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  max-width: 132px;
+  padding: 0 8px 0 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  background: rgba(248, 250, 252, 0.85);
+  color: #334155;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.region-pill-btn:hover,
+.region-pill-btn.is-open {
+  background: #ffffff;
+  border-color: rgba(37, 99, 235, 0.4);
+  color: #0f172a;
+}
+
+.region-pill-btn.is-demo {
+  border-color: rgba(217, 119, 6, 0.35);
+  background: rgba(254, 243, 199, 0.55);
+  color: #92400e;
+}
+
+.region-pin-ico {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  color: #2563eb;
+}
+
+.region-pill-btn.is-demo .region-pin-ico {
+  color: #d97706;
+}
+
+.region-pill-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.region-caret-ico {
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+  opacity: 0.7;
+}
+
+.region-dropdown {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  width: 248px;
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  background: #ffffff;
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.16);
+  z-index: 120;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.region-dropdown-head {
+  padding: 4px 8px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #64748b;
+}
+
+.region-option {
+  width: 100%;
+  padding: 7px 8px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  color: #0f172a;
+}
+
+.region-option:hover {
+  background: #f1f5f9;
+}
+
+.region-option.is-active {
+  background: rgba(37, 99, 235, 0.08);
+  color: #1d4ed8;
+}
+
+.region-option-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.region-option-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.region-option-city {
+  font-size: 11px;
+  color: #64748b;
+}
+
+.region-option-tag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.region-option-tag.is-base {
+  background: rgba(16, 185, 129, 0.12);
+  color: #047857;
+}
+
+.region-option-tag.is-sim {
+  background: rgba(245, 158, 11, 0.14);
+  color: #b45309;
+}
+
+.region-dropdown-divider {
+  height: 1px;
+  margin: 4px 2px;
+  background: rgba(15, 23, 42, 0.08);
+}
+
+.region-compare-entry {
+  width: 100%;
+  padding: 7px 8px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: #2563eb;
+  cursor: pointer;
+}
+
+.region-compare-entry:hover {
+  background: rgba(37, 99, 235, 0.08);
+}
+
+.region-compare-sub {
+  font-size: 11px;
+  font-weight: 400;
+  color: #64748b;
+}
+
+:global(:root[data-theme="dark"]) .region-pill-btn {
+  background: rgba(39, 39, 42, 0.88);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #e4e4e7;
+}
+
+:global(:root[data-theme="dark"]) .region-pill-btn.is-demo {
+  background: rgba(217, 119, 6, 0.22);
+  border-color: rgba(251, 191, 36, 0.4);
+  color: #fde68a;
+}
+
+:global(:root[data-theme="dark"]) .region-dropdown {
+  background: #1c1c21;
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+:global(:root[data-theme="dark"]) .region-option {
+  color: #f4f4f5;
+}
+
+:global(:root[data-theme="dark"]) .region-option:hover {
+  background: rgba(255, 255, 255, 0.07);
+}
+
+:global(:root[data-theme="dark"]) .region-option.is-active {
+  background: rgba(59, 130, 246, 0.18);
+  color: #93c5fd;
+}
+
+:global(:root[data-theme="dark"]) .region-dropdown-divider {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+:global(:root[data-theme="dark"]) .region-compare-entry {
+  color: #60a5fa;
 }
 </style>

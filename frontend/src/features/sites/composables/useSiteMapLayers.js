@@ -31,6 +31,7 @@ export function useSiteMapLayers({
   isSitesTab,
   is3DMode,
   getWeidu3DRef,
+  regionId = () => '',
   siteSelectionContext,
   siteGrid,
   getActiveGridOrigin,
@@ -155,13 +156,14 @@ export function useSiteMapLayers({
     substationsAbortController?.abort()
     const controller = new AbortController()
     substationsAbortController = controller
+    const requestedRegion = regionId()
 
     try {
       const [pointsGeo, polygonsGeo] = await Promise.all([
-        fetchWeiduSubstations({ shape: 'points', signal: controller.signal }),
-        fetchWeiduSubstations({ shape: 'polygons', signal: controller.signal }),
+        fetchWeiduSubstations({ shape: 'points', region: requestedRegion, signal: controller.signal }),
+        fetchWeiduSubstations({ shape: 'polygons', region: requestedRegion, signal: controller.signal }),
       ])
-      if (isUnmounted() || !getMap() || !getAMap()) return
+      if (controller.signal.aborted || requestedRegion !== regionId() || isUnmounted() || !getMap() || !getAMap()) return
 
       if (substationOverlayGroup) {
         map.remove(substationOverlayGroup)
@@ -943,6 +945,20 @@ export function useSiteMapLayers({
     },
   )
 
+  function resetSubstationsForRegionChange() {
+    substationsAbortController?.abort()
+    substationsAbortController = null
+    substationsLoaded = false
+    substationsPointsGeojson.value = null
+    substationPointsWgs84 = []
+    substationMarkers.length = 0
+    const map = getMap()
+    if (map && substationOverlayGroup) {
+      map.remove(substationOverlayGroup)
+      substationOverlayGroup = null
+    }
+  }
+
   function dispose() {
     if (curtainCenterTimer !== null) {
       window.clearTimeout(curtainCenterTimer)
@@ -985,6 +1001,7 @@ export function useSiteMapLayers({
     focusSiteCandidate,
     focusSiteLocation,
     resetLastFittedSiteZoneId,
+    resetSubstationsForRegionChange,
     dispose,
   }
 }

@@ -82,7 +82,7 @@ export function useMapLocation({
 
     map.flyTo({
       center: displayCoord,
-      zoom: 15,
+      zoom: 17,
       bearing: 0,
       pitch: 0,
       duration: 600,

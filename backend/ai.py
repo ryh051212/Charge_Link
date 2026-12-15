@@ -15,10 +15,30 @@ from backend.demand import (
     find_grid_containing_point,
     get_scenario_demand_snapshot,
 )
-from backend.paths import SCENARIO_KEYS, asset_root, resolve_asset_file, resolve_scenario_asset_key
+from backend.error_reports import list_error_reports
+from backend.paths import (
+    DEFAULT_REGION_ID,
+    SCENARIO_KEYS,
+    asset_root,
+    is_valid_region_id,
+    list_regions_summary,
+    load_regions_registry,
+    resolve_region_asset_file,
+    resolve_scenario_asset_key,
+)
 from backend.plans import create_plan
-from backend.siting import SitingCandidateInput, SitingGridInput, solve_greedy_max_coverage
-from backend.spatial import find_nearby_stations, parse_station_features
+from backend.siting import (
+    SitingCandidateInput,
+    SitingConstraints,
+    SitingGridInput,
+    compare_greedy_and_exact_siting,
+    solve_greedy_max_coverage,
+)
+from backend.spatial import (
+    find_nearby_stations,
+    find_nearby_stations_from_geojson,
+    parse_station_features,
+)
 
 _BACKEND_DIR = Path(__file__).resolve().parent
 load_dotenv(_BACKEND_DIR / ".env.local", override=False)
@@ -31,13 +51,16 @@ EARTH_RADIUS_M = 6371008.8
 MAX_TOOL_ROUNDS = 3
 
 SYSTEM_PROMPT = (
-    "你是 ChargeLink（许昌市魏都区新能源汽车充电设施规划平台）的智能助手「小可儿」。"
+    "你是 ChargeLink（城市新能源汽车充电设施规划平台）的智能助手「小可儿」。"
     "请用简洁、友好的纯文本中文回答问题，不要使用 **加粗**、## 标题等 Markdown 符号。"
     "1) 当用户要求前往、飞往、定位某个具体地点/商圈/学校/充电站时，必须调用 locate_place 查询真实坐标，严禁猜测经纬度。"
     "2) 当用户询问某地点或坐标周边有哪些充电站、距离多远、快慢充数量或公开状态时，必须调用 query_nearby_stations。"
     "3) 当用户询问高需求热点网格、某网格的需求指数/POI 结构，或 10 分钟覆盖盲区缺口时，必须调用 inspect_grid_demand。"
-    "4) 当用户要求生成、推荐选址方案或新建充电站时，必须调用 generate_siting_plan（已对齐前端 S04 POI 需求权重）再解释结果。"
-    "5) 当用户明确要求把方案保存、存入方案库时，必须调用 save_siting_plan；如尚未生成候选站点，可先调用 generate_siting_plan 再保存。"
+    "4) 当用户要求生成常规选址方案（无预算/配变/排队硬约束）时，调用 generate_siting_plan。"
+    "5) 当用户提出预算上限、配变容量上限、高峰排队限制，或询问贪心解与全局精确最优解的 Gap 时，必须调用 optimize_siting_plan。"
+    "6) 当用户要求对比多个研究区或不同城市的覆盖率、盲区与补盲效益时，必须调用 compare_regions。"
+    "7) 当用户询问故障充电站、封枪/运维异常站点或周边改道建议时，必须调用 inspect_station_ops。"
+    "8) 当用户明确要求把方案保存、存入方案库时，必须调用 save_siting_plan；如尚未生成候选站点，可先调用选址工具再保存。"
 )
 
 SCENARIO_LABELS: dict[str, str] = {
@@ -55,7 +78,7 @@ LOCATE_PLACE_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "locate_place",
-        "description": "在许昌市魏都区本地 POI 与充电站库中检索指定地点的真实 WGS84 经纬度坐标。",
+        "description": "在当前研究区本地 POI 与充电站库中检索指定地点的真实 WGS84 经纬度坐标。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -213,11 +236,108 @@ SAVE_SITING_PLAN_TOOL: dict[str, Any] = {
     },
 }
 
+OPTIMIZE_SITING_PLAN_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "optimize_siting_plan",
+        "description": "在总预算（万元）、配变总负荷（kVA）与高峰排队上限（分钟）等工程硬约束下运行选址优化，并与分支定界全局精确最优解对比回报 Optimality Gap。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "scenario": {
+                    "type": "string",
+                    "enum": list(SCENARIO_KEYS),
+                    "description": "分析情景，默认 weekday_morning",
+                },
+                "max_stations": {
+                    "type": "integer",
+                    "description": "最多新增站数（1..5，默认 3）",
+                },
+                "threshold_minutes": {
+                    "type": "number",
+                    "description": "车程覆盖阈值（分钟，默认 10.0）",
+                },
+                "max_budget_wan": {
+                    "type": "number",
+                    "description": "可选总建设预算上限（万元），例如 250",
+                },
+                "max_total_transformer_kva": {
+                    "type": "number",
+                    "description": "可选新增配变总容量上限（kVA），例如 1600",
+                },
+                "max_queue_minutes": {
+                    "type": "number",
+                    "description": "可选单站高峰排队时长上限（分钟），例如 8",
+                },
+                "station_tier": {
+                    "type": "string",
+                    "enum": ["micro", "standard", "hub"],
+                    "description": "拟建站型规模：micro（微型4枪60kW）/ standard（标准10枪120kW，默认）/ hub（大型20枪240kW）",
+                },
+            },
+            "required": [],
+        },
+    },
+}
+
+COMPARE_REGIONS_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "compare_regions",
+        "description": "横向对比平台已注册的多个研究区/城市在指定情景下的空间面积、网格与站点规模、10 分钟覆盖率、盲区数量及推荐新增 2 站的边际增益。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "scenario": {
+                    "type": "string",
+                    "enum": list(SCENARIO_KEYS),
+                    "description": "对比情景键，默认 weekday_morning",
+                },
+                "region_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选，只对比指定的研究区 ID 列表；不传则对比全部已注册研究区",
+                },
+            },
+            "required": [],
+        },
+    },
+}
+
+INSPECT_STATION_OPS_TOOL: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "inspect_station_ops",
+        "description": "查询当前研究区存在未解决报错单或已封枪的高故障充电站态势，并自动就近推荐可用的改道替代充电站与直线距离。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "station_keyword": {
+                    "type": "string",
+                    "description": "可选站点名称关键词，不传则按未解决故障数与封枪数降序返回重点异常站",
+                },
+                "only_sealed": {
+                    "type": "boolean",
+                    "description": "是否仅返回存在已封枪（bay_sealed=true）的站点，默认 false",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "最多返回异常站点数（1..10，默认 5）",
+                },
+            },
+            "required": [],
+        },
+    },
+}
+
 ALL_AI_TOOLS: list[dict[str, Any]] = [
     LOCATE_PLACE_TOOL,
     QUERY_NEARBY_STATIONS_TOOL,
     INSPECT_GRID_DEMAND_TOOL,
     GENERATE_SITING_PLAN_TOOL,
+    OPTIMIZE_SITING_PLAN_TOOL,
+    COMPARE_REGIONS_TOOL,
+    INSPECT_STATION_OPS_TOOL,
     SAVE_SITING_PLAN_TOOL,
 ]
 
@@ -245,9 +365,13 @@ def _load_ai_config() -> dict[str, str]:
     }
 
 
-def _extract_point_records(asset_key: str, kind: str) -> list[dict[str, Any]]:
+def _extract_point_records(
+    asset_key: str,
+    kind: str,
+    region: str | None = None,
+) -> list[dict[str, Any]]:
     """从受控 GeoJSON 资产文件中提取可检索的点位名称与 WGS84 坐标。"""
-    file_path = resolve_asset_file(asset_key)
+    file_path = resolve_region_asset_file(region, asset_key)
     if file_path is None or not file_path.is_file():
         return []
 
@@ -292,37 +416,50 @@ def _extract_point_records(asset_key: str, kind: str) -> list[dict[str, Any]]:
 
 _places_cache_lock = threading.Lock()
 _places_cache_root: str | None = None
-_places_cache_items: tuple[dict[str, Any], ...] | None = None
+_places_cache_by_region: dict[str, tuple[dict[str, Any], ...]] = {}
 
 
-def _load_searchable_places() -> tuple[dict[str, Any], ...]:
-    """按当前资产根目录缓存本地 POI 与 S08 去重充电站记录；去重站缺失时回退全量站点，全空不永久缓存。"""
-    global _places_cache_root, _places_cache_items
+def _resolve_effective_region_id(region: str | None) -> str:
+    default_region, _ = load_regions_registry()
+    cleaned = (region or "").strip()
+    return cleaned or default_region or DEFAULT_REGION_ID
+
+
+def _load_searchable_places(region: str | None = None) -> tuple[dict[str, Any], ...]:
+    """按资产根目录与研究区隔离缓存本地 POI 与去重充电站记录；去重站缺失时回退全量站点，全空不永久缓存。"""
+    global _places_cache_root
     current_root = str(asset_root())
+    effective_region = _resolve_effective_region_id(region)
     with _places_cache_lock:
-        if _places_cache_items is not None and _places_cache_root == current_root:
-            return _places_cache_items
+        if _places_cache_root == current_root and effective_region in _places_cache_by_region:
+            return _places_cache_by_region[effective_region]
 
-    pois = _extract_point_records("pois", "poi")
-    stations = _extract_point_records("stationsDedup", "station")
+    pois = _extract_point_records("pois", "poi", region=effective_region)
+    stations = _extract_point_records("stationsDedup", "station", region=effective_region)
     if not stations:
-        stations = _extract_point_records("stations", "station")
+        stations = _extract_point_records("stations", "station", region=effective_region)
     combined = tuple([*pois, *stations])
     if combined:
         with _places_cache_lock:
-            _places_cache_root = current_root
-            _places_cache_items = combined
+            if _places_cache_root != current_root:
+                _places_cache_by_region.clear()
+                _places_cache_root = current_root
+            _places_cache_by_region[effective_region] = combined
     return combined
 
 
-def search_local_places(keyword: str, limit: int = 5) -> list[dict[str, Any]]:
+def search_local_places(
+    keyword: str,
+    limit: int = 5,
+    region: str | None = None,
+) -> list[dict[str, Any]]:
     """按关键词在本地 POI 与充电站中检索匹配地点（精确与前缀匹配优先）。"""
     normalized = "".join(keyword.strip().lower().split())
     if not normalized:
         return []
 
     scored: list[tuple[tuple[int, int, int], dict[str, Any]]] = []
-    for item in _load_searchable_places():
+    for item in _load_searchable_places(region=region):
         name_norm = "".join(item["name"].lower().split())
         if normalized not in name_norm:
             continue
@@ -334,51 +471,7 @@ def search_local_places(keyword: str, limit: int = 5) -> list[dict[str, Any]]:
     return [pair[1] for pair in scored[:max(1, limit)]]
 
 
-def _haversine_meters(lng1: float, lat1: float, lng2: float, lat2: float) -> float:
-    """计算两点间 WGS84 球面距离（米），用于数据库离线时回退检索附近站点。"""
-    phi1 = math.radians(lat1)
-    phi2 = math.radians(lat2)
-    d_phi = math.radians(lat2 - lat1)
-    d_lambda = math.radians(lng2 - lng1)
-    a = math.sin(d_phi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * (math.sin(d_lambda / 2.0) ** 2)
-    return EARTH_RADIUS_M * 2.0 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
-
-
-def _find_nearby_stations_from_geojson(
-    *,
-    lng: float,
-    lat: float,
-    radius_m: float,
-    limit: int,
-    public_only: bool,
-) -> list[dict[str, Any]]:
-    file_path = resolve_asset_file("stations")
-    if file_path is None or not file_path.is_file():
-        file_path = resolve_asset_file("stationsDedup")
-    if file_path is None or not file_path.is_file():
-        return []
-
-    try:
-        geojson = json.loads(file_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-
-    results: list[dict[str, Any]] = []
-    for st in parse_station_features(geojson):
-        if public_only and st.get("public_access") is not True:
-            continue
-        dist_m = _haversine_meters(lng, lat, st["lng"], st["lat"])
-        if dist_m > radius_m:
-            continue
-        results.append({
-            **st,
-            "lng": round(float(st["lng"]), 6),
-            "lat": round(float(st["lat"]), 6),
-            "distance_m": round(dist_m, 1),
-        })
-
-    results.sort(key=lambda item: (item["distance_m"], item["station_id"]))
-    return results[:limit]
+_find_nearby_stations_from_geojson = find_nearby_stations_from_geojson
 
 
 def query_nearby_stations_for_ai(
@@ -389,6 +482,7 @@ def query_nearby_stations_for_ai(
     radius_m: float = 1000.0,
     public_only: bool = False,
     limit: int = 5,
+    region: str | None = None,
 ) -> dict[str, Any]:
     """查询指定地点或坐标附近的充电站（优先走 PostGIS 空间索引，不可用时安全回退 GeoJSON）。"""
     safe_radius = max(100.0, min(10000.0, float(radius_m) if math.isfinite(float(radius_m)) else 1000.0))
@@ -397,7 +491,7 @@ def query_nearby_stations_for_ai(
 
     cleaned_kw = str(keyword or "").strip()
     if cleaned_kw:
-        matches = search_local_places(cleaned_kw, limit=1)
+        matches = search_local_places(cleaned_kw, limit=1, region=region)
         if not matches:
             return {"ok": False, "error": f"未找到与「{cleaned_kw}」匹配的地点或充电站"}
         center_name = matches[0]["name"]
@@ -409,20 +503,24 @@ def query_nearby_stations_for_ai(
     if not (-180.0 <= lng <= 180.0 and -90.0 <= lat <= 90.0):
         return {"ok": False, "error": "经纬度超出合法范围"}
 
+    default_region, _ = load_regions_registry()
+    effective_region = _resolve_effective_region_id(region)
+
     source = "postgis"
     items: list[dict[str, Any]] = []
-    try:
-        with get_db_connection() as conn:
-            items = find_nearby_stations(
-                conn,
-                lng=float(lng),
-                lat=float(lat),
-                radius_m=safe_radius,
-                limit=safe_limit,
-                public_only=bool(public_only),
-            )
-    except (DatabaseUnavailableError, psycopg2.Error):
-        items = []
+    if effective_region == default_region:
+        try:
+            with get_db_connection() as conn:
+                items = find_nearby_stations(
+                    conn,
+                    lng=float(lng),
+                    lat=float(lat),
+                    radius_m=safe_radius,
+                    limit=safe_limit,
+                    public_only=bool(public_only),
+                )
+        except (DatabaseUnavailableError, psycopg2.Error):
+            items = []
 
     if not items:
         fallback_items = _find_nearby_stations_from_geojson(
@@ -431,6 +529,7 @@ def query_nearby_stations_for_ai(
             radius_m=safe_radius,
             limit=safe_limit,
             public_only=bool(public_only),
+            region=effective_region,
         )
         if fallback_items:
             items = fallback_items
@@ -451,10 +550,13 @@ def query_nearby_stations_for_ai(
     }
 
 
-def _load_l01_scenario_json(scenario: str) -> tuple[str, dict[str, Any] | None, str | None]:
+def _load_l01_scenario_json(
+    scenario: str,
+    region: str | None = None,
+) -> tuple[str, dict[str, Any] | None, str | None]:
     asset_key = resolve_scenario_asset_key("siteSelection", scenario, "weekday_morning")
     actual_scenario = asset_key.removeprefix("siteSelection_")
-    file_path = resolve_asset_file(asset_key)
+    file_path = resolve_region_asset_file(region, asset_key)
     if file_path is None or not file_path.is_file():
         return actual_scenario, None, f"未找到情景选址数据：{asset_key}"
     try:
@@ -471,10 +573,11 @@ def inspect_grid_demand_for_ai(
     keyword: str = "",
     blind_only: bool = False,
     top_n: int = 5,
+    region: str | None = None,
 ) -> dict[str, Any]:
     """查询指定情景下的网格需求指数、车主规模与 10 分钟覆盖盲区情况。"""
-    actual_scenario, l01_raw, _ = _load_l01_scenario_json(scenario)
-    snap = get_scenario_demand_snapshot(actual_scenario)
+    actual_scenario, l01_raw, _ = _load_l01_scenario_json(scenario, region=region)
+    snap = get_scenario_demand_snapshot(actual_scenario, region=region)
     if not snap.get("ok"):
         return {"ok": False, "error": snap.get("error") or "需求数据暂未就绪"}
 
@@ -484,12 +587,17 @@ def inspect_grid_demand_for_ai(
     target_grid_id = str(grid_id or "").strip().upper()
     cleaned_kw = str(keyword or "").strip()
     if not target_grid_id and cleaned_kw:
-        matches = search_local_places(cleaned_kw, limit=1)
+        matches = search_local_places(cleaned_kw, limit=1, region=region)
         if not matches:
             return {"ok": False, "error": f"未找到与「{cleaned_kw}」匹配的地点"}
-        found_gid = find_grid_containing_point(matches[0]["lng"], matches[0]["lat"], actual_scenario)
+        found_gid = find_grid_containing_point(
+            matches[0]["lng"],
+            matches[0]["lat"],
+            actual_scenario,
+            region=region,
+        )
         if not found_gid:
-            return {"ok": False, "error": f"「{matches[0]['name']}」位于魏都区 500m 需求网格范围之外"}
+            return {"ok": False, "error": f"「{matches[0]['name']}」位于当前研究区 500m 需求网格范围之外"}
         target_grid_id = found_gid
 
     def format_grid_entry(detail: dict[str, Any]) -> dict[str, Any]:
@@ -550,16 +658,19 @@ def inspect_grid_demand_for_ai(
     }
 
 
-def _build_weighted_siting_inputs(
+def build_weighted_siting_inputs(
     l01_raw: dict[str, Any],
     actual_scenario: str,
+    region: str | None = None,
+    *,
+    require_coordinates: bool = True,
 ) -> tuple[list[SitingGridInput], list[SitingCandidateInput], dict[str, dict[str, Any]], bool]:
     """构建与前端 siteSelection.js 同口径的需求加权选址输入（缺少需求数据时回退等权）。"""
     grid_baselines = l01_raw.get("gridBaselines") or {}
     candidates_raw = l01_raw.get("candidates") or []
     travel_map = l01_raw.get("candidateTravelMinutes") or {}
 
-    snap = get_scenario_demand_snapshot(actual_scenario)
+    snap = get_scenario_demand_snapshot(actual_scenario, region=region)
     demand_map: dict[str, float] = {}
     if snap.get("ok"):
         demand_map = {
@@ -591,7 +702,7 @@ def _build_weighted_siting_inputs(
             continue
         cid = str(cand.get("id") or "").strip()
         coords = cand.get("coordinates") or []
-        if not cid or len(coords) < 2:
+        if not cid or (require_coordinates and len(coords) < 2):
             continue
         candidate_by_id[cid] = cand
         raw_times = travel_map.get(cid) or {}
@@ -604,21 +715,29 @@ def _build_weighted_siting_inputs(
     return grids, candidates, candidate_by_id, use_demand_weight
 
 
+_build_weighted_siting_inputs = build_weighted_siting_inputs
+
+
 def run_siting_plan_for_ai(
     max_stations: int = 3,
     scenario: str = "weekday_morning",
     threshold_minutes: float = 10.0,
+    region: str | None = None,
 ) -> dict[str, Any]:
     """基于 L01 真实情景数据与 S04 需求权重运行贪心最大覆盖选址，返回结构化方案供模型解释与前端展示。"""
     clamped_max = max(1, min(5, int(max_stations or 3)))
     raw_threshold = float(threshold_minutes) if threshold_minutes is not None and not isinstance(threshold_minutes, bool) else 10.0
     safe_threshold = raw_threshold if (math.isfinite(raw_threshold) and raw_threshold > 0) else 10.0
 
-    actual_scenario, raw, load_err = _load_l01_scenario_json(scenario)
+    actual_scenario, raw, load_err = _load_l01_scenario_json(scenario, region=region)
     if load_err or raw is None:
         return {"ok": False, "error": load_err or "未找到情景选址数据"}
 
-    grids, candidates, candidate_by_id, demand_weighted = _build_weighted_siting_inputs(raw, actual_scenario)
+    grids, candidates, candidate_by_id, demand_weighted = _build_weighted_siting_inputs(
+        raw,
+        actual_scenario,
+        region=region,
+    )
 
     try:
         result = solve_greedy_max_coverage(
@@ -663,6 +782,403 @@ def run_siting_plan_for_ai(
     }
 
 
+_STATION_TIER_COST_PROFILE: dict[str, dict[str, float]] = {
+    "micro": {"capex_wan": 48.0, "transformer_kva": 200.0, "queue_min": 6.5},
+    "standard": {"capex_wan": 115.0, "transformer_kva": 800.0, "queue_min": 4.2},
+    "hub": {"capex_wan": 320.0, "transformer_kva": 3150.0, "queue_min": 2.4},
+}
+
+_REJECT_REASON_LABELS: dict[str, str] = {
+    "budget_exceeded": "超出总预算上限",
+    "transformer_total_exceeded": "超出配变总容量上限",
+    "transformer_capacity_exceeded": "单站配变容量不足",
+    "queue_limit_exceeded": "高峰排队超出上限",
+}
+
+
+def optimize_siting_plan_for_ai(
+    *,
+    max_stations: int = 3,
+    scenario: str = "weekday_morning",
+    threshold_minutes: float = 10.0,
+    max_budget_wan: float | None = None,
+    max_total_transformer_kva: float | None = None,
+    max_queue_minutes: float | None = None,
+    station_tier: str = "standard",
+    region: str | None = None,
+) -> dict[str, Any]:
+    """在预算/配变/排队硬约束下运行贪心选址，并对照分支定界全局精确最优解计算 Gap。"""
+    clamped_max = max(1, min(5, int(max_stations or 3)))
+    raw_threshold = float(threshold_minutes) if threshold_minutes is not None and not isinstance(threshold_minutes, bool) else 10.0
+    safe_threshold = raw_threshold if (math.isfinite(raw_threshold) and raw_threshold > 0) else 10.0
+    tier_key = station_tier if station_tier in _STATION_TIER_COST_PROFILE else "standard"
+    profile = _STATION_TIER_COST_PROFILE[tier_key]
+
+    actual_scenario, raw, load_err = _load_l01_scenario_json(scenario, region=region)
+    if load_err or raw is None:
+        return {"ok": False, "error": load_err or "未找到情景选址数据"}
+
+    grids, base_candidates, candidate_by_id, demand_weighted = _build_weighted_siting_inputs(
+        raw,
+        actual_scenario,
+        region=region,
+    )
+
+    # 结合片区参考系数为各候选点填充估算单站投资、配变负荷与高峰排队时长
+    zone_cost_factor = {
+        "zone_center": 1.12,
+        "zone_east": 1.05,
+        "zone_south": 0.98,
+        "zone_north": 0.94,
+        "zone_west": 0.90,
+    }
+    enriched_candidates: list[SitingCandidateInput] = []
+    for cand in base_candidates:
+        meta = candidate_by_id.get(cand.candidate_id) or {}
+        factor = zone_cost_factor.get(str(meta.get("zoneId") or ""), 1.0)
+        est_capex = round(profile["capex_wan"] * factor, 1)
+        est_queue = round(profile["queue_min"] * (1.15 if factor > 1.05 else 0.95), 1)
+        enriched_candidates.append(
+            SitingCandidateInput(
+                candidate_id=cand.candidate_id,
+                travel_minutes_by_grid=cand.travel_minutes_by_grid,
+                capex_wan=est_capex,
+                transformer_load_kva=profile["transformer_kva"],
+                estimated_queue_minutes=est_queue,
+            )
+        )
+
+    constraints = SitingConstraints(
+        max_budget_wan=max_budget_wan if isinstance(max_budget_wan, (int, float)) and max_budget_wan >= 0 else None,
+        max_total_transformer_kva=(
+            max_total_transformer_kva
+            if isinstance(max_total_transformer_kva, (int, float)) and max_total_transformer_kva >= 0
+            else None
+        ),
+        max_queue_minutes=(
+            max_queue_minutes if isinstance(max_queue_minutes, (int, float)) and max_queue_minutes >= 0 else None
+        ),
+    )
+
+    try:
+        compared = compare_greedy_and_exact_siting(
+            grids=grids,
+            candidates=enriched_candidates,
+            max_stations=clamped_max,
+            threshold_minutes=safe_threshold,
+            constraints=constraints,
+        )
+    except ValueError as exc:
+        return {"ok": False, "error": f"约束优化参数异常：{exc}"}
+
+    greedy = compared["greedy"]
+    exact = compared.get("exact")
+    comp = compared.get("comparison")
+
+    sites: list[dict[str, Any]] = []
+    for step in greedy.get("rounds") or []:
+        cid = step.get("selected_candidate_id")
+        cand_meta = candidate_by_id.get(cid)
+        if not cand_meta:
+            continue
+        coords = cand_meta["coordinates"]
+        sites.append({
+            "id": cid,
+            "code": str(cand_meta.get("code") or cid),
+            "name": str(cand_meta.get("shortName") or cand_meta.get("name") or cid),
+            "grid_id": str(cand_meta.get("gridId") or ""),
+            "lng": float(coords[0]),
+            "lat": float(coords[1]),
+            "marginal_gain": step.get("marginal_gain", 0),
+            "newly_covered_count": len(step.get("newly_covered_grid_ids") or []),
+        })
+
+    rejected_list = [
+        {
+            "candidate_id": item["candidate_id"],
+            "name": str((candidate_by_id.get(item["candidate_id"]) or {}).get("shortName") or item["candidate_id"]),
+            "reasons": [_REJECT_REASON_LABELS.get(r, r) for r in (item.get("reasons") or [])],
+        }
+        for item in (compared.get("rejected_candidates") or [])
+    ]
+
+    exact_site_names = [
+        str((candidate_by_id.get(cid) or {}).get("shortName") or cid)
+        for cid in ((exact or {}).get("selected_candidate_ids") or [])
+    ]
+
+    return {
+        "ok": True,
+        "region": _resolve_effective_region_id(region),
+        "scenario": actual_scenario,
+        "scenario_label": SCENARIO_LABELS.get(actual_scenario, actual_scenario),
+        "station_tier": tier_key,
+        "threshold_minutes": safe_threshold,
+        "max_stations": clamped_max,
+        "demand_weighted": demand_weighted,
+        "baseline_coverage_rate": greedy.get("baseline_coverage_rate"),
+        "final_coverage_rate": greedy.get("final_coverage_rate"),
+        "stop_reason": greedy.get("stop_reason"),
+        "sites": sites,
+        "resource_usage": greedy.get("resource_usage"),
+        "rejected_candidates": rejected_list,
+        "exact_coverage_rate": (exact or {}).get("final_coverage_rate"),
+        "exact_site_names": exact_site_names,
+        "comparison": comp,
+    }
+
+
+def compare_regions_for_ai(
+    *,
+    scenario: str = "weekday_morning",
+    region_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """跨研究区指标对比（优先直读预生成 region_summary.json，缺失时现场计算）。"""
+    voronoi_key = resolve_scenario_asset_key("serviceVoronoi", scenario, "weekday_morning")
+    actual_scenario = voronoi_key.removeprefix("serviceVoronoi_")
+    site_key = resolve_scenario_asset_key("siteSelection", actual_scenario, "weekday_morning")
+    summary = list_regions_summary()
+    allow_set = {str(r).strip() for r in (region_ids or []) if str(r).strip()}
+
+    items: list[dict[str, Any]] = []
+    for reg in summary["regions"]:
+        rid = reg["id"]
+        if allow_set and rid not in allow_set:
+            continue
+
+        summary_path = resolve_region_asset_file(rid, "regionSummary")
+        if summary_path is not None and summary_path.is_file():
+            try:
+                summary_json = json.loads(summary_path.read_text(encoding="utf-8"))
+                sc_entry = (summary_json.get("scenarios") or {}).get(actual_scenario) or {}
+                items.append({
+                    "id": rid,
+                    "name": reg["name"],
+                    "city": reg.get("city") or "",
+                    "area_km2": summary_json.get("area_km2"),
+                    "grid_count": summary_json.get("grid_count"),
+                    "poi_count": summary_json.get("poi_count"),
+                    "station_count": summary_json.get("station_count"),
+                    "voronoi_area_coverage_pct": sc_entry.get("voronoi_area_coverage_pct"),
+                    "blind_grid_count": sc_entry.get("blind_grid_count"),
+                    "demand_coverage_baseline_pct": sc_entry.get("demand_coverage_baseline_pct"),
+                    "demand_coverage_after_2_pct": sc_entry.get("demand_coverage_after_2_pct"),
+                    "two_station_gain_pct": sc_entry.get("two_station_gain_pct"),
+                    "recommended_2_sites": sc_entry.get("recommended_2_sites") or [],
+                })
+                continue
+            except (OSError, ValueError):
+                pass
+
+        def _read_opt(key: str) -> dict[str, Any] | None:
+            fp = resolve_region_asset_file(rid, key)
+            if fp is None or not fp.is_file():
+                return None
+            try:
+                return json.loads(fp.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+
+        pois_json = _read_opt("pois")
+        stations_json = _read_opt("stations")
+        voronoi_json = _read_opt(voronoi_key)
+        site_json = _read_opt(site_key)
+        demand_snap = get_scenario_demand_snapshot(actual_scenario, region=rid)
+        voronoi_meta = (voronoi_json or {}).get("metadata") or {}
+        site_meta = (site_json or {}).get("metadata") or {}
+
+        baseline_cov_pct: float | None = None
+        after_two_cov_pct: float | None = None
+        two_gain_pct: float | None = None
+        selected_names: list[str] = []
+
+        if site_json:
+            grid_inputs, cand_inputs, cand_by_id, _ = build_weighted_siting_inputs(
+                site_json,
+                actual_scenario,
+                region=rid,
+                require_coordinates=False,
+            )
+            if grid_inputs and cand_inputs:
+                greedy = solve_greedy_max_coverage(
+                    grids=grid_inputs,
+                    candidates=cand_inputs,
+                    max_stations=2,
+                    threshold_minutes=10.0,
+                )
+                b_rate = greedy.get("baseline_coverage_rate")
+                f_rate = greedy.get("final_coverage_rate")
+                if isinstance(b_rate, (int, float)):
+                    baseline_cov_pct = round(b_rate * 100, 1)
+                if isinstance(f_rate, (int, float)):
+                    after_two_cov_pct = round(f_rate * 100, 1)
+                if baseline_cov_pct is not None and after_two_cov_pct is not None:
+                    two_gain_pct = round(after_two_cov_pct - baseline_cov_pct, 1)
+                selected_names = [
+                    str((cand_by_id.get(cid) or {}).get("shortName") or (cand_by_id.get(cid) or {}).get("name") or cid)
+                    for cid in (greedy.get("selected_candidate_ids") or [])
+                ]
+
+        items.append({
+            "id": rid,
+            "name": reg["name"],
+            "city": reg.get("city") or "",
+            "area_km2": voronoi_meta.get("totalBoundaryAreaKm2"),
+            "grid_count": demand_snap.get("total_grid_count") if demand_snap.get("ok") else site_meta.get("totalGridCount"),
+            "poi_count": len((pois_json or {}).get("features") or []) if pois_json else None,
+            "station_count": len((stations_json or {}).get("features") or []) if stations_json else None,
+            "voronoi_area_coverage_pct": voronoi_meta.get("coveredAreaPct"),
+            "blind_grid_count": site_meta.get("baselineBlindGridCount"),
+            "demand_coverage_baseline_pct": baseline_cov_pct,
+            "demand_coverage_after_2_pct": after_two_cov_pct,
+            "two_station_gain_pct": two_gain_pct,
+            "recommended_2_sites": selected_names,
+        })
+
+    return {
+        "ok": True,
+        "scenario": actual_scenario,
+        "scenario_label": SCENARIO_LABELS.get(actual_scenario, actual_scenario),
+        "regions": items,
+    }
+
+
+def inspect_station_ops_for_ai(
+    *,
+    station_keyword: str = "",
+    only_sealed: bool = False,
+    limit: int = 5,
+    region: str | None = None,
+) -> dict[str, Any]:
+    """查询高故障/已封枪充电站实时运维工单态势，并为异常站就近推荐可用改道替代站。"""
+    safe_limit = max(1, min(10, int(limit or 5)))
+    cleaned_kw = (station_keyword or "").strip().lower()
+    effective_region = _resolve_effective_region_id(region)
+
+    # 读取当前研究区站点坐标底表（供坐标回填与附近改道替代站搜索）
+    stations_by_id: dict[str, dict[str, Any]] = {}
+    stations_by_name: dict[str, dict[str, Any]] = {}
+    st_file = resolve_region_asset_file(effective_region, "stations")
+    if st_file is not None and st_file.is_file():
+        try:
+            st_geo = json.loads(st_file.read_text(encoding="utf-8"))
+            for item in parse_station_features(st_geo):
+                stations_by_id[item["station_id"]] = item
+                stations_by_name[item["name"]] = item
+        except (OSError, ValueError):
+            pass
+
+    active_reports: list[dict[str, Any]] = []
+    db_available = True
+    try:
+        with get_db_connection() as conn:
+            pending_res = list_error_reports(conn, status="pending", limit=200, offset=0)
+            proc_res = list_error_reports(conn, status="processing", limit=200, offset=0)
+            active_reports = [*(pending_res.get("items") or []), *(proc_res.get("items") or [])]
+    except (DatabaseUnavailableError, psycopg2.Error):
+        db_available = False
+
+    if not db_available:
+        return {
+            "ok": True,
+            "region": effective_region,
+            "db_available": False,
+            "total_open_reports": 0,
+            "sealed_bay_count": 0,
+            "stations": [],
+            "message": "数据库当前未连接，暂无法读取实时故障与封枪工单，请确认 PostgreSQL 已启动。",
+        }
+
+    grouped: dict[str, dict[str, Any]] = {}
+    for rep in active_reports:
+        st_id = str(rep.get("station_id") or "").strip()
+        st_name = str(rep.get("station_name") or "").strip() or st_id or "未命名站点"
+        if cleaned_kw and cleaned_kw not in st_name.lower() and cleaned_kw not in st_id.lower():
+            continue
+        # 若当前不是默认区且站表已加载，仅保留属于当前研究区的站点（防止混入其他城市工单）
+        matched_st = stations_by_id.get(st_id) or stations_by_name.get(st_name)
+        if effective_region != DEFAULT_REGION_ID and stations_by_id and matched_st is None:
+            continue
+
+        key = st_id or st_name
+        entry = grouped.setdefault(
+            key,
+            {
+                "station_id": st_id or key,
+                "station_name": st_name,
+                "open_reports": 0,
+                "sealed_bays": set(),
+                "fault_labels": set(),
+                "lng": rep.get("lng") if isinstance(rep.get("lng"), (int, float)) else (matched_st or {}).get("lng"),
+                "lat": rep.get("lat") if isinstance(rep.get("lat"), (int, float)) else (matched_st or {}).get("lat"),
+                "gun_count": (matched_st or {}).get("gun_count"),
+            },
+        )
+        entry["open_reports"] += 1
+        if rep.get("bay_sealed"):
+            entry["sealed_bays"].add(str(rep.get("bay_id") or f"工单#{rep.get('id')}"))
+        for lbl in rep.get("fault_labels") or []:
+            if lbl:
+                entry["fault_labels"].add(str(lbl))
+        if not entry["fault_labels"] and rep.get("category"):
+            entry["fault_labels"].add(str(rep.get("category")))
+
+    abnormal_ids = {item["station_id"] for item in grouped.values()}
+    candidates_list = list(grouped.values())
+    if only_sealed:
+        candidates_list = [item for item in candidates_list if len(item["sealed_bays"]) > 0]
+
+    candidates_list.sort(key=lambda item: (-len(item["sealed_bays"]), -item["open_reports"], item["station_name"]))
+
+    results: list[dict[str, Any]] = []
+    for item in candidates_list[:safe_limit]:
+        diversion_options: list[dict[str, Any]] = []
+        if isinstance(item["lng"], (int, float)) and isinstance(item["lat"], (int, float)):
+            nearby = find_nearby_stations_from_geojson(
+                lng=float(item["lng"]),
+                lat=float(item["lat"]),
+                radius_m=3000.0,
+                limit=8,
+                public_only=True,
+                region=effective_region,
+            )
+            for alt in nearby:
+                if alt["station_id"] == item["station_id"] or alt["station_id"] in abnormal_ids:
+                    continue
+                diversion_options.append({
+                    "station_id": alt["station_id"],
+                    "name": alt["name"],
+                    "distance_m": alt["distance_m"],
+                    "gun_count": alt.get("gun_count"),
+                    "lng": alt["lng"],
+                    "lat": alt["lat"],
+                })
+                if len(diversion_options) >= 2:
+                    break
+
+        results.append({
+            "station_id": item["station_id"],
+            "station_name": item["station_name"],
+            "open_reports": item["open_reports"],
+            "sealed_bay_count": len(item["sealed_bays"]),
+            "sealed_bays": sorted(item["sealed_bays"]),
+            "fault_labels": sorted(item["fault_labels"])[:4],
+            "gun_count": item["gun_count"],
+            "lng": item["lng"],
+            "lat": item["lat"],
+            "diversion_stations": diversion_options,
+        })
+
+    return {
+        "ok": True,
+        "region": effective_region,
+        "db_available": True,
+        "total_open_reports": sum(item["open_reports"] for item in grouped.values()),
+        "sealed_bay_count": sum(len(item["sealed_bays"]) for item in grouped.values()),
+        "stations": results,
+    }
+
+
 def save_siting_plan_for_ai(
     *,
     name: str,
@@ -672,6 +1188,7 @@ def save_siting_plan_for_ai(
     max_stations: int = 3,
     coverage_rate: float | None = None,
     note: str = "",
+    region: str | None = None,
 ) -> dict[str, Any]:
     """把 AI 生成或指定的选址方案存入 PostgreSQL siting_plans 表，兼容前端方案库一键回显。"""
     cleaned_name = str(name or "").strip()[:100]
@@ -681,8 +1198,10 @@ def save_siting_plan_for_ai(
     raw_threshold = float(threshold_minutes) if threshold_minutes is not None and not isinstance(threshold_minutes, bool) else 10.0
     safe_threshold = raw_threshold if (math.isfinite(raw_threshold) and raw_threshold > 0) else 10.0
     clamped_max = max(1, min(20, int(max_stations or 3)))
+    raw_region = (region or "").strip()
+    safe_region = raw_region if is_valid_region_id(raw_region) else DEFAULT_REGION_ID
 
-    actual_scenario, raw, load_err = _load_l01_scenario_json(scenario)
+    actual_scenario, raw, load_err = _load_l01_scenario_json(scenario, region=region)
     candidate_ids = [str(cid).strip() for cid in (selected_candidate_ids or []) if str(cid).strip()]
 
     computed_plan: dict[str, Any] | None = None
@@ -691,6 +1210,7 @@ def save_siting_plan_for_ai(
             max_stations=min(5, clamped_max),
             scenario=actual_scenario,
             threshold_minutes=safe_threshold,
+            region=region,
         )
         if computed_plan.get("ok"):
             candidate_ids = [site["id"] for site in computed_plan.get("sites") or []]
@@ -733,6 +1253,7 @@ def save_siting_plan_for_ai(
         with get_db_connection() as conn:
             saved = create_plan(
                 conn,
+                region=safe_region,
                 name=cleaned_name,
                 scenario=actual_scenario,
                 threshold_minutes=safe_threshold,
@@ -815,17 +1336,22 @@ def _safe_int(value: Any, default: int) -> int:
         return default
 
 
-def _execute_tool_call(tool_call: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def _execute_tool_call(
+    tool_call: dict[str, Any],
+    *,
+    region: str | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """执行模型请求的工具调用，返回 (工具 JSON 结果, 前端待执行动作列表)。"""
     fn = tool_call.get("function") or {}
     name = fn.get("name")
     args = _parse_tool_args(tool_call)
+    effective_region = _resolve_effective_region_id(region)
 
     if name == "locate_place":
         keyword = str(args.get("keyword") or "").strip()
-        matches = search_local_places(keyword, limit=5)
+        matches = search_local_places(keyword, limit=5, region=effective_region)
         if not matches:
-            return {"found": False, "keyword": keyword, "matches": []}, []
+            return {"found": False, "keyword": keyword, "region": effective_region, "matches": []}, []
 
         best = matches[0]
         action = {
@@ -836,7 +1362,7 @@ def _execute_tool_call(tool_call: dict[str, Any]) -> tuple[dict[str, Any], list[
             "lat": best["lat"],
             "zoom": DEFAULT_FLY_ZOOM,
         }
-        return {"found": True, "selected": best, "matches": matches}, [action]
+        return {"found": True, "region": effective_region, "selected": best, "matches": matches}, [action]
 
     if name == "query_nearby_stations":
         res = query_nearby_stations_for_ai(
@@ -846,6 +1372,7 @@ def _execute_tool_call(tool_call: dict[str, Any]) -> tuple[dict[str, Any], list[
             radius_m=_safe_float(args.get("radius_m"), 1000.0),
             public_only=bool(args.get("public_only", False)),
             limit=_safe_int(args.get("limit"), 5),
+            region=effective_region,
         )
         if not res.get("ok"):
             return res, []
@@ -876,12 +1403,14 @@ def _execute_tool_call(tool_call: dict[str, Any]) -> tuple[dict[str, Any], list[
             keyword=str(args.get("keyword") or ""),
             blind_only=bool(args.get("blind_only", False)),
             top_n=_safe_int(args.get("top_n"), 5),
+            region=effective_region,
         )
         if not res.get("ok"):
             return res, []
 
         actions = [{
             "type": "demand_grids",
+            "region": effective_region,
             "mode": res["mode"],
             "scenario": res["scenario"],
             "scenario_label": res["scenario_label"],
@@ -910,12 +1439,14 @@ def _execute_tool_call(tool_call: dict[str, Any]) -> tuple[dict[str, Any], list[
             max_stations=max_stations,
             scenario=scenario,
             threshold_minutes=threshold_minutes,
+            region=effective_region,
         )
         if not plan.get("ok"):
             return plan, []
 
         action = {
             "type": "siting_plan",
+            "region": effective_region,
             "scenario": plan["scenario"],
             "scenario_label": plan["scenario_label"],
             "threshold_minutes": plan["threshold_minutes"],
@@ -928,6 +1459,74 @@ def _execute_tool_call(tool_call: dict[str, Any]) -> tuple[dict[str, Any], list[
             "sites": plan["sites"],
         }
         return plan, [action]
+
+    if name == "optimize_siting_plan":
+        raw_budget = args.get("max_budget_wan")
+        raw_kva = args.get("max_total_transformer_kva")
+        raw_queue = args.get("max_queue_minutes")
+        opt_res = optimize_siting_plan_for_ai(
+            max_stations=_safe_int(args.get("max_stations"), 3),
+            scenario=str(args.get("scenario") or "weekday_morning").strip(),
+            threshold_minutes=_safe_float(args.get("threshold_minutes"), 10.0),
+            max_budget_wan=float(raw_budget) if isinstance(raw_budget, (int, float)) else None,
+            max_total_transformer_kva=float(raw_kva) if isinstance(raw_kva, (int, float)) else None,
+            max_queue_minutes=float(raw_queue) if isinstance(raw_queue, (int, float)) else None,
+            station_tier=str(args.get("station_tier") or "standard").strip(),
+            region=effective_region,
+        )
+        if not opt_res.get("ok"):
+            return opt_res, []
+        action = {
+            "type": "siting_optimize",
+            "region": effective_region,
+            "scenario": opt_res["scenario"],
+            "scenario_label": opt_res["scenario_label"],
+            "station_tier": opt_res["station_tier"],
+            "threshold_minutes": opt_res["threshold_minutes"],
+            "max_stations": opt_res["max_stations"],
+            "baseline_coverage_rate": opt_res["baseline_coverage_rate"],
+            "final_coverage_rate": opt_res["final_coverage_rate"],
+            "exact_coverage_rate": opt_res["exact_coverage_rate"],
+            "exact_site_names": opt_res["exact_site_names"],
+            "comparison": opt_res["comparison"],
+            "resource_usage": opt_res["resource_usage"],
+            "rejected_count": len(opt_res["rejected_candidates"]),
+            "sites": opt_res["sites"],
+        }
+        return opt_res, [action]
+
+    if name == "compare_regions":
+        raw_rids = args.get("region_ids")
+        rid_list = [str(x) for x in raw_rids] if isinstance(raw_rids, list) else None
+        cmp_res = compare_regions_for_ai(
+            scenario=str(args.get("scenario") or "weekday_morning").strip(),
+            region_ids=rid_list,
+        )
+        action = {
+            "type": "region_compare",
+            "scenario": cmp_res["scenario"],
+            "scenario_label": cmp_res["scenario_label"],
+            "regions": cmp_res["regions"],
+        }
+        return cmp_res, [action]
+
+    if name == "inspect_station_ops":
+        ops_res = inspect_station_ops_for_ai(
+            station_keyword=str(args.get("station_keyword") or ""),
+            only_sealed=bool(args.get("only_sealed", False)),
+            limit=_safe_int(args.get("limit"), 5),
+            region=effective_region,
+        )
+        action = {
+            "type": "station_ops",
+            "region": effective_region,
+            "db_available": ops_res.get("db_available", True),
+            "total_open_reports": ops_res.get("total_open_reports", 0),
+            "sealed_bay_count": ops_res.get("sealed_bay_count", 0),
+            "stations": ops_res.get("stations") or [],
+            "message": ops_res.get("message") or "",
+        }
+        return ops_res, [action]
 
     if name == "save_siting_plan":
         raw_ids = args.get("selected_candidate_ids")
@@ -943,6 +1542,7 @@ def _execute_tool_call(tool_call: dict[str, Any]) -> tuple[dict[str, Any], list[
             max_stations=_safe_int(args.get("max_stations"), 3),
             coverage_rate=cov_val,
             note=str(args.get("note") or ""),
+            region=effective_region,
         )
         if not saved_res.get("ok"):
             return saved_res, []
@@ -951,6 +1551,7 @@ def _execute_tool_call(tool_call: dict[str, Any]) -> tuple[dict[str, Any], list[
         action = {
             "type": "plan_saved",
             "id": plan_row["id"],
+            "region": plan_row.get("region", effective_region),
             "name": plan_row["name"],
             "scenario": plan_row["scenario"],
             "scenario_label": saved_res["scenario_label"],
@@ -970,6 +1571,18 @@ def _build_fallback_reply(collected_actions: list[dict[str, Any]]) -> str:
         act_type = act.get("type")
         if act_type == "plan_saved":
             return f"已将选址方案「{act.get('name')}」保存到方案库（编号 #{act.get('id')}）。"
+        if act_type == "siting_optimize":
+            scenario_label = act.get("scenario_label") or act.get("scenario") or "当前情景"
+            site_count = len(act.get("sites") or [])
+            comp = act.get("comparison") or {}
+            gap_note = "已达全局精确最优" if comp.get("is_greedy_optimal") else f"与精确最优差距 {comp.get('optimality_gap_rate_pct', 0)}%"
+            return f"已按约束生成「{scenario_label}」{site_count} 座优化选址方案（{gap_note}），可在下方卡片查看或入库。"
+        if act_type == "region_compare":
+            reg_count = len(act.get("regions") or [])
+            return f"已汇总 {reg_count} 个研究区在「{act.get('scenario_label') or '当前情景'}」下的覆盖率与补盲效益对比。"
+        if act_type == "station_ops":
+            st_count = len(act.get("stations") or [])
+            return f"已排查当前研究区运维工单，共定位 {st_count} 座异常/封枪站点并匹配周边可用改道替代站。"
         if act_type == "siting_plan":
             scenario_label = act.get("scenario_label") or act.get("scenario") or "当前情景"
             site_count = len(act.get("sites") or [])
@@ -988,10 +1601,25 @@ def _build_fallback_reply(collected_actions: list[dict[str, Any]]) -> str:
     return "已完成查询处理。"
 
 
-def run_ai_chat(message: str, history: list[dict[str, str]] | None = None) -> dict[str, Any]:
+def run_ai_chat(
+    message: str,
+    history: list[dict[str, str]] | None = None,
+    *,
+    region: str | None = None,
+) -> dict[str, Any]:
     """执行一次完整的 AI 对话（支持多步工具链调用），返回中文回复与地图控制动作。"""
     config = _load_ai_config()
-    messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    default_region, registry = load_regions_registry()
+    cleaned_region = (region or "").strip()
+    effective_region = cleaned_region if cleaned_region in registry else default_region
+    reg_entry = registry.get(effective_region) or {}
+    reg_label = f"{reg_entry.get('city', '')}{reg_entry.get('name') or effective_region}".strip()
+    system_content = (
+        f"{SYSTEM_PROMPT}\n"
+        f"当前用户视图研究区：{reg_label}（region_id={effective_region}）。"
+        "所有工具查询与选址计算都已自动限定在该研究区内。"
+    )
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system_content}]
     for item in (history or [])[-8:]:
         role = item.get("role")
         content = str(item.get("content") or "").strip()
@@ -1033,7 +1661,7 @@ def run_ai_chat(message: str, history: list[dict[str, str]] | None = None) -> di
 
         messages.append(assistant_msg)
         for call in tool_calls:
-            tool_result, actions = _execute_tool_call(call)
+            tool_result, actions = _execute_tool_call(call, region=effective_region)
             collected_actions.extend(actions)
             messages.append({
                 "role": "tool",

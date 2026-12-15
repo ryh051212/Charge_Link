@@ -674,7 +674,7 @@ onBeforeUnmount(() => {
             role="menuitem"
             class="rp-menu-btn is-export-item"
             :disabled="!props.sitePlanReady"
-            @click="emit('export-site-plan'), openPanel = ''"
+            @click="emit('export-site-plan', 'json'), openPanel = ''"
           >
             <span class="rp-menu-left">
               <span class="rp-sym-box is-json" aria-hidden="true">
@@ -685,11 +685,55 @@ onBeforeUnmount(() => {
                 </svg>
               </span>
               <span class="rp-export-text">
-                <strong>{{ props.sitePlanReady ? '导出当前方案' : '选址落点后可导出' }}</strong>
-                <small>{{ props.sitePlanReady ? '下载完整配置与指标文件' : '请先选择候选站点' }}</small>
+                <strong>{{ props.sitePlanReady ? '导出方案数据' : '选址落点后可导出' }}</strong>
+                <small>{{ props.sitePlanReady ? '下载完整配置与站点清单' : '请先选择候选站点' }}</small>
               </span>
             </span>
             <kbd v-if="props.sitePlanReady" class="rp-kbd">JSON</kbd>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="rp-menu-btn is-export-item"
+            :disabled="!props.sitePlanReady"
+            @click="emit('export-site-plan', 'md'), openPanel = ''"
+          >
+            <span class="rp-menu-left">
+              <span class="rp-sym-box is-report-md" aria-hidden="true">
+                <svg viewBox="0 0 18 18" width="15" height="15" fill="none">
+                  <path d="M4.5 2.6h5.7l3.3 3.3v8a1.5 1.5 0 0 1-1.5 1.5h-7.5A1.5 1.5 0 0 1 3 13.9V4.1a1.5 1.5 0 0 1 1.5-1.5Z" fill="rgba(37, 99, 235, 0.12)" stroke="#2563eb" stroke-width="1.35" stroke-linejoin="round" />
+                  <path d="M5.7 9.4h6.6M5.7 12h4.4" stroke="#2563eb" stroke-width="1.35" stroke-linecap="round" />
+                </svg>
+              </span>
+              <span class="rp-export-text">
+                <strong>导出评估报告</strong>
+                <small>{{ props.sitePlanReady ? '含现状、覆盖、回本与减碳' : '请先选择候选站点' }}</small>
+              </span>
+            </span>
+            <kbd v-if="props.sitePlanReady" class="rp-kbd">MD</kbd>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="rp-menu-btn is-export-item"
+            :disabled="!props.sitePlanReady"
+            @click="emit('export-site-plan', 'pdf'), openPanel = ''"
+          >
+            <span class="rp-menu-left">
+              <span class="rp-sym-box is-report-pdf" aria-hidden="true">
+                <svg viewBox="0 0 18 18" width="15" height="15" fill="none">
+                  <rect x="3.5" y="6.8" width="11" height="6.2" rx="1.4" fill="rgba(79, 70, 229, 0.12)" stroke="#4f46e5" stroke-width="1.35" />
+                  <path d="M5.6 6.8V3.6h6.8v3.2M5.6 11.2h6.8v3.4H5.6v-3.4Z" stroke="#4f46e5" stroke-width="1.25" stroke-linejoin="round" />
+                </svg>
+              </span>
+              <span class="rp-export-text">
+                <strong>打印 / 另存 PDF</strong>
+                <small>{{ props.sitePlanReady ? '打开 A4 答辩汇报版面' : '请先选择候选站点' }}</small>
+              </span>
+            </span>
+            <kbd v-if="props.sitePlanReady" class="rp-kbd">PDF</kbd>
           </button>
         </div>
       </div>

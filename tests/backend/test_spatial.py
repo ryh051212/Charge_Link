@@ -55,6 +55,7 @@ class _FakeSpatialCursor:
         if normalized.startswith("INSERT INTO charging_stations"):
             (
                 station_id,
+                region_id,
                 name,
                 address,
                 charge_type,
@@ -68,6 +69,7 @@ class _FakeSpatialCursor:
             # ON CONFLICT (station_id) DO UPDATE：同 ID 直接覆盖，不会产生重复行
             self._store["stations"][station_id] = {
                 "station_id": station_id,
+                "region_id": region_id,
                 "name": name,
                 "address": address,
                 "charge_type": charge_type,
@@ -81,10 +83,17 @@ class _FakeSpatialCursor:
             return
 
         if "ST_DWithin(" in normalized and "ST_Distance(" in normalized:
-            q_lng, q_lat, _, _, radius_m, limit = params
+            has_region_filter = "AND region_id = %s" in normalized
+            if has_region_filter:
+                q_lng, q_lat, _, _, radius_m, region_filter, limit = params
+            else:
+                q_lng, q_lat, _, _, radius_m, limit = params
+                region_filter = None
             public_only = "public_access IS TRUE" in normalized
             hits = []
             for st in self._store["stations"].values():
+                if region_filter and st.get("region_id") != region_filter:
+                    continue
                 if public_only and st["public_access"] is not True:
                     continue
                 dist = _haversine_meters(q_lng, q_lat, st["lng"], st["lat"])

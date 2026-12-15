@@ -1,8 +1,58 @@
 // 导入坐标系纠偏库：用于在中国常见的 GCJ-02（高德/火星坐标）与国际标准 WGS84 之间互相转换
 import coordtransform from 'coordtransform'
 
-// 许昌市魏都区默认中心点（分析计算统一使用 WGS84 经纬度：[经度, 纬度]）
+// 默认研究区中心点（未切换研究区时沿用许昌市魏都区 WGS84 坐标：[经度, 纬度]）
 export const WEIDU_CENTER_WGS84 = [113.85, 34.04]
+export const DEFAULT_REGION_CENTER_WGS84 = WEIDU_CENTER_WGS84
+
+// 根据任意研究区边界 GeoJSON 动态计算 WGS84 包围盒与几何中心，供跨城市切区视角拟合
+export function computeGeoJsonBoundsWgs84(geojson) {
+  let minLng = Infinity
+  let minLat = Infinity
+  let maxLng = -Infinity
+  let maxLat = -Infinity
+
+  function visitCoords(node) {
+    if (!Array.isArray(node) || node.length === 0) return
+    if (typeof node[0] === 'number' && typeof node[1] === 'number') {
+      const [lng, lat] = node
+      if (Number.isFinite(lng) && Number.isFinite(lat)) {
+        if (lng < minLng) minLng = lng
+        if (lat < minLat) minLat = lat
+        if (lng > maxLng) maxLng = lng
+        if (lat > maxLat) maxLat = lat
+      }
+      return
+    }
+    for (const item of node) {
+      visitCoords(item)
+    }
+  }
+
+  function visitGeo(node) {
+    if (!node) return
+    if (node.type === 'FeatureCollection' && Array.isArray(node.features)) {
+      node.features.forEach(visitGeo)
+    } else if (node.type === 'Feature') {
+      visitGeo(node.geometry)
+    } else if (node.type === 'GeometryCollection' && Array.isArray(node.geometries)) {
+      node.geometries.forEach(visitGeo)
+    } else if (node.coordinates) {
+      visitCoords(node.coordinates)
+    }
+  }
+
+  visitGeo(geojson)
+  if (!Number.isFinite(minLng) || !Number.isFinite(minLat)) return null
+
+  return {
+    bbox: [minLng, minLat, maxLng, maxLat],
+    center: [
+      Number(((minLng + maxLng) / 2).toFixed(6)),
+      Number(((minLat + maxLat) / 2).toFixed(6)),
+    ],
+  }
+}
 
 // 初始默认缩放级别：12 级可以清晰看到魏都区主干道与城市街区骨架
 export const DEFAULT_MAP_ZOOM = 12
@@ -23,7 +73,7 @@ export const AMAP_BASEMAP_OPTIONS = [
     description: '高德远山灰白素雅底图，突出需求热力',
     mapStyle: 'amap://styles/whitesmoke',
     isSatellite: false,
-    supportsRoadNet: false,
+    supportsRoadNet: true,
     defaultRoadNet: false,
     isDark: false,
   },
@@ -34,7 +84,7 @@ export const AMAP_BASEMAP_OPTIONS = [
     description: '高德原色标准矢量地图与地标',
     mapStyle: 'amap://styles/normal',
     isSatellite: false,
-    supportsRoadNet: false,
+    supportsRoadNet: true,
     defaultRoadNet: false,
     isDark: false,
   },
@@ -43,10 +93,10 @@ export const AMAP_BASEMAP_OPTIONS = [
     label: '卫星影像',
     shortLabel: '卫星',
     description: '高德高清遥感卫星图，可叠加路网与 3D 建筑',
-    mapStyle: 'amap://styles/normal',
+    mapStyle: 'F',
     isSatellite: true,
     supportsRoadNet: true,
-    defaultRoadNet: true,
+    defaultRoadNet: false,
     isDark: true,
   },
   {

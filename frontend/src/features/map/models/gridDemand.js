@@ -25,6 +25,15 @@ const CATEGORY_IDS = POI_CATEGORIES.map(cat => cat.id)
 
 // 当前需求与供给情景版本号（对应 Cl资产整理/99_新数据待整理/魏都区缺失数据情景模拟_S04_20261122）
 export const SCENARIO_VERSION = 'S04_20261122'
+export const DEFAULT_EV_TOTAL_VEHICLES = 13311.1
+
+// 根据目标研究区电动车保有量计算相对于基准规模（13,311.1 辆）的缩放比例；未提供时保持 1
+export function resolveRegionVehicleScaleFactor(evTotalVehicles = null) {
+  if (typeof evTotalVehicles !== 'number' || !Number.isFinite(evTotalVehicles) || evTotalVehicles <= 0) {
+    return 1
+  }
+  return evTotalVehicles / DEFAULT_EV_TOTAL_VEHICLES
+}
 
 // S04 五类功能 × 工作日/周末 × 四时段活动强度权重 A(k, d, t)
 // 来源：01b_四时段活动强度权重表.csv（用于各六边形内部动态分配权重 w(i,k,d,t)，取代旧版等权 0.20）
@@ -254,11 +263,12 @@ export function getGridChargingDemandRadarData(gridDetail, dayType = 'weekday') 
 }
 
 // 组装地图下方右侧雷达图所需的 S04 四时段 × 五类功能区公共充电车辆需求数据（统一换算为「百辆」单位）
-export function getDistrictChargingDemandRadarData(dayType = 'weekday') {
+export function getDistrictChargingDemandRadarData(dayType = 'weekday', { evTotalVehicles = null, vehicleScaleFactor = null } = {}) {
   const safeDay = DAY_TYPES.includes(dayType) ? dayType : 'weekday'
+  const scaleFactor = typeof vehicleScaleFactor === 'number' && Number.isFinite(vehicleScaleFactor) && vehicleScaleFactor > 0
+    ? vehicleScaleFactor
+    : resolveRegionVehicleScaleFactor(evTotalVehicles)
   const unitScale = 100
-  const maxValueHundreds = 6
-  const ringTicks = [1.5, 3, 4.5, 6]
 
   const axes = POI_CATEGORIES.map(category => ({
     id: category.id,
@@ -266,10 +276,12 @@ export function getDistrictChargingDemandRadarData(dayType = 'weekday') {
     color: category.color,
   }))
 
+  let rawMaxHundreds = 0
   const series = TIME_PERIODS.map(periodId => {
     const points = axes.map(axis => {
-      const vehicles = PERIOD_CHARGING_DEMAND_VEHICLES[axis.id]?.[safeDay]?.[periodId] ?? 0
+      const vehicles = (PERIOD_CHARGING_DEMAND_VEHICLES[axis.id]?.[safeDay]?.[periodId] ?? 0) * scaleFactor
       const valueHundreds = Number((vehicles / unitScale).toFixed(2))
+      if (valueHundreds > rawMaxHundreds) rawMaxHundreds = valueHundreds
       return {
         categoryId: axis.id,
         categoryLabel: axis.label,
@@ -288,6 +300,9 @@ export function getDistrictChargingDemandRadarData(dayType = 'weekday') {
       totalHundreds,
     }
   })
+
+  const maxValueHundreds = scaleFactor === 1 ? 6 : computeNiceFourStepMax(rawMaxHundreds, 0.4)
+  const ringTicks = scaleFactor === 1 ? [1.5, 3, 4.5, 6] : buildFourStepTicks(maxValueHundreds, false)
 
   return {
     dayType: safeDay,
@@ -414,16 +429,19 @@ export function getGridHourlyDemandCurve(gridDetail, dayType = 'weekday') {
 }
 
 // 组装地图下方「24 小时需求曲线」所需的 S04 分小时堆叠面积与总需求折线数据（单位：百辆/时）
-export function getDistrictHourlyDemandCurve(dayType = 'weekday') {
+export function getDistrictHourlyDemandCurve(dayType = 'weekday', { evTotalVehicles = null, vehicleScaleFactor = null } = {}) {
   const safeDay = DAY_TYPES.includes(dayType) ? dayType : 'weekday'
+  const scaleFactor = typeof vehicleScaleFactor === 'number' && Number.isFinite(vehicleScaleFactor) && vehicleScaleFactor > 0
+    ? vehicleScaleFactor
+    : resolveRegionVehicleScaleFactor(evTotalVehicles)
   const unitScale = 100
-  const yMaxHundreds = 4
-  const yTicks = [0, 1, 2, 3, 4]
+  const yMaxHundreds = scaleFactor === 1 ? 4 : computeNiceFourStepMax(4 * scaleFactor * 0.85, 0.4)
+  const yTicks = scaleFactor === 1 ? [0, 1, 2, 3, 4] : buildFourStepTicks(yMaxHundreds, false)
 
   const dailyVehiclesByCat = {}
   for (const cat of POI_CATEGORIES) {
     const periodValues = PERIOD_CHARGING_DEMAND_VEHICLES[cat.id]?.[safeDay] || {}
-    dailyVehiclesByCat[cat.id] = TIME_PERIODS.reduce((sum, p) => sum + (periodValues[p] ?? 0), 0)
+    dailyVehiclesByCat[cat.id] = TIME_PERIODS.reduce((sum, p) => sum + (periodValues[p] ?? 0) * scaleFactor, 0)
   }
 
   const hours = Array.from({ length: 24 }, (_, hour) => {
@@ -477,15 +495,19 @@ export function getDistrictHourlyDemandCurve(dayType = 'weekday') {
   }
 }
 
-// 获取指定日型与时段下，全区五类功能区的 2026 私人纯电车主规模明细（固定读取 S04 基准参数）
+// 获取指定日型与时段下，全区五类功能区的 2026 私人纯电车主规模明细（默认 S04 基准，支持按研究区保有量等比缩放）
 export function getDistrictOwnerScaleBreakdown(
   dayType = 'weekday',
   timePeriod = 'morning',
+  { evTotalVehicles = null, vehicleScaleFactor = null } = {},
 ) {
   const safeDay = DAY_TYPES.includes(dayType) ? dayType : 'weekday'
   const safePeriod = TIME_PERIODS.includes(timePeriod) ? timePeriod : 'morning'
+  const scaleFactor = typeof vehicleScaleFactor === 'number' && Number.isFinite(vehicleScaleFactor) && vehicleScaleFactor > 0
+    ? vehicleScaleFactor
+    : resolveRegionVehicleScaleFactor(evTotalVehicles)
   const rawItems = POI_CATEGORIES.map(category => {
-    const defaultValue = PERIOD_EV_OWNER_SCALE[category.id]?.[safeDay]?.[safePeriod] ?? 0
+    const defaultValue = (PERIOD_EV_OWNER_SCALE[category.id]?.[safeDay]?.[safePeriod] ?? 0) * scaleFactor
     return {
       id: category.id,
       label: category.label,
@@ -559,11 +581,42 @@ function buildHexEntries(hexGridWgs84) {
   return entries
 }
 
-// 在六边形列表中查找包含指定 WGS84 坐标点 [lng, lat] 的首个网格 ID
-function findContainingGridId(point, hexEntries) {
+// 为六边形网格构建轻量经纬度空间哈希桶，将大城市万级 POI 落格从 O(P × G) 降为 O(P)
+function buildHexSpatialBuckets(hexEntries) {
+  if (!hexEntries.length) return { stepLng: 0.01, stepLat: 0.01, buckets: new Map() }
+  const firstBbox = hexEntries[0].bbox
+  const stepLng = Math.max(0.002, (firstBbox[2] - firstBbox[0]) * 1.2)
+  const stepLat = Math.max(0.002, (firstBbox[3] - firstBbox[1]) * 1.2)
+  const buckets = new Map()
+  for (const entry of hexEntries) {
+    const [minLng, minLat, maxLng, maxLat] = entry.bbox
+    const x0 = Math.floor(minLng / stepLng)
+    const x1 = Math.floor(maxLng / stepLng)
+    const y0 = Math.floor(minLat / stepLat)
+    const y1 = Math.floor(maxLat / stepLat)
+    for (let bx = x0; bx <= x1; bx += 1) {
+      for (let by = y0; by <= y1; by += 1) {
+        const key = `${bx}:${by}`
+        let list = buckets.get(key)
+        if (!list) {
+          list = []
+          buckets.set(key, list)
+        }
+        list.push(entry)
+      }
+    }
+  }
+  return { stepLng, stepLat, buckets }
+}
+
+// 在六边形空间桶中查找包含指定 WGS84 坐标点 [lng, lat] 的首个网格 ID
+function findContainingGridId(point, hexSpatialIndex) {
   const [lng, lat] = point
   if (!Number.isFinite(lng) || !Number.isFinite(lat)) return null
-  for (const entry of hexEntries) {
+  const key = `${Math.floor(lng / hexSpatialIndex.stepLng)}:${Math.floor(lat / hexSpatialIndex.stepLat)}`
+  const candidates = hexSpatialIndex.buckets.get(key)
+  if (!candidates) return null
+  for (const entry of candidates) {
     const [minLng, minLat, maxLng, maxLat] = entry.bbox
     if (lng < minLng || lng > maxLng || lat < minLat || lat > maxLat) continue
     if (pointInPolygonRings(point, entry.rings)) {
@@ -624,8 +677,9 @@ const CATEGORY_META_MAP = Object.fromEntries(POI_CATEGORIES.map(cat => [cat.id, 
 // 【核心函数 1：空间点落网格】将 WGS84 POI 与充电站点按坐标聚合到每个六边形网格，并同步生成可检索点位索引
 // 执行顺序：① 建网格外包框索引 → ② 初始化每格容器 gridMap → ③ POI 逐点落格并进 searchablePoints → ④ 充电站逐点落格并进 searchablePoints
 export function spatialIndexPointsToHexGrid(hexGridWgs84, poiGeoJSON = null, stationGeoJSON = null) {
-  // ① hexEntries：每个六边形的 { gridId, col, row, rings, bbox } 轻量条目，用于外包框快速排斥
+  // ① hexEntries：每个六边形的 { gridId, col, row, rings, bbox } 轻量条目，并建立空间哈希桶加速点落网格
   const hexEntries = buildHexEntries(hexGridWgs84)
+  const hexSpatialIndex = buildHexSpatialBuckets(hexEntries)
   // poisLoaded / stationsLoaded：区分「尚未加载完成(false)」与「已加载(true)」
   const poisLoaded = Array.isArray(poiGeoJSON?.features)
   const stationsLoaded = Array.isArray(stationGeoJSON?.features)
@@ -659,7 +713,7 @@ export function spatialIndexPointsToHexGrid(hexGridWgs84, poiGeoJSON = null, sta
       const coords = feature.geometry.coordinates
       if (!Array.isArray(coords) || coords.length < 2) continue
       if (typeof coords[0] !== 'number' || typeof coords[1] !== 'number' || !Number.isFinite(coords[0]) || !Number.isFinite(coords[1])) continue
-      const gridId = findContainingGridId(coords, hexEntries)
+      const gridId = findContainingGridId(coords, hexSpatialIndex)
       const category = typeof feature?.properties?.category === 'string' ? feature.properties.category : 'unknown'
       const name = feature?.properties?.name || '未命名地点'
       const id = feature?.properties?.id || `poi-${searchablePoints.length}`
@@ -702,7 +756,7 @@ export function spatialIndexPointsToHexGrid(hexGridWgs84, poiGeoJSON = null, sta
       const coords = feature.geometry.coordinates
       if (!Array.isArray(coords) || coords.length < 2) continue
       if (typeof coords[0] !== 'number' || typeof coords[1] !== 'number' || !Number.isFinite(coords[0]) || !Number.isFinite(coords[1])) continue
-      const gridId = findContainingGridId(coords, hexEntries)
+      const gridId = findContainingGridId(coords, hexSpatialIndex)
       const summary = extractStationSummary(feature, coords)
 
       searchablePoints.push({
@@ -828,11 +882,15 @@ export function buildGridDemandSnapshot(
   spatialIndex,
   dayType = 'weekday',
   timePeriod = 'morning',
+  { evTotalVehicles = null, vehicleScaleFactor = null } = {},
 ) {
-  // safeDay / safePeriod：兜底合法的日型与时段键；districtOwnerScale：当前时段 S04 全区五类车主规模参数
+  // safeDay / safePeriod：兜底合法的日型与时段键；districtOwnerScale：当前时段 S04 全区五类车主规模参数（支持按研究区保有量等比缩放）
   const safeDay = DAY_TYPES.includes(dayType) ? dayType : 'weekday'
   const safePeriod = TIME_PERIODS.includes(timePeriod) ? timePeriod : 'morning'
-  const districtOwnerScale = getDistrictOwnerScaleBreakdown(safeDay, safePeriod)
+  const districtOwnerScale = getDistrictOwnerScaleBreakdown(safeDay, safePeriod, {
+    evTotalVehicles,
+    vehicleScaleFactor,
+  })
   const districtScaleMap = Object.fromEntries(
     districtOwnerScale.items.map(item => [item.id, item.scaleVehicles]),
   )

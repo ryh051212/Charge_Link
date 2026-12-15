@@ -30,11 +30,14 @@ async function extractApiErrorMessage(response, actionLabel) {
   return `${actionLabel}失败（${detail}）`
 }
 
-// 查询已保存的选址方案列表（支持按情景筛选、关键词模糊搜索与分页）
+// 查询已保存的选址方案列表（支持按研究区、情景筛选、关键词模糊搜索与分页）
 export async function fetchPlans(
-  { scenario = '', keyword = '', limit = 10, offset = 0, signal } = {},
+  { region = '', scenario = '', keyword = '', limit = 10, offset = 0, signal } = {},
 ) {
   const params = new URLSearchParams()
+  if (region && String(region).trim()) {
+    params.set('region', String(region).trim())
+  }
   if (scenario && String(scenario).trim()) {
     params.set('scenario', String(scenario).trim())
   }

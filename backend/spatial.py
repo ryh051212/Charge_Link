@@ -8,18 +8,24 @@
 4. INSERT ... ON CONFLICT (station_id) DO UPDATE（Upsert）：重复执行导入脚本只更新不重复插入。
 """
 
+import json
 import math
 import threading
+
+from backend.paths import resolve_region_asset_file
+
+_EARTH_RADIUS_M = 6371008.8
 
 _spatial_schema_lock = threading.Lock()
 _spatial_schema_dsns: set[str] = set()
 
-# 初始化 PostGIS 扩展、充电站空间表与 GIST 空间索引（含 geography 表达式索引以加速 ST_DWithin）
+# 初始化 PostGIS 扩展、充电站空间表与 GIST 空间索引（兼容旧库自动补 region_id 分区列）
 INIT_SPATIAL_SQL = """
 CREATE EXTENSION IF NOT EXISTS postgis;
 
 CREATE TABLE IF NOT EXISTS charging_stations (
     station_id VARCHAR(120) PRIMARY KEY,
+    region_id VARCHAR(64) NOT NULL DEFAULT 'weidu',
     name VARCHAR(200) NOT NULL,
     address TEXT,
     charge_type VARCHAR(30),
@@ -31,6 +37,11 @@ CREATE TABLE IF NOT EXISTS charging_stations (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE charging_stations
+    ADD COLUMN IF NOT EXISTS region_id VARCHAR(64) NOT NULL DEFAULT 'weidu';
+
+CREATE INDEX IF NOT EXISTS idx_charging_stations_region
+    ON charging_stations (region_id);
 CREATE INDEX IF NOT EXISTS idx_charging_stations_geom
     ON charging_stations USING GIST (geom);
 CREATE INDEX IF NOT EXISTS idx_charging_stations_geog
@@ -140,8 +151,8 @@ def ensure_spatial_schema(conn) -> None:
         cur.execute(INIT_SPATIAL_SQL)
 
 
-def import_stations_from_geojson(conn, geojson: dict) -> int:
-    """将 GeoJSON 充电站批量写入 PostGIS（支持重复运行的 Upsert 幂等导入）。
+def import_stations_from_geojson(conn, geojson: dict, *, region_id: str = "weidu") -> int:
+    """将 GeoJSON 充电站批量写入 PostGIS（支持多研究区 region_id 隔离与 Upsert 幂等导入）。
 
     返回本次成功写入或更新的站点数量。
     """
@@ -150,18 +161,20 @@ def import_stations_from_geojson(conn, geojson: dict) -> int:
     if not records:
         return 0
 
+    safe_region = (region_id or "weidu").strip() or "weidu"
     # 注意 ST_MakePoint 参数顺序必须是 (经度 lng, 纬度 lat)，切勿写反！
     upsert_sql = """
     INSERT INTO charging_stations (
-        station_id, name, address, charge_type,
+        station_id, region_id, name, address, charge_type,
         gun_count, max_gun_power_kw, public_access, inside_boundary, geom
     )
     VALUES (
-        %s, %s, %s, %s,
+        %s, %s, %s, %s, %s,
         %s, %s, %s, %s,
         ST_SetSRID(ST_MakePoint(%s, %s), 4326)
     )
     ON CONFLICT (station_id) DO UPDATE SET
+        region_id = EXCLUDED.region_id,
         name = EXCLUDED.name,
         address = EXCLUDED.address,
         charge_type = EXCLUDED.charge_type,
@@ -179,6 +192,7 @@ def import_stations_from_geojson(conn, geojson: dict) -> int:
                 upsert_sql,
                 (
                     item["station_id"],
+                    safe_region,
                     item["name"],
                     item["address"],
                     item["charge_type"],
@@ -201,12 +215,19 @@ def find_nearby_stations(
     radius_m: float = 1000.0,
     limit: int = 20,
     public_only: bool = False,
+    region_id: str | None = None,
 ) -> list[dict]:
-    """用 PostGIS 查询指定经纬度半径 radius_m 米内的充电站，按球面距离由近到远返回。"""
+    """用 PostGIS 查询指定经纬度半径 radius_m 米内的充电站，按球面距离由近到远返回（支持按 region_id 隔离）。"""
     ensure_spatial_schema(conn)
 
-    # 可选过滤条件：仅返回公开可用的充电站
-    public_clause = "AND public_access IS TRUE" if public_only else ""
+    clauses: list[str] = []
+    extra_params: list = []
+    if region_id and region_id.strip():
+        clauses.append("AND region_id = %s")
+        extra_params.append(region_id.strip())
+    if public_only:
+        clauses.append("AND public_access IS TRUE")
+    filter_sql = "\n    ".join(clauses)
 
     # 使用 ST_DWithin(geom::geography, ..., %s) 过滤半径（单位：米），
     # 再用 ST_Distance 计算每个站到查询点的精确球面距离（米）并升序排序
@@ -232,12 +253,12 @@ def find_nearby_stations(
         ST_SetSRID(ST_MakePoint(%s, %s), 4326)::geography,
         %s
     )
-    {public_clause}
+    {filter_sql}
     ORDER BY distance_m ASC, station_id ASC
     LIMIT %s;
     """
 
-    params = (lng, lat, lng, lat, radius_m, limit)
+    params = (lng, lat, lng, lat, radius_m, *extra_params, limit)
     with conn.cursor() as cur:
         cur.execute(query_sql, params)
         rows = cur.fetchall()
@@ -273,3 +294,52 @@ def find_nearby_stations(
             }
         )
     return results
+
+
+def _haversine_meters(lng1: float, lat1: float, lng2: float, lat2: float) -> float:
+    """计算两点间 WGS84 球面距离（米），用于非默认研究区或数据库离线回退查询。"""
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    d_phi = math.radians(lat2 - lat1)
+    d_lambda = math.radians(lng2 - lng1)
+    a = math.sin(d_phi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * (math.sin(d_lambda / 2.0) ** 2)
+    return _EARTH_RADIUS_M * 2.0 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+def find_nearby_stations_from_geojson(
+    *,
+    lng: float,
+    lat: float,
+    radius_m: float,
+    limit: int,
+    public_only: bool,
+    region: str | None = None,
+) -> list[dict]:
+    """按研究区受控 stations GeoJSON 计算球面距离并返回半径内最近充电站。"""
+    file_path = resolve_region_asset_file(region, "stations")
+    if file_path is None or not file_path.is_file():
+        file_path = resolve_region_asset_file(region, "stationsDedup")
+    if file_path is None or not file_path.is_file():
+        return []
+
+    try:
+        geojson = json.loads(file_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+
+    results: list[dict] = []
+    for st in parse_station_features(geojson):
+        if public_only and st.get("public_access") is not True:
+            continue
+        dist_m = _haversine_meters(lng, lat, st["lng"], st["lat"])
+        if dist_m > radius_m:
+            continue
+        results.append({
+            **st,
+            "lng": round(float(st["lng"]), 6),
+            "lat": round(float(st["lat"]), 6),
+            "distance_m": round(dist_m, 1),
+        })
+
+    results.sort(key=lambda item: (item["distance_m"], item["station_id"]))
+    return results[:limit]

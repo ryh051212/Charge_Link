@@ -1,5 +1,5 @@
 <script setup>
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { sendAiChat } from '../api/aiApi.js'
 import { createPlan } from '../../sites/api/plansApi.js'
 
@@ -12,16 +12,43 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  activeRegionId: {
+    type: String,
+    default: 'weidu',
+  },
+  activeRegionMeta: {
+    type: Object,
+    default: null,
+  },
 })
 
 const emit = defineEmits(['close', 'execute-actions'])
 
-const QUICK_PROMPTS = [
-  '飞到许昌学院',
-  '查许昌学院附近充电站',
-  '工作日上午有哪些高需求盲区',
-  '帮我出个选址方案（选3个站）',
-]
+const activeRegionName = computed(() => props.activeRegionMeta?.name || (props.activeRegionId === 'weidu' ? '魏都区' : props.activeRegionId))
+
+const quickPrompts = computed(() => {
+  if (props.activeRegionId === 'zhengzhou_longzihu') {
+    return [
+      '飞到龙子湖',
+      '查大学城附近充电站',
+      '工作日上午有哪些高需求盲区',
+      '帮我出个选址方案（选2个站）',
+    ]
+  }
+  if (props.activeRegionId && props.activeRegionId !== 'weidu') {
+    return [
+      `查看${activeRegionName.value}高需求热点`,
+      '工作日上午有哪些高需求盲区',
+      '帮我出个选址方案（选2个站）',
+    ]
+  }
+  return [
+    '预算250万内优化选址并看最优Gap',
+    '对比已注册研究区的覆盖与补盲效益',
+    '排查当前故障封枪站点并给改道建议',
+    '查许昌学院附近充电站',
+  ]
+})
 
 const inputText = ref('')
 const sending = ref(false)
@@ -37,7 +64,7 @@ const messages = ref([
   {
     id: 'welcome',
     role: 'assistant',
-    content: '你好呀，我是 ChargeLink AI 助手「小可儿」。我可以帮欧尼酱定位地点、查询附近充电站（PostGIS）、分析网格需求与盲区、按 S04 权重生成选址方案并直接存入方案库～',
+    content: '你好呀，我是 ChargeLink AI 助手「小可儿」。我可以帮欧尼酱定位查站、分析盲区、按预算/配变/排队约束优化选址并汇报精确最优 Gap、横向对比多个研究区、排查故障封枪站点并给出改道建议～',
     actions: [],
   },
 ])
@@ -77,6 +104,7 @@ async function saveGeneratedPlan(act, msgId, actIdx) {
     const scenarioLabel = act.scenario_label || act.scenario || '当前情景'
     const ids = (act.sites || []).map(site => site.id).filter(Boolean)
     const created = await createPlan({
+      region: act.region || props.activeRegionId || 'weidu',
       name: `AI · ${scenarioLabel} ${ids.length}站方案`,
       scenario: act.scenario || 'weekday_morning',
       threshold_minutes: act.threshold_minutes || 10,
@@ -93,6 +121,14 @@ async function saveGeneratedPlan(act, msgId, actIdx) {
           name: site.name,
           coordinates: [site.lng, site.lat],
         })),
+        metrics: {
+          baselineCoveragePct: typeof act.baseline_coverage_rate === 'number' ? Number((act.baseline_coverage_rate * 100).toFixed(1)) : null,
+          afterCoveragePct: typeof act.final_coverage_rate === 'number' ? Number((act.final_coverage_rate * 100).toFixed(1)) : null,
+          totalCapexWan: act.resource_usage?.total_capex_wan ?? null,
+          totalTransformerKva: act.resource_usage?.total_transformer_kva ?? null,
+          isGreedyOptimal: act.comparison?.is_greedy_optimal ?? null,
+          optimalityGapRatePct: act.comparison?.optimality_gap_rate_pct ?? null,
+        },
       },
     })
     act._savedPlanId = created?.id ?? '已保存'
@@ -173,6 +209,7 @@ async function submitPrompt(presetText) {
     const result = await sendAiChat({
       message: text,
       history,
+      region: props.activeRegionId,
       signal: controller.signal,
     })
     if (controller.signal.aborted || !props.open) return
@@ -217,7 +254,7 @@ async function submitPrompt(presetText) {
     <header class="ai-panel-head">
       <div class="ai-head-title">
         <span class="ai-dot" aria-hidden="true"></span>
-        <span>AI 地图助手</span>
+        <span>AI 地图助手 · {{ activeRegionName }}</span>
       </div>
       <button
         type="button"
@@ -352,6 +389,131 @@ async function submitPrompt(presetText) {
                 </div>
               </div>
 
+              <div v-else-if="act.type === 'siting_optimize'" class="ai-plan-card">
+                <div class="ai-plan-head">
+                  <strong>{{ act.scenario_label }} · 约束优化</strong>
+                  <span class="ai-plan-rate">
+                    {{ formatCoveragePct(act.baseline_coverage_rate) }} → {{ formatCoveragePct(act.final_coverage_rate) }}
+                  </span>
+                </div>
+                <div class="ai-opt-meta">
+                  <span v-if="act.comparison?.is_greedy_optimal" class="ai-gap-pill is-ok">✓ 达全局最优</span>
+                  <span v-else-if="act.comparison" class="ai-gap-pill is-gap">
+                    精确最优 Gap {{ act.comparison.optimality_gap_rate_pct }}%
+                  </span>
+                  <span v-if="act.resource_usage" class="ai-plan-meta-pill">
+                    约 {{ act.resource_usage.total_capex_wan }} 万 · {{ Math.round(act.resource_usage.total_transformer_kva || 0) }} kVA
+                  </span>
+                  <span v-if="act.rejected_count > 0" class="ai-plan-meta-pill">
+                    约束筛 {{ act.rejected_count }} 处
+                  </span>
+                </div>
+                <div v-if="act.sites?.length" class="ai-plan-sites">
+                  <button
+                    v-for="site in act.sites"
+                    :key="site.id"
+                    type="button"
+                    class="ai-plan-site-btn"
+                    @click="flyToPoint(site.name, site.lng, site.lat, 16)"
+                  >
+                    <span class="ai-site-main">
+                      <span class="ai-site-code">{{ site.code }}</span>
+                      <span class="ai-site-name">{{ site.name }}</span>
+                    </span>
+                    <span class="ai-site-meta">+{{ site.newly_covered_count }}格 ✈</span>
+                  </button>
+                </div>
+                <div v-else class="ai-plan-empty">
+                  当前硬约束下无可落地的正增益候选站点，可尝试放宽预算或配变上限。
+                </div>
+                <div v-if="act.sites?.length" class="ai-plan-footer">
+                  <button
+                    type="button"
+                    class="ai-save-plan-btn"
+                    :disabled="savingPlanKey === `${msg.id}-${idx}` || Boolean(act._savedPlanId)"
+                    @click="saveGeneratedPlan(act, msg.id, idx)"
+                  >
+                    {{ act._savedPlanId ? `已存入方案库 #${act._savedPlanId}` : (savingPlanKey === `${msg.id}-${idx}` ? '保存中…' : '存入方案库') }}
+                  </button>
+                  <button
+                    v-if="act._savedPlanId"
+                    type="button"
+                    class="ai-open-plans-btn"
+                    @click="emit('execute-actions', [{ type: 'open_plans' }])"
+                  >
+                    打开方案库
+                  </button>
+                  <span v-if="act._saveError" class="ai-save-error">{{ act._saveError }}</span>
+                </div>
+              </div>
+
+              <div v-else-if="act.type === 'region_compare'" class="ai-plan-card">
+                <div class="ai-plan-head">
+                  <strong>{{ act.scenario_label }} · 跨区对比</strong>
+                  <span class="ai-plan-meta-pill">{{ act.regions?.length || 0 }} 个研究区</span>
+                </div>
+                <div v-if="act.regions?.length" class="ai-plan-sites">
+                  <button
+                    v-for="reg in act.regions"
+                    :key="reg.id"
+                    type="button"
+                    class="ai-plan-site-btn"
+                    @click="emit('execute-actions', [{ type: 'switch_region', region_id: reg.id }])"
+                  >
+                    <span class="ai-site-main">
+                      <span class="ai-site-code">{{ reg.name }}</span>
+                      <span class="ai-site-name">
+                        {{ reg.station_count ?? '—' }}站 · 10分覆盖 {{ reg.voronoi_area_coverage_pct != null ? `${reg.voronoi_area_coverage_pct}%` : '—' }}
+                      </span>
+                    </span>
+                    <span class="ai-site-meta">
+                      {{ reg.two_station_gain_pct != null ? `2站 +${reg.two_station_gain_pct}%` : '切换' }} ↗
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              <div v-else-if="act.type === 'station_ops'" class="ai-plan-card">
+                <div class="ai-plan-head">
+                  <strong>运维故障与封枪巡检</strong>
+                  <span class="ai-plan-meta-pill">
+                    未结 {{ act.total_open_reports }} · 封枪 {{ act.sealed_bay_count }}
+                  </span>
+                </div>
+                <div v-if="act.stations?.length" class="ai-ops-list">
+                  <div v-for="st in act.stations" :key="st.station_id" class="ai-ops-item">
+                    <div class="ai-ops-head">
+                      <button
+                        type="button"
+                        class="ai-ops-title-btn"
+                        :disabled="typeof st.lng !== 'number' || typeof st.lat !== 'number'"
+                        @click="flyToPoint(st.station_name, st.lng, st.lat, 16)"
+                      >
+                        {{ st.station_name }}
+                      </button>
+                      <span class="ai-ops-badge">
+                        工单 {{ st.open_reports }}{{ st.sealed_bay_count > 0 ? ` · 封${st.sealed_bay_count}枪` : '' }}
+                      </span>
+                    </div>
+                    <div v-if="st.diversion_stations?.length" class="ai-ops-alt-row">
+                      <span>改道推荐：</span>
+                      <button
+                        v-for="alt in st.diversion_stations"
+                        :key="alt.station_id"
+                        type="button"
+                        class="ai-ops-alt-btn"
+                        @click="flyToPoint(alt.name, alt.lng, alt.lat, 16)"
+                      >
+                        {{ alt.name }} ({{ formatDistance(alt.distance_m) }})
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <div v-else class="ai-plan-empty">
+                  {{ act.message || '当前研究区暂无未解决故障或封枪异常站点。' }}
+                </div>
+              </div>
+
               <div v-else-if="act.type === 'plan_saved'" class="ai-plan-card is-saved">
                 <div class="ai-plan-head">
                   <strong>已存入方案库 #{{ act.id }}</strong>
@@ -380,7 +542,7 @@ async function submitPrompt(presetText) {
 
     <div class="ai-quick-row">
       <button
-        v-for="prompt in QUICK_PROMPTS"
+        v-for="prompt in quickPrompts"
         :key="prompt"
         type="button"
         class="ai-quick-chip"
@@ -397,7 +559,7 @@ async function submitPrompt(presetText) {
         v-model="inputText"
         type="text"
         class="ai-input"
-        placeholder="输入指令，例如：查许昌学院附近充电站"
+        :placeholder="props.activeRegionId === 'weidu' ? '输入指令，例如：查许昌学院附近充电站' : `输入指令，将在「${activeRegionName}」内查询`"
         :disabled="sending"
         maxlength="500"
       />
@@ -827,5 +989,115 @@ async function submitPrompt(presetText) {
 .is-dark .ai-send-btn:disabled {
   background: rgba(255, 255, 255, 0.08);
   color: #71717a;
+}
+
+.ai-opt-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 6px;
+}
+
+.ai-gap-pill {
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.ai-gap-pill.is-ok {
+  background: rgba(16, 185, 129, 0.14);
+  color: #047857;
+}
+
+.ai-gap-pill.is-gap {
+  background: rgba(37, 99, 235, 0.14);
+  color: #1d4ed8;
+}
+
+.is-dark .ai-gap-pill.is-ok {
+  background: rgba(16, 185, 129, 0.22);
+  color: #6ee7b7;
+}
+
+.is-dark .ai-gap-pill.is-gap {
+  background: rgba(59, 130, 246, 0.22);
+  color: #93c5fd;
+}
+
+.ai-ops-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ai-ops-item {
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: rgba(248, 250, 252, 0.7);
+}
+
+.is-dark .ai-ops-item {
+  background: rgba(39, 39, 42, 0.7);
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+.ai-ops-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.ai-ops-title-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+
+.ai-ops-badge {
+  font-size: 11px;
+  color: #b91c1c;
+  white-space: nowrap;
+}
+
+.is-dark .ai-ops-badge {
+  color: #fca5a5;
+}
+
+.ai-ops-alt-row {
+  margin-top: 4px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: #475569;
+}
+
+.is-dark .ai-ops-alt-row {
+  color: #a1a1aa;
+}
+
+.ai-ops-alt-btn {
+  border: 1px solid rgba(37, 99, 235, 0.28);
+  background: rgba(37, 99, 235, 0.08);
+  color: #1d4ed8;
+  border-radius: 6px;
+  padding: 1px 6px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.is-dark .ai-ops-alt-btn {
+  border-color: rgba(96, 165, 250, 0.35);
+  background: rgba(59, 130, 246, 0.18);
+  color: #93c5fd;
 }
 </style>

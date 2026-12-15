@@ -26,6 +26,10 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  evTotalVehicles: {
+    type: Number,
+    default: null,
+  },
 })
 
 const emit = defineEmits(['change-time-period'])
@@ -49,7 +53,7 @@ const isGridMode = computed(() => chartScope.value === 'grid' && hasGridRadarDat
 const radarData = computed(() => (
   isGridMode.value
     ? getGridChargingDemandRadarData(props.gridDetail, props.dayType)
-    : getDistrictChargingDemandRadarData(props.dayType)
+    : getDistrictChargingDemandRadarData(props.dayType, { evTotalVehicles: props.evTotalVehicles })
 ))
 
 // 【② 当前高亮时段】优先显示悬停预览时段，否则跟随顶栏选中的 props.timePeriod

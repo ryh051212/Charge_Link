@@ -19,8 +19,8 @@ const DC_VISUAL_SLOT_COUNT = 6
 const AC_VISUAL_SLOT_COUNT = 4
 // 单站排队估算常量：负荷率低于 65% 视为随到随充；快/慢充平均单车服务时长按 35 / 90 分钟加权
 const QUEUE_LOAD_THRESHOLD_PCT = 65
-const DC_AVG_SERVICE_MINUTES = 35
-const AC_AVG_SERVICE_MINUTES = 90
+export const DC_AVG_SERVICE_MINUTES = 35
+export const AC_AVG_SERVICE_MINUTES = 90
 const MAX_ESTIMATED_QUEUE_MINUTES = 45
 
 function clampNumber(value, min, max) {
@@ -154,6 +154,15 @@ function parseClockMinutes(clockText) {
   return hour * 60 + minute
 }
 
+export function openingMinuteRange(openingHours) {
+  const match = String(openingHours ?? '').match(/(\d{1,2}:\d{2})\s*[-–~至]\s*(\d{1,2}:\d{2})/)
+  if (!match) return null
+  const startMin = parseClockMinutes(match[1])
+  const endMin = parseClockMinutes(match[2])
+  if (startMin === null || endMin === null) return null
+  return { startMin, endMin, label: `${match[1]}–${match[2]}` }
+}
+
 // 解析充电站 24 小时开闭时段（返回 24 项数组：true=营业，false=闭站，null=未知）
 export function parseOpeningHoursMask({
   openingHours = null,
@@ -172,27 +181,21 @@ export function parseOpeningHoursMask({
   }
 
   // 匹配 '00:00-24:00' 或 '08:30–18:30'
-  const rangeMatch = rawText.match(/(\d{1,2}:\d{2})\s*[-–~至]\s*(\d{1,2}:\d{2})/)
-  if (rangeMatch) {
-    const startMin = parseClockMinutes(rangeMatch[1])
-    const endMin = parseClockMinutes(rangeMatch[2])
-    if (startMin !== null && endMin !== null) {
-      const hours = Array.from({ length: 24 }, (_, hour) => {
-        const slotStart = hour * 60
-        const slotEnd = (hour + 1) * 60
-        if (startMin === endMin) return true
-        if (endMin > startMin) {
-          return slotStart < endMin && slotEnd > startMin
-        }
-        // 跨午夜时段（如 22:00-06:00）
-        return slotStart < endMin || slotEnd > startMin
-      })
-      return {
-        known: true,
-        isClosedAllDay: hours.every(open => !open),
-        displayLabel: `${rangeMatch[1]}–${rangeMatch[2]}`,
-        hours,
-      }
+  const range = openingMinuteRange(rawText)
+  if (range) {
+    const { startMin, endMin } = range
+    const hours = Array.from({ length: 24 }, (_, hour) => {
+      const slotStart = hour * 60
+      const slotEnd = (hour + 1) * 60
+      if (startMin === endMin) return true
+      if (endMin > startMin) return slotStart < endMin && slotEnd > startMin
+      return slotStart < endMin || slotEnd > startMin
+    })
+    return {
+      known: true,
+      isClosedAllDay: hours.every(open => !open),
+      displayLabel: range.label,
+      hours,
     }
   }
 

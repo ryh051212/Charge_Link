@@ -2,11 +2,16 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { createPlan, deletePlan, fetchPlans, patchPlan } from '../api/plansApi.js'
 import { downloadPlanReport } from '../models/planExport.js'
+import { parsePlanImportJson } from '../models/planImport.js'
+import {
+  downloadMarkdownAssessmentReport,
+  openPrintablePdfAssessmentReport,
+} from '../models/siteReportBuilder.js'
 
 // Atlas × Felt 风格「选址方案库」弹窗：
 // 直接联调 FastAPI + PostgreSQL 的 4 个 CRUD 接口：
-// - POST   /api/plans          保存当前地图选址方案
-// - GET    /api/plans          按情景筛选、关键词模糊搜索与分页读取方案列表
+// - POST   /api/plans          保存当前地图选址方案，或把导入的 JSON 方案文件入库
+// - GET    /api/plans          按研究区、情景筛选、关键词模糊搜索与分页读取方案列表
 // - PATCH  /api/plans/{id}     局部更新方案备注（不覆盖其余字段）
 // - DELETE /api/plans/{id}     删除方案
 
@@ -23,6 +28,16 @@ const props = defineProps({
   currentDraft: {
     type: Object,
     default: null,
+  },
+  // 已注册研究区列表（{ id, name }），用于地区筛选、标签显示与导入归属校验
+  regions: {
+    type: Array,
+    default: () => [],
+  },
+  // 当前地图所在研究区 ID：保存时写入方案，列表默认只看本区
+  activeRegionId: {
+    type: String,
+    default: '',
   },
 })
 
@@ -43,12 +58,26 @@ const SCENARIO_OPTIONS = [
 const SCENARIO_LABEL_MAP = Object.fromEntries(SCENARIO_OPTIONS.map(item => [item.key, item.label]))
 const PAGE_SIZE = 6
 
+const regionLabelMap = computed(() => Object.fromEntries(
+  props.regions.map(item => [item.id, item.name || item.id]),
+))
+
+function formatRegionLabel(regionId) {
+  if (!regionId) return '未标注地区'
+  return regionLabelMap.value[regionId] || regionId
+}
+
 // ---- 上半区：保存当前方案表单状态 ----
 const formName = ref('')
 const formNote = ref('')
 const saving = ref(false)
 
+// ---- 导入 JSON 方案文件状态 ----
+const importInputRef = ref(null)
+const importing = ref(false)
+
 // ---- 下半区：数据库方案列表与筛选分页状态 ----
+const filterRegion = ref('')
 const filterScenario = ref('')
 const filterKeyword = ref('')
 const offset = ref(0)
@@ -60,6 +89,38 @@ const loadingList = ref(false)
 const editingId = ref(null)
 const editingNote = ref('')
 const busyPlanId = ref(null)
+
+function handleExportPlanAssessment(plan, format) {
+  errorMessage.value = ''
+  const regionName = formatRegionLabel(plan?.region || props.activeRegionId)
+  if (format === 'pdf') {
+    const res = openPrintablePdfAssessmentReport(plan, { regionName })
+    if (res.blocked) {
+      errorMessage.value = '浏览器拦截了打印窗口，请允许当前站点弹窗后重试导出 PDF'
+    } else {
+      successMessage.value = `已打开方案 #${plan.id} 的可打印 PDF 评估报告窗口`
+    }
+    return
+  }
+  const res = downloadMarkdownAssessmentReport(plan, { regionName })
+  successMessage.value = `已导出 Markdown 评估报告：${res.filename}`
+}
+
+function handleExportCurrentDraftAssessment(format) {
+  if (!props.currentDraft) return
+  errorMessage.value = ''
+  const regionName = formatRegionLabel(props.activeRegionId)
+  const planTitle = formName.value.trim() || suggestedPlanName.value
+  if (format === 'pdf') {
+    const res = openPrintablePdfAssessmentReport(props.currentDraft, { regionName, planTitle })
+    if (res.blocked) {
+      errorMessage.value = '浏览器拦截了打印窗口，请允许弹窗后重试'
+    }
+    return
+  }
+  const res = downloadMarkdownAssessmentReport(props.currentDraft, { regionName, planTitle })
+  successMessage.value = `已导出当前草稿 Markdown 报告：${res.filename}`
+}
 
 // ---- 顶部统一反馈提示（展示 502 / 503 / 422 等中文提示或保存成功提示） ----
 const errorMessage = ref('')
@@ -104,6 +165,7 @@ async function loadPlansList() {
 
   try {
     const data = await fetchPlans({
+      region: filterRegion.value,
       scenario: filterScenario.value,
       keyword: filterKeyword.value,
       limit: PAGE_SIZE,
@@ -141,6 +203,7 @@ async function handleCreatePlan() {
 
   try {
     const saved = await createPlan({
+      region: props.activeRegionId,
       name: trimmedName,
       scenario: draft.scenario,
       threshold_minutes: draft.thresholdMinutes,
@@ -158,6 +221,51 @@ async function handleCreatePlan() {
     errorMessage.value = error?.message || '保存方案失败'
   } finally {
     saving.value = false
+  }
+}
+
+// 触发隐藏文件选择框；选择后由 handleImportFileChange 读取并入库
+function handleClickImport() {
+  if (importing.value) return
+  errorMessage.value = ''
+  successMessage.value = ''
+  importInputRef.value?.click()
+}
+
+// 读取用户选择的 JSON 方案文件：解析校验 → 归属地区核对 → POST /api/plans 入库
+async function handleImportFileChange(event) {
+  const file = event?.target?.files?.[0]
+  event.target.value = ''
+  if (!file) return
+
+  importing.value = true
+  errorMessage.value = ''
+  successMessage.value = ''
+
+  try {
+    const text = await file.text()
+    const { plan, warnings } = parsePlanImportJson(text)
+
+    // 文件自带地区时必须已注册，否则方案回显时无处可去；未带地区则归入当前地图所在研究区
+    let targetRegion = plan.region
+    if (targetRegion && props.regions.length > 0 && !regionLabelMap.value[targetRegion]) {
+      throw new Error(`文件中的研究区「${targetRegion}」未注册，无法导入`)
+    }
+    if (!targetRegion) {
+      targetRegion = props.activeRegionId
+      warnings.push(`文件未标注地区，已归入当前研究区「${formatRegionLabel(targetRegion)}」`)
+    }
+
+    const saved = await createPlan({ ...plan, region: targetRegion })
+    filterRegion.value = targetRegion
+    offset.value = 0
+    await loadPlansList()
+    const warningText = warnings.length > 0 ? `（${warnings.join('；')}）` : ''
+    successMessage.value = `已导入并入库（方案 #${saved.id}：${saved.name} · ${formatRegionLabel(targetRegion)}）${warningText}`
+  } catch (error) {
+    errorMessage.value = error?.message || '导入方案失败'
+  } finally {
+    importing.value = false
   }
 }
 
@@ -235,11 +343,23 @@ watch(
       errorMessage.value = ''
       successMessage.value = ''
       editingId.value = null
+      filterRegion.value = props.activeRegionId
       offset.value = 0
       loadPlansList()
     } else {
       listController?.abort()
     }
+  },
+)
+
+// 弹窗开着时切换研究区：列表跟随切到新地区，避免看到上一地区的方案
+watch(
+  () => props.activeRegionId,
+  nextRegionId => {
+    if (!props.open || nextRegionId === filterRegion.value) return
+    filterRegion.value = nextRegionId
+    offset.value = 0
+    loadPlansList()
   },
 )
 
@@ -309,6 +429,7 @@ onBeforeUnmount(() => {
           <div class="save-plan-context" role="status">
             <span>{{ props.currentDraft ? '待保存方案' : '当前选址' }}</span>
             <strong>{{ props.planStatus.label }}</strong>
+            <span class="meta-chip">归属地区 {{ formatRegionLabel(props.activeRegionId) }}</span>
           </div>
           <template v-if="props.currentDraft">
             <div class="save-meta-row">
@@ -343,6 +464,22 @@ onBeforeUnmount(() => {
               >
                 {{ saving ? '保存中…' : '保存到数据库' }}
               </button>
+              <button
+                type="button"
+                class="plans-ghost-btn"
+                title="导出当前地图方案的 Markdown 规划评估报告"
+                @click="handleExportCurrentDraftAssessment('md')"
+              >
+                MD 报告
+              </button>
+              <button
+                type="button"
+                class="plans-ghost-btn"
+                title="打开当前地图方案的可打印 PDF 评估报告"
+                @click="handleExportCurrentDraftAssessment('pdf')"
+              >
+                打印 PDF
+              </button>
             </form>
           </template>
           <p v-else class="save-plan-note">当前选址有结果后即可保存。</p>
@@ -351,6 +488,18 @@ onBeforeUnmount(() => {
         <!-- 下半区：筛选搜索 + 已保存方案列表 + 分页 -->
         <section class="plans-list-box" aria-label="已保存选址方案列表">
           <div class="list-toolbar">
+            <select
+              v-model="filterRegion"
+              class="plans-select"
+              aria-label="按地区筛选"
+              @change="handleApplyFilters"
+            >
+              <option value="">全部地区</option>
+              <option v-for="reg in props.regions" :key="reg.id" :value="reg.id">
+                {{ reg.name || reg.id }}
+              </option>
+            </select>
+
             <select
               v-model="filterScenario"
               class="plans-select"
@@ -381,6 +530,24 @@ onBeforeUnmount(() => {
               查询
             </button>
 
+            <button
+              type="button"
+              class="plans-ghost-btn"
+              :disabled="importing"
+              @click="handleClickImport"
+            >
+              {{ importing ? '导入中…' : '导入 JSON' }}
+            </button>
+            <input
+              ref="importInputRef"
+              type="file"
+              accept="application/json,.json"
+              class="plans-hidden-file"
+              aria-hidden="true"
+              tabindex="-1"
+              @change="handleImportFileChange"
+            />
+
             <span class="list-total-text">共 {{ total }} 条</span>
           </div>
 
@@ -393,11 +560,16 @@ onBeforeUnmount(() => {
           </div>
 
           <ul v-else class="plans-list">
-            <li v-for="plan in items" :key="plan.id" class="plan-row">
+            <li
+              v-for="plan in items"
+              :key="plan.id"
+              class="plan-row"
+            >
               <div class="plan-main">
                 <div class="plan-title-line">
                   <span class="plan-id">#{{ plan.id }}</span>
                   <strong class="plan-name">{{ plan.name }}</strong>
+                  <span class="plan-tag is-region">{{ formatRegionLabel(plan.region) }}</span>
                   <span class="plan-tag">{{ SCENARIO_LABEL_MAP[plan.scenario] || plan.scenario }}</span>
                   <span class="plan-metric">覆盖率 {{ formatCoveragePct(plan.coverage_rate) }}</span>
                   <span class="plan-time">{{ formatCreatedAt(plan.created_at) }}</span>
@@ -466,6 +638,24 @@ onBeforeUnmount(() => {
                   @click="downloadPlanReport(plan, 'csv')"
                 >
                   CSV
+                </button>
+                <button
+                  type="button"
+                  class="plans-mini-btn"
+                  :disabled="busyPlanId === plan.id"
+                  title="导出 Markdown 选址规划评估报告"
+                  @click="handleExportPlanAssessment(plan, 'md')"
+                >
+                  MD报告
+                </button>
+                <button
+                  type="button"
+                  class="plans-mini-btn"
+                  :disabled="busyPlanId === plan.id"
+                  title="打开可打印 A4 PDF 评估报告"
+                  @click="handleExportPlanAssessment(plan, 'pdf')"
+                >
+                  PDF
                 </button>
                 <button
                   type="button"
@@ -700,7 +890,12 @@ onBeforeUnmount(() => {
 .list-toolbar {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
+}
+
+.plans-hidden-file {
+  display: none;
 }
 
 .list-total-text {
@@ -798,6 +993,11 @@ onBeforeUnmount(() => {
   background: rgba(37, 99, 235, 0.1);
   color: #1d4ed8;
   font-size: 11px;
+}
+
+.plan-tag.is-region {
+  background: rgba(15, 118, 110, 0.12);
+  color: #0f766e;
 }
 
 .plan-metric {

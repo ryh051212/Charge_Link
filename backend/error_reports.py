@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS mobile_error_reports (
     scenario VARCHAR(40) NOT NULL DEFAULT '',
     reward_kwh INTEGER NOT NULL DEFAULT 10,
     dispatch_stage VARCHAR(20) NOT NULL DEFAULT 'OPEN',
+    bay_sealed BOOLEAN NOT NULL DEFAULT FALSE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -73,6 +74,12 @@ ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS device_info_json TEXT 
 ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS scenario VARCHAR(40) NOT NULL DEFAULT '';
 ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS reward_kwh INTEGER NOT NULL DEFAULT 10;
 ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS dispatch_stage VARCHAR(20) NOT NULL DEFAULT 'OPEN';
+ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS bay_sealed BOOLEAN NOT NULL DEFAULT FALSE;
+-- 迁移旧版 PC 已明确确认封枪的工单，普通上报或接单不参与迁移。
+UPDATE mobile_error_reports
+    SET bay_sealed = TRUE
+    WHERE NOT bay_sealed AND dispatch_stage = 'DISPATCHED'
+      AND handle_note = 'PC 回传台确认封枪并派修';
 
 CREATE INDEX IF NOT EXISTS idx_mobile_error_reports_read_created
     ON mobile_error_reports (is_read, created_at DESC);
@@ -115,6 +122,7 @@ _REPORT_COLUMNS = (
     "scenario",
     "reward_kwh",
     "dispatch_stage",
+    "bay_sealed",
     "created_at",
     "updated_at",
 )
@@ -123,6 +131,7 @@ _UPDATABLE_COLUMNS = frozenset({
     "status",
     "dispatch_stage",
     "is_read",
+    "bay_sealed",
     "handle_note",
     "photo_urls_json",
     "after_photo_urls_json",
@@ -183,6 +192,7 @@ def _row_to_report_dict(row: tuple) -> dict[str, Any]:
         scenario,
         reward_kwh,
         dispatch_stage,
+        bay_sealed,
         created_at,
         updated_at,
     ) = row
@@ -219,6 +229,7 @@ def _row_to_report_dict(row: tuple) -> dict[str, Any]:
         "lat": float(lat) if lat is not None else None,
         "status": norm_status,
         "dispatch_stage": norm_stage,
+        "bay_sealed": bool(bay_sealed) and norm_stage != "RESOLVED",
         "is_read": bool(is_read),
         "handle_note": handle_note or "",
         "created_at": created_str,
@@ -494,6 +505,8 @@ def update_error_report(conn, report_id: int | str, updates: dict[str, Any]) -> 
             clean_updates["status"] = norm_status
         if norm_stage:
             clean_updates["dispatch_stage"] = norm_stage
+        if norm_stage == "RESOLVED":
+            clean_updates["bay_sealed"] = False
 
     filtered = {k: v for k, v in clean_updates.items() if k in _UPDATABLE_COLUMNS}
     if not filtered:
@@ -590,6 +603,7 @@ def resolve_sibling_bay_reports(conn, resolved_report: dict[str, Any]) -> list[d
                 UPDATE mobile_error_reports
                 SET status = 'resolved',
                     dispatch_stage = 'RESOLVED',
+                    bay_sealed = FALSE,
                     is_read = TRUE,
                     handle_note = CASE WHEN handle_note = '' THEN %s ELSE handle_note END,
                     updated_at = NOW()

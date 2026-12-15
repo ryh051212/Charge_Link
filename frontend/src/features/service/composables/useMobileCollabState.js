@@ -282,6 +282,39 @@ export function computeSmartStationRecommendations(
 /**
  * PC 主工作区共享的双端实时协同态（统一消费 TopNavBar SSE 事件流，无重复建连）。
  */
+function applyLiveItem(list, changes, item, remove = false) {
+  const id = String(item.id)
+  changes?.set(id, remove ? null : item)
+  const index = list.value.findIndex(current => String(current.id) === id)
+  if (remove && index < 0) return
+  const next = list.value.slice()
+  if (remove) {
+    next.splice(index, 1)
+  } else if (index >= 0) {
+    next[index] = item
+  } else {
+    next.unshift(item)
+  }
+  list.value = next
+}
+
+function mergeCollabSnapshot(items, changes) {
+  // 快照请求期间到达的事件比该快照更新，已关闭/删除的记录也不能被旧响应恢复。
+  const seen = new Set()
+  const snapshot = []
+  for (const item of items) {
+    const id = String(item.id)
+    seen.add(id)
+    const current = changes.has(id) ? changes.get(id) : item
+    if (current) snapshot.push(current)
+  }
+  const added = []
+  for (const [id, item] of changes) {
+    if (item && !seen.has(id)) added.push(item)
+  }
+  return [...added.reverse(), ...snapshot]
+}
+
 export function useMobileCollabState() {
   const openFaultReports = ref([])
   const activeDispatch = ref(null)
@@ -290,8 +323,11 @@ export function useMobileCollabState() {
   const bayLocks = ref([])
   const loading = ref(false)
   const lastSyncedAt = ref('')
+  let currentRefresh = null
 
   async function refreshCollabState() {
+    const changes = { reports: new Map(), surveys: new Map(), locks: new Map() }
+    currentRefresh = changes
     loading.value = true
     try {
       const [reportsRes, dispatchRes, surveysRes, locksRes] = await Promise.all([
@@ -300,11 +336,13 @@ export function useMobileCollabState() {
         fetchCollabSurveys({ limit: 100, offset: 0 }).catch(() => null),
         fetchBayLocks({ limit: 80 }).catch(() => null),
       ])
+      if (currentRefresh !== changes) return
       if (Array.isArray(reportsRes?.items)) {
-        openFaultReports.value = reportsRes.items.filter(item => (
+        const openReports = reportsRes.items.filter(item => (
           item.status !== 'resolved'
           && String(item.dispatch_stage || '').toUpperCase() !== 'RESOLVED'
         ))
+        openFaultReports.value = mergeCollabSnapshot(openReports, changes.reports)
       }
       if (dispatchRes?.active !== undefined) {
         activeDispatch.value = dispatchRes.active
@@ -313,18 +351,23 @@ export function useMobileCollabState() {
         dispatchHistory.value = dispatchRes.history
       }
       if (Array.isArray(surveysRes?.items)) {
-        fieldSurveys.value = surveysRes.items
+        fieldSurveys.value = mergeCollabSnapshot(surveysRes.items, changes.surveys)
       }
       if (Array.isArray(locksRes?.items)) {
-        bayLocks.value = locksRes.items
+        bayLocks.value = mergeCollabSnapshot(locksRes.items, changes.locks)
       }
       lastSyncedAt.value = new Date().toISOString()
     } finally {
-      loading.value = false
+      if (currentRefresh === changes) {
+        currentRefresh = null
+        loading.value = false
+      }
     }
   }
 
   function clearCollabState() {
+    currentRefresh = null
+    loading.value = false
     openFaultReports.value = []
     activeDispatch.value = null
     dispatchHistory.value = []
@@ -336,31 +379,14 @@ export function useMobileCollabState() {
   function applyLiveCollabEvent(evt) {
     if (!evt || !evt.name) return
     const { name, payload } = evt
-    if (name === 'fault.created' && payload?.report) {
-      const incoming = payload.report
-      if (incoming.status !== 'resolved' && String(incoming.dispatch_stage || '').toUpperCase() !== 'RESOLVED') {
-        const exists = openFaultReports.value.some(it => it.id === incoming.id)
-        openFaultReports.value = exists
-          ? openFaultReports.value.map(it => (it.id === incoming.id ? incoming : it))
-          : [incoming, ...openFaultReports.value]
-      }
-      return
-    }
-    if (name === 'fault.updated' && payload?.report) {
-      const updated = payload.report
-      const isResolved = updated.status === 'resolved' || String(updated.dispatch_stage || '').toUpperCase() === 'RESOLVED'
-      if (isResolved) {
-        openFaultReports.value = openFaultReports.value.filter(it => it.id !== updated.id)
-      } else {
-        const exists = openFaultReports.value.some(it => it.id === updated.id)
-        openFaultReports.value = exists
-          ? openFaultReports.value.map(it => (it.id === updated.id ? updated : it))
-          : [updated, ...openFaultReports.value]
-      }
+    if ((name === 'fault.created' || name === 'fault.updated') && payload?.report) {
+      const report = payload.report
+      const isResolved = report.status === 'resolved' || String(report.dispatch_stage || '').toUpperCase() === 'RESOLVED'
+      applyLiveItem(openFaultReports, currentRefresh?.reports, report, isResolved)
       return
     }
     if (name === 'fault.deleted' && payload?.id != null) {
-      openFaultReports.value = openFaultReports.value.filter(it => it.id !== payload.id)
+      applyLiveItem(openFaultReports, currentRefresh?.reports, payload, true)
       return
     }
     if ((name === 'dispatch.pushed' || name === 'dispatch.acked' || name === 'dispatch.updated') && payload?.dispatch) {
@@ -371,20 +397,13 @@ export function useMobileCollabState() {
         : [payload.dispatch, ...dispatchHistory.value]
       return
     }
-    if ((name === 'survey.created' || name === 'survey.updated' || name === 'survey.dispatched' || name === 'survey.returned') && payload?.survey) {
-      const sv = payload.survey
-      const exists = fieldSurveys.value.some(it => it.id === sv.id)
-      fieldSurveys.value = exists
-        ? fieldSurveys.value.map(it => (it.id === sv.id ? sv : it))
-        : [sv, ...fieldSurveys.value]
+    if ((name === 'survey.created' || name === 'survey.updated' || name === 'survey.dispatched'
+      || name === 'survey.returned' || name === 'survey.replied') && payload?.survey) {
+      applyLiveItem(fieldSurveys, currentRefresh?.surveys, payload.survey)
       return
     }
     if ((name === 'bay_lock.created' || name === 'bay_lock.updated') && payload?.bay_lock) {
-      const lk = payload.bay_lock
-      const exists = bayLocks.value.some(it => it.id === lk.id)
-      bayLocks.value = exists
-        ? bayLocks.value.map(it => (it.id === lk.id ? lk : it))
-        : [lk, ...bayLocks.value]
+      applyLiveItem(bayLocks, currentRefresh?.locks, payload.bay_lock)
       return
     }
     if (name === 'survey.deleted') {

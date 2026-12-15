@@ -14,6 +14,7 @@ const CSV_HEADERS = [
   '经度',
   '纬度',
   '备注',
+  '所属研究区',
 ]
 
 function formatCoverageText(rate) {
@@ -77,6 +78,7 @@ export function buildPlanExportPayload(plan) {
   return {
     exported_at: new Date().toISOString(),
     id: plan?.id ?? null,
+    region: plan?.region || '',
     name: plan?.name || '',
     scenario: plan?.scenario || '',
     threshold_minutes: plan?.threshold_minutes ?? 10,
@@ -116,6 +118,7 @@ export function serializePlanToCsv(plan) {
       cand.lng,
       cand.lat,
       payload.note,
+      payload.region,
     ].map(escapeCsvCell).join(',')),
   ]
 

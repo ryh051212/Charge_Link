@@ -390,6 +390,7 @@ def to_cl_proto_ticket(report: dict[str, Any]) -> dict[str, Any]:
         "ticket_id": ticket_id,
         "client_msg_id": report.get("client_msg_id") or "",
         "status": stage,
+        "bay_sealed": bool(report.get("bay_sealed")) and stage != "RESOLVED",
         "desktop_status": report.get("status") or "pending",
         "is_read": bool(report.get("is_read")),
         "station_id": report.get("station_id") or "",

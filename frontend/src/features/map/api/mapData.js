@@ -1,5 +1,48 @@
 // 地图基础数据请求模块：统一管理前端对受控空间数据接口的读取与格式校验
 
+// 仅当显式传入非空研究区 ID 时追加 ?region= 查询参数，保持默认请求路径向后兼容
+export function appendRegionQuery(url, region = null) {
+  const cleaned = typeof region === 'string' ? region.trim() : ''
+  if (!cleaned) return url
+  const separator = url.includes('?') ? '&' : '?'
+  return `${url}${separator}region=${encodeURIComponent(cleaned)}`
+}
+
+// 获取已注册研究区在指定情景下的空间规模、覆盖率与推荐 2 站增益对比数据
+export async function fetchRegionComparison({ scenario = 'weekday_morning', signal } = {}) {
+  const safeScenario = encodeURIComponent(String(scenario || 'weekday_morning'))
+  const response = await fetch(`/api/regions/compare?scenario=${safeScenario}`, {
+    method: 'GET',
+    signal,
+    headers: { Accept: 'application/json' },
+  })
+  if (!response.ok) {
+    throw new Error(`加载跨区对比数据失败（HTTP ${response.status}）`)
+  }
+  const data = await response.json()
+  if (!data || !Array.isArray(data.regions)) {
+    throw new Error('跨区对比响应格式无效：缺少 regions 数组')
+  }
+  return data
+}
+
+// 获取当前后端注册的全部可用研究区与各模块能力探测列表
+export async function fetchRegions({ signal } = {}) {
+  const response = await fetch('/api/regions', {
+    method: 'GET',
+    signal,
+    headers: { Accept: 'application/json' },
+  })
+  if (!response.ok) {
+    throw new Error(`加载研究区列表失败（HTTP ${response.status}）`)
+  }
+  const data = await response.json()
+  if (!data || !Array.isArray(data.regions)) {
+    throw new Error('研究区列表响应格式无效：缺少 regions 数组')
+  }
+  return data
+}
+
 // 共用 GeoJSON 请求函数：统一处理 HTTP 错误提取、AbortSignal 取消与 FeatureCollection 校验
 async function fetchControlledGeoJSON(url, label, { signal, requireNonEmpty = false } = {}) {
   const response = await fetch(url, {
@@ -33,49 +76,49 @@ async function fetchControlledGeoJSON(url, label, { signal, requireNonEmpty = fa
   return geojson
 }
 
-// 请求许昌市魏都区研究边界 GeoJSON
-export function fetchWeiduBoundary({ signal } = {}) {
-  return fetchControlledGeoJSON('/api/boundary', '魏都区边界', {
+// 请求研究区边界 GeoJSON（默认许昌市魏都区，支持按 region 切换）
+export function fetchWeiduBoundary({ region = null, signal } = {}) {
+  return fetchControlledGeoJSON(appendRegionQuery('/api/boundary', region), '研究区边界', {
     signal,
     requireNonEmpty: true,
   })
 }
 
-// 请求许昌市魏都区五类高德 POI 点位 GeoJSON
-export function fetchWeiduPois({ signal } = {}) {
-  return fetchControlledGeoJSON('/api/pois', '魏都区 POI 点位', {
+// 请求研究区五类功能 POI 点位 GeoJSON
+export function fetchWeiduPois({ region = null, signal } = {}) {
+  return fetchControlledGeoJSON(appendRegionQuery('/api/pois', region), '研究区 POI 点位', {
     signal,
     requireNonEmpty: true,
   })
 }
 
-// 请求许昌市魏都区充电地点 GeoJSON（原 S04 247 站点口径）
-export function fetchWeiduStations({ signal } = {}) {
-  return fetchControlledGeoJSON('/api/stations', '魏都区充电站点', {
+// 请求研究区充电地点 GeoJSON（默认 S04 247 站点口径）
+export function fetchWeiduStations({ region = null, signal } = {}) {
+  return fetchControlledGeoJSON(appendRegionQuery('/api/stations', region), '研究区充电站点', {
     signal,
     requireNonEmpty: true,
   })
 }
 
-// 请求 S08 物理去重与地库识别后的实体充电站 GeoJSON（用于 3D 城市场景防穿模与去重展示）
-export function fetchWeiduDedupStations({ signal } = {}) {
-  return fetchControlledGeoJSON('/api/stations-dedup', '魏都区物理去重充电站点', {
+// 请求物理去重与地库识别后的实体充电站 GeoJSON（用于 3D 城市场景防穿模与去重展示）
+export function fetchWeiduDedupStations({ region = null, signal } = {}) {
+  return fetchControlledGeoJSON(appendRegionQuery('/api/stations-dedup', region), '研究区物理去重充电站点', {
     signal,
     requireNonEmpty: true,
   })
 }
 
-// 请求许昌市魏都区多源融合路网速度与拥堵情景 GeoJSON
-export function fetchWeiduRoadSpeeds({ signal } = {}) {
-  return fetchControlledGeoJSON('/api/road-speeds', '魏都区路网速度情景', {
+// 请求研究区多源融合路网速度与拥堵情景 GeoJSON
+export function fetchWeiduRoadSpeeds({ region = null, signal } = {}) {
+  return fetchControlledGeoJSON(appendRegionQuery('/api/road-speeds', region), '研究区路网速度情景', {
     signal,
     requireNonEmpty: true,
   })
 }
 
-// 请求 247 座充电站分时路网服务能力标注 JSON
-export async function fetchStationRoadAnnotations({ signal } = {}) {
-  const response = await fetch('/api/station-service-annotations', {
+// 请求充电站分时路网服务能力标注 JSON
+export async function fetchStationRoadAnnotations({ region = null, signal } = {}) {
+  const response = await fetch(appendRegionQuery('/api/station-service-annotations', region), {
     method: 'GET',
     signal,
     headers: {
@@ -102,9 +145,9 @@ export async function fetchStationRoadAnnotations({ signal } = {}) {
 }
 
 // 请求指定日型×时段情景的纯道路耗时（不计排队）10 分钟路网泰森分区与可重叠影响范围 JSON
-export async function fetchServiceVoronoi(scenarioKey = 'weekday_morning', { signal } = {}) {
+export async function fetchServiceVoronoi(scenarioKey = 'weekday_morning', { region = null, signal } = {}) {
   const safeKey = encodeURIComponent(String(scenarioKey || 'weekday_morning'))
-  const response = await fetch(`/api/service-voronoi?scenario=${safeKey}`, {
+  const response = await fetch(appendRegionQuery(`/api/service-voronoi?scenario=${safeKey}`, region), {
     method: 'GET',
     signal,
     headers: {
@@ -131,9 +174,9 @@ export async function fetchServiceVoronoi(scenarioKey = 'weekday_morning', { sig
 }
 
 // 请求指定日型×时段情景的固定 10 分钟新增选址片区、候选场地与耗时矩阵 JSON（L01）
-export async function fetchSiteSelectionScenario(scenarioKey = 'weekday_night', { signal } = {}) {
+export async function fetchSiteSelectionScenario(scenarioKey = 'weekday_night', { region = null, signal } = {}) {
   const safeKey = encodeURIComponent(String(scenarioKey || 'weekday_night'))
-  const response = await fetch(`/api/site-selection?scenario=${safeKey}`, {
+  const response = await fetch(appendRegionQuery(`/api/site-selection?scenario=${safeKey}`, region), {
     method: 'GET',
     signal,
     headers: {
@@ -180,6 +223,7 @@ export async function evaluateSiteSelectionPoint({
   avoidCongestedRoads = false,
   pinExact = false,
   stationConfig = null,
+  region = null,
   signal,
 } = {}) {
   const params = new URLSearchParams({
@@ -201,6 +245,7 @@ export async function evaluateSiteSelectionPoint({
   if (stationConfig?.tier) params.set('tier', String(stationConfig.tier))
   if (stationConfig?.gunCount) params.set('gunCount', String(stationConfig.gunCount))
   if (stationConfig?.gunPowerKw) params.set('gunPowerKw', String(stationConfig.gunPowerKw))
+  if (typeof region === 'string' && region.trim()) params.set('region', region.trim())
   const response = await fetch(`/api/site-selection/evaluate-point?${params.toString()}`, {
     method: 'GET',
     signal,
@@ -227,8 +272,9 @@ export async function evaluateSiteSelectionPoint({
   return data
 }
 
-// 获取全魏都区满足当前约束条件的可建设空间光滑轮廓 GeoJSON（供「可建空间」模式直接展示全图可建区域）
+// 获取指定研究区满足当前约束条件的可建设空间光滑轮廓 GeoJSON（供「可建空间」模式直接展示全图可建区域）
 export async function fetchDistrictBuildableOverview({
+  region = null,
   scenarioKey = 'weekday_morning',
   stationClearanceM = null,
   roadCorridorM = null,
@@ -243,6 +289,7 @@ export async function fetchDistrictBuildableOverview({
     excludeBuildings: excludeBuildings === false ? '0' : '1',
     avoidCongestedRoads: avoidCongestedRoads === true ? '1' : '0',
   })
+  if (typeof region === 'string' && region.trim()) params.set('region', region.trim())
   if (stationClearanceM != null) params.set('stationClearanceM', String(stationClearanceM))
   if (roadCorridorM != null) params.set('roadCorridorM', String(roadCorridorM))
 
@@ -263,11 +310,12 @@ export async function fetchDistrictBuildableOverview({
   return data
 }
 
-// 获取选址坐标周边 1km（可调半径）魏都区实测 3D 建筑、分层地标、路网与水系局部场景（WGS84）
+// 获取选址坐标周边 1km（可调半径）局部 3D 建筑、分层地标、路网与水系局部场景（WGS84）
 export async function fetchLocalCity3DScene({
   lng,
   lat,
   radiusM = 1000,
+  region = null,
   signal,
 } = {}) {
   const params = new URLSearchParams({
@@ -275,6 +323,7 @@ export async function fetchLocalCity3DScene({
     lat: String(lat),
     radiusM: String(radiusM || 1000),
   })
+  if (typeof region === 'string' && region.trim()) params.set('region', region.trim())
   const response = await fetch(`/api/city3d/local-scene?${params.toString()}`, {
     method: 'GET',
     signal,
@@ -308,6 +357,7 @@ export async function fetchNearbyStations({
   radiusM = 1500,
   limit = 5,
   publicOnly = false,
+  region = '',
   signal,
 } = {}) {
   const safeRadius = Math.max(50, Math.min(20000, Math.round(Number(radiusM) || 1500)))
@@ -319,6 +369,9 @@ export async function fetchNearbyStations({
     limit: String(safeLimit),
     public_only: publicOnly ? 'true' : 'false',
   })
+  if (typeof region === 'string' && region.trim() && region.trim() !== 'weidu') {
+    params.set('region', region.trim())
+  }
 
   const response = await fetch(`/api/stations/nearby?${params.toString()}`, {
     method: 'GET',
@@ -355,9 +408,9 @@ export async function fetchNearbyStations({
  * 读取魏都区及周边 21 座变电站 GeoJSON（EPSG:4326）
  * @param {{ shape?: 'points'|'polygons', signal?: AbortSignal }} [options]
  */
-export async function fetchWeiduSubstations({ shape = 'points', signal } = {}) {
+export async function fetchWeiduSubstations({ shape = 'points', region = null, signal } = {}) {
   const safeShape = shape === 'polygons' ? 'polygons' : 'points'
-  const res = await fetch(`/api/substations?shape=${safeShape}`, {
+  const res = await fetch(appendRegionQuery(`/api/substations?shape=${safeShape}`, region), {
     method: 'GET',
     signal,
     headers: { Accept: 'application/json' },

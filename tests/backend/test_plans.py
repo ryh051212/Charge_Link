@@ -23,15 +23,16 @@ client = TestClient(main_module.app)
 # 列名到行元组下标的映射，供 Fake 游标执行 UPDATE 时按列修改
 _COL_INDEX = {
     "id": 0,
-    "name": 1,
-    "scenario": 2,
-    "threshold_minutes": 3,
-    "max_stations": 4,
-    "selected_candidate_ids": 5,
-    "coverage_rate": 6,
-    "note": 7,
-    "snapshot": 8,
-    "created_at": 9,
+    "region": 1,
+    "name": 2,
+    "scenario": 3,
+    "threshold_minutes": 4,
+    "max_stations": 5,
+    "selected_candidate_ids": 6,
+    "coverage_rate": 7,
+    "note": 8,
+    "snapshot": 9,
+    "created_at": 10,
 }
 
 
@@ -52,15 +53,19 @@ class _FakeCursor:
     def _filter_rows(self, normalized_sql: str, filter_params: tuple) -> list[tuple]:
         rows = list(self._store["rows"].values())
         idx = 0
+        if "region = %s" in normalized_sql:
+            target_region = filter_params[idx]
+            idx += 1
+            rows = [r for r in rows if r[1] == target_region]
         if "scenario = %s" in normalized_sql:
             target_scenario = filter_params[idx]
             idx += 1
-            rows = [r for r in rows if r[2] == target_scenario]
+            rows = [r for r in rows if r[3] == target_scenario]
         if "(name ILIKE %s OR note ILIKE %s)" in normalized_sql:
             # 去掉模糊查询两端的 %，做不区分大小写的包含匹配，模拟 PostgreSQL ILIKE
             needle = filter_params[idx].strip("%").lower()
             idx += 2
-            rows = [r for r in rows if needle in r[1].lower() or needle in r[7].lower()]
+            rows = [r for r in rows if needle in r[2].lower() or needle in r[8].lower()]
         return rows
 
     def execute(self, sql: str, params=None):
@@ -74,11 +79,12 @@ class _FakeCursor:
             return
 
         if normalized.startswith("INSERT INTO siting_plans"):
-            name, scenario, threshold_min, max_stations, selected_json, coverage_rate, note, snapshot_json = params
+            region, name, scenario, threshold_min, max_stations, selected_json, coverage_rate, note, snapshot_json = params
             self._store["next_id"] += 1
             new_id = self._store["next_id"]
             row = (
                 new_id,
+                region,
                 name,
                 scenario,
                 threshold_min,
@@ -108,7 +114,7 @@ class _FakeCursor:
             filter_params = params[:-2]
             limit, offset = params[-2], params[-1]
             matched = self._filter_rows(normalized, filter_params)
-            ordered = sorted(matched, key=lambda r: (r[9], r[0]), reverse=True)
+            ordered = sorted(matched, key=lambda r: (r[10], r[0]), reverse=True)
             self._many = ordered[offset : offset + limit]
             return
 
@@ -337,7 +343,7 @@ def test_sql_uses_parameterized_placeholders_not_string_concat(monkeypatch):
     sql_text, params = insert_calls[0]
     assert "DROP TABLE" not in sql_text
     assert "%s" in sql_text
-    assert params[0] == evil_name
+    assert params[1] == evil_name
 
 
 def test_plans_api_rejects_invalid_payload_with_422(monkeypatch):
@@ -412,3 +418,33 @@ def test_plans_api_persists_and_returns_snapshot(monkeypatch):
     assert detail_res.status_code == 200
     assert detail_res.json()["snapshot"]["candidates"][0]["coordinates"] == [113.8123, 34.0312]
     assert detail_res.json()["snapshot"]["stationConfig"]["gunCount"] == 12
+
+
+def test_plans_region_default_filter_and_validation(monkeypatch):
+    """方案按研究区隔离：缺省归入默认研究区、可按 region 精确筛选、非法研究区 ID 返回 422。"""
+    _install_fake_db(monkeypatch)
+
+    # 1) 不传 region 时默认写入 weidu，并在响应里回显
+    default_res = client.post("/api/plans", json={"name": "魏都区旧版方案"})
+    assert default_res.status_code == 201
+    assert default_res.json()["region"] == "weidu"
+
+    # 2) 显式指定新研究区
+    other_res = client.post(
+        "/api/plans",
+        json={"name": "龙子湖补盲方案", "region": "zhengzhou_longzihu"},
+    )
+    assert other_res.status_code == 201
+    assert other_res.json()["region"] == "zhengzhou_longzihu"
+
+    # 3) 按研究区筛选：只返回该地区方案，不传则返回全部
+    only_new = client.get("/api/plans", params={"region": "zhengzhou_longzihu"})
+    assert only_new.status_code == 200
+    assert only_new.json()["total"] == 1
+    assert [item["name"] for item in only_new.json()["items"]] == ["龙子湖补盲方案"]
+
+    assert client.get("/api/plans").json()["total"] == 2
+
+    # 4) 非法研究区 ID（路径穿越、大写、空格）一律 422 拦截
+    for bad_region in ["../etc", "WeiDu", "wei du"]:
+        assert client.post("/api/plans", json={"name": "非法地区方案", "region": bad_region}).status_code == 422

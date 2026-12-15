@@ -1,6 +1,7 @@
 """AI 助手路由、需求口径对齐与扩展工具单元测试。"""
 from contextlib import contextmanager
 
+import json
 from fastapi.testclient import TestClient
 
 from backend import ai as ai_module
@@ -277,3 +278,244 @@ def test_ai_chat_siting_plan_empty_second_reply_does_not_crash(monkeypatch):
     body = resp.json()
     assert "选址方案" in body["reply"]
     assert body["actions"][0]["type"] == "siting_plan"
+
+
+def test_ai_chat_routes_tool_calls_to_requested_region(tmp_path, monkeypatch):
+    """传入 region 时，AI 对话与 locate_place 应限定在目标研究区内检索坐标，不串回默认魏都区。"""
+    import json as _json
+
+    weidu_boundary = {
+        "type": "FeatureCollection",
+        "features": [{"type": "Feature", "geometry": {"type": "Polygon", "coordinates": [[[113.80, 34.02], [113.82, 34.02], [113.82, 34.04], [113.80, 34.04], [113.80, 34.02]]]}}],
+    }
+    weidu_pois = {
+        "type": "FeatureCollection",
+        "features": [{"type": "Feature", "properties": {"name": "魏都测试点", "category": "commercial"}, "geometry": {"type": "Point", "coordinates": [113.81, 34.03]}}],
+    }
+    zz_boundary = {
+        "type": "FeatureCollection",
+        "features": [{"type": "Feature", "geometry": {"type": "Polygon", "coordinates": [[[113.78, 34.78], [113.81, 34.78], [113.81, 34.81], [113.78, 34.81], [113.78, 34.78]]]}}],
+    }
+    zz_pois = {
+        "type": "FeatureCollection",
+        "features": [{"type": "Feature", "properties": {"name": "龙子湖测试点", "category": "public_service"}, "geometry": {"type": "Point", "coordinates": [113.796, 34.788]}}],
+    }
+
+    for rel, obj in (
+        ("02_研究区基础数据/boundary/weidu_boundary.geojson", weidu_boundary),
+        ("02_研究区基础数据/pois/pois.geojson", weidu_pois),
+        ("99_新数据待整理/zz_demo/boundary.geojson", zz_boundary),
+        ("99_新数据待整理/zz_demo/pois.geojson", zz_pois),
+        ("01_业务数据/managed/regions.json", {
+            "default_region": "weidu",
+            "regions": {
+                "weidu": {"name": "魏都区", "assets": {"boundary": "02_研究区基础数据/boundary/weidu_boundary.geojson", "pois": "02_研究区基础数据/pois/pois.geojson"}},
+                "zz_demo": {"name": "龙子湖示范区", "city": "郑州市", "assets": {"boundary": "99_新数据待整理/zz_demo/boundary.geojson", "pois": "99_新数据待整理/zz_demo/pois.geojson"}},
+            },
+        }),
+    ):
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(_json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+
+    monkeypatch.setenv("CHARGELINK_ASSET_ROOT", str(tmp_path))
+    monkeypatch.setenv("AI_API_KEY", "test-secret-key")
+    monkeypatch.setenv("AI_MODEL", "test-model")
+    client = _login_client(monkeypatch)
+
+    seen_systems = []
+    calls = []
+
+    def fake_call_chat_completions(config, messages, tools=None):
+        seen_systems.append(messages[0]["content"])
+        calls.append(len(messages))
+        if len(calls) == 1:
+            return {
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": "call_loc_zz",
+                            "type": "function",
+                            "function": {
+                                "name": "locate_place",
+                                "arguments": '{"keyword": "龙子湖测试点"}',
+                            },
+                        }],
+                    },
+                }],
+            }
+        return {"choices": [{"message": {"role": "assistant", "content": "已飞往龙子湖测试点。"}}]}
+
+    monkeypatch.setattr(ai_module, "_call_chat_completions", fake_call_chat_completions)
+    resp = client.post("/api/ai/chat", json={"message": "飞到龙子湖测试点", "region": "zz_demo"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert "zz_demo" in seen_systems[0]
+    assert body["actions"][0]["type"] == "fly_to"
+    assert abs(body["actions"][0]["lng"] - 113.796) < 1e-6
+    assert abs(body["actions"][0]["lat"] - 34.788) < 1e-6
+
+
+
+def test_ai_has_eight_tools_and_executes_optimize_compare_and_ops(tmp_path, monkeypatch):
+    """验证 AI 助手扩展至 8 个工具，且 optimize_siting_plan / compare_regions / inspect_station_ops 均正确执行并返回前端动作。"""
+    tool_names = [t["function"]["name"] for t in ai_module.ALL_AI_TOOLS]
+    assert len(tool_names) == 8
+    assert {"optimize_siting_plan", "compare_regions", "inspect_station_ops"}.issubset(set(tool_names))
+
+    # 准备临时多区资产与模拟数据
+    boundary = {
+        "type": "FeatureCollection",
+        "features": [{
+            "type": "Feature",
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[113.80, 34.02], [113.84, 34.02], [113.84, 34.05], [113.80, 34.05], [113.80, 34.02]]],
+            },
+        }],
+    }
+    pois = {
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature", "properties": {"name": "商圈A", "category": "commercial"}, "geometry": {"type": "Point", "coordinates": [113.81, 34.03]}},
+            {"type": "Feature", "properties": {"name": "社区B", "category": "residential"}, "geometry": {"type": "Point", "coordinates": [113.83, 34.04]}},
+        ],
+    }
+    stations = {
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature", "properties": {"id": "ST_FAULT", "name": "故障站甲", "public_access": True, "gun_count": 8}, "geometry": {"type": "Point", "coordinates": [113.815, 34.032]}},
+            {"type": "Feature", "properties": {"id": "ST_OK", "name": "空闲替代站乙", "public_access": True, "gun_count": 12}, "geometry": {"type": "Point", "coordinates": [113.820, 34.033]}},
+        ],
+    }
+    site_l01 = {
+        "candidates": [
+            {"id": "C1", "code": "A", "shortName": "候选东站", "gridId": "H001", "zoneId": "zone_east", "feasible": True, "coordinates": [113.82, 34.035]},
+            {"id": "C2", "code": "B", "shortName": "候选北站", "gridId": "H002", "zoneId": "zone_north", "feasible": True, "coordinates": [113.83, 34.045]},
+        ],
+        "gridBaselines": {
+            "H001": {"baselineCovered": False, "baselineMinutes": 14.0},
+            "H002": {"baselineCovered": False, "baselineMinutes": 15.0},
+        },
+        "candidateTravelMinutes": {
+            "C1": {"H001": 6.0},
+            "C2": {"H002": 7.0},
+        },
+    }
+    summary_json = {
+        "version": "1.0",
+        "region_id": "weidu",
+        "area_km2": 88.5,
+        "grid_count": 182,
+        "poi_count": 2,
+        "station_count": 2,
+        "scenarios": {
+            "weekday_morning": {
+                "voronoi_area_coverage_pct": 84.0,
+                "blind_grid_count": 12,
+                "demand_coverage_baseline_pct": 79.0,
+                "demand_coverage_after_2_pct": 91.5,
+                "two_station_gain_pct": 12.5,
+                "recommended_2_sites": ["候选东站", "候选北站"],
+            },
+        },
+    }
+
+    def _w(rel: str, obj: dict) -> None:
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+
+    _w("02_研究区基础数据/boundary/weidu_boundary.geojson", boundary)
+    _w("02_研究区基础数据/pois/pois.geojson", pois)
+    _w("99_新数据待整理/魏都区充电站247情景补全_S04_20261122/charging_stations_247_s04_enriched.geojson", stations)
+    _w("99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261204_v3/site_selection_10min_weekday_morning.json", site_l01)
+    _w("99_新数据待整理/weidu_summary/region_summary.json", summary_json)
+    _w(
+        "01_业务数据/managed/regions.json",
+        {
+            "default_region": "weidu",
+            "regions": {
+                "weidu": {
+                    "name": "魏都区",
+                    "city": "许昌市",
+                    "assets": {
+                        "boundary": "02_研究区基础数据/boundary/weidu_boundary.geojson",
+                        "pois": "02_研究区基础数据/pois/pois.geojson",
+                        "stations": "99_新数据待整理/魏都区充电站247情景补全_S04_20261122/charging_stations_247_s04_enriched.geojson",
+                        "siteSelectionPattern": "99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261204_v3/site_selection_10min_{scenario}.json",
+                        "regionSummary": "99_新数据待整理/weidu_summary/region_summary.json",
+                    },
+                },
+            },
+        },
+    )
+    monkeypatch.setenv("CHARGELINK_ASSET_ROOT", str(tmp_path))
+
+    # 1) optimize_siting_plan：预算 130 万仅允许建 1 座标准站（每站 ~110–121 万），并返回 exact comparison
+    opt_res, opt_actions = ai_module._execute_tool_call(
+        {
+            "function": {
+                "name": "optimize_siting_plan",
+                "arguments": json.dumps({
+                    "scenario": "weekday_morning",
+                    "max_stations": 3,
+                    "max_budget_wan": 130,
+                    "station_tier": "standard",
+                }),
+            },
+        },
+        region="weidu",
+    )
+    assert opt_res["ok"] is True
+    assert len(opt_res["sites"]) == 1
+    assert opt_res["comparison"] is not None
+    assert opt_actions[0]["type"] == "siting_optimize"
+
+    # 2) compare_regions：命中 region_summary.json 并返回 region_compare 动作
+    cmp_res, cmp_actions = ai_module._execute_tool_call(
+        {"function": {"name": "compare_regions", "arguments": json.dumps({"scenario": "weekday_morning"})}},
+        region="weidu",
+    )
+    assert cmp_res["ok"] is True
+    assert cmp_res["regions"][0]["two_station_gain_pct"] == 12.5
+    assert cmp_actions[0]["type"] == "region_compare"
+
+    # 3) inspect_station_ops：聚合故障封枪工单并推荐未异常的「空闲替代站乙」
+    class _FakeDbCtx:
+        def __enter__(self):
+            return object()
+
+        def __exit__(self, *_args):
+            return False
+
+    monkeypatch.setattr(ai_module, "get_db_connection", lambda: _FakeDbCtx())
+    monkeypatch.setattr(
+        ai_module,
+        "list_error_reports",
+        lambda _conn, status=None, **_kw: {
+            "items": [
+                {
+                    "id": 9,
+                    "station_id": "ST_FAULT",
+                    "station_name": "故障站甲",
+                    "bay_id": "03",
+                    "bay_sealed": True,
+                    "fault_labels": ["枪头故障"],
+                    "lng": 113.815,
+                    "lat": 34.032,
+                },
+            ] if status == "pending" else [],
+        },
+    )
+    ops_res, ops_actions = ai_module._execute_tool_call(
+        {"function": {"name": "inspect_station_ops", "arguments": json.dumps({"only_sealed": True})}},
+        region="weidu",
+    )
+    assert ops_res["ok"] is True
+    assert ops_res["sealed_bay_count"] == 1
+    assert ops_res["stations"][0]["station_id"] == "ST_FAULT"
+    assert ops_res["stations"][0]["diversion_stations"][0]["station_id"] == "ST_OK"
+    assert ops_actions[0]["type"] == "station_ops"

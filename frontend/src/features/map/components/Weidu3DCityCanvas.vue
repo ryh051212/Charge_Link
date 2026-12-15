@@ -1,15 +1,23 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
-import { Map as MapLibreMap, Marker, setWorkerUrl } from 'maplibre-gl'
+import { Map as MapLibreMap, Marker, MercatorCoordinate, setWorkerUrl } from 'maplibre-gl'
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url'
 import 'maplibre-gl/dist/maplibre-gl.css'
 import {
   buildLiveChargingStations3D,
+  buildQueueDay,
   buildSiteBuffer3DGeoJSON,
   deduplicateNearbyStationsFor3D,
   STATION_3D_POWER_BANDS,
 } from '../models/city3dStations.js'
-import { buildStationModelPlacements, STATION_BAYS_PER_PAGE, STATION_DETAIL_ZOOM } from '../models/city3dPlacement.js'
+import { buildStationModelPlacements, indexCityGeometry, STATION_BAYS_PER_PAGE, STATION_DETAIL_ZOOM } from '../models/city3dPlacement.js'
+import {
+  buildCityDetails, buildStreetTrees, CITY_DETAIL_ZOOM, cityDetailColor, landuseColor, ROAD_CLASS, roadColor, roadWidth, treeColor,
+} from '../models/city3dDetails.js'
+import { buildXuduDistrict, THEATER_KEY } from '../models/xuduDistrict.js'
+import { buildTrafficPaths, TRAFFIC_ZOOM } from '../models/city3dTraffic.js'
+import { QUEUE_STEP } from '../models/city3dQueue.js'
+import { formatSimClock } from '../../service/models/stationTwinSim.js'
 import {
   buildMapLibreBuildingColorExpression,
   clamp3DViewportBounds,
@@ -24,6 +32,7 @@ setWorkerUrl(maplibreWorkerUrl)
 
 // 魏都城市沙盘承接 2D 视角，在近景联动充电站车位、室内剖视与选址。
 const props = defineProps({
+  roadSpeedKmh: { type: Number, default: null },
   active: {
     type: Boolean,
     default: false,
@@ -94,9 +103,22 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  regionId: {
+    type: String,
+    default: 'weidu',
+  },
+  regionCenter: {
+    type: Array,
+    default: null,
+  },
+  isLargeCity: {
+    type: Boolean,
+    default: false,
+  },
 })
 
 const emit = defineEmits([
+  'change-hour',
   'bearing-change',
   'pitch-change',
   'zoom-change',
@@ -117,13 +139,19 @@ const hoveredIndoorId = ref('')
 const focusedDetail = ref(null)
 const selectedItemId = ref('')
 const placementGeometry = shallowRef(null)
+const district = computed(() => placementGeometry.value?.district)
 const detailBounds = shallowRef([])
+const showOriginalTheater = ref(false)
+const closeupZoom = ref(false)
+let districtLayer = null
+const theaterRendered = ref(false)
 
 let map = null
 let initialized = false
 let cameraEmitRafId = null
 let pendingCameraTarget = null
 let pendingFocusStationId = ''
+let placementRequest = 0
 let floatingStationMarkers = []
 let gridOriginMarker = null
 let lastTaggedBuildingsKey = ''
@@ -164,6 +192,52 @@ const proposedStationTarget = computed(() => {
 })
 
 const physicalStations = computed(() => deduplicateNearbyStationsFor3D(props.stations))
+const simulationActive = computed(() => props.active && !props.embedded && props.regionId === 'weidu')
+const minute = ref(0)
+const playing = ref(false)
+const trafficPaused = ref(false)
+const pageHidden = ref(false)
+const queueDay = computed(() => simulationActive.value
+  ? buildQueueDay(physicalStations.value, props.dayType, props.openFaultReports)
+  : null)
+let playbackTimer = null
+let expectedHour = null
+
+function seekTime(hour, minuteOfHour) {
+  minute.value = minuteOfHour
+  if (hour !== props.activeHour) {
+    expectedHour = hour
+    emit('change-hour', hour)
+  }
+}
+
+function stopPlayback() {
+  playing.value = false
+  clearInterval(playbackTimer)
+  playbackTimer = null
+}
+
+function togglePlayback() {
+  if (playing.value) return stopPlayback()
+  playing.value = true
+  playbackTimer = setInterval(() => {
+    const time = (props.activeHour * 60 + minute.value + QUEUE_STEP) % 1440
+    seekTime(Math.floor(time / 60), time % 60)
+  }, 1800)
+}
+
+watch(() => props.activeHour, hour => {
+  if (hour !== expectedHour) {
+    stopPlayback()
+    minute.value = 0
+  }
+  expectedHour = null
+})
+watch([simulationActive, () => props.activeTab, () => props.dayType], () => {
+  stopPlayback()
+  minute.value = 0
+  expectedHour = null
+})
 const stationPlacements = computed(() => {
   if (!placementGeometry.value) return null
   const stations = [...physicalStations.value]
@@ -188,6 +262,8 @@ const cutawayStationId = computed(() => {
 })
 
 const liveStations3D = computed(() => buildLiveChargingStations3D({
+  queueDay: queueDay.value,
+  minute: minute.value,
   stations: props.stations,
   physicalStations: physicalStations.value,
   dayType: props.dayType,
@@ -196,6 +272,7 @@ const liveStations3D = computed(() => buildLiveChargingStations3D({
   proposedStation: proposedStationTarget.value,
   stationConfig: props.siteSelectionContext?.stationConfig || null,
   placements: stationPlacements.value?.placements,
+  detailedStations: props.regionId === 'weidu',
   detailBounds: detailBounds.value,
   cutawayStationId: cutawayStationId.value,
   focusedDetail: focusedDetail.value,
@@ -203,7 +280,60 @@ const liveStations3D = computed(() => buildLiveChargingStations3D({
   bayOverridesByStation: props.bayOverridesByStation,
 }))
 const stationPointsById = computed(() => new Map(liveStations3D.value.stationPoints.features.map(feature => [feature.properties.stationId, feature])))
+const theaterInView = computed(() => {
+  if (!district.value || props.map3dConfig?.modelLayers?.landmarks === false) return false
+  const [west, south, east, north] = detailBounds.value
+  const [lng, lat] = district.value.center
+  return lng >= west && lng <= east && lat >= south && lat <= north
+})
+const theaterStations = computed(() => {
+  if (props.map3dConfig?.modelLayers?.stations3D === false) return []
+  return liveStations3D.value.stationPoints.features.filter(({ properties }) =>
+    properties.inDistrict && !properties.isProposed && properties.name.includes('许都大剧院'))
+})
 const focusedStation = computed(() => stationPointsById.value.get(focusedDetail.value?.stationId)?.properties)
+const longestQueue = computed(() => {
+  let busiest = null
+  for (const { properties } of liveStations3D.value.stationPoints.features) {
+    if (properties.queueVehicles > (busiest?.queueVehicles ?? 0)) busiest = properties
+  }
+  return busiest
+})
+const queueTrend = computed(() => {
+  const counts = Array(1440 / QUEUE_STEP).fill(0)
+  const stationId = focusedDetail.value?.stationId
+  const selected = queueDay.value?.get(stationId)
+  const days = selected ? [selected] : queueDay.value?.values() || []
+  for (const day of days) {
+    day.slots.forEach((slot, i) => { counts[i] += slot.waits.length })
+  }
+  const peak = Math.max(...counts)
+  const peakTime = counts.indexOf(peak) * QUEUE_STEP
+  const bars = Array.from({ length: 24 }, (_, hour) => {
+    const count = counts[(hour * 60 + minute.value) / QUEUE_STEP]
+    return { hour, count, label: `${formatSimClock(hour, minute.value)} 排队 ${count} 辆` }
+  })
+  return { bars, peak, peakTime, selected: Boolean(selected) }
+})
+const theaterModel = computed(() => {
+  if (!props.active || !theaterInView.value || showOriginalTheater.value) return null
+  if (props.map3dConfig?.landmarkOriginalColor === false) return null
+  const host = stationPlacements.value?.placements.get(cutawayStationId.value)
+  return host?.landmarkKey === THEATER_KEY ? null : district.value
+})
+const heightScale = computed(() => Math.max(0.4, Math.min(2.6, Number(props.map3dConfig?.buildingHeightFactor) || 1)))
+const sunAzimuth = computed(() => {
+  const value = Number(props.map3dConfig?.sunAzimuth ?? 195)
+  return Number.isFinite(value) ? Math.max(0, Math.min(360, value)) : 195
+})
+const detailModel = computed(() => {
+  if (!props.active || !closeupZoom.value || !focusedStation.value) return null
+  if (props.map3dConfig?.modelLayers?.stations3D === false) return null
+  const placement = stationPlacements.value?.placements.get(focusedStation.value.stationId)
+  const bays = liveStations3D.value.closeupBays
+  if (!placement || !bays.length) return null
+  return { placement, bays, stationId: focusedStation.value.stationId }
+})
 const visibleStation = computed(() => focusedStation.value || stationPointsById.value.get(hoveredStationId.value)?.properties)
 const selectedItem = computed(() => liveStations3D.value.details.find(item => (
   item.stationId === focusedDetail.value?.stationId && item.itemId === selectedItemId.value
@@ -281,6 +411,43 @@ const monitoringVoronoiGeoJSON = computed(() => {
   return props.voronoiGeojson
 })
 
+function city3dLayerUrl(layerName) {
+  const safeRegion = typeof props.regionId === 'string' && props.regionId.trim() ? props.regionId.trim() : 'weidu'
+  let url = `/api/city3d/layer?name=${encodeURIComponent(layerName)}`
+  if (safeRegion && safeRegion !== 'weidu') {
+    url += `&region=${encodeURIComponent(safeRegion)}`
+  }
+  // 大城市 3D 沙盘避免一次拉取数十万栋全城建筑压垮 WebGL：自动按当前焦点周边约 3.5km 视口裁剪重图层
+  if (props.isLargeCity && ['buildings', 'roads', 'landuse'].includes(layerName)) {
+    const center = Array.isArray(props.initialCamera?.center) && props.initialCamera.center.length >= 2
+      ? props.initialCamera.center
+      : (Array.isArray(props.regionCenter) && props.regionCenter.length >= 2 ? props.regionCenter : null)
+    if (center) {
+      const [cLng, cLat] = center
+      const dLat = 0.032
+      const dLng = 0.032 / Math.max(0.2, Math.cos((cLat * Math.PI) / 180))
+      const bbox = [
+        (cLng - dLng).toFixed(5),
+        (cLat - dLat).toFixed(5),
+        (cLng + dLng).toFixed(5),
+        (cLat + dLat).toFixed(5),
+      ].join(',')
+      url += `&bbox=${encodeURIComponent(bbox)}`
+    }
+  }
+  return url
+}
+
+function getEffectiveRegionCenter() {
+  if (Array.isArray(props.regionCenter) && props.regionCenter.length >= 2) {
+    const [lng, lat] = props.regionCenter
+    if (Number.isFinite(Number(lng)) && Number.isFinite(Number(lat))) {
+      return [Number(lng), Number(lat)]
+    }
+  }
+  return WEIDU_CENTER_WGS84
+}
+
 function buildWeiduLightGrey3DStyle() {
   return {
     version: 8,
@@ -293,15 +460,18 @@ function buildWeiduLightGrey3DStyle() {
       position: [1.35, 195, 38],
     },
     sources: {
-      landuse: { type: 'geojson', data: '/api/city3d/layer?name=landuse' },
-      water: { type: 'geojson', data: '/api/city3d/layer?name=water' },
-      roads: { type: 'geojson', data: '/api/city3d/layer?name=roads' },
-      road_labels: { type: 'geojson', data: '/api/city3d/layer?name=road_labels' },
-      water_labels: { type: 'geojson', data: '/api/city3d/layer?name=water_labels' },
-      weidu_mask: { type: 'geojson', data: '/api/city3d/layer?name=mask' },
-      boundary: { type: 'geojson', data: '/api/city3d/layer?name=boundary' },
-      buildings: { type: 'geojson', data: '/api/city3d/layer?name=buildings', tolerance: 0.45 },
-      hero_3d: { type: 'geojson', data: '/api/city3d/layer?name=landmarks' },
+      landuse: { type: 'geojson', data: city3dLayerUrl('landuse') },
+      water: { type: 'geojson', data: city3dLayerUrl('water') },
+      roads: { type: 'geojson', data: city3dLayerUrl('roads') },
+      road_labels: { type: 'geojson', data: city3dLayerUrl('road_labels') },
+      water_labels: { type: 'geojson', data: city3dLayerUrl('water_labels') },
+      weidu_mask: { type: 'geojson', data: city3dLayerUrl('mask') },
+      boundary: { type: 'geojson', data: city3dLayerUrl('boundary') },
+      buildings: { type: 'geojson', data: city3dLayerUrl('buildings'), tolerance: 0.45 },
+      hero_3d: { type: 'geojson', data: city3dLayerUrl('landmarks') },
+      theater: { type: 'geojson', data: EMPTY_FC, tolerance: 0, maxzoom: 20 },
+      street_trees: { type: 'geojson', data: EMPTY_FC, tolerance: 0, maxzoom: 20 },
+      facades: { type: 'geojson', data: EMPTY_FC, tolerance: 0, maxzoom: 20 },
       demand_hex: { type: 'geojson', data: demandHexOverlayGeoJSON.value },
       demand_zone_sectors: { type: 'geojson', data: demandZoneSectorsOverlay.value.sectors },
       demand_zone_selected_halo: { type: 'geojson', data: demandZoneSectorsOverlay.value.selectedHalo },
@@ -322,16 +492,10 @@ function buildWeiduLightGrey3DStyle() {
         id: 'landuse-fill',
         type: 'fill',
         source: 'landuse',
+        // 大范围绿地作为底色，让校园、住宅、公园等小地块显示在上方。
+        layout: { 'fill-sort-key': ['match', ['get', 'kind'], 'green', 0, 'developed', 1, 2] },
         paint: {
-          'fill-color': [
-            'match', ['get', 'kind'],
-            'park', '#dff0e2',
-            'forest', '#d2e8d7',
-            'green', '#dff0e2',
-            'school', '#eaedf6',
-            'commercial', '#f3efee',
-            '#ebeff5',
-          ],
+          'fill-color': landuseColor(false),
           'fill-opacity': 0.9,
         },
       },
@@ -343,13 +507,25 @@ function buildWeiduLightGrey3DStyle() {
         paint: { 'fill-color': '#b5dff5', 'fill-opacity': 0.92 },
       },
       {
+        id: 'water-bank',
+        type: 'line',
+        source: 'water',
+        minzoom: 13,
+        filter: ['==', ['geometry-type'], 'Polygon'],
+        paint: {
+          'line-color': '#579ca9',
+          'line-opacity': 0.58,
+          'line-width': ['interpolate', ['linear'], ['zoom'], 13, 0.8, 17, 2.4, 20, 6],
+        },
+      },
+      {
         id: 'water-line',
         type: 'line',
         source: 'water',
         filter: ['==', ['geometry-type'], 'LineString'],
         paint: {
           'line-color': '#6ab8e6',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 12, 1.6, 16, 6],
+          'line-width': ['interpolate', ['exponential', 2], ['zoom'], 12, 1.6, 16, 6, 20, 96],
         },
       },
       // 需求分析六边形底面热力（铺在浅灰建筑底层，柔和透出不喧宾夺主）
@@ -475,42 +651,36 @@ function buildWeiduLightGrey3DStyle() {
           'line-opacity': 0.65,
         },
       },
-      // Atlas 双层白底浅灰描边路网
-      {
-        id: 'roads-casing',
+      // 地面线与站坪退让共用道路分级，虚线仅示意主要道路的走向。
+      ...['roads-casing', 'roads-main'].map(id => ({
+        id,
         type: 'line',
         source: 'roads',
-        filter: ['!=', ['get', 'cls'], 'standard_gauge'],
+        filter: ['!=', ROAD_CLASS, 'standard_gauge'],
         layout: { 'line-join': 'round', 'line-cap': 'round' },
         paint: {
-          'line-color': '#cbd5e1',
-          'line-width': [
-            'interpolate', ['linear'], ['zoom'],
-            12, ['match', ['get', 'cls'], ['trunk', 'primary'], 3.2, ['secondary'], 2.0, 0.8],
-            16, ['match', ['get', 'cls'], ['trunk', 'primary'], 12, ['secondary'], 8.5, ['tertiary'], 6, 3.5],
-          ],
+          'line-color': id === 'roads-casing' ? '#cbd5e1' : roadColor(false),
+          'line-width': roadWidth(id === 'roads-casing'),
         },
-      },
+      })),
       {
-        id: 'roads-main',
+        id: 'road-centerlines',
         type: 'line',
         source: 'roads',
-        filter: ['!=', ['get', 'cls'], 'standard_gauge'],
-        layout: { 'line-join': 'round', 'line-cap': 'round' },
+        minzoom: 15.5,
+        filter: ['in', ROAD_CLASS, ['literal', ['motorway', 'trunk', 'primary', 'secondary', 'tertiary']]],
         paint: {
-          'line-color': ['match', ['get', 'cls'], ['trunk', 'primary', 'secondary'], '#ffffff', '#f8fafc'],
-          'line-width': [
-            'interpolate', ['linear'], ['zoom'],
-            12, ['match', ['get', 'cls'], ['trunk', 'primary'], 2.0, ['secondary'], 1.2, 0.4],
-            16, ['match', ['get', 'cls'], ['trunk', 'primary'], 9.2, ['secondary'], 6.2, ['tertiary'], 4.2, 2.2],
-          ],
+          'line-color': '#fff8dc',
+          'line-opacity': ['interpolate', ['linear'], ['zoom'], 15.5, 0, 17, 0.84],
+          'line-width': ['interpolate', ['exponential', 2], ['zoom'], 16, 1, 20, 3.2],
+          'line-dasharray': [6, 5],
         },
       },
       {
         id: 'rail-line',
         type: 'line',
         source: 'roads',
-        filter: ['==', ['get', 'cls'], 'standard_gauge'],
+        filter: ['==', ROAD_CLASS, 'standard_gauge'],
         paint: { 'line-color': '#94a3b8', 'line-width': 2.0, 'line-dasharray': [4, 3] },
       },
       // 魏都区外围柔灰聚焦遮罩与石墨灰行政边界
@@ -625,7 +795,19 @@ function buildWeiduLightGrey3DStyle() {
           'fill-extrusion-vertical-gradient': true,
         },
       },
-      // 全城 37,071 栋实测建筑（优化为高雅建筑浅灰色阶 Light Architectural Clay）
+      // 柔化建筑落地边界。与主体共用轮廓和剖视筛选，避免隐藏建筑后残留暗边。
+      {
+        id: 'building-footing',
+        type: 'line',
+        source: 'buildings',
+        minzoom: 14,
+        paint: {
+          'line-color': '#28394b',
+          'line-opacity': 0.19,
+          'line-width': ['interpolate', ['exponential', 2], ['zoom'], 14, 1.6, 17, 5, 20, 24],
+          'line-blur': ['interpolate', ['exponential', 2], ['zoom'], 14, 1, 17, 4, 20, 18],
+        },
+      },
       {
         id: 'city-buildings-3d',
         type: 'fill-extrusion',
@@ -633,13 +815,13 @@ function buildWeiduLightGrey3DStyle() {
         minzoom: 11.8,
         paint: {
           'fill-extrusion-color': [
-            'interpolate', ['linear'], ['coalesce', ['get', 'h'], 10],
+            'interpolate', ['linear'], ['coalesce', ['get', 'h'], ['get', 'height'], 10],
             4, '#d7dee7',
             16, '#e2e8f0',
             30, '#ebeff5',
             56, '#f4f7fb',
           ],
-          'fill-extrusion-height': ['coalesce', ['get', 'h'], 10],
+          'fill-extrusion-height': ['coalesce', ['get', 'h'], ['get', 'height'], 10],
           'fill-extrusion-base': 0,
           'fill-extrusion-opacity': 0.92,
           'fill-extrusion-vertical-gradient': true,
@@ -661,6 +843,28 @@ function buildWeiduLightGrey3DStyle() {
           'fill-extrusion-height': ['coalesce', ['get', 'height'], 18],
           'fill-extrusion-opacity': 0.95,
           'fill-extrusion-vertical-gradient': true,
+        },
+      },
+      ...['theater', 'facades'].map(source => ({
+        id: source === 'theater' ? 'xudu-theater' : 'city-facades',
+        source,
+        type: 'fill-extrusion',
+        minzoom: source === 'theater' ? STATION_DETAIL_ZOOM : CITY_DETAIL_ZOOM,
+        paint: {
+          'fill-extrusion-base': ['get', 'base'],
+          'fill-extrusion-height': ['get', 'height'],
+          'fill-extrusion-color': source === 'theater' ? ['get', 'color'] : cityDetailColor(false),
+        },
+      })),
+      {
+        id: 'street-trees',
+        source: 'street_trees',
+        type: 'fill-extrusion',
+        minzoom: CITY_DETAIL_ZOOM,
+        paint: {
+          'fill-extrusion-base': ['get', 'base'],
+          'fill-extrusion-height': ['get', 'height'],
+          'fill-extrusion-color': treeColor(false),
         },
       },
       // 保留完整建筑的命中体，开剖后指针仍可在原屋顶和暴露车位间移动。
@@ -722,6 +926,18 @@ function buildWeiduLightGrey3DStyle() {
           'fill-extrusion-height': ['coalesce', ['get', 'height'], 1.5],
           'fill-extrusion-opacity': 0.98,
           'fill-extrusion-vertical-gradient': true,
+        },
+      },
+      // Three.js 曲面不能被地图查询，沿用原车身和座舱的高度及枪号作为透明命中体。
+      {
+        id: 'station-vehicle-hit',
+        type: 'fill-extrusion',
+        source: 'stations_vehicles',
+        filter: ['literal', false],
+        paint: {
+          'fill-extrusion-base': ['get', 'base'],
+          'fill-extrusion-height': ['get', 'height'],
+          'fill-extrusion-opacity': 0,
         },
       },
       {
@@ -861,7 +1077,164 @@ function syncDynamicSources() {
   }
 }
 
+function syncVehicleLayers(stationId) {
+  const body = stationId ? ['all',
+    ['==', ['get', 'stationId'], stationId],
+    ['in', ['get', 'part'], ['literal', ['ev_body', 'ev_cabin']]],
+  ] : null
+  map.setFilter('stations-vehicles-3d', body ? ['!', body] : null)
+  map.setFilter('station-vehicle-hit', body || ['literal', false])
+}
+
+function removeDistrictLayer() {
+  if (districtLayer && map?.getLayer(districtLayer.id)) {
+    map.removeLayer(districtLayer.id)
+  }
+  districtLayer = null
+  theaterRendered.value = false
+  if (ready.value && map) syncVehicleLayers(null)
+}
+
+watch([theaterModel, detailModel, heightScale, sunAzimuth, () => props.darkMode], async (
+  [theater, station, height, azimuth, dark], [oldTheater, oldStation, oldHeight], onCleanup,
+) => {
+  if ((!theater && !station) || !map || !ready.value) {
+    if (districtLayer) removeDistrictLayer()
+    return
+  }
+  const scene = map
+  let cancelled = false
+  onCleanup(() => { cancelled = true })
+  const initial = !districtLayer
+  try {
+    if (initial) {
+      const { createDistrictLayer } = await import('../models/districtDetailLayer.js')
+      if (cancelled || map !== scene) return
+      const layer = createDistrictLayer(error => {
+        if (map !== scene || districtLayer !== layer) return
+        removeDistrictLayer()
+        console.warn('近景渲染失败，已恢复基础模型。', error)
+      })
+      districtLayer = layer
+      scene.addLayer(layer, 'station-bay-numbers')
+    }
+    if (initial || theater !== oldTheater || height !== oldHeight) {
+      const origin = theater ? MercatorCoordinate.fromLngLat(theater.center) : null
+      districtLayer.setTheater(origin, theater, height)
+      theaterRendered.value = Boolean(theater)
+    }
+    if (initial || station !== oldStation) {
+      const origin = station ? MercatorCoordinate.fromLngLat(station.placement.center) : null
+      districtLayer.setStation(origin, station?.placement, station?.bays)
+      if (initial || station?.stationId !== oldStation?.stationId) {
+        syncVehicleLayers(station?.stationId)
+      }
+    }
+    districtLayer.setLighting(azimuth, dark)
+    scene.triggerRepaint()
+  } catch (error) {
+    if (cancelled || map !== scene) return
+    removeDistrictLayer()
+    console.warn('精细模型不可用，保留原始建筑、车位和充电桩。', error)
+  }
+})
+
+const trafficView = shallowRef(null)
+let trafficLayer = null
+let motionPreference = null
+
+function updateTrafficView() {
+  if (!map || map.getZoom() < TRAFFIC_ZOOM) {
+    trafficView.value = null
+    return
+  }
+  const { lng, lat } = map.getCenter()
+  const b = map.getBounds()
+  trafficView.value = { center: [lng, lat], bounds: [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()] }
+}
+
+function removeTraffic() {
+  if (trafficLayer && map?.getLayer(trafficLayer.id)) map.removeLayer(trafficLayer.id)
+  trafficLayer = null
+}
+
+function syncMotionPreference() {
+  trafficPaused.value = Boolean(motionPreference?.matches)
+}
+
+function syncPageVisibility() {
+  pageHidden.value = document.hidden
+  if (pageHidden.value) stopPlayback()
+}
+
+const trafficLoad = computed(() => liveStations3D.value.summary.baseLoadPct)
+const trafficCars = computed(() => {
+  const view = trafficView.value
+  const roads = placementGeometry.value?.roads
+  if (!simulationActive.value || !view || !roads || props.map3dConfig?.modelLayers?.roads === false) return []
+  return buildTrafficPaths(roads, view.center, view.bounds, trafficLoad.value, props.roadSpeedKmh)
+})
+
+watch([trafficCars, trafficPaused, pageHidden, () => props.darkMode], async ([cars, paused, hidden, dark], _, onCleanup) => {
+  if (!map || !ready.value || !cars.length || hidden) {
+    removeTraffic()
+    return
+  }
+  const scene = map
+  let cancelled = false
+  onCleanup(() => { cancelled = true })
+  function onFailure(error) {
+    if (map !== scene) return
+    removeTraffic()
+    console.warn('车流绘制失败，保留道路与站点模拟。', error)
+  }
+  try {
+    if (!trafficLayer) {
+      const { createTrafficLayer } = await import('../models/trafficLayer.js')
+      if (cancelled || map !== scene) return
+      const layer = createTrafficLayer(error => {
+        if (trafficLayer === layer) onFailure(error)
+      })
+      trafficLayer = layer
+      scene.addLayer(layer, 'station-bay-numbers')
+    }
+    const origin = MercatorCoordinate.fromLngLat(trafficView.value.center)
+    trafficLayer.update(origin, cars, !paused, dark)
+    scene.triggerRepaint()
+  } catch (error) {
+    if (!cancelled) onFailure(error)
+  }
+})
+
+// 只在移动结束、数据切换和图层显隐时重建近景，旋转动画期间复用上一帧数据。
+function syncCityDetails() {
+  if (!map || !ready.value) return
+  const geometry = placementGeometry.value
+  const zoom = map.getZoom()
+  const layers = props.map3dConfig?.modelLayers
+  if (!props.active || props.regionId !== 'weidu' || !geometry || zoom < CITY_DETAIL_ZOOM) {
+    updateGeoJSONSource('facades', EMPTY_FC)
+    updateGeoJSONSource('street_trees', EMPTY_FC)
+    return
+  }
+  const { lng, lat } = map.getCenter()
+  const center = [lng, lat]
+  const b = map.getBounds()
+  const bounds = [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()]
+  const facades = layers?.buildings === false
+    ? EMPTY_FC
+    : buildCityDetails(geometry.index.buildingIndex, center, bounds, zoom)
+  updateGeoJSONSource('facades', facades)
+  const showTrees = layers?.landuse !== false && geometry.water?.features?.length
+  const trees = showTrees
+    ? buildStreetTrees(geometry.index, stationPlacements.value.placements, center, bounds, zoom)
+    : EMPTY_FC
+  updateGeoJSONSource('street_trees', trees)
+}
+
 function updateDetailBounds() {
+  updateTrafficView()
+  closeupZoom.value = Boolean(map && map.getZoom() >= 19)
   if (!map || map.getZoom() < STATION_DETAIL_ZOOM) {
     if (detailBounds.value.length) {
       detailBounds.value = []
@@ -876,16 +1249,22 @@ function updateDetailBounds() {
 
 async function loadStationPlacement() {
   const scene = map
+  const request = ++placementRequest
   const sources = ['buildings', 'hero_3d', 'roads', 'water'].map(id => scene.getSource(id))
   const [buildings, landmarks, roads, water] = await Promise.allSettled(sources.map(source => source?.getData?.()))
-  if (map !== scene) return
+  if (map !== scene || request !== placementRequest) return
   if (buildings.status === 'fulfilled') {
-    placementGeometry.value = {
+    const geometry = {
       buildings: buildings.value,
       landmarks: landmarks.status === 'fulfilled' ? landmarks.value : null,
       roads: roads.status === 'fulfilled' ? roads.value : null,
       water: water.status === 'fulfilled' ? water.value : null,
     }
+    geometry.index = indexCityGeometry(geometry)
+    if (props.regionId === 'weidu' && geometry.roads?.features?.length && geometry.water?.features?.length) {
+      geometry.district = buildXuduDistrict(geometry)
+    }
+    placementGeometry.value = geometry
     if (pendingFocusStationId && props.active) {
       const targetId = pendingFocusStationId
       pendingFocusStationId = ''
@@ -903,12 +1282,20 @@ function syncCutaway() {
   const model = stationPlacements.value?.placements.get(cutawayStationId.value)
   const hostIds = model?.hostIds || []
   const landmarkKey = model?.landmarkKey
-  map.setFilter('city-buildings-3d', hostIds.length
+  const buildingFilter = hostIds.length
     ? ['!', ['in', ['get', 'id'], ['literal', hostIds]]]
-    : null)
-  map.setFilter('hero-landmarks-3d', landmarkKey
-    ? ['!=', ['get', 'key'], landmarkKey]
-    : null)
+    : null
+  map.setFilter('city-buildings-3d', buildingFilter)
+  map.setFilter('building-footing', buildingFilter)
+  map.setFilter('city-facades', buildingFilter)
+  const filters = []
+  if (landmarkKey) filters.push(['!=', ['get', 'key'], landmarkKey])
+  if (district.value && !showOriginalTheater.value) {
+    filters.push(['any', ['<', ['zoom'], STATION_DETAIL_ZOOM], ['!=', ['get', 'key'], THEATER_KEY]])
+  }
+  map.setFilter('hero-landmarks-3d', filters.length ? ['all', ...filters] : null)
+  const hiddenKey = (showOriginalTheater.value || theaterRendered.value) ? THEATER_KEY : landmarkKey
+  map.setFilter('xudu-theater', hiddenKey ? ['!=', ['get', 'key'], hiddenKey] : null)
   map.setFilter('indoor-building-outline', ['all',
     ['==', ['get', 'stationId'], cutawayStationId.value],
     ['==', ['get', 'base'], 0],
@@ -929,12 +1316,15 @@ function highlightSelectedBay() {
   ])
 }
 
-const stationHitLayers = ['stations-vehicles-3d', 'stations-structures-3d', 'station-bay-numbers', 'stations-point-dot', 'stations-point-halo']
+const stationHitLayers = [
+  'stations-vehicles-3d', 'station-vehicle-hit', 'stations-structures-3d',
+  'station-bay-numbers', 'stations-point-dot', 'stations-point-halo',
+]
 const bayBoardLabels = {
   charging: '充电中',
   idle: '空闲可用',
   free: '空闲可用',
-  occupied: '满电占位',
+  occupied: '停充占位',
   fault: '设备故障',
   locked: '实况封锁',
   offline: '终端失联',
@@ -965,7 +1355,12 @@ function inspectStation(id, { itemId = '', move = false } = {}) {
   selectedItemId.value = itemId
   if (!move) return
   const [lng, lat] = stationPlacements.value?.placements.get(id)?.center || point.geometry.coordinates
-  flyToLocation({ lng, lat, zoom: 19.2, pitch: 51, bearing: map.getBearing() })
+  // 从站坪外侧朝剧院看，避免镜头从建筑背面观察南侧站点。
+  let bearing = map.getBearing()
+  if (theaterStations.value.some(station => station.properties.stationId === id)) {
+    bearing = lat < district.value.center[1] ? -22 : 158
+  }
+  flyToLocation({ lng, lat, zoom: point.properties.inDistrict ? 20 : 19.2, pitch: 51, bearing })
 }
 
 function selectStationFromMap(id) {
@@ -1129,7 +1524,8 @@ function syncFloatingStationMarkers() {
     if (Number(p.queueVehicles) > 0) {
       const qTag = document.createElement('span')
       qTag.className = 'csp-tag is-warn'
-      qTag.textContent = `排${p.queueVehicles}`
+      qTag.textContent = `排${p.queueVehicles}辆`
+      if (p.waitMinutes != null) qTag.textContent += ` · ${p.waitMinutes}分`
       topRow.appendChild(qTag)
     }
 
@@ -1156,7 +1552,14 @@ function syncFloatingStationMarkers() {
   }
 }
 
-// 一键飞览最近的一座露天在充充电站（zoom 18.1, pitch 62°），直观欣赏车位和在充车辆
+function focusTheater() {
+  if (!district.value) return
+  closeStationDetail()
+  showOriginalTheater.value = false
+  const [lng, lat] = district.value.center
+  flyToLocation({ lng, lat, zoom: 17.6, pitch: 57, bearing: 158 })
+}
+
 function focusNearestActiveStation() {
   if (!map || !ready.value) return
   const feats = liveStations3D.value.stationPoints?.features || []
@@ -1192,9 +1595,10 @@ function ensureMapInitialized(startCamera = null) {
   initialized = true
   loading.value = true
 
+  const defaultCenter = getEffectiveRegionCenter()
   const cam = startCamera || props.initialCamera || {
-    lng: WEIDU_CENTER_WGS84[0],
-    lat: WEIDU_CENTER_WGS84[1],
+    lng: defaultCenter[0],
+    lat: defaultCenter[1],
     zoom: 13.8,
   }
 
@@ -1265,6 +1669,7 @@ function ensureMapInitialized(startCamera = null) {
       emitCameraSnapshot()
     }
     updateDetailBounds()
+    syncCityDetails()
     syncFloatingStationMarkers()
     syncGridOriginMarker()
   })
@@ -1304,8 +1709,8 @@ function ensureMapInitialized(startCamera = null) {
 function apply3DTransition({ lng, lat, zoom, pitch = 54, bearing = -14, duration = 880, focusStationId = '' } = {}) {
   if (!map) return
   map.resize()
-  let safeLng = Number.isFinite(lng) ? lng : WEIDU_CENTER_WGS84[0]
-  let safeLat = Number.isFinite(lat) ? lat : WEIDU_CENTER_WGS84[1]
+  let safeLng = Number.isFinite(lng) ? lng : getEffectiveRegionCenter()[0]
+  let safeLat = Number.isFinite(lat) ? lat : getEffectiveRegionCenter()[1]
   if (focusStationId) {
     focusedDetail.value = { stationId: focusStationId, page: 0 }
     selectedItemId.value = ''
@@ -1392,7 +1797,7 @@ function resetNorth() {
 
 function resetDistrict() {
   map?.easeTo?.({
-    center: WEIDU_CENTER_WGS84,
+    center: getEffectiveRegionCenter(),
     zoom: 13.8,
     pitch: 54,
     bearing: -12,
@@ -1411,6 +1816,51 @@ function zoomOut() {
 function resize() {
   map?.resize?.()
 }
+
+watch(
+  () => props.regionId,
+  (nextRegion) => {
+    if (!map) return
+    const scene = map
+    const targetRegion = nextRegion
+    placementRequest++
+    pendingFocusStationId = ''
+    lastTaggedBuildingsKey = ''
+    placementGeometry.value = null
+    focusedDetail.value = null
+    selectedItemId.value = ''
+    hoveredStationId.value = ''
+    hoveredIndoorId.value = ''
+    clearFloatingStationMarkers()
+
+    const layerIds = ['landuse', 'water', 'roads', 'road_labels', 'water_labels', 'weidu_mask', 'boundary', 'buildings', 'hero_3d']
+    const keyMap = {
+      landuse: 'landuse',
+      water: 'water',
+      roads: 'roads',
+      road_labels: 'road_labels',
+      water_labels: 'water_labels',
+      weidu_mask: 'mask',
+      boundary: 'boundary',
+      buildings: 'buildings',
+      hero_3d: 'landmarks',
+    }
+    for (const srcId of layerIds) {
+      const src = scene.getSource?.(srcId)
+      if (src?.setData) {
+        src.setData(city3dLayerUrl(keyMap[srcId]))
+      }
+    }
+    scene.once?.('idle', () => {
+      if (map === scene && props.regionId === targetRegion) {
+        void loadStationPlacement()
+      }
+    })
+    if (props.active) {
+      resetDistrict()
+    }
+  },
+)
 
 watch(
   () => props.active,
@@ -1438,25 +1888,7 @@ function apply3DThemePalette() {
     map.setPaintProperty('bg', 'background-color', dark ? '#0c0c0e' : '#f1f4f8')
   }
   if (map.getLayer('landuse-fill')) {
-    map.setPaintProperty('landuse-fill', 'fill-color', dark
-      ? [
-          'match', ['get', 'kind'],
-          'park', '#13221c',
-          'forest', '#111f19',
-          'green', '#13221c',
-          'school', '#161619',
-          'commercial', '#1a191d',
-          '#141417',
-        ]
-      : [
-          'match', ['get', 'kind'],
-          'park', '#dff0e2',
-          'forest', '#d2e8d7',
-          'green', '#dff0e2',
-          'school', '#eaedf6',
-          'commercial', '#f3efee',
-          '#ebeff5',
-        ])
+    map.setPaintProperty('landuse-fill', 'fill-color', landuseColor(dark))
   }
   if (map.getLayer('water-fill')) {
     map.setPaintProperty('water-fill', 'fill-color', dark ? '#111e24' : '#b5dff5')
@@ -1493,9 +1925,7 @@ function apply3DThemePalette() {
     map.setPaintProperty('roads-casing', 'line-color', dark ? '#0a0a0c' : '#cbd5e1')
   }
   if (map.getLayer('roads-main')) {
-    map.setPaintProperty('roads-main', 'line-color', dark
-      ? ['match', ['get', 'cls'], ['trunk', 'primary', 'secondary'], '#2b2b30', '#1e1e22']
-      : ['match', ['get', 'cls'], ['trunk', 'primary', 'secondary'], '#ffffff', '#f8fafc'])
+    map.setPaintProperty('roads-main', 'line-color', roadColor(dark))
   }
   if (map.getLayer('weidu-mask-fill')) {
     map.setPaintProperty('weidu-mask-fill', 'fill-color', dark ? '#070709' : '#e2e8f0')
@@ -1514,14 +1944,14 @@ function apply3DThemePalette() {
   if (map.getLayer('city-buildings-3d')) {
     map.setPaintProperty('city-buildings-3d', 'fill-extrusion-color', dark
       ? [
-          'interpolate', ['linear'], ['coalesce', ['get', 'h'], 10],
+          'interpolate', ['linear'], ['coalesce', ['get', 'h'], ['get', 'height'], 10],
           4, '#1a1a1e',
           16, '#232328',
           30, '#2c2c33',
           56, '#383842',
         ]
       : [
-          'interpolate', ['linear'], ['coalesce', ['get', 'h'], 10],
+          'interpolate', ['linear'], ['coalesce', ['get', 'h'], ['get', 'height'], 10],
           4, '#d7dee7',
           16, '#e2e8f0',
           30, '#ebeff5',
@@ -1595,26 +2025,32 @@ function sync3DVisualConfig() {
   }
 
   // 2. 同步 08_魏都区3D城市建模 全套建模文件图层开关
-  setLayerGroupVisibility(['city-buildings-3d'], Boolean(ml.buildings))
-  setLayerGroupVisibility(['hero-landmarks-3d'], Boolean(ml.landmarks))
-  setLayerGroupVisibility(['roads-casing', 'roads-main', 'rail-line'], Boolean(ml.roads))
+  setLayerGroupVisibility(['city-buildings-3d', 'city-facades', 'building-footing'], Boolean(ml.buildings))
+  setLayerGroupVisibility(['hero-landmarks-3d', 'xudu-theater'], Boolean(ml.landmarks))
+  setLayerGroupVisibility(['roads-casing', 'roads-main', 'road-centerlines', 'rail-line'], Boolean(ml.roads))
   setLayerGroupVisibility(['road-labels'], Boolean(ml.roadLabels))
-  setLayerGroupVisibility(['water-fill', 'water-line', 'water-labels'], Boolean(ml.water))
-  setLayerGroupVisibility(['landuse-fill'], Boolean(ml.landuse))
+  setLayerGroupVisibility(['water-fill', 'water-bank', 'water-line', 'water-labels'], Boolean(ml.water))
+  setLayerGroupVisibility(['landuse-fill', 'street-trees'], Boolean(ml.landuse))
+  map.setPaintProperty('street-trees', 'fill-extrusion-color', treeColor(dark))
   setLayerGroupVisibility(['weidu-mask-fill', 'weidu-boundary-glow', 'weidu-boundary-line'], Boolean(ml.maskBoundary))
-  setLayerGroupVisibility(
-    ['stations-structures-3d', 'stations-vehicles-3d', 'station-bay-numbers', 'stations-point-halo', 'stations-point-dot'],
-    Boolean(ml.stations3D),
-  )
+  setLayerGroupVisibility(stationHitLayers, Boolean(ml.stations3D))
   syncFloatingStationMarkers()
 
   // 3. 更新全城 3D 建筑外观（建模分区 fz / 需求融色 / 素雅白模 / 自定义色 + 楼高倍率 + 透明度）
+  const heightFactor = heightScale.value
+  for (const layer of ['xudu-theater', 'city-facades']) {
+    map.setPaintProperty(layer, 'fill-extrusion-base', ['*', ['get', 'base'], heightFactor])
+    map.setPaintProperty(layer, 'fill-extrusion-height', ['*', ['get', 'height'], heightFactor])
+  }
+  map.setPaintProperty('city-facades', 'fill-extrusion-color', cityDetailColor(dark))
+  const neutralStone = dark ? '#414d58' : '#dae3e9'
+  map.setPaintProperty('xudu-theater', 'fill-extrusion-color', cfg.landmarkOriginalColor ? ['get', 'color'] : neutralStone)
   if (map.getLayer('city-buildings-3d')) {
-    const heightFactor = Math.max(0.4, Math.min(2.6, Number(cfg.buildingHeightFactor) || 1.0))
     const opacity = Math.max(0.2, Math.min(1, Number(cfg.buildingOpacity) || 0.92))
+    map.setPaintProperty('city-facades', 'fill-extrusion-opacity', opacity)
     map.setPaintProperty('city-buildings-3d', 'fill-extrusion-height', [
       '*',
-      ['coalesce', ['get', 'h'], 10],
+      ['coalesce', ['get', 'h'], ['get', 'height'], 10],
       heightFactor,
     ])
     map.setPaintProperty('city-buildings-3d', 'fill-extrusion-opacity', opacity)
@@ -1629,7 +2065,6 @@ function sync3DVisualConfig() {
 
   // 4. 更新 14 座魏都区特色分层地标外观（支持建模原色 / 随主题银灰）
   if (map.getLayer('hero-landmarks-3d')) {
-    const heightFactor = Math.max(0.4, Math.min(2.6, Number(cfg.buildingHeightFactor) || 1.0))
     map.setPaintProperty('hero-landmarks-3d', 'fill-extrusion-height', [
       '*',
       ['coalesce', ['get', 'height'], 18],
@@ -1656,7 +2091,7 @@ function sync3DVisualConfig() {
   }
 
   // 5. 更新日照光照方向
-  const azimuth = Math.max(0, Math.min(360, Number(cfg.sunAzimuth) || 195))
+  const azimuth = sunAzimuth.value
   if (typeof map.setLight === 'function') {
     map.setLight({
       anchor: 'viewport',
@@ -1773,7 +2208,7 @@ function applyCameraPreset(preset) {
   if (!map) return
   if (preset === 'overview') {
     map.easeTo({
-      center: WEIDU_CENTER_WGS84,
+      center: getEffectiveRegionCenter(),
       zoom: 12.6,
       pitch: 50,
       bearing: -16,
@@ -1809,23 +2244,42 @@ watch(
 )
 
 watch(liveStations3D, syncChargingSources)
-watch([() => props.activeHour, () => props.dayType, () => props.selectedStationId, stationPlacements, proposedStationTarget], syncFloatingStationMarkers)
+watch(district, sample => updateGeoJSONSource('theater', sample?.theater))
+watch([
+  stationPlacements, () => props.active,
+  () => props.map3dConfig?.modelLayers?.buildings, () => props.map3dConfig?.modelLayers?.landuse,
+], syncCityDetails)
+watch([() => props.activeHour, minute, queueDay, () => props.selectedStationId, stationPlacements, proposedStationTarget], syncFloatingStationMarkers)
 watch(stationPlacements, placement => {
   updateGeoJSONSource('indoor_building_hits', placement?.indoorHits)
 })
-watch([cutawayStationId, stationPlacements], syncCutaway)
+watch([cutawayStationId, stationPlacements, showOriginalTheater, theaterRendered], syncCutaway)
+watch([theaterInView, () => props.active], ([visible, active]) => {
+  if (!visible || !active) showOriginalTheater.value = false
+})
 watch([selectedItemId, focusedDetail], highlightSelectedBay)
 watch(() => props.activeTab, closeStationDetail)
 watch(() => props.demandGridOrigin, syncGridOriginMarker)
 
 
 onMounted(() => {
+  if (typeof window !== 'undefined') {
+    motionPreference = window.matchMedia?.('(prefers-reduced-motion: reduce)')
+    syncMotionPreference()
+    motionPreference?.addEventListener('change', syncMotionPreference)
+    document.addEventListener('visibilitychange', syncPageVisibility)
+    syncPageVisibility()
+  }
   if (props.active && !initialized) {
     ensureMapInitialized()
   }
 })
 
 onBeforeUnmount(() => {
+  stopPlayback()
+  removeTraffic()
+  motionPreference?.removeEventListener('change', syncMotionPreference)
+  if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', syncPageVisibility)
   if (cameraEmitRafId !== null) {
     window.cancelAnimationFrame(cameraEmitRafId)
     cameraEmitRafId = null
@@ -1833,6 +2287,7 @@ onBeforeUnmount(() => {
   clearFloatingStationMarkers()
   gridOriginMarker?.remove()
   gridOriginMarker = null
+  removeDistrictLayer()
   if (map) {
     map.remove()
     map = null
@@ -1909,17 +2364,35 @@ defineExpose({
     <!-- 首次加载 37,071 栋浅灰 3D 城市资产时的轻量状态提示 -->
     <div v-if="props.active && loading" class="city3d-loading-pill" role="status">
       <span class="city3d-spinner" aria-hidden="true"></span>
-      <span>{{ props.darkMode ? '正在切换至魏都区暗夜 3D 实景模型…' : '正在切换至魏都区浅灰 3D 实景模型…' }}</span>
+      <span>{{ props.darkMode ? `正在切换至${props.regionId === 'weidu' ? '魏都区' : '当前研究区'}暗夜 3D 实景模型…` : `正在切换至${props.regionId === 'weidu' ? '魏都区' : '当前研究区'}浅灰 3D 实景模型…` }}</span>
     </div>
 
     <!-- 顶部居中轻量实时在充车辆态势徽标（不遮挡已有左右浮岛，支持一键近景飞览在充站） -->
-    <div v-if="props.active && ready && !props.embedded" class="city3d-live-badge" aria-label="3D 充电情景概况">
+    <div v-if="props.active && ready && !props.embedded" class="city3d-live-badge" :class="{ 'is-dark': props.darkMode }" aria-label="3D 充电情景概况">
       <span class="live-dot" aria-hidden="true"></span>
-      <span>去重 {{ liveStations3D.summary.insidePhysicalCount || liveStations3D.summary.physicalStationCount }} 实体站 · 情景 {{ liveStations3D.summary.hourLabel }}</span>
-      <strong>{{ liveStations3D.summary.totalChargingVehicles }} 辆在充</strong>
-      <span v-if="liveStations3D.summary.totalQueueVehicles > 0" class="live-queue">
-        排队 {{ liveStations3D.summary.totalQueueVehicles }} 辆
-      </span>
+      <template v-if="theaterInView">
+        <strong>许都大剧院 · {{ showOriginalTheater ? '原版' : '精细版' }}</strong>
+        <button
+          type="button"
+          class="live-closeup-btn"
+          title="保持相机位置，仅切换剧院模型"
+          @click="showOriginalTheater = !showOriginalTheater"
+        >{{ showOriginalTheater ? '看新版' : '看原版' }}</button>
+        <span>情景 {{ liveStations3D.summary.hourLabel }}</span>
+        <button
+          v-for="point in theaterStations"
+          :key="point.properties.stationId"
+          type="button"
+          class="live-closeup-btn"
+          :title="point.properties.name"
+          @click="selectStationFromMap(point.properties.stationId)"
+        >{{ point.properties.name.includes('目的地') ? '目的地站' : '剧院站' }}</button>
+      </template>
+      <template v-else>
+        <span>{{ liveStations3D.summary.physicalStationCount }} 站 · {{ props.dayType === 'weekend' ? '周末' : '工作日' }}仿真 {{ liveStations3D.summary.hourLabel }}</span>
+        <strong>{{ liveStations3D.summary.totalChargingVehicles }} 辆在充</strong>
+        <span class="live-queue">排队 {{ liveStations3D.summary.totalQueueVehicles }} 辆</span>
+      </template>
       <button
         type="button"
         class="live-closeup-btn"
@@ -1928,12 +2401,52 @@ defineExpose({
       >
         近景看站
       </button>
+      <button
+        v-if="district && (!theaterInView || focusedStation) && props.map3dConfig?.modelLayers?.landmarks !== false"
+        type="button"
+        class="live-closeup-btn"
+        title="定位许都大剧院并对照地标模型"
+        @click="focusTheater"
+      >剧院样板</button>
+      <button
+        v-if="longestQueue && props.map3dConfig?.modelLayers?.stations3D !== false"
+        type="button" class="live-closeup-btn"
+        :title="`${longestQueue.name} · 排队 ${longestQueue.queueVehicles} 辆`"
+        @click="selectStationFromMap(longestQueue.stationId)"
+      >最长队列</button>
+      <div v-if="simulationActive" class="queue-strip" aria-label="三维排队仿真">
+        <button type="button" class="live-closeup-btn" title="每步推进 15 分钟" @click="togglePlayback">
+          {{ playing ? '暂停推演' : '播放推演' }}
+        </button>
+        <span>{{ queueTrend.selected ? '本站' : '全区' }}排队</span>
+        <div class="queue-bars" aria-label="24 小时排队车辆数，点击切换时刻">
+          <button
+            v-for="bar in queueTrend.bars" :key="bar.hour" type="button"
+            :title="bar.label" :aria-label="bar.label" :aria-pressed="bar.hour === props.activeHour"
+            @click="seekTime(bar.hour, minute)"
+          ><i :style="{ height: (2 + 18 * bar.count / (queueTrend.peak || 1)) + 'px' }"></i></button>
+        </div>
+        <button
+          v-if="queueTrend.peak" type="button" class="peak-time"
+          :title="`跳到全天排队峰值 · ${queueTrend.peak} 辆`"
+          @click="seekTime(Math.floor(queueTrend.peakTime / 60), queueTrend.peakTime % 60)"
+        >峰 {{ formatSimClock(0, queueTrend.peakTime) }}</button>
+        <span v-else>全天无队列</span>
+        <select v-model.number="minute" aria-label="仿真分钟">
+          <option v-for="m in [0, 15, 30, 45]" :key="m" :value="m">{{ String(m).padStart(2, '0') }} 分</option>
+        </select>
+        <button
+          v-if="props.map3dConfig?.modelLayers?.roads !== false" type="button" class="live-closeup-btn"
+          :disabled="!trafficCars.length" :title="trafficCars.length ? '道路车辆为分时示意' : '放大至 15 级并移至机动车道附近'"
+          @click="trafficPaused = !trafficPaused"
+        >{{ !trafficCars.length ? '放大看车流' : trafficPaused ? '启动车流' : '暂停车流' }}</button>
+      </div>
     </div>
 
     <div
       v-if="props.active && visibleStation && !props.embedded"
       class="city3d-hover-card"
-      :class="{ 'is-inspecting': focusedStation, 'is-dark': props.darkMode }"
+      :class="{ 'is-inspecting': focusedStation, 'is-dark': props.darkMode, 'with-queue': simulationActive }"
     >
       <div class="hc-head">
         <span class="hc-dot" :style="{ backgroundColor: visibleStation.color }" aria-hidden="true"></span>
@@ -1949,7 +2462,19 @@ defineExpose({
         <span>空闲 <strong>{{ visibleStation.freeGuns }}</strong></span>
         <span v-if="visibleStation.occupiedOnlyGuns > 0">占位 <strong>{{ visibleStation.occupiedOnlyGuns }}</strong></span>
         <span v-if="visibleStation.faultGuns > 0" class="is-warn">故障/封锁 <strong>{{ visibleStation.faultGuns }}</strong></span>
-        <span>负荷 <strong>{{ Math.round(visibleStation.loadPct) }}%</strong></span>
+        <span v-if="visibleStation.offlineGuns > 0">失联 <strong>{{ visibleStation.offlineGuns }}</strong></span>
+        <span>{{ simulationActive && !visibleStation.isProposed ? '可用枪占用率' : '负荷' }} <strong>{{ Math.round(visibleStation.loadPct) }}%</strong></span>
+      </div>
+      <div v-if="simulationActive && !visibleStation.isProposed" class="hc-metrics">
+        <span>排队 <strong>{{ visibleStation.queueVehicles }} 辆</strong></span>
+        <span v-if="visibleStation.waitMinutes == null">当前无法安排新车</span>
+        <span v-else-if="visibleStation.waitMinutes">现在到站约等 <strong>{{ visibleStation.waitMinutes }} 分钟</strong></span>
+        <span v-else>随到随充</span>
+        <span v-if="visibleStation.queueVehicles">橙色车仅展示队首部分</span>
+      </div>
+      <div v-if="props.regionId === 'weidu' && stationPlacements?.placements.has(visibleStation.stationId)" class="hc-submeta">
+        站坪布局示意
+        <span v-if="visibleStation.offsetM">展示位置偏移约 {{ visibleStation.offsetM }} 米 · 原始坐标保留</span>
       </div>
       <div v-if="visibleStation.placementType === 'underground_or_indoor'" class="hc-submeta">
         <span>{{ visibleStation.hostBuildingName }}</span>
@@ -1980,12 +2505,12 @@ defineExpose({
           <span v-if="selectedItem.actualPowerKw != null">实时 <strong>{{ selectedItem.actualPowerKw }} kW</strong></span>
           <span v-if="selectedItem.socPercent != null">电量 <strong>{{ selectedItem.socPercent }}%</strong></span>
           <span v-if="selectedItem.remainingMinutes != null">剩 <strong>{{ selectedItem.remainingMinutes }} 分</strong></span>
-          <span v-if="selectedItem.waitMinutes != null">本站预计等待 <strong>{{ selectedItem.waitMinutes }} 分钟</strong></span>
+          <span v-if="selectedItem.waitMinutes != null">该车还需等 <strong>{{ selectedItem.waitMinutes }} 分钟</strong></span>
         </div>
         <div v-if="selectedItem.faultLabel" class="hc-fault-note">{{ selectedItem.faultLabel }}</div>
         <progress v-if="selectedItem.socPercent != null" :value="selectedItem.socPercent" max="100" aria-label="情景车辆电量"></progress>
       </div>
-      <span v-else-if="focusedBayCount" class="hc-submeta">已直达枪位视图（无棚顶遮挡）· 点击任意车位或桩体查看实时状态</span>
+      <span v-else-if="focusedBayCount" class="hc-submeta">点击车位或桩体查看枪位状态与情景电量</span>
       <div v-if="focusedBayCount" class="hc-power-key" aria-label="车位状态图例">
         <span>车位状态</span>
         <span><i style="background:#16a34a"></i>空闲</span>
@@ -2089,6 +2614,51 @@ defineExpose({
   font-variant-numeric: tabular-nums;
   pointer-events: auto;
 }
+
+.queue-strip {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border: 1px solid rgba(100, 116, 139, 0.18);
+  border-radius: 12px;
+  background: rgba(252, 253, 255, 0.96);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.09);
+}
+.queue-bars { display: flex; align-items: end; }
+.queue-bars button {
+  width: 7px;
+  height: 22px;
+  padding: 0 1px;
+  display: flex;
+  align-items: end;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+.queue-bars i { width: 100%; border-radius: 2px; background: #eaaa50; }
+.queue-bars button:hover i, .queue-bars button[aria-pressed="true"] i { background: #2872e4; }
+.queue-bars button[aria-pressed="true"] { box-shadow: 0 2px #2872e4; }
+.queue-strip select, .peak-time {
+  color: inherit;
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font: inherit;
+}
+.queue-strip select { border-left: 1px solid #96aabe; padding-left: 4px; }
+.peak-time:hover { text-decoration: underline; }
+.city3d-live-badge.is-dark, .is-dark .queue-strip { background: #1e2b3b; color: #e2e8f0; color-scheme: dark; }
+.is-dark .live-closeup-btn { color: #a5ccff; }
+.is-dark .live-queue { color: #ffd084; }
+.city3d-live-badge.is-dark strong { color: #63e4c1; }
+.city3d-hover-card.with-queue { top: 188px; }
+.live-closeup-btn:disabled { color: #8291a6; cursor: default; }
 
 .live-closeup-btn {
   height: 20px;

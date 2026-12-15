@@ -1,11 +1,16 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { DAY_TYPE_LABELS } from '../../map/models/gridDemand.js'
+import {
+  buildBudgetSensitivity,
+  buildStationCountSensitivity,
+  buildThresholdSensitivity,
+} from '../models/siteSensitivity.js'
 
 // 极简浅灰蓝（Minimalism & Swiss Style）底部建后对比看板：
 // - 默认紧凑居中窄版，支持顶边、左右边及左上/右上对角自由调节整个面板宽高（双击恢复默认），内部微型图随之自适应放大；
 // - 统一使用浅冷灰（建前/基线/容器）+ 清透浅蓝（建后/强调/当前态）双色阶；
-// - 精简为「片区提效 / 成本回本」两页，点击周边分流微型图任意站点（新站/老站/六边形）直接 flyTo 主地图定位。
+// - 提供「片区提效 / 成本回本 / L5 敏感性」三页，L5 锚定当前所选站点或组合方案实时重算。
 
 const props = defineProps({
   planStatus: { type: Object, required: true },
@@ -29,6 +34,8 @@ const props = defineProps({
   solverComparison: { type: Object, default: null },
   exactResult: { type: Object, default: null },
   rejectedCandidates: { type: Array, default: () => [] },
+  sensitivityInput: { type: Object, default: null },
+  selectedCandidate: { type: Object, default: null },
 })
 
 const emit = defineEmits([
@@ -44,7 +51,282 @@ const emit = defineEmits([
 
 const cardRef = ref(null)
 const expanded = ref(false)
-const activeViewTab = ref('area') // 'area' | 'econ'
+const activeViewTab = ref('area') // 'area' | 'econ' | 'sensitivity'
+const sensitivityDimension = ref('stations') // 'stations' | 'threshold' | 'budget'
+const hoveredSensitivityIdx = ref(null)
+
+// 锚定当前所选站点或方案：点击不同候选站/方案时，L5 三个维度立即围绕该目标重算
+const sensitivityAnchor = computed(() => {
+  const planIds = Array.isArray(props.activePlan?.selectedIds)
+    ? props.activePlan.selectedIds.filter(Boolean)
+    : []
+  const fallbackId = props.selectedCandidate?.id && props.selectedCandidate?.feasible !== false
+    ? String(props.selectedCandidate.id)
+    : ''
+  const ids = planIds.length > 0 ? planIds : (fallbackId ? [fallbackId] : [])
+
+  const candById = new Map((props.candidates || []).map(c => [String(c.id), c]))
+  const names = ids
+    .map(id => {
+      const c = candById.get(String(id))
+      return c?.shortName || c?.name || String(id)
+    })
+    .filter(Boolean)
+  const shortCodes = ids
+    .map(id => {
+      const c = candById.get(String(id))
+      return c?.code || c?.shortName || String(id)
+    })
+    .filter(Boolean)
+
+  let label = '全区寻优'
+  let compactLabel = '全区'
+  if (names.length === 1) {
+    label = names[0]
+    compactLabel = shortCodes[0]
+  } else if (names.length > 1) {
+    label = `${names.slice(0, 2).join(' + ')}${names.length > 2 ? ` 等${names.length}站` : ''}`
+    compactLabel = `${shortCodes.slice(0, 2).join('+')}${shortCodes.length > 2 ? `等${shortCodes.length}站` : ''}`
+  }
+
+  return {
+    ids,
+    label,
+    compactLabel,
+    isAnchored: ids.length > 0,
+  }
+})
+
+// L5 敏感性三维度实时计算（锚定当前选中站点/方案）
+const stationSensitivity = computed(() => {
+  if (!props.sensitivityInput) return null
+  return buildStationCountSensitivity({
+    ...props.sensitivityInput,
+    maxK: 5,
+    thresholdMinutes: 10,
+    anchoredCandidateIds: sensitivityAnchor.value.ids,
+    anchoredLabel: sensitivityAnchor.value.label,
+  })
+})
+
+const thresholdSensitivity = computed(() => {
+  if (!props.sensitivityInput) return null
+  return buildThresholdSensitivity({
+    ...props.sensitivityInput,
+    maxStations: Math.max(1, Math.min(5, props.maxStations || 3)),
+    anchoredCandidateIds: sensitivityAnchor.value.ids,
+    anchoredLabel: sensitivityAnchor.value.label,
+  })
+})
+
+const budgetSensitivity = computed(() => {
+  if (!props.sensitivityInput) return null
+  return buildBudgetSensitivity({
+    ...props.sensitivityInput,
+    maxStations: 5,
+    thresholdMinutes: 10,
+    anchoredCandidateIds: sensitivityAnchor.value.ids,
+    anchoredLabel: sensitivityAnchor.value.label,
+  })
+})
+
+const activeSensitivity = computed(() => {
+  if (sensitivityDimension.value === 'threshold') return thresholdSensitivity.value
+  if (sensitivityDimension.value === 'budget') return budgetSensitivity.value
+  return stationSensitivity.value
+})
+
+const sensitivityTargetMeta = computed(() => {
+  const shortTag = sensitivityAnchor.value.compactLabel
+  const fullLabel = sensitivityAnchor.value.label
+  if (sensitivityDimension.value === 'threshold') {
+    return {
+      title: sensitivityAnchor.value.isAnchored ? `${shortTag} · 车程敏感性` : '车程敏感性',
+      fullTitle: sensitivityAnchor.value.isAnchored ? `当前所选：${fullLabel}` : '全区寻优',
+    }
+  }
+  if (sensitivityDimension.value === 'budget') {
+    return {
+      title: sensitivityAnchor.value.isAnchored ? `${shortTag} · 预算敏感性` : '预算敏感性',
+      fullTitle: sensitivityAnchor.value.isAnchored ? `锚定：${fullLabel}` : '全区寻优',
+    }
+  }
+  return {
+    title: sensitivityAnchor.value.isAnchored ? `${shortTag} · 站数敏感性` : '站数敏感性',
+    fullTitle: sensitivityAnchor.value.isAnchored ? `锚定：${fullLabel}` : '全区寻优',
+  }
+})
+
+// L5 右侧只呈现 3 项最关键的决策读数（克制信息密度、留白清晰）
+const sensitivitySummaryRows = computed(() => {
+  const model = activeSensitivity.value
+  if (!model) return []
+
+  if (model.dimension === 'stations') {
+    const cur = model.currentPoint || model.points?.[1] || null
+    const knee = model.kneePoint || null
+    return [
+      {
+        label: '当前覆盖',
+        value: cur?.coveragePct != null ? `${cur.coveragePct}%` : '—',
+        delta: cur?.cumulativeGainPct > 0 ? `+${cur.cumulativeGainPct}%` : '无净增',
+        accent: true,
+      },
+      {
+        label: '建议建站',
+        value: model.kneeK != null ? `${model.kneeK} 站` : '—',
+        delta: knee?.coveragePct != null ? `可达 ${knee.coveragePct}%` : '已饱和',
+        accent: false,
+      },
+      {
+        label: '预计投入',
+        value: knee?.cumulativeCapexWan != null ? `${knee.cumulativeCapexWan} 万` : '—',
+        delta: knee?.blindClearedCount != null ? `清盲 ${knee.blindClearedCount} 格` : '—',
+        accent: false,
+      },
+    ]
+  }
+
+  if (model.dimension === 'threshold') {
+    const t10 = model.defaultPoint
+    const peak = model.peakPoint
+    return [
+      {
+        label: '10 分覆盖',
+        value: t10?.coveragePct != null ? `${t10.coveragePct}%` : '—',
+        delta: t10?.marginalGainPct > 0 ? `+${t10.marginalGainPct}%` : '无净增',
+        accent: true,
+      },
+      {
+        label: '最敏感标准',
+        value: peak ? `${peak.thresholdMinutes} 分钟` : '—',
+        delta: peak?.marginalGainPct > 0 ? `净增 +${peak.marginalGainPct}%` : '增益平稳',
+        accent: false,
+      },
+      {
+        label: '峰值清盲',
+        value: peak ? `${peak.blindClearedCount} 格` : '—',
+        delta: peak?.baselineCoveragePct != null ? `建前 ${peak.baselineCoveragePct}%` : '—',
+        accent: false,
+      },
+    ]
+  }
+
+  const best = model.bestEffPoint
+  return [
+    {
+      label: '推荐预算',
+      value: best ? `${best.budgetWan} 万` : '—',
+      delta: best ? `可建 ${best.selectedCount} 站` : '—',
+      accent: true,
+    },
+    {
+      label: '建后覆盖',
+      value: best?.coveragePct != null ? `${best.coveragePct}%` : '—',
+      delta: best ? `清盲 ${best.blindClearedCount} 格` : '—',
+      accent: false,
+    },
+    {
+      label: '资金效率',
+      value: best?.gainPer100Wan != null ? `+${best.gainPer100Wan}%` : '—',
+      delta: '每百万元增幅',
+      accent: false,
+    },
+  ]
+})
+
+// 精炼的一句话结论（避免过长折行堆砌）
+const sensitivityShortConclusion = computed(() => {
+  const model = activeSensitivity.value
+  if (!model) return ''
+  if (model.dimension === 'stations') {
+    const cur = model.currentPoint || model.points?.[1]
+    const knee = model.kneePoint
+    if (!cur || !knee) return '当前片区覆盖已基本饱和。'
+    if (knee.k > cur.k) {
+      return `继续补建至 ${knee.k} 站可达拐点 ${knee.coveragePct}%，后续收益趋缓`
+    }
+    return `当前所选已达性价比拐点（${cur.coveragePct}%），无需盲目加站`
+  }
+  if (model.dimension === 'threshold') {
+    const peak = model.peakPoint
+    return peak
+      ? `${peak.thresholdMinutes} 分钟标准下补盲拉动最大（+${peak.marginalGainPct}%）`
+      : '不同车程标准下覆盖变化平稳'
+  }
+  const best = model.bestEffPoint
+  return best
+    ? `预算 ${best.budgetWan} 万时投入产出比最高（可建 ${best.selectedCount} 站）`
+    : '当前预算区间暂无更优增补方案'
+})
+
+const sensitivityChart = computed(() => {
+  const model = activeSensitivity.value
+  const pts = model?.points || []
+  if (pts.length < 2) return null
+  const W = 280
+  const H = 116
+  const padL = 32
+  const padR = 14
+  const padT = 18
+  const padB = 22
+  const plotW = W - padL - padR
+  const plotH = H - padT - padB
+
+  const covVals = pts
+    .flatMap(p => [p.coveragePct, p.baselineCoveragePct])
+    .filter(v => typeof v === 'number' && Number.isFinite(v))
+  const rawMin = covVals.length ? Math.min(...covVals) : 0
+  const rawMax = covVals.length ? Math.max(...covVals) : 100
+  const minCov = Math.max(0, Math.floor((rawMin - 4) / 5) * 5)
+  const maxCov = Math.min(100, Math.max(minCov + 10, Math.ceil((rawMax + 4) / 5) * 5))
+  const midCov = Math.round((minCov + maxCov) / 2)
+
+  const xAt = idx => padL + (pts.length === 1 ? plotW / 2 : (idx / (pts.length - 1)) * plotW)
+  const yCov = val => padT + plotH - ((val - minCov) / (maxCov - minCov)) * plotH
+
+  const nodes = pts.map((p, idx) => {
+    const covVal = typeof p.coveragePct === 'number' ? p.coveragePct : minCov
+    const baseVal = typeof p.baselineCoveragePct === 'number' ? p.baselineCoveragePct : null
+    const cx = Number(xAt(idx).toFixed(1))
+    const cy = Number(yCov(covVal).toFixed(1))
+    const baseCy = baseVal !== null ? Number(yCov(baseVal).toFixed(1)) : null
+    return {
+      ...p,
+      idx,
+      cx,
+      cy,
+      baseCy,
+    }
+  })
+
+  const linePath = nodes.map((n, idx) => `${idx === 0 ? 'M' : 'L'}${n.cx} ${n.cy}`).join(' ')
+  const bottomY = Number((padT + plotH).toFixed(1))
+  const areaPath = `${linePath} L${nodes[nodes.length - 1].cx} ${bottomY} L${nodes[0].cx} ${bottomY} Z`
+  const hasBaselineLine = model.dimension === 'threshold' && nodes.every(n => n.baseCy !== null)
+  const baselinePath = hasBaselineLine
+    ? nodes.map((n, idx) => `${idx === 0 ? 'M' : 'L'}${n.cx} ${n.baseCy}`).join(' ')
+    : ''
+
+  return {
+    W,
+    H,
+    padL,
+    padT,
+    plotW,
+    plotH,
+    bottomY,
+    midY: Number(yCov(midCov).toFixed(1)),
+    minCov,
+    midCov,
+    maxCov,
+    linePath,
+    areaPath,
+    baselinePath,
+    hasBaselineLine,
+    nodes,
+  }
+})
 
 // 整个面板自由调节宽与高（支持顶边调高、左右边调宽、左上/右上角对角同步调宽高，双击还原默认）
 const customWidth = ref(null)
@@ -551,6 +833,16 @@ const CAPEX_TONES = {
         >
           成本回本
         </button>
+        <button
+          type="button"
+          role="tab"
+          class="view-tab-btn"
+          :class="{ 'is-active': activeViewTab === 'sensitivity' }"
+          :aria-selected="activeViewTab === 'sensitivity'"
+          @click="activeViewTab = 'sensitivity'"
+        >
+          L5 敏感性
+        </button>
       </div>
 
       <div class="head-right">
@@ -894,6 +1186,147 @@ const CAPEX_TONES = {
         </div>
       </div>
       <p v-else class="dock-empty-state" role="status">选择新增方案后查看投资构成与 10 年折现回本测算。</p>
+    </div>
+
+    <!-- Tab 3：L5 参数敏感性分析（极简左图 + 右三项核心决策数，随选站实时变化） -->
+    <div v-else-if="activeViewTab === 'sensitivity'" class="dock-tab-body">
+      <div v-if="activeSensitivity && sensitivityChart" class="l5-clean-grid">
+        <div class="surface-box l5-chart-card">
+          <div class="box-head">
+            <span class="l5-target-title" :title="sensitivityTargetMeta.fullTitle">{{ sensitivityTargetMeta.title }}</span>
+            <div class="l5-seg" role="tablist" aria-label="L5 敏感性维度">
+              <button
+                type="button"
+                role="tab"
+                class="l5-seg-btn"
+                :class="{ 'is-active': sensitivityDimension === 'stations' }"
+                :aria-selected="sensitivityDimension === 'stations'"
+                @click="sensitivityDimension = 'stations'"
+              >
+                站数
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="l5-seg-btn"
+                :class="{ 'is-active': sensitivityDimension === 'threshold' }"
+                :aria-selected="sensitivityDimension === 'threshold'"
+                @click="sensitivityDimension = 'threshold'"
+              >
+                车程
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="l5-seg-btn"
+                :class="{ 'is-active': sensitivityDimension === 'budget' }"
+                :aria-selected="sensitivityDimension === 'budget'"
+                @click="sensitivityDimension = 'budget'"
+              >
+                预算
+              </button>
+            </div>
+          </div>
+
+          <svg
+            class="l5-svg"
+            :viewBox="`0 0 ${sensitivityChart.W} ${sensitivityChart.H}`"
+            preserveAspectRatio="xMidYMid meet"
+            role="img"
+            :aria-label="`${sensitivityTargetMeta.title}曲线`"
+          >
+            <defs>
+              <linearGradient id="l5-area-grad" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.18" />
+                <stop offset="100%" stop-color="#3b82f6" stop-opacity="0.01" />
+              </linearGradient>
+            </defs>
+
+            <line
+              :x1="sensitivityChart.padL"
+              :y1="sensitivityChart.bottomY"
+              :x2="sensitivityChart.padL + sensitivityChart.plotW"
+              :y2="sensitivityChart.bottomY"
+              stroke="rgba(148,163,184,0.35)"
+              stroke-width="1"
+            />
+            <text :x="sensitivityChart.padL - 5" :y="sensitivityChart.padT + 4" text-anchor="end" class="l5-axis-txt">{{ sensitivityChart.maxCov }}%</text>
+            <text :x="sensitivityChart.padL - 5" :y="sensitivityChart.bottomY + 3" text-anchor="end" class="l5-axis-txt">{{ sensitivityChart.minCov }}%</text>
+
+            <path :d="sensitivityChart.areaPath" fill="url(#l5-area-grad)" />
+            <path
+              v-if="sensitivityChart.hasBaselineLine"
+              :d="sensitivityChart.baselinePath"
+              fill="none"
+              stroke="#94a3b8"
+              stroke-width="1.2"
+              stroke-dasharray="3 2.5"
+            />
+            <path :d="sensitivityChart.linePath" fill="none" stroke="#2563eb" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+
+            <g
+              v-for="node in sensitivityChart.nodes"
+              :key="`pt-${node.idx}-${node.label}`"
+              :class="{ 'is-node-click': sensitivityDimension === 'stations' && node.k >= 1 }"
+              @mouseenter="hoveredSensitivityIdx = node.idx"
+              @mouseleave="hoveredSensitivityIdx = null"
+              @click="sensitivityDimension === 'stations' && node.k >= 1 && emit('change-max-stations', node.k)"
+            >
+              <circle
+                :cx="node.cx"
+                :cy="node.cy"
+                :r="node.isKnee || hoveredSensitivityIdx === node.idx ? 4.2 : 3"
+                :fill="node.isKnee ? '#2563eb' : '#ffffff'"
+                stroke="#2563eb"
+                stroke-width="1.7"
+              />
+              <text
+                v-if="node.isKnee || hoveredSensitivityIdx === node.idx"
+                :x="node.cx"
+                :y="Math.max(11, node.cy - 8)"
+                text-anchor="middle"
+                class="l5-val-tag"
+              >
+                {{ node.coveragePct != null ? `${node.coveragePct}%` : '' }}
+              </text>
+              <text :x="node.cx" :y="sensitivityChart.H - 5" text-anchor="middle" class="l5-axis-txt">
+                {{ node.label }}
+              </text>
+            </g>
+          </svg>
+
+          <div class="box-foot" :title="activeSensitivity.insightText">
+            {{ sensitivityShortConclusion }}
+          </div>
+        </div>
+
+        <div class="surface-box l5-summary-card">
+          <div
+            v-for="row in sensitivitySummaryRows"
+            :key="row.label"
+            class="l5-metric-row"
+          >
+            <span class="l5-metric-label">{{ row.label }}</span>
+            <span class="l5-metric-right">
+              <strong class="l5-metric-val" :class="{ 'is-accent': row.accent }">{{ row.value }}</strong>
+              <small class="l5-metric-sub">{{ row.delta }}</small>
+            </span>
+          </div>
+
+          <button
+            v-if="sensitivityDimension === 'stations' && activeSensitivity.kneeK && activeSensitivity.kneeK !== props.maxStations"
+            type="button"
+            class="l5-apply-btn"
+            @click="emit('change-max-stations', activeSensitivity.kneeK)"
+          >
+            设为拐点规模（{{ activeSensitivity.kneeK }} 站）
+          </button>
+          <span v-else class="l5-status-note">
+            {{ sensitivityDimension === 'stations' ? '点击图中圆点可切站数' : '点击地图站点实时联动' }}
+          </span>
+        </div>
+      </div>
+      <p v-else class="dock-empty-state" role="status">等待 L01 路网与需求快照就绪后自动计算 L5 敏感性。</p>
     </div>
   </section>
 </template>
@@ -1648,6 +2081,194 @@ const CAPEX_TONES = {
   background: rgba(245, 158, 11, 0.18);
   color: #fcd34d;
   border-color: rgba(245, 158, 11, 0.32);
+}
+
+/* L5 参数敏感性视图（极简两栏：左宽松折线图 + 右 3 项核心读数） */
+.l5-clean-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.48fr) minmax(0, 1fr);
+  gap: 8px;
+  height: 100%;
+  min-height: 0;
+}
+
+.l5-chart-card {
+  min-height: 0;
+  overflow: hidden;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.l5-target-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #1e293b;
+  font-weight: 700;
+}
+
+.l5-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: rgba(226, 232, 240, 0.72);
+  flex-shrink: 0;
+}
+
+.l5-seg-btn {
+  border: none;
+  background: transparent;
+  color: #64748b;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.l5-seg-btn.is-active {
+  background: #ffffff;
+  color: #1d4ed8;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.l5-svg {
+  width: 100%;
+  flex: 1;
+  min-height: 82px;
+  display: block;
+}
+
+.l5-svg .is-node-click {
+  cursor: pointer;
+}
+
+.l5-axis-txt {
+  fill: #64748b;
+  font-size: 8.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.l5-val-tag {
+  fill: #1d4ed8;
+  font-size: 8.8px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.l5-summary-card {
+  min-height: 0;
+  justify-content: space-between;
+  padding: 10px 12px;
+  gap: 0;
+}
+
+.l5-metric-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 0;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.l5-metric-row:last-of-type {
+  border-bottom: none;
+}
+
+.l5-metric-label {
+  font-size: 11px;
+  color: #64748b;
+  white-space: nowrap;
+}
+
+.l5-metric-right {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.l5-metric-val {
+  font-size: 13px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.l5-metric-val.is-accent {
+  color: #2563eb;
+}
+
+.l5-metric-sub {
+  font-size: 10px;
+  color: #64748b;
+}
+
+.l5-apply-btn {
+  margin-top: 4px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid rgba(37, 99, 235, 0.28);
+  background: rgba(37, 99, 235, 0.08);
+  color: #1d4ed8;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+
+.l5-apply-btn:hover {
+  background: rgba(37, 99, 235, 0.16);
+}
+
+.l5-status-note {
+  margin-top: 4px;
+  font-size: 10px;
+  color: #94a3b8;
+  text-align: center;
+}
+
+:global(:root[data-theme="dark"]) .l5-target-title,
+:global(:root[data-theme="dark"]) .l5-metric-val {
+  color: #e2e8f0;
+}
+
+:global(:root[data-theme="dark"]) .l5-seg {
+  background: rgba(15, 23, 42, 0.56);
+}
+
+:global(:root[data-theme="dark"]) .l5-seg-btn {
+  color: #94a3b8;
+}
+
+:global(:root[data-theme="dark"]) .l5-seg-btn.is-active {
+  background: rgba(51, 65, 85, 0.95);
+  color: #93c5fd;
+}
+
+:global(:root[data-theme="dark"]) .l5-axis-txt,
+:global(:root[data-theme="dark"]) .l5-metric-label,
+:global(:root[data-theme="dark"]) .l5-metric-sub {
+  color: #94a3b8;
+  fill: #94a3b8;
+}
+
+:global(:root[data-theme="dark"]) .l5-val-tag,
+:global(:root[data-theme="dark"]) .l5-metric-val.is-accent {
+  color: #93c5fd;
+  fill: #93c5fd;
+}
+
+:global(:root[data-theme="dark"]) .l5-apply-btn {
+  background: rgba(59, 130, 246, 0.18);
+  border-color: rgba(96, 165, 250, 0.34);
+  color: #93c5fd;
 }
 
 @media (prefers-reduced-motion: reduce) {

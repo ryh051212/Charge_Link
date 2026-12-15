@@ -30,6 +30,7 @@ const emit = defineEmits([
   'toggle-basemap',
   'toggle-road-net',
   'toggle-3d',
+  'toggle-boundary'
 ])
 
 const rootEl = ref(null)
@@ -216,6 +217,14 @@ onBeforeUnmount(() => {
             @change="emit('toggle-basemap')"
           />
           <span>显示底图</span>
+        </label>
+        <label class="drawer-checkbox" title="控制研究区边界的显示和隐藏">
+          <input
+            type="checkbox"
+            :checked="props.boundary"
+            @change="emit('toggle-boundary')"
+          />
+          <span>边界控制</span>
         </label>
       </footer>
     </section>

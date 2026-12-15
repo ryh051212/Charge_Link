@@ -2,12 +2,20 @@
 
 const DEFAULT_HEADERS = { 'Content-Type': 'application/json' }
 
+// 后端错误码 → 值班员可读的中文说明；未登记的错误码原样透出，便于排查
+const ERROR_CODE_MESSAGES = {
+  PC_CONFIRMATION_REQUIRED: '该操作需要桌面端登录后确认',
+  UNAUTHORIZED: '身份校验未通过，请重新登录或核对配对码',
+  TICKET_NOT_FOUND: '工单不存在或已被删除',
+}
+
 async function parseJsonOrThrow(res, fallbackMessage) {
   const data = await res.json().catch(() => null)
   if (!res.ok) {
     let detail = fallbackMessage
     if (typeof data?.error === 'string' && data.error.trim()) {
-      detail = data.error.trim()
+      const code = data.error.trim()
+      detail = ERROR_CODE_MESSAGES[code] || code
     } else if (typeof data?.detail === 'string' && data.detail.trim()) {
       detail = data.detail.trim()
     } else if (Array.isArray(data?.detail) && data.detail[0]?.msg) {
@@ -17,6 +25,7 @@ async function parseJsonOrThrow(res, fallbackMessage) {
     }
     const err = new Error(detail)
     err.status = res.status
+    err.code = typeof data?.error === 'string' ? data.error.trim() : ''
     throw err
   }
   return data

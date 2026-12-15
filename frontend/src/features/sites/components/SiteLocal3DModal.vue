@@ -118,6 +118,10 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  regionId: {
+    type: String,
+    default: 'weidu',
+  },
 })
 
 const emit = defineEmits([
@@ -1149,6 +1153,7 @@ async function initLocal3DScene() {
       lng: center[0],
       lat: center[1],
       radiusM: props.radiusM,
+      region: props.regionId,
       signal: controller.signal,
     })
     if (seq !== fetchSeq || !props.open) return

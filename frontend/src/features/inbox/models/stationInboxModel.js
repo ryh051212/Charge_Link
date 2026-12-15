@@ -4,6 +4,7 @@ import {
   extractStationCoord,
   findStationInList,
   getStationLatestSurvey,
+  matchStationToRecord,
   normalizeBayCode,
 } from '../../service/composables/useMobileCollabState.js'
 import {
@@ -445,6 +446,11 @@ export function buildInboxRecords({
     const photos = Array.isArray(rep.photo_urls)
       ? rep.photo_urls.map((src, idx) => ({ label: `现场实拍 ${idx + 1}`, time: recvAt, src }))
       : []
+    if (Array.isArray(rep.after_photo_urls)) {
+      for (const [idx, src] of rep.after_photo_urls.entries()) {
+        photos.push({ label: `修后实拍 ${idx + 1}`, src })
+      }
+    }
 
     records.push({
       id,
@@ -1039,18 +1045,27 @@ export function computeInboxStationSnapshot(station, {
     target.rec = r.id
     if (r.recvAt) target.at = r.recvAt
     const ev = r.raw?.event
+    if (r.sourceKind === 'backend_fault' && r.raw?.backend?.bay_sealed !== true) {
+      target.note = '现场上报 · 待核实'
+      continue
+    }
     if (ev === 'fault.reported') {
       target.st = 'fault'
       target.plate = ''
       target.soc = null
       target.kw = 0
-      target.err = r.title.replace(/^.*?(?:枪|[DA]\d{1,2})\s*/, '').trim() || '移动端封枪'
+      target.err = r.title.replace(/^.*?(?:枪|[DA]\d{1,2})\s*/, '').trim() || 'PC 确认封枪'
     } else if (ev === 'fault.repaired') {
       target.st = 'idle'
+      target.plate = ''
+      target.soc = null
+      target.kw = 0
       target.err = ''
       target.note = '已修复 · 待解封'
     } else if (ev === 'bay_lock.created') {
       target.st = 'locked'
+      target.soc = null
+      target.kw = 0
       target.plate = (r.title.match(/豫[A-Z]·[A-Z0-9]+/) || [r.origin?.who || '已锁桩'])[0]
       target.note = '锁止 15 分钟'
     } else if (ev === 'bay_lock.redeemed') {
@@ -1105,7 +1120,7 @@ export function computeInboxStationSnapshot(station, {
     conflictCount,
     queue: live.queueVehicles || 0,
     unread: stationRecords.filter(r => r.unread).length,
-    pending: stationRecords.filter(r => r.status === 'pending' || r.status === 'unread').length,
+    pending: stationRecords.filter(r => r.status === 'pending' || r.status === 'unread' || r.status === 'awaiting').length,
     needmore: stationRecords.filter(r => r.status === 'needmore').length,
     closed: stationRecords.filter(r => r.status === 'closed').length,
     uploadIssues: issueReps + coverIssue,
@@ -1589,4 +1604,76 @@ export function findNearestIdleReliefStation(sourceStation, allSnapshots = []) {
     }
   }
   return best
+}
+
+/**
+ * 判断后端报错单是否仍处于未处理/处理中活动态（RESOLVED / resolved 均视为已处理完成）。
+ */
+export function isActiveBackendErrorReport(rep) {
+  if (!rep) return false
+  return rep.status !== 'resolved' && String(rep.dispatch_stage || '').toUpperCase() !== 'RESOLVED'
+}
+
+/**
+ * 收集在「处理通过 / 验收通过 / 恢复空闲 / 标为误报 / 标记已解决」时应同步删除的关联回传记录与后端报错/锁桩 ID。
+ */
+export function collectInboxRecordsForCleanup({
+  records = [],
+  explicitRecords = [],
+  stationId = '',
+  bayNo = '',
+  stations = [],
+  backendReports = [],
+} = {}) {
+  const byId = new Map()
+  for (const r of (explicitRecords || [])) {
+    if (r?.id) byId.set(r.id, r)
+  }
+
+  const targetStationId = String(stationId || '').trim()
+  const targetBayNo = String(bayNo || '').trim()
+  if (targetStationId && targetBayNo) {
+    for (const r of (records || [])) {
+      if (!r?.id || r.sourceKind === 'backend_survey') continue
+      if (r.stationId === targetStationId && r.bayNo === targetBayNo) {
+        byId.set(r.id, r)
+      }
+    }
+  }
+
+  const matchedRecords = [...byId.values()]
+  const backendFaultIds = new Set()
+  const backendLockIds = new Set()
+  const recordIds = []
+
+  for (const r of matchedRecords) {
+    recordIds.push(r.id)
+    if (r.sourceKind === 'backend_fault' && r.backendId != null) {
+      backendFaultIds.add(String(r.backendId))
+    } else if (r.sourceKind === 'backend_lock' && r.backendId != null) {
+      backendLockIds.add(String(r.backendId))
+    }
+  }
+
+  if (targetStationId && targetBayNo && Array.isArray(backendReports) && backendReports.length > 0) {
+    const station = (stations || []).find(s => s.id === targetStationId) || null
+    for (const rep of backendReports) {
+      if (!rep || rep.id == null) continue
+      const matched = station
+        ? matchStationToRecord(station, rep)
+        : (String(rep.station_id || '').trim() === targetStationId)
+      if (!matched) continue
+      const repBayNo = parseBayNoFallback(rep.bay_id, station?.totalGuns || 0)
+      if (repBayNo === targetBayNo) {
+        backendFaultIds.add(String(rep.id))
+      }
+    }
+  }
+
+  return {
+    matchedRecords,
+    recordIds,
+    backendFaultIds: [...backendFaultIds],
+    backendLockIds: [...backendLockIds],
+  }
 }

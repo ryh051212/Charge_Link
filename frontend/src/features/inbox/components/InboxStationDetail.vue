@@ -13,7 +13,7 @@ import InboxSpatialStage from './InboxSpatialStage.vue'
 // 站点详情页（v13）：
 // 1. 曜石黑紧凑站点头带（按真实物理属性匹配的写实建筑实景 / 真坐标 Z17 卫星航拍双模封面 + 灯箱放大 + 站名状态 + 本站模拟下拉）；
 // 2. 视图切换条（黑色雾化玻璃模式切换：车位实况 / 2D 站点地图 / 3D 实景模式 + 目标定位 + 报错枪直达）；
-// 3. 主舞台（全枪矩阵 ⇄ 图六左移聚焦卡与右侧 3-Tab「处置 / 实拍 / 回执」方案处理 ⇄ 真实高德 2D（含全屏） ⇄ 真实魏都 3D 沙盘）；
+// 3. 主舞台（全枪矩阵 ⇄ 枪位详情和处置与实拍 / 回执 ⇄ 高德 2D 地图与魏都 3D 沙盘，均支持全屏）；
 // 4. 底部曜石黑磨砂双图表（带 Y 轴与虚线网格的近 5 小时来车柱状图 + 100% 精确合计空心环形图）。
 
 const props = defineProps({
@@ -31,7 +31,7 @@ const props = defineProps({
   },
   bayPlanTab: {
     type: String,
-    default: 'actions', // 'actions' | 'shots' | 'logs'
+    default: 'actions', // 'actions' | 'logs'
   },
   bayLogs: {
     type: Array,
@@ -68,6 +68,14 @@ const props = defineProps({
   activeRecord: {
     type: Object,
     default: null,
+  },
+  siteRecord: {
+    type: Object,
+    default: null,
+  },
+  siteRecordBusy: {
+    type: Boolean,
+    default: false,
   },
   ownerFbCount: {
     type: Number,
@@ -172,6 +180,7 @@ const emit = defineEmits([
   'bay-action',
   'dispatch-gate-repair',
   'record-action',
+  'update-record-status',
   'jump-task',
   'quick-reassign',
   'quick-false-alarm',
@@ -192,6 +201,29 @@ const emit = defineEmits([
   'notify',
 ])
 
+const siteBayActions = computed(() => {
+  const record = props.siteRecord
+  if (!record?.bayNo || record.bayNo !== props.currentBay?.no) return []
+  return record.actions || []
+})
+
+const siteStatusActions = computed(() => {
+  const record = props.siteRecord
+  if (record?.sourceKind !== 'backend_fault') return []
+  if (record.raw?.event === 'owner.feedback' && siteBayActions.value.length) return []
+
+  const stage = record.raw?.backend?.dispatch_stage || 'OPEN'
+  const actions = []
+  if (record.raw?.event !== 'owner.feedback') {
+    if (stage === 'OPEN') actions.push({ stage: 'ACKED', label: '确认收到' })
+    if (stage !== 'DISPATCHED' && record.status !== 'awaiting') {
+      actions.push({ stage: 'DISPATCHED', label: '派单维修' })
+    }
+  }
+  actions.push({ stage: 'RESOLVED', label: '标记已解决' })
+  return actions
+})
+
 const stageCardRef = ref(null)
 const spatialRef = ref(null)
 const simMenuOpen = ref(false)
@@ -209,7 +241,7 @@ const QUICK_STATE_KEYS = ['idle', 'charging', 'blocked', 'fault', 'locked', 'off
 
 const station = computed(() => props.snapshot.station)
 const gateOn = computed(() => props.ownerFbCount >= (props.ownerGate || OWNER_REPORT_GATE))
-const isMapFs = computed(() => props.mapFullscreen && props.detailMode === 'map')
+const isMapFs = computed(() => props.mapFullscreen && props.detailMode !== 'bays')
 const stationImpact = computed(() => (
   props.operationalImpact?.stationImpactsById?.[station.value?.id] || null
 ))
@@ -242,7 +274,13 @@ const hasBlockingIssue = computed(() => Boolean(props.conflictRecord?.uploadIssu
 const showConditionNote = computed(() => Boolean(
   props.bayCondition && (props.bayCondition.tone === 'warn' || props.bayCondition.tone === 'danger' || gateOn.value),
 ))
+const failedShots = ref(new Set())
 const activeShotsCount = computed(() => props.activeRecord?.shots?.length || 0)
+// 同一张上报单已在现场运维栏提供的操作只显示一次。
+const photoActions = computed(() => {
+  if (props.activeRecord?.id === props.siteRecord?.id && !siteStatusActions.value.length && siteBayActions.value.length) return []
+  return props.activeRecord?.actions || []
+})
 const latestReceipt = computed(() => props.bayLogs[0] || null)
 
 const spotlightTone = computed(() => {
@@ -251,17 +289,6 @@ const spotlightTone = computed(() => {
   if (b.st === 'fault' || b.conflict) return 'is-danger'
   if (b.st === 'blocked' || b.st === 'locked') return 'is-warn'
   return ''
-})
-
-const powerOrNote = computed(() => {
-  const b = props.currentBay
-  if (!b) return '未知'
-  if (b.st === 'charging' || b.st === 'full') return `${b.soc ?? 0}% · ${b.kw ?? 0} kW`
-  if (b.st === 'offline') return b.note || '站点离线 / 停服'
-  if (b.st === 'fault') return b.err || '故障已封枪'
-  if (b.st === 'blocked') return b.note || '油车占位待清'
-  if (b.st === 'locked') return b.note || '预约锁止中'
-  return b.note || '空闲可锁'
 })
 
 const bayHeartbeatText = computed(() => {
@@ -553,33 +580,39 @@ onBeforeUnmount(() => {
 
     <!-- 2. 视图切换与目标定位条 -->
     <section v-if="!isMapFs" class="ib-stage-bar" aria-label="视图切换与目标定位">
-      <div class="ib-mode-pills" role="tablist">
+      <div class="ib-mode-pills" role="tablist" aria-label="站点视图">
         <button
           type="button"
           role="tab"
+          aria-label="车位实况"
+          data-ib-tip="车位实况"
           :aria-selected="props.detailMode === 'bays'"
           :class="{ on: props.detailMode === 'bays' }"
           @click="emit('update:detailMode', 'bays')"
         >
-          车位实况
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>
         </button>
         <button
           type="button"
           role="tab"
+          aria-label="2D 站点地图"
+          data-ib-tip="2D 站点地图"
           :aria-selected="props.detailMode === 'map'"
           :class="{ on: props.detailMode === 'map' }"
           @click="emit('update:detailMode', 'map')"
         >
-          2D 站点地图
+          2D
         </button>
         <button
           type="button"
           role="tab"
+          aria-label="3D 实景模式"
+          data-ib-tip="3D 实景模式"
           :aria-selected="props.detailMode === '3d'"
           :class="{ on: props.detailMode === '3d' }"
           @click="emit('update:detailMode', '3d'); emit('update:scene3dScope', 'station')"
         >
-          3D 实景模式
+          3D
         </button>
       </div>
 
@@ -601,12 +634,50 @@ onBeforeUnmount(() => {
       </button>
     </section>
 
+    <section
+      v-if="!isMapFs && (siteStatusActions.length || siteBayActions.length)"
+      class="ib-stage-bar"
+      aria-label="现场运维"
+    >
+      <strong>现场运维</strong>
+      <span class="ib-site-ops-context" :title="props.siteRecord.title">
+        {{ props.siteRecord.id }} · {{ props.siteRecord.bayNo ? `${props.siteRecord.bayNo} 枪` : '站点工单' }}
+      </span>
+      <span class="ib-sp"></span>
+      <template v-if="siteStatusActions.length">
+        <button
+          v-for="action in siteStatusActions"
+          :key="action.stage"
+          type="button"
+          class="ib-pill sm"
+          :class="action.stage === 'DISPATCHED' ? 'primary' : 'card-bg'"
+          :disabled="props.siteRecordBusy"
+          @click="emit('update-record-status', { record: props.siteRecord, stage: action.stage })"
+        >
+          {{ action.label }}
+        </button>
+      </template>
+      <template v-else>
+        <button
+          v-for="action in siteBayActions"
+          :key="action.key"
+          type="button"
+          class="ib-pill sm card-bg"
+          @click="emit('record-action', { record: props.siteRecord, actionKey: action.key })"
+        >
+          {{ action.label }}
+        </button>
+      </template>
+    </section>
+
     <!-- 3. 主舞台卡片 -->
     <section ref="stageCardRef" class="ib-panel-box" :class="{ 'is-fs-box': isMapFs }">
-      <!-- 3A. 车位实况（默认逐枪矩阵 ⇄ 图六左移聚焦+右侧 3-Tab 处置面板） -->
+      <!-- 3A. 车位实况（默认逐枪矩阵 ⇄ 枪位详情与现场处置） -->
       <template v-if="props.detailMode === 'bays'">
         <div v-if="props.bayFocused && props.currentBay" class="ib-panel-hd">
-          <h2>车位实况 · {{ props.currentBay.no }} 枪</h2>
+          <h2>枪位实况</h2>
+          <span class="ib-sp"></span>
+          <button type="button" class="ib-pill sm card-bg" @click="emit('exit-bay-focus')">全部枪位</button>
         </div>
         <div v-else class="ib-panel-hd">
           <h2>车位实况</h2>
@@ -639,7 +710,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <!-- 图六聚焦方案处理双栏（左选定枪位 + 快捷状态修正 | 右 3-Tab 处置 / 实拍 / 回执） -->
+          <!-- 左侧枪位情况与状态修正，右侧现场照片与处置 -->
           <template v-else-if="props.bayFocused && props.currentBay">
             <div class="ib-bay-strip-bar">
               <button
@@ -647,6 +718,7 @@ onBeforeUnmount(() => {
                 :key="item.no"
                 type="button"
                 class="ib-bay-num-chip"
+                :aria-pressed="item.no === props.currentBay.no"
                 :class="{
                   on: item.no === props.currentBay.no,
                   'is-match': props.donutFilterState && item.st === props.donutFilterState && item.no !== props.currentBay.no,
@@ -661,9 +733,6 @@ onBeforeUnmount(() => {
               <span v-if="props.donutFilterState" class="ib-tag accent">
                 环形图联动：{{ INBOX_BAY_LABEL[props.donutFilterState]?.label }}
               </span>
-              <button type="button" class="ib-pill xs card-bg" @click="emit('exit-bay-focus')">
-                全部枪位
-              </button>
             </div>
 
             <div class="ib-bay-focus-split">
@@ -678,104 +747,32 @@ onBeforeUnmount(() => {
                     </span>
                   </div>
 
-                  <span v-if="props.currentBay.conflict" class="ib-conflict-pill">
-                    心跳冲突
-                  </span>
-                  <div v-if="props.currentBay.st === 'fault'" class="ib-bay-err">
-                    {{ props.currentBay.err || '故障待修' }}
+                  <div v-if="props.currentBay.conflict" class="ib-conflict-pill">心跳冲突</div>
+                  <div v-if="props.currentBay.soc != null && ['charging', 'full'].includes(props.currentBay.st)" class="ib-bay-soc">
+                    <progress :value="props.currentBay.soc" max="100" aria-label="情景电量"></progress>
+                    <strong class="ib-num">{{ props.currentBay.soc }}%</strong>
                   </div>
-                  <div v-if="props.currentBay.st === 'blocked'" class="ib-bay-err warn-err">
-                    {{ props.currentBay.note || '油车占位' }}
-                  </div>
-
-                  <div
-                    v-if="props.currentBay.st === 'charging' || props.currentBay.st === 'full'"
-                    class="ib-bay-soc"
-                  >
-                    <span class="ib-soc-bar"><i :style="{ width: `${props.currentBay.soc ?? 0}%` }"></i></span>
-                    <span class="ib-num">{{ props.currentBay.soc ?? 0 }}% · {{ props.currentBay.kw ?? 0 }} kW</span>
-                  </div>
-
-                  <!-- 3 项核心工况改为语义 SVG 符号微格展示，一目了然 -->
-                  <div class="ib-bay-metrics">
-                    <div class="ib-bm-cell" :class="{ 'is-active': Boolean(props.currentBay.plate) }">
-                      <div class="ib-bm-hd">
-                        <span class="ib-bm-ico is-car" aria-hidden="true">
-                          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                            <path d="M2.6 9.2 4 5.2a1.4 1.4 0 0 1 1.3-.9h5.4a1.4 1.4 0 0 1 1.3.9l1.4 4v2.6a.8.8 0 0 1-.8.8h-.9a.8.8 0 0 1-.8-.8v-.6H5.1v.6a.8.8 0 0 1-.8.8h-.9a.8.8 0 0 1-.8-.8V9.2Z" />
-                            <path d="M4.6 9.3h.1M11.3 9.3h.1" stroke-width="2" />
-                          </svg>
-                        </span>
-                        <span class="k">车辆</span>
-                      </div>
-                      <div class="v ib-num">{{ props.currentBay.plate || '空位无车' }}</div>
-                    </div>
-
-                    <div class="ib-bm-cell" :class="`is-st-${props.currentBay.st}`">
-                      <div class="ib-bm-hd">
-                        <span class="ib-bm-ico" :class="`is-st-${props.currentBay.st}`" aria-hidden="true">
-                          <!-- 充电中 / 充满：闪电 -->
-                          <svg v-if="props.currentBay.st === 'charging' || props.currentBay.st === 'full'" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-                            <path d="M9.2 1.8 3.6 9h4.2l-.9 5.2 5.5-7.2H8.2l1-5.2Z" />
-                          </svg>
-                          <!-- 故障封枪：盾牌告警 -->
-                          <svg v-else-if="props.currentBay.st === 'fault'" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                            <path d="M8 2 13 4.1v3.6c0 3.2-2.1 5.3-5 6.1-2.9-.8-5-2.9-5-6.1V4.1L8 2Z" />
-                            <path d="M8 5.4v2.8M8 10.2v.1" />
-                          </svg>
-                          <!-- 油车占位：禁停斜杠 -->
-                          <svg v-else-if="props.currentBay.st === 'blocked'" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
-                            <circle cx="8" cy="8" r="5.4" />
-                            <path d="M4.3 11.7 11.7 4.3" />
-                          </svg>
-                          <!-- 预约锁桩：挂锁 -->
-                          <svg v-else-if="props.currentBay.st === 'locked'" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                            <rect x="3.5" y="7.2" width="9" height="6.2" rx="1.6" />
-                            <path d="M5.5 7.2V5.3a2.5 2.5 0 0 1 5 0v1.9" />
-                          </svg>
-                          <!-- 离线停服：断连 -->
-                          <svg v-else-if="props.currentBay.st === 'offline'" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
-                            <path d="M2.6 2.6 13.4 13.4" />
-                            <path d="M4.8 8.2a4.6 4.6 0 0 1 5.4-3.3M3 5.9a7.3 7.3 0 0 1 8.8-1.5M6.8 10.6a2 2 0 0 1 2.4 0" />
-                          </svg>
-                          <!-- 空闲可锁：圆环对勾 -->
-                          <svg v-else width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-                            <circle cx="8" cy="8" r="5.5" />
-                            <path d="m5.5 8.1 1.7 1.7 3.3-3.4" />
-                          </svg>
-                        </span>
-                        <span class="k">实况</span>
-                      </div>
-                      <div class="v" :title="powerOrNote">{{ powerOrNote }}</div>
-                    </div>
-
-                    <div class="ib-bm-cell">
-                      <div class="ib-bm-hd">
-                        <span class="ib-bm-ico is-clock" aria-hidden="true">
-                          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                            <circle cx="8" cy="8" r="5.5" />
-                            <path d="M8 4.8V8l2.2 1.4" />
-                          </svg>
-                        </span>
-                        <span class="k">心跳</span>
-                      </div>
-                      <div class="v ib-num">{{ bayHeartbeatText }}</div>
-                    </div>
-                  </div>
+                  <dl class="ib-bay-metrics">
+                    <div><dt>车辆</dt><dd>{{ props.currentBay.plate || props.currentBay.vehicleLabel || '—' }}</dd></div>
+                    <div><dt>当前功率</dt><dd>{{ props.currentBay.kw == null ? '—' : props.currentBay.kw + ' kW' }}</dd></div>
+                    <div><dt>额定功率</dt><dd>{{ props.currentBay.ratedKw == null ? '—' : props.currentBay.ratedKw + ' kW' }}</dd></div>
+                    <div><dt>心跳</dt><dd>{{ bayHeartbeatText }}</dd></div>
+                  </dl>
+                  <span v-if="props.currentBay.err || props.currentBay.note" class="ib-bay-err">{{ props.currentBay.err || props.currentBay.note }}</span>
                 </div>
 
                 <!-- 左侧人工状态直调：6 种车位状态全部配备语义 SVG 符号，点击即切（高危态弹二次确认） -->
                 <div class="ib-quick-state-box">
-                  <div class="ib-quick-state-cap">
-                    <span>人工切换枪位状态</span>
-                    <span class="ib-qst-hint">直调实时同步 2D / 3D</span>
-                  </div>
+                  <div class="ib-quick-state-cap">切换枪位状态</div>
                   <div class="ib-quick-state-grid">
                     <button
                       v-for="stKey in QUICK_STATE_KEYS"
                       :key="stKey"
                       type="button"
                       class="ib-qst-btn"
+                      :aria-pressed="props.currentBay.st === stKey"
+                      :aria-label="INBOX_BAY_LABEL[stKey].label"
+                      :data-ib-tip="INBOX_BAY_LABEL[stKey].label"
                       :class="[`is-${stKey}`, { on: props.currentBay.st === stKey }]"
                       @click="emit('request-quick-state', { stationId: station.id, bayNo: props.currentBay.no, state: stKey })"
                     >
@@ -804,16 +801,15 @@ onBeforeUnmount(() => {
                           <path d="M4.8 8.2a4.6 4.6 0 0 1 5.4-3.3M3 5.9a7.3 7.3 0 0 1 8.8-1.5" />
                         </svg>
                       </span>
-                      <span>{{ INBOX_BAY_LABEL[stKey].label }}</span>
                     </button>
                   </div>
                 </div>
               </div>
 
-              <!-- 右半边：v13 3-Tab 枪位方案处理区（处置 / 实拍 / 回执） -->
+              <!-- 右侧处置与回执 -->
               <div class="ib-bay-plan-right">
                 <div class="ib-plan-hd">
-                  <h3>{{ props.currentBay.no }} 枪处置</h3>
+                  <h3>现场处理</h3>
                   <div class="ib-seg ib-plan-tabs" role="tablist" aria-label="枪位处置切换">
                     <button
                       type="button"
@@ -822,17 +818,7 @@ onBeforeUnmount(() => {
                       :class="{ on: props.bayPlanTab === 'actions' }"
                       @click="emit('update:bayPlanTab', 'actions')"
                     >
-                      处置
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      :aria-selected="props.bayPlanTab === 'shots'"
-                      :class="{ on: props.bayPlanTab === 'shots' }"
-                      @click="emit('update:bayPlanTab', 'shots')"
-                    >
-                      <span>实拍</span>
-                      <span v-if="activeShotsCount" class="ib-plan-tab-cnt">{{ activeShotsCount }}</span>
+                      处置与实拍
                     </button>
                     <button
                       type="button"
@@ -849,6 +835,49 @@ onBeforeUnmount(() => {
 
                 <!-- Tab 1：处置 -->
                 <div v-if="props.bayPlanTab === 'actions'" class="ib-plan-tab-body">
+                  <section class="ib-plan-sec">
+                    <div class="ib-plan-sec-title">
+                      <span>现场实拍</span>
+                      <span v-if="props.activeRecord" class="ib-plan-sec-sub">
+                        {{ props.activeRecord.origin?.who }} · {{ props.activeRecord.recvAt }}
+                      </span>
+                    </div>
+                    <div v-if="activeShotsCount" class="ib-shots-row">
+                      <button
+                        v-for="(shot, idx) in props.activeRecord.shots"
+                        :key="shot.src + idx"
+                        type="button"
+                        class="ib-shot-thumb"
+                        :disabled="failedShots.has(shot.src)"
+                        :title="shot.label"
+                        @click="emit('open-lightbox', { src: shot.src, caption: props.activeRecord.title + ' · ' + shot.label })"
+                      >
+                        <img v-if="!failedShots.has(shot.src)" :src="shot.src" :alt="shot.label" @error="failedShots.add(shot.src)">
+                        <span>{{ failedShots.has(shot.src) ? '图片加载失败' : shot.label }}</span>
+                      </button>
+                    </div>
+                    <span v-else class="ib-plan-sec-sub">当前枪位暂无照片</span>
+                    <div v-if="props.activeRecord && props.activeRecord.status !== 'closed'" class="ib-plan-acts">
+                      <button
+                        v-for="action in photoActions"
+                        :key="action.key"
+                        type="button"
+                        class="ib-pill sm card-bg"
+                        @click="emit('record-action', { record: props.activeRecord, actionKey: action.key })"
+                      >
+                        {{ action.label }}
+                      </button>
+                      <button
+                        v-if="!props.conflictRecord"
+                        type="button"
+                        class="ib-pill sm ghost"
+                        @click="emit('open-quickfix', props.activeRecord.id)"
+                      >
+                        修正上报
+                      </button>
+                    </div>
+                  </section>
+
                   <!-- 心跳冲突纠偏条 -->
                   <div v-if="props.conflictRecord?.uploadIssue" class="ib-issue-alert">
                     <strong>上传纠偏</strong>
@@ -874,7 +903,7 @@ onBeforeUnmount(() => {
                         class="ib-pill xs ghost"
                         @click="emit('open-quickfix', props.conflictRecord.id)"
                       >
-                        修改器
+                        修正上报
                       </button>
                     </div>
                   </div>
@@ -890,8 +919,7 @@ onBeforeUnmount(() => {
                   <!-- 跨端派单与车主通知（发丝线分区，避免嵌套白盒） -->
                   <div class="ib-plan-sec">
                     <div class="ib-plan-sec-title">
-                      <span>协同派单与通知</span>
-                      <span class="ib-plan-sec-sub">联动移动端 / 运维派单</span>
+                      <span>派单与通知</span>
                     </div>
                     <div class="ib-plan-acts">
                       <button
@@ -918,8 +946,7 @@ onBeforeUnmount(() => {
                   <!-- 联动封控与快捷复归（消除与左侧「修改状态」重复的「标记故障」，聚焦跨模块封控闭环） -->
                   <div class="ib-plan-sec">
                     <div class="ib-plan-sec-title">
-                      <span>联动封控与复归</span>
-                      <span class="ib-plan-sec-sub">同步服务 10 分覆盖</span>
+                      <span>枪位控制</span>
                     </div>
                     <div class="ib-plan-acts">
                       <button
@@ -976,62 +1003,7 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
 
-                <!-- Tab 2：实拍 -->
-                <div v-else-if="props.bayPlanTab === 'shots'" class="ib-plan-tab-body">
-                  <div v-if="props.activeRecord?.shots?.length" class="ib-plan-sec">
-                    <div class="ib-plan-sec-title">
-                      <span>现场实拍 · {{ props.activeRecord.origin?.who || '' }}</span>
-                      <span class="ib-num">{{ props.activeRecord.recvAt }}</span>
-                    </div>
-                    <div class="ib-shots-row">
-                      <button
-                        v-for="(sh, idx) in props.activeRecord.shots"
-                        :key="`${sh.src}-${idx}`"
-                        type="button"
-                        class="ib-shot-thumb"
-                        @click="emit('open-lightbox', { src: sh.src, caption: `${props.activeRecord.title} · ${sh.label}` })"
-                      >
-                        <img :src="sh.src" :alt="sh.label" @error="handleCoverError">
-                        <span>{{ sh.label }}</span>
-                      </button>
-                    </div>
-                    <div class="ib-plan-acts">
-                      <button
-                        v-for="(ra, idx) in props.activeRecord.actions"
-                        :key="ra.key"
-                        type="button"
-                        class="ib-pill xs"
-                        :class="idx === 0 ? 'ink' : 'card-bg'"
-                        @click="emit('record-action', { record: props.activeRecord, actionKey: ra.key })"
-                      >
-                        {{ ra.label }}
-                      </button>
-                      <button
-                        v-if="!props.conflictRecord"
-                        type="button"
-                        class="ib-pill xs ghost"
-                        @click="emit('open-quickfix', props.activeRecord.id)"
-                      >
-                        修改器
-                      </button>
-                    </div>
-                  </div>
-                  <div v-else class="ib-plan-empty">
-                    <span class="ib-empty-ico" aria-hidden="true">
-                      <svg width="17" height="17" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                        <path d="M2.8 6.5A1.5 1.5 0 0 1 4.3 5h1.5l1-1.5h4.4l1 1.5h1.5a1.5 1.5 0 0 1 1.5 1.5v6.5a1.5 1.5 0 0 1-1.5 1.5H4.3a1.5 1.5 0 0 1-1.5-1.5V6.5Z" />
-                        <circle cx="9" cy="9.6" r="2.2" />
-                      </svg>
-                    </span>
-                    <strong class="ib-empty-title">当前枪位暂无现场实拍</strong>
-                    <span class="ib-empty-desc">运维或车主暂未上传该枪位照片，可先在处置页派单或切换枪位状态。</span>
-                    <button type="button" class="ib-pill xs card-bg" @click="emit('update:bayPlanTab', 'actions')">
-                      返回处置操作
-                    </button>
-                  </div>
-                </div>
-
-                <!-- Tab 3：回执 -->
+                <!-- 处置回执 -->
                 <div v-else class="ib-plan-tab-body">
                   <div
                     v-if="props.bayLogs.length"
@@ -1190,35 +1162,13 @@ onBeforeUnmount(() => {
 
       <!-- 3C. 真实 3D 魏都城市实景沙盘 -->
       <template v-else>
-        <div class="ib-panel-hd">
-          <h2>3D 实景 · {{ station.name }}</h2>
-          <span class="ib-sp"></span>
-          <div class="ib-seg" role="tablist" aria-label="3D 尺度切换">
-            <button
-              type="button"
-              role="tab"
-              :aria-selected="props.scene3dScope === 'station'"
-              :class="{ on: props.scene3dScope === 'station' }"
-              @click="emit('update:scene3dScope', 'station')"
-            >
-              单站 {{ props.snapshot.bays.length }} 枪
-            </button>
-            <button
-              type="button"
-              role="tab"
-              :aria-selected="props.scene3dScope === 'city'"
-              :class="{ on: props.scene3dScope === 'city' }"
-              @click="emit('update:scene3dScope', 'city')"
-            >
-              魏都站网
-            </button>
-          </div>
-        </div>
-        <div class="ib-panel-bd">
-          <div class="ib-spatial-detail">
+        <div class="ib-panel-bd" :class="{ 'is-fs-bd': isMapFs }">
+          <div class="ib-spatial-detail" :class="{ 'is-fs-tall': isMapFs }">
             <InboxSpatialStage
               ref="spatialRef"
               mode="3d"
+              :map-fullscreen="props.mapFullscreen"
+              @toggle-fullscreen="emit('toggle-fullscreen')"
               :is-overview="false"
               :scene3d-scope="props.scene3dScope"
               :focus-snapshot="props.snapshot"
@@ -1405,6 +1355,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .ib-detail-wrap {
+  flex: none;
   display: flex;
   flex-direction: column;
   gap: 13px;
@@ -1816,8 +1767,14 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
 }
 
+.ib-site-ops-context {
+  font-size: 12px;
+  color: var(--ib-text-muted);
+}
+
 .ib-mode-pills {
   position: relative;
+  z-index: 2;
   display: inline-flex;
   align-items: center;
   gap: 2px;
@@ -1830,18 +1787,28 @@ onBeforeUnmount(() => {
   -webkit-backdrop-filter: blur(20px) saturate(185%);
 }
 
+.ib-mode-pills svg {
+  width: 18px;
+  height: 18px;
+  stroke: currentColor;
+  stroke-linejoin: round;
+  stroke-width: 1.8;
+  fill: none;
+}
+
 .ib-mode-pills button {
-  height: 29px;
-  padding: 0 12px;
+  width: 42px;
+  height: 34px;
+  justify-content: center;
+  padding: 0;
   border: 0;
   background: transparent;
   border-radius: var(--ib-radius-pill);
-  font-size: 12px;
-  font-weight: 560;
+  font-size: 14px;
+  font-weight: 650;
   color: var(--ib-text-secondary);
   display: inline-flex;
   align-items: center;
-  gap: 5px;
   cursor: pointer;
 }
 
@@ -2208,7 +2175,7 @@ onBeforeUnmount(() => {
 }
 
 .ib-bay-num-chip {
-  height: 28px;
+  height: 33px;
   min-width: 40px;
   padding: 0 8px;
   border-radius: var(--ib-radius-control);
@@ -2244,7 +2211,7 @@ onBeforeUnmount(() => {
 
 .ib-bay-focus-split {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: minmax(260px, 34%) minmax(0, 1fr);
   gap: 12px;
   align-items: stretch;
 }
@@ -2287,66 +2254,39 @@ onBeforeUnmount(() => {
   color: var(--ib-text-primary);
 }
 
-.ib-bay-metrics {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.ib-bm-cell {
-  padding: 7px 8px;
-  border-radius: var(--ib-radius-control);
-  background: var(--ib-surface-card);
-  border: 1px solid var(--ib-border-hairline);
+.ib-bay-spotlight progress {
+  flex: 1;
   min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
+  height: 9px;
+  accent-color: var(--ib-status-sky);
 }
 
-.ib-bm-hd {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  white-space: nowrap;
+.ib-bay-metrics {
+  margin: 0;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
 }
 
-.ib-bm-ico {
-  width: 19px;
-  height: 19px;
-  border-radius: 5px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--ib-surface-subtle);
-  color: var(--ib-text-secondary);
+.ib-bay-metrics > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  padding: 9px 0;
+  border-top: 1px solid var(--ib-border-hairline);
+}
+
+.ib-bay-metrics dt {
   flex: none;
+  color: var(--ib-text-secondary);
 }
 
-.ib-bm-cell.is-active .ib-bm-ico.is-car { background: rgba(37, 99, 235, 0.12); color: #1d4ed8; }
-.ib-bm-ico.is-st-idle { background: rgba(16, 185, 129, 0.13); color: #047857; }
-.ib-bm-ico.is-st-charging,
-.ib-bm-ico.is-st-full { background: rgba(14, 165, 233, 0.14); color: #0369a1; }
-.ib-bm-ico.is-st-fault { background: rgba(225, 29, 72, 0.13); color: #be123c; }
-.ib-bm-ico.is-st-blocked,
-.ib-bm-ico.is-st-locked { background: rgba(217, 119, 6, 0.14); color: #b45309; }
-.ib-bm-ico.is-st-offline { background: rgba(100, 116, 139, 0.15); color: #475569; }
-.ib-bm-ico.is-clock { background: rgba(99, 102, 241, 0.11); color: #4338ca; }
-
-.ib-bm-cell .k {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--ib-text-muted);
-}
-
-.ib-bm-cell .v {
-  font-family: var(--ib-font-display);
-  font-size: 13px;
-  font-weight: 700;
+.ib-bay-metrics dd {
+  margin: 0;
+  text-align: right;
+  font-weight: 650;
   color: var(--ib-text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 
 .ib-quick-state-box {
@@ -2369,27 +2309,20 @@ onBeforeUnmount(() => {
   color: var(--ib-text-secondary);
 }
 
-.ib-qst-hint {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--ib-text-muted);
-}
-
 .ib-quick-state-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 5px;
 }
 
-@container ibstage (max-width: 820px) {
-  .ib-quick-state-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
+.ib-qst-svg svg {
+  width: 19px;
+  height: 19px;
 }
 
 .ib-qst-btn {
-  height: 31px;
-  padding: 0 7px;
+  height: 36px;
+  padding: 0;
   border-radius: var(--ib-radius-control);
   border: 1px solid var(--ib-btn-border);
   background: var(--ib-btn-sec-bg);
@@ -2436,8 +2369,9 @@ onBeforeUnmount(() => {
   font-weight: 680;
 }
 
-/* 右半边：3-Tab 枪位处置面板 */
+/* 右侧枪位处置面板 */
 .ib-bay-plan-right {
+  min-width: 0;
   border-radius: var(--ib-radius-card);
   background: var(--ib-surface-panel);
   border: 1px solid var(--ib-border-hairline);
@@ -2565,20 +2499,21 @@ onBeforeUnmount(() => {
 .ib-cond-box.danger .ib-cond-badge { background: var(--ib-status-danger-fill); color: var(--ib-on-danger); }
 .ib-cond-box.warn .ib-cond-badge { background: var(--ib-status-warn-fill); color: var(--ib-on-warn); }
 
-/* 原版 v13 处置区白底卡片分区 */
 .ib-plan-sec {
-  padding: 10px 11px;
-  border-radius: var(--ib-radius-inner);
-  background: var(--ib-surface-card);
-  border: 1px solid var(--ib-border-hairline);
-  box-shadow: var(--ib-shadow-item);
+  padding: 10px 0 4px;
+  border-top: 1px solid var(--ib-border-hairline);
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 9px;
+}
+
+.ib-plan-acts .ib-pill:is(.xs, .sm) {
+  min-height: 34px;
+  font-size: 13px;
 }
 
 .ib-plan-sec-title {
-  font-size: 12px;
+  font-size: 14px;
   font-weight: 720;
   color: var(--ib-text-primary);
   display: flex;
@@ -2654,12 +2589,13 @@ onBeforeUnmount(() => {
 
 .ib-shots-row {
   display: flex;
-  gap: 7px;
-  flex-wrap: wrap;
+  gap: 9px;
+  overflow-x: auto;
+  padding: 3px;
 }
 
 .ib-shot-thumb {
-  width: 88px;
+  flex: 0 0 124px;
   padding: 0;
   border-radius: var(--ib-radius-control);
   overflow: hidden;
@@ -2669,9 +2605,13 @@ onBeforeUnmount(() => {
   cursor: zoom-in;
 }
 
+.ib-shot-thumb:disabled {
+  cursor: default;
+}
+
 .ib-shot-thumb img {
   width: 100%;
-  height: 50px;
+  height: 80px;
   object-fit: cover;
   display: block;
 }
@@ -2792,7 +2732,7 @@ onBeforeUnmount(() => {
 
 /* 2D / 3D 容器 */
 .ib-spatial-detail {
-  height: 430px;
+  height: clamp(460px, 59vh, 760px);
 }
 
 .ib-panel-box.is-fs-box {

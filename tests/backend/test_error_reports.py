@@ -283,25 +283,34 @@ def test_ops_after_photos_dispatch_and_surveys_collab_flow(tmp_path, monkeypatch
     monkeypatch.setenv("CHARGELINK_BRIDGE_STATE_DIR", str(tmp_path / "bridge_collab"))
     monkeypatch.setenv("CHARGELINK_PAIR_TOKEN", "CL7766")
 
-    # 1. 运维端上传修后对比照 + 处置动作闭环
-    resolved_report = {
-        **_sample_report(108, is_read=True, status="resolved", dispatch_stage="RESOLVED", ticket_code="CL-1208-108"),
+    # 1. 手机只能上报修后照片与处置动作，工单和封锁仍待 PC 确认
+    reported = {
+        **_sample_report(108, is_read=True, status="processing", dispatch_stage="DISPATCHED", ticket_code="CL-1208-108"),
+        "bay_sealed": True,
         "after_photo_urls": ["/api/v1/fault-reports/CL-1208-108/after-photos/0"],
         "repair_actions": ["重启充电桩", "更换枪头锁扣"],
         "operator_id": "ops_weidu_01",
     }
     with patch("backend.routers.error_reports.get_db_connection", _fake_conn), patch(
         "backend.routers.error_reports.update_error_report",
-        return_value=resolved_report,
+        return_value=reported,
     ) as mock_upd, patch(
         "backend.routers.error_reports.resolve_sibling_bay_reports",
         return_value=[],
     ) as mock_siblings:
+        denied = client.patch(
+            "/api/v1/fault-reports/CL-1208-108",
+            headers={"X-Pair-Token": "CL7766"},
+            json={"status": "RESOLVED"},
+        )
+        assert denied.status_code == 403
+        assert denied.json()["error"] == "PC_CONFIRMATION_REQUIRED"
+        mock_upd.assert_not_called()
         r_patch = client.patch(
             "/api/v1/fault-reports/CL-1208-108",
             headers={"X-Pair-Token": "CL7766"},
             json={
-                "status": "RESOLVED",
+                "status": "DISPATCHED",
                 "pc_remark": "现场已更换锁扣并通电复测",
                 "after_photos": [{"data_url": f"data:image/png;base64,{_TINY_PNG_B64}"}],
                 "repair_actions": ["重启充电桩", "更换枪头锁扣"],
@@ -309,11 +318,36 @@ def test_ops_after_photos_dispatch_and_surveys_collab_flow(tmp_path, monkeypatch
             },
         )
         assert r_patch.status_code == 200
-        item = r_patch.json()["item"]
+        body = r_patch.json()
+        item = body["item"]
         assert item["after_photo_urls"] == ["/api/v1/fault-reports/CL-1208-108/after-photos/0"]
         assert item["repair_actions"] == ["重启充电桩", "更换枪头锁扣"]
         assert item["operator_id"] == "ops_weidu_01"
         assert "after_photo_urls_json" in mock_upd.call_args[0][2]
+        assert "dispatch_stage" not in mock_upd.call_args[0][2]
+        # 手机端不得替 PC 消除未读红点，也不得让调用方误以为状态已推进
+        assert "is_read" not in mock_upd.call_args[0][2]
+        assert body["stage_applied"] is False
+        assert body["pending_pc_confirmation"] is True
+        assert body["requested_status"] == "DISPATCHED"
+        assert item["bay_sealed"] is True
+        mock_siblings.assert_not_called()
+
+        # 桌面端会话调用时才真正推进流转阶段并标为已读
+        with patch(
+            "backend.routers.error_reports.read_session_from_request",
+            return_value={"username": "admin"},
+        ):
+            r_desktop = client.patch(
+                "/api/v1/fault-reports/CL-1208-108",
+                headers={"X-Pair-Token": "CL7766"},
+                json={"status": "ACKED"},
+            )
+        assert r_desktop.status_code == 200
+        assert r_desktop.json()["stage_applied"] is True
+        assert r_desktop.json()["pending_pc_confirmation"] is False
+        assert mock_upd.call_args[0][2]["dispatch_stage"] == "ACKED"
+        assert mock_upd.call_args[0][2]["is_read"] is True
 
     r_after = client.get("/api/v1/fault-reports/CL-1208-108/after-photos/0")
     assert r_after.status_code == 200

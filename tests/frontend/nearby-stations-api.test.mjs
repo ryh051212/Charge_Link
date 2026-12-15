@@ -39,11 +39,13 @@ test('fetchNearbyStations 正确拼接查询参数并解析 PostGIS 响应', asy
       radiusM: 1500,
       limit: 5,
       publicOnly: true,
+      region: 'zhengzhou_longzihu',
     })
     assert.ok(capturedUrl.startsWith('/api/stations/nearby?'))
     assert.ok(capturedUrl.includes('radius_m=1500'))
     assert.ok(capturedUrl.includes('limit=5'))
     assert.ok(capturedUrl.includes('public_only=true'))
+    assert.ok(capturedUrl.includes('region=zhengzhou_longzihu'))
     assert.equal(res.total, 1)
     assert.equal(res.items[0].distance_m, 319.3)
   } finally {

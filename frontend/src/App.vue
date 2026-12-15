@@ -16,10 +16,12 @@ import DemandLeftIsland from './features/map/components/DemandLeftIsland.vue'
 import DemandGridDrawer from './features/map/components/DemandGridDrawer.vue'
 import DemandMapCard from './features/map/components/DemandMapCard.vue'
 import HourlyDemandCurveCard from './features/map/components/HourlyDemandCurveCard.vue'
+import RegionCompareModal from './features/map/components/RegionCompareModal.vue'
 // 导入新增选址 L01 情景接口、纯算法模型与 Atlas 悬浮组件
 import {
   evaluateSiteSelectionPoint,
   fetchDistrictBuildableOverview,
+  fetchRegions,
   fetchSiteSelectionScenario,
 } from './features/map/api/mapData.js'
 import { pointInPolygonRings } from './features/map/models/hexGrid.js'
@@ -57,6 +59,10 @@ import {
   computeSpatialCoverageAndEquity,
   PLAN_FINANCE_SCENARIOS,
 } from './features/sites/models/sitePostImpact.js'
+import {
+  downloadMarkdownAssessmentReport,
+  openPrintablePdfAssessmentReport,
+} from './features/sites/models/siteReportBuilder.js'
 import SiteLeftIsland from './features/sites/components/SiteLeftIsland.vue'
 import SiteLeftToolRail from './features/sites/components/SiteLeftToolRail.vue'
 import SiteCandidateDrawer from './features/sites/components/SiteCandidateDrawer.vue'
@@ -204,6 +210,54 @@ const demandGridOrigin = ref(null)
 const demandMapRef = ref(null)
 const sseConnected = ref(false)
 const aiPanelOpen = ref(false)
+// 多城市/可迁移片区注册表状态：默认保持许昌魏都区，可在顶栏切换不同示例区或打开跨区横向对比面板
+const availableRegions = ref([])
+const activeRegionId = ref('weidu')
+const regionCompareOpen = ref(false)
+const activeRegionMeta = computed(() => (
+  availableRegions.value.find(item => item.id === activeRegionId.value) || null
+))
+const activeRegionEvTotal = computed(() => {
+  const val = Number(activeRegionMeta.value?.ev_total_vehicles ?? activeRegionMeta.value?.evTotalVehicles)
+  return Number.isFinite(val) && val > 0 ? val : null
+})
+
+async function loadAvailableRegions() {
+  try {
+    const payload = await fetchRegions()
+    if (Array.isArray(payload?.regions)) {
+      availableRegions.value = payload.regions
+    }
+  } catch (err) {
+    console.warn('[ChargeLink] 加载城市片区注册表失败', err)
+  }
+}
+
+function handleSelectRegion(nextRegionId) {
+  const normalized = String(nextRegionId || '').trim()
+  if (!normalized || normalized === activeRegionId.value) return
+  siteFetchController?.abort()
+  siteFetchController = null
+  sitePickController?.abort()
+  sitePickController = null
+  siteDistrictBuildableController?.abort()
+  siteDistrictBuildableController = null
+  sitePickOperation.value = ''
+  sitePickError.value = ''
+  sitePickHint.value = ''
+  siteError.value = ''
+  siteDistrictBuildableError.value = ''
+  activeRegionId.value = normalized
+  selectedGrid.value = null
+  demandGridOrigin.value = null
+  siteScenarioData.value = null
+  siteDistrictBuildable.value = null
+  siteInspectedImpact.value = null
+  siteCustomCandidates.value = []
+  siteCustomTravelById.value = {}
+  site3dPreviewOpen.value = false
+  handleResetSitePlan()
+}
 
 function handleExecuteAiActions(actions) {
   if (!Array.isArray(actions)) return
@@ -214,7 +268,7 @@ function handleExecuteAiActions(actions) {
         lat: act.lat,
         zoom: typeof act.zoom === 'number' ? act.zoom : 16,
       })
-    } else if (act?.type === 'siting_plan' && Array.isArray(act.sites) && act.sites.length) {
+    } else if ((act?.type === 'siting_plan' || act?.type === 'siting_optimize') && Array.isArray(act.sites) && act.sites.length) {
       if (activeTab.value !== 'sites') {
         selectTab('sites')
       }
@@ -226,6 +280,8 @@ function handleExecuteAiActions(actions) {
           zoom: 15,
         })
       }
+    } else if (act?.type === 'switch_region' && typeof act.region_id === 'string' && act.region_id.trim()) {
+      handleSelectRegion(act.region_id.trim())
     } else if (act?.type === 'open_plans') {
       if (activeTab.value !== 'sites') {
         selectTab('sites')
@@ -354,7 +410,7 @@ watch(
   ([nextTab, isAuthed], [prevTab]) => {
     if (nextTab === 'inbox' && isAuthed) {
       void refreshCollabState()
-      void inboxState.loadAllBackendReports()
+      void inboxState.loadPairInfo()
     }
     if (prevTab === 'inbox' && nextTab !== 'inbox') {
       inboxState.closeAllModals()
@@ -484,7 +540,7 @@ function handleLiveCollabEventFromTopBar(evt) {
   if (evt.name === 'collab.refresh') {
     void refreshCollabState()
     if (activeTab.value === 'inbox') {
-      void inboxState.loadAllBackendReports()
+      void inboxState.loadPairInfo()
     }
     return
   }
@@ -1012,12 +1068,16 @@ watch(
     planFinanceRoutes.value = { candidateKey, status: 'loading' }
     const candidates = sitePlanCandidates.value
 
+    const regionId = activeRegionId.value
     try {
       const results = await Promise.all(PLAN_FINANCE_SCENARIOS.map(async ({ key }) => {
-        let data = siteScenarioCache.get(key)
+        const cacheKey = `${regionId}::${key}`
+        let data = siteScenarioCache.get(cacheKey)
         if (!data) {
-          data = await fetchSiteSelectionScenario(key, { signal })
-          if (!signal.aborted) siteScenarioCache.set(key, data)
+          data = await fetchSiteSelectionScenario(key, { region: regionId, signal })
+          if (!signal.aborted && regionId === activeRegionId.value) {
+            siteScenarioCache.set(cacheKey, data)
+          }
         }
         const travelMinutes = { ...data.candidateTravelMinutes }
         for (const candidate of candidates) {
@@ -1036,6 +1096,7 @@ watch(
             stationConfig: candidate.stationConfig || siteStationConfig.value,
             pinExact: true,
             scenarioKey: key,
+            region: regionId,
             signal,
           })
           if (result.feasible === false) throw new Error('自选站未通过全天车程核验')
@@ -1126,27 +1187,35 @@ const profileWorkspaceSummary = computed(() => {
     : []
 
   return {
+    regionName: activeRegionMeta.value?.name || activeRegionId.value,
     scenarioLabel: siteScenarioTag.value || '工作日 · 上午',
     planTitle: hasAddedStations
       ? (siteActivePlan.value?.label || sitePlanStatus.value.title || '当前新增方案')
       : '现状基线（未新增站点）',
     hasAddedStations,
+    thresholdMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
+    maxStations: siteMaxStations.value,
     spatialImpact: hasAddedStations
       ? (siteActivePlanSpatialImpact.value || siteBaselineSpatialImpact.value)
       : siteBaselineSpatialImpact.value,
     addedStations,
     relievedStations,
     investment: hasAddedStations ? sitePlanInvestment.value : null,
+    solverComparison: hasAddedStations ? siteSolverComparison.value : null,
+    currentDraft: hasAddedStations ? siteCurrentPlanDraft.value : null,
     hexGridGeojson: siteAnalysis.value?.hexGrid || null,
     demandDetailsByGridId: siteAnalysis.value?.demandSnapshot?.detailsByGridId || null,
     existingStations: serviceMapContext.value.stations || [],
   }
 })
 
-// 方案库弹窗草稿：把当前地图情景、预算、已选候选点、覆盖率（0..1）与轻量快照打包透传给 SitePlansModal
+// 方案库弹窗草稿：把当前地图情景、预算、已选候选点、覆盖率（0..1）与完整评估快照打包透传给 SitePlansModal 与评估报告
 const siteCurrentPlanDraft = computed(() => {
   if (!sitePlanStatus.value.hasResult) return null
-  const rawPct = siteActivePlanSpatialImpact.value?.afterCoveragePct
+  const spatial = siteActivePlanSpatialImpact.value
+  const decision = siteDecisionImpact.value
+  const invest = sitePlanInvestment.value
+  const rawPct = spatial?.afterCoveragePct
   const coverageRate = Number.isFinite(rawPct)
     ? Math.max(0, Math.min(1, Number((rawPct / 100).toFixed(4))))
     : null
@@ -1159,9 +1228,36 @@ const siteCurrentPlanDraft = computed(() => {
       isCustom: cand.sourceType === 'custom_map_pick' || String(cand.id).startsWith('custom_'),
       searchRadiusM: cand.searchRadiusM || siteSearchRadiusM.value,
       stationConfig: cand.stationConfig || siteStationConfig.value,
+      estimatedTotalCostWan: cand.estimatedTotalCostWan ?? cand.stationConfig?.equipmentCostWan ?? null,
     }))
 
+  const totalTransformerKva = snapshotCandidates.reduce(
+    (sum, item) => sum + (Number(item?.stationConfig?.transformerKva) || 0),
+    0,
+  )
+  const relievedRows = (decision?.neighbors?.list || sitePlanStationRelief.value?.relievedStations || [])
+    .slice(0, 6)
+    .map(st => ({
+      id: st.id,
+      name: st.name,
+      beforeLoadPct: st.beforeLoadPct ?? null,
+      afterLoadPct: st.afterLoadPct ?? null,
+      loadDropPct: st.loadDropPct ?? null,
+      queueDropMin: st.queueDropMin ?? null,
+    }))
+
+  const dailyAddedKwh = invest?.financeStatus === 'ready'
+    ? (Number.isFinite(invest.dailyAddedKwh) ? invest.dailyAddedKwh : null)
+    : (Number.isFinite(decision?.finance?.dailyAddedKwh) ? decision.finance.dailyAddedKwh : null)
+  const annualNetRevenueWan = invest?.financeStatus === 'ready'
+    ? (Number.isFinite(invest.annualNetRevenueWan) ? invest.annualNetRevenueWan : null)
+    : (Number.isFinite(decision?.finance?.annualNetRevenueWan) ? decision.finance.annualNetRevenueWan : null)
+  const paybackYears = invest?.financeStatus === 'ready'
+    ? (Number.isFinite(invest.paybackYears) ? invest.paybackYears : null)
+    : (Number.isFinite(decision?.finance?.dynamicPaybackYears) ? decision.finance.dynamicPaybackYears : null)
+
   return {
+    regionId: activeRegionId.value,
     scenario: `${dayType.value}_${timePeriod.value}`,
     scenarioLabel: siteScenarioTag.value,
     thresholdMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
@@ -1169,9 +1265,55 @@ const siteCurrentPlanDraft = computed(() => {
     selectedCandidateIds: selectedIds,
     coverageRate,
     snapshot: {
+      regionName: activeRegionMeta.value?.name || activeRegionId.value,
       stationConfig: siteStationConfig.value,
       candidates: snapshotCandidates,
+      constraints: {
+        maxBudgetWan: siteMaxBudgetWan.value,
+        maxTotalTransformerKva: siteMaxTransformerKva.value,
+        maxQueueMinutes: siteMaxQueueMinutes.value,
+        landModeLabel: decision?.landModeLabel || siteLandMode.value,
+        stationClearanceM: siteStationClearanceM.value,
+      },
+      metrics: {
+        baselineCoveragePct: Number.isFinite(spatial?.beforeCoveragePct) ? spatial.beforeCoveragePct : null,
+        afterCoveragePct: Number.isFinite(rawPct) ? rawPct : null,
+        addedCoveragePct: Number.isFinite(spatial?.gainPctPoints) ? spatial.gainPctPoints : null,
+        blindClearedCount: Number.isFinite(spatial?.newlyCoveredGridCount) ? spatial.newlyCoveredGridCount : null,
+        remainingBlindCount: Number.isFinite(spatial?.afterBlindCount) ? spatial.afterBlindCount : null,
+        beforeGini: Number.isFinite(spatial?.beforeGini) ? spatial.beforeGini : null,
+        afterGini: Number.isFinite(spatial?.afterGini) ? spatial.afterGini : null,
+        giniDelta: Number.isFinite(spatial?.giniDelta) ? spatial.giniDelta : null,
+        savedJourneyMin: Number.isFinite(decision?.journey?.savedTotalMin) ? decision.journey.savedTotalMin : null,
+        totalCapexWan: Number.isFinite(invest?.totalCapexWan)
+          ? invest.totalCapexWan
+          : (Number.isFinite(decision?.finance?.totalCapexWan) ? decision.finance.totalCapexWan : null),
+        totalTransformerKva: totalTransformerKva > 0 ? totalTransformerKva : null,
+        dailyAddedKwh,
+        annualNetRevenueWan,
+        paybackYears,
+        relievedStationCount: relievedRows.length,
+        overloadRelievedCount: relievedRows.filter(st => st.beforeLoadPct >= 80 && st.afterLoadPct < 80).length,
+        relievedStations: relievedRows,
+        isGreedyOptimal: siteSolverComparison.value?.isGreedyOptimal ?? null,
+        optimalityGapRatePct: siteSolverComparison.value?.optimalityGapRatePct ?? null,
+        rejectedCount: siteRejectedCandidates.value?.length ?? 0,
+      },
     },
+  }
+})
+
+// L5 敏感性分析输入包：直接复用当前研究区与情景的 L01 耗时矩阵、S04 需求权重与候选站成本
+const siteSensitivityInput = computed(() => {
+  const data = siteScenarioData.value
+  if (!data?.gridBaselines) return null
+  return {
+    gridBaselines: data.gridBaselines,
+    candidateTravelMinutes: siteMergedTravelMinutes.value,
+    demandByGridId: siteDemandByGridId.value,
+    candidates: siteZoneCandidates.value,
+    maxBudgetWan: siteMaxBudgetWan.value,
+    defaultCapexWan: Number(siteStationConfig.value?.equipmentCostWan) || 110,
   }
 })
 
@@ -1310,15 +1452,17 @@ async function loadDistrictBuildableOverview() {
   siteDistrictBuildableError.value = ''
 
   try {
+    const regionId = activeRegionId.value
     const data = await fetchDistrictBuildableOverview({
       scenarioKey: `${dayType.value}_${timePeriod.value}`,
       stationClearanceM: siteStationClearanceM.value,
       stationTier: siteStationConfig.value?.tier || 'standard',
       excludeBuildings: true,
       avoidCongestedRoads: false,
+      region: regionId,
       signal: controller.signal,
     })
-    if (controller.signal.aborted) return
+    if (controller.signal.aborted || regionId !== activeRegionId.value) return
     siteDistrictBuildable.value = data
   } catch (error) {
     if (controller.signal.aborted) return
@@ -1338,6 +1482,7 @@ watch(
     timePeriod,
     () => siteStationConfig.value?.tier || 'standard',
     siteStationClearanceM,
+    activeRegionId,
   ],
   ([tab, mode]) => {
     if (tab === 'sites' && mode === 'blank_spots') {
@@ -1350,6 +1495,7 @@ watch(
 async function refreshCustomCandidateForScenario(scenarioKey, signal) {
   const [candidate] = siteCustomCandidates.value
   if (!candidate || siteCustomTravelById.value[candidate.id]?.scenarioKey === scenarioKey) return
+  const regionId = activeRegionId.value
   try {
     const result = await evaluateSiteSelectionPoint({
       lng: candidate.coordinates[0],
@@ -1360,9 +1506,10 @@ async function refreshCustomCandidateForScenario(scenarioKey, signal) {
       pinExact: true,
       stationConfig: candidate.stationConfig || siteStationConfig.value,
       scenarioKey,
+      region: regionId,
       signal,
     })
-    if (signal.aborted || scenarioKey !== siteScenarioKey.value || siteCustomCandidates.value[0]?.id !== candidate.id) return
+    if (signal.aborted || regionId !== activeRegionId.value || scenarioKey !== siteScenarioKey.value || siteCustomCandidates.value[0]?.id !== candidate.id) return
     siteCustomTravelById.value = { [candidate.id]: { scenarioKey, minutes: result.travelMinutes || {} } }
   } catch {
     // 新时段失败时不跨用旧路网耗时，未能评估的状态由影响面板提示。
@@ -1376,13 +1523,16 @@ async function loadSiteSelectionData() {
   const requestId = ++siteFetchSeq
   const scenarioKey = siteScenarioKey.value
 
+  const regionId = activeRegionId.value
+  const cacheKey = `${regionId}::${scenarioKey}`
+
   siteLoading.value = true
   siteError.value = ''
 
   try {
-    const data = await fetchSiteSelectionScenario(scenarioKey, { signal: controller.signal })
-    if (requestId !== siteFetchSeq) return
-    siteScenarioCache.set(scenarioKey, data)
+    const data = await fetchSiteSelectionScenario(scenarioKey, { region: regionId, signal: controller.signal })
+    if (requestId !== siteFetchSeq || regionId !== activeRegionId.value) return
+    siteScenarioCache.set(cacheKey, data)
     siteScenarioData.value = data
 
     const zones = [...(data.zones || []), buildDistrictAllZone(data)].filter(Boolean)
@@ -1406,6 +1556,12 @@ async function loadSiteSelectionData() {
       siteLoading.value = false
     }
   }
+}
+
+// 地区或情景刚变更后：先让 watch 触发的请求发出，再以本次请求为准等它真正完成，避免回显读到旧地区数据
+async function ensureSiteSelectionDataLoaded() {
+  await nextTick()
+  await loadSiteSelectionData()
 }
 
 function handleSelectSiteZone(zoneId) {
@@ -1492,6 +1648,17 @@ async function handleApplySavedPlan(plan) {
   }
   handleClearSiteBuffer()
 
+  // 0. 方案属于别的研究区时先切过去（候选点编号与自定义落点评估都按地区隔离）
+  const planRegion = String(plan.region || '').trim()
+  const regionChanged = Boolean(planRegion) && planRegion !== activeRegionId.value
+  if (regionChanged && !availableRegions.value.some(item => item.id === planRegion)) {
+    sitePickError.value = `方案「${plan.name}」所属研究区「${planRegion}」未注册，无法加载到地图`
+    return
+  }
+  if (regionChanged) {
+    handleSelectRegion(planRegion)
+  }
+
   // 1. 解析并切换情景（如 weekday_night -> dayType='weekday', timePeriod='night'）
   const [nextDay, ...restPeriod] = String(plan.scenario || '').split('_')
   const nextPeriod = restPeriod.join('_')
@@ -1506,8 +1673,8 @@ async function handleApplySavedPlan(plan) {
     changeTimePeriod(nextPeriod)
     scenarioChanged = true
   }
-  if (scenarioChanged) {
-    await loadSiteSelectionData()
+  if (scenarioChanged || regionChanged) {
+    await ensureSiteSelectionDataLoaded()
   }
 
   // 2. 还原预算与站型配置
@@ -1544,6 +1711,7 @@ async function handleApplySavedPlan(plan) {
           pinExact: true,
           stationConfig: cfg,
           scenarioKey,
+          region: activeRegionId.value,
         })
         const code = `P${i + 1}`
         const restoredId = String(customSnap.id || `custom_${code}_${Date.now()}_${i}`)
@@ -1551,7 +1719,7 @@ async function handleApplySavedPlan(plan) {
           id: restoredId,
           code,
           zoneId: result.zoneId || DISTRICT_ALL_ZONE_ID,
-          zoneCode: '魏都全区',
+          zoneCode: `${activeRegionMeta.value?.name || '当前'}全区`,
           rawId: restoredId,
           name: customSnap.name || `${result.snappedRoadName || '片区道路'}（回显落点）`,
           shortName: `回显 · ${customSnap.name || restoredId}`,
@@ -1621,7 +1789,9 @@ async function handleApplySavedPlan(plan) {
   } else if (targetIds.length === 0) {
     siteActivePlanKey.value = 'baseline'
   }
-  sitePickHint.value = `已从方案库加载「${plan.name}」`
+  sitePickHint.value = regionChanged
+    ? `已切换到「${activeRegionMeta.value?.name || planRegion}」并加载方案「${plan.name}」`
+    : `已从方案库加载「${plan.name}」`
 }
 
 function handleClearSiteBuffer() {
@@ -1817,6 +1987,7 @@ async function handlePlaceSiteInBuffer({ lng, lat, region = null }) {
   sitePickError.value = ''
   sitePickHint.value = ''
 
+  const targetRegion = activeRegionId.value
   try {
     const scenarioKey = `${dayType.value}_${timePeriod.value}`
     const result = await evaluateSiteSelectionPoint({
@@ -1828,9 +1999,10 @@ async function handlePlaceSiteInBuffer({ lng, lat, region = null }) {
       pinExact: true,
       stationConfig: siteStationConfig.value,
       scenarioKey,
+      region: targetRegion,
       signal: controller.signal,
     })
-    if (controller.signal.aborted) return
+    if (controller.signal.aborted || targetRegion !== activeRegionId.value) return
 
     const buf = siteBufferZone.value
     const stagedSet = new Set(siteStagedCandidateIds.value)
@@ -1850,7 +2022,7 @@ async function handlePlaceSiteInBuffer({ lng, lat, region = null }) {
       id: candidateId,
       code,
       zoneId: result.zoneId || buf?.zoneId || DISTRICT_ALL_ZONE_ID,
-      zoneCode: '魏都全区',
+      zoneCode: `${activeRegionMeta.value?.name || '当前'}全区`,
       rawId: candidateId,
       name: `${placeName}（自选落点）`,
       shortName: `自选 ${code} · ${placeName}`,
@@ -1951,6 +2123,7 @@ async function runAtlasBufferScan({ lng, lat, refit = true, preservePlacedPin = 
   sitePickError.value = ''
   sitePickHint.value = ''
 
+  const targetRegion = activeRegionId.value
   try {
     const scenarioKey = `${dayType.value}_${timePeriod.value}`
     const result = await evaluateSiteSelectionPoint({
@@ -1962,9 +2135,10 @@ async function runAtlasBufferScan({ lng, lat, refit = true, preservePlacedPin = 
       pinExact: false,
       stationConfig: siteStationConfig.value,
       scenarioKey,
+      region: targetRegion,
       signal: controller.signal,
     })
-    if (controller.signal.aborted) return
+    if (controller.signal.aborted || targetRegion !== activeRegionId.value) return
 
     const nextBuffer = {
       id: `buffer_${Date.now()}`,
@@ -1984,7 +2158,7 @@ async function runAtlasBufferScan({ lng, lat, refit = true, preservePlacedPin = 
       landUseContext: result.landUseContext || '综合用地',
       estimatedLandPricePerM2: result.estimatedLandPricePerM2 ?? null,
       zoneId: result.zoneId || DISTRICT_ALL_ZONE_ID,
-      zoneCode: '魏都全区',
+      zoneCode: `${activeRegionMeta.value?.name || '当前'}全区`,
       gridId: result.gridId || null,
       feasible: result.feasible,
       feasibilityChecks: result.checks || [],
@@ -2220,8 +2394,26 @@ function handleUpdateSiteChecklist({ candidateId, dimensionKey, nextStatus }) {
   }
 }
 
-function handleExportSitePlan() {
+function handleExportSitePlan(format = 'json') {
   if (!sitePlanStatus.value.hasResult) return
+  if (format === 'md' || format === 'pdf') {
+    const draft = siteCurrentPlanDraft.value
+    if (!draft) return
+    const reportOpts = {
+      regionName: activeRegionMeta.value?.name || activeRegionId.value,
+      planTitle: `${draft.scenarioLabel || ''} · ${sitePlanStatus.value.label || '选址规划方案'}`,
+    }
+    if (format === 'pdf') {
+      const res = openPrintablePdfAssessmentReport(draft, reportOpts)
+      if (res.blocked) {
+        sitePickError.value = '浏览器拦截了 PDF 打印窗口，请允许当前站点弹窗后重试'
+      }
+      return
+    }
+    downloadMarkdownAssessmentReport(draft, reportOpts)
+    return
+  }
+
   const payload = buildSiteExportPayload({
     scenarioMetadata: siteScenarioData.value?.metadata,
     zone: siteActiveZone.value,
@@ -2247,9 +2439,12 @@ function handleExportSitePlan() {
 }
 
 watch(
-  [activeTab, dayType, timePeriod, authState],
+  [activeTab, dayType, timePeriod, authState, activeRegionId],
   ([nextTab, , , nextAuth]) => {
     if (nextAuth !== 'authenticated') return
+    if (availableRegions.value.length === 0) {
+      void loadAvailableRegions()
+    }
     if (nextTab === 'sites') {
       void loadSiteSelectionData()
     } else {
@@ -2773,7 +2968,11 @@ onBeforeUnmount(() => {
     :auth-user="authUser"
     :logging-out="loggingOut"
     :profile-workspace="profileWorkspaceSummary"
+    :regions="availableRegions"
+    :active-region-id="activeRegionId"
     @select-tab="selectTab"
+    @select-region="handleSelectRegion"
+    @open-region-compare="regionCompareOpen = true"
     @change-day-type="changeDayType"
     @change-time-period="changeTimePeriod"
     @refresh-service="refreshServiceView"
@@ -2818,6 +3017,9 @@ onBeforeUnmount(() => {
         :bay-overrides-by-station="inboxState.bayOverridesFor3D.value"
         :inbox-selected-station-id="inboxState.currentStation.value?.id || ''"
         :operational-impact="operationalImpact"
+        :active-region-id="activeRegionId"
+        :active-region-meta="activeRegionMeta"
+        @change-hour="changeAnalysisHour"
         @select-grid="selectGrid"
         @select-inbox-station="inboxState.selectStationFromMap"
         @select-3d-bay="inboxState.handle3DBaySelected"
@@ -3047,6 +3249,8 @@ onBeforeUnmount(() => {
           :solver-comparison="siteSolverComparison"
           :exact-result="siteExactResult"
           :rejected-candidates="siteRejectedCandidates"
+          :sensitivity-input="siteSensitivityInput"
+          :selected-candidate="siteSelectedCandidate"
           @select-plan="key => { siteInspectedImpact = null; handleSelectSitePlan(key) }"
           @generate-plan="handleGenerateSitePlan"
           @retry-finance="planFinanceRetry++"
@@ -3087,6 +3291,7 @@ onBeforeUnmount(() => {
           :boundary-geojson="serviceMapContext.boundaryGeojson"
           :dark-theme="isDarkTheme"
           :radius-m="siteSearchRadiusM"
+          :region-id="activeRegionId"
           @close="site3dPreviewOpen = false"
           @select-station-tier="handleSelectStationTier"
           @change-station-config="handleChangeSiteStationConfig"
@@ -3106,6 +3311,8 @@ onBeforeUnmount(() => {
           :open="sitePlansModalOpen"
           :plan-status="sitePlanStatus"
           :current-draft="siteCurrentPlanDraft"
+          :regions="availableRegions"
+          :active-region-id="activeRegionId"
           @close="sitePlansModalOpen = false"
           @apply-plan="handleApplySavedPlan"
         />
@@ -3184,6 +3391,7 @@ onBeforeUnmount(() => {
           :selected-grid="selectedGrid"
           :grid-detail="gridPanelContext.gridDetail || null"
           :has-right-drawer="showDemandRightDrawer"
+          :ev-total-vehicles="activeRegionEvTotal"
           @change-hour="changeAnalysisHour"
           @change-day-type="changeDayType"
         />
@@ -3209,8 +3417,19 @@ onBeforeUnmount(() => {
   <AiAssistantPanel
     :open="aiPanelOpen"
     :dark-theme="isDarkTheme"
+    :active-region-id="activeRegionId"
+    :active-region-meta="activeRegionMeta"
     @close="aiPanelOpen = false"
     @execute-actions="handleExecuteAiActions"
+  />
+
+  <RegionCompareModal
+    :open="regionCompareOpen"
+    :active-region-id="activeRegionId"
+    :scenario-key="siteScenarioKey"
+    :scenario-label="siteScenarioSummary"
+    @close="regionCompareOpen = false"
+    @select-region="id => { handleSelectRegion(id); regionCompareOpen = false }"
   />
 
   <!-- 手机端实时数据到达全局提醒卡（跨工作台与主地图全部模块生效） -->
