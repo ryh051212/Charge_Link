@@ -156,3 +156,63 @@ def test_auth_service_functions_work_without_http_request(monkeypatch):
     revoke_session_by_token(token)
     assert read_session_by_token(token) is None
     assert read_session_by_token("") is None
+
+
+def test_ensure_sessions_table_runs_ddl_once_per_dsn():
+    """验证真实 DSN 仅执行一次建表 DDL，避免每次鉴权在 PostgreSQL 申请表级锁。"""
+    from backend import auth as auth_module
+
+    ddl_count = 0
+
+    class _Cur:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, _sql):
+            nonlocal ddl_count
+            ddl_count += 1
+
+    class _Conn:
+        dsn = "dbname=chargelink_once_test host=127.0.0.1"
+
+        def cursor(self):
+            return _Cur()
+
+    auth_module._sessions_schema_dsns.discard(_Conn.dsn)
+    conn = _Conn()
+    auth_module.ensure_sessions_table(conn)
+    auth_module.ensure_sessions_table(conn)
+    assert ddl_count == 1
+    auth_module._sessions_schema_dsns.discard(_Conn.dsn)
+
+
+def test_shutdown_sse_subscribers_wakes_active_streams():
+    """验证关闭或重载时能立即唤醒挂起的 SSE 队列，不阻塞 uvicorn 退出。"""
+    import asyncio
+    from backend.error_reports_bridge import (
+        clear_sse_state_for_test,
+        is_sse_shutting_down,
+        reset_sse_shutdown,
+        shutdown_sse_subscribers,
+        subscribe_sse,
+        unsubscribe_sse,
+    )
+
+    clear_sse_state_for_test()
+
+    async def _run():
+        loop = asyncio.get_running_loop()
+        q, _ = subscribe_sse(loop)
+        shutdown_sse_subscribers()
+        assert is_sse_shutting_down() is True
+        sentinel = await asyncio.wait_for(q.get(), timeout=1.0)
+        assert sentinel is None
+        unsubscribe_sse(loop, q)
+        reset_sse_shutdown()
+        assert is_sse_shutting_down() is False
+
+    asyncio.run(_run())
+    clear_sse_state_for_test()

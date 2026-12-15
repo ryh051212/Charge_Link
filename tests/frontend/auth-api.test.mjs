@@ -164,4 +164,38 @@ test('checkAuth throws timeout error when backend hangs and preserves external a
       )
     },
   )
+
+  // 3) login 超时保护 -> 抛出中文超时 Error，防止按钮永久卡在「正在校验身份…」
+  await withMockFetch(
+    (_url, options) => new Promise((_resolve, reject) => {
+      options.signal.addEventListener('abort', () => {
+        const abortErr = new Error('The operation was aborted')
+        abortErr.name = 'AbortError'
+        reject(abortErr)
+      }, { once: true })
+    }),
+    async () => {
+      await assert.rejects(
+        () => login({ username: 'admin', password: 'secret', timeoutMs: 25 }),
+        error => error.name !== 'AbortError' && /登录请求超时/.test(error.message),
+      )
+    },
+  )
+
+  // 4) checkAuth 返回 502 时应在 Error 上保留 status=502，供启动重试识别重载瞬断
+  await withMockFetch(
+    async () => ({
+      ok: false,
+      status: 502,
+      async json() {
+        return {}
+      },
+    }),
+    async () => {
+      await assert.rejects(
+        () => checkAuth(),
+        error => error.status === 502 && /HTTP 502/.test(error.message),
+      )
+    },
+  )
 })

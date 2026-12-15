@@ -14,7 +14,7 @@ import hmac
 import os
 from pathlib import Path
 import secrets
-from threading import Lock
+import threading
 import time
 
 from dotenv import load_dotenv
@@ -44,7 +44,9 @@ CREATE INDEX IF NOT EXISTS idx_user_sessions_expires
 
 # 服务端内存会话账本：token_hash -> {"username": str, "expires": float}
 _sessions: dict[str, dict] = {}
-_lock = Lock()
+_lock = threading.Lock()
+_sessions_schema_lock = threading.Lock()
+_sessions_schema_dsns: set[str] = set()
 # 按 (username, raw_password) 缓存派生盐值与摘要，既免去每次请求重算哈希，也方便单测修改环境变量后自动刷新
 _cached_credential_key: tuple[str, str] | None = None
 _cached_credential_secret: tuple[str, bytes, bytes] | None = None
@@ -103,14 +105,30 @@ def _should_use_db_sessions() -> bool:
     return True
 
 
+def ensure_sessions_table(conn) -> None:
+    """确保 user_sessions 表与索引存在；同一真实库按进程单次初始化，避免每次鉴权申请表级锁。"""
+    dsn = getattr(conn, "dsn", None)
+    if isinstance(dsn, str) and dsn:
+        with _sessions_schema_lock:
+            if dsn in _sessions_schema_dsns:
+                return
+            with conn.cursor() as cur:
+                cur.execute(CREATE_SESSIONS_TABLE_SQL)
+            _sessions_schema_dsns.add(dsn)
+        return
+
+    with conn.cursor() as cur:
+        cur.execute(CREATE_SESSIONS_TABLE_SQL)
+
+
 def _persist_session_db(token_hash: str, session_data: dict, now: float) -> bool:
     """尝试写入 PostgreSQL user_sessions 表；数据库不可用时返回 False 降级内存。"""
     if not _should_use_db_sessions():
         return False
     try:
         with get_db_connection() as conn:
+            ensure_sessions_table(conn)
             with conn.cursor() as cur:
-                cur.execute(CREATE_SESSIONS_TABLE_SQL)
                 cur.execute("DELETE FROM user_sessions WHERE expires_epoch <= %s;", (now,))
                 cur.execute(
                     """
@@ -139,8 +157,8 @@ def _read_session_db(token_hash: str, now: float) -> tuple[bool, dict | None]:
         return False, None
     try:
         with get_db_connection() as conn:
+            ensure_sessions_table(conn)
             with conn.cursor() as cur:
-                cur.execute(CREATE_SESSIONS_TABLE_SQL)
                 cur.execute(
                     """
                     SELECT username, expires_epoch, expires_at
@@ -171,8 +189,8 @@ def _revoke_session_db(token_hash: str) -> bool:
         return False
     try:
         with get_db_connection() as conn:
+            ensure_sessions_table(conn)
             with conn.cursor() as cur:
-                cur.execute(CREATE_SESSIONS_TABLE_SQL)
                 cur.execute("DELETE FROM user_sessions WHERE token_hash = %s;", (token_hash,))
         return True
     except (DatabaseUnavailableError, psycopg2.Error):

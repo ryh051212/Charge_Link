@@ -7,6 +7,7 @@
 
 启动方式（仓库根目录）：npm run dev:backend 或 npm run start:prod
 """
+from contextlib import asynccontextmanager
 import math
 
 from fastapi import FastAPI, Request
@@ -20,7 +21,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from backend.ai import AiConfigError, AiUpstreamError
 from backend.auth import AuthConfigError, AuthUnauthorizedError
-from backend.db import DatabaseUnavailableError
+from backend.db import DatabaseUnavailableError, close_db_pool
+from backend.error_reports_bridge import reset_sse_shutdown, shutdown_sse_subscribers
 from backend.paths import PROJECT_ROOT
 from backend.routers import ai as ai_router
 from backend.routers import auth as auth_router
@@ -29,8 +31,22 @@ from backend.routers import error_reports as error_reports_router
 from backend.routers import plans as plans_router
 from backend.routers import siting as siting_router
 from backend.routers import spatial as spatial_router
+from backend.site_eval import _stop_worker as stop_site_eval_worker
 
-app = FastAPI(title="ChargeLink Backend", version="0.1.0")
+
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
+    """应用启停生命周期：启动恢复 SSE 标志，退出/热重载时主动唤醒 SSE 并释放子进程与连接池。"""
+    reset_sse_shutdown()
+    try:
+        yield
+    finally:
+        shutdown_sse_subscribers()
+        stop_site_eval_worker()
+        close_db_pool()
+
+
+app = FastAPI(title="ChargeLink Backend", version="0.1.0", lifespan=_app_lifespan)
 # 大城市 GeoJSON / 选址 JSON 往往数 MB 至数十 MB，启用 GZip 可压缩 80%~90% 传输体积
 app.add_middleware(GZipMiddleware, minimum_size=1024)
 

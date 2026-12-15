@@ -51,6 +51,7 @@ from backend.error_reports_bridge import (
     detect_lan_ip,
     find_fault_photo,
     find_survey_photo,
+    is_sse_shutting_down,
     load_or_create_pair_token,
     now_iso,
     publish_sse_event,
@@ -1146,15 +1147,19 @@ async def _build_sse_response(request: Request, last_event_id_param: str) -> Str
             for ev in missed:
                 payload = json.dumps(ev, ensure_ascii=False)
                 yield f"id: {ev['event_id']}\nevent: {ev['event']}\ndata: {payload}\n\n"
-            while True:
+            while not is_sse_shutting_down():
                 if await request.is_disconnected():
                     break
                 try:
                     ev = await asyncio.wait_for(sub_q.get(), timeout=25.0)
+                    if ev is None:
+                        break
                     payload = json.dumps(ev, ensure_ascii=False)
                     yield f"id: {ev['event_id']}\nevent: {ev['event']}\ndata: {payload}\n\n"
                 except asyncio.TimeoutError:
                     yield f": heartbeat {now_iso()}\n\n"
+        except asyncio.CancelledError:
+            pass
         finally:
             unsubscribe_sse(loop, sub_q)
 

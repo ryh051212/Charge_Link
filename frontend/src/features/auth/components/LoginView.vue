@@ -1,5 +1,5 @@
 <script setup>
-import { ref } from 'vue'
+import { onBeforeUnmount, ref } from 'vue'
 import { login } from '../api/authApi.js'
 import LoginChargingLineArt from './LoginChargingLineArt.vue'
 
@@ -25,6 +25,12 @@ const showPassword = ref(false)
 const submitting = ref(false)
 const loginSucceeded = ref(false)
 const errorMessage = ref('')
+let loginController = null
+
+onBeforeUnmount(() => {
+  loginController?.abort()
+  loginController = null
+})
 
 async function handleSubmit() {
   const trimmedUser = username.value.trim()
@@ -33,6 +39,9 @@ async function handleSubmit() {
     return
   }
 
+  loginController?.abort()
+  const controller = new AbortController()
+  loginController = controller
   submitting.value = true
   errorMessage.value = ''
 
@@ -40,14 +49,20 @@ async function handleSubmit() {
     const data = await login({
       username: trimmedUser,
       password: password.value,
+      signal: controller.signal,
     })
+    if (controller.signal.aborted) return
     password.value = ''
     loginSucceeded.value = true
     emit('login-success', data?.user || { username: trimmedUser })
   } catch (error) {
+    if (error?.name === 'AbortError') return
     loginSucceeded.value = false
     errorMessage.value = error?.message || '登录失败，请检查账号配置或后端服务后重试'
   } finally {
+    if (loginController === controller) {
+      loginController = null
+    }
     submitting.value = false
   }
 }

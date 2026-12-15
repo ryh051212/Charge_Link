@@ -2563,6 +2563,29 @@ function syncHashFromUrl() {
   if (matched) activeTab.value = matched.key
 }
 
+// 等待一小段时间并支持外部取消，用于桥接后端热重载瞬断
+function waitAbortable(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const err = new Error('The operation was aborted')
+      err.name = 'AbortError'
+      reject(err)
+      return
+    }
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    function onAbort() {
+      window.clearTimeout(timer)
+      const err = new Error('The operation was aborted')
+      err.name = 'AbortError'
+      reject(err)
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 // 首次挂载校验会话：命中 Cookie 放行并进入目标页，否则拦截跳至 #/login
 async function verifySessionOnBoot() {
   authCheckController?.abort()
@@ -2570,7 +2593,17 @@ async function verifySessionOnBoot() {
   authCheckController = controller
 
   try {
-    const status = await checkAuth({ signal: controller.signal })
+    let status
+    try {
+      status = await checkAuth({ signal: controller.signal })
+    } catch (firstError) {
+      // uvicorn --reload 切换工作进程期间代理会短暂返回 502，延迟 600ms 重试一次避免误踢回登录页
+      if (firstError?.status !== 502 || controller.signal.aborted) {
+        throw firstError
+      }
+      await waitAbortable(600, controller.signal)
+      status = await checkAuth({ signal: controller.signal })
+    }
     if (controller.signal.aborted) return
 
     if (status.authenticated) {

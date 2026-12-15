@@ -48,7 +48,8 @@ _DATA_URL_RE = re.compile(r"^data:image/(png|jpeg|jpg|webp);base64,(.+)$", flags
 _state_lock = threading.RLock()
 _event_history: deque[dict[str, Any]] = deque(maxlen=500)
 _next_event_id = 1
-_sse_subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = []
+_sse_subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any] | None]]] = []
+_sse_shutting_down = False
 
 
 def now_iso() -> str:
@@ -444,9 +445,9 @@ def publish_sse_event(event_name: str, data: dict[str, Any]) -> dict[str, Any]:
 
 def subscribe_sse(
     loop: asyncio.AbstractEventLoop, last_event_id: int | None = None
-) -> tuple[asyncio.Queue[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[asyncio.Queue[dict[str, Any] | None], list[dict[str, Any]]]:
     """注册 SSE 异步队列并返回断线期间错过的事件切片。"""
-    q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=200)
+    q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=200)
     with _state_lock:
         _sse_subscribers.append((loop, q))
         missed = [
@@ -457,11 +458,48 @@ def subscribe_sse(
     return q, missed
 
 
-def unsubscribe_sse(loop: asyncio.AbstractEventLoop, q: asyncio.Queue[dict[str, Any]]) -> None:
+def unsubscribe_sse(loop: asyncio.AbstractEventLoop, q: asyncio.Queue[dict[str, Any] | None]) -> None:
     with _state_lock:
         pair = (loop, q)
         if pair in _sse_subscribers:
             _sse_subscribers.remove(pair)
+
+
+def _enqueue_sse_sentinel(q: asyncio.Queue[dict[str, Any] | None]) -> None:
+    """在对应事件循环中向满/空队列投递 None 哨兵，唤醒 SSE 生成器立即退出。"""
+    if q.full():
+        try:
+            q.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+    try:
+        q.put_nowait(None)
+    except asyncio.QueueFull:
+        pass
+
+
+def is_sse_shutting_down() -> bool:
+    with _state_lock:
+        return _sse_shutting_down
+
+
+def reset_sse_shutdown() -> None:
+    global _sse_shutting_down
+    with _state_lock:
+        _sse_shutting_down = False
+
+
+def shutdown_sse_subscribers() -> None:
+    """服务退出或热重载前唤醒全部 SSE 长连接，防止 uvicorn 等待连接关闭而僵死。"""
+    global _sse_shutting_down
+    with _state_lock:
+        _sse_shutting_down = True
+        subs = list(_sse_subscribers)
+    for loop, q in subs:
+        try:
+            loop.call_soon_threadsafe(_enqueue_sse_sentinel, q)
+        except Exception:
+            pass
 
 
 def active_sse_client_count() -> int:
@@ -470,8 +508,9 @@ def active_sse_client_count() -> int:
 
 
 def clear_sse_state_for_test() -> None:
-    global _next_event_id
+    global _next_event_id, _sse_shutting_down
     with _state_lock:
         _event_history.clear()
         _sse_subscribers.clear()
         _next_event_id = 1
+        _sse_shutting_down = False
