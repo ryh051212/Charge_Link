@@ -310,29 +310,40 @@ function snapMetricPoint(px, py, maxDistM, segGrid, edges) {
   }
 }
 
-// 反向有向 Dijkstra（仅纯道路耗时 ≤ 600s，不计排队时间；整数节点数组存储，大幅提速）
+// 反向有向 Dijkstra（仅纯道路耗时 ≤ 600s，不计排队时间；按入射边保留首段禁转合法性）
 function runReverseNodeCosts(targetSnap, edges, reverseAdj, nodeIdsStr, nodeCount, restrictions, scenarioKey) {
   if (!targetSnap) return null
+  const keyStride = Math.max(65536, edges.length + 2)
   const costs = new Map()
   const heap = new MinHeap()
   const reachedNodeCosts = new Float32Array(nodeCount)
   reachedNodeCosts.fill(Infinity)
+  const reachedIncomingEdgeCosts = new Float32Array(edges.length)
+  reachedIncomingEdgeCosts.fill(Infinity)
 
   for (const branch of targetSnap.branches) {
     const edge = edges[branch.edgeIdx]
     const edgeTime = edge.secondsByScenario[scenarioKey]
     const nextIdx = branch.fraction > 1e-6 ? branch.edgeIdx : -1
-    const key = edge.aIdx * 65536 + (nextIdx + 1)
+    const key = edge.aIdx * keyStride + (nextIdx + 1)
     const cost = branch.fraction * edgeTime + targetSnap.connectorSeconds
     if (cost <= TRAVEL_LIMIT_SEC && cost < (costs.get(key) ?? Infinity)) {
       costs.set(key, cost)
       heap.push({ cost, nodeIdx: edge.aIdx, nextIdx })
     }
+    if (branch.fraction >= 1 - 1e-6) {
+      const endKey = edge.bIdx * keyStride
+      const endCost = targetSnap.connectorSeconds
+      if (endCost <= TRAVEL_LIMIT_SEC && endCost < (costs.get(endKey) ?? Infinity)) {
+        costs.set(endKey, endCost)
+        heap.push({ cost: endCost, nodeIdx: edge.bIdx, nextIdx: -1 })
+      }
+    }
   }
 
   while (heap.size > 0) {
     const current = heap.pop()
-    const curKey = current.nodeIdx * 65536 + (current.nextIdx + 1)
+    const curKey = current.nodeIdx * keyStride + (current.nextIdx + 1)
     if (current.cost !== costs.get(curKey)) continue
 
     if (current.cost < reachedNodeCosts[current.nodeIdx]) {
@@ -346,9 +357,12 @@ function runReverseNodeCosts(targetSnap, edges, reverseAdj, nodeIdsStr, nodeCoun
       const inIdx = incomingIndices[i]
       const inEdge = edges[inIdx]
       if (!allowedTurn(restrictions, nodeIdStr, inEdge, current.nextIdx, edges)) continue
+      if (current.cost < reachedIncomingEdgeCosts[inIdx]) {
+        reachedIncomingEdgeCosts[inIdx] = current.cost
+      }
       const total = current.cost + inEdge.secondsByScenario[scenarioKey]
       if (total > TRAVEL_LIMIT_SEC) continue
-      const nextKey = inEdge.aIdx * 65536 + (inIdx + 1)
+      const nextKey = inEdge.aIdx * keyStride + (inIdx + 1)
       if (total < (costs.get(nextKey) ?? Infinity)) {
         costs.set(nextKey, total)
         heap.push({ cost: total, nodeIdx: inEdge.aIdx, nextIdx: inIdx })
@@ -356,6 +370,7 @@ function runReverseNodeCosts(targetSnap, edges, reverseAdj, nodeIdsStr, nodeCoun
     }
   }
 
+  reachedNodeCosts.byIncomingEdge = reachedIncomingEdgeCosts
   return reachedNodeCosts
 }
 
@@ -544,7 +559,9 @@ function main() {
         const branches = cell.snap.branches
         for (let b = 0; b < branches.length; b += 1) {
           const br = branches[b]
-          const nodeCost = reachedNodes[br.bIdx]
+          const nodeCost = reachedNodes.byIncomingEdge
+            ? reachedNodes.byIncomingEdge[br.edgeIdx]
+            : reachedNodes[br.bIdx]
           if (nodeCost === Infinity) continue
           const edge = routableEdges[br.edgeIdx]
           const totalSec = nodeCost + (1 - br.fraction) * edge.secondsByScenario[sc.key] + cell.snap.connectorSeconds

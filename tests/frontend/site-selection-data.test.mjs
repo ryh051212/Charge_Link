@@ -4,7 +4,19 @@ import test from 'node:test'
 import { ref } from 'vue'
 import { SCENARIO_DEFINITIONS } from '../../scripts/lib/road-speed-model.mjs'
 import { ASSET_FILES, resolveAssetFile } from '../../scripts/lib/source-paths.mjs'
-import { evaluateCustomSitePoint, isStationAvailableAtScenario, L01_SITE_SELECTION_VERSION } from '../../scripts/lib/site-selection-router.mjs'
+import {
+  allowedTurn,
+  buildSegmentIndex,
+  buildTurnRestrictions,
+  computeTravelSecondsFromSnap,
+  evaluateCustomSitePoint,
+  isStationAvailableAtScenario,
+  L01_SITE_SELECTION_VERSION,
+  runMultiSourceReverseNodeCosts,
+  runReverseNodeCosts,
+  signedDistanceToMetricPolygon,
+  snapMetricPoint,
+} from '../../scripts/lib/site-selection-router.mjs'
 import {
   evaluateSiteSelectionPoint,
   fetchSiteSelectionScenario,
@@ -463,4 +475,132 @@ test('evaluateCustomSitePoint excludes S05 remote-sensing buildings/water and re
   assert.equal(pinned.feasible, true)
   assert.ok(Object.keys(pinned.travelMinutes).length > 5)
   assert.ok(pinned.nearbyCarriers && typeof pinned.nearbyCarriers.surfaceCount === 'number')
+})
+
+test('OSM 禁转规则正确处理单线/双幅 no_u_turn 与 only_u_turn，且反向 Dijkstra 严格约束起点首段边与 fraction=1 终点', () => {
+  // 1. 验证单线与双幅道路的 no_u_turn / only_u_turn 语义
+  const turnEdges = [
+    { aIdx: 0, bIdx: 1, osmWayId: 'W1' }, // 0: N0 -> N1 (W1 正向)
+    { aIdx: 1, bIdx: 0, osmWayId: 'W1' }, // 1: N1 -> N0 (W1 原地掉头)
+    { aIdx: 1, bIdx: 2, osmWayId: 'W1' }, // 2: N1 -> N2 (W1 直行)
+    { aIdx: 1, bIdx: 3, osmWayId: 'W2' }, // 3: N1 -> N3 (双幅对向 W2)
+    { aIdx: 1, bIdx: 4, osmWayId: 'W3' }, // 4: N1 -> N4 (其他岔路 W3)
+  ]
+
+  // 单线 only_u_turn (W1 -> W1 @ N1)：仅允许原地掉头(边1)，直行(边2)与其他岔路(边4)均须禁止
+  const onlyUturnSingle = buildTurnRestrictions([{
+    members: [
+      { role: 'from', ref: 'W1' },
+      { role: 'via', type: 'node', ref: 'N1' },
+      { role: 'to', ref: 'W1' },
+    ],
+    tags: { restriction: 'only_u_turn' },
+  }])
+  assert.equal(allowedTurn(onlyUturnSingle, 'N1', turnEdges[0], 1, turnEdges), true)
+  assert.equal(allowedTurn(onlyUturnSingle, 'N1', turnEdges[0], 2, turnEdges), false)
+  assert.equal(allowedTurn(onlyUturnSingle, 'N1', turnEdges[0], 4, turnEdges), false)
+
+  // 双幅主干道 no_u_turn (W1 -> W2 @ N1)：即使 aIdx !== bIdx 也必须禁止从 W1 掉头进 W2，但允许直行 W1 和进 W3
+  const noUturnDual = buildTurnRestrictions([{
+    members: [
+      { role: 'from', ref: 'W1' },
+      { role: 'via', type: 'node', ref: 'N1' },
+      { role: 'to', ref: 'W2' },
+    ],
+    tags: { restriction: 'no_u_turn' },
+  }])
+  assert.equal(allowedTurn(noUturnDual, 'N1', turnEdges[0], 3, turnEdges), false)
+  assert.equal(allowedTurn(noUturnDual, 'N1', turnEdges[0], 2, turnEdges), true)
+  assert.equal(allowedTurn(noUturnDual, 'N1', turnEdges[0], 4, turnEdges), true)
+
+  // 2. 反向 Dijkstra 首段边禁转不坍缩 + 单行道终点 fraction=1 起播
+  // 拓扑：N0 -> N1 (e0: W_in, 10s)，N2 -> N1 (e1: W_cross, 20s)
+  //       N1 -> N3 (e2: W_short, 10s 到达目标)，N1 -> N4 (e3: W_detour, 80s) -> N3 (e4: W_detour2, 10s)
+  // 禁转：N1 处禁止 W_in -> W_short（仅允许 W_cross -> W_short）
+  const scKey = 'weekday_morning'
+  const mkEdge = (aIdx, bIdx, osmWayId, sec) => ({
+    aIdx,
+    bIdx,
+    osmWayId,
+    secondsByScenario: { [scKey]: sec },
+  })
+  const routableEdges = [
+    mkEdge(0, 1, 'W_in', 10),
+    mkEdge(2, 1, 'W_cross', 20),
+    mkEdge(1, 3, 'W_short', 10),
+    mkEdge(1, 4, 'W_detour', 80),
+    mkEdge(4, 3, 'W_detour2', 10),
+  ]
+  const reverseAdj = [[], [0, 1], [], [2, 4], [3]]
+  const nodeIdsStr = ['N0', 'N1', 'N2', 'N3', 'N4']
+  const restrictions = buildTurnRestrictions([{
+    members: [
+      { role: 'from', ref: 'W_in' },
+      { role: 'via', type: 'node', ref: 'N1' },
+      { role: 'to', ref: 'W_short' },
+    ],
+    tags: { restriction: 'no_left_turn' },
+  }])
+  const miniRouter = { routableEdges, reverseAdj, nodeIdsStr, nodeCount: 5, restrictions }
+
+  const targetAtN3 = {
+    connectorSeconds: 0,
+    branches: [{ edgeIdx: 2, fraction: 1, bIdx: 3 }],
+  }
+  const reached = runReverseNodeCosts(targetAtN3, miniRouter, scKey, 600)
+  const originOnWin = {
+    connectorSeconds: 0,
+    branches: [{ edgeIdx: 0, fraction: 0.5, bIdx: 1 }],
+  }
+  const originOnCross = {
+    connectorSeconds: 0,
+    branches: [{ edgeIdx: 1, fraction: 0.5, bIdx: 1 }],
+  }
+  // 从 W_in 出发必须绕行 W_detour(80s)+W_detour2(10s)，加本段剩余 5s = 95s（不可偷走被禁的 10s W_short）
+  assert.equal(computeTravelSecondsFromSnap(originOnWin, targetAtN3, reached, routableEdges, scKey), 95)
+  // 从 W_cross 出发不受限，可直走 W_short(10s)，加本段剩余 10s = 20s
+  assert.equal(computeTravelSecondsFromSnap(originOnCross, targetAtN3, reached, routableEdges, scKey), 20)
+
+  // 多源反向 Dijkstra 同样按入射边保留禁转语义
+  const multi = runMultiSourceReverseNodeCosts([targetAtN3], miniRouter, scKey, 600)
+  assert.equal(multi.edgeCosts[0], 90)
+  assert.equal(multi.edgeCosts[1], 10)
+
+  // 目标正好落在单行道 e0 终点 N1（fraction=1, connector=5s）：从交叉支路 W_cross(e1, 剩余10s) 应直达 N1 耗时 15s
+  const targetAtOneWayEnd = {
+    connectorSeconds: 5,
+    branches: [{ edgeIdx: 0, fraction: 1, bIdx: 1 }],
+  }
+  const reachedEnd = runReverseNodeCosts(targetAtOneWayEnd, miniRouter, scKey, 600)
+  assert.equal(computeTravelSecondsFromSnap(originOnCross, targetAtOneWayEnd, reachedEnd, routableEdges, scKey), 15)
+})
+
+test('SDF 有符号距离准确计入多边形内洞，且 AABB 空间索引不会漏吸超长直线路段', () => {
+  // 1. 回字形建筑（外环 100x100m，内庭院洞 20x20m）
+  const courtyardBuilding = {
+    rings: [
+      [[-50, -50], [50, -50], [50, 50], [-50, 50]],
+      [[-10, -10], [10, -10], [10, 10], [-10, 10]],
+    ],
+    minX: -50,
+    maxX: 50,
+    minY: -50,
+    maxY: 50,
+  }
+  // 庭院内部距内墙 1m（距外墙 41m）→ 建筑外部，距离应为 +1m 而非 +41m
+  assert.equal(signedDistanceToMetricPolygon(9, 0, courtyardBuilding, 30), 1)
+  // 建筑墙体内距内墙 2m（距外墙 38m）→ 建筑内部，有符号距离应为 -2m 而非 -38m
+  assert.equal(signedDistanceToMetricPolygon(12, 0, courtyardBuilding, 30), -2)
+  // 建筑外环外侧 5m → 应为 +5m
+  assert.equal(signedDistanceToMetricPolygon(55, 0, courtyardBuilding, 30), 5)
+
+  // 2. 3000m 超长直线干道（中点在 x=1500），点位 (100, 15) 距中点 1400m 但距道路仅 15m，AABB 索引必须精准吸附
+  const longEdges = [
+    { aIdx: 0, bIdx: 1, osmWayId: 'W_long', highway: 'primary', roadName: '超长干道' },
+  ]
+  const nodeCoordsMetric = [[0, 0], [3000, 0]]
+  const segGrid = buildSegmentIndex(longEdges, nodeCoordsMetric)
+  const snap = snapMetricPoint(100, 15, 100, segGrid, longEdges)
+  assert.ok(snap, '超长直线路段不得因中点超出查询半径而被漏吸')
+  assert.ok(Math.abs(snap.distM - 15) < 1e-6)
 })

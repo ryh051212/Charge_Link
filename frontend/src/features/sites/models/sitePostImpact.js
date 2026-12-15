@@ -42,6 +42,7 @@ export const PLAN_FINANCE_SCENARIOS = Object.keys(DAYS_PER_WEEK_BY_TYPE).flatMap
 const NET_CO2_KG_PER_KWH = 0.551
 const DETOUR_CO2_KG_PER_KM = 0.145
 const LAND_COOP_AMORTIZATION_FACTOR = 0.35
+const UNREACHABLE_PENALTY_MINUTES = 30
 const METERS_PER_DEG_LAT = (Math.PI * 6371008.8) / 180
 
 function roundTo(value, digits = 1) {
@@ -62,20 +63,37 @@ function approxMetersBetween(a, b) {
   return Math.hypot(dx, dy)
 }
 
-// 离散基尼系数 G = sum_i sum_j |x_i - x_j| / (2 * n * sum x)
-export function computeGiniCoefficient(values = []) {
-  const clean = values.filter(v => typeof v === 'number' && Number.isFinite(v) && v >= 0)
-  const n = clean.length
-  if (n <= 1) return 0
-  const total = clean.reduce((sum, v) => sum + v, 0)
-  if (total <= 1e-9) return 0
+// 离散基尼系数（支持可选权重数组 weights，实现按需求加权的空间公平性测算）：
+// G_w = sum_i sum_j w_i w_j |x_i - x_j| / (2 * W * sum_i w_i x_i)
+export function computeGiniCoefficient(values = [], weights = null) {
+  const hasWeights = Array.isArray(weights) && weights.length === values.length
+  const pairs = []
+  let totalWeight = 0
+  let weightedValueSum = 0
 
-  const sorted = [...clean].sort((a, b) => a - b)
-  let weightedSum = 0
-  for (let i = 0; i < n; i += 1) {
-    weightedSum += (2 * (i + 1) - n - 1) * sorted[i]
+  for (let i = 0; i < values.length; i += 1) {
+    const v = values[i]
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) continue
+    const w = hasWeights
+      ? (typeof weights[i] === 'number' && Number.isFinite(weights[i]) && weights[i] > 0 ? weights[i] : 0)
+      : 1
+    if (w <= 0) continue
+    pairs.push({ v, w })
+    totalWeight += w
+    weightedValueSum += w * v
   }
-  return roundTo(clamp(weightedSum / (n * total), 0, 1), 3)
+
+  if (pairs.length <= 1 || totalWeight <= 1e-9 || weightedValueSum <= 1e-9) return 0
+
+  pairs.sort((a, b) => a.v - b.v)
+  let cumWeight = 0
+  let numerator = 0
+  for (let i = 0; i < pairs.length; i += 1) {
+    const { v, w } = pairs[i]
+    cumWeight += w
+    numerator += w * v * (2 * cumWeight - w - totalWeight)
+  }
+  return roundTo(clamp(numerator / (totalWeight * weightedValueSum), 0, 1), 3)
 }
 
 // 生成洛伦兹曲线采样点（x: 累计网格占比 0..1, y: 累计可达性得分占比 0..1）
@@ -233,10 +251,13 @@ export function computeSpatialCoverageAndEquity({
   let afterTimeWeightedSum = 0
   let timeWeightTotal = 0
   let improvedGridCount = 0
+  let unlockedUnreachableCount = 0
   let totalSavedMinutes = 0
 
   const beforeAccessScores = []
   const afterAccessScores = []
+  const accessWeights = []
+  let hasPositiveAccessWeight = false
 
   const positiveDemands = zoneGridIds
     .map(gid => demandByGridId[gid])
@@ -263,25 +284,36 @@ export function computeSpatialCoverageAndEquity({
     const bMin = state.baselineMinutes
     const aMin = state.effectiveMinutes
 
-    // 可达性得分：车程越短越高；超出 10 分钟或不可达取衰减低分
+    // 可达性得分：车程越短越高；不可达格按 30 分钟探索上限给低分（对齐 MAX_EXPLORE_SEC = 1800s）
     const bScore = typeof bMin === 'number' && Number.isFinite(bMin)
       ? 1 / Math.max(1.5, bMin)
-      : 1 / 18
+      : 1 / UNREACHABLE_PENALTY_MINUTES
     const aScore = typeof aMin === 'number' && Number.isFinite(aMin)
       ? 1 / Math.max(1.5, aMin)
-      : 1 / 18
+      : 1 / UNREACHABLE_PENALTY_MINUTES
     beforeAccessScores.push(bScore)
     afterAccessScores.push(aScore)
+    accessWeights.push(demand)
+    if (demand > 0) hasPositiveAccessWeight = true
 
-    if (typeof bMin === 'number' && Number.isFinite(bMin)) {
+    const beforeReachable = typeof bMin === 'number' && Number.isFinite(bMin)
+    const afterReachable = typeof aMin === 'number' && Number.isFinite(aMin)
+    let dropMin = 0
+    if (beforeReachable) {
+      const effectiveAfter = afterReachable ? aMin : bMin
       beforeTimeWeightedSum += bMin * weight
-      afterTimeWeightedSum += (typeof aMin === 'number' && Number.isFinite(aMin) ? aMin : bMin) * weight
+      afterTimeWeightedSum += effectiveAfter * weight
       timeWeightTotal += weight
+      if (effectiveAfter < bMin) dropMin = bMin - effectiveAfter
+    } else if (afterReachable) {
+      // 建前路网不可达、建后被新站解锁可达的盲区格按 30 分钟基线惩罚计入平均车程改善
+      const effectiveBefore = Math.max(UNREACHABLE_PENALTY_MINUTES, aMin)
+      beforeTimeWeightedSum += effectiveBefore * weight
+      afterTimeWeightedSum += aMin * weight
+      timeWeightTotal += weight
+      dropMin = Math.max(0, effectiveBefore - aMin)
+      unlockedUnreachableCount += 1
     }
-
-    const dropMin = (typeof bMin === 'number' && typeof aMin === 'number' && aMin < bMin)
-      ? bMin - aMin
-      : 0
     if (dropMin > 0.05) {
       improvedGridCount += 1
       totalSavedMinutes += dropMin
@@ -328,8 +360,9 @@ export function computeSpatialCoverageAndEquity({
     ? roundTo(Math.max(0, beforeAvgMinutes - afterAvgMinutes), 2)
     : 0
 
-  const beforeGini = computeGiniCoefficient(beforeAccessScores)
-  const afterGini = computeGiniCoefficient(afterAccessScores)
+  const giniWeights = hasPositiveAccessWeight ? accessWeights : null
+  const beforeGini = computeGiniCoefficient(beforeAccessScores, giniWeights)
+  const afterGini = computeGiniCoefficient(afterAccessScores, giniWeights)
   const giniDelta = roundTo(afterGini - beforeGini, 3)
 
   const lorenzCurve = {
@@ -360,6 +393,7 @@ export function computeSpatialCoverageAndEquity({
     afterAvgMinutes,
     avgMinutesDrop,
     improvedGridCount,
+    unlockedUnreachableCount,
     totalSavedMinutes: roundTo(totalSavedMinutes, 1),
     beforeGini,
     afterGini,
@@ -441,6 +475,7 @@ export function computePlanStationRelief({
     evalClock,
     relievedStations: [],
     shiftedOwners: 0,
+    infillOwners: 0,
     avgLoadDropPct: 0,
     maxQueueDropMin: 0,
     overloadedRelievedCount: 0,
@@ -477,14 +512,29 @@ export function computePlanStationRelief({
 
   const transfers = []
   let comparableGrids = 0
+  let totalInfillOwners = 0
   for (const gridId of new Set(zoneGridIds)) {
     const baseline = gridBaselines[gridId]
     const ownerScale = details.get(gridId)?.estimatedOwnerScale
     const existing = existingStations.get(String(baseline?.baselineStationId))
     const beforeMinutes = baseline?.baselineMinutes
-    // 原有盲区的新增服务单独计入覆盖收益，无既有站可供分流。
-    if (!existing || baseline.baselineCovered === false || !Number.isFinite(beforeMinutes)
-      || beforeMinutes < 0 || beforeMinutes > travelLimitMinutes || !Number.isFinite(ownerScale) || ownerScale < 0) continue
+    const isBaselineCovered = Boolean(
+      existing
+      && baseline?.baselineCovered !== false
+      && Number.isFinite(beforeMinutes)
+      && beforeMinutes >= 0
+      && beforeMinutes <= travelLimitMinutes,
+    )
+    if (!Number.isFinite(ownerScale) || ownerScale < 0) continue
+
+    // 原有盲区的新增服务单独统计为补盲潜在车主（与分流车主保持同一单时段量纲），无既有站可供分流。
+    if (!isBaselineCovered) {
+      if (ownerScale > 0) {
+        const fastestBlind = findFastestPlanStation(newStations, gridId, travelLimitMinutes)
+        if (fastestBlind) totalInfillOwners += ownerScale
+      }
+      continue
+    }
 
     comparableGrids += 1
     existing.baselineOwners += ownerScale
@@ -500,7 +550,7 @@ export function computePlanStationRelief({
     transfers.push({ existing, destination, requestedOwners })
     destination.requestedOwners += requestedOwners
   }
-  if (comparableGrids === 0) return report
+  if (comparableGrids === 0) return { ...report, infillOwners: roundTo(totalInfillOwners, 1) }
 
   for (const { existing, destination, requestedOwners } of transfers) {
     const { candidate, ownerCapacity } = destination
@@ -564,6 +614,7 @@ export function computePlanStationRelief({
     status: 'ready',
     relievedStations,
     shiftedOwners: relievedStations.reduce((sum, row) => sum + row.shiftedOwners, 0),
+    infillOwners: roundTo(totalInfillOwners, 1),
     avgLoadDropPct: relievedStations.length > 0
       ? roundTo(relievedStations.reduce((sum, row) => sum + row.loadDropPct, 0) / relievedStations.length, 1)
       : 0,
@@ -670,6 +721,8 @@ export function computePlanInvestment({
   zoneGridIds = [],
   financeScenarios = null,
   financeStatus = 'unavailable',
+  evTotalVehicles = null,
+  vehicleScaleFactor = null,
 } = {}) {
   if (candidates.length === 0 || candidates.some(candidate => candidate.feasible === false)) return null
 
@@ -704,7 +757,11 @@ export function computePlanInvestment({
   }
   if (!financeScenarios) return costs
 
-  const planDemand = allocatePlanChargingStarts(configById, new Set(zoneGridIds), gridDetails, financeScenarios)
+  const scaleOpts = {
+    evTotalVehicles,
+    vehicleScaleFactor: vehicleScaleFactor ?? demandSnapshot?.vehicleScaleFactor ?? null,
+  }
+  const planDemand = allocatePlanChargingStarts(configById, new Set(zoneGridIds), gridDetails, financeScenarios, scaleOpts)
   if (!planDemand) return { ...costs, financeStatus: 'unavailable' }
 
   const dayTotals = { weekday: { infillStarts: 0, divertedStarts: 0 }, weekend: { infillStarts: 0, divertedStarts: 0 } }
@@ -725,7 +782,7 @@ export function computePlanInvestment({
   }
 }
 
-function allocatePlanChargingStarts(configById, gridIds, gridDetails, scenarios) {
+function allocatePlanChargingStarts(configById, gridIds, gridDetails, scenarios, scaleOpts = {}) {
   if (!(gridDetails instanceof Map) || gridIds.size === 0) return null
   const stationIds = [...configById.keys()].sort((a, b) => a.localeCompare(b))
   const totalsByStation = new Map(stationIds.map(id => [
@@ -735,7 +792,7 @@ function allocatePlanChargingStarts(configById, gridIds, gridDetails, scenarios)
   for (const day of Object.keys(DAYS_PER_WEEK_BY_TYPE)) {
     const demand = new Map()
     for (const gridId of gridIds) {
-      const starts = getGridChargingStartsByPeriod(gridDetails.get(gridId), day)
+      const starts = getGridChargingStartsByPeriod(gridDetails.get(gridId), day, scaleOpts)
       if (!starts) return null
       demand.set(gridId, starts)
     }
@@ -1502,15 +1559,16 @@ export function buildSiteDecisionImpact({
     weightedAfterQueue += (st.afterQueueMin ?? 0) * Math.max(1, owners)
   }
 
-  // 2. 新站客流因果构成（严格守恒：补盲 + 健康减压 + 存量蚕食 = 100%）
+  // 2. 新站客流因果构成（严格守恒：补盲 + 健康减压 + 存量蚕食 = 100%，且分子分母保持同一量纲）
   const newlyCoveredGrids = localImpact?.summary?.newlyCoveredCount
     ?? spatialImpact?.newlyCoveredGridCount
     ?? 0
-  const infillStarts = Number.isFinite(investment?.infillStarts)
-    ? investment.infillStarts
-    : newlyCoveredGrids * 9
-  const divertedTotal = Number.isFinite(investment?.divertedStarts)
-    ? investment.divertedStarts
+  const hasStartFlows = Number.isFinite(investment?.infillStarts) || Number.isFinite(investment?.divertedStarts)
+  const infillStarts = hasStartFlows
+    ? (Number.isFinite(investment?.infillStarts) ? investment.infillStarts : 0)
+    : (Number.isFinite(stationRelief?.infillOwners) ? stationRelief.infillOwners : newlyCoveredGrids * 9)
+  const divertedTotal = hasStartFlows
+    ? (Number.isFinite(investment?.divertedStarts) ? investment.divertedStarts : 0)
     : totalShiftedOwners
   const cannibalShareOfDiverted = totalShiftedOwners > 0
     ? cannibalOwners / totalShiftedOwners
@@ -1611,6 +1669,7 @@ export function buildSiteDecisionImpact({
   let civilCostWan = 0
   let landCapexWan = 0
   let totalGuns = 0
+  let totalInstalledPowerKw = 0
   let nearestSubstation = null
 
   for (const cand of validCandidates) {
@@ -1628,6 +1687,7 @@ export function buildSiteDecisionImpact({
     civilCostWan += capex.civilCostWan
     landCapexWan += capex.landCapexWan
     totalGuns += capex.cfg.gunCount
+    totalInstalledPowerKw += capex.cfg.totalPowerKw
   }
 
   equipCostWan = roundTo(equipCostWan, 1)
@@ -1637,13 +1697,23 @@ export function buildSiteDecisionImpact({
   landCapexWan = roundTo(landCapexWan, 1)
   const totalCapexWan = roundTo(equipCostWan + transformerCostWan + gridLineCostWan + civilCostWan + landCapexWan, 1)
 
-  // 统一日均电量估算（优先基于已有投资测算电量按 25.9/36 口径归一，确保单站/组合与 S04 对齐）
+  // 统一日均电量估算：
+  // - 若来自多站按 36 kWh/车次折算的方案电量，按 25.9/36 对齐 EVCIPA 单次充电量口径；
+  // - 若来自单站 24h 功率积分电量，直接保留物理积分 kWh，不再把物理总电量误打 7.2 折。
+  const maxPhysicalDailyKwh = totalInstalledPowerKw * DC_SIMULTANEITY_FACTOR * 24 * 0.85
   const rawDailyKwh = Number.isFinite(investment?.dailyEnergyKwh) && investment.dailyEnergyKwh > 0
-    ? investment.dailyEnergyKwh * (EVCIPA_SESSION_KWH / CHARGING_SESSION_ENERGY_KWH)
+    ? (hasStartFlows
+      ? investment.dailyEnergyKwh * (EVCIPA_SESSION_KWH / CHARGING_SESSION_ENERGY_KWH)
+      : investment.dailyEnergyKwh)
     : Math.max(totalGuns * 5.2, infillStarts + divertedTotal) * EVCIPA_SESSION_KWH
-  const dailyEnergyKwh = Math.round(rawDailyKwh)
+  const dailyEnergyKwh = Math.round(
+    maxPhysicalDailyKwh > 0 ? Math.min(rawDailyKwh, maxPhysicalDailyKwh) : rawDailyKwh,
+  )
   const dailySessions = Math.max(1, Math.round(dailyEnergyKwh / EVCIPA_SESSION_KWH))
   const annualGrossRevY1Wan = roundTo((dailyEnergyKwh * DAYS_PER_YEAR * NET_SERVICE_MARGIN_YUAN_PER_KWH) / 10000, 2)
+  const maxAnnualGrossRevWan = maxPhysicalDailyKwh > 0
+    ? roundTo((maxPhysicalDailyKwh * DAYS_PER_YEAR * NET_SERVICE_MARGIN_YUAN_PER_KWH) / 10000, 2)
+    : null
   const annualMaintWan = roundTo(equipCostWan * 0.042 + validCandidates.length * 1.8, 2)
   const annualRentWan = roundTo(totalGuns * modeMeta.annualRentPerGunWan, 2)
 
@@ -1652,9 +1722,16 @@ export function buildSiteDecisionImpact({
   let cumNpv = -totalCapexWan
   let staticPaybackYears = null
   let dynamicPaybackYears = null
+  let capacityCappedIn10Yr = false
 
   for (let yr = 1; yr <= 10; yr += 1) {
-    const rev = annualGrossRevY1Wan * ((1 + DEMAND_GROWTH_RATE) ** (yr - 1))
+    const rawRev = annualGrossRevY1Wan * ((1 + DEMAND_GROWTH_RATE) ** (yr - 1))
+    // 10 年增长受站点物理装机同时供电能力封顶，避免后期收入突破物理供电极限
+    let rev = rawRev
+    if (maxAnnualGrossRevWan !== null && rev > maxAnnualGrossRevWan) {
+      rev = maxAnnualGrossRevWan
+      capacityCappedIn10Yr = true
+    }
     const shareCost = rev * modeMeta.revSharePct
     const overhaul = yr === 6 ? equipCostWan * 0.12 : 0
     const cf = rev - shareCost - annualRentWan - annualMaintWan - overhaul
@@ -1766,6 +1843,8 @@ export function buildSiteDecisionImpact({
       dynamicPaybackYears,
       npv10Wan,
       npvSeries,
+      maxAnnualGrossRevWan,
+      capacityCappedIn10Yr,
       sessionKwhBasis: EVCIPA_SESSION_KWH,
     },
     carbon: {

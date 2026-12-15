@@ -11,11 +11,14 @@ import {
   compareSitingSolvers,
   computeStationConfigMetrics,
   enrichCandidatesWithPlanningSignals,
+  estimateCandidateSitingResources,
   evaluateCandidateVerification,
   evaluateSitePlan,
   FIXED_SITE_TRAVEL_LIMIT_MIN,
   getNextChecklistStatus,
   rankOptimalCandidates,
+  solveConstrainedGreedyMaxCoverage,
+  solveExactMaxCoverage,
   solveGreedyMaxCoverage,
 } from '../../frontend/src/features/sites/models/siteSelection.js'
 
@@ -374,4 +377,134 @@ test('buildComparisonPlans 支持将用户多选暂存站点聚合为当前方�
   assert.deepEqual(stagedPlan.selectedIds, ['c_a', 'c_b'])
   assert.equal(stagedPlan.label, '当前方案（S01 + S02）')
   assert.equal(stagedPlan.evaluation.planCoveragePct, 75)
+})
+
+test('solveExactMaxCoverage 不因 0.1 舍入误剪全局最优解，并在非 10 分钟阈值下正确重算基线', () => {
+  // 反例 1：A 增益 10.16（0.1 舍入后为 10.2），B+C 合计增益 10.19（> 10.16 但 < 10.2），精确求解不得剪掉 B+C
+  const roundingExact = solveExactMaxCoverage({
+    zoneGridIds: ['G1', 'G2', 'G3'],
+    gridBaselines: {
+      G1: { baselineCovered: false, baselineMinutes: 15, routeStatus: 'ok' },
+      G2: { baselineCovered: false, baselineMinutes: 15, routeStatus: 'ok' },
+      G3: { baselineCovered: false, baselineMinutes: 15, routeStatus: 'ok' },
+    },
+    demandByGridId: { G1: 10.16, G2: 5.1, G3: 5.09 },
+    candidates: [
+      { id: 'A', code: 'A', name: 'A', feasible: true, capexWan: 100 },
+      { id: 'B', code: 'B', name: 'B', feasible: true, capexWan: 50 },
+      { id: 'C', code: 'C', name: 'C', feasible: true, capexWan: 50 },
+    ],
+    candidateTravelMinutes: { A: { G1: 5 }, B: { G2: 5 }, C: { G3: 5 } },
+    maxStations: 2,
+    constraints: { maxBudgetWan: 100 },
+  })
+  assert.deepEqual(roundingExact.selectedIds, ['B', 'C'])
+  assert.equal(roundingExact.optimal, true)
+
+  // 反例 2：6 分钟阈值下，现状 8 分钟的 G1/G3 变为盲区，精确求解应按 6 分钟基线找到最优 B+C（200 > A 的 105）
+  const exact6Min = solveExactMaxCoverage({
+    zoneGridIds: ['G1', 'G2', 'G3'],
+    gridBaselines: {
+      G1: { baselineCovered: true, baselineMinutes: 8, routeStatus: 'ok' },
+      G2: { baselineCovered: false, baselineMinutes: 15, routeStatus: 'ok' },
+      G3: { baselineCovered: true, baselineMinutes: 8, routeStatus: 'ok' },
+    },
+    demandByGridId: { G1: 100, G2: 5, G3: 100 },
+    candidates: [
+      { id: 'A', code: 'A', name: 'A', feasible: true, capexWan: 100 },
+      { id: 'B', code: 'B', name: 'B', feasible: true, capexWan: 50 },
+      { id: 'C', code: 'C', name: 'C', feasible: true, capexWan: 50 },
+    ],
+    candidateTravelMinutes: {
+      A: { G1: 4, G2: 4 },
+      B: { G1: 4 },
+      C: { G3: 4 },
+    },
+    maxStations: 2,
+    travelLimitMinutes: 6,
+    constraints: { maxBudgetWan: 100 },
+  })
+  assert.deepEqual(exact6Min.selectedIds, ['B', 'C'])
+  assert.equal(exact6Min.evaluation.gainedDemand, 200)
+})
+
+test('solveConstrainedGreedyMaxCoverage 保留极小正增益且在预算约束下通过性价比双路选出更优组合', () => {
+  // 0.04 极小正增益不得因 0.1 舍入被截断为 0
+  const tiny = solveGreedyMaxCoverage({
+    zoneGridIds: ['G1', 'G2'],
+    gridBaselines: {
+      G1: { baselineCovered: true, baselineMinutes: 4, routeStatus: 'ok' },
+      G2: { baselineCovered: false, baselineMinutes: 15, routeStatus: 'ok' },
+    },
+    demandByGridId: { G1: 10, G2: 0.04 },
+    candidates: [{ id: 'C1', code: 'C1', name: 'C1', feasible: true }],
+    candidateTravelMinutes: { C1: { G2: 5 } },
+    maxStations: 1,
+  })
+  assert.deepEqual(tiny.selectedIds, ['C1'])
+
+  // 预算 100 万下：A(100万, 增益12) vs B(50万, 增益10) + C(50万, 增益10) -> 双路贪心应选 B+C(20)
+  const knapsack = solveConstrainedGreedyMaxCoverage({
+    zoneGridIds: ['G1', 'G2', 'G3'],
+    gridBaselines: {
+      G1: { baselineCovered: false, baselineMinutes: 15, routeStatus: 'ok' },
+      G2: { baselineCovered: false, baselineMinutes: 15, routeStatus: 'ok' },
+      G3: { baselineCovered: false, baselineMinutes: 15, routeStatus: 'ok' },
+    },
+    demandByGridId: { G1: 12, G2: 10, G3: 10 },
+    candidates: [
+      { id: 'A', code: 'A', name: '高价站', feasible: true, capexWan: 100 },
+      { id: 'B', code: 'B', name: '高性价比1', feasible: true, capexWan: 50 },
+      { id: 'C', code: 'C', name: '高性价比2', feasible: true, capexWan: 50 },
+    ],
+    candidateTravelMinutes: { A: { G1: 5 }, B: { G2: 5 }, C: { G3: 5 } },
+    maxStations: 2,
+    constraints: { maxBudgetWan: 100 },
+  })
+  assert.deepEqual(knapsack.selectedIds, ['B', 'C'])
+  assert.equal(knapsack.evaluation.gainedDemand, 20)
+})
+
+test('estimateCandidateSitingResources 排队估算量纲合理且随站型规模单调递减', () => {
+  const zoneGridIds = Array.from({ length: 60 }, (_, i) => `H${i}`)
+  const demandByGridId = Object.fromEntries(zoneGridIds.map(gid => [gid, 20]))
+  const candidateTravelMinutes = {
+    C1: Object.fromEntries(zoneGridIds.map(gid => [gid, 5])),
+  }
+  const gridBaselines = Object.fromEntries(
+    zoneGridIds.map((gid, i) => [
+      gid,
+      i < 4
+        ? { baselineCovered: false, baselineMinutes: 14, routeStatus: 'ok' }
+        : { baselineCovered: true, baselineMinutes: 4, routeStatus: 'ok' },
+    ]),
+  )
+  const microRes = estimateCandidateSitingResources({
+    candidate: { id: 'C1', coordinates: [113.82, 34.03] },
+    stationConfig: { tier: 'micro', gunCount: 4, gunPowerKw: 60 },
+    zoneGridIds,
+    gridBaselines,
+    demandByGridId,
+    candidateTravelMinutes,
+  })
+  const stdRes = estimateCandidateSitingResources({
+    candidate: { id: 'C1', coordinates: [113.82, 34.03] },
+    stationConfig: { tier: 'standard', gunCount: 10, gunPowerKw: 120 },
+    zoneGridIds,
+    gridBaselines,
+    demandByGridId,
+    candidateTravelMinutes,
+  })
+  const hubRes = estimateCandidateSitingResources({
+    candidate: { id: 'C1', coordinates: [113.82, 34.03] },
+    stationConfig: { tier: 'hub', gunCount: 20, gunPowerKw: 240 },
+    zoneGridIds,
+    gridBaselines,
+    demandByGridId,
+    candidateTravelMinutes,
+  })
+  assert.ok(stdRes.estimatedQueueMinutes >= 0 && stdRes.estimatedQueueMinutes <= 15)
+  assert.ok(microRes.estimatedQueueMinutes > stdRes.estimatedQueueMinutes)
+  assert.ok(stdRes.estimatedQueueMinutes > hubRes.estimatedQueueMinutes)
+  assert.ok(microRes.estimatedQueueMinutes <= 45)
 })

@@ -457,6 +457,14 @@ function runReverseReachability(targetSnap, edges, reverseAdj, restrictions, sce
       costs.set(key, cost)
       heap.push({ cost, node: edge.a, nextIdx })
     }
+    if (branch.fraction >= 1 - 1e-6) {
+      const endKey = `${edge.b}|-1`
+      const endCost = targetSnap.connectorSeconds
+      if (endCost <= TRAVEL_LIMIT_SEC && endCost < (costs.get(endKey) ?? Infinity)) {
+        costs.set(endKey, endCost)
+        heap.push({ cost: endCost, node: edge.b, nextIdx: -1 })
+      }
+    }
     if (targetSnap.connectorSeconds <= TRAVEL_LIMIT_SEC) {
       reachedSegments.add(edge.segKey)
     }

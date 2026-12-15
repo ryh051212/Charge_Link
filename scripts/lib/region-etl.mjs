@@ -108,6 +108,26 @@ class SpatialGrid {
     list.push({ x, y, item })
   }
 
+  // 按包围盒（AABB）将线段写入所跨越的全部空间桶，彻底避免超长直线路段按中点入桶漏吸
+  insertBox(minX, minY, maxX, maxY, item) {
+    const minCx = Math.floor(minX / this.cellSize)
+    const maxCx = Math.floor(maxX / this.cellSize)
+    const minCy = Math.floor(minY / this.cellSize)
+    const maxCy = Math.floor(maxY / this.cellSize)
+    const entry = { minX, minY, maxX, maxY, item }
+    for (let cx = minCx; cx <= maxCx; cx += 1) {
+      for (let cy = minCy; cy <= maxCy; cy += 1) {
+        const key = `${cx}:${cy}`
+        let list = this.buckets.get(key)
+        if (!list) {
+          list = []
+          this.buckets.set(key, list)
+        }
+        list.push(entry)
+      }
+    }
+  }
+
   queryRadius(x, y, radiusM) {
     const minCx = Math.floor((x - radiusM) / this.cellSize)
     const maxCx = Math.floor((x + radiusM) / this.cellSize)
@@ -123,6 +143,35 @@ class SpatialGrid {
           const dx = entry.x - x
           const dy = entry.y - y
           if (dx * dx + dy * dy <= rSq) hits.push(entry)
+        }
+      }
+    }
+    return hits
+  }
+
+  queryBoxRadius(x, y, radiusM) {
+    const minCx = Math.floor((x - radiusM) / this.cellSize)
+    const maxCx = Math.floor((x + radiusM) / this.cellSize)
+    const minCy = Math.floor((y - radiusM) / this.cellSize)
+    const maxCy = Math.floor((y + radiusM) / this.cellSize)
+    const seen = new Set()
+    const hits = []
+    for (let cx = minCx; cx <= maxCx; cx += 1) {
+      for (let cy = minCy; cy <= maxCy; cy += 1) {
+        const list = this.buckets.get(`${cx}:${cy}`)
+        if (!list) continue
+        for (const entry of list) {
+          if (seen.has(entry.item)) continue
+          if (
+            x < entry.minX - radiusM
+            || x > entry.maxX + radiusM
+            || y < entry.minY - radiusM
+            || y > entry.maxY + radiusM
+          ) {
+            continue
+          }
+          seen.add(entry.item)
+          hits.push(entry)
         }
       }
     }
@@ -585,13 +634,17 @@ function buildScenarioSpeedRoadsAndAnnotations({
     })
     reverseAdj[bIdx].push(edgeIdx)
 
-    // 按无向节点对聚合同一物理路段上的全部有向边（双向路 2 条、单行道 1 条）
+    // 按无向节点对聚合同一物理路段上的全部有向边（双向路 2 条、单行道 1 条），按 AABB 入桶防超长路段漏吸
     const pairKey = aIdx < bIdx ? `${aIdx}|${bIdx}` : `${bIdx}|${aIdx}`
     let seg = segmentsByPair.get(pairKey)
     if (!seg) {
-      seg = { aIdx, bIdx, ax, ay, bx, by, edgeIndices: [] }
+      const minX = Math.min(ax, bx)
+      const maxX = Math.max(ax, bx)
+      const minY = Math.min(ay, by)
+      const maxY = Math.max(ay, by)
+      seg = { aIdx, bIdx, ax, ay, bx, by, minX, maxX, minY, maxY, edgeIndices: [] }
       segmentsByPair.set(pairKey, seg)
-      segGrid.insertPoint((ax + bx) / 2, (ay + by) / 2, seg)
+      segGrid.insertBox(minX, minY, maxX, maxY, seg)
     }
     seg.edgeIndices.push(edgeIdx)
   }
@@ -604,13 +657,17 @@ function buildScenarioSpeedRoadsAndAnnotations({
     const coords = stFeat.geometry?.coordinates
     if (!coords) continue
     const [sx, sy] = proj.toMeters(coords)
-    const hits = segGrid.queryRadius(sx, sy, 350)
+    const hits = segGrid.queryBoxRadius(sx, sy, 350)
     let bestEdge = null
     let bestDist = Infinity
     for (const h of hits) {
       const seg = h.item
-      const d = Math.hypot((seg.ax + seg.bx) / 2 - sx, (seg.ay + seg.by) / 2 - sy)
-      if (d < bestDist) {
+      const dx = seg.bx - seg.ax
+      const dy = seg.by - seg.ay
+      const lenSq = dx * dx + dy * dy
+      const t = lenSq > 1e-9 ? Math.max(0, Math.min(1, ((sx - seg.ax) * dx + (sy - seg.ay) * dy) / lenSq)) : 0
+      const d = Math.hypot(sx - (seg.ax + t * dx), sy - (seg.ay + t * dy))
+      if (d <= 350 && d < bestDist) {
         bestDist = d
         bestEdge = routableEdges[seg.edgeIndices[0]]
       }
@@ -711,7 +768,7 @@ function buildScenarioSpeedRoadsAndAnnotations({
 }
 
 function snapMetricToEdge(sx, sy, maxDistM, graph) {
-  const hits = graph.segGrid.queryRadius(sx, sy, maxDistM + 150)
+  const hits = graph.segGrid.queryBoxRadius(sx, sy, maxDistM)
   let best = null
   let bestDist = maxDistM
   for (const h of hits) {
@@ -824,6 +881,12 @@ function buildSmoothVoronoiScenarios({
           multiOwner[br.edge.aIdx] = stIdx
           multiHeap.push(br.edge.aIdx, baseCostA)
         }
+        // 若站点正好吸附在有向边终点 bIdx（fraction === 1），同步从 bIdx 起播避免交叉支路被迫绕行
+        if (br.fraction >= 1 - 1e-6 && stWalkSec <= TRAVEL_LIMIT_SEC && stWalkSec < multiDist[br.edge.bIdx]) {
+          multiDist[br.edge.bIdx] = stWalkSec
+          multiOwner[br.edge.bIdx] = stIdx
+          multiHeap.push(br.edge.bIdx, stWalkSec)
+        }
         let list = stationsByEdge.get(br.edgeIdx)
         if (!list) {
           list = []
@@ -903,6 +966,10 @@ function buildSmoothVoronoiScenarios({
             distNode[br.edge.aIdx] = baseCostA
             heap.push(br.edge.aIdx, baseCostA)
           }
+          if (br.fraction >= 1 - 1e-6 && stWalkSec <= TRAVEL_LIMIT_SEC && stWalkSec < distNode[br.edge.bIdx]) {
+            distNode[br.edge.bIdx] = stWalkSec
+            heap.push(br.edge.bIdx, stWalkSec)
+          }
           stBranchByEdgeIdx.set(br.edgeIdx, br)
         }
 
@@ -973,7 +1040,21 @@ function buildSmoothVoronoiScenarios({
       }
     }
 
-    cleanLabelSpeckles(nearestStationGrid, cols, rows, new Set(), 6)
+    // 保护各营业充电站自身主格不被 4 邻域平滑或碎块清理误抹
+    const protectedIndices = new Set()
+    for (let stIdx = 0; stIdx < available.length; stIdx += 1) {
+      const [sx, sy] = graph.proj.toMeters(available[stIdx].coords)
+      const scCol = Math.floor((sx - minX) / cellSizeM)
+      const scRow = Math.floor((sy - minY) / cellSizeM)
+      if (scCol >= 0 && scCol < cols && scRow >= 0 && scRow < rows) {
+        const gIdx = scRow * cols + scCol
+        if (nearestStationGrid[gIdx] === stIdx) {
+          protectedIndices.add(gIdx)
+        }
+      }
+    }
+
+    cleanLabelSpeckles(nearestStationGrid, cols, rows, protectedIndices, 6)
     const voronoiGeomsByIdx = buildSmoothPartitionGeometries(
       nearestStationGrid,
       cols,
@@ -1478,8 +1559,8 @@ function generateSiteSelectionForRegion({ regionId, regionName, outDir, assetRoo
       const available = router.availableBaseStations.filter(st => st.snap && isStationAvailableAtScenario(st.props, sc.timePeriod))
       const gridBaselines = {}
 
-      // 单次多源反向 Dijkstra 一次性求解全城所有网格的既有覆盖最短耗时与最近营业站
-      const { nodeCosts, nodeOwnerIdx } = runMultiSourceReverseNodeCosts(
+      // 单次多源反向 Dijkstra 一次性求解全城所有网格的既有覆盖最短耗时与最近营业站（按入射边保留首段禁转合法性）
+      const { nodeCosts, nodeOwnerIdx, edgeCosts, edgeOwnerIdx } = runMultiSourceReverseNodeCosts(
         available.map(st => st.snap),
         router,
         sc.key,
@@ -1505,8 +1586,8 @@ function generateSiteSelectionForRegion({ regionId, regionName, outDir, assetRoo
           for (const oBr of h.extendedSnap.branches) {
             const edge = router.routableEdges[oBr.edgeIdx]
             const edgeTime = edge.secondsByScenario[sc.key]
-            const bCost = nodeCosts[edge.bIdx]
-            const bOwner = nodeOwnerIdx[edge.bIdx]
+            const bCost = edgeCosts ? edgeCosts[oBr.edgeIdx] : nodeCosts[edge.bIdx]
+            const bOwner = edgeOwnerIdx ? edgeOwnerIdx[oBr.edgeIdx] : nodeOwnerIdx[edge.bIdx]
             if (Number.isFinite(bCost) && bOwner >= 0) {
               const total = bCost + (1 - oBr.fraction) * edgeTime + h.extendedSnap.connectorSeconds
               if (total < bestSec) {
@@ -1534,11 +1615,15 @@ function generateSiteSelectionForRegion({ regionId, regionName, outDir, assetRoo
         const hasValidSec = Number.isFinite(bestSec) && bestSec <= MAX_EXPLORE_SEC
         const covered = h.isStrictSnapped && hasValidSec && bestSec <= TRAVEL_LIMIT_SEC
         if (covered) coveredCount += 1
+        const routeStatus = !hasValidSec
+          ? 'unreachable'
+          : (h.isStrictSnapped ? 'ok' : 'distant_snap')
         gridBaselines[h.gridId] = {
           gridId: h.gridId,
           zoneId: h.zoneId,
           baselineCovered: covered,
           baselineMinutes: hasValidSec ? roundTo(bestSec / 60, 2) : null,
+          routeStatus,
           nearestStationId: hasValidSec && bestStation ? bestStation.id : null,
           nearestStationName: hasValidSec && bestStation ? bestStation.name : null,
         }
@@ -1568,7 +1653,11 @@ function generateSiteSelectionForRegion({ regionId, regionName, outDir, assetRoo
 
       const demandSnap = buildGridDemandSnapshot(hexDemandSpatialIndex, sc.dayType, sc.timePeriod)
       const demandByGridId = {}
-      for (const [gid, detail] of Object.entries(demandSnap?.detailsByGridId || {})) {
+      // buildGridDemandSnapshot 返回的 detailsByGridId 为 Map，同时兼容普通对象，避免 Object.entries(Map) 恒空
+      const detailsEntries = demandSnap?.detailsByGridId instanceof Map
+        ? demandSnap.detailsByGridId.entries()
+        : Object.entries(demandSnap?.detailsByGridId || {})
+      for (const [gid, detail] of detailsEntries) {
         if (typeof detail?.demandIndex === 'number' && Number.isFinite(detail.demandIndex)) {
           demandByGridId[gid] = detail.demandIndex
         }

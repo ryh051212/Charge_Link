@@ -137,12 +137,11 @@ export function solveSensitivityGreedy({
     anchorCandidates.push(candidateById.get(id))
   }
 
-  const covered = new Set(baselineCovered)
-  let coveredDemand = baselineCoveredDemand
-  let totalCapexWan = 0
-  let totalTransformerKva = 0
-  const usedIds = new Set()
-  const rounds = []
+  const anchorCovered = new Set(baselineCovered)
+  let anchorCoveredDemand = baselineCoveredDemand
+  let anchorCapexRaw = 0
+  let anchorTransformerKva = 0
+  const anchorUsedIds = new Set()
 
   // 若指定了当前锚定站点/方案，先计入锚定组合的真实覆盖与成本，再在其并集上贪心续建
   let anchorSummary = null
@@ -154,90 +153,138 @@ export function solveSensitivityGreedy({
     let anchorGain = 0
     let anchorNewGridCount = 0
     for (const cand of anchorCandidates) {
-      usedIds.add(cand.id)
+      anchorUsedIds.add(cand.id)
       for (const gid of cand.coverSet) {
-        if (!covered.has(gid)) {
-          covered.add(gid)
+        if (!anchorCovered.has(gid)) {
+          anchorCovered.add(gid)
           anchorGain += demandMap.get(gid) || 0
           anchorNewGridCount += 1
         }
       }
-      totalCapexWan = roundTo(totalCapexWan + cand.capexWan, 1)
-      totalTransformerKva = Math.round(totalTransformerKva + cand.transformerKva)
+      anchorCapexRaw += cand.capexWan
+      anchorTransformerKva = Math.round(anchorTransformerKva + cand.transformerKva)
     }
-    coveredDemand += anchorGain
+    anchorCoveredDemand += anchorGain
     anchorSummary = {
       count: anchorCandidates.length,
       candidateIds: anchorCandidates.map(c => c.id),
       names: anchorCandidates.map(c => c.name),
-      capexWan: totalCapexWan,
-      transformerKva: totalTransformerKva,
+      capexWan: roundTo(anchorCapexRaw, 1),
+      transformerKva: anchorTransformerKva,
       marginalDemandGain: roundTo(anchorGain, 2),
       marginalGainPct: totalValidDemand > 0 ? roundTo((anchorGain / totalValidDemand) * 100, 1) : null,
       newlyCoveredGridCount: anchorNewGridCount,
-      cumulativeBlindCleared: covered.size - baselineCovered.size,
-      coveragePct: totalValidDemand > 0 ? roundTo((coveredDemand / totalValidDemand) * 100, 1) : null,
+      cumulativeBlindCleared: anchorCovered.size - baselineCovered.size,
+      coveragePct: totalValidDemand > 0 ? roundTo((anchorCoveredDemand / totalValidDemand) * 100, 1) : null,
     }
   }
 
   const startCount = anchorSummary ? anchorSummary.count : 0
   const remainingSlots = Math.max(0, safeMaxK - startCount)
 
-  for (let step = 1; step <= remainingSlots; step += 1) {
-    const r = startCount + step
-    let best = null
-    let bestGain = 0
-    let bestNewIds = []
+  function runPass(strategy) {
+    const covered = new Set(anchorCovered)
+    let coveredDemand = anchorCoveredDemand
+    let capexRaw = anchorCapexRaw
+    let transformerKva = anchorTransformerKva
+    const usedIds = new Set(anchorUsedIds)
+    const rounds = []
 
-    for (const cand of eligibleCandidates) {
-      if (usedIds.has(cand.id)) continue
-      if (safeBudget !== null && totalCapexWan + cand.capexWan > safeBudget + 1e-6) continue
+    for (let step = 1; step <= remainingSlots; step += 1) {
+      const r = startCount + step
+      let best = null
+      let bestScore = -1
+      let bestGain = 0
+      let bestNewIds = []
 
-      let gain = 0
-      const newlyCovered = []
-      for (const gid of cand.coverSet) {
-        if (!covered.has(gid)) {
-          gain += demandMap.get(gid) || 0
-          newlyCovered.push(gid)
+      for (const cand of eligibleCandidates) {
+        if (usedIds.has(cand.id)) continue
+        if (safeBudget !== null && capexRaw + cand.capexWan > safeBudget + 1e-6) continue
+
+        let gain = 0
+        const newlyCovered = []
+        for (const gid of cand.coverSet) {
+          if (!covered.has(gid)) {
+            gain += demandMap.get(gid) || 0
+            newlyCovered.push(gid)
+          }
+        }
+        if (gain <= 1e-9) continue
+
+        const score = strategy === 'density'
+          ? (cand.capexWan <= 1e-9 ? Infinity : gain / cand.capexWan)
+          : gain
+        const sameScore = (
+          (!Number.isFinite(score) && !Number.isFinite(bestScore))
+          || Math.abs(score - bestScore) <= 1e-9
+        )
+        const sameGain = Math.abs(gain - bestGain) <= 1e-9
+        const isBetter = !best
+          || (!sameScore && score > bestScore)
+          || (sameScore && !sameGain && gain > bestGain)
+          || (sameScore && sameGain && newlyCovered.length > bestNewIds.length)
+          || (sameScore && sameGain && newlyCovered.length === bestNewIds.length && cand.id.localeCompare(best.id) < 0)
+
+        if (isBetter) {
+          best = cand
+          bestScore = score
+          bestGain = gain
+          bestNewIds = newlyCovered
         }
       }
-      if (gain <= 1e-9) continue
 
-      const isBetter = !best
-        || gain > bestGain + 1e-9
-        || (Math.abs(gain - bestGain) <= 1e-9 && newlyCovered.length > bestNewIds.length)
-        || (Math.abs(gain - bestGain) <= 1e-9 && newlyCovered.length === bestNewIds.length && cand.id.localeCompare(best.id) < 0)
+      if (!best) break
+      usedIds.add(best.id)
+      for (const gid of bestNewIds) covered.add(gid)
+      coveredDemand += bestGain
+      capexRaw += best.capexWan
+      transformerKva = Math.round(transformerKva + best.transformerKva)
 
-      if (isBetter) {
-        best = cand
-        bestGain = gain
-        bestNewIds = newlyCovered
-      }
+      const cumCovPct = totalValidDemand > 0 ? roundTo((coveredDemand / totalValidDemand) * 100, 1) : null
+      const marginalGainPct = totalValidDemand > 0 ? roundTo((bestGain / totalValidDemand) * 100, 1) : null
+      rounds.push({
+        k: r,
+        candidateId: best.id,
+        candidateName: best.name,
+        capexWan: roundTo(best.capexWan, 1),
+        cumulativeCapexWan: roundTo(capexRaw, 1),
+        cumulativeTransformerKva: transformerKva,
+        marginalDemandGain: roundTo(bestGain, 2),
+        marginalGainPct,
+        newlyCoveredGridCount: bestNewIds.length,
+        cumulativeBlindCleared: covered.size - baselineCovered.size,
+        coveragePct: cumCovPct,
+      })
     }
 
-    if (!best) break
-    usedIds.add(best.id)
-    for (const gid of bestNewIds) covered.add(gid)
-    coveredDemand += bestGain
-    totalCapexWan = roundTo(totalCapexWan + best.capexWan, 1)
-    totalTransformerKva = Math.round(totalTransformerKva + best.transformerKva)
-
-    const cumCovPct = totalValidDemand > 0 ? roundTo((coveredDemand / totalValidDemand) * 100, 1) : null
-    const marginalGainPct = totalValidDemand > 0 ? roundTo((bestGain / totalValidDemand) * 100, 1) : null
-    rounds.push({
-      k: r,
-      candidateId: best.id,
-      candidateName: best.name,
-      capexWan: roundTo(best.capexWan, 1),
-      cumulativeCapexWan: totalCapexWan,
-      cumulativeTransformerKva: totalTransformerKva,
-      marginalDemandGain: roundTo(bestGain, 2),
-      marginalGainPct,
-      newlyCoveredGridCount: bestNewIds.length,
-      cumulativeBlindCleared: covered.size - baselineCovered.size,
-      coveragePct: cumCovPct,
-    })
+    return {
+      covered,
+      coveredDemand,
+      totalCapexWan: roundTo(capexRaw, 1),
+      totalTransformerKva: transformerKva,
+      rounds,
+    }
   }
+
+  let bestPass = runPass('gain')
+  if (safeBudget !== null && remainingSlots > 0) {
+    // 预算约束下双路对照「绝对增益贪心」与「单位造价性价比贪心」，取覆盖更优者
+    const densityPass = runPass('density')
+    const gainDiff = densityPass.coveredDemand - bestPass.coveredDemand
+    if (
+      gainDiff > 1e-9
+      || (Math.abs(gainDiff) <= 1e-9 && densityPass.covered.size > bestPass.covered.size)
+      || (
+        Math.abs(gainDiff) <= 1e-9
+        && densityPass.covered.size === bestPass.covered.size
+        && densityPass.rounds.length < bestPass.rounds.length
+      )
+    ) {
+      bestPass = densityPass
+    }
+  }
+
+  const { covered, coveredDemand, totalCapexWan, totalTransformerKva, rounds } = bestPass
 
   const baselineCoveragePct = totalValidDemand > 0 ? roundTo((baselineCoveredDemand / totalValidDemand) * 100, 1) : null
   const finalCoveragePct = totalValidDemand > 0 ? roundTo((coveredDemand / totalValidDemand) * 100, 1) : null
@@ -634,13 +681,15 @@ export function buildBudgetSensitivity({
   let prevCov = null
   const points = sortedBudgets.map((budget, idx) => {
     const canKeepAnchor = isAnchored && anchorCostWan !== null && budget + 1e-6 >= anchorCostWan
+    // 锚定模式下低于当前方案成本的预算档无法落地该方案，保持基线而不切回自由寻优，确保预算曲线严格单调不降
+    const belowAnchor = isAnchored && !canKeepAnchor
     const res = solveSensitivityGreedy({
       gridBaselines,
       candidateTravelMinutes,
       demandByGridId,
       candidates,
       zoneGridIds,
-      maxStations,
+      maxStations: belowAnchor ? 0 : maxStations,
       thresholdMinutes,
       maxBudgetWan: budget,
       defaultCapexWan,
@@ -659,13 +708,14 @@ export function buildBudgetSensitivity({
       selectedCount: res.selectedCount,
       actualCapexWan: res.totalCapexWan,
       coveragePct: res.finalCoveragePct,
-      marginalGainPct: Math.max(0, delta ?? 0),
+      marginalGainPct: delta ?? 0,
       cumulativeGainPct: cumGain,
       blindClearedCount: res.blindClearedCount,
       gainPer100Wan: res.totalCapexWan > 0 ? roundTo((cumGain / res.totalCapexWan) * 100, 2) : null,
       selectedSiteName: canKeepAnchor
         ? `含当前 · 共${res.selectedCount}站`
-        : (res.selectedCount > 0 ? `可建 ${res.selectedCount} 站` : '预算不足'),
+        : (belowAnchor ? '预算低于当前方案' : (res.selectedCount > 0 ? `可建 ${res.selectedCount} 站` : '预算不足')),
+      isBelowAnchor: belowAnchor,
       isCurrent: Boolean(canKeepAnchor && anchorCostWan !== null && Math.abs(budget - anchorCostWan) <= unitCost * 0.55),
       isKnee: false,
     }

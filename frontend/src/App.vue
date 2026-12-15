@@ -767,6 +767,7 @@ const siteCandidateResources = computed(() => {
       landMode: siteLandMode.value,
       substations,
       zoneGridIds: zone.gridIds,
+      gridBaselines: data.gridBaselines,
       demandByGridId: siteDemandByGridId.value,
       candidateTravelMinutes: siteMergedTravelMinutes.value,
       travelLimitMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,

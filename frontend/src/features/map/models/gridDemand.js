@@ -884,8 +884,10 @@ function summarizeGridFunctionalFeature(counts, totalPoiCount) {
     }
   }
 
-  const topSharePercent = Number(((topCount / totalPoiCount) * 100).toFixed(1))
-  const isSingleDominant = topSharePercent >= 50
+  const rawTopShare = topCount / totalPoiCount
+  const topSharePercent = Number((rawTopShare * 100).toFixed(1))
+  // 与 backend/demand.py 一致，使用未舍入比例判定单一主导（>= 50%），避免 49.96% 边界分歧
+  const isSingleDominant = rawTopShare >= 0.5
   return {
     id: isSingleDominant ? topCategory.id : 'mixed',
     label: isSingleDominant ? `${topCategory.label}主导` : `混合功能`,
@@ -1043,12 +1045,16 @@ export function buildGridDemandSnapshot(
     })
 
     // 将全区各功能区时段充电车主规模参数按「格内该类 POI 数 / 全区格内该类 POI 总数」守恒分配到网格
+    // 先用未舍入浮点求和再舍入总计，与 backend/demand.py 一致，避免大城市千级网格逐类舍入累计漂移
+    let rawOwnerSum = 0
     const rawOwnerAllocations = POI_CATEGORIES.map(category => {
       const poiCount = bucket.counts[category.id] ?? 0
       const totalCategoryPois = spatialIndex.totalCountsByCategory?.[category.id] ?? 0
       const districtScaleVehicles = districtScaleMap[category.id] ?? 0
       const poiShareInDistrict = totalCategoryPois > 0 ? poiCount / totalCategoryPois : 0
-      const gridScaleVehicles = Number((districtScaleVehicles * poiShareInDistrict).toFixed(2))
+      const rawGridVehicles = districtScaleVehicles * poiShareInDistrict
+      rawOwnerSum += rawGridVehicles
+      const gridScaleVehicles = Number(rawGridVehicles.toFixed(2))
       return {
         id: category.id,
         label: category.label,
@@ -1060,9 +1066,7 @@ export function buildGridDemandSnapshot(
       }
     })
 
-    const estimatedOwnerScale = Number(
-      rawOwnerAllocations.reduce((sum, item) => sum + item.gridScaleVehicles, 0).toFixed(2),
-    )
+    const estimatedOwnerScale = Number(rawOwnerSum.toFixed(2))
 
     const ownerScaleBreakdown = rawOwnerAllocations.map(item => ({
       ...item,
@@ -1106,11 +1110,16 @@ export function buildGridDemandSnapshot(
     detail.demandRank = sortedScores.indexOf(detail.demandIndex) + 1
   }
 
+  const resolvedScaleFactor = typeof vehicleScaleFactor === 'number' && Number.isFinite(vehicleScaleFactor) && vehicleScaleFactor > 0
+    ? vehicleScaleFactor
+    : resolveRegionVehicleScaleFactor(evTotalVehicles)
+
   return {
     dayType: safeDay,
     timePeriod: safePeriod,
     poisLoaded: true,
     stationsLoaded: spatialIndex.stationsLoaded,
+    vehicleScaleFactor: resolvedScaleFactor,
     globalPeak,
     districtMeanIndex,
     benchmarks,

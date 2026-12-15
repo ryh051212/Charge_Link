@@ -531,14 +531,14 @@ export function buildSmoothPartitionGeometries(
     list.push(ring)
   }
 
-  const addOpenArc = (label, startV, endV, pts) => {
+  const addOpenArc = (label, startV, endV, pts, startDir, endDir) => {
     if (label < 0) return
     let list = openArcsByLabel.get(label)
     if (!list) {
       list = []
       openArcsByLabel.set(label, list)
     }
-    list.push({ startV, endV, points: pts, used: false })
+    list.push({ startV, endV, points: pts, startDir, endDir, used: false })
   }
 
   for (const arc of sharedArcs) {
@@ -550,11 +550,28 @@ export function buildSmoothPartitionGeometries(
       if (arc.leftLabel >= 0) addClosedLoop(arc.leftLabel, simplified)
       if (arc.rightLabel >= 0) addClosedLoop(arc.rightLabel, [...simplified].reverse())
     } else {
-      const smoothed = smoothPolyline(arc.points, smoothIterations, false)
+      // 在平滑与 RDP 化简前保存原始网格边首尾切向，供 4 度棋盘交汇点精准判别右转角，避免弦向量漂移导致自交
+      const rawPts = arc.points
+      const rawStartDir = rawPts.length >= 2
+        ? [rawPts[1][0] - rawPts[0][0], rawPts[1][1] - rawPts[0][1]]
+        : [1, 0]
+      const rawEndDir = rawPts.length >= 2
+        ? [rawPts[rawPts.length - 1][0] - rawPts[rawPts.length - 2][0], rawPts[rawPts.length - 1][1] - rawPts[rawPts.length - 2][1]]
+        : [1, 0]
+      const smoothed = smoothPolyline(rawPts, smoothIterations, false)
       const simplified = rdpSimplify(smoothed, eps)
-      if (arc.leftLabel >= 0) addOpenArc(arc.leftLabel, arc.startV, arc.endV, simplified)
+      if (arc.leftLabel >= 0) {
+        addOpenArc(arc.leftLabel, arc.startV, arc.endV, simplified, rawStartDir, rawEndDir)
+      }
       if (arc.rightLabel >= 0) {
-        addOpenArc(arc.rightLabel, arc.endV, arc.startV, [...simplified].reverse())
+        addOpenArc(
+          arc.rightLabel,
+          arc.endV,
+          arc.startV,
+          [...simplified].reverse(),
+          [-rawEndDir[0], -rawEndDir[1]],
+          [-rawStartDir[0], -rawStartDir[1]],
+        )
       }
     }
   }
@@ -566,19 +583,21 @@ export function buildSmoothPartitionGeometries(
   const pickBestNextArc = (candidates, prevDx, prevDy) => {
     if (candidates.length === 1) return candidates[0]
     let best = candidates[0]
-    let bestAngle = -Infinity
-    // 在 4 度棋盘交汇点按右转最小夹角优先，避免环路自交
-    const inAngle = Math.atan2(prevDy, prevDx)
+    let bestSweep = Infinity
+    // 有向弧始终保持当前分区在左侧（外环逆时针、内洞顺时针）：
+    // 在 4 度棋盘交汇点从入边反方向顺时针扫过的最小正夹角（最左转）紧贴同一连通块，避免跨角拼成自交 8 字环
+    const backAngle = Math.atan2(-prevDy, -prevDx)
+    const twoPi = 2 * Math.PI
     for (const cand of candidates) {
       const p0 = cand.points[0]
       const p1 = cand.points[1] || p0
-      const outAngle = Math.atan2(p1[1] - p0[1], p1[0] - p0[0])
-      // 相对进入方向的顺时针偏转量，越大表示越偏向“右转”
-      let delta = inAngle - outAngle
-      while (delta <= -Math.PI) delta += 2 * Math.PI
-      while (delta > Math.PI) delta -= 2 * Math.PI
-      if (delta > bestAngle) {
-        bestAngle = delta
+      const outDx = cand.startDir ? cand.startDir[0] : (p1[0] - p0[0])
+      const outDy = cand.startDir ? cand.startDir[1] : (p1[1] - p0[1])
+      const outAngle = Math.atan2(outDy, outDx)
+      let cwSweep = (backAngle - outAngle) % twoPi
+      if (cwSweep <= 1e-9) cwSweep += twoPi
+      if (cwSweep < bestSweep) {
+        bestSweep = cwSweep
         best = cand
       }
     }
@@ -620,7 +639,9 @@ export function buildSmoothPartitionGeometries(
           if (nextCandidates.length === 0) break
           const lastA = cur.points[cur.points.length - 2] || cur.points[0]
           const lastB = cur.points[cur.points.length - 1]
-          cur = pickBestNextArc(nextCandidates, lastB[0] - lastA[0], lastB[1] - lastA[1])
+          const prevDx = cur.endDir ? cur.endDir[0] : (lastB[0] - lastA[0])
+          const prevDy = cur.endDir ? cur.endDir[1] : (lastB[1] - lastA[1])
+          cur = pickBestNextArc(nextCandidates, prevDx, prevDy)
         }
 
         if (ring.length >= 4 && cur && cur.endV === originV) {

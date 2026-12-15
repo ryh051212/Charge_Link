@@ -51,6 +51,10 @@ test('buildServiceLiveStatusSnapshot switches cleanly between district summary, 
   assert.equal(district.acRow.slots.length, 4)
   assert.equal(district.warningThresholdPct, 85)
   assert.equal(district.chargingSummary.streamTag, '待接实时流')
+  // 全区视图在充车辆数与在充枪数严格 1:1 一致，并单独保留本小时启动车次，杜绝「少车占多枪」矛盾
+  assert.equal(district.chargingSummary.currentChargingVehicles, district.chargingSummary.chargingGuns)
+  assert.ok(district.chargingSummary.hourlyStartVehicles > 0)
+  assert.match(district.chargingSummary.headlineText, /本时启动 \d+ 车次/)
 
   const openStation = buildServiceLiveStatusSnapshot({
     dayType: 'weekday',

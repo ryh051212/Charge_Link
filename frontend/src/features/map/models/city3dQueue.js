@@ -53,9 +53,11 @@ export function simulateStationDay(station, guns, hours, capacityKw) {
   const demandScale = 0.82 + (seed % 401) / 1000
   const slots = []
 
-  // 重复同一典型日预热，午夜继承在充和候充车辆。每站固定到达序列，回看与拖动顺序无关。
+  const warmupSeed = hashStringToSeed(`${station.id}|warmup`)
+
+  // 预热日与正式日分别使用独立确定性种子，既保证跨日独立随机到达又严格可复现，午夜自然继承在充与候充车辆。
   for (const offset of [-DAY, 0]) {
-    let cursor = seed
+    let cursor = offset < 0 ? warmupSeed : seed
     function random() {
       const sample = nextPrng(cursor)
       cursor = sample.nextSeed
@@ -80,11 +82,14 @@ export function simulateStationDay(station, guns, hours, capacityKw) {
           gap += -Math.log(1 - random())
           // 闭站前无法进场或需要等待超过一小时的来车按分流处理。
           if (start >= now + remaining || start - now > MAX_WAIT) continue
-          const charging = duration - dwell
+          const charging = Math.max(1, duration - dwell)
           const energy = (90 - initialSoc) / 100 * BATTERY_KWH
           const power = Math.min(server.gun.ratedKw * powerScale, energy * 60 / charging / DEFAULT_CHARGING_EFFICIENCY)
-          server.freeAt = Math.min(start + duration, now + remaining)
-          server.sessions.push({ start, finish: start + charging, end: server.freeAt, initialSoc, power })
+          const end = Math.min(start + duration, now + remaining)
+          // 闭站截断时同步约束充电结束时刻 finish <= end，保证剩余时长与充电状态一致
+          const finish = Math.min(start + charging, end)
+          server.freeAt = end
+          server.sessions.push({ start, finish, end, initialSoc, power })
         }
       }
       if (minute % QUEUE_STEP) continue

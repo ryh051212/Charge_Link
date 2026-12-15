@@ -631,6 +631,59 @@ export function buildDistrictAllZone(scenarioData) {
   }
 }
 
+function isGridBaselineCoveredAtLimit(base, limit) {
+  const baselineMinutes = typeof base?.baselineMinutes === 'number' && Number.isFinite(base.baselineMinutes)
+    ? base.baselineMinutes
+    : null
+  if (Math.abs(limit - FIXED_SITE_TRAVEL_LIMIT_MIN) < 1e-6 && typeof base?.baselineCovered === 'boolean') {
+    return base.baselineCovered
+  }
+  return base?.routeStatus !== 'distant_snap'
+    && baselineMinutes !== null
+    && baselineMinutes >= 0
+    && baselineMinutes <= limit
+}
+
+// 统一构建指定车程阈值下的基线覆盖集合与未舍入网格需求权重，供 evaluateSitePlan / 贪心 / 分支定界共用
+function buildZoneDemandContext(zoneGridIds, gridBaselines, demandByGridId, limit) {
+  let totalEstimatedDemand = 0
+  let blindEstimatedDemand = 0
+  let hasAnyBlindGrid = false
+  const baselineCoveredByGrid = new Map()
+
+  for (const gid of zoneGridIds) {
+    const covered = isGridBaselineCoveredAtLimit(gridBaselines?.[gid], limit)
+    baselineCoveredByGrid.set(gid, covered)
+    if (!covered) hasAnyBlindGrid = true
+    const val = demandByGridId?.[gid]
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      totalEstimatedDemand += val
+      if (!covered) blindEstimatedDemand += val
+    }
+  }
+
+  const useDemandWeight = totalEstimatedDemand > 1e-6 && (!hasAnyBlindGrid || blindEstimatedDemand > 1e-6)
+  const weightByGrid = new Map()
+  let totalWeight = 0
+  let baselineCoveredWeight = 0
+  for (const gid of zoneGridIds) {
+    const rawDemand = demandByGridId?.[gid]
+    const gridDemand = typeof rawDemand === 'number' && Number.isFinite(rawDemand) ? Math.max(0, rawDemand) : 0
+    const weight = useDemandWeight ? gridDemand : 1
+    weightByGrid.set(gid, weight)
+    totalWeight += weight
+    if (baselineCoveredByGrid.get(gid)) baselineCoveredWeight += weight
+  }
+
+  return {
+    useDemandWeight,
+    totalWeight,
+    baselineCoveredWeight,
+    baselineCoveredByGrid,
+    weightByGrid,
+  }
+}
+
 // L4 单方案覆盖评价（固定 10 分钟纯道路阈值，严格并集去重，每一格仅计一次）
 export function evaluateSitePlan({
   zoneGridIds = [],
@@ -648,20 +701,12 @@ export function evaluateSitePlan({
   // 统计片区总估算需求与未覆盖盲区需求；
   // 若总需求 > 0 且盲区存在非零需求，按需求指数加权计算；若盲区 POI 需求全为 0（纯城郊空白格），
   // 回退至等权网格空间覆盖口径并在界面如实说明，避免盲区收益全显 0.0% 误导空间判读。
-  let totalEstimatedDemand = 0
-  let blindEstimatedDemand = 0
-  for (const gid of zoneGridIds) {
-    const val = demandByGridId[gid]
-    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
-      totalEstimatedDemand += val
-      if (!gridBaselines[gid]?.baselineCovered) {
-        blindEstimatedDemand += val
-      }
-    }
-  }
-  const hasAnyBlindGrid = zoneGridIds.some(gid => !gridBaselines[gid]?.baselineCovered)
-  const useDemandWeight = totalEstimatedDemand > 1e-6 && (!hasAnyBlindGrid || blindEstimatedDemand > 1e-6)
-  const totalWeight = useDemandWeight ? totalEstimatedDemand : zoneGridIds.length
+  const {
+    useDemandWeight,
+    totalWeight,
+    baselineCoveredByGrid,
+    weightByGrid,
+  } = buildZoneDemandContext(zoneGridIds, gridBaselines, demandByGridId, limit)
 
   let baselineCoveredWeight = 0
   let planCoveredWeight = 0
@@ -679,14 +724,12 @@ export function evaluateSitePlan({
     }
     const rawDemand = demandByGridId[gid]
     const gridDemand = typeof rawDemand === 'number' && Number.isFinite(rawDemand) ? Math.max(0, rawDemand) : 0
-    const weight = useDemandWeight ? gridDemand : 1
+    const weight = weightByGrid.get(gid) ?? (useDemandWeight ? gridDemand : 1)
 
     const baselineMinutes = typeof base.baselineMinutes === 'number' && Number.isFinite(base.baselineMinutes)
       ? base.baselineMinutes
       : null
-    const baselineCovered = Math.abs(limit - FIXED_SITE_TRAVEL_LIMIT_MIN) < 1e-6
-      ? Boolean(base.baselineCovered)
-      : (base.routeStatus !== 'distant_snap' && baselineMinutes !== null && baselineMinutes >= 0 && baselineMinutes <= limit)
+    const baselineCovered = Boolean(baselineCoveredByGrid.get(gid))
 
     let bestCandidateId = null
     let bestCandidateMinutes = null
@@ -850,6 +893,7 @@ export function estimateCandidateSitingResources({
   landMode = 'coop',
   substations = [],
   zoneGridIds = [],
+  gridBaselines = null,
   demandByGridId = {},
   candidateTravelMinutes = {},
   travelLimitMinutes = FIXED_SITE_TRAVEL_LIMIT_MIN,
@@ -868,23 +912,53 @@ export function estimateCandidateSitingResources({
 
   let estimatedQueueMinutes = toNonNegativeFiniteOrNull(candidate.estimatedQueueMinutes)
   if (estimatedQueueMinutes === null) {
+    const limit = Number.isFinite(travelLimitMinutes) && travelLimitMinutes > 0
+      ? travelLimitMinutes
+      : FIXED_SITE_TRAVEL_LIMIT_MIN
     const times = candidateTravelMinutes?.[candidate.id] || {}
-    let reachableDemand = 0
+    const hasBaselines = Boolean(gridBaselines && typeof gridBaselines === 'object' && Object.keys(gridBaselines).length > 0)
+    let capturedDemand = 0
+
     for (const gid of zoneGridIds) {
       const m = times[gid]
       const d = demandByGridId?.[gid]
-      if (typeof m === 'number' && Number.isFinite(m) && m >= 0 && m <= travelLimitMinutes && typeof d === 'number' && Number.isFinite(d) && d > 0) {
-        reachableDemand += d
+      if (typeof m !== 'number' || !Number.isFinite(m) || m < 0 || m > limit || typeof d !== 'number' || !Number.isFinite(d) || d <= 0) {
+        continue
+      }
+      if (hasBaselines) {
+        const base = gridBaselines[gid]
+        const baseCovered = isGridBaselineCoveredAtLimit(base, limit)
+        if (!baseCovered) {
+          // 盲区网格缺乏既有竞争站，新站按距离衰减直接承接
+          capturedDemand += d * Math.max(0.45, Math.exp(-m / 12))
+        } else {
+          // 已覆盖网格存在既有站分担：按邻近引力 + 车程缩短分流系数估算新站实际获客
+          const proximityShare = 0.08 * Math.exp(-m / 5.5)
+          const baseMin = typeof base?.baselineMinutes === 'number' && Number.isFinite(base.baselineMinutes)
+            ? base.baselineMinutes
+            : null
+          const diversionShare = baseMin !== null && baseMin > m && baseMin > 0
+            ? Math.min(0.34, 0.42 * (baseMin - m) / baseMin)
+            : 0
+          capturedDemand += d * Math.min(0.42, proximityShare + diversionShare)
+        }
+      } else {
+        // 未提供基线时按竞争性距离衰减折算单站可获客份额，避免把全片区需求全部压到单站
+        capturedDemand += d * 0.15 * Math.exp(-m / 5.5)
       }
     }
-    // 按单枪服务负荷系数估算高峰平均排队时间：低负荷接近 1 分，高需求小站明显拉长
-    const hourlyRatio = reachableDemand / Math.max(1, breakdown.cfg.gunCount * 2.4)
+
+    // 按单枪功率修正小时周转能力（基准 120kW 快充 35 分钟/车次 ≈ 1.71 车/时），并限制合理排队上限（45 分钟）
+    const powerFactor = Math.max(0.75, Math.min(1.35, Math.sqrt(breakdown.cfg.gunPowerKw / 120)))
+    const hourlyGunCapacity = Math.max(1, breakdown.cfg.gunCount * (60 / 35) * powerFactor)
+    const peakHourlyArrivals = capturedDemand * 0.28
+    const hourlyRatio = peakHourlyArrivals / hourlyGunCapacity
     if (hourlyRatio <= 0.65) {
       estimatedQueueMinutes = roundTo(hourlyRatio * 2.4, 1)
     } else if (hourlyRatio <= 1.0) {
       estimatedQueueMinutes = roundTo(1.56 + ((hourlyRatio - 0.65) / 0.35) * 5.94, 1)
     } else {
-      estimatedQueueMinutes = roundTo(7.5 + (hourlyRatio - 1.0) * 14, 1)
+      estimatedQueueMinutes = roundTo(Math.min(45, 7.5 + (hourlyRatio - 1.0) * 14), 1)
     }
   }
 
@@ -998,115 +1072,178 @@ export function solveConstrainedGreedyMaxCoverage({
     }
   }
 
-  const selectedIds = []
-  const rounds = []
-  let usedBudgetWan = 0
-  let usedTransformerKva = 0
-  let currentEval = evaluateSitePlan({
+  const limit = Number.isFinite(travelLimitMinutes) && travelLimitMinutes > 0
+    ? travelLimitMinutes
+    : FIXED_SITE_TRAVEL_LIMIT_MIN
+  const zoneCtx = buildZoneDemandContext(zoneGridIds, gridBaselines, demandByGridId, limit)
+  const { totalWeight, baselineCoveredWeight, baselineCoveredByGrid, weightByGrid } = zoneCtx
+
+  // 预构建各合规候选在阈值内覆盖的「建前未覆盖网格」集合，用未舍入浮点权重直接算边际，消除 0.1 量化截断
+  const coverableByCandId = new Map()
+  for (const cand of eligibleCandidates) {
+    const times = candidateTravelMinutes?.[cand.id] || {}
+    const coverList = []
+    for (const gid of zoneGridIds) {
+      if (baselineCoveredByGrid.get(gid)) continue
+      const m = times[gid]
+      if (typeof m === 'number' && Number.isFinite(m) && m >= 0 && m <= limit) {
+        coverList.push(gid)
+      }
+    }
+    coverableByCandId.set(cand.id, coverList)
+  }
+
+  function runGreedyPass(strategy) {
+    const passSelectedIds = []
+    const passSelectedSet = new Set()
+    const passCoveredNew = new Set()
+    const passRounds = []
+    let passCoveredWeight = baselineCoveredWeight
+    let usedBudgetWan = 0
+    let usedTransformerKva = 0
+    let passStoppedReason = budget === 0 ? 'budget_zero' : 'budget_reached'
+
+    for (let roundIdx = 1; roundIdx <= budget; roundIdx += 1) {
+      const notSelected = eligibleCandidates.filter(c => !passSelectedSet.has(c.id))
+      if (notSelected.length === 0) {
+        passStoppedReason = 'no_eligible_candidates'
+        break
+      }
+
+      const remaining = notSelected.filter((cand) => {
+        const res = resourceByCandidateId[cand.id] || cand
+        const cost = Number(res.capexWan) || 0
+        const kva = Number(res.transformerLoadKva) || 0
+        if (maxBudget != null && usedBudgetWan + cost > maxBudget + 1e-6) return false
+        if (maxTotalKva != null && usedTransformerKva + kva > maxTotalKva + 1e-6) return false
+        return true
+      })
+      if (remaining.length === 0) {
+        passStoppedReason = 'resource_limit_reached'
+        break
+      }
+
+      let bestPick = null
+      for (const cand of remaining) {
+        const coverList = coverableByCandId.get(cand.id) || []
+        let marginalDemand = 0
+        const newGrids = []
+        for (const gid of coverList) {
+          if (passCoveredNew.has(gid)) continue
+          const w = weightByGrid.get(gid) || 0
+          marginalDemand += w
+          newGrids.push(gid)
+        }
+        if (marginalDemand <= 1e-9) continue
+
+        let rankScore = marginalDemand
+        if (strategy === 'density') {
+          const res = resourceByCandidateId[cand.id] || cand
+          const cost = Number(res.capexWan) || 0
+          const kva = Number(res.transformerLoadKva) || 0
+          let costRatio = 0
+          if (maxBudget != null && maxBudget > 0) costRatio = Math.max(costRatio, cost / maxBudget)
+          if (maxTotalKva != null && maxTotalKva > 0) costRatio = Math.max(costRatio, kva / maxTotalKva)
+          rankScore = costRatio <= 1e-9 ? Infinity : marginalDemand / costRatio
+        }
+
+        if (!bestPick) {
+          bestPick = { candidate: cand, rankScore, marginalDemand, newGrids }
+        } else {
+          const sameScore = (
+            (!Number.isFinite(rankScore) && !Number.isFinite(bestPick.rankScore))
+            || Math.abs(rankScore - bestPick.rankScore) <= 1e-9
+          )
+          const sameGain = Math.abs(marginalDemand - bestPick.marginalDemand) <= 1e-9
+          const isBetter = (
+            (!sameScore && rankScore > bestPick.rankScore)
+            || (sameScore && !sameGain && marginalDemand > bestPick.marginalDemand)
+            || (sameScore && sameGain && newGrids.length > bestPick.newGrids.length)
+            || (
+              sameScore
+              && sameGain
+              && newGrids.length === bestPick.newGrids.length
+              && cand.id.localeCompare(bestPick.candidate.id) < 0
+            )
+          )
+          if (isBetter) {
+            bestPick = { candidate: cand, rankScore, marginalDemand, newGrids }
+          }
+        }
+      }
+
+      if (!bestPick) {
+        passStoppedReason = 'no_positive_gain'
+        break
+      }
+
+      const prevPct = totalWeight > 0 ? roundTo((passCoveredWeight / totalWeight) * 100, 1) : 0
+      const chosenRes = resourceByCandidateId[bestPick.candidate.id] || bestPick.candidate
+      usedBudgetWan += Number(chosenRes.capexWan) || 0
+      usedTransformerKva += Number(chosenRes.transformerLoadKva) || 0
+
+      passSelectedIds.push(bestPick.candidate.id)
+      passSelectedSet.add(bestPick.candidate.id)
+      for (const gid of bestPick.newGrids) passCoveredNew.add(gid)
+      passCoveredWeight += bestPick.marginalDemand
+
+      const nextPct = totalWeight > 0 ? roundTo((passCoveredWeight / totalWeight) * 100, 1) : 0
+      passRounds.push({
+        round: roundIdx,
+        candidateId: bestPick.candidate.id,
+        candidateCode: bestPick.candidate.code,
+        candidateName: bestPick.candidate.name,
+        marginalDemand: roundTo(bestPick.marginalDemand, 1),
+        marginalPctPoints: roundTo(nextPct - prevPct, 1),
+        marginalGrids: bestPick.newGrids.length,
+        newlyCoveredGridIds: bestPick.newGrids,
+        cumulativeCoveragePct: nextPct,
+        remainingGapDemand: roundTo(Math.max(0, totalWeight - passCoveredWeight), 1),
+      })
+    }
+
+    return {
+      selectedIds: passSelectedIds,
+      rounds: passRounds,
+      stoppedReason: passStoppedReason,
+      totalGain: passCoveredWeight - baselineCoveredWeight,
+      newGridCount: passCoveredNew.size,
+    }
+  }
+
+  let bestPass = runGreedyPass('gain')
+  if (maxBudget != null || maxTotalKva != null) {
+    // 带预算/配变容量上限时同步跑「单位资源性价比贪心」，两路取优防止单座高价站占满预算
+    const densityPass = runGreedyPass('density')
+    const gainDiff = densityPass.totalGain - bestPass.totalGain
+    const densityBetter = (
+      gainDiff > 1e-9
+      || (Math.abs(gainDiff) <= 1e-9 && densityPass.newGridCount > bestPass.newGridCount)
+      || (
+        Math.abs(gainDiff) <= 1e-9
+        && densityPass.newGridCount === bestPass.newGridCount
+        && densityPass.selectedIds.length < bestPass.selectedIds.length
+      )
+    )
+    if (densityBetter) bestPass = densityPass
+  }
+
+  const finalEval = evaluateSitePlan({
     zoneGridIds,
     gridBaselines,
     candidateTravelMinutes,
     demandByGridId,
-    selectedCandidateIds: [],
-    travelLimitMinutes,
+    selectedCandidateIds: bestPass.selectedIds,
+    travelLimitMinutes: limit,
   })
 
-  let stoppedReason = budget === 0 ? 'budget_zero' : 'budget_reached'
-
-  for (let roundIdx = 1; roundIdx <= budget; roundIdx += 1) {
-    const notSelected = eligibleCandidates.filter(c => !selectedIds.includes(c.id))
-    if (notSelected.length === 0) {
-      stoppedReason = 'no_eligible_candidates'
-      break
-    }
-
-    const remaining = notSelected.filter((cand) => {
-      const res = resourceByCandidateId[cand.id] || cand
-      const cost = Number(res.capexWan) || 0
-      const kva = Number(res.transformerLoadKva) || 0
-      if (maxBudget != null && usedBudgetWan + cost > maxBudget + 1e-6) return false
-      if (maxTotalKva != null && usedTransformerKva + kva > maxTotalKva + 1e-6) return false
-      return true
-    })
-    if (remaining.length === 0) {
-      stoppedReason = 'resource_limit_reached'
-      break
-    }
-
-    let bestPick = null
-    for (const cand of remaining) {
-      const nextIds = [...selectedIds, cand.id]
-      const trialEval = evaluateSitePlan({
-        zoneGridIds,
-        gridBaselines,
-        candidateTravelMinutes,
-        demandByGridId,
-        selectedCandidateIds: nextIds,
-        travelLimitMinutes,
-      })
-      const marginalDemand = roundTo(trialEval.gainedDemand - currentEval.gainedDemand, 3)
-      const marginalGrids = trialEval.newlyCoveredGridCount - currentEval.newlyCoveredGridCount
-      const marginalPctPoints = roundTo(trialEval.planCoveragePct - currentEval.planCoveragePct, 1)
-
-      if (marginalDemand <= 0) continue
-
-      if (
-        !bestPick
-        || marginalDemand > bestPick.marginalDemand + 1e-6
-        || (
-          Math.abs(marginalDemand - bestPick.marginalDemand) <= 1e-6
-          && marginalGrids > bestPick.marginalGrids
-        )
-        || (
-          Math.abs(marginalDemand - bestPick.marginalDemand) <= 1e-6
-          && marginalGrids === bestPick.marginalGrids
-          && cand.id.localeCompare(bestPick.candidate.id) < 0
-        )
-      ) {
-        bestPick = {
-          candidate: cand,
-          trialEval,
-          marginalDemand,
-          marginalGrids,
-          marginalPctPoints,
-        }
-      }
-    }
-
-    if (!bestPick) {
-      stoppedReason = 'no_positive_gain'
-      break
-    }
-
-    const prevCoveredSet = new Set(currentEval.newlyCoveredGridIds)
-    const roundNewGrids = bestPick.trialEval.newlyCoveredGridIds.filter(gid => !prevCoveredSet.has(gid))
-    const chosenRes = resourceByCandidateId[bestPick.candidate.id] || bestPick.candidate
-    usedBudgetWan += Number(chosenRes.capexWan) || 0
-    usedTransformerKva += Number(chosenRes.transformerLoadKva) || 0
-
-    selectedIds.push(bestPick.candidate.id)
-    currentEval = bestPick.trialEval
-    rounds.push({
-      round: roundIdx,
-      candidateId: bestPick.candidate.id,
-      candidateCode: bestPick.candidate.code,
-      candidateName: bestPick.candidate.name,
-      marginalDemand: roundTo(bestPick.marginalDemand, 1),
-      marginalPctPoints: bestPick.marginalPctPoints,
-      marginalGrids: bestPick.marginalGrids,
-      newlyCoveredGridIds: roundNewGrids,
-      cumulativeCoveragePct: currentEval.planCoveragePct,
-      remainingGapDemand: currentEval.remainingGapDemand,
-    })
-  }
-
   return {
-    selectedIds,
-    rounds,
-    stoppedReason,
-    evaluation: currentEval,
+    selectedIds: bestPass.selectedIds,
+    rounds: bestPass.rounds,
+    stoppedReason: bestPass.stoppedReason,
+    evaluation: finalEval,
     rejectedCandidates,
-    resourceUsage: summarizeResourceUsage(selectedIds, resourceByCandidateId, safeConstraints),
+    resourceUsage: summarizeResourceUsage(bestPass.selectedIds, resourceByCandidateId, safeConstraints),
   }
 }
 
@@ -1128,6 +1265,9 @@ export function solveExactMaxCoverage({
   const safeConstraints = constraints || {}
   const maxBudget = safeConstraints.maxBudgetWan ?? null
   const maxTotalKva = safeConstraints.maxTotalTransformerKva ?? null
+  const limit = Number.isFinite(travelLimitMinutes) && travelLimitMinutes > 0
+    ? travelLimitMinutes
+    : FIXED_SITE_TRAVEL_LIMIT_MIN
 
   const greedySeed = solveConstrainedGreedyMaxCoverage({
     zoneGridIds,
@@ -1137,33 +1277,24 @@ export function solveExactMaxCoverage({
     candidateTravelMinutes,
     demandByGridId,
     maxStations: budget,
-    travelLimitMinutes,
+    travelLimitMinutes: limit,
     constraints: safeConstraints,
     resourceByCandidateId,
   })
 
-  // 建立建前尚未覆盖的有效网格表（带需求权重），便于位集合增量累加
+  // 与 evaluateSitePlan / 贪心严格共用同一套按 limit 重算的基线覆盖集合与未舍入需求权重
+  const { baselineCoveredByGrid, weightByGrid } = buildZoneDemandContext(
+    zoneGridIds,
+    gridBaselines,
+    demandByGridId,
+    limit,
+  )
   const uncoveredGrids = []
   const demandWeights = []
   let hasAnyZeroOrValid = false
-  let totalValidDemand = 0
-  let blindDemand = 0
   for (const gid of zoneGridIds) {
-    const val = demandByGridId?.[gid]
-    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
-      totalValidDemand += val
-      if (!gridBaselines?.[gid]?.baselineCovered) blindDemand += val
-    }
-  }
-  const hasAnyBlindGrid = zoneGridIds.some(gid => !gridBaselines?.[gid]?.baselineCovered)
-  const useDemandWeight = totalValidDemand > 1e-6 && (!hasAnyBlindGrid || blindDemand > 1e-6)
-
-  for (const gid of zoneGridIds) {
-    if (gridBaselines?.[gid]?.baselineCovered) continue
-    const rawDemand = demandByGridId?.[gid]
-    const w = useDemandWeight
-      ? (typeof rawDemand === 'number' && Number.isFinite(rawDemand) ? Math.max(0, rawDemand) : 0)
-      : 1
+    if (baselineCoveredByGrid.get(gid)) continue
+    const w = weightByGrid.get(gid) || 0
     if (w > 0) hasAnyZeroOrValid = true
     uncoveredGrids.push(gid)
     demandWeights.push(w)
@@ -1180,13 +1311,10 @@ export function solveExactMaxCoverage({
     }
   }
 
-  const limit = Number.isFinite(travelLimitMinutes) && travelLimitMinutes > 0
-    ? travelLimitMinutes
-    : FIXED_SITE_TRAVEL_LIMIT_MIN
-
   const rejectedSet = new Set(greedySeed.rejectedCandidates.map(r => r.candidateId))
   const nGrids = uncoveredGrids.length
   const items = []
+  const itemById = new Map()
   for (const cand of candidates) {
     const ver = evaluateCandidateVerification(cand, checklistByCandidateId[cand.id])
     if (!ver.eligible || rejectedSet.has(cand.id)) continue
@@ -1202,20 +1330,35 @@ export function solveExactMaxCoverage({
     }
     if (soloGain <= 0) continue
     const res = resourceByCandidateId[cand.id] || cand
-    items.push({
+    const item = {
       id: cand.id,
       coveredIndices,
       soloGain,
       gridCount: coveredIndices.length,
       cost: Number(res.capexWan) || 0,
       kva: Number(res.transformerLoadKva) || 0,
-    })
+    }
+    items.push(item)
+    itemById.set(cand.id, item)
   }
   items.sort((a, b) => (b.soloGain - a.soloGain) || (b.gridCount - a.gridCount) || a.id.localeCompare(b.id))
 
+  // 用未舍入的精确权重重算贪心种子下界，杜绝 0.1 向上舍入虚高 bestGain 导致剪掉真正全局最优解
   const seedSorted = [...greedySeed.selectedIds].sort()
-  let bestGain = greedySeed.evaluation?.gainedDemand ?? 0
-  let bestGridCount = greedySeed.evaluation?.newlyCoveredGridCount ?? 0
+  const seedCoveredMask = new Uint8Array(nGrids)
+  let bestGain = 0
+  let bestGridCount = 0
+  for (const cid of seedSorted) {
+    const item = itemById.get(cid)
+    if (!item) continue
+    for (const gi of item.coveredIndices) {
+      if (seedCoveredMask[gi] === 0) {
+        seedCoveredMask[gi] = 1
+        bestGain += demandWeights[gi]
+        bestGridCount += 1
+      }
+    }
+  }
   let bestIds = seedSorted
 
   const coveredCount = new Int32Array(nGrids)

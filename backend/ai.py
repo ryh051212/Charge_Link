@@ -661,17 +661,58 @@ def inspect_grid_demand_for_ai(
     }
 
 
+def _resolve_baseline_travel_minutes(info: dict[str, Any], threshold_minutes: float = 10.0) -> tuple[float | None, bool]:
+    """与前端 siteSelection.js 同口径解析网格基线车程（分钟）及在指定阈值下是否已覆盖。"""
+    if not isinstance(info, dict):
+        return None, False
+    if info.get("routeStatus") == "distant_snap":
+        return None, False
+
+    raw_minutes = info.get("baselineMinutes")
+    has_finite_minutes = (
+        isinstance(raw_minutes, (int, float))
+        and not isinstance(raw_minutes, bool)
+        and math.isfinite(raw_minutes)
+        and raw_minutes >= 0
+    )
+    baseline_min: float | None
+    if has_finite_minutes:
+        baseline_min = float(raw_minutes)
+    elif info.get("baselineCovered") is True:
+        baseline_min = 0.0
+    else:
+        baseline_min = None
+
+    if abs(threshold_minutes - 10.0) < 1e-6 and isinstance(info.get("baselineCovered"), bool):
+        is_covered = info["baselineCovered"]
+        if not is_covered and baseline_min is not None and baseline_min <= 10.0:
+            baseline_min = None
+        return baseline_min, is_covered
+
+    is_covered = baseline_min is not None and baseline_min <= threshold_minutes
+    return baseline_min, is_covered
+
+
 def build_weighted_siting_inputs(
     l01_raw: dict[str, Any],
     actual_scenario: str,
     region: str | None = None,
     *,
     require_coordinates: bool = True,
+    threshold_minutes: float = 10.0,
 ) -> tuple[list[SitingGridInput], list[SitingCandidateInput], dict[str, dict[str, Any]], bool]:
     """构建与前端 siteSelection.js 同口径的需求加权选址输入（缺少需求数据时回退等权）。"""
     grid_baselines = l01_raw.get("gridBaselines") or {}
     candidates_raw = l01_raw.get("candidates") or []
     travel_map = l01_raw.get("candidateTravelMinutes") or {}
+    safe_threshold = (
+        float(threshold_minutes)
+        if isinstance(threshold_minutes, (int, float))
+        and not isinstance(threshold_minutes, bool)
+        and math.isfinite(threshold_minutes)
+        and threshold_minutes > 0
+        else 10.0
+    )
 
     snap = get_scenario_demand_snapshot(actual_scenario, region=region)
     demand_map: dict[str, float] = {}
@@ -681,22 +722,23 @@ def build_weighted_siting_inputs(
             for gid, detail in snap["details_by_grid_id"].items()
         }
 
-    total_demand = sum(max(0.0, demand_map.get(str(gid), 0.0)) for gid in grid_baselines)
-    blind_demand = sum(
-        max(0.0, demand_map.get(str(gid), 0.0))
+    resolved_baselines: dict[str, tuple[float | None, bool]] = {
+        str(gid): _resolve_baseline_travel_minutes(info, safe_threshold)
         for gid, info in grid_baselines.items()
-        if info.get("baselineCovered") is not True
+    }
+    total_demand = sum(max(0.0, demand_map.get(gid, 0.0)) for gid in resolved_baselines)
+    blind_demand = sum(
+        max(0.0, demand_map.get(gid, 0.0))
+        for gid, (_, is_covered) in resolved_baselines.items()
+        if not is_covered
     )
-    has_any_blind = any(info.get("baselineCovered") is not True for info in grid_baselines.values())
+    has_any_blind = any(not is_covered for _, is_covered in resolved_baselines.values())
     use_demand_weight = bool(demand_map) and total_demand > 1e-6 and (not has_any_blind or blind_demand > 1e-6)
 
     grids: list[SitingGridInput] = []
-    for gid, info in grid_baselines.items():
-        covered = info.get("baselineCovered") is True
-        minutes = info.get("baselineMinutes")
-        baseline_min = float(minutes) if covered and isinstance(minutes, (int, float)) else None
-        weight = max(0.0, float(demand_map.get(str(gid), 0.0))) if use_demand_weight else 1.0
-        grids.append(SitingGridInput(grid_id=str(gid), demand=weight, baseline_travel_minutes=baseline_min))
+    for gid, (baseline_min, _) in resolved_baselines.items():
+        weight = max(0.0, float(demand_map.get(gid, 0.0))) if use_demand_weight else 1.0
+        grids.append(SitingGridInput(grid_id=gid, demand=weight, baseline_travel_minutes=baseline_min))
 
     candidate_by_id: dict[str, dict[str, Any]] = {}
     candidates: list[SitingCandidateInput] = []
@@ -740,6 +782,7 @@ def run_siting_plan_for_ai(
         raw,
         actual_scenario,
         region=region,
+        threshold_minutes=safe_threshold,
     )
 
     try:
@@ -797,9 +840,12 @@ _STATION_TIER_COST_PROFILE: dict[str, dict[str, float]] = {
 
 _REJECT_REASON_LABELS: dict[str, str] = {
     "budget_exceeded": "超出总预算上限",
+    "total_transformer_exceeded": "超出配变总容量上限",
     "transformer_total_exceeded": "超出配变总容量上限",
     "transformer_capacity_exceeded": "单站配变容量不足",
     "queue_limit_exceeded": "高峰排队超出上限",
+    "missing_capex_for_budget": "缺少单站建设投资估算，无法核验预算上限",
+    "missing_transformer_load": "缺少单站配变负荷估算，无法核验配变上限",
 }
 
 
@@ -829,6 +875,7 @@ def optimize_siting_plan_for_ai(
         raw,
         actual_scenario,
         region=region,
+        threshold_minutes=safe_threshold,
     )
 
     # 结合片区地价系数与候选点覆盖需求负荷，估算单站建设投资、配变容量与高峰排队时长
@@ -864,16 +911,15 @@ def optimize_siting_plan_for_ai(
             )
         )
 
+    def _valid_non_neg(value: float | None) -> float | None:
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0:
+            return float(value)
+        return None
+
     constraints = SitingConstraints(
-        max_budget_wan=max_budget_wan if isinstance(max_budget_wan, (int, float)) and max_budget_wan >= 0 else None,
-        max_total_transformer_kva=(
-            max_total_transformer_kva
-            if isinstance(max_total_transformer_kva, (int, float)) and max_total_transformer_kva >= 0
-            else None
-        ),
-        max_queue_minutes=(
-            max_queue_minutes if isinstance(max_queue_minutes, (int, float)) and max_queue_minutes >= 0 else None
-        ),
+        max_budget_wan=_valid_non_neg(max_budget_wan),
+        max_total_transformer_kva=_valid_non_neg(max_total_transformer_kva),
+        max_queue_minutes=_valid_non_neg(max_queue_minutes),
     )
 
     try:

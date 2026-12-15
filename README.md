@@ -858,3 +858,99 @@ L01 v3 的八组资产位于 `Cl资产整理/99_新数据待整理/魏都区新�
 ```
 
 - **本轮验证**（`D:\jstrae\项目学习\ChargeLink` 执行 `npm run quality`）：项目结构（373 条引用）、生产构建（Vite 1.92s）、前端测试（185 条测试全过，含 `tests/frontend/auth-api.test.mjs` 新增 `login` 超时与 `502` 状态透传断言）、后端测试（91 passed / 0 failed，含 `tests/backend/test_auth.py` 新增 DSN 单次建表与 SSE 关闭唤醒用例）全部通过。
+
+### 第三层核心算法修复（第一批：求解器、L5 预算敏感性与多城市 ETL/泰森拓扑，2026-12-15）
+
+针对核心选址优化求解器、L5 预算敏感性与离线 ETL/泰森边界拼环进行第一批数学与拓扑修复：
+
+```text
+① 前后端选址求解器与候选排队量纲修正
+   ├─ frontend/src/features/sites/models/siteSelection.js + frontend/src/App.vue：
+   │  ├─ 提取 isGridBaselineCoveredAtLimit / buildZoneDemandContext 供 evaluateSitePlan / 贪心 / 分支定界共用；solveExactMaxCoverage 改按 travelLimitMinutes 重算基线并用未舍入权重重算贪心下界，消除 0.1 向上舍入误剪全局最优解
+   │  ├─ solveConstrainedGreedyMaxCoverage 改用未舍入网格权重增量与 1e-9 容差破平（不再丢失 <0.05 正增益）；在开启预算/配变容量约束时双路对照「绝对增益」与「单位瓶颈资源性价比」取优
+   │  └─ estimateCandidateSitingResources 接收 gridBaselines，区分盲区承接与已覆盖区分流折减，并按单枪功率周转能力与 45 分钟上限核算高峰排队，消除城区动辄 100–600 分钟量纲失真
+   └─ backend/siting.py :: solve_constrained_greedy_max_coverage()：
+      └─ 贪心破平补齐 1e-9 浮点容差；带 max_budget_wan / max_total_transformer_kva 约束时与前端同口径启用「绝对增益 vs 单位瓶颈资源性价比」双路取优
+↓
+② L5 敏感性预算单调性与性价比双路对齐
+   └─ frontend/src/features/sites/models/siteSensitivity.js :: solveSensitivityGreedy / buildBudgetSensitivity：
+      ├─ 预算约束下同步启用绝对增益与单位造价性价比双路取优，并改用未舍入累加 CAPEX 判预算
+      └─ 锚定模式下低于当前方案总价的预算档保持基线并标为 isBelowAnchor（不再偷切自由寻优造成加预算覆盖率反跌）
+↓
+③ 多城市 ETL 需求权重遍历与泰森 4 度交汇点拓扑修正
+   ├─ scripts/lib/region-etl.mjs：修复 detailsByGridId（Map）被 Object.entries 读空导致 region_summary.json 静默退化为等权计数的问题；为 cleanLabelSpeckles 传入各营业站主格保护集；为 gridBaselines 补齐 routeStatus 字段
+   └─ scripts/lib/voronoi-grid.mjs :: buildSmoothPartitionGeometries()：在平滑/RDP 前保存共享弧原始网格首尾切向，并修正 pickBestNextArc 在 4 度棋盘交汇点按入边反向最小顺时针扫角（紧贴左侧连通块）拼环，避免跨角产生自交 8 字单环
+```
+
+- **本轮验证**（`D:\jstrae\项目学习\ChargeLink` 执行 `npm run quality`）：项目结构（374 条引用）、生产构建（Vite 2.04s）、前端测试（190 passed / 0 failed，新增分支定界反例、非 10 分阈值基线、性价比双路、排队量纲、L5 锚定预算单调性与 4 度棋盘泰森拼环用例）、后端测试（92 passed / 0 failed，新增预算性价比双路与浮点容差破平用例）全部通过。
+
+### 第三层核心算法修复（第二批：有向路网禁转、反向 Dijkstra、SDF 内洞与 AABB 索引，2026-12-15）
+
+继续修复有向路网最短路、OSM 禁转语义、可建性有符号距离与超长路段吸附中的四类几何/图论缺陷：
+
+```text
+① OSM 禁转规则与反向 Dijkstra 首段边保真
+   ├─ scripts/lib/site-selection-router.mjs :: buildTurnRestrictions / allowedTurn()：
+   │  ├─ 单线双向路 no_u_turn / only_u_turn 按 viaNode|fromWay 严格判定 isSameWayUturn，only_u_turn 禁止非掉头的一切直行与岔路
+   │  └─ 双幅分隔主干道（fromWay !== toWay）的 no_u_turn / only_u_turn 归入 forbidden / only，不再漏判平行单行道掉头
+   ├─ scripts/lib/site-selection-router.mjs :: runReverseNodeCosts / runMultiSourceReverseNodeCosts / computeTravelSecondsFromSnap()：
+   │  ├─ 反向搜索按入射有向边记录合法转向后的最短剩余耗时（byIncomingEdge / edgeCosts），确保起点第一段边同样严守禁转规则
+   │  └─ 目标吸附在有向边终点（fraction === 1，如单行道末端路口）时同步向终点节点 bIdx 以 nextIdx = -1 起播
+   └─ scripts/lib/region-etl.mjs + scripts/data/build-service-voronoi-10min.mjs + scripts/data/build-road-speed-scenarios.mjs：
+      └─ 同步补齐 fraction === 1 终点起播与按入射边消费禁转合法代价
+↓
+② 可建性 SDF 内洞距离与路段 AABB 空间索引
+   ├─ scripts/lib/site-selection-router.mjs :: signedDistanceToMetricPolygon()：遍历外环与全部内洞（rings[0..n-1]），消除建筑中庭/江心洲退距失真
+   └─ scripts/lib/site-selection-router.mjs + scripts/lib/region-etl.mjs :: SpatialGrid (insertBox / queryBoxRadius)：
+      └─ 路段索引由中点入桶升级为包围盒（AABB）多桶入库，并改用精确点到线段距离，消除超长直线干道/高速被漏吸与漏退让的问题
+```
+
+- **本轮验证**（`D:\jstrae\项目学习\ChargeLink` 执行 `npm run quality`）：项目结构（374 条引用）、生产构建（Vite 1.51s）、前端测试（192 passed / 0 failed，在 `tests/frontend/site-selection-data.test.mjs` 新增单/双幅禁转、反向 Dijkstra 首段禁转与 `fraction=1` 终点起播、回字形建筑内洞 SDF 与 3km 超长路段 AABB 吸附回归用例）、后端测试（92 passed / 0 failed）全部通过。
+
+### 第三层核心算法修复（第三批：需求守恒、加权公平性、建后财务与仿真边界，2026-12-15）
+
+收尾修复需求模型舍入守恒、空间公平性/不可达盲区车程、多城市财务缩放与 NPV 物理上限、以及实况车枪一致性和 3D 排队仿真边界：
+
+```text
+① 需求守恒与空间公平性 / 不可达盲区车程修正
+   ├─ frontend/src/features/map/models/gridDemand.js：
+   │  ├─ summarizeGridFunctionalFeature 改用未舍入比例判定单一主导（>= 0.5），与 backend/demand.py 对齐
+   │  └─ estimatedOwnerScale 改为先对五类未舍入车主数求和再舍入总计，并透出 vehicleScaleFactor
+   └─ frontend/src/features/sites/models/sitePostImpact.js :: computeGiniCoefficient / computeSpatialCoverageAndEquity()：
+      ├─ 扩展 computeGiniCoefficient(values, weights) 支持按需求加权的离散基尼系数（保持单参向后兼容）
+      └─ 不可达格统一按 30 分钟探索上限计分（对齐 MAX_EXPLORE_SEC = 1800s），建前不可达→建后可达盲区计入平均车程改善与 unlockedUnreachableCount
+↓
+② 多城市财务缩放、分流流量量纲与 10 年 NPV 物理供电上限
+   ├─ frontend/src/features/sites/models/sitePostImpact.js + frontend/src/App.vue：
+   │  ├─ computePlanInvestment / allocatePlanChargingStarts 透传研究区 evTotalVehicles / vehicleScaleFactor，使多站充电车次与收益随城市 EV 保有量正确缩放
+   │  ├─ computePlanStationRelief 同步统计盲区补盲潜在车主 infillOwners，buildSiteDecisionImpact 在单站时保持补盲与分流同量纲
+   │  └─ buildSiteDecisionImpact 仅对多站按 36 kWh/车次折算的电量做 25.9/36 归一（不再误砍单站 24h 功率积分电量），且 10 年增长受站点同时装机供电能力（85% 日均极限）封顶并输出 maxAnnualGrossRevWan / capacityCappedIn10Yr
+↓
+③ 服务实况车枪物理一致与 3D 排队仿真闭站截断保护
+   ├─ frontend/src/features/service/models/serviceLiveStatus.js :: buildServiceLiveStatusSnapshot()：
+   │  └─ 全区视图 currentChargingVehicles 严格对齐 chargingGuns（1 车 1 枪），将 S02 每小时启动车次独立记为 hourlyStartVehicles，消除「少车占多枪」矛盾
+   └─ frontend/src/features/map/models/city3dQueue.js :: simulateStationDay()：
+      └─ 预热日改用派生确定性种子（与正式日解耦且保持可复现），保护 charging >= 1，并在闭站截断时同步约束 finish <= end
+```
+
+- **本轮验证**（`D:\jstrae\项目学习\ChargeLink` 执行 `npm run quality`）：项目结构（374 条引用）、生产构建（Vite 1.64s）、前端测试（194 passed / 0 failed，新增需求加权基尼、不可达盲区解锁车程、多城市 EV 2× 缩放、单站功率积分电量与 10 年 NPV 物理封顶、全区车枪 1:1 一致及闭站 `finish <= end` 回归断言）、后端测试（92 passed / 0 failed）全部通过。
+
+### 第三层全面交付验证与尾项修复（前后端对账、API 校验与 AI 阈值口径，2026-12-15）
+
+在第三层三批算法修复后执行跨语言全量对账（魏都区 + 郑州龙子湖 434 格需求指数与 8 组 8/10/12 分钟及约束选址求解）、8 情景不变量扫描、95,260 条 3D 排队会话边界校验、48 小时服务实况校验及 FastAPI / AI 工具联调，定位并修复 3 项交付前遗留问题：
+
+```text
+① FastAPI 约束优化接口空值校验修复
+   └─ backend/routers/siting.py :: ResourceUsageSummary：
+      └─ 将 total_capex_wan / total_transformer_kva 放宽为 float | None，与 backend/siting.py::_summarize_resource_usage 区分「缺失 null」与「0」的语义一致，修复候选点省略造价或配变负荷时 POST /api/siting/optimize 触发 HTTP 500 ValidationError 的问题
+↓
+② AI 选址工具非 10 分钟阈值基线与淘汰原因中文映射对齐
+   └─ backend/ai.py :: _resolve_baseline_travel_minutes / build_weighted_siting_inputs / _REJECT_REASON_LABELS：
+      ├─ 改为按传入 threshold_minutes 解析基线车程，保留 routeStatus === 'ok' 且 >10 分钟的有限基线耗时、屏蔽 distant_snap 伪可达（与前端 siteSelection.js::isGridBaselineCoveredAtLimit 完全同口径），修复 >10 分钟阈值下（如郑州龙子湖 12 分钟）基线覆盖率停滞在 10 分钟的问题
+      ├─ 为 optimize_siting_plan_for_ai 补齐 bool / 非有限浮点约束值过滤
+      └─ 将 _REJECT_REASON_LABELS 对齐 backend/siting.py 实际错误码（补齐 total_transformer_exceeded / missing_capex_for_budget / missing_transformer_load）
+```
+
+- **最终交付验证**（`D:\jstrae\项目学习\ChargeLink` 执行 `npm run quality` + 实数跨语言对账）：
+  - 质量检查：项目结构（374 条引用）、生产构建（Vite 1.62s）、前端测试（194 passed / 0 failed）、后端测试（94 passed / 0 failed，新增 `POST /api/siting/optimize` 空配变总额回归用例与 AI 非 10 分钟阈值/`distant_snap` 回归用例）全部通过。
+  - 实数跨语言对账：魏都区（182 格）+ 郑州龙子湖（35 格）工作日夜间/上午共 434 格 `gridDemand.js` vs `backend/demand.py` 零误差（`demandIndex`、`estimatedOwnerScale`、`poiCount`、`stationCount` 与主导功能分类 100% 对齐）；8 组贪心 + 分支定界精确选址（8m / 10m / 12m / 预算+配变约束）JS 与 Python 选点序列与新增需求完全一致。

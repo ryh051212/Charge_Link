@@ -576,8 +576,8 @@ function pointInMetricRings(px, py, rings) {
   return true
 }
 
-// 计算点到平面米制多边形的有符号距离：多边形内部为负值，外部为正值
-function signedDistanceToMetricPolygon(px, py, poly, margin) {
+// 计算点到平面米制多边形的有符号距离：多边形内部为负值，外部为正值（遍历外环与全部内洞）
+export function signedDistanceToMetricPolygon(px, py, poly, margin) {
   if (
     px < poly.minX - margin
     || px > poly.maxX + margin
@@ -588,12 +588,14 @@ function signedDistanceToMetricPolygon(px, py, poly, margin) {
   }
   const inside = pointInMetricRings(px, py, poly.rings)
   let minDist = Infinity
-  const outer = poly.rings[0]
-  for (let i = 0; i < outer.length; i += 1) {
-    const [ax, ay] = outer[i]
-    const [bx, by] = outer[(i + 1) % outer.length]
-    const d = pointToSegmentInfo(px, py, ax, ay, bx, by).dist
-    if (d < minDist) minDist = d
+  for (let r = 0; r < poly.rings.length; r += 1) {
+    const ring = poly.rings[r]
+    for (let i = 0; i < ring.length; i += 1) {
+      const [ax, ay] = ring[i]
+      const [bx, by] = ring[(i + 1) % ring.length]
+      const d = pointToSegmentInfo(px, py, ax, ay, bx, by).dist
+      if (d < minDist) minDist = d
+    }
   }
   return inside ? -minDist : minDist
 }
@@ -638,6 +640,26 @@ class SpatialGrid {
     list.push({ x, y, item })
   }
 
+  // 按包围盒（AABB）将线段/面要素写入所跨越的全部空间桶，彻底避免超长直线路段按中点入桶被漏检
+  insertBox(minX, minY, maxX, maxY, item) {
+    const minCx = Math.floor(minX / this.cellSize)
+    const maxCx = Math.floor(maxX / this.cellSize)
+    const minCy = Math.floor(minY / this.cellSize)
+    const maxCy = Math.floor(maxY / this.cellSize)
+    const entry = { minX, minY, maxX, maxY, item }
+    for (let cx = minCx; cx <= maxCx; cx += 1) {
+      for (let cy = minCy; cy <= maxCy; cy += 1) {
+        const key = `${cx}:${cy}`
+        let list = this.buckets.get(key)
+        if (!list) {
+          list = []
+          this.buckets.set(key, list)
+        }
+        list.push(entry)
+      }
+    }
+  }
+
   queryRadius(x, y, radiusM) {
     const minCx = Math.floor((x - radiusM) / this.cellSize)
     const maxCx = Math.floor((x + radiusM) / this.cellSize)
@@ -653,6 +675,35 @@ class SpatialGrid {
           const dx = entry.x - x
           const dy = entry.y - y
           if (dx * dx + dy * dy <= rSq) results.push(entry)
+        }
+      }
+    }
+    return results
+  }
+
+  queryBoxRadius(x, y, radiusM) {
+    const minCx = Math.floor((x - radiusM) / this.cellSize)
+    const maxCx = Math.floor((x + radiusM) / this.cellSize)
+    const minCy = Math.floor((y - radiusM) / this.cellSize)
+    const maxCy = Math.floor((y + radiusM) / this.cellSize)
+    const seen = new Set()
+    const results = []
+    for (let cx = minCx; cx <= maxCx; cx += 1) {
+      for (let cy = minCy; cy <= maxCy; cy += 1) {
+        const list = this.buckets.get(`${cx}:${cy}`)
+        if (!list) continue
+        for (const entry of list) {
+          if (seen.has(entry.item)) continue
+          if (
+            x < entry.minX - radiusM
+            || x > entry.maxX + radiusM
+            || y < entry.minY - radiusM
+            || y > entry.maxY + radiusM
+          ) {
+            continue
+          }
+          seen.add(entry.item)
+          results.push(entry)
         }
       }
     }
@@ -716,7 +767,7 @@ function isBlockedNode(tags = {}) {
   return tags.access === 'no' || tags.access === 'private'
 }
 
-function buildTurnRestrictions(rawRestrictions = []) {
+export function buildTurnRestrictions(rawRestrictions = []) {
   const forbidden = new Map()
   const only = new Map()
   const noUturn = new Set()
@@ -728,34 +779,50 @@ function buildTurnRestrictions(rawRestrictions = []) {
     const toWay = members.find(m => m.role === 'to')?.ref
     const viaNode = members.find(m => m.role === 'via' && m.type === 'node')?.ref
     const tags = rel.tags || {}
-    const rType = tags.restriction || tags['restriction:motorcar'] || tags['restriction:motor_vehicle']
+    const rType = String(tags.restriction || tags['restriction:motorcar'] || tags['restriction:motor_vehicle'] || '').trim()
     if (!fromWay || !toWay || !viaNode || !rType) continue
-    const key = `${viaNode}|${fromWay}`
+    const fromStr = String(fromWay)
+    const toStr = String(toWay)
+    const key = `${viaNode}|${fromStr}`
     if (rType.startsWith('no_u_turn')) {
-      noUturn.add(`${viaNode}|${fromWay}|${toWay}`)
+      if (fromStr === toStr) {
+        // 单线双向路原地掉头：仅禁止沿同一道路折返
+        noUturn.add(key)
+      } else {
+        // 双幅隔离主干道掉头（平行两单行道）：直接禁止由 fromWay 驶入 toWay
+        if (!forbidden.has(key)) forbidden.set(key, new Set())
+        forbidden.get(key).add(toStr)
+      }
     } else if (rType.startsWith('only_u_turn')) {
-      onlyUturn.add(`${viaNode}|${fromWay}|${toWay}`)
+      if (fromStr === toStr) {
+        // 单线双向路强制掉头：除原地掉头外，其余所有出边（含直行与其他岔路）一律禁止
+        onlyUturn.add(key)
+      } else {
+        // 双幅分隔道路强制掉头：仅允许驶入指定 toWay
+        if (!only.has(key)) only.set(key, new Set())
+        only.get(key).add(toStr)
+      }
     } else if (rType.startsWith('no_')) {
       if (!forbidden.has(key)) forbidden.set(key, new Set())
-      forbidden.get(key).add(String(toWay))
+      forbidden.get(key).add(toStr)
     } else if (rType.startsWith('only_')) {
       if (!only.has(key)) only.set(key, new Set())
-      only.get(key).add(String(toWay))
+      only.get(key).add(toStr)
     }
   }
   return { forbidden, only, noUturn, onlyUturn }
 }
 
-function allowedTurn(restrictions, viaNodeId, incomingEdge, nextEdgeIdx, edges) {
+export function allowedTurn(restrictions, viaNodeId, incomingEdge, nextEdgeIdx, edges) {
   if (nextEdgeIdx < 0) return true
   const nextEdge = edges[nextEdgeIdx]
   const fromWay = String(incomingEdge.osmWayId)
   const toWay = String(nextEdge.osmWayId)
   const key = `${viaNodeId}|${fromWay}`
-  const isUturn = incomingEdge.aIdx === nextEdge.bIdx
+  const isSameWayUturn = incomingEdge.aIdx === nextEdge.bIdx && fromWay === toWay
 
-  if (isUturn && restrictions.noUturn.has(`${viaNodeId}|${fromWay}|${toWay}`)) return false
-  if (restrictions.onlyUturn.has(`${viaNodeId}|${fromWay}|${toWay}`) && !isUturn) return false
+  if (restrictions.noUturn.has(key) && isSameWayUturn) return false
+  if (restrictions.onlyUturn.has(key) && !isSameWayUturn) return false
   const onlySet = restrictions.only.get(key)
   if (onlySet && !onlySet.has(toWay)) return false
   const forbidSet = restrictions.forbidden.get(key)
@@ -800,7 +867,7 @@ export function isParkingPoi(props = {}) {
   return false
 }
 
-function buildSegmentIndex(edges, nodeCoordsMetric) {
+export function buildSegmentIndex(edges, nodeCoordsMetric) {
   const segGrid = new SpatialGrid(250)
   const segmentsByPair = new Map()
   for (let i = 0; i < edges.length; i += 1) {
@@ -813,6 +880,10 @@ function buildSegmentIndex(edges, nodeCoordsMetric) {
       if (!na || !nb) continue
       const [ax, ay] = na
       const [bx, by] = nb
+      const minX = Math.min(ax, bx)
+      const maxX = Math.max(ax, bx)
+      const minY = Math.min(ay, by)
+      const maxY = Math.max(ay, by)
       pair = {
         aIdx: e.aIdx,
         bIdx: e.bIdx,
@@ -820,12 +891,16 @@ function buildSegmentIndex(edges, nodeCoordsMetric) {
         ay,
         bx,
         by,
+        minX,
+        maxX,
+        minY,
+        maxY,
         midX: (ax + bx) / 2,
         midY: (ay + by) / 2,
         edgeIndices: [],
       }
       segmentsByPair.set(pairKey, pair)
-      segGrid.insertPoint(pair.midX, pair.midY, pair)
+      segGrid.insertBox(minX, minY, maxX, maxY, pair)
     }
     pair.edgeIndices.push(i)
   }
@@ -833,7 +908,7 @@ function buildSegmentIndex(edges, nodeCoordsMetric) {
 }
 
 export function snapMetricPoint(px, py, maxDistM, segGrid, edges, { excludeMotorway = false } = {}) {
-  const candidates = segGrid.queryRadius(px, py, maxDistM + 600)
+  const candidates = segGrid.queryBoxRadius(px, py, maxDistM)
   let best = null
   for (const entry of candidates) {
     const seg = entry.item
@@ -888,6 +963,9 @@ export function runReverseNodeCosts(targetSnap, router, scenarioKey, maxSec = MA
   const heap = new MinHeap()
   const reachedNodeCosts = new Float32Array(nodeCount)
   reachedNodeCosts.fill(Infinity)
+  // 按「进入路口的有向边」记录合法转向后的最短剩余耗时，确保起点第一段边也严格遵守禁转约束
+  const reachedIncomingEdgeCosts = new Float32Array(edges.length)
+  reachedIncomingEdgeCosts.fill(Infinity)
 
   for (const branch of targetSnap.branches) {
     const edge = edges[branch.edgeIdx]
@@ -898,6 +976,15 @@ export function runReverseNodeCosts(targetSnap, router, scenarioKey, maxSec = MA
     if (cost <= maxSec && cost < (costs.get(key) ?? Infinity)) {
       costs.set(key, cost)
       heap.push({ cost, nodeIdx: edge.aIdx, nextIdx })
+    }
+    // 目标点正好吸附在有向边终点（fraction === 1，如单行道末端路口）时，同步从终点 bIdx 无转向限制起播
+    if (branch.fraction >= 1 - 1e-6) {
+      const endKey = edge.bIdx * keyStride
+      const endCost = targetSnap.connectorSeconds
+      if (endCost <= maxSec && endCost < (costs.get(endKey) ?? Infinity)) {
+        costs.set(endKey, endCost)
+        heap.push({ cost: endCost, nodeIdx: edge.bIdx, nextIdx: -1 })
+      }
     }
   }
 
@@ -917,6 +1004,9 @@ export function runReverseNodeCosts(targetSnap, router, scenarioKey, maxSec = MA
       const inIdx = incomingIndices[i]
       const inEdge = edges[inIdx]
       if (!allowedTurn(restrictions, nodeIdStr, inEdge, current.nextIdx, edges)) continue
+      if (current.cost < reachedIncomingEdgeCosts[inIdx]) {
+        reachedIncomingEdgeCosts[inIdx] = current.cost
+      }
       const total = current.cost + inEdge.secondsByScenario[scenarioKey]
       if (total > maxSec) continue
       const nextKey = inEdge.aIdx * keyStride + (inIdx + 1)
@@ -927,11 +1017,12 @@ export function runReverseNodeCosts(targetSnap, router, scenarioKey, maxSec = MA
     }
   }
 
+  reachedNodeCosts.byIncomingEdge = reachedIncomingEdgeCosts
   return reachedNodeCosts
 }
 
 /**
- * 多源反向 Dijkstra：一次遍历同时求出全图各节点到最近目标点（如全部在营充电站）的最短车程与归属索引，
+ * 多源反向 Dijkstra：一次遍历同时求出全图各节点与各入射边到最近目标点（如全部在营充电站）的最短车程与归属索引，
  * 把大城市既有覆盖基线求解从 O(站点数 × 路网规模) 降至 O(路网规模)。
  */
 export function runMultiSourceReverseNodeCosts(targetSnaps, router, scenarioKey, maxSec = MAX_EXPLORE_SEC) {
@@ -940,8 +1031,17 @@ export function runMultiSourceReverseNodeCosts(targetSnaps, router, scenarioKey,
   reachedNodeCosts.fill(Infinity)
   const reachedNodeOwner = new Int32Array(nodeCount)
   reachedNodeOwner.fill(-1)
+  const reachedIncomingEdgeCosts = new Float32Array(edges.length)
+  reachedIncomingEdgeCosts.fill(Infinity)
+  const reachedIncomingEdgeOwner = new Int32Array(edges.length)
+  reachedIncomingEdgeOwner.fill(-1)
   if (!Array.isArray(targetSnaps) || targetSnaps.length === 0) {
-    return { nodeCosts: reachedNodeCosts, nodeOwnerIdx: reachedNodeOwner }
+    return {
+      nodeCosts: reachedNodeCosts,
+      nodeOwnerIdx: reachedNodeOwner,
+      edgeCosts: reachedIncomingEdgeCosts,
+      edgeOwnerIdx: reachedIncomingEdgeOwner,
+    }
   }
 
   const keyStride = Math.max(65536, edges.length + 2)
@@ -960,6 +1060,14 @@ export function runMultiSourceReverseNodeCosts(targetSnaps, router, scenarioKey,
       if (cost <= maxSec && cost < (costs.get(key) ?? Infinity)) {
         costs.set(key, cost)
         heap.push({ cost, nodeIdx: edge.aIdx, nextIdx, ownerIdx })
+      }
+      if (branch.fraction >= 1 - 1e-6) {
+        const endKey = edge.bIdx * keyStride
+        const endCost = snap.connectorSeconds
+        if (endCost <= maxSec && endCost < (costs.get(endKey) ?? Infinity)) {
+          costs.set(endKey, endCost)
+          heap.push({ cost: endCost, nodeIdx: edge.bIdx, nextIdx: -1, ownerIdx })
+        }
       }
     }
   }
@@ -981,6 +1089,10 @@ export function runMultiSourceReverseNodeCosts(targetSnaps, router, scenarioKey,
       const inIdx = incomingIndices[i]
       const inEdge = edges[inIdx]
       if (!allowedTurn(restrictions, nodeIdStr, inEdge, current.nextIdx, edges)) continue
+      if (current.cost < reachedIncomingEdgeCosts[inIdx]) {
+        reachedIncomingEdgeCosts[inIdx] = current.cost
+        reachedIncomingEdgeOwner[inIdx] = current.ownerIdx
+      }
       const total = current.cost + inEdge.secondsByScenario[scenarioKey]
       if (total > maxSec) continue
       const nextKey = inEdge.aIdx * keyStride + (inIdx + 1)
@@ -991,7 +1103,12 @@ export function runMultiSourceReverseNodeCosts(targetSnaps, router, scenarioKey,
     }
   }
 
-  return { nodeCosts: reachedNodeCosts, nodeOwnerIdx: reachedNodeOwner }
+  return {
+    nodeCosts: reachedNodeCosts,
+    nodeOwnerIdx: reachedNodeOwner,
+    edgeCosts: reachedIncomingEdgeCosts,
+    edgeOwnerIdx: reachedIncomingEdgeOwner,
+  }
 }
 
 export function computeTravelSecondsFromSnap(originSnap, targetSnap, reachedNodeCosts, edges, scenarioKey) {
@@ -1010,9 +1127,10 @@ export function computeTravelSecondsFromSnap(originSnap, targetSnap, reachedNode
     }
   }
 
+  const byIncomingEdge = reachedNodeCosts.byIncomingEdge || null
   for (const br of originSnap.branches) {
     const edge = edges[br.edgeIdx]
-    const nodeCost = reachedNodeCosts[edge.bIdx]
+    const nodeCost = byIncomingEdge ? byIncomingEdge[br.edgeIdx] : reachedNodeCosts[edge.bIdx]
     if (!Number.isFinite(nodeCost)) continue
     const totalSec = nodeCost + (1 - br.fraction) * edge.secondsByScenario[scenarioKey] + originSnap.connectorSeconds
     if (totalSec < bestSec) bestSec = totalSec
@@ -1609,7 +1727,7 @@ export function evaluateCustomSitePoint({
   }
 
   // 收集探索范围 + 道路可达范围内的非高速普通道路与高速主线几何段（附带 S06 场景拥堵 TTI）
-  const segHits = router.segGrid.queryRadius(cx, cy, safeRadiusM + safeRoadCorridorM + 500)
+  const segHits = router.segGrid.queryBoxRadius(cx, cy, safeRadiusM + Math.max(safeRoadCorridorM, MOTORWAY_SETBACK_M) + 60)
   const normalRoadSegments = []
   const motorwaySegments = []
   const allRoadSegments = []
@@ -1759,9 +1877,15 @@ export function evaluateCustomSitePoint({
 
       let minNormalRoadDist = Infinity
       let nearestRoadTti = 1
+      const roadPad = safeRoadCorridorM + step * 2
       for (let i = 0; i < normalRoadSegments.length; i += 1) {
         const { seg, tti } = normalRoadSegments[i]
-        if (Math.abs(seg.midX - px) > safeRoadCorridorM + 420 || Math.abs(seg.midY - py) > safeRoadCorridorM + 420) {
+        if (
+          px < seg.minX - roadPad
+          || px > seg.maxX + roadPad
+          || py < seg.minY - roadPad
+          || py > seg.maxY + roadPad
+        ) {
           continue
         }
         const info = pointToSegmentInfo(px, py, seg.ax, seg.ay, seg.bx, seg.by)
@@ -1775,9 +1899,15 @@ export function evaluateCustomSitePoint({
         : 240
 
       let minMotorwayDist = Infinity
+      const motorwayPad = MOTORWAY_SETBACK_M + step * 2
       for (let i = 0; i < motorwaySegments.length; i += 1) {
         const seg = motorwaySegments[i]
-        if (Math.abs(seg.midX - px) > MOTORWAY_SETBACK_M + 420 || Math.abs(seg.midY - py) > MOTORWAY_SETBACK_M + 420) {
+        if (
+          px < seg.minX - motorwayPad
+          || px > seg.maxX + motorwayPad
+          || py < seg.minY - motorwayPad
+          || py > seg.maxY + motorwayPad
+        ) {
           continue
         }
         const info = pointToSegmentInfo(px, py, seg.ax, seg.ay, seg.bx, seg.by)
@@ -2494,7 +2624,7 @@ export function evaluateDistrictBuildableOverview({
 
       let minNormalRoadDist = Infinity
       let nearestRoadTti = 1
-      const segHits = router.segGrid.queryRadius(px, py, safeRoadCorridorM + 260)
+      const segHits = router.segGrid.queryBoxRadius(px, py, safeRoadCorridorM + step * 2)
       for (let i = 0; i < segHits.length; i += 1) {
         const seg = segHits[i].item
         let hasNormal = false

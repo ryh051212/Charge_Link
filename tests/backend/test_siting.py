@@ -296,3 +296,68 @@ def test_post_optimize_siting_api_returns_comparison_and_validates_payload():
         json={**body, "constraints": {"max_budget_wan": -50}},
     )
     assert bad_resp.status_code == 422
+
+
+def test_constrained_greedy_uses_density_pass_and_float_tie_tolerance():
+    """回归：预算约束下双路性价比贪心避免高价单站陷阱，且浮点 0.1+0.2 与 0.3 稳定触发破平。"""
+    # 1. 预算 100 万：A(100万, 增益12) vs B(50万, 增益10) + C(50万, 增益10) -> 双路贪心应选 B+C(20)
+    grids = [
+        SitingGridInput(grid_id="G1", demand=12.0, baseline_travel_minutes=15.0),
+        SitingGridInput(grid_id="G2", demand=10.0, baseline_travel_minutes=15.0),
+        SitingGridInput(grid_id="G3", demand=10.0, baseline_travel_minutes=15.0),
+    ]
+    candidates = [
+        SitingCandidateInput(candidate_id="A", travel_minutes_by_grid={"G1": 5.0}, capex_wan=100.0),
+        SitingCandidateInput(candidate_id="B", travel_minutes_by_grid={"G2": 5.0}, capex_wan=50.0),
+        SitingCandidateInput(candidate_id="C", travel_minutes_by_grid={"G3": 5.0}, capex_wan=50.0),
+    ]
+    cmp = compare_greedy_and_exact_siting(
+        grids=grids,
+        candidates=candidates,
+        max_stations=2,
+        threshold_minutes=10.0,
+        constraints=SitingConstraints(max_budget_wan=100.0),
+    )
+    assert cmp["greedy"]["selected_candidate_ids"] == ["B", "C"]
+    assert cmp["greedy"]["added_covered_demand"] == 20.0
+    assert cmp["comparison"]["is_greedy_optimal"] is True
+
+    # 2. 浮点精度破平：0.1 + 0.2 (0.30000000000000004) 与 0.3 增益相等，2 格者应按新增格数优先胜出
+    fp_grids = [
+        SitingGridInput(grid_id="G1", demand=0.1, baseline_travel_minutes=None),
+        SitingGridInput(grid_id="G2", demand=0.2, baseline_travel_minutes=None),
+        SitingGridInput(grid_id="G3", demand=0.3, baseline_travel_minutes=None),
+    ]
+    fp_cands = [
+        SitingCandidateInput(candidate_id="A_one", travel_minutes_by_grid={"G3": 5.0}),
+        SitingCandidateInput(candidate_id="B_two", travel_minutes_by_grid={"G1": 5.0, "G2": 5.0}),
+    ]
+    fp_res = solve_greedy_max_coverage(fp_grids, fp_cands, max_stations=1, threshold_minutes=10.0)
+    assert fp_res["selected_candidate_ids"] == ["B_two"]
+
+
+def test_api_siting_optimize_allows_null_resource_totals_when_attributes_omitted():
+    """回归：POST /api/siting/optimize 候选点省略配变负荷或造价时，resource_usage 允许 null 而非 500 校验崩溃。"""
+    body = {
+        "threshold_minutes": 10.0,
+        "max_stations": 2,
+        "grids": [
+            {"grid_id": "G1", "demand": 60.0, "baseline_travel_minutes": 14.0},
+            {"grid_id": "G2", "demand": 50.0, "baseline_travel_minutes": None},
+            {"grid_id": "G3", "demand": 50.0, "baseline_travel_minutes": None},
+        ],
+        "candidates": [
+            {"candidate_id": "C1", "travel_minutes_by_grid": {"G1": 5.0}, "capex_wan": 90.0},
+            {"candidate_id": "C2", "travel_minutes_by_grid": {"G2": 5.0}, "capex_wan": 45.0},
+            {"candidate_id": "C3", "travel_minutes_by_grid": {"G3": 5.0}, "capex_wan": 45.0},
+        ],
+        "constraints": {"max_budget_wan": 100.0},
+        "include_exact_comparison": True,
+    }
+    resp = client.post("/api/siting/optimize", json=body)
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["greedy"]["selected_candidate_ids"] == ["C2", "C3"]
+    assert data["greedy"]["resource_usage"]["total_capex_wan"] == 90.0
+    assert data["greedy"]["resource_usage"]["total_transformer_kva"] is None
+    assert data["exact"]["resource_usage"]["total_transformer_kva"] is None

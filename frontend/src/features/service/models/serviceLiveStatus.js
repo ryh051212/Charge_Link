@@ -447,8 +447,13 @@ export function buildServiceLiveStatusSnapshot({
     const totalGuns = dcRow.gunCount + acRow.gunCount
     const chargingGuns = dcRow.chargingGuns + acRow.chargingGuns
     const idleGuns = Math.max(0, totalGuns - chargingGuns)
-    const currentChargingVehicles = Math.round(baseForecast?.currentVehicles ?? chargingGuns)
-    const nextChargingVehicles = Math.round(baseForecast?.nextVehicles ?? chargingGuns)
+    // 物理上 1 把在充枪对应 1 辆瞬时在充车，S02 分时启动车次单独字段记录，避免出现「258 车占 1287 枪」矛盾
+    const currentChargingVehicles = chargingGuns
+    const nextChargingVehicles = nextLoadPct != null && totalGuns > 0
+      ? Math.min(totalGuns, Math.max(0, Math.round((nextLoadPct / 100) * totalGuns)))
+      : chargingGuns
+    const hourlyStartVehicles = Math.round(baseForecast?.currentVehicles ?? 0)
+    const nextHourlyStartVehicles = Math.round(baseForecast?.nextVehicles ?? 0)
 
     return {
       scope: 'district',
@@ -471,7 +476,11 @@ export function buildServiceLiveStatusSnapshot({
         idleGuns,
         currentChargingVehicles,
         nextChargingVehicles,
-        headlineText: `约 ${currentChargingVehicles} 车在充 · 占 ${chargingGuns}/${totalGuns} 枪`,
+        hourlyStartVehicles,
+        nextHourlyStartVehicles,
+        headlineText: hourlyStartVehicles > 0
+          ? `约 ${currentChargingVehicles} 车在充 · 占 ${chargingGuns}/${totalGuns} 枪 · 本时启动 ${hourlyStartVehicles} 车次`
+          : `约 ${currentChargingVehicles} 车在充 · 占 ${chargingGuns}/${totalGuns} 枪`,
         streamTag: '待接实时流',
       },
       openingHoursLabel: openingMask.displayLabel,

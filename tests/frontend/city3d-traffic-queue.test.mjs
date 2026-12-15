@@ -58,6 +58,14 @@ test('闭站和跨午夜营业按分钟截断，重新开站时不保留上一�
     assert.deepEqual(slot.waits, [])
     assert.deepEqual(slot.sessions, [])
   }
+  // 任意营业时段的充电会话都必须满足 finish <= end 且输出功率有限大于 0
+  for (const slot of day.slots) {
+    for (const sess of slot.sessions) {
+      if (!sess) continue
+      assert.ok(sess.finish <= sess.end)
+      assert.ok(Number.isFinite(sess.power) && sess.power > 0)
+    }
+  }
 })
 
 test('封枪、缺失枪数、暂停开放均不会产生虚假的零等待', () => {

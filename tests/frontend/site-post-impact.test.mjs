@@ -507,3 +507,75 @@ test('buildSiteDecisionImpact 正确识别老站复活与存量蚕食、挂钩�
   assert.equal(cannibalReport.verdict.grade, 'D')
   assert.equal(buildSiteDecisionImpact({ candidates: [] }), null)
 })
+
+test('需求加权基尼系数与不可达盲区解锁车程改善符合解析口径', () => {
+  // 加权基尼手算：[0, 10] 权重 [1, 9] -> W=10, sum(wx)=90, num=9*10*(20-9-10)=90 -> 90/900 = 0.1
+  assert.equal(computeGiniCoefficient([0, 10], [1, 9]), 0.1)
+  assert.equal(computeGiniCoefficient([0, 10], [1, 1]), 0.5)
+
+  // 建前完全不可达（baselineMinutes: null）的盲区格建后 4 分钟可达，应计入平均车程改善与 unlockedUnreachableCount
+  const spatial = computeSpatialCoverageAndEquity({
+    zoneGridIds: ['g_unreach', 'g_ok'],
+    gridBaselines: {
+      g_unreach: { baselineCovered: false, baselineMinutes: null, routeStatus: 'unreachable' },
+      g_ok: { baselineCovered: true, baselineMinutes: 4, routeStatus: 'ok' },
+    },
+    candidateTravelMinutes: { c1: { g_unreach: 4 } },
+    demandByGridId: { g_unreach: 20, g_ok: 20 },
+    selectedCandidateIds: ['c1'],
+  })
+  assert.equal(spatial.unlockedUnreachableCount, 1)
+  // 建前加权均值=(30*20+4*20)/40=17.0，建后=(4*20+4*20)/40=4.0，降幅 13.0 分
+  assert.equal(spatial.beforeAvgMinutes, 17)
+  assert.equal(spatial.afterAvgMinutes, 4)
+  assert.equal(spatial.avgMinutesDrop, 13)
+  assert.equal(spatial.afterGini, 0)
+  assert.ok(spatial.beforeGini > spatial.afterGini)
+})
+
+test('多站投资透传研究区 EV 保有量缩放，且单站功率积分电量不被误打折、10 年 NPV 受物理装机上限封顶', () => {
+  // 1. 多站投资按研究区 EV 保有量（2 倍魏都）等比缩放
+  const candidates = [
+    { id: 'a', code: 'A', estimatedLandPricePerM2: 1400 },
+    { id: 'b', code: 'B', estimatedLandPricePerM2: 2300 },
+  ]
+  const demandSnapshot = {
+    detailsByGridId: new Map([
+      ['infill', { ownerScaleBreakdown: [{ id: 'work', poiCount: 1, totalCategoryPois: 40 }] }],
+    ]),
+  }
+  const gridBaselines = {
+    infill: { baselineCovered: false, baselineMinutes: 14, baselineStationId: 'distant' },
+  }
+  const financeScenarios = Object.fromEntries(PLAN_FINANCE_SCENARIOS.map(({ key }) => [key, {
+    gridBaselines,
+    candidateTravelMinutes: { a: { infill: 4 }, b: {} },
+  }]))
+  const base1x = computePlanInvestment({
+    candidates,
+    zoneGridIds: ['infill'],
+    demandSnapshot,
+    financeScenarios,
+    evTotalVehicles: 13311.1,
+  })
+  const scaled2x = computePlanInvestment({
+    candidates,
+    zoneGridIds: ['infill'],
+    demandSnapshot,
+    financeScenarios,
+    evTotalVehicles: 26622.2,
+  })
+  assert.ok(Math.abs(scaled2x.dailyEnergyKwh - base1x.dailyEnergyKwh * 2) < 1e-6)
+
+  // 2. 单站功率积分电量（无 infillStarts/divertedStarts）不得误乘 25.9/36，且 10 年收入受装机物理上限封顶
+  const singlePowerReport = buildSiteDecisionImpact({
+    candidates: [{ id: 'S1', code: 'S1', coordinates: [113.82, 34.035], estimatedLandPricePerM2: 2000 }],
+    stationConfig: { tier: 'micro', gunCount: 4, gunPowerKw: 60 }, // totalPowerKw=240, maxDaily=240*0.6*24*0.85=2937.6 kWh
+    investment: { dailyEnergyKwh: 2400 },
+  })
+  // 物理积分电量应原样保留 2400 kWh，不被误砍至 1727 kWh
+  assert.equal(singlePowerReport.finance.dailyEnergyKwh, 2400)
+  // Y1 2400 kWh 按年增 6% 到 Y10 约 4055 kWh > 物理上限 2937.6 kWh，必触发物理封顶
+  assert.equal(singlePowerReport.finance.capacityCappedIn10Yr, true)
+  assert.ok(singlePowerReport.finance.maxAnnualGrossRevWan > 0)
+})

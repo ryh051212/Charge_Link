@@ -263,3 +263,47 @@ test('L5 敏感性锚定不同当前候选站时，续建演进与车程弹性�
   assert.equal(tC3.points.find(p => p.thresholdMinutes === 8).coveragePct, 20)
   assert.equal(tC3.points.find(p => p.thresholdMinutes === 10).coveragePct, 30)
 })
+
+test('L5 锚定预算敏感性严格单调不降，且预算约束下支持性价比双路优选', () => {
+  // 锚定次优高价站 C3(150万, +10%)，低预算 100 万不得偷切自由贪心(选 C1=+40%) 造成 150 万处覆盖率反跌
+  const anchoredBudgets = buildBudgetSensitivity({
+    ...SAMPLE_INPUT,
+    candidates: [
+      { id: 'C1', name: '中心候选1', estimatedTotalCostWan: 100, feasible: true },
+      { id: 'C2', name: '东区候选2', estimatedTotalCostWan: 100, feasible: true },
+      { id: 'C3', name: '北郊高价站', estimatedTotalCostWan: 150, feasible: true },
+    ],
+    budgetsWan: [100, 150, 250],
+    maxStations: 3,
+    anchoredCandidateIds: ['C3'],
+    anchoredLabel: '北郊高价站',
+  })
+  assert.equal(anchoredBudgets.points[0].isBelowAnchor, true)
+  assert.equal(anchoredBudgets.points[0].selectedCount, 0)
+  assert.equal(anchoredBudgets.points[0].coveragePct, 20)
+  assert.equal(anchoredBudgets.points[1].coveragePct, 30)
+  assert.equal(anchoredBudgets.points[2].coveragePct, 70)
+  for (let i = 1; i < anchoredBudgets.points.length; i += 1) {
+    assert.ok(anchoredBudgets.points[i].coveragePct >= anchoredBudgets.points[i - 1].coveragePct)
+  }
+
+  // 性价比双路：预算 100 万下，两座 50 万站(共 +70%) 应胜过单座 100 万站(+40%)
+  const densityBudgets = buildBudgetSensitivity({
+    ...SAMPLE_INPUT,
+    candidates: [
+      { id: 'C1', name: '高价站', estimatedTotalCostWan: 100, feasible: true },
+      { id: 'C2', name: '低价A', estimatedTotalCostWan: 50, feasible: true },
+      { id: 'C3', name: '低价B', estimatedTotalCostWan: 50, feasible: true },
+    ],
+    candidateTravelMinutes: {
+      C1: { G2: 7 },
+      C2: { G3: 8 },
+      C3: { G4: 9 },
+    },
+    demandByGridId: { G1: 20, G2: 35, G3: 30, G4: 15 },
+    budgetsWan: [100],
+    maxStations: 2,
+  })
+  assert.equal(densityBudgets.points[0].selectedCount, 2)
+  assert.equal(densityBudgets.points[0].coveragePct, 65)
+})

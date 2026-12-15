@@ -519,3 +519,46 @@ def test_ai_has_eight_tools_and_executes_optimize_compare_and_ops(tmp_path, monk
     assert ops_res["stations"][0]["station_id"] == "ST_FAULT"
     assert ops_res["stations"][0]["diversion_stations"][0]["station_id"] == "ST_OK"
     assert ops_actions[0]["type"] == "station_ops"
+
+
+def test_build_weighted_siting_inputs_preserves_gt10min_baselines_and_excludes_distant_snap(monkeypatch):
+    """回归：阈值 > 10 分钟时保留 routeStatus='ok' 的基线耗时，同时屏蔽 distant_snap 伪可达。"""
+    monkeypatch.setattr(
+        ai_module,
+        "get_scenario_demand_snapshot",
+        lambda *_a, **_kw: {
+            "ok": True,
+            "details_by_grid_id": {
+                "G_OK_11": {"demand_index": 50.0},
+                "G_DISTANT": {"demand_index": 40.0},
+                "G_UNREACH": {"demand_index": 30.0},
+            },
+        },
+    )
+    l01_raw = {
+        "gridBaselines": {
+            "G_OK_11": {"baselineCovered": False, "baselineMinutes": 11.2, "routeStatus": "ok"},
+            "G_DISTANT": {"baselineCovered": False, "baselineMinutes": 6.3, "routeStatus": "distant_snap"},
+            "G_UNREACH": {"baselineCovered": False, "baselineMinutes": None, "routeStatus": "unreachable"},
+        },
+        "candidates": [
+            {"id": "C1", "coordinates": [113.82, 34.03], "feasible": True},
+        ],
+        "candidateTravelMinutes": {
+            "C1": {"G_OK_11": 5.0, "G_DISTANT": 5.0, "G_UNREACH": 5.0},
+        },
+    }
+
+    grids_12, _, _, weighted_12 = ai_module.build_weighted_siting_inputs(
+        l01_raw,
+        "weekday_night",
+        threshold_minutes=12.0,
+    )
+    by_id = {g.grid_id: g for g in grids_12}
+    assert weighted_12 is True
+    assert by_id["G_OK_11"].baseline_travel_minutes == 11.2
+    assert by_id["G_DISTANT"].baseline_travel_minutes is None
+    assert by_id["G_UNREACH"].baseline_travel_minutes is None
+    assert ai_module._REJECT_REASON_LABELS["total_transformer_exceeded"] == "超出配变总容量上限"
+    assert "missing_capex_for_budget" in ai_module._REJECT_REASON_LABELS
+    assert "missing_transformer_load" in ai_module._REJECT_REASON_LABELS

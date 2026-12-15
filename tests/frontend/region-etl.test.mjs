@@ -16,6 +16,9 @@ import {
   recommendRegionScaleProfile,
   validateRegionInputDir,
 } from '../../scripts/lib/region-validator.mjs'
+import {
+  buildSmoothPartitionGeometries,
+} from '../../scripts/lib/voronoi-grid.mjs'
 import { importRegionFromDirectory } from '../../scripts/data/import-region.mjs'
 import { assetRoot, REGIONS_MANIFEST_REL_PATH, resolveRegionAssetFile } from '../../scripts/lib/source-paths.mjs'
 
@@ -349,8 +352,36 @@ test('importRegionFromDirectory handles synthetic megacity (625 km2, 120 station
     assert.equal(summaryJson.poi_count, 1500)
     assert.equal(summaryJson.station_count, 120)
     assert.ok(summaryJson.scenarios.weekday_morning.candidate_count > 10)
+
+    // 校验 L01 gridBaselines 补齐 routeStatus，便于非 10 分钟阈值识别 distant_snap
+    const l01MorningPath = path.join(tmpAssetRoot, reg.assets.siteSelectionPattern.replace('{scenario}', 'weekday_morning'))
+    const l01Morning = JSON.parse(fs.readFileSync(l01MorningPath, 'utf8'))
+    const sampleBase = Object.values(l01Morning.gridBaselines)[0]
+    assert.ok(['ok', 'distant_snap', 'unreachable'].includes(sampleBase.routeStatus))
   } finally {
     fs.rmSync(tmpInput, { recursive: true, force: true })
     fs.rmSync(tmpAssetRoot, { recursive: true, force: true })
   }
+})
+
+test('buildSmoothPartitionGeometries handles 4-way checkerboard junction without losing rings', () => {
+  // 4x4 棋盘格交汇：左上/右下同为 0，左下/右上分别为 1 与 2，测试 4 度节点按原始切向正确拼环
+  const labelGrid = new Int32Array([
+    0, 0, 1, 1,
+    0, 0, 1, 1,
+    2, 2, 0, 0,
+    2, 2, 0, 0,
+  ])
+  const geoms = buildSmoothPartitionGeometries(labelGrid, 4, 4, (c, r) => [113.8 + c * 0.001, 34.0 + r * 0.001], {
+    smoothIterations: 2,
+    internalEpsilon: 0.4,
+    outerEpsilon: 0.25,
+    minRingArea: 0.05,
+  })
+  assert.ok(geoms.has(0))
+  assert.ok(geoms.has(1))
+  assert.ok(geoms.has(2))
+  // 标签 0 位于对角两块，应组装为 MultiPolygon（2 个独立外环）而非自交 8 字单环
+  assert.equal(geoms.get(0).type, 'MultiPolygon')
+  assert.equal(geoms.get(0).coordinates.length, 2)
 })

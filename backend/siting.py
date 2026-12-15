@@ -296,100 +296,169 @@ def solve_constrained_greedy_max_coverage(
         else:
             remaining_candidate_ids.append(cand.candidate_id)
 
-    selected_candidate_ids: list[str] = []
-    rounds: list[dict] = []
-    current_covered_demand = baseline_covered_demand
-    used_budget_wan = 0.0
-    used_transformer_kva = 0.0
-    stop_reason = "budget_reached"
+    has_resource_cap = (
+        safe_constraints.max_budget_wan is not None
+        or safe_constraints.max_total_transformer_kva is not None
+    )
 
-    for round_index in range(1, max_stations + 1):
-        if not remaining_candidate_ids:
-            stop_reason = "no_candidates_left"
-            break
+    def _run_greedy_pass(strategy: str) -> dict:
+        covered_ids: set[str] = set(prep["covered_grid_ids"])
+        remaining_ids = list(remaining_candidate_ids)
+        selected_ids: list[str] = []
+        rounds_log: list[dict] = []
+        covered_demand = baseline_covered_demand
+        used_budget = 0.0
+        used_kva = 0.0
+        pass_stop_reason = "budget_reached"
 
-        # 过滤出本轮满足剩余预算和配变容量的候选点
-        round_feasible_ids: list[str] = []
-        for cid in remaining_candidate_ids:
-            cand = candidate_by_id[cid]
-            cost = float(cand.capex_wan or 0.0)
-            load_kva = float(cand.transformer_load_kva or 0.0)
-            if (
-                safe_constraints.max_budget_wan is not None
-                and used_budget_wan + cost > safe_constraints.max_budget_wan + 1e-6
-            ):
-                continue
-            if (
-                safe_constraints.max_total_transformer_kva is not None
-                and used_transformer_kva + load_kva > safe_constraints.max_total_transformer_kva + 1e-6
-            ):
-                continue
-            round_feasible_ids.append(cid)
+        for round_index in range(1, max_stations + 1):
+            if not remaining_ids:
+                pass_stop_reason = "no_candidates_left"
+                break
 
-        if not round_feasible_ids:
-            stop_reason = "resource_limit_reached"
-            break
+            # 过滤出本轮满足剩余预算和配变容量的候选点
+            round_feasible_ids: list[str] = []
+            for cid in remaining_ids:
+                cand = candidate_by_id[cid]
+                cost = float(cand.capex_wan or 0.0)
+                load_kva = float(cand.transformer_load_kva or 0.0)
+                if (
+                    safe_constraints.max_budget_wan is not None
+                    and used_budget + cost > safe_constraints.max_budget_wan + 1e-6
+                ):
+                    continue
+                if (
+                    safe_constraints.max_total_transformer_kva is not None
+                    and used_kva + load_kva > safe_constraints.max_total_transformer_kva + 1e-6
+                ):
+                    continue
+                round_feasible_ids.append(cid)
 
-        round_scores: list[dict] = []
-        best_choice: tuple[float, int, str, list[str]] | None = None
+            if not round_feasible_ids:
+                pass_stop_reason = "resource_limit_reached"
+                break
 
-        for cid in round_feasible_ids:
-            newly_covered_ids = sorted(candidate_cover_sets[cid] - covered_grid_ids)
-            marginal_gain = sum(valid_demand_by_grid[gid] for gid in newly_covered_ids)
-            round_scores.append(
+            round_scores: list[dict] = []
+            # (主评分, 绝对边际增益, 新增格数, 候选ID, 新增网格列表)
+            best_choice: tuple[float, float, int, str, list[str]] | None = None
+
+            for cid in round_feasible_ids:
+                newly_covered_ids = sorted(candidate_cover_sets[cid] - covered_ids)
+                marginal_gain = sum(valid_demand_by_grid[gid] for gid in newly_covered_ids)
+                round_scores.append(
+                    {
+                        "candidate_id": cid,
+                        "marginal_gain": round(marginal_gain, 4),
+                        "newly_covered_grid_ids": newly_covered_ids,
+                    }
+                )
+                if marginal_gain <= 1e-9:
+                    continue
+
+                if strategy == "density":
+                    cand = candidate_by_id[cid]
+                    cost = float(cand.capex_wan or 0.0)
+                    load_kva = float(cand.transformer_load_kva or 0.0)
+                    cost_ratio = 0.0
+                    if safe_constraints.max_budget_wan is not None and safe_constraints.max_budget_wan > 0:
+                        cost_ratio = max(cost_ratio, cost / safe_constraints.max_budget_wan)
+                    if (
+                        safe_constraints.max_total_transformer_kva is not None
+                        and safe_constraints.max_total_transformer_kva > 0
+                    ):
+                        cost_ratio = max(cost_ratio, load_kva / safe_constraints.max_total_transformer_kva)
+                    rank_score = math.inf if cost_ratio <= 1e-9 else marginal_gain / cost_ratio
+                else:
+                    rank_score = marginal_gain
+
+                if best_choice is None:
+                    best_choice = (rank_score, marginal_gain, len(newly_covered_ids), cid, newly_covered_ids)
+                else:
+                    best_score, best_gain, best_count, best_id, _ = best_choice
+                    # 统一采用 1e-9 浮点容差破平，防止不同求和顺序导致并列比较失效
+                    same_score = (
+                        (math.isinf(rank_score) and math.isinf(best_score))
+                        or abs(rank_score - best_score) <= 1e-9
+                    )
+                    same_gain = abs(marginal_gain - best_gain) <= 1e-9
+                    is_better = (
+                        (not same_score and rank_score > best_score)
+                        or (same_score and not same_gain and marginal_gain > best_gain)
+                        or (same_score and same_gain and len(newly_covered_ids) > best_count)
+                        or (
+                            same_score
+                            and same_gain
+                            and len(newly_covered_ids) == best_count
+                            and cid < best_id
+                        )
+                    )
+                    if is_better:
+                        best_choice = (rank_score, marginal_gain, len(newly_covered_ids), cid, newly_covered_ids)
+
+            if best_choice is None or best_choice[1] <= 1e-9:
+                pass_stop_reason = "no_positive_gain"
+                break
+
+            _, chosen_gain, _, chosen_id, chosen_new_grids = best_choice
+            chosen_cand = candidate_by_id[chosen_id]
+            covered_ids.update(chosen_new_grids)
+            covered_demand += chosen_gain
+            used_budget += float(chosen_cand.capex_wan or 0.0)
+            used_kva += float(chosen_cand.transformer_load_kva or 0.0)
+            selected_ids.append(chosen_id)
+            remaining_ids.remove(chosen_id)
+
+            cumulative_rate = (
+                round(covered_demand / total_valid_demand, 6)
+                if total_valid_demand > 0
+                else None
+            )
+            rounds_log.append(
                 {
-                    "candidate_id": cid,
-                    "marginal_gain": round(marginal_gain, 4),
-                    "newly_covered_grid_ids": newly_covered_ids,
+                    "round": round_index,
+                    "selected_candidate_id": chosen_id,
+                    "marginal_gain": round(chosen_gain, 4),
+                    "newly_covered_grid_ids": chosen_new_grids,
+                    "cumulative_covered_demand": round(covered_demand, 4),
+                    "cumulative_coverage_rate": cumulative_rate,
+                    "remaining_uncovered_demand": round(total_valid_demand - covered_demand, 4),
+                    "candidate_scores": round_scores,
                 }
             )
 
-            if best_choice is None:
-                best_choice = (marginal_gain, len(newly_covered_ids), cid, newly_covered_ids)
-            else:
-                best_gain, best_count, best_id, _ = best_choice
-                is_better = (
-                    marginal_gain > best_gain
-                    or (marginal_gain == best_gain and len(newly_covered_ids) > best_count)
-                    or (
-                        marginal_gain == best_gain
-                        and len(newly_covered_ids) == best_count
-                        and cid < best_id
-                    )
-                )
-                if is_better:
-                    best_choice = (marginal_gain, len(newly_covered_ids), cid, newly_covered_ids)
+        return {
+            "covered_ids": covered_ids,
+            "covered_demand": covered_demand,
+            "selected_ids": selected_ids,
+            "rounds": rounds_log,
+            "stop_reason": pass_stop_reason,
+        }
 
-        if best_choice is None or best_choice[0] <= 0:
-            stop_reason = "no_positive_gain"
-            break
-
-        chosen_gain, _, chosen_id, chosen_new_grids = best_choice
-        chosen_cand = candidate_by_id[chosen_id]
-        covered_grid_ids.update(chosen_new_grids)
-        current_covered_demand += chosen_gain
-        used_budget_wan += float(chosen_cand.capex_wan or 0.0)
-        used_transformer_kva += float(chosen_cand.transformer_load_kva or 0.0)
-        selected_candidate_ids.append(chosen_id)
-        remaining_candidate_ids.remove(chosen_id)
-
-        cumulative_rate = (
-            round(current_covered_demand / total_valid_demand, 6)
-            if total_valid_demand > 0
-            else None
+    chosen_pass = _run_greedy_pass("gain")
+    if has_resource_cap:
+        # 带预算/配变背包约束时同步评估「单位资源性价比贪心」，两路取优避免单座高价站堵死预算
+        density_pass = _run_greedy_pass("density")
+        gain_diff = density_pass["covered_demand"] - chosen_pass["covered_demand"]
+        density_better = (
+            gain_diff > 1e-9
+            or (
+                abs(gain_diff) <= 1e-9
+                and len(density_pass["covered_ids"]) > len(chosen_pass["covered_ids"])
+            )
+            or (
+                abs(gain_diff) <= 1e-9
+                and len(density_pass["covered_ids"]) == len(chosen_pass["covered_ids"])
+                and len(density_pass["selected_ids"]) < len(chosen_pass["selected_ids"])
+            )
         )
-        rounds.append(
-            {
-                "round": round_index,
-                "selected_candidate_id": chosen_id,
-                "marginal_gain": round(chosen_gain, 4),
-                "newly_covered_grid_ids": chosen_new_grids,
-                "cumulative_covered_demand": round(current_covered_demand, 4),
-                "cumulative_coverage_rate": cumulative_rate,
-                "remaining_uncovered_demand": round(total_valid_demand - current_covered_demand, 4),
-                "candidate_scores": round_scores,
-            }
-        )
+        if density_better:
+            chosen_pass = density_pass
+
+    covered_grid_ids = chosen_pass["covered_ids"]
+    current_covered_demand = chosen_pass["covered_demand"]
+    selected_candidate_ids = chosen_pass["selected_ids"]
+    rounds = chosen_pass["rounds"]
+    stop_reason = chosen_pass["stop_reason"]
 
     final_coverage_rate = (
         round(current_covered_demand / total_valid_demand, 6)

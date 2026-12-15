@@ -236,9 +236,9 @@ class RejectedCandidateDetail(BaseModel):
 
 class ResourceUsageSummary(BaseModel):
     station_count: int
-    total_capex_wan: float
+    total_capex_wan: float | None
     max_budget_wan: float | None
-    total_transformer_kva: float
+    total_transformer_kva: float | None
     max_total_transformer_kva: float | None
     max_station_queue_minutes: float | None
     max_queue_minutes: float | None
