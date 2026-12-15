@@ -1055,12 +1055,7 @@ function syncMiniCameraFromMap() {
   const c = map.getCenter()
   const b = map.getBounds?.()
   const bounds = b
-    ? {
-        west: b.getWest(),
-        south: b.getSouth(),
-        east: b.getEast(),
-        north: b.getNorth(),
-      }
+    ? [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()]
     : null
   miniCameraState.value = {
     lng: c.lng,

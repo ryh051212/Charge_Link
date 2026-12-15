@@ -78,9 +78,13 @@ const props = defineProps({
     type: String,
     default: 'whitesmoke',
   },
-  is3DMode: {
+  is3dMode: {
     type: Boolean,
     default: false,
+  },
+  regionName: {
+    type: String,
+    default: '魏都区',
   },
   operationalImpact: {
     type: Object,
@@ -613,7 +617,7 @@ function openFilteredSites(filterKey) {
         <div class="brand-title-group">
           <span class="brand-dot" aria-hidden="true"></span>
           <h2 class="island-title">服务监控</h2>
-          <span class="region-meta">魏都区 · {{ overview.total }} 站</span>
+          <span class="region-meta">{{ props.regionName }} · {{ overview.total }} 站</span>
         </div>
         <button
           type="button"
@@ -1146,7 +1150,7 @@ function openFilteredSites(filterKey) {
       </div>
 
       <div v-else-if="props.loading && props.stations.length === 0" class="state-box">
-        <p>正在加载魏都区充电站点数据…</p>
+        <p>正在加载{{ props.regionName }}充电站点数据…</p>
       </div>
 
       <div v-else class="site-list" role="list">
@@ -1321,10 +1325,11 @@ function openFilteredSites(filterKey) {
           <button
             type="button"
             class="mini-3d-btn"
-            :class="{ 'is-active': props.is3DMode }"
+            :class="{ 'is-active': props.is3dMode }"
+            :aria-pressed="props.is3dMode"
             @click="emit('toggle-3d')"
           >
-            {{ props.is3DMode ? '3D 建筑开' : '2D 平面' }}
+            {{ props.is3dMode ? '3D 建筑开' : '2D 平面' }}
           </button>
         </div>
 

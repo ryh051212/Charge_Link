@@ -18,6 +18,7 @@ import {
 // 导入六边形点选空间判断工具
 import {
   findHexGridSummaryAtLngLat,
+  HEX_SIDE_DEFAULT_M,
   isPointInsideBoundaryGeoJSON,
 } from '../models/hexGrid.js'
 // 导入浏览器定位、空间测量、需求图层、服务图层、选址图层组合式函数
@@ -427,9 +428,20 @@ const {
   loadWeiduBoundary,
   togglePoiVisibility,
   togglePoiCategory,
+  resetPoiFilters,
   loadWeiduPois,
   closeCalloutPopup,
 } = demandLayers
+
+const activeRegionName = computed(() => (
+  props.activeRegionMeta?.name || (props.activeRegionId === 'weidu' ? '魏都区' : props.activeRegionId)
+))
+const activeRegionFullLabel = computed(() => {
+  const city = String(props.activeRegionMeta?.city || '').replace(/市$/, '')
+  const name = activeRegionName.value
+  if (city && name && !name.includes(city)) return `${city}${name}`
+  return name || '许昌魏都区'
+})
 
 // 2. 浏览器定位组合式函数
 const {
@@ -854,6 +866,13 @@ watch(
     boundaryLoading,
     stationsLoading,
     stationsError,
+    siteShowRoads,
+    siteShowDemandHex,
+    siteShowServiceVoronoi,
+    siteShowSubstations,
+    stationsVisible,
+    poiVisible,
+    enabledPoiCategories,
   ],
   () => {
     emit('service-map-context', {
@@ -876,6 +895,7 @@ watch(
       visibleServiceStatusKeys: visibleServiceStatusKeys.value,
       basemapStyle: basemapStyle.value,
       is3DMode: is3DMode.value,
+      siteLayerState: getSiteLayerState(),
     })
   },
   { immediate: true },
@@ -1424,7 +1444,7 @@ watch(isSitesTab, nextSites => {
     calloutOpen.value = false
     void loadServiceRoadData()
     void loadWeiduSubstations()
-    if (siteShowServiceVoronoi.value && !serviceVoronoiPayload.value) {
+    if (siteShowServiceVoronoi.value) {
       void loadServiceVoronoiData()
     }
     syncStationMarkerStyles()
@@ -1456,7 +1476,9 @@ watch(isMonitoringTab, nextMonitoring => {
     void loadServiceRoadData()
     void loadServiceVoronoiData()
   } else {
-    abortVoronoiFetch()
+    if (!(isSitesTab.value && siteShowServiceVoronoi.value)) {
+      abortVoronoiFetch()
+    }
     hexGridVisible.value = savedDemandHexVisible
     if (isDemandTab.value) {
       setHexGridOverlayVisibility(savedDemandHexVisible)
@@ -1700,6 +1722,14 @@ function focus3DStation(station) {
   }
 }
 
+function resetDemandFilters() {
+  resetPoiFilters()
+  setHexSideLength(HEX_SIDE_DEFAULT_M)
+  if (!boundaryVisible.value) toggleBoundaryVisibility()
+  if (!hexGridVisible.value) toggleHexGridVisibility()
+  resetDistrictView()
+}
+
 defineExpose({
   focusGrid,
   focusStation,
@@ -1717,6 +1747,7 @@ defineExpose({
   toggleStationsVisibility,
   togglePoiVisibility,
   togglePoiCategory,
+  resetDemandFilters,
   handleSelectSearchSuggestion,
   setServiceMapMode,
   setVoronoiMode,
@@ -2317,7 +2348,7 @@ onBeforeUnmount(() => {
           <span class="felt-scale-seg is-first"></span>
           <span class="felt-scale-seg is-second"></span>
         </div>
-        <div class="felt-scale-credit">ChargeLink · 许昌魏都区</div>
+        <div class="felt-scale-credit">ChargeLink · {{ activeRegionFullLabel }}</div>
       </div>
 
       <!-- 左下角胶囊行：非新增选址下与「图例」弹性并排永不重叠；新增选址下图例贴靠左侧边栏上方，视野站数胶囊独立靠左 -->
@@ -2544,7 +2575,7 @@ onBeforeUnmount(() => {
           <div class="service-legend-section">
             <span v-if="boundaryVisible" class="service-legend-entry">
               <span class="service-legend-swatch is-boundary-swatch"></span>
-              <span>魏都区界</span>
+              <span>{{ activeRegionName }}界</span>
             </span>
             <span v-if="stationsVisible" class="service-legend-entry">
               <span class="service-legend-dot" :style="{ backgroundColor: props.darkTheme ? '#d91b6b' : '#2563eb' }"></span>
@@ -2618,6 +2649,7 @@ onBeforeUnmount(() => {
           :basemap-visible="basemapVisible"
           :road-net-visible="roadNetVisible"
           :is3d-mode="is3DMode"
+          :boundary="boundaryVisible"
           @select-style="selectBasemapStyle"
           @toggle-basemap="toggleBasemapVisibility"
           @toggle-road-net="toggleRoadNetVisibility"
@@ -2730,7 +2762,7 @@ onBeforeUnmount(() => {
                   <ellipse cx="8" cy="8" rx="2.6" ry="5.6" stroke="currentColor" stroke-width="1.2" />
                   <path d="M2.6 8h10.8" stroke="currentColor" stroke-width="1.15" />
                 </svg>
-                <span>复位魏都区全景</span>
+                <span>复位{{ activeRegionName }}全景</span>
               </span>
               <span class="felt-help-hint">全景</span>
             </button>
@@ -3114,6 +3146,7 @@ onBeforeUnmount(() => {
   font-size: 9.5px;
   font-weight: 500;
   line-height: 1.15;
+  white-space: nowrap;
   color: #4b5563;
   text-shadow:
     0 0 3px rgba(255, 255, 255, 0.95),
@@ -4253,7 +4286,7 @@ onBeforeUnmount(() => {
   font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
-  max-width: 240px;
+  max-width: 196px;
 }
 
 .vsp-pill-count {

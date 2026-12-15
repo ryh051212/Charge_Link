@@ -421,18 +421,61 @@ export function useStationInboxState({
     }
   })
 
-  // 模块五：值班复盘数据
+  // 按值班复盘时间窗（当前班次 8h / 近 24h / 本周 7 天）解析记录时间戳并筛选
+  function resolveInboxRecordTimestampMs(rec, nowMs) {
+    const rawIso = rec?.raw?.backend?.created_at
+      || rec?.raw?.backend?.updated_at
+      || rec?.createdAt
+      || null
+    if (rawIso) {
+      const parsed = Date.parse(rawIso)
+      if (Number.isFinite(parsed)) return parsed
+    }
+    const clock = typeof rec?.recvAt === 'string' ? rec.recvAt.trim() : ''
+    const m = /^(\d{1,2}):(\d{2})$/.exec(clock)
+    if (m) {
+      const dt = new Date(nowMs)
+      dt.setHours(Number(m[1]), Number(m[2]), 0, 0)
+      if (dt.getTime() > nowMs + 60 * 60 * 1000) {
+        dt.setDate(dt.getDate() - 1)
+      }
+      return dt.getTime()
+    }
+    return nowMs
+  }
+
+  // 模块五：值班复盘数据（随 reviewRange 实时重算统计窗内指标与热点榜）
   const reviewMetrics = computed(() => {
-    const totalRecs = allRecords.value.length
-    const closedRecs = allRecords.value.filter(r => r.status === 'closed').length
+    const rangeKey = reviewRange.value || 'shift'
+    const windowHours = rangeKey === 'week' ? 168 : (rangeKey === '24h' ? 24 : 8)
+    const nowMs = Date.now()
+    const cutoffMs = nowMs - windowHours * 3600 * 1000
+    const scopedRecords = rangeKey === 'week'
+      ? allRecords.value
+      : allRecords.value.filter(rec => resolveInboxRecordTimestampMs(rec, nowMs) >= cutoffMs)
+
+    const totalRecs = scopedRecords.length
+    const closedRecs = scopedRecords.filter(r => r.status === 'closed').length
     const closeRate = totalRecs > 0 ? Math.round((closedRecs / totalRecs) * 100) : 0
+
+    const scopedCountByStation = new Map()
+    for (const rec of scopedRecords) {
+      if (!rec.stationId) continue
+      scopedCountByStation.set(rec.stationId, (scopedCountByStation.get(rec.stationId) || 0) + 1)
+    }
+
     const rankedAll = allSnapshots.value
-      .map(snap => ({
-        station: snap.station,
-        score: snap.reps.length + snap.fault + snap.blocked,
-        repCount: snap.reps.length,
-        isHot: snap.fault > 0 || snap.uploadIssues > 0,
-      }))
+      .map(snap => {
+        const repCount = scopedCountByStation.get(snap.station.id) || 0
+        const faultBase = rangeKey === 'shift' ? (snap.fault + snap.blocked) : (repCount > 0 ? snap.fault + snap.blocked : 0)
+        return {
+          station: snap.station,
+          score: repCount + faultBase,
+          repCount,
+          isHot: snap.fault > 0 || repCount > 0,
+        }
+      })
+      .filter(item => item.score > 0)
       .sort((a, b) => b.score - a.score || b.repCount - a.repCount)
       .slice(0, 8)
     const maxScore = Math.max(...rankedAll.map(x => x.score), 1)
@@ -441,18 +484,24 @@ export function useStationInboxState({
       pct: Math.max(12, Math.round((item.score / maxScore) * 100)),
     }))
 
+    const scopedIssueTotal = scopedRecords.filter(r => r.status !== 'closed' && Boolean(r.uploadIssue)).length
+    const scopedOpenTasks = rangeKey === 'week'
+      ? openTasksCount.value
+      : allTasks.value.filter(t => t.status !== '已完成' && resolveInboxRecordTimestampMs(t, nowMs) >= cutoffMs).length
+
     return {
+      rangeKey,
       totalRecs,
       closedRecs,
       closeRate,
-      issueTotal: activeIssueRecords.value.length,
-      openTasks: openTasksCount.value,
+      issueTotal: scopedIssueTotal,
+      openTasks: scopedOpenTasks,
       waitAssign: taskStats.value.waitAssign,
-      ownerCount: allRecords.value.filter(r => r.role === 'owner').length,
-      opsCount: allRecords.value.filter(r => r.role === 'ops').length,
-      surveyCount: allRecords.value.filter(r => r.role === 'survey').length,
+      ownerCount: scopedRecords.filter(r => r.role === 'owner').length,
+      opsCount: scopedRecords.filter(r => r.role === 'ops').length,
+      surveyCount: scopedRecords.filter(r => r.role === 'survey').length,
       rankedStations,
-      leftovers: allRecords.value.filter(r => r.status !== 'closed').slice(0, 5),
+      leftovers: scopedRecords.filter(r => r.status !== 'closed').slice(0, 5),
     }
   })
 
@@ -2768,6 +2817,11 @@ export function useStationInboxState({
   async function handleTriagePushReroute({ record, note = '' }) {
     if (!record) return
     const snap = record.stationId ? snapshotsById.value[record.stationId] : null
+    const fromStationName = String(record.stationName || snap?.station?.name || '').trim()
+    if (!fromStationName) {
+      showToast('该记录未关联既有充电站，暂不支持向车主端推送改道')
+      return
+    }
     const relief = snap ? findNearestIdleReliefStation(snap.station, allSnapshots.value) : null
     const toStationName = relief?.station?.name || '就近空闲充电站'
     const cleanNote = String(note || '').trim()
@@ -2775,12 +2829,11 @@ export function useStationInboxState({
     if (!sseSimOffline.value) {
       try {
         await pushCollabDispatch({
-          from_station: record.stationName || snap?.station?.name || '',
+          from_station: fromStationName,
           to_station: toStationName,
-          to_station_id: relief?.station?.id || '',
           save_min: 10,
-          coupon: '10 度超充安抚券',
-          note: cleanNote || `现场异常已推送改道至 ${toStationName}`,
+          voucher_yuan: 10,
+          reason: cleanNote || `现场异常已推送改道至 ${toStationName}`,
         })
         onCollabRefresh?.()
         showToast(`已向手机端推送改道 → ${toStationName}`)

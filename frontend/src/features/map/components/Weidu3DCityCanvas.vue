@@ -2598,6 +2598,7 @@ defineExpose({
   top: 116px;
   left: 50%;
   transform: translateX(-50%);
+  max-width: min(640px, calc(100vw - 760px));
   z-index: 10;
   padding: 4px 11px;
   border-radius: 999px;

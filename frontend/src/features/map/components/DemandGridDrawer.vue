@@ -295,7 +295,7 @@ const periodLabel = computed(() => (
     class="grid-drawer"
     :class="{ 'is-resizing': isResizing, 'is-3d-mode': props.is3dMode }"
     :style="drawerStyle"
-    aria-label="选中六边形网格需求详情抽屉"
+    :aria-label="isShowing3DTab ? '3D 建筑外观设计抽屉' : '选中六边形网格需求详情抽屉'"
   >
     <div
       class="drawer-width-handle"

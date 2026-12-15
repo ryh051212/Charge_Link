@@ -31,6 +31,7 @@ const props = defineProps({
   spatialImpact: { type: Object, default: null },
   operationalImpact: { type: Object, default: null },
   loading: { type: Boolean, default: false },
+  regionLabel: { type: String, default: '许昌 · 魏都区' },
 })
 
 const emit = defineEmits([
@@ -299,7 +300,7 @@ function goNextPage() {
     <div class="top-location-bar">
       <div class="loc-name-wrap">
         <span class="loc-dot" aria-hidden="true"></span>
-        <span class="loc-name">{{ hasActiveBuffer ? '缓冲圈选区' : '许昌 · 魏都区' }}</span>
+        <span class="loc-name">{{ hasActiveBuffer ? '缓冲圈选区' : props.regionLabel }}</span>
       </div>
 
       <div ref="filterMenuRef" class="loc-filter-wrap">

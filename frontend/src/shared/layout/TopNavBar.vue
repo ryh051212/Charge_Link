@@ -411,7 +411,7 @@ function handleDocClick(event) {
 }
 
 function handleDocKeydown(event) {
-  if (profileModalOpen.value) return
+  if (profileModalOpen.value || props.activeTab === 'inbox') return
   if (event.key === 'Escape') {
     if (regionMenuOpen.value || toolsMenuOpen.value || userMenuOpen.value) {
       regionMenuOpen.value = false
@@ -420,6 +420,10 @@ function handleDocKeydown(event) {
       event.preventDefault()
       event.stopPropagation()
     }
+    return
+  }
+  // 任意模态对话框打开时不触发底层地图测量快捷键，避免穿透操控主图或误退出 3D
+  if (typeof document !== 'undefined' && document.querySelector('[role="dialog"][aria-modal="true"]')) {
     return
   }
   // 忽略输入框内的快捷键按键，避免打断搜索检索
@@ -654,7 +658,7 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="felt-icon-btn"
-          aria-label="复位魏都区全景视角"
+          :aria-label="`复位${activeRegionLabel}全景视角`"
           @click="emit('reset-view')"
         >
           <svg class="felt-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
@@ -672,7 +676,7 @@ onBeforeUnmount(() => {
       <span class="felt-divider" aria-hidden="true"></span>
 
       <!-- AI 地图助手开关 -->
-      <div class="felt-tip-host is-right">
+      <div class="felt-tip-host is-right" :class="{ 'is-popover-open': props.aiOpen }">
         <button
           type="button"
           class="felt-icon-btn"

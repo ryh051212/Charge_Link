@@ -46,6 +46,7 @@ const props = defineProps({
 
 const emit = defineEmits([
   'close',
+  'close-lightbox',
   'apply-quickfix',
   'mark-false-alarm',
   'return-needmore',
@@ -228,8 +229,16 @@ watch(
   { immediate: true },
 )
 
-function toggleMultiItem(listRef, val) {
-  const cur = listRef.value
+const MULTI_SELECT_REFS = {
+  checks: selectedChecks,
+  channels: notifyChannels,
+  linked: stateLinkedFlags,
+}
+
+function toggleMultiItem(refKey, val) {
+  const listRef = MULTI_SELECT_REFS[refKey]
+  if (!listRef) return
+  const cur = Array.isArray(listRef.value) ? listRef.value : []
   if (cur.includes(val)) {
     listRef.value = cur.filter(item => item !== val)
   } else {
@@ -355,18 +364,21 @@ function submitNeedmore() {
     :class="{ 'is-lightbox-mask': Boolean(props.lightbox) }"
     role="dialog"
     aria-modal="true"
-    @click.self="emit('close')"
+    @click.self="props.lightbox ? emit('close-lightbox') : emit('close')"
   >
     <!-- 1. 图片灯箱 -->
     <div v-if="props.lightbox" class="ib-modal-card is-lightbox">
       <div class="ib-modal-hd">
-        <h3>{{ props.lightbox.caption || '现场实拍原图' }}</h3>
-        <button type="button" class="ib-pill xs" @click="emit('close')">关闭</button>
+        <h3>
+          {{ props.lightbox.caption || props.lightbox.title || '现场实拍原图' }}
+          <small v-if="props.lightbox.meta" style="margin-left:8px;font-weight:400;opacity:.72">{{ props.lightbox.meta }}</small>
+        </h3>
+        <button type="button" class="ib-pill xs" @click="emit('close-lightbox')">关闭</button>
       </div>
       <div class="ib-modal-preview">
         <img
           :src="props.lightbox.src"
-          :alt="props.lightbox.caption || ''"
+          :alt="props.lightbox.caption || props.lightbox.title || ''"
           @error="handlePhotoError"
         >
       </div>
@@ -541,7 +553,7 @@ function submitNeedmore() {
             type="button"
             class="ib-chk-pill"
             :class="{ on: selectedChecks.includes(item) }"
-            @click="toggleMultiItem(selectedChecks, item)"
+            @click="toggleMultiItem('checks', item)"
           >
             {{ item }}
           </button>
@@ -694,7 +706,7 @@ function submitNeedmore() {
             type="button"
             class="ib-chk-pill"
             :class="{ on: notifyChannels.includes(ch) }"
-            @click="toggleMultiItem(notifyChannels, ch)"
+            @click="toggleMultiItem('channels', ch)"
           >
             {{ ch }}
           </button>
@@ -827,7 +839,7 @@ function submitNeedmore() {
             type="button"
             class="ib-chk-pill"
             :class="{ on: stateLinkedFlags.includes('divert') }"
-            @click="toggleMultiItem(stateLinkedFlags, 'divert')"
+            @click="toggleMultiItem('linked', 'divert')"
           >
             向周边排队车主推送邻站分流提示
           </button>
@@ -835,7 +847,7 @@ function submitNeedmore() {
             type="button"
             class="ib-chk-pill"
             :class="{ on: stateLinkedFlags.includes('autoTask') }"
-            @click="toggleMultiItem(stateLinkedFlags, 'autoTask')"
+            @click="toggleMultiItem('linked', 'autoTask')"
           >
             同时自动生成运维检修工单
           </button>
@@ -887,7 +899,7 @@ function submitNeedmore() {
             type="button"
             class="ib-chk-pill"
             :class="{ on: selectedChecks.includes(item) }"
-            @click="toggleMultiItem(selectedChecks, item)"
+            @click="toggleMultiItem('checks', item)"
           >
             {{ item }}
           </button>

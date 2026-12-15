@@ -23,6 +23,10 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  boundary: {
+    type: Boolean,
+    default: true,
+  },
 })
 
 const emit = defineEmits([

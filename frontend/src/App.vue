@@ -1482,6 +1482,7 @@ const siteMapPayload = computed(() => ({
   districtBuildable: siteDistrictBuildable.value,
   districtBuildableLoading: siteDistrictBuildableLoading.value,
   districtBuildableError: siteDistrictBuildableError.value,
+  mapMode: siteMapMode.value,
   showDistrictBuildable: siteMapMode.value === 'blank_spots',
   curtainOpen: siteCurtainOpen.value && siteCurtainEnabled.value,
   localImpact: siteLocalHexImpact.value,
@@ -1541,27 +1542,46 @@ watch(
 )
 
 async function refreshCustomCandidateForScenario(scenarioKey, signal) {
-  const [candidate] = siteCustomCandidates.value
-  if (!candidate || siteCustomTravelById.value[candidate.id]?.scenarioKey === scenarioKey) return
+  const candidates = siteCustomCandidates.value
+  if (!candidates.length) return
+  const pending = candidates.filter(
+    cand => Array.isArray(cand?.coordinates)
+      && cand.coordinates.length >= 2
+      && siteCustomTravelById.value[cand.id]?.scenarioKey !== scenarioKey,
+  )
+  if (!pending.length) return
   const regionId = activeRegionId.value
-  try {
-    const result = await evaluateSiteSelectionPoint({
-      lng: candidate.coordinates[0],
-      lat: candidate.coordinates[1],
-      radiusM: candidate.searchRadiusM || siteSearchRadiusM.value,
-      stationClearanceM: siteStationClearanceM.value,
-      maxLandPricePerM2: siteMaxLandPricePerM2.value,
-      pinExact: true,
-      stationConfig: candidate.stationConfig || siteStationConfig.value,
-      scenarioKey,
-      region: regionId,
-      signal,
-    })
-    if (signal.aborted || regionId !== activeRegionId.value || scenarioKey !== siteScenarioKey.value || siteCustomCandidates.value[0]?.id !== candidate.id) return
-    siteCustomTravelById.value = { [candidate.id]: { scenarioKey, minutes: result.travelMinutes || {} } }
-  } catch {
-    // 新时段失败时不跨用旧路网耗时，未能评估的状态由影响面板提示。
+  const settled = await Promise.allSettled(
+    pending.map(async candidate => {
+      const result = await evaluateSiteSelectionPoint({
+        lng: candidate.coordinates[0],
+        lat: candidate.coordinates[1],
+        radiusM: candidate.searchRadiusM || siteSearchRadiusM.value,
+        stationClearanceM: siteStationClearanceM.value,
+        maxLandPricePerM2: siteMaxLandPricePerM2.value,
+        pinExact: true,
+        stationConfig: candidate.stationConfig || siteStationConfig.value,
+        scenarioKey,
+        region: regionId,
+        signal,
+      })
+      return { id: candidate.id, minutes: result.travelMinutes || {} }
+    }),
+  )
+  if (signal.aborted || regionId !== activeRegionId.value || scenarioKey !== siteScenarioKey.value) return
+  const currentIds = new Set(siteCustomCandidates.value.map(c => c.id))
+  const nextTravel = {}
+  for (const [id, entry] of Object.entries(siteCustomTravelById.value)) {
+    if (currentIds.has(id) && entry?.scenarioKey === scenarioKey) {
+      nextTravel[id] = entry
+    }
   }
+  for (const item of settled) {
+    if (item.status === 'fulfilled' && currentIds.has(item.value.id)) {
+      nextTravel[item.value.id] = { scenarioKey, minutes: item.value.minutes }
+    }
+  }
+  siteCustomTravelById.value = nextTravel
 }
 
 async function loadSiteSelectionData() {
@@ -2872,6 +2892,9 @@ function refreshServiceView() {
 function handleServiceMapContext(nextContext) {
   if (nextContext) {
     serviceMapContext.value = nextContext
+    if (nextContext.siteLayerState) {
+      siteLayerState.value = nextContext.siteLayerState
+    }
   }
 }
 
@@ -2949,21 +2972,19 @@ function exportAnalysis() {
   })
 }
 
-// 处理「重置」点击事件：恢复所有导航、筛选与选中网格状态到初始默认值
+// 处理需求页「重置」点击事件：留在当前页签恢复默认日型/时段、网格边长、POI 筛选、选中网格与测量结果
 function resetFilters() {
-  // 复用 selectTab 回到默认页签，确保 URL hash 也一起复位
-  selectTab(DEFAULT_STATE.tab)
-  // 恢复默认日型
+  // 恢复默认日型与时段（不强行切走当前需求页签）
   dayType.value = DEFAULT_STATE.dayType
-  // 恢复默认时段与服务监控聚焦小时
   timePeriod.value = DEFAULT_STATE.timePeriod
   analysisHour.value = getTimePeriodHourRange(DEFAULT_STATE.timePeriod).defaultHour
   // 关闭设置按钮的激活态
   settingsOpen.value = false
-  // 同步清空地图选中的网格高亮与测量标注
+  // 同步清空地图选中的网格高亮、POI 勾选筛选、边长与测量标注
   selectGrid(null)
   activeMeasureTool.value = ''
   demandMapRef.value?.clearMeasurements?.()
+  demandMapRef.value?.resetDemandFilters?.()
 }
 
 // 生命周期钩子：组件首次挂载到页面 DOM 后执行
@@ -3061,7 +3082,7 @@ onBeforeUnmount(() => {
     @export-analysis="exportAnalysis"
     @reset-filters="resetFilters"
     @toggle-site-index="handleToggleSiteIndex"
-    @open-site-plans="sitePlansModalOpen = true"
+    @open-site-plans="() => { if (activeTab !== 'sites') selectTab('sites'); sitePlansModalOpen = true }"
     @export-site-plan="handleExportSitePlan"
     @toggle-3d="handleToggleService3D"
     @reset-view="() => demandMapRef?.resetDistrictView?.()"
@@ -3142,7 +3163,7 @@ onBeforeUnmount(() => {
         :curtain-enabled="siteCurtainEnabled"
         :station-inbox-alert-count="stationInboxAlertCount"
         :station-count="serviceMapContext.stations?.length ?? null"
-        :substation-count="serviceMapContext.substationsGeojson?.length ?? null"
+        :substation-count="serviceMapContext.substationsGeojson?.features?.length ?? null"
         @select-tab="selectTab"
         @toggle-left-island="siteLeftIslandOpen = !siteLeftIslandOpen"
         @close-left-island="siteLeftIslandOpen = false"
@@ -3159,7 +3180,7 @@ onBeforeUnmount(() => {
         @reset-site-view="handleToggleSiteIndex"
         @select-measure-tool="handleSelectMeasureTool"
         @clear-measurements="handleClearMeasurements"
-        @open-site-plans="sitePlansModalOpen = true"
+        @open-site-plans="() => { if (activeTab !== 'sites') selectTab('sites'); sitePlansModalOpen = true }"
         @export-site-plan="handleExportSitePlan"
       />
 
@@ -3180,6 +3201,7 @@ onBeforeUnmount(() => {
           :visible-status-keys="serviceMapContext.visibleServiceStatusKeys"
           :basemap-style="serviceMapContext.basemapStyle"
           :is3d-mode="serviceMapContext.is3DMode"
+          :region-name="activeRegionMeta?.name || '魏都区'"
           :operational-impact="operationalImpact"
           @select-station="handleFocusServiceStation"
           @focus-road="handleFocusServiceRoad"
@@ -3251,6 +3273,7 @@ onBeforeUnmount(() => {
           :spatial-impact="siteActivePlanSpatialImpact"
           :operational-impact="operationalImpact"
           :loading="siteLoading"
+          :region-label="activeRegionMeta ? `${String(activeRegionMeta.city || '').replace(/市$/, '')}${activeRegionMeta.city ? ' · ' : ''}${activeRegionMeta.name}` : '许昌 · 魏都区'"
           @scan-point="handlePickSitePoint"
           @clear-buffer="handleClearSiteBuffer"
           @select-contour-region="handleSelectContourRegion"
@@ -3258,7 +3281,7 @@ onBeforeUnmount(() => {
           @select-candidate="handleFocusSiteCandidate"
           @toggle-stage-candidate="handleToggleStageCandidate"
           @clear-staged-plan="handleClearStagedPlan"
-          @open-site-plans="sitePlansModalOpen = true"
+          @open-site-plans="() => { if (activeTab !== 'sites') selectTab('sites'); sitePlansModalOpen = true }"
           @open-params-tab="handleOpenSiteParamsTab"
           @close="siteLeftIslandOpen = false"
         />
@@ -3426,6 +3449,7 @@ onBeforeUnmount(() => {
           :active-hour="analysisHour"
           :selected-grid="selectedGrid"
           :panel-context="gridPanelContext"
+          :region-name="activeRegionMeta?.name || '魏都区'"
           :operational-impact="operationalImpact"
           @change-hour="changeAnalysisHour"
           @focus-grid="handleFocusGrid"

@@ -219,7 +219,7 @@ export function useServiceMapLayers({
     for (const item of stationMarkerItems) {
       if (sites) {
         const status = classifyServiceStation(item.feature)
-        if (!sitesHasBuffer && status.key === 'available') {
+        if (stationsVisible.value && !sitesHasBuffer && status.key === 'available') {
           item.marker.setOptions({
             radius: dark ? 4.2 : 3.4,
             fillColor: primaryStationFill,
@@ -809,7 +809,7 @@ export function useServiceMapLayers({
     [dayType, timePeriod],
     () => {
       syncRoadNetworkStyles()
-      if (isMonitoringTab.value) {
+      if (isMonitoringTab.value || (isSitesTab.value && getSiteShowServiceVoronoi())) {
         void loadServiceVoronoiData()
       }
     },

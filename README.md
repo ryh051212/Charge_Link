@@ -954,3 +954,34 @@ L01 v3 的八组资产位于 `Cl资产整理/99_新数据待整理/魏都区新�
 - **最终交付验证**（`D:\jstrae\项目学习\ChargeLink` 执行 `npm run quality` + 实数跨语言对账）：
   - 质量检查：项目结构（374 条引用）、生产构建（Vite 1.62s）、前端测试（194 passed / 0 failed）、后端测试（94 passed / 0 failed，新增 `POST /api/siting/optimize` 空配变总额回归用例与 AI 非 10 分钟阈值/`distant_snap` 回归用例）全部通过。
   - 实数跨语言对账：魏都区（182 格）+ 郑州龙子湖（35 格）工作日夜间/上午共 434 格 `gridDemand.js` vs `backend/demand.py` 零误差（`demandIndex`、`estimatedOwnerScale`、`poiCount`、`stationCount` 与主导功能分类 100% 对齐）；8 组贪心 + 分支定界精确选址（8m / 10m / 12m / 预算+配变约束）JS 与 Python 选点序列与新增需求完全一致。
+
+### 全站功能「点击→闭环」端到端真机体检与 20 项交互缺陷修复（2026-12-15）
+
+在桌面浏览器（1440×900）逐项实测需求分析、3D 沙盘、服务分析、新增选址、L5 敏感性、卷帘对比、局部 3D、方案库、站点回传台与 AI 助手全链路，并结合全仓 Vue 事件/接口静态审计，集中修复 20 项端到端缺陷（4 P0 · 11 P1 · 5 P2）：
+
+```text
+① P0 崩溃与主闭环断链修复（4 项）
+   ├─ frontend/src/features/inbox/components/StationInboxModals.vue :: toggleMultiItem()：改为按命名键索引 ref，消除 Vue 3 模板自动解包导致封锁/指派/通知/补件多选胶囊点击即抛 TypeError 的崩溃
+   ├─ frontend/src/App.vue + frontend/src/features/sites/composables/useSiteMapLayers.js：将 siteMapMode 透传进 siteMapPayload 并双向同步 siteActiveMode，打通左轨「图层显示」切换「供需缺口 / 新增覆盖」
+   ├─ frontend/src/features/sites/composables/useSiteMapLayers.js :: 卷帘对比监听：将 flyToCoordinates(anchor, { zoom }) 修正为对象签名 ({ lng, lat, zoom: 14.3 })，开启卷帘时自动飞往锚点候选站
+   └─ frontend/src/App.vue :: @open-site-plans：从需求/服务页的个人面板点「去方案库管理」时自动先切到 sites 页签再打开 SitePlansModal
+↓
+② P1 数据/状态同步与多城市文案对齐（11 项）
+   ├─ frontend/src/features/inbox/composables/useStationInboxState.js：
+   │  ├─ handleTriagePushReroute 对齐后端 DispatchPushRequest（reason / voucher_yuan），并拦截无关联站点的纯地块记录防止 HTTP 422
+   │  └─ reviewMetrics 接入 reviewRange（当前班次 8h / 近 24h / 本周 7 天）按真实时间戳重算复盘 KPI 与热点榜
+   ├─ frontend/src/features/sites/components/SiteLocal3DModal.vue：syncMiniCameraFromMap 改为输出四元数组 [west, south, east, north]，恢复右下角 2D 小地图虚线视口框与视野站数过滤
+   ├─ frontend/src/App.vue + useDemandMapLayers.js + DemandMapCard.vue：需求页重置按钮（↻）留在本页签并重置 POI 图层与边长；多自定义选点切时段并行刷新全部自定义点车程；变电站角标改读 .features?.length；补齐底图切换器 :boundary 绑定
+   ├─ frontend/src/features/service/components/ServiceLeftIsland.vue + useServiceMapLayers.js + DemandMapCard.vue：修正 is3dMode Prop 命名、选址页「既有充电站」关闭后保持隐藏、以及选址页 10 分钟泰森防切页中止与切时段重拉
+   └─ DemandMapCard.vue + TopNavBar.vue + SiteLeftIsland.vue + ServiceLeftIsland.vue + DemandLeftIsland.vue：全部比例尺、边界图例、复位按钮与左岛标题改读当前研究区元数据，切至郑州龙子湖不再硬编码「许昌 · 魏都区」
+↓
+③ P2 快捷键隔离、灯箱闭环与 1440×900 视口细节（5 项）
+   ├─ TopNavBar.vue：在回传台或任意模态弹窗开启时屏蔽 P/L/G/C 主图测量快捷键，并在 AI 面板展开时自动隐藏按钮悬停 tooltip
+   ├─ DemandMapCard.vue + App.vue：通过 service-map-context 同步 siteLayerState，使选址顶部「道路情况」与左轨开关双向同步
+   ├─ StationInboxModals.vue + StationInboxWorkspace.vue：灯箱优先显示照片标题与元信息，拆分 close-lightbox 事件防止关灯箱连带关闭纠偏弹窗丢失表单
+   └─ DemandGridDrawer.vue + DemandMapCard.vue + Weidu3DCityCanvas.vue：修正服务 3D 抽屉 aria-label、限制视野站数胶囊与 3D 顶条最大宽度、防止高缩放比例尺折行
+```
+
+- **本轮验证**（`D:\jstrae\项目学习\ChargeLink` 执行 `npm run quality` + 1440×900 真机全项复测）：
+  - 自动化质量检查：项目结构、Vite 生产构建、前端测试（194 passed / 0 failed）、后端测试（94 passed / 0 failed）全部通过。
+  - 真机浏览器回归验证：15 项真机复测点 **15/15 全部 FIXED/PASS**（`console.error: 0`、`pageerror: 0`、`HTTP >= 400: 0`）。

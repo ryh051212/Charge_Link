@@ -41,6 +41,10 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  regionName: {
+    type: String,
+    default: '魏都区',
+  },
 })
 
 const emit = defineEmits([
@@ -952,7 +956,7 @@ function handleHexRangeInput(event) {
         <label class="layer-toggle-row">
           <span class="layer-label">
             <span class="layer-swatch is-boundary"></span>
-            <span>魏都区行政边界</span>
+            <span>{{ props.regionName }}行政边界</span>
           </span>
           <input
             type="checkbox"

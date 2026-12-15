@@ -1615,6 +1615,7 @@ onBeforeUnmount(() => {
       :snapshots-by-id="st.snapshotsById.value"
       :toast="st.toastState.value"
       @close="st.closeAllModals()"
+      @close-lightbox="st.lightboxData.value = null"
       @apply-quickfix="payload => st.applyQuickFixModal(payload)"
       @mark-false-alarm="recId => st.quickMarkFalseAlarm(recId)"
       @return-needmore="payload => st.returnNeedmore(payload)"

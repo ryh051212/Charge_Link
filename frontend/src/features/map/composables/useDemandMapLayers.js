@@ -600,6 +600,12 @@ export function useDemandMapLayers({
     syncPoiLayerVisibility()
   }
 
+  function resetPoiFilters() {
+    poiVisible.value = false
+    enabledPoiCategories.value = POI_CATEGORIES.map(cat => cat.id)
+    syncPoiLayerVisibility()
+  }
+
   function clearPoiOverlays() {
     const map = getMap()
     if (map) {
@@ -778,6 +784,7 @@ export function useDemandMapLayers({
     loadWeiduBoundary,
     togglePoiVisibility,
     togglePoiCategory,
+    resetPoiFilters,
     loadWeiduPois,
     closeCalloutPopup,
     clearHexGridOverlays,

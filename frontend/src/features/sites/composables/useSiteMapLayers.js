@@ -55,11 +55,21 @@ export function useSiteMapLayers({
   emitScanBlankSpot,
   emitPickSitePoint,
 }) {
-  const siteActiveMode = ref('demand_gap')
+  const siteActiveMode = ref(siteSelectionContext()?.mapMode || 'demand_gap')
   const siteShowRoads = ref(false)
   const siteShowDemandHex = ref(false)
   const siteShowServiceVoronoi = ref(false)
   const siteShowSubstations = ref(true)
+
+  watch(
+    () => siteSelectionContext()?.mapMode,
+    nextMode => {
+      if (nextMode && nextMode !== siteActiveMode.value) {
+        siteActiveMode.value = nextMode
+      }
+    },
+    { immediate: true },
+  )
 
   const siteDisplayedMode = computed(() => {
     if (siteActiveMode.value === 'coverage_gain' && !siteSelectionContext()?.activePlan) return 'demand_gap'
@@ -136,7 +146,7 @@ export function useSiteMapLayers({
 
   function toggleSiteServiceVoronoi() {
     siteShowServiceVoronoi.value = !siteShowServiceVoronoi.value
-    if (siteShowServiceVoronoi.value && !serviceVoronoiPayload.value) {
+    if (siteShowServiceVoronoi.value) {
       void loadServiceVoronoiData()
     }
     syncVoronoiVisibility()
@@ -935,7 +945,7 @@ export function useSiteMapLayers({
       curtainProjectionTick.value += 1
       const anchor = siteSelectionContext()?.localImpact?.anchorCoords
       if (Array.isArray(anchor) && anchor.length >= 2 && getMap()) {
-        flyToCoordinates(anchor, { zoom: 14.3 })
+        flyToCoordinates({ lng: anchor[0], lat: anchor[1], zoom: 14.3 })
         curtainCenterTimer = window.setTimeout(() => {
           curtainCenterTimer = null
           syncCurtainStageSize()
