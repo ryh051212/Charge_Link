@@ -85,6 +85,14 @@ const props = defineProps({
     type: Number,
     default: 0,
   },
+  liveMinute: {
+    type: Number,
+    default: null,
+  },
+  liveTrafficFactor: {
+    type: Number,
+    default: 1,
+  },
 })
 
 const emit = defineEmits(['close', 'change-hour', 'open-full-24h', 'dispatch-updated', 'fault-resolved'])
@@ -294,6 +302,9 @@ const snapshot = computed(() => buildServiceLiveStatusSnapshot({
   activeHour: props.activeHour,
   selectedStation: props.station,
   stations: props.stations,
+  liveMode: props.liveMode,
+  liveMinute: props.liveMinute,
+  liveTrafficFactor: props.liveTrafficFactor,
 }))
 
 const effectiveBadge = computed(() => {

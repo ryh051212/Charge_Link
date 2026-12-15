@@ -26,8 +26,12 @@ import {
   fetchSiteSelectionScenario,
 } from './features/map/api/mapData.js'
 import {
+  applyLiveTrafficToRoadAnnotations,
+  applyLiveTrafficToSitingData,
+  computeLiveTrafficFactor,
   formatLiveTrafficSummary,
   resolveBeijingTimeSnapshot,
+  scaleTravelMinutesMap,
 } from './features/service/models/liveClock.js'
 import { pointInPolygonRings } from './features/map/models/hexGrid.js'
 import { createDefault3DConfig } from './features/map/models/map3dStyle.js'
@@ -256,7 +260,7 @@ function handleSelectRegion(nextRegionId) {
   activeRegionId.value = normalized
   selectedGrid.value = null
   demandGridOrigin.value = null
-  siteScenarioData.value = null
+  rawSiteScenarioData.value = null
   siteDistrictBuildable.value = null
   siteInspectedImpact.value = null
   siteCustomCandidates.value = []
@@ -320,6 +324,27 @@ const serviceMapContext = ref({
   is3DMode: false,
 })
 
+// 实时北京时间动态模式 + 高德实时路况状态（默认关闭，保持原有情景分析与测试口径不变）
+const liveMode = ref(false)
+const liveClockSnapshot = ref(resolveBeijingTimeSnapshot())
+const liveSimTick = ref(0)
+const liveTrafficVisible = ref(false)
+const liveTrafficData = ref(null)
+
+const liveTrafficFactorInfo = computed(() => computeLiveTrafficFactor({
+  enabled: liveTrafficVisible.value,
+  trafficPayload: liveTrafficData.value,
+  beijingSnapshot: liveClockSnapshot.value,
+}))
+const liveTrafficFactor = computed(() => liveTrafficFactorInfo.value.factor)
+const liveTrafficSummary = computed(() => formatLiveTrafficSummary(liveTrafficData.value, liveTrafficFactorInfo.value))
+
+const effectiveStationRoadAnnotations = computed(() => applyLiveTrafficToRoadAnnotations(
+  serviceMapContext.value.stationRoadAnnotations,
+  liveTrafficFactor.value,
+  { dayType: dayType.value, timePeriod: timePeriod.value },
+))
+
 // ==================== 新增选址模块状态（全区供需缺口诊断 → 空白地址发现 → 仿 Atlas 风电缓冲区扫查） ====================
 const siteLeftIslandOpen = ref(true)
 const siteLayerState = ref({
@@ -331,7 +356,12 @@ const siteLayerState = ref({
   poiVisible: false,
   enabledPoiCategories: [],
 })
-const siteScenarioData = ref(null)
+const rawSiteScenarioData = shallowRef(null)
+const siteScenarioData = computed(() => applyLiveTrafficToSitingData(
+  rawSiteScenarioData.value,
+  liveTrafficFactor.value,
+  FIXED_SITE_TRAVEL_LIMIT_MIN,
+))
 const siteLoading = ref(false)
 const siteError = ref('')
 const siteActiveZoneId = ref(DISTRICT_ALL_ZONE_ID)
@@ -728,7 +758,7 @@ const siteMergedTravelMinutes = computed(() => ({
   ...Object.fromEntries(
     Object.entries(siteCustomTravelById.value)
       .filter(([, result]) => result.scenarioKey === siteScenarioKey.value)
-      .map(([id, result]) => [id, result.minutes]),
+      .map(([id, result]) => [id, scaleTravelMinutesMap(result.minutes, liveTrafficFactor.value)]),
   ),
 }))
 
@@ -1606,7 +1636,7 @@ async function loadSiteSelectionData() {
     const data = await fetchSiteSelectionScenario(scenarioKey, { region: regionId, signal: controller.signal })
     if (requestId !== siteFetchSeq || regionId !== activeRegionId.value) return
     siteScenarioCache.set(cacheKey, data)
-    siteScenarioData.value = data
+    rawSiteScenarioData.value = data
 
     const zones = [...(data.zones || []), buildDistrictAllZone(data)].filter(Boolean)
     if (!zones.some(z => z.id === siteActiveZoneId.value)) {
@@ -2540,10 +2570,18 @@ const currentRouteHash = computed(() => {
   return matched ? matched.hash : NAV_TABS[0].hash
 })
 
-// 服务监控派生情景：根据当前日型与时段自动计算路网情景标签（如「路网早高峰」）
-const currentRoadScenario = computed(() => (
-  resolveRoadTrafficScenario(dayType.value, timePeriod.value)
-))
+// 服务监控派生情景：开启实时路况时实时反映高德拥堵态势系数，关闭时沿用分时段情景标签
+const currentRoadScenario = computed(() => {
+  if (liveTrafficVisible.value) {
+    const toneMap = { ok: 'smooth', warn: 'slow', danger: 'congested' }
+    return {
+      label: liveTrafficFactorInfo.value.label || '实时路况',
+      tone: toneMap[liveTrafficFactorInfo.value.tone] || 'slow',
+      note: liveTrafficSummary.value,
+    }
+  }
+  return resolveRoadTrafficScenario(dayType.value, timePeriod.value)
+})
 
 // 从浏览器地址栏同步激活页签与登录路由守卫（用于初次打开带 hash 的链接，或用户手动修改 URL / 前进后退）
 function syncHashFromUrl() {
@@ -2709,14 +2747,6 @@ function selectTab(tabKey) {
 }
 
 // 更新日型筛选状态（响应子组件 change-day-type 事件）
-// 实时北京时间动态模式 + 高德实时路况状态（默认关闭，保持原有情景分析与测试口径不变）
-const liveMode = ref(false)
-const liveClockSnapshot = ref(resolveBeijingTimeSnapshot())
-const liveSimTick = ref(0)
-const liveTrafficVisible = ref(false)
-const liveTrafficData = ref(null)
-const liveTrafficSummary = computed(() => formatLiveTrafficSummary(liveTrafficData.value))
-
 let liveClockTimer = null
 let liveSimTimer = null
 let liveTrafficTimer = null
@@ -2798,9 +2828,11 @@ function toggleLiveTraffic() {
   demandMapRef.value?.setLiveTrafficVisible?.(next)
   stopLiveTrafficRefresh()
   if (next) {
+    liveClockSnapshot.value = resolveBeijingTimeSnapshot()
     void refreshLiveTrafficData()
     liveTrafficTimer = window.setInterval(() => {
       if (liveTrafficVisible.value) {
+        liveClockSnapshot.value = resolveBeijingTimeSnapshot()
         void refreshLiveTrafficData()
       }
     }, 180000)
@@ -3244,6 +3276,7 @@ onBeforeUnmount(() => {
         :active-region-meta="activeRegionMeta"
         :live-traffic-visible="liveTrafficVisible"
         :live-traffic-summary="liveTrafficSummary"
+        :live-traffic-factor="liveTrafficFactor"
         @change-hour="changeAnalysisHour"
         @select-grid="selectGrid"
         @select-inbox-station="inboxState.selectStationFromMap"
@@ -3317,7 +3350,7 @@ onBeforeUnmount(() => {
           :active-hour="analysisHour"
           :loading="serviceMapContext.loading"
           :error="serviceMapContext.error"
-          :station-road-annotations="serviceMapContext.stationRoadAnnotations"
+          :station-road-annotations="effectiveStationRoadAnnotations"
           :service-map-mode="serviceMapContext.serviceMapMode"
           :voronoi-mode="serviceMapContext.voronoiMode"
           :voronoi-meta="serviceMapContext.voronoiMeta"
@@ -3325,6 +3358,9 @@ onBeforeUnmount(() => {
           :basemap-style="serviceMapContext.basemapStyle"
           :is3d-mode="serviceMapContext.is3DMode"
           :region-name="activeRegionMeta?.name || '魏都区'"
+          :live-mode="liveMode"
+          :live-minute="liveMode ? liveClockSnapshot.minute : null"
+          :live-traffic-factor="liveTrafficFactor"
           :operational-impact="operationalImpact"
           @select-station="handleFocusServiceStation"
           @focus-road="handleFocusServiceRoad"
@@ -3346,13 +3382,15 @@ onBeforeUnmount(() => {
           :active-hour="analysisHour"
           :service-map-mode="serviceMapContext.serviceMapMode"
           :voronoi-analysis="serviceMapContext.stationVoronoiAnalysis"
-          :station-road-annotations="serviceMapContext.stationRoadAnnotations"
+          :station-road-annotations="effectiveStationRoadAnnotations"
           :locked-bays="selectedStationLockedBays"
           :station-survey="selectedStationSurvey"
           :active-dispatch="collabActiveDispatch"
           :operational-impact="operationalImpact"
           :live-mode="liveMode"
           :live-tick="liveSimTick"
+          :live-minute="liveMode ? liveClockSnapshot.minute : null"
+          :live-traffic-factor="liveTrafficFactor"
           @close="clearServiceStation"
           @change-hour="changeAnalysisHour"
           @open-full-24h="handleOpenFull24hStationView"
@@ -3367,7 +3405,7 @@ onBeforeUnmount(() => {
           :active-hour="analysisHour"
           :selected-station="serviceMapContext.selectedStation"
           :stations="serviceMapContext.stations"
-          :station-road-annotations="serviceMapContext.stationRoadAnnotations"
+          :station-road-annotations="effectiveStationRoadAnnotations"
           :has-right-drawer="Boolean(serviceMapContext.selectedStation)"
           @change-hour="changeAnalysisHour"
           @change-day-type="changeDayType"

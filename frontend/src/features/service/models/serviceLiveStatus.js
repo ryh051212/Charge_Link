@@ -412,10 +412,43 @@ export function buildServiceLiveStatusSnapshot({
   activeHour = 9,
   selectedStation = null,
   stations = [],
+  liveMode = false,
+  liveMinute = null,
+  liveTrafficFactor = 1,
 } = {}) {
   const safeHour = normalizeHourIndex(activeHour)
   const baseSeries = buildServiceHourlySeries(dayType)
-  const baseForecast = buildNextHourForecast(baseSeries.hours, safeHour)
+  const rawForecast = buildNextHourForecast(baseSeries.hours, safeHour)
+  const hasLiveMinute = Boolean(liveMode) && typeof liveMinute === 'number' && Number.isFinite(liveMinute)
+  const clampedMinute = hasLiveMinute ? Math.max(0, Math.min(59, Math.floor(liveMinute))) : null
+  const trafficLoadScale = Number.isFinite(liveTrafficFactor) && Math.abs(liveTrafficFactor - 1) >= 0.005
+    ? Math.max(0.88, Math.min(1.22, 1 + (liveTrafficFactor - 1) * 0.45))
+    : 1
+
+  let baseForecast = rawForecast
+  if (rawForecast && (hasLiveMinute || trafficLoadScale !== 1)) {
+    const frac = hasLiveMinute ? clampedMinute / 60 : 0
+    const interpLoad = rawForecast.currentLoadPct != null && rawForecast.nextLoadPct != null
+      ? rawForecast.currentLoadPct + (rawForecast.nextLoadPct - rawForecast.currentLoadPct) * frac
+      : rawForecast.currentLoadPct
+    const adjustedLoad = interpLoad != null
+      ? Number(Math.min(100, Math.max(0, interpLoad * trafficLoadScale)).toFixed(1))
+      : null
+    const interpVehicles = rawForecast.currentVehicles != null && rawForecast.nextVehicles != null
+      ? rawForecast.currentVehicles + (rawForecast.nextVehicles - rawForecast.currentVehicles) * frac
+      : rawForecast.currentVehicles
+    const adjustedVehicles = interpVehicles != null
+      ? Number(Math.max(0, interpVehicles * trafficLoadScale).toFixed(1))
+      : null
+    baseForecast = {
+      ...rawForecast,
+      currentLabel: hasLiveMinute
+        ? `${String(safeHour).padStart(2, '0')}:${String(clampedMinute).padStart(2, '0')}`
+        : rawForecast.currentLabel,
+      currentLoadPct: adjustedLoad,
+      currentVehicles: adjustedVehicles,
+    }
+  }
 
   // 未选中站点时：展示魏都区全区在服站点汇总实况
   if (!selectedStation) {
@@ -481,7 +514,7 @@ export function buildServiceLiveStatusSnapshot({
         headlineText: hourlyStartVehicles > 0
           ? `约 ${currentChargingVehicles} 车在充 · 占 ${chargingGuns}/${totalGuns} 枪 · 本时启动 ${hourlyStartVehicles} 车次`
           : `约 ${currentChargingVehicles} 车在充 · 占 ${chargingGuns}/${totalGuns} 枪`,
-        streamTag: '待接实时流',
+        streamTag: liveMode ? '实时时钟驱动' : '待接实时流',
       },
       openingHoursLabel: openingMask.displayLabel,
       openingMask,

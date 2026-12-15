@@ -86,6 +86,18 @@ const props = defineProps({
     type: String,
     default: '魏都区',
   },
+  liveMode: {
+    type: Boolean,
+    default: false,
+  },
+  liveMinute: {
+    type: Number,
+    default: null,
+  },
+  liveTrafficFactor: {
+    type: Number,
+    default: 1,
+  },
   operationalImpact: {
     type: Object,
     default: null,
@@ -213,6 +225,9 @@ const districtSnapshot = computed(() => buildServiceLiveStatusSnapshot({
   activeHour: props.activeHour,
   selectedStation: null,
   stations: effectiveStationsForService.value,
+  liveMode: props.liveMode,
+  liveMinute: props.liveMinute,
+  liveTrafficFactor: props.liveTrafficFactor,
 }))
 
 const overview = computed(() => buildStationOverviewSummary(effectiveStationsForService.value, props.activeHour))

@@ -137,6 +137,10 @@ const props = defineProps({
     type: String,
     default: '',
   },
+  liveTrafficFactor: {
+    type: Number,
+    default: 1,
+  },
 })
 
 const emit = defineEmits([
@@ -581,9 +585,16 @@ const {
   setVoronoiMode,
 } = serviceLayers
 
-const roadSpeedKmh = computed(() => buildDistrictRoadCapabilitySummary(
-  stationRoadAnnotations.value, props.dayType, props.timePeriod,
-).avgSpeedKmh)
+const roadSpeedKmh = computed(() => {
+  const baseSpeed = buildDistrictRoadCapabilitySummary(
+    stationRoadAnnotations.value,
+    props.dayType,
+    props.timePeriod,
+  ).avgSpeedKmh
+  if (typeof baseSpeed !== 'number' || !Number.isFinite(baseSpeed)) return baseSpeed
+  const factor = Number.isFinite(props.liveTrafficFactor) && props.liveTrafficFactor > 0 ? props.liveTrafficFactor : 1
+  return Number(Math.max(8, baseSpeed / factor).toFixed(1))
+})
 
 // 4. 新增选址图层 composable
 function syncAmapDisplayLayers() {

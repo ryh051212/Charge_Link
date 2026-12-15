@@ -1157,7 +1157,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
 }
 
@@ -1325,7 +1325,7 @@ onBeforeUnmount(() => {
 }
 
 .time-slider-control.is-monitoring {
-  width: 256px;
+  width: 274px;
 }
 
 .time-slider-control.is-sites {
