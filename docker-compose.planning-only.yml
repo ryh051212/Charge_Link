@@ -1,0 +1,7 @@
+# 纯规划院离线交付覆盖文件：关闭运维协同与公开 H5 回流，仅保留核心规划、登录与方案能力。
+# 用法：docker compose -f docker-compose.yml -f docker-compose.planning-only.yml up -d --build
+services:
+  app:
+    environment:
+      ENABLE_OPS_COLLAB: "false"
+      ENABLE_PUBLIC_H5: "false"

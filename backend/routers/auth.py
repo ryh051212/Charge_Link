@@ -1,7 +1,8 @@
 """身份认证与会话门禁路由（Cookie 适配 + /api/login /api/check-auth /api/logout）。"""
 import os
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.params import Depends as DependsParam
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -10,6 +11,8 @@ from backend.auth import (
     COOKIE_NAME,
     COOKIE_PATH,
     SESSION_SECONDS,
+    VALID_ROLES,
+    permissions_for_role,
     read_session_by_token,
     revoke_session_by_token,
     verify_and_create_session,
@@ -67,6 +70,46 @@ def require_auth(request: Request, response: Response) -> dict:
     return session
 
 
+def require_roles(*allowed_roles: str):
+    """依赖工厂：未登录仍 401，角色不在白名单时返回 403 中文提示。"""
+    allowed = {str(role).strip().lower() for role in allowed_roles if str(role).strip()}
+
+    def check_role(
+        request: Request,
+        response: Response,
+        session: dict = Depends(require_auth),
+    ) -> dict:
+        if isinstance(session, DependsParam) or not isinstance(session, dict):
+            session = require_auth(request, response)
+        role = str(session.get("role") or "admin").strip().lower()
+        if allowed and role not in allowed:
+            raise HTTPException(status_code=403, detail="当前角色无权执行此操作")
+        return session
+
+    return check_role
+
+
+def _build_auth_status(session_data: dict) -> "AuthStatusResponse":
+    """统一组装登录态响应；角色与权限同时放在顶层和 user 对象内，兼容新旧前端读取方式。"""
+    role = str(session_data.get("role") or "admin").strip().lower()
+    if role not in VALID_ROLES:
+        role = "admin"
+    permissions = session_data.get("permissions")
+    if not isinstance(permissions, dict):
+        permissions = permissions_for_role(role)
+    return AuthStatusResponse(
+        authenticated=True,
+        user=AuthUserInfo(
+            username=session_data["username"],
+            expires_at=session_data["expires_at"],
+            role=role,
+            permissions=permissions,
+        ),
+        role=role,
+        permissions=permissions,
+    )
+
+
 class LoginRequest(BaseModel):
     """POST /api/login 请求体：校验用户名与密码非空。"""
 
@@ -79,6 +122,8 @@ class AuthUserInfo(BaseModel):
 
     username: str
     expires_at: str
+    role: str = "admin"
+    permissions: dict[str, bool] = Field(default_factory=lambda: permissions_for_role("admin"))
 
 
 class AuthStatusResponse(BaseModel):
@@ -86,21 +131,17 @@ class AuthStatusResponse(BaseModel):
 
     authenticated: bool
     user: AuthUserInfo
+    role: str = "admin"
+    permissions: dict[str, bool] = Field(default_factory=lambda: permissions_for_role("admin"))
 
 
 @router.post("/api/login", response_model=AuthStatusResponse)
 def login(payload: LoginRequest, request: Request, response: Response) -> AuthStatusResponse:
-    """核对管理员账号密码并下发 HttpOnly 会话 Cookie。"""
+    """核对账号密码并下发 HttpOnly 会话 Cookie。"""
     response.headers["Cache-Control"] = "no-store"
     token, session_data = verify_and_create_session(payload.username, payload.password)
     set_session_cookie(request, response, token)
-    return AuthStatusResponse(
-        authenticated=True,
-        user=AuthUserInfo(
-            username=session_data["username"],
-            expires_at=session_data["expires_at"],
-        ),
-    )
+    return _build_auth_status(session_data)
 
 
 @router.get("/api/check-auth", response_model=AuthStatusResponse)
@@ -118,13 +159,7 @@ def check_auth(request: Request, response: Response) -> Response | AuthStatusRes
             clear_session_cookie(request, resp)
         return resp
 
-    return AuthStatusResponse(
-        authenticated=True,
-        user=AuthUserInfo(
-            username=session_data["username"],
-            expires_at=session_data["expires_at"],
-        ),
-    )
+    return _build_auth_status(session_data)
 
 
 @router.post("/api/logout")

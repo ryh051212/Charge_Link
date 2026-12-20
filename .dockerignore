@@ -1,0 +1,49 @@
+# 本机密钥与运行环境文件绝不进入镜像构建上下文
+.env
+.env.*
+*.local
+
+# Python 虚拟环境与缓存
+.venv
+.venv/
+.venv-*/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node 依赖与构建缓存（Stage 1 在镜像内重新构建 frontend/dist）
+node_modules/
+**/node_modules/
+frontend/node_modules/
+frontend/dist/
+dist/
+dist-ssr/
+
+# 版本库与编辑器、质量报告、临时产物
+.git/
+.gitignore
+.vscode/
+.idea/
+.code-quality/
+.codex/
+.claude/
+.gemini/
+.agent/
+.cursor/
+.planner-qa.local/
+.tmp/
+tmp/
+logs/
+*.log
+
+# 非运行时文档、学习记录、移动端工程与测试
+docs/learning/
+mobile/
+tests/
+docs/
+pytest.ini
+AGENTS.md
+README.md

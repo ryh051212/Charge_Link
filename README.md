@@ -1,5 +1,36 @@
 # Charge_Link
 
+**2026-12-20 · CL-RFC-15 阶段 D3-B 外业硬核踏勘（N6–N8）、轻量 RBAC 与 Docker Compose 部署底座**
+
+```text
+① 外业踏勘数据结构与接口 → backend/mobile_collab.py（Moon Lane A）
+   ├─ mobile_field_surveys 幂等补列 plot_survey_json / gps_offset_m / reject_reason
+   ├─ VALID_SURVEY_TASK_TYPES 覆盖 FIELD_SUBMIT / PROSPECT_DISPATCH / candidate_plot / existing_station / epc_quick（兼容大小写）
+   ├─ create_field_survey：写入 plot_survey_json 与 gps_offset_m（0.0 为有效值，None 保留 null），epc_quick 免前置派单直接进入 SUBMITTED 待审池
+   └─ _row_to_survey_dict / review_field_survey：返回 plot_survey、gps_offset_m、geofence_exceeded（>25.0m 为 true）与 reject_reason；驳回写入 reject_reason，审核通过时清空
+② 轻量 RBAC → backend/auth.py + backend/routers/auth.py + 规划写接口
+   ├─ VALID_ROLES = (admin, planner, field, viewer)；ADMIN_USERNAME / ADMIN_PASSWORD 恒为 admin，未设置 RBAC_USERS_JSON 时行为不变
+   ├─ RBAC_USERS_JSON 为 JSON 数组，PBKDF2-HMAC-SHA256 校验，明文密码不写日志与响应
+   ├─ 会话与 /api/login、/api/check-auth 附带 role 与 permissions（can_write_planning / can_write_ops / can_manage_users）
+   └─ require_roles(*allowed_roles) 未登录 401、角色不足 403「当前角色无权执行此操作」；规划写接口接入后 viewer 只读
+③ 前端踏勘回流与降噪（Moon Lane A）→ fieldSurveyReflow.js / SiteCandidateDrawer.vue / SiteLeftIsland.vue / StationInboxModals.vue / App.vue
+   ├─ evaluateGeofence：null→未上报定位偏移、0–25→围栏内、>25→超 25m 围栏；buildFinancePatchFromSurvey 严守 0 与缺失/null 的区别
+   ├─ SiteCandidateDrawer 仅在 plotSurvey 存在时显示默认折叠「外业踏勘」行，可一键回填财务/配置；SiteLeftIsland 仅在 EPC 速勘非空时显示折叠胶囊并可转候选点
+   ├─ StationInboxModals 维修验收与勘察/工单驳回增加快捷标签（REPAIR_REJECT_TAGS / SURVEY_REJECT_TAGS），点击一键填入并支持追加说明
+   └─ App.vue 进入 sites 且已登录时按需 fetchCollabSurveys({ limit: 100 })，404/关闭态静默降级空数组，不建立 SSE
+④ Docker 示范部署底座（Lane B）
+   ├─ .dockerignore 排除 .env*、.venv*、node_modules、frontend/node_modules、__pycache__、.git、.pytest_cache、docs/learning、mobile/
+   ├─ Dockerfile：Stage 1 node:20-alpine 构建 frontend/dist；Stage 2 python:3.12-slim 安装 backend/requirements.txt，拷贝 backend/ 与 frontend/dist/，非 root 账号 app 运行，EXPOSE 8000，HEALTHCHECK /api/health
+   ├─ docker-compose.yml：postgis/postgis:16-3.4-alpine + app；DB/ADMIN 密码使用 ${VAR:?} 必填注入，零硬编码；透传 ENABLE_OPS_COLLAB / ENABLE_PUBLIC_H5 / PUBLIC_H5_BASE_URL / RBAC_USERS_JSON 与 AI_*；外部资产只读挂载至 /app/assets（CHARGELINK_ASSET_ROOT）
+   └─ docker-compose.planning-only.yml：覆盖 ENABLE_OPS_COLLAB="false" 与 ENABLE_PUBLIC_H5="false"，用于纯规划院离线交付
+⑤ D3-B 单测与文档（Lane B）
+   ├─ tests/backend/test_rfc15_d3b_field_rbac.py：踏勘字段序列化、create/review 读写与 RBAC 角色/权限/403 拦截
+   ├─ tests/frontend/rfc15-d3b-field-reflow.test.mjs：纯模型断言、N6–N8 与 App.vue 静态守护、Docker 文件与零硬编码密钥守护
+   └─ README.md：补充外业踏勘、RBAC_USERS_JSON 与 Docker Compose（含纯规划院裁剪）部署说明
+```
+
+验证：Lane B 新建文件语法检查 PASS（Python `ast.parse`、`node --check`、两个 compose 文件 YAML 解析）；本机未安装 Docker CLI，未执行 `docker compose config` / 镜像构建；Lane A 代码改动与完整 `npm run quality`、`pytest tests/backend/test_rfc15_d3b_field_rbac.py`、`node --test tests/frontend/rfc15-d3b-field-reflow.test.mjs` 待 Moon 合拢后由 Sun 统一执行。
+
 **2026-12-20 · CL-RFC-15 阶段 D3-A 可调 ROI/IRR 投决面板与老旧站静态标定双轨（Lane A 财务模型与报告 / Lane B 静态标定、单测与 README）**
 
 ```text
@@ -315,6 +346,27 @@ PowerShell 7 运行 `./mobile/build-owner-apk.ps1` 生成 `.tmp/cl-apk/ChargeLin
 **移动端协同（2026-12-17）**　用 `mobile/prepare.ps1` 在临时目录叠加 `mobile/workbench.patch`，保留车主登录及外业人员会话。新到站决策按上报设备过滤，转站可打开地图。旧改道仅留历史记录。普通挪车提醒沿用配对设备公共通道，无法凭照片识别占位车主。此前版本见[移动调度追踪记录](docs/learning/2026-12-16-移动调度追踪.md)。
 
 本次以学习为主，围绕“需求分析、充电站服务分析、新增选址分析”逐步实现完整分析链。在旧项目和已整理数据的基础上，每次只完成一个能理解、能运行、能验证的小功能；保留已有内容，不全盘覆盖，也不先整套搬入旧系统。
+
+## Docker Compose 示范部署（CL-RFC-15 D3-B）
+
+仓库根目录 `Dockerfile` 采用两阶段构建：`node:20-alpine` 生成 `frontend/dist`，`python:3.12-slim` 安装 `backend/requirements.txt` 并以非 root 账号 `app` 运行 `uvicorn backend.main:app`。镜像上下文由 `.dockerignore` 严格排除 `.env*`、`.venv*`、`node_modules` 与任何密钥文件；外部资产不打包进镜像，由 compose 只读挂载到 `/app/assets` 并通过 `CHARGELINK_ASSET_ROOT` 指向。
+
+```text
+① 准备环境变量 → 同目录 .env 或 Shell 环境（变量名与 backend/.env.example 对齐）
+   ├─ 必填：DB_PASSWORD、ADMIN_PASSWORD（compose 使用 ${VAR:?}，缺失直接报错退出，无默认弱口令）
+   └─ 可选：DB_NAME / DB_USER / APP_PORT / ENABLE_OPS_COLLAB / ENABLE_PUBLIC_H5 /
+            PUBLIC_H5_BASE_URL / RBAC_USERS_JSON / AI_API_KEY / AI_BASE_URL / AI_MODEL /
+            CHARGELINK_ASSET_DIR
+② 启动完整功能 → DB_PASSWORD=<数据库密码> ADMIN_PASSWORD=<管理员密码> docker compose up -d --build
+   ├─ db：postgis/postgis:16-3.4-alpine，数据持久化到命名卷 pgdata，pg_isready 健康检查通过后 app 才启动
+   ├─ app：http://localhost:8000（/api/health 探活；容器启动后自动托管 frontend/dist）
+   └─ RBAC_USERS_JSON 为 JSON 数组（示例占位密码，切勿提交真实值）：
+      [{"username":"planner","password":"<至少6位密码>","role":"planner"},
+       {"username":"field","password":"<至少6位密码>","role":"field"},
+       {"username":"viewer","password":"<至少6位密码>","role":"viewer"}]
+③ 纯规划院离线交付 → docker compose -f docker-compose.yml -f docker-compose.planning-only.yml up -d --build
+   └─ 覆盖 ENABLE_OPS_COLLAB=false、ENABLE_PUBLIC_H5=false：仅保留登录、核心规划、方案与数据接口，不挂载运维协同与公开 H5 路由
+```
 
 ## 当前状态与目录分工
 

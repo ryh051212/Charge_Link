@@ -30,6 +30,7 @@ const props = defineProps({
   postImpact: { type: Object, default: null },
   spatialImpact: { type: Object, default: null },
   reliabilityNotice: { type: String, default: '' },
+  epcQuickSurveys: { type: Array, default: () => [] },
   hasLongDiscount: Boolean,
   loading: { type: Boolean, default: false },
   regionLabel: { type: String, default: '许昌 · 魏都区' },
@@ -46,6 +47,7 @@ const emit = defineEmits([
   'clear-staged-plan',
   'open-site-plans',
   'open-params-tab',
+  'promote-epc-survey',
 ])
 
 const PAGE_SIZE = 4
@@ -63,6 +65,18 @@ const filterMenuRef = ref(null)
 const currentPage = ref(1)
 // 默认收起长期替代候选清单。
 const opsPanelOpen = ref(false)
+// EPC 速勘待审列表默认折叠，仅在存在速勘记录时显示胶囊
+const epcPanelOpen = ref(false)
+
+function formatEpcSurveyPoint(survey) {
+  const name = String(survey?.station_name || survey?.survey_id || '速勘点').trim()
+  const lng = Number(survey?.lng)
+  const lat = Number(survey?.lat)
+  if (Number.isFinite(lng) && Number.isFinite(lat)) {
+    return `${name} · ${lng.toFixed(4)}, ${lat.toFixed(4)}`
+  }
+  return name
+}
 
 const activeFilterLabel = computed(() => (
   FILTER_OPTIONS.find(opt => opt.value === filterMode.value)?.label || '全部'
@@ -410,6 +424,43 @@ function goNextPage() {
           </button>
         </div>
       </div>
+
+      <!-- EPC 速勘待审（N7）：仅存在记录时显示 1 行默认折叠胶囊，无记录不占位 -->
+      <section
+        v-if="props.epcQuickSurveys.length > 0"
+        class="epc-quick-fold"
+        :class="{ 'is-open': epcPanelOpen }"
+        aria-label="EPC 速勘待审"
+      >
+        <button
+          type="button"
+          class="epc-quick-toggle"
+          :aria-expanded="epcPanelOpen"
+          @click="epcPanelOpen = !epcPanelOpen"
+        >
+          <span class="epc-quick-title">EPC 速勘待审（{{ props.epcQuickSurveys.length }}）</span>
+          <svg class="epc-quick-chevron" :class="{ 'is-open': epcPanelOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+
+        <div v-if="epcPanelOpen" class="epc-quick-body">
+          <div
+            v-for="survey in props.epcQuickSurveys"
+            :key="survey.survey_id || survey.id"
+            class="epc-quick-row"
+          >
+            <span class="epc-quick-point" :title="formatEpcSurveyPoint(survey)">{{ formatEpcSurveyPoint(survey) }}</span>
+            <button
+              type="button"
+              class="epc-promote-btn"
+              @click="emit('promote-epc-survey', survey)"
+            >
+              转候选点
+            </button>
+          </div>
+        </div>
+      </section>
 
       <!-- 当前方案已选站点高亮暂存条（可继续多选其他站点，主动点击「保存方案」才打开方案库保存） -->
       <div v-if="stagedCandidates.length > 0" class="staged-plan-tray" role="region" aria-label="当前方案已选站点">
@@ -871,6 +922,102 @@ function goNextPage() {
   border-color: rgba(220, 38, 38, 0.24);
   background: rgba(220, 38, 38, 0.08);
   color: #dc2626;
+}
+
+/* EPC 速勘待审紧凑折叠胶囊 */
+.epc-quick-fold {
+  border-radius: 10px;
+  border: 1px solid rgba(37, 99, 235, 0.18);
+  background: rgba(37, 99, 235, 0.045);
+  overflow: hidden;
+}
+
+.epc-quick-fold.is-open {
+  border-color: rgba(37, 99, 235, 0.36);
+}
+
+.epc-quick-toggle {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 6px 9px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  color: var(--text-primary, #1d4ed8);
+}
+
+.epc-quick-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #1d4ed8;
+}
+
+.epc-quick-chevron {
+  width: 12px;
+  height: 12px;
+  color: #64748b;
+  transition: transform 160ms ease;
+}
+
+.epc-quick-chevron.is-open {
+  transform: rotate(180deg);
+}
+
+.epc-quick-body {
+  padding: 4px 9px 8px;
+  border-top: 1px solid rgba(37, 99, 235, 0.14);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.epc-quick-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.epc-quick-point {
+  min-width: 0;
+  font-size: 11px;
+  color: var(--text-secondary, #475569);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.epc-promote-btn {
+  flex: none;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(37, 99, 235, 0.32);
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.epc-promote-btn:hover {
+  background: #1d4ed8;
+}
+
+:global(:root[data-theme='dark']) .epc-quick-fold {
+  border-color: rgba(96, 165, 250, 0.24);
+  background: rgba(59, 130, 246, 0.1);
+}
+
+:global(:root[data-theme='dark']) .epc-quick-title {
+  color: #93c5fd;
+}
+
+:global(:root[data-theme='dark']) .epc-quick-body {
+  border-top-color: rgba(96, 165, 250, 0.16);
 }
 
 /* 当前方案多站高亮暂存条 */

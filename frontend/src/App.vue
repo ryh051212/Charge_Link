@@ -98,6 +98,11 @@ import SiteLeftIsland from './features/sites/components/SiteLeftIsland.vue'
 import SiteLeftToolRail from './features/sites/components/SiteLeftToolRail.vue'
 import SiteCandidateDrawer from './features/sites/components/SiteCandidateDrawer.vue'
 import SiteBottomDock from './features/sites/components/SiteBottomDock.vue'
+import {
+  buildFinancePatchFromSurvey,
+  extractPendingEpcSurveys,
+  matchCandidatePlotSurvey,
+} from './features/sites/models/fieldSurveyReflow.js'
 import LoginView from './features/auth/components/LoginView.vue'
 import { fetchCollabSurveys } from './features/auth/api/errorReportsApi.js'
 const SiteStationConfigModal = defineAsyncComponent(() => import('./features/sites/components/SiteStationConfigModal.vue'))
@@ -627,6 +632,28 @@ watch([() => serviceMapContext.value.selectedStation?.id, activeTab, regionEpoch
     if (!controller.signal.aborted && err?.status !== 404) console.warn('[ChargeLink] 踏勘档案读取失败', err)
   }
 })
+
+// N6/N7 外业踏勘记录：仅在登录且进入「新增选址」时按需拉取一次，404/关闭态静默降级为空数组，不建立 SSE
+const siteCollabSurveys = ref([])
+const sitePromotedEpcSurveyIds = ref([])
+const siteNeedsCollabSurveys = computed(() => authState.value === 'authenticated' && activeTab.value === 'sites')
+watch([siteNeedsCollabSurveys, regionEpoch], async ([needed], _, onCleanup) => {
+  if (!needed) {
+    siteCollabSurveys.value = []
+    return
+  }
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
+  try {
+    const result = await fetchCollabSurveys({ limit: 100, offset: 0, signal: controller.signal })
+    if (controller.signal.aborted) return
+    siteCollabSurveys.value = Array.isArray(result?.items) ? result.items : []
+  } catch (err) {
+    if (controller.signal.aborted) return
+    if (err?.status !== 404) console.warn('[ChargeLink] 选址踏勘记录读取失败', err)
+    siteCollabSurveys.value = []
+  }
+}, { immediate: true })
 
 const siteDrawerRef = ref(null)
 const sitePickMode = ref(false)
@@ -1176,6 +1203,16 @@ const siteSelectedCandidate = computed(() => {
   if (list.length === 0) return null
   return list.find(c => c.id === siteSelectedCandidateId.value) || list[0]
 })
+
+// N6：当前选中候选点匹配的 candidate_plot 踏勘记录（无匹配返回 null，抽屉整栏不渲染）
+const siteSelectedPlotSurvey = computed(() => (
+  matchCandidatePlotSurvey(siteSelectedCandidate.value, siteCollabSurveys.value)
+))
+
+// N7：待审 EPC 速勘列表（剔除已本地转候选的速勘点）
+const sitePendingEpcSurveys = computed(() => extractPendingEpcSurveys(siteCollabSurveys.value).filter(
+  survey => !sitePromotedEpcSurveyIds.value.includes(String(survey?.survey_id || survey?.id || '')),
+))
 
 const siteSelectedCandidateImpact = computed(() => {
   const data = siteScenarioData.value
@@ -2118,6 +2155,47 @@ function handleChangeSiteStationConfig(partial) {
   siteStationConfig.value = nextConfig
   syncCustomCandidatesStationConfig(nextConfig)
   rescanActiveBufferIfPresent({ refit: false })
+}
+
+// N6 外业踏勘回填：写入财务增容附加，并按实测可建快慢枪数回填站型枪数
+function handleApplyPlotSurvey(payload) {
+  const survey = payload?.survey || payload
+  const patch = payload?.patch && typeof payload.patch === 'object'
+    ? payload.patch
+    : buildFinancePatchFromSurvey(survey)
+  if (!patch || typeof patch !== 'object') return
+  if (Object.hasOwn(patch, 'gridUpgradeExtraWan')) {
+    siteFinanceAssumptions.value = {
+      ...DEFAULT_FINANCE_ASSUMPTIONS,
+      ...siteFinanceAssumptions.value,
+      gridUpgradeExtraWan: patch.gridUpgradeExtraWan,
+    }
+  }
+  const hasDc = Object.hasOwn(patch, 'dcGuns')
+  const hasAc = Object.hasOwn(patch, 'acGuns')
+  if (!hasDc && !hasAc) return
+  const totalGuns = (hasDc ? Number(patch.dcGuns) : 0) + (hasAc ? Number(patch.acGuns) : 0)
+  if (!Number.isFinite(totalGuns) || totalGuns <= 0) return
+  const nextConfig = computeStationConfigMetrics({
+    ...siteStationConfig.value,
+    gunCount: totalGuns,
+  })
+  siteStationConfig.value = nextConfig
+  syncCustomCandidatesStationConfig(nextConfig)
+  rescanActiveBufferIfPresent({ refit: false })
+}
+
+// N7 EPC 速勘转候选点：按踏勘坐标复用现有自选落点评估逻辑
+function handlePromoteEpcSurvey(survey) {
+  if (!survey) return
+  const key = String(survey.survey_id || survey.id || '')
+  if (key && !sitePromotedEpcSurveyIds.value.includes(key)) {
+    sitePromotedEpcSurveyIds.value = [...sitePromotedEpcSurveyIds.value, key]
+  }
+  const lng = Number(survey.lng)
+  const lat = Number(survey.lat)
+  if (!Number.isFinite(lng) || !Number.isFinite(lat)) return
+  void handlePlaceSiteInBuffer({ lng, lat, region: null })
 }
 
 function handleResetSpatialFilters() {
@@ -3506,6 +3584,7 @@ onBeforeUnmount(() => {
           :spatial-impact="siteActivePlanSpatialImpact"
           :reliability-notice="siteReliabilityNotice"
           :has-long-discount="siteNeedsRoutes"
+          :epc-quick-surveys="sitePendingEpcSurveys"
           :loading="siteLoading"
           :region-label="activeRegionMeta ? `${String(activeRegionMeta.city || '').replace(/市$/, '')}${activeRegionMeta.city ? ' · ' : ''}${activeRegionMeta.name}` : '许昌 · 魏都区'"
           @scan-point="handlePickSitePoint"
@@ -3517,6 +3596,7 @@ onBeforeUnmount(() => {
           @clear-staged-plan="handleClearStagedPlan"
           @open-site-plans="openPlansOrImportModal('plans')"
           @open-params-tab="handleOpenSiteParamsTab"
+          @promote-epc-survey="handlePromoteEpcSurvey"
           @close="siteLeftIslandOpen = false"
         />
 
@@ -3543,6 +3623,7 @@ onBeforeUnmount(() => {
           :is-best="Boolean(siteOptimalRanking.bestCandidateId && siteSelectedCandidateImpact?.candidate?.id === siteOptimalRanking.bestCandidateId)"
           :staged-candidate-ids="siteStagedCandidateIds"
           :inspected-impact="siteInspectedImpact"
+          :plot-survey="siteSelectedPlotSurvey"
           @close="siteDrawerOpen = false; siteInspectedImpact = null"
           @clear-inspected-impact="siteInspectedImpact = null"
           @clear-contour-region="handleClearContourRegion"
@@ -3564,6 +3645,7 @@ onBeforeUnmount(() => {
           @open-3d-preview="handleOpenSite3DPreview"
           @focus-location="handleFocusSiteCompareLocation"
           @focus-nearest-substation="handleFocusNearestSubstation"
+          @apply-plot-survey="handleApplyPlotSurvey"
         />
 
         <SiteBottomDock
