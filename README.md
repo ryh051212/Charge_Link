@@ -1,5 +1,28 @@
 # Charge_Link
 
+**2026-12-20 · CL-RFC-15 阶段 D1 桌面端降噪解耦（左轨清理、OpsCollabShell 懒加载、N-1 推演与 ENABLE_OPS_COLLAB 开关）**
+
+```text
+① 规划工作区左侧工具轨 → frontend/src/features/sites/components/SiteLeftToolRail.vue
+   ├─ 移除常驻「站点回传」入口、红点徽标、stationInboxAlertCount prop 与死样式 .rail-count-badge.is-inbox-alert
+   └─ 下半区仅保留「需求分析 / 服务分析」两个视图入口，与顶栏只留规划三项一致
+② 运维协同台自治壳 → App.vue 用 defineAsyncComponent 懒加载 OpsCollabShell.vue（不进 pagePreloads）
+   └─ 仅在进入运维态/到站弹窗时挂载并启动 SSE 与未读轮询，离开即卸载并释放请求、定时器与浮条，规划首屏主包不含该 chunk
+③ 服务分析单站抽屉 → ServiceStationDrawer.vue
+   ├─ 「单站高峰容量推演（模拟）」默认折叠；「出入口实景与踏勘档案」升格并预留 D2 档案槽位（仅 null/undefined/'' 显示待补录）
+   └─ 新增只读「N-1 单站失效应急承接推演」：复用 arrivalDecision 纯函数，最多列 3 座邻站、按广义耗时排序，无调度推送副作用
+④ 后端运维路由开关 → backend/main.py 的 is_ops_collab_enabled() 与 create_app(enable_ops_collab=...)
+   ├─ ENABLE_OPS_COLLAB 默认 true；0/false/no/off（忽略大小写）视为关闭，关闭时跳过 error_reports、site_suggestions 路由及 SSE 生命周期
+   └─ 关闭态上述运维/建站路由与 /api/v1/health 返回 404，ai/auth/data/siting/plans/region_intake/spatial 等核心规划路由照常挂载
+⑤ 头像菜单去重与外业人员审核内置 → TopNavBar.vue / UserProfileCarrowModal.vue / StaffReviewPanel.vue
+   ├─ 头像菜单移除重复的「报错单与外业管理」按钮与独立审核弹窗，只留运维协同台、查看更多与退出账号
+   ├─ 「查看更多」保留选址分析、方案对比、外业人员三项，外业人员面板以 defineAsyncComponent 懒加载 StaffReviewPanel.vue，不重新引入双端协同/报错单页签
+   ├─ 外业人员审核区分「勘察人员」（survey）与「运维人员」（ops）角色筛选与分组，保留审核备注与驳回/接纳/停用/重启
+   └─ shouldConnectCollabSse 仅在进入 inbox 或「查看更多」切到外业人员页签时建连，看选址分析/方案对比零 SSE
+```
+
+验证：已通过 `pytest tests/backend/test_ops_collab_switch.py`（15 项）与 `npm run check:structure`；解耦守护单测 `tests/frontend/rfc15-d1-decouple.test.mjs` 已同步 shouldConnectCollabSse、TopNavBar、UserProfileCarrowModal 与 StaffReviewPanel 断言，完整运行与全量 `npm run quality` 待 Moon 合拢后统一验证，桌面双主题实景未验。
+
 **2026-12-20 · 桌面端分段按钮统一使用 Vue 3 RubberSegment**
 
 ```text

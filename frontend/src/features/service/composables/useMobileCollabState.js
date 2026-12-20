@@ -1,4 +1,5 @@
 import { canonicalStationId } from '../models/stationIdentity.js'
+import { normalizeBayCode } from '../models/bayCode.js'
 import { ref } from 'vue'
 import { useStaffRoster } from './useStaffRoster.js'
 import {
@@ -18,18 +19,7 @@ export function hasValidRepairReport(report) {
     && report.after_photo_urls.some(url => typeof url === 'string' && url.trim())
 }
 
-/**
- * 将手机端/桌面端不同写法的枪位编号统一归一化为逐枪孪生格式（如 D04 / dc4 / DC-4 -> DC-04）。
- */
-export function normalizeBayCode(raw) {
-  const s = String(raw || '').trim().toUpperCase().replace(/\s+/g, '')
-  if (!s) return ''
-  const m = s.match(/^(DC|AC|D|A)[-_]?0*(\d+)$/)
-  if (!m) return s
-  const kind = m[1].startsWith('A') ? 'AC' : 'DC'
-  const num = String(Number.parseInt(m[2], 10)).padStart(2, '0')
-  return `${kind}-${num}`
-}
+export { normalizeBayCode }
 
 function normalizeStationNameKey(name) {
   return String(name || '')
@@ -354,7 +344,11 @@ export function useMobileCollabState(openStaffReview) {
   let currentRefresh = null
 
   async function refreshCollabState() {
+    currentRefresh?.controller.abort()
+    const controller = new AbortController()
+    const { signal } = controller
     const changes = {
+      controller,
       dispatches: new Map(),
       reports: new Map(),
       resolvedReports: new Map(),
@@ -365,10 +359,10 @@ export function useMobileCollabState(openStaffReview) {
     loading.value = true
     try {
       const [reportsRes, dispatchRes, surveysRes, locksRes] = await Promise.all([
-        fetchErrorReports({ limit: 100, offset: 0 }).catch(() => null),
-        fetchCollabDispatch({ limit: 100 }).catch(() => null),
-        fetchCollabSurveys({ limit: 100, offset: 0 }).catch(() => null),
-        fetchBayLocks({ limit: 80 }).catch(() => null),
+        fetchErrorReports({ limit: 100, offset: 0, signal }).catch(() => null),
+        fetchCollabDispatch({ limit: 100, signal }).catch(() => null),
+        fetchCollabSurveys({ limit: 100, offset: 0, signal }).catch(() => null),
+        fetchBayLocks({ limit: 80, signal }).catch(() => null),
       ])
       if (currentRefresh !== changes) return
       if (Array.isArray(reportsRes?.items)) {
@@ -405,6 +399,7 @@ export function useMobileCollabState(openStaffReview) {
 
   function clearCollabState() {
     roster.clear()
+    currentRefresh?.controller.abort()
     currentRefresh = null
     loading.value = false
     openFaultReports.value = []

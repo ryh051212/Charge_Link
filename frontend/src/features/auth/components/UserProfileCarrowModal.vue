@@ -1,20 +1,13 @@
 <script setup>
 import { coverageComparisonNote, coverageLabel, formatGain } from '../../sites/models/planCoverage.js'
-import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, inject, onBeforeUnmount, ref, watch } from 'vue'
 import { fetchPlans } from '../../sites/api/plansApi.js'
 import {
   downloadMarkdownAssessmentReport,
   openPrintablePdfAssessmentReport,
 } from '../../sites/models/siteReportBuilder.js'
-import { fetchErrorReports } from '../api/errorReportsApi.js'
-import StaffReviewPanel from './StaffReviewPanel.vue'
-import ErrorReportsPanel from './ErrorReportsPanel.vue'
 
-// 个人选址工作台大面板（Carrow 冰蓝视觉风格）：
-// 从 TopNavBar 右上角头像弹窗打开，聚焦 3 个真实视图：
-// 1. 选址分析：不对称 Bento 多维图表（空间增量覆盖、洛伦兹曲线、分圈层耗时、边际递增），默认视图；
-// 2. 方案对比：勾选 2–3 套已归档方案与当前草稿并排比较；
-// 3. 双端协同：移动端报错单接收与工单处理。
+const StaffReviewPanel = defineAsyncComponent(() => import('./StaffReviewPanel.vue'))
 // 方案的新增、导入、备注、导出与删除统一在「新增选址」的方案库弹窗完成，这里只提供跳转。
 
 const props = defineProps({
@@ -38,18 +31,6 @@ const props = defineProps({
     type: String,
     default: 'analysis',
   },
-  unreadReportCount: {
-    type: Number,
-    default: 0,
-  },
-  sseConnected: {
-    type: Boolean,
-    default: false,
-  },
-  liveReportEvent: {
-    type: Object,
-    default: null,
-  },
   // 已注册研究区列表（{ id, name }）与当前研究区：方案库默认只看当前地区，并显示归属标签
   regions: {
     type: Array,
@@ -61,8 +42,7 @@ const props = defineProps({
   },
 })
 
-const emit = defineEmits(['close', 'unread-count-change', 'focus-report-location', 'collab-event', 'open-plans-library'])
-
+const emit = defineEmits(['close', 'open-plans-library', 'active-nav-change'])
 const roster = inject('collabStaff')
 const activeNav = ref('analysis')
 const searchQuery = ref('')
@@ -71,7 +51,6 @@ const hoveredSpatialTip = ref(null) // { title, subtitle, meta, tone, xPct, yPct
 const NAV_TITLE_MAP = {
   analysis: '选址分析',
   plans: '方案对比',
-  reports: '双端协同',
   staff: '外业人员',
 }
 
@@ -103,42 +82,10 @@ let compareSeeded = false
 let plansAbortController = null
 let plansSearchTimer = null
 
-// 「报错单」侧边栏计数状态（列表与 CL-PROTO/1.0 交互收拢在 ErrorReportsPanel.vue）
-const reportsTotal = ref(0)
-const reportsUnreadCount = ref(props.unreadReportCount || 0)
-
-watch(() => props.unreadReportCount, (val) => {
-  if (typeof val === 'number' && Number.isFinite(val)) {
-    reportsUnreadCount.value = val
-  }
-})
-
-async function refreshReportsBadgeCounts() {
-  try {
-    const data = await fetchErrorReports({ limit: 1, offset: 0 })
-    reportsTotal.value = Number(data?.total) || 0
-    reportsUnreadCount.value = Number(data?.unread_count) || 0
-    emit('unread-count-change', reportsUnreadCount.value)
-  } catch {
-    // 静默容错，不影响主工作台打开
-  }
-}
-
-function handleFocusReportFromPanel(payload) {
-  emit('focus-report-location', payload)
-  emit('close')
-}
-
 const navItems = computed(() => [
-  { key: 'analysis', label: '选址分析', badge: '4', hasDot: false },
-  { key: 'plans', label: '方案对比', badge: plansTotal.value > 0 ? String(plansTotal.value) : '', hasDot: false },
-  {
-    key: 'reports',
-    label: '双端协同',
-    badge: reportsUnreadCount.value > 0 ? String(reportsUnreadCount.value) : (reportsTotal.value > 0 ? String(reportsTotal.value) : ''),
-    hasDot: reportsUnreadCount.value > 0,
-  },
-  { key: 'staff', label: '外业人员', badge: roster.pendingStaffCount || '', hasDot: false },
+  { key: 'analysis', label: '选址分析', badge: '4' },
+  { key: 'plans', label: '方案对比', badge: plansTotal.value > 0 ? String(plansTotal.value) : '' },
+  { key: 'staff', label: '外业人员', badge: roster.pendingStaffCount || '' },
 ])
 
 function formatPlanScenario(key) {
@@ -247,12 +194,9 @@ function formatSafePct(val, fallback = '—') {
   return Number.isFinite(val) ? `${Number(val).toFixed(1)}%` : fallback
 }
 
-const searchPlaceholder = computed(() => {
-  if (activeNav.value === 'plans') return '搜索方案名称、备注...'
-  if (activeNav.value === 'staff') return '搜索姓名、账号、角色或班组...'
-  if (activeNav.value === 'reports') return '搜索站点、故障或工单号...'
-  return '搜索站位、网格...'
-})
+const searchPlaceholder = computed(() => activeNav.value === 'staff'
+  ? '搜索姓名、账号、勘察/运维或班组...'
+  : '搜索方案名称、备注…')
 
 const liveScenarioLabel = computed(() => props.workspace?.scenarioLabel || '工作日 · 上午')
 const livePlanTitle = computed(() => props.workspace?.planTitle || '现状基线（未新增站点）')
@@ -859,15 +803,8 @@ watch(
       plansRegionFilter.value = props.activeRegionId
       lockedCompareStep.value = null
       hoveredCompareStep.value = null
-      const targetNav = props.initialNav && NAV_TITLE_MAP[props.initialNav] ? props.initialNav : activeNav.value
-      const navWillChangeToPlans = targetNav === 'plans' && activeNav.value !== 'plans'
-      if (targetNav !== activeNav.value) {
-        activeNav.value = targetNav
-      }
-      if (!navWillChangeToPlans) {
-        loadPlansList()
-      }
-      refreshReportsBadgeCounts()
+      activeNav.value = Object.hasOwn(NAV_TITLE_MAP, props.initialNav) ? props.initialNav : 'analysis'
+      if (activeNav.value !== 'staff') void loadPlansList()
     } else {
       window.removeEventListener('keydown', handleKeydown, true)
       plansAbortController?.abort()
@@ -880,10 +817,23 @@ watch(
   { immediate: true },
 )
 
-watch(activeNav, (nav) => {
+watch(() => props.initialNav, nav => {
+  if (props.open && Object.hasOwn(NAV_TITLE_MAP, nav)) activeNav.value = nav
+})
+
+watch([activeNav, () => props.open], () => {
+  if (props.open) emit('active-nav-change', activeNav.value)
+  else emit('active-nav-change', 'analysis')
+}, { immediate: true })
+
+watch(activeNav, (nav, previous) => {
   searchQuery.value = ''
-  if (nav === 'plans' && props.open) {
-    loadPlansList()
+  window.clearTimeout(plansSearchTimer)
+  plansSearchTimer = null
+  if (nav === 'staff') {
+    plansAbortController?.abort()
+  } else if (props.open && (nav === 'plans' || previous === 'staff')) {
+    void loadPlansList()
   }
 })
 
@@ -960,10 +910,7 @@ onBeforeUnmount(() => {
               @click="activeNav = item.key"
             >
               <span>{{ item.label }}</span>
-              <span v-if="item.badge || item.hasDot" class="cs-nav-badge-wrap">
-                <i v-if="item.hasDot" class="cs-nav-red-dot" aria-label="有未读移动端报错提醒"></i>
-                <em v-if="item.badge">{{ item.badge }}</em>
-              </span>
+              <em v-if="item.badge">{{ item.badge }}</em>
             </button>
           </nav>
 
@@ -1015,7 +962,7 @@ onBeforeUnmount(() => {
               <strong>{{ NAV_TITLE_MAP[activeNav] || '选址分析' }}</strong>
             </div>
             <div class="cm-utils">
-              <label v-if="activeNav !== 'analysis'" class="cm-search">
+              <label v-if="activeNav !== 'analysis'" class="cm-search" :class="{ 'is-staff': activeNav === 'staff' }">
                 <input
                   ref="searchInputRef"
                   v-model="searchQuery"
@@ -1038,7 +985,7 @@ onBeforeUnmount(() => {
             </div>
           </header>
 
-          <div class="cm-scroll-body">
+          <div :key="activeNav" class="cm-scroll-body">
             <!-- 「选址分析」真实数据不对称 Bento 多维图表视图 -->
             <template v-if="activeNav === 'analysis'">
               <div class="cm-page-head">
@@ -1607,24 +1554,7 @@ onBeforeUnmount(() => {
               </section>
             </template>
 
-            <!-- 「报错单」移动端错误提醒接收与工单处理视图（含 CL-PROTO/1.0 配对与 SSE 实时推送） -->
             <StaffReviewPanel v-else-if="activeNav === 'staff'" :search-query="searchQuery" />
-            <template v-else-if="activeNav === 'reports'">
-              <ErrorReportsPanel
-                :active="props.open && activeNav === 'reports'"
-                :search-query="searchQuery"
-                :unread-count="reportsUnreadCount"
-                :existing-stations="liveExistingStations"
-                :sse-connected="props.sseConnected"
-                :live-report-event="props.liveReportEvent"
-                @open-staff="activeNav = 'staff'"
-                @unread-count-change="cnt => { reportsUnreadCount = cnt; emit('unread-count-change', cnt) }"
-                @total-count-change="cnt => { reportsTotal = cnt }"
-                @focus-report-location="handleFocusReportFromPanel"
-                @collab-event="evt => emit('collab-event', evt)"
-              />
-            </template>
-
           </div>
         </main>
       </div>
@@ -1912,6 +1842,9 @@ onBeforeUnmount(() => {
   font-size: 11.5px;
   color: var(--cw-ink-1);
 }
+
+.cm-search.is-staff input { width: 210px; }
+.cm-search:focus-within { border-color: var(--cw-blue); }
 
 .cm-search kbd {
   font-size: 9.5px;
@@ -2791,39 +2724,13 @@ onBeforeUnmount(() => {
   border-color: #fca5a5;
 }
 
-/* 左侧导航报错单未读红点 */
-.cs-nav-badge-wrap {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.cs-nav-red-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: #ef4444;
-  box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.18);
-  display: inline-block;
-}
-
-/* 按钮通用色调扩展（供 ErrorReportsPanel 复用） */
-:deep(.cp-mini-btn.is-accent) {
-  background: #eff6ff;
-  border-color: #bfdbfe;
-  color: #1d4ed8;
-}
-
-:deep(.cp-mini-btn.is-danger) {
-  color: #dc2626;
-  border-color: #fecaca;
-}
-
 /* Atlas 暗夜黑主题适配（:root[data-theme="dark"]） */
-:global(:root[data-theme="dark"]) .carrow-window {
+:global(:root[data-theme="dark"] .carrow-window) {
   --cw-ink-1: #f4f4f5;
-  --cw-ink-2: #a1a1aa;
-  --cw-ink-3: #71717a;
+  --cw-ink-2: #cbd5e1;
+  --cw-ink-3: #a1a1aa;
+  --cw-glass-bg: #21252e;
+  --cw-glass-border: #3a4351;
   --cw-blue: #60a5fa;
   --cw-blue-deep: #93c5fd;
   --cw-ok: #34d399;
@@ -2833,72 +2740,61 @@ onBeforeUnmount(() => {
   box-shadow: 0 28px 80px rgba(0, 0, 0, 0.68);
 }
 
-:global(:root[data-theme="dark"]) .carrow-main {
+:global(:root[data-theme="dark"] .carrow-main) {
   background: #18181c;
   box-shadow: 0 4px 20px rgba(0, 0, 0, 0.42);
 }
 
-:global(:root[data-theme="dark"]) .cs-bolt,
-:global(:root[data-theme="dark"]) .cs-workspace,
-:global(:root[data-theme="dark"]) .cs-progress-card,
-:global(:root[data-theme="dark"]) .cs-nav-item.is-active {
+:global(:root[data-theme="dark"] .carrow-window :is(.cs-bolt, .cs-workspace, .cs-progress-card, .cs-nav-item.is-active)) {
   background: rgba(39, 39, 44, 0.92);
   border-color: rgba(255, 255, 255, 0.1);
 }
 
-:global(:root[data-theme="dark"]) .cs-nav-item:hover {
+:global(:root[data-theme="dark"] .carrow-window .cs-nav-item:hover) {
   background: rgba(255, 255, 255, 0.06);
 }
 
-:global(:root[data-theme="dark"]) .cm-topbar {
+:global(:root[data-theme="dark"] .carrow-window .cm-topbar) {
   border-bottom-color: rgba(255, 255, 255, 0.08);
 }
 
-:global(:root[data-theme="dark"]) .cm-search,
-:global(:root[data-theme="dark"]) .cm-close-btn,
-:global(:root[data-theme="dark"]) .cm-seg,
-:global(:root[data-theme="dark"]) .cmp-kpi-card,
-:global(:root[data-theme="dark"]) .cmp-card,
-:global(:root[data-theme="dark"]) .cp-list-card,
-:global(:root[data-theme="dark"]) .pc-compare-card {
+:global(:root[data-theme="dark"] .carrow-window :is(.cm-search, .cm-close-btn, .cm-seg, .cmp-kpi-card, .cmp-card, .cp-list-card, .pc-compare-card)) {
   background: #202026;
   border-color: rgba(255, 255, 255, 0.09);
   color: var(--cw-ink-1);
 }
 
-:global(:root[data-theme="dark"]) .cm-search kbd,
-:global(:root[data-theme="dark"]) .cm-seg button.is-active {
+:global(:root[data-theme="dark"] .carrow-window :is(.cm-search kbd, .cm-seg button.is-active)) {
   background: #2c2c34;
   border-color: rgba(255, 255, 255, 0.14);
   color: #f4f4f5;
 }
 
-:global(:root[data-theme="dark"]) .pc-grid {
+:global(:root[data-theme="dark"] .carrow-window .pc-grid) {
   background: rgba(148, 163, 184, 0.18);
   border-color: rgba(148, 163, 184, 0.22);
 }
 
-:global(:root[data-theme="dark"]) .pc-cell {
+:global(:root[data-theme="dark"] .carrow-window .pc-cell) {
   background: #1b1b22;
   color: #d4d4d8;
 }
 
-:global(:root[data-theme="dark"]) .pc-cell.is-head,
-:global(:root[data-theme="dark"]) .pc-cell.is-label {
+:global(:root[data-theme="dark"] .carrow-window .pc-cell:is(.is-head, .is-label)) {
   background: #23232c;
   color: #e4e4e7;
 }
 
-:global(:root[data-theme="dark"]) .pc-cell.is-head.is-draft {
+:global(:root[data-theme="dark"] .carrow-window .pc-cell.is-head.is-draft) {
   background: rgba(37, 99, 235, 0.22);
 }
 
-:global(:root[data-theme="dark"]) .pc-cell.is-best {
+:global(:root[data-theme="dark"] .carrow-window .pc-cell.is-best) {
   background: rgba(59, 130, 246, 0.2);
   color: #93c5fd;
 }
 
-:global(:root[data-theme="dark"]) .pc-head-btn {
+:global(:root[data-theme="dark"] .carrow-window .pc-head-btn) {
   background: #2c2c34;
   border-color: rgba(148, 163, 184, 0.28);
   color: #e4e4e7;

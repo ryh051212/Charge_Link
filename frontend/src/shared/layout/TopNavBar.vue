@@ -1,6 +1,7 @@
 <script setup>
 import { computed, defineAsyncComponent, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import RubberSegment from '../components/RubberSegment.vue'
+import { shouldConnectCollabSse } from './collabSsePolicy.js'
 import { formatAnalysisPeriodLabel } from '../../features/service/models/serviceNav.js'
 import { MEASURE_TOOL_OPTIONS } from '../../features/map/models/mapMeasure.js'
 import { fetchUnreadErrorReportCount, openErrorReportEventStream } from '../../features/auth/api/errorReportsApi.js'
@@ -128,7 +129,6 @@ const emit = defineEmits([
   'toggle-ai-panel',
   'select-measure-tool',
   'clear-measurements',
-  'focus-report-location',
   'collab-live-event',
   'sse-status-change',
   'session-expired',
@@ -174,24 +174,27 @@ function handleOpenRegionImport() {
 const userMenuRef = ref(null)
 const roster = inject('collabStaff')
 const profileModalOpen = ref(false)
+const profileActiveNav = ref('analysis')
+const reportsActive = computed(() => shouldConnectCollabSse(
+  props.authUser, props.activeTab, profileModalOpen.value && profileActiveNav.value === 'staff',
+))
+const unreadPollingActive = computed(() => Boolean(props.authUser) && isInboxTab.value)
 defineExpose({ handleOpenProfileMore })
-const profileInitialNav = ref('analysis')
-const unreadReportCount = ref(0)
 const sseConnected = ref(false)
-const liveReportEvent = ref(null)
 const resettingSpin = ref(false)
 let resetSpinTimer = null
 let reportPollTimer = null
 let reportPollController = null
 let reportPollFailureStreak = 0
 let closeReportStream = null
+let reportGeneration = 0
 
 function scheduleNextReportPoll() {
   if (reportPollTimer !== null) {
     window.clearTimeout(reportPollTimer)
     reportPollTimer = null
   }
-  if (!props.authUser) return
+  if (!unreadPollingActive.value) return
   // 连续失败时按 8s → 16s → 32s → 60s 退避，避免 503/断网刷屏
   const delayMs = Math.min(60000, 8000 * (2 ** Math.min(reportPollFailureStreak, 3)))
   reportPollTimer = window.setTimeout(() => {
@@ -205,7 +208,7 @@ function scheduleNextReportPoll() {
 }
 
 async function pollUnreadErrorReports() {
-  if (!props.authUser) return
+  if (!unreadPollingActive.value) return
   if (document.hidden) {
     scheduleNextReportPoll()
     return
@@ -214,18 +217,14 @@ async function pollUnreadErrorReports() {
   const controller = new AbortController()
   reportPollController = controller
   try {
-    const count = await fetchUnreadErrorReportCount({ signal: controller.signal })
-    if (!controller.signal.aborted) {
-      reportPollFailureStreak = 0
-      // 工作台打开期间以弹窗与 SSE 为准，避免迟到轮询回弹已读状态
-      if (!profileModalOpen.value) {
-        unreadReportCount.value = count
-      }
-      scheduleNextReportPoll()
-    }
+    await fetchUnreadErrorReportCount({ signal: controller.signal })
+    if (controller.signal.aborted) return
+    reportPollFailureStreak = 0
+    scheduleNextReportPoll()
   } catch (err) {
     if (controller.signal.aborted) return
     if (err?.status === 401) {
+      stopReportStream()
       stopReportPolling()
       emit('session-expired')
       return
@@ -235,38 +234,30 @@ async function pollUnreadErrorReports() {
   }
 }
 
-function startReportPolling() {
-  stopReportPolling()
-  if (!props.authUser) {
-    profileModalOpen.value = false
-    liveReportEvent.value = null
-    unreadReportCount.value = 0
-    return
-  }
-  reportPollFailureStreak = 0
-  void pollUnreadErrorReports()
+function startReportStream() {
+  const generation = reportGeneration
+  const isCurrent = () => generation === reportGeneration && reportsActive.value
+  let reconnecting = false
   closeReportStream = openErrorReportEventStream({
     onOpen: () => {
-      if (!props.authUser) return
-      // 握手前或离线期间可能漏掉人员注册，重新核对数据库快照。
-      void roster.refresh()
+      if (!isCurrent()) return
+      // 首次打开由外业页签或协同台拉名单；断线重连后补齐遗漏的注册。
+      if (reconnecting) void roster.refresh()
+      reconnecting = false
       sseConnected.value = true
       emit('sse-status-change', true)
       reportPollFailureStreak = 0
     },
     onError: () => {
+      if (!isCurrent()) return
+      reconnecting = true
       sseConnected.value = false
       emit('sse-status-change', false)
     },
     onEvent: (name, payload, eventId) => {
-      if (typeof payload?.unread_count === 'number') {
-        unreadReportCount.value = payload.unread_count
-      } else if (name === 'fault.created') {
-        unreadReportCount.value += 1
-      }
-      const evtObj = { name, payload, eventId, seq: Date.now() + Math.random() }
-      if (!name.startsWith('staff.')) liveReportEvent.value = evtObj
-      emit('collab-live-event', evtObj)
+      if (!isCurrent()) return
+      if (!isInboxTab.value && !name.startsWith('staff.')) return
+      emit('collab-live-event', { name, payload, eventId })
     },
   })
 }
@@ -278,23 +269,35 @@ function stopReportPolling() {
   }
   reportPollController?.abort()
   reportPollController = null
+  reportPollFailureStreak = 0
+}
+
+function stopReportStream() {
+  reportGeneration++
   closeReportStream?.()
   closeReportStream = null
   sseConnected.value = false
   emit('sse-status-change', false)
-  reportPollFailureStreak = 0
 }
 
 function handleVisibilityChange() {
-  if (!document.hidden && props.authUser) {
+  if (!document.hidden && unreadPollingActive.value) {
     reportPollFailureStreak = 0
     void pollUnreadErrorReports()
   }
 }
 
-watch(() => props.authUser?.username || '', () => {
-  startReportPolling()
-})
+watch([reportsActive, () => props.authUser?.username], ([active]) => {
+  stopReportStream()
+  if (!props.authUser) closeProfile()
+  if (active) startReportStream()
+}, { immediate: true })
+
+// 外业页签跨页保持打开时，SSE 可复用，但离开协同台必须立即取消未读请求。
+watch([unreadPollingActive, () => props.authUser?.username], ([active]) => {
+  stopReportPolling()
+  if (active) void pollUnreadErrorReports()
+}, { immediate: true })
 
 watch(() => props.activeTab, () => {
   toolsMenuOpen.value = false
@@ -372,11 +375,21 @@ function toggleUserMenu() {
   }
 }
 
+function openOpsWorkspace() {
+  userMenuOpen.value = false
+  emit('select-tab', 'inbox')
+}
+
+function closeProfile() {
+  profileModalOpen.value = false
+  profileActiveNav.value = 'analysis'
+}
+
 function handleOpenProfileMore(initialNav = 'analysis') {
   if (!props.authUser) return
   toolsMenuOpen.value = false
   userMenuOpen.value = false
-  profileInitialNav.value = initialNav
+  profileActiveNav.value = initialNav
   profileModalOpen.value = true
 }
 
@@ -427,7 +440,7 @@ function handleDocClick(event) {
 }
 
 function handleDocKeydown(event) {
-  if (profileModalOpen.value || props.activeTab === 'inbox') return
+  if (profileModalOpen.value || isInboxTab.value) return
   if (event.key === 'Escape') {
     if (regionMenuOpen.value || toolsMenuOpen.value || userMenuOpen.value) {
       regionMenuOpen.value = false
@@ -461,13 +474,13 @@ onMounted(() => {
   document.addEventListener('click', handleDocClick)
   document.addEventListener('keydown', handleDocKeydown)
   document.addEventListener('visibilitychange', handleVisibilityChange)
-  startReportPolling()
 })
 
 onBeforeUnmount(() => {
   document.removeEventListener('click', handleDocClick)
   document.removeEventListener('keydown', handleDocKeydown)
   document.removeEventListener('visibilitychange', handleVisibilityChange)
+  stopReportStream()
   stopReportPolling()
   if (resetSpinTimer !== null) {
     window.clearTimeout(resetSpinTimer)
@@ -478,7 +491,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="top-navbar">
-    <!-- 左区：极简 Charge⚡Link 品牌字标（三模块切换已收拢至左侧固定侧边栏） -->
+    <!-- 左区：品牌与规划三视图 -->
     <div class="nav-left">
       <a
         class="brand-block"
@@ -500,6 +513,16 @@ onBeforeUnmount(() => {
           </svg><span class="brand-link">Link</span>
         </span>
       </a>
+
+      <nav class="planning-tabs" aria-label="规划视图">
+        <a
+          v-for="tab in props.navTabs"
+          :key="tab.key"
+          :href="tab.hash"
+          :aria-current="props.activeTab === tab.key ? 'page' : undefined"
+          @click.prevent="emit('select-tab', tab.key)"
+        >{{ tab.label }}</a>
+      </nav>
 
       <!-- 研究区切换胶囊与跨区迁移对比入口 -->
       <div ref="regionMenuRef" class="region-switcher">
@@ -843,36 +866,7 @@ onBeforeUnmount(() => {
         </div>
       </template>
 
-      <!-- 报错单顶栏快捷方式 + 仿 Google 风格已登录用户头像 -->
       <template v-if="props.authUser">
-        <button v-if="roster.pendingStaffCount" type="button" class="felt-report-btn is-active"
-          aria-live="polite" @click="handleOpenProfileMore('staff')">
-          外业待确认 <span class="felt-report-badge">{{ roster.pendingStaffCount }}</span>
-        </button>
-        <div class="felt-tip-host is-right">
-          <button
-            type="button"
-            class="felt-report-btn"
-            :class="{
-              'is-active': profileModalOpen && profileInitialNav === 'reports',
-              'has-unread': unreadReportCount > 0,
-            }"
-            :aria-label="unreadReportCount > 0 ? `报错单（有 ${unreadReportCount} 条未读）` : '查看提交的报错单'"
-            @click="handleOpenProfileMore('reports')"
-          >
-            <svg class="btn-icon" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-              <path d="M9 3.2 15.2 14H2.8L9 3.2Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" />
-              <path d="M9 7.2v3.1M9 12.2h.01" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-            </svg>
-            <span>报错单</span>
-            <span v-if="unreadReportCount > 0" class="felt-report-badge">{{ unreadReportCount }}</span>
-          </button>
-          <div class="felt-hover-tip" role="tooltip">
-            <strong>{{ unreadReportCount > 0 ? `有 ${unreadReportCount} 条未读报错单` : '报错单快捷入口' }}</strong>
-            <span>点击直接查看已提交的报错单</span>
-          </div>
-        </div>
-
         <span class="felt-divider" aria-hidden="true"></span>
         <div
           ref="userMenuRef"
@@ -927,6 +921,13 @@ onBeforeUnmount(() => {
 
             <div class="gac-action-sheet">
               <button
+                type="button" class="gac-more-btn"
+                :aria-current="isInboxTab ? 'page' : undefined"
+                title="进入独立的站点回传与运维工作台"
+                @click="openOpsWorkspace"
+              >运维协同台</button>
+              <div class="gac-action-divider" aria-hidden="true"></div>
+              <button
                 type="button"
                 class="gac-more-btn"
                 @click="handleOpenProfileMore('analysis')"
@@ -958,24 +959,18 @@ onBeforeUnmount(() => {
       </template>
     </div>
 
-    <!-- 点击顶栏「报错单」或头像弹窗内「查看更多」后展开的个人工作台大面板（按需懒加载） -->
     <UserProfileCarrowModal
       v-if="profileModalOpen"
       :open="profileModalOpen"
       :auth-user="props.authUser"
       :session-expiry-label="sessionExpiryLabel"
       :workspace="props.profileWorkspace"
-      :initial-nav="profileInitialNav"
-      :unread-report-count="unreadReportCount"
-      :sse-connected="sseConnected"
-      :live-report-event="liveReportEvent"
+      :initial-nav="profileActiveNav"
       :regions="props.regions"
       :active-region-id="props.activeRegionId"
-      @unread-count-change="cnt => { unreadReportCount = cnt }"
-      @focus-report-location="payload => emit('focus-report-location', payload)"
-      @collab-event="evt => emit('collab-live-event', evt)"
-      @open-plans-library="() => { profileModalOpen = false; emit('open-site-plans') }"
-      @close="() => { profileModalOpen = false; emit('collab-live-event', { name: 'collab.refresh', payload: {} }) }"
+      @active-nav-change="nav => { profileActiveNav = nav }"
+      @open-plans-library="() => { closeProfile(); emit('open-site-plans') }"
+      @close="closeProfile"
     />
   </div>
 </template>
@@ -1081,6 +1076,30 @@ onBeforeUnmount(() => {
   gap: 10px;
   min-width: 0;
   flex-shrink: 0;
+}
+
+.planning-tabs {
+  display: flex;
+  gap: 2px;
+  white-space: nowrap;
+}
+
+.planning-tabs a {
+  padding: 7px 8px;
+  border-radius: 8px;
+  color: var(--text-secondary, #475569);
+  font-size: 12px;
+  text-decoration: none;
+}
+
+.planning-tabs a:hover,
+.planning-tabs a[aria-current] {
+  background: var(--accent-soft, #e8effc);
+  color: var(--accent, #1d4ed8);
+}
+
+.planning-tabs a[aria-current] {
+  font-weight: 650;
 }
 
 .brand-block {
@@ -1726,7 +1745,7 @@ onBeforeUnmount(() => {
 .gac-action-sheet {
   padding: 4px;
   border-radius: 14px;
-  background: rgba(255, 255, 255, 0.82);
+  background: var(--felt-surface-strong, rgba(255, 255, 255, 0.82));
   border: 1px solid var(--border-hairline, rgba(24, 24, 27, 0.07));
   display: flex;
   flex-direction: column;
@@ -1793,84 +1812,6 @@ onBeforeUnmount(() => {
   to {
     transform: rotate(360deg);
   }
-}
-
-.felt-report-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 32px;
-  padding: 0 11px;
-  border-radius: 8px;
-  border: 1px solid var(--border-strong, rgba(24, 24, 27, 0.14));
-  background: rgba(255, 255, 255, 0.78);
-  color: var(--text-primary, #18181b);
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
-}
-
-.felt-report-btn:hover {
-  background: #ffffff;
-  border-color: rgba(24, 24, 27, 0.24);
-}
-
-.felt-report-btn.is-active {
-  background: var(--accent-soft, #e8effc);
-  border-color: rgba(37, 99, 235, 0.34);
-  color: var(--accent, #2563eb);
-}
-
-.felt-report-btn.has-unread {
-  border-color: rgba(239, 68, 68, 0.35);
-  background: rgba(254, 242, 242, 0.9);
-  color: #b91c1c;
-}
-
-.felt-report-btn.has-unread:hover {
-  background: #fee2e2;
-  border-color: rgba(239, 68, 68, 0.5);
-}
-
-.felt-report-badge {
-  min-width: 16px;
-  height: 16px;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: #ef4444;
-  color: #ffffff;
-  font-size: 10.5px;
-  font-weight: 700;
-  line-height: 1;
-  font-variant-numeric: tabular-nums;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-:global(:root[data-theme="dark"]) .felt-report-btn {
-  background: #202024;
-  border-color: rgba(255, 255, 255, 0.16);
-  color: #f4f4f5;
-}
-
-:global(:root[data-theme="dark"]) .felt-report-btn:hover {
-  background: #2a2a30;
-  border-color: rgba(255, 255, 255, 0.28);
-}
-
-:global(:root[data-theme="dark"]) .felt-report-btn.is-active {
-  background: rgba(59, 130, 246, 0.22);
-  border-color: rgba(96, 165, 250, 0.45);
-  color: #93c5fd;
-}
-
-:global(:root[data-theme="dark"]) .felt-report-btn.has-unread {
-  background: rgba(239, 68, 68, 0.18);
-  border-color: rgba(248, 113, 113, 0.42);
-  color: #fca5a5;
 }
 
 :global(:root[data-theme="dark"]) .road-scenario-pill {

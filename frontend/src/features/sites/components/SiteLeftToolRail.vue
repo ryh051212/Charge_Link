@@ -73,10 +73,6 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
-  stationInboxAlertCount: {
-    type: Number,
-    default: 0,
-  },
   stationCount: {
     type: Number,
     default: null,
@@ -813,34 +809,6 @@ onBeforeUnmount(() => {
         <span class="rail-tooltip" role="tooltip">服务分析</span>
       </div>
 
-      <span class="rail-sep" aria-hidden="true"></span>
-
-      <!-- 站点回传工作台入口：切换至独立于新增选址的地图悬浮三区工作台（清单 / 底部站点实况 / 右侧多角色交互） -->
-      <div class="rail-item-wrap">
-        <button
-          type="button"
-          class="rail-btn"
-          :class="{ 'is-active': props.activeTab === 'inbox' }"
-          :aria-pressed="props.activeTab === 'inbox'"
-          title="站点回传工作台：以主地图为背景的移动端回传、车位实况与多角色交互"
-          aria-label="站点回传工作台"
-          @click="handleSelectAnalysisTab('inbox')"
-        >
-          <svg class="rail-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-            <rect x="2.6" y="3.2" width="12.8" height="11.6" rx="2.4" stroke="currentColor" stroke-width="1.42" />
-            <path d="M2.8 10.6h3.4l1.2 1.7h3.2l1.2-1.7h3.4" stroke="currentColor" stroke-width="1.38" stroke-linecap="round" stroke-linejoin="round" />
-            <path d="M9 5.6v3.1M7.4 7.3 9 8.9l1.6-1.6" stroke="currentColor" stroke-width="1.38" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
-          <span
-            v-if="props.stationInboxAlertCount > 0"
-            class="rail-count-badge is-inbox-alert"
-            aria-hidden="true"
-          >
-            {{ props.stationInboxAlertCount > 99 ? '99+' : props.stationInboxAlertCount }}
-          </span>
-        </button>
-        <span class="rail-tooltip" role="tooltip">站点回传</span>
-      </div>
     </div>
   </aside>
 </template>
@@ -1384,10 +1352,5 @@ onBeforeUnmount(() => {
   border: 1px solid rgba(15, 23, 42, 0.12);
   font-size: 10.5px;
   color: var(--text-muted, #64748b);
-}
-
-.rail-count-badge.is-inbox-alert {
-  background: #dc2626;
-  color: #ffffff;
 }
 </style>

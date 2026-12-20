@@ -1,9 +1,11 @@
 <script setup>
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
 import {
   buildServiceLiveStatusSnapshot,
 } from '../models/serviceLiveStatus.js'
 import { DEFAULT_TRAVEL_TIME_MIN } from '../models/serviceNav.js'
+import { resolveStationRoadAnnotation } from '../models/serviceRoadNetwork.js'
+import { simulateStationOutageBackup } from '../../inbox/models/arrivalDecision.js'
 import StationGunTwinPanel from './StationGunTwinPanel.vue'
 import stationEntranceGuideImg from '../../../assets/station-entrance-guide.jpg'
 
@@ -87,10 +89,12 @@ const emit = defineEmits(['close', 'change-hour', 'open-full-24h', 'open-report'
 const stationOpsImpact = computed(() => (
   props.operationalImpact?.stationImpactsById?.[props.station?.id] || null
 ))
-// 单站封锁联动详情默认收起，点击才展开完整联动明细
+// 单站封锁联动详情默认收起，点击才展开完整联动明细；单站高峰容量推演默认折叠
 const opsDetailOpen = ref(false)
+const twinPanelOpen = ref(false)
 watch(() => props.station?.id, () => {
   opsDetailOpen.value = false
+  twinPanelOpen.value = false
 })
 
 // 抽屉左边缘调宽
@@ -141,6 +145,109 @@ const effectiveEntryImageSrc = computed(() => (
 
 const hasRealSurveyPhoto = computed(() => Boolean(props.stationSurvey?.photoUrl))
 
+// 出入口踏勘档案：null / undefined / '' 视为待补录，数值 0 属于有效值必须原样展示
+function hasArchiveValue(value) {
+  if (value === null || value === undefined) return false
+  if (typeof value === 'string') return value.trim() !== ''
+  if (typeof value === 'number') return Number.isFinite(value)
+  return true
+}
+
+function pickArchiveValue(keys) {
+  const sources = [props.stationSurvey?.survey, props.stationSurvey, props.station]
+  for (const source of sources) {
+    if (!source) continue
+    for (const key of keys) {
+      if (hasArchiveValue(source[key])) return source[key]
+    }
+  }
+  return null
+}
+
+const archiveHeightLimitText = computed(() => {
+  const value = pickArchiveValue([
+    'entranceHeightLimit', 'entrance_height_limit', 'heightLimit', 'height_limit', 'clearanceHeight', 'clearance_height',
+  ])
+  if (!hasArchiveValue(value)) return null
+  if (typeof value === 'number') return `${value} 米`
+  const text = String(value).trim()
+  return /^\d+(\.\d+)?$/.test(text) ? `${text} 米` : text
+})
+
+const archiveAccessGuideText = computed(() => {
+  const value = pickArchiveValue([
+    'accessGuidance', 'access_guidance', 'entranceGuide', 'entrance_guide', 'entryGuide', 'entry_guide', 'gateAccess', 'gate_access',
+  ])
+  if (!hasArchiveValue(value)) return null
+  return String(value).trim()
+})
+
+const archiveParkingText = computed(() => {
+  const fee = pickArchiveValue(['parkingFeePerHour', 'parking_fee_per_hour', 'parkingFee', 'parking_fee'])
+  const freeMinutes = pickArchiveValue(['freeParkingMinutes', 'free_parking_minutes', 'freeParkingMin', 'free_parking_min', 'freeMinutes', 'free_minutes'])
+  const hasFee = hasArchiveValue(fee)
+  const hasFree = hasArchiveValue(freeMinutes)
+  if (!hasFee && !hasFree) return null
+  const parts = []
+  if (hasFee) parts.push(Number(fee) === 0 ? '免费停车（0 元）' : `${fee} 元/时`)
+  if (hasFree) parts.push(`免费时长 ${freeMinutes} 分钟`)
+  return parts.join(' · ')
+})
+
+const wechatShortLink = computed(() => {
+  const value = pickArchiveValue(['wechatShortLink', 'wechat_short_link', 'navShortLink', 'nav_short_link', 'shortLink', 'short_link'])
+  if (!hasArchiveValue(value)) return null
+  return String(value).trim()
+})
+
+const shortLinkCopied = ref(false)
+let shortLinkCopiedTimer = null
+
+async function copyWechatShortLink() {
+  const link = wechatShortLink.value
+  if (!link) return
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(link)
+    }
+  } catch {
+    // 剪贴板不可用时保留完整链接供手动复制
+  }
+  shortLinkCopied.value = true
+  if (shortLinkCopiedTimer != null) clearTimeout(shortLinkCopiedTimer)
+  shortLinkCopiedTimer = setTimeout(() => {
+    shortLinkCopied.value = false
+    shortLinkCopiedTimer = null
+  }, 1600)
+}
+
+// N-1 单站失效应急承接推演：只读估算，复用邻站实时情景模型、历史可靠度与路网车速，不触发任何调度或推送
+const reliability = inject('stationReliability', null)
+const outageBackupCandidates = computed(() => simulateStationOutageBackup(props.station, props.stations, {
+  dayType: props.dayType,
+  activeHour: props.activeHour,
+  traffic: { factor: props.liveTrafficFactor },
+  scores: reliability?.scores?.value || {},
+  speedFor: id => resolveStationRoadAnnotation(id, props.stationRoadAnnotations, props.dayType, props.timePeriod)?.nearbyAvgSpeedKmh,
+}))
+
+function formatBackupMinutes(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '待评估'
+  return `${value} 分钟`
+}
+
+function formatBackupWait(candidate) {
+  if (typeof candidate.wait !== 'number' || !Number.isFinite(candidate.wait)) return '排队待评估'
+  if (candidate.wait === 0) return '无需排队（0 分钟）'
+  return `排队约 ${candidate.wait} 分钟`
+}
+
+function formatBackupDistance(meters) {
+  if (typeof meters !== 'number' || !Number.isFinite(meters)) return '距离未知'
+  if (meters >= 1000) return `${(meters / 1000).toFixed(1)} km`
+  return `${Math.round(meters)} m`
+}
+
 // 切换至「道路耗时」模式时自动折叠「泰森服务区」，切回非道路耗时模式自动展开
 const voronoiCollapsed = ref(props.serviceMapMode === 'travel_time')
 
@@ -163,12 +270,21 @@ watch(entryPreviewOpen, isOpen => {
     window.addEventListener('keydown', handleGlobalKeydown)
   } else {
     window.removeEventListener('keydown', handleGlobalKeydown)
+    shortLinkCopied.value = false
+    if (shortLinkCopiedTimer != null) {
+      clearTimeout(shortLinkCopiedTimer)
+      shortLinkCopiedTimer = null
+    }
   }
 })
 
 onBeforeUnmount(() => {
   activeResizeCleanup?.()
   activeResizeCleanup = null
+  if (shortLinkCopiedTimer != null) {
+    clearTimeout(shortLinkCopiedTimer)
+    shortLinkCopiedTimer = null
+  }
   if (typeof window !== 'undefined') {
     window.removeEventListener('keydown', handleGlobalKeydown)
   }
@@ -496,14 +612,73 @@ const entryPreviewRoadLabel = computed(() => (
         </div>
       </div>
 
-      <StationGunTwinPanel
-        :station="props.station"
-        :day-type="props.dayType"
-        :active-hour="props.activeHour"
-        :locked-bays="props.lockedBays"
-        :live-mode="props.liveMode"
-        :live-tick="props.liveTick"
-      />
+      <section class="drawer-section" :class="{ 'is-section-collapsed': !twinPanelOpen }">
+        <button
+          type="button"
+          class="section-head section-head-toggle"
+          :aria-expanded="twinPanelOpen"
+          :title="twinPanelOpen ? '折叠单站高峰容量推演（模拟）' : '展开单站高峰容量推演（模拟）'"
+          @click="twinPanelOpen = !twinPanelOpen"
+        >
+          <h3 class="section-title">
+            <svg class="sec-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+              <path d="M2.2 10.5V5.2M5.4 10.5V3.2M8.6 10.5V6.4M11.8 10.5V2.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+            </svg>
+            <span>单站高峰容量推演（模拟）</span>
+          </h3>
+          <span class="section-head-right">
+            <span class="section-meta" :class="{ 'is-collapsed-tag': !twinPanelOpen }">
+              {{ twinPanelOpen ? '模拟推演中' : '已折叠' }}
+            </span>
+            <svg class="section-chevron" :class="{ 'is-open': twinPanelOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+        </button>
+        <StationGunTwinPanel
+          v-if="twinPanelOpen"
+          :station="props.station"
+          :day-type="props.dayType"
+          :active-hour="props.activeHour"
+          :locked-bays="props.lockedBays"
+          :live-mode="props.liveMode"
+          :live-tick="props.liveTick"
+        />
+      </section>
+
+      <!-- 只读 N-1 单站失效应急承接推演 -->
+      <section class="drawer-section outage-backup-section" aria-label="N-1 单站失效应急承接推演">
+        <header class="section-head">
+          <h3 class="section-title">
+            <svg class="sec-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+              <path d="M7 1.8 12 4.6v4.8L7 12.2 2 9.4V4.6L7 1.8Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" />
+              <path d="M7 5.2v2.4M7 9.5v.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+            </svg>
+            <span>N-1 单站失效应急承接推演</span>
+          </h3>
+          <span class="section-meta">只读估算</span>
+        </header>
+        <p class="outage-backup-note">
+          假设本站整体失效，按邻站当前情景估算广义耗时（车程 + 排队 + 风险分钟），不触发任何调度或推送。
+        </p>
+        <ul v-if="outageBackupCandidates.length > 0" class="outage-backup-list" role="list">
+          <li v-for="candidate in outageBackupCandidates" :key="candidate.id" class="outage-backup-item">
+            <div class="outage-backup-top">
+              <span class="outage-backup-name" :title="candidate.name">{{ candidate.name }}</span>
+              <span class="outage-backup-total">{{ formatBackupMinutes(candidate.total) }}</span>
+            </div>
+            <div class="outage-backup-meta">
+              <span>距离 {{ formatBackupDistance(candidate.distance) }}</span>
+              <span>车程 {{ formatBackupMinutes(candidate.drive) }}</span>
+              <span>{{ formatBackupWait(candidate) }}</span>
+              <span>风险 {{ formatBackupMinutes(candidate.riskMinutes) }}</span>
+            </div>
+          </li>
+        </ul>
+        <div v-else class="empty-note">
+          周边 5 公里内暂无可承接的公开营业邻站，本站失效时需人工协调分流。
+        </div>
+      </section>
 
       <!-- 2. 2×2 符号化基础参数 + 停车与入口导视 -->
       <section class="drawer-section">
@@ -576,7 +751,7 @@ const entryPreviewRoadLabel = computed(() => (
                 <path d="M7 1.6a3.8 3.8 0 0 0-3.8 3.8c0 2.7 3.8 6.8 3.8 6.8s3.8-4.1 3.8-6.8A3.8 3.8 0 0 0 7 1.6Z" stroke="currentColor" stroke-width="1.25" />
                 <circle cx="7" cy="5.4" r="1.25" stroke="currentColor" stroke-width="1.2" />
               </svg>
-              <span>{{ hasRealSurveyPhoto ? '实景导视' : '入口导视' }}</span>
+              <span>出入口实景与踏勘档案</span>
             </button>
           </div>
         </div>
@@ -709,20 +884,20 @@ const entryPreviewRoadLabel = computed(() => (
       </section>
     </div>
 
-    <!-- 站点入口位置导视占位图弹窗（Teleport 到 body） -->
+    <!-- 站点出入口实景与踏勘档案弹窗（Teleport 到 body） -->
     <Teleport to="body">
       <div
         v-if="entryPreviewOpen"
         class="entry-modal-backdrop"
         role="dialog"
         aria-modal="true"
-        :aria-label="`${props.station.name} 入口位置导视图`"
+        :aria-label="`${props.station.name} 出入口实景与踏勘档案`"
         @click.self="entryPreviewOpen = false"
       >
         <div class="entry-modal-card">
           <header class="entry-modal-head">
             <div>
-              <h3 class="entry-modal-title">{{ props.station.name }}</h3>
+              <h3 class="entry-modal-title">出入口实景与踏勘档案 · {{ props.station.name }}</h3>
               <p class="entry-modal-subtitle">
                 入口道路：{{ entryPreviewRoadLabel }} · 营业时间：{{ snapshot.openingHoursLabel }}
               </p>
@@ -730,7 +905,7 @@ const entryPreviewRoadLabel = computed(() => (
             <button
               type="button"
               class="entry-modal-close"
-              aria-label="关闭入口位置弹窗"
+              aria-label="关闭出入口实景与踏勘档案弹窗"
               @click="entryPreviewOpen = false"
             >
               ×
@@ -760,6 +935,47 @@ const entryPreviewRoadLabel = computed(() => (
               交流 <strong>{{ props.stationSurvey.survey.ac_count }}</strong> 枪
             </span>
             <span>勘察员 {{ props.stationSurvey.survey.surveyor_id }}</span>
+          </div>
+
+          <div class="entry-archive-panel">
+            <div class="entry-archive-head">
+              <span class="entry-archive-title">踏勘档案（D2 结构化槽位）</span>
+              <span class="entry-archive-tag">{{ props.stationSurvey?.survey ? '已关联外业实勘' : '待踏勘补录' }}</span>
+            </div>
+            <dl class="entry-archive-grid">
+              <div class="entry-archive-item">
+                <dt>入口限高</dt>
+                <dd :class="{ 'is-pending': archiveHeightLimitText == null }">
+                  {{ archiveHeightLimitText ?? '待踏勘补录' }}
+                </dd>
+              </div>
+              <div class="entry-archive-item">
+                <dt>门禁与出入指引</dt>
+                <dd :class="{ 'is-pending': archiveAccessGuideText == null }">
+                  {{ archiveAccessGuideText ?? '待踏勘补录' }}
+                </dd>
+              </div>
+              <div class="entry-archive-item">
+                <dt>停车收费与免费时长</dt>
+                <dd :class="{ 'is-pending': archiveParkingText == null }">
+                  {{ archiveParkingText ?? '待踏勘补录' }}
+                </dd>
+              </div>
+            </dl>
+            <div class="entry-shortlink-row">
+              <span class="entry-shortlink-label">微信 / 导航短链</span>
+              <template v-if="wechatShortLink">
+                <code class="entry-shortlink-value">{{ wechatShortLink }}</code>
+                <button
+                  type="button"
+                  class="entry-shortlink-copy"
+                  @click="copyWechatShortLink"
+                >
+                  {{ shortLinkCopied ? '已复制' : '复制' }}
+                </button>
+              </template>
+              <span v-else class="entry-shortlink-empty">D2 接入后自动关联</span>
+            </div>
           </div>
         </div>
       </div>
@@ -1511,6 +1727,185 @@ const entryPreviewRoadLabel = computed(() => (
   color: #065f46;
 }
 
+.entry-archive-panel {
+  padding: 11px 16px 13px;
+  border-top: 1px solid rgba(15, 23, 42, 0.08);
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.entry-archive-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.entry-archive-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #111827;
+}
+
+.entry-archive-tag {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(100, 116, 139, 0.12);
+  color: #475569;
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.entry-archive-grid {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.entry-archive-item {
+  min-width: 0;
+  padding: 7px 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: #f8fafc;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.entry-archive-item dt {
+  font-size: 10px;
+  color: #64748b;
+}
+
+.entry-archive-item dd {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: #111827;
+  line-height: 1.35;
+  word-break: break-word;
+}
+
+.entry-archive-item dd.is-pending {
+  color: #94a3b8;
+  font-weight: 500;
+}
+
+.entry-shortlink-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px dashed rgba(15, 23, 42, 0.14);
+  background: #f8fafc;
+  min-width: 0;
+}
+
+.entry-shortlink-label {
+  flex-shrink: 0;
+  font-size: 10px;
+  color: #64748b;
+}
+
+.entry-shortlink-value {
+  flex: 1;
+  min-width: 0;
+  font-size: 10.5px;
+  color: #1d4ed8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.entry-shortlink-copy {
+  flex-shrink: 0;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(37, 99, 235, 0.25);
+  background: rgba(37, 99, 235, 0.06);
+  color: #2563eb;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.entry-shortlink-empty {
+  font-size: 10.5px;
+  color: #94a3b8;
+}
+
+.outage-backup-section {
+  gap: 6px;
+}
+
+.outage-backup-note {
+  margin: 0;
+  font-size: 10px;
+  line-height: 1.45;
+  color: var(--text-muted, #6b7487);
+}
+
+.outage-backup-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.outage-backup-item {
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(15, 23, 42, 0.07);
+  background: rgba(15, 23, 42, 0.02);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.outage-backup-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.outage-backup-name {
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary, #111827);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.outage-backup-total {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #2563eb;
+  font-variant-numeric: tabular-nums;
+}
+
+.outage-backup-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 9.8px;
+  color: var(--text-muted, #6b7487);
+  font-variant-numeric: tabular-nums;
+}
+
 .live-fault-banner {
   display: flex;
   align-items: center;
@@ -1671,5 +2066,35 @@ const entryPreviewRoadLabel = computed(() => (
 
 :global(:root[data-theme='dark']) .ops-st-pill {
   color: #fca5a5;
+}
+
+:global(:root[data-theme='dark']) .outage-backup-item {
+  border-color: rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+:global(:root[data-theme='dark']) .outage-backup-total {
+  color: #93c5fd;
+}
+
+:global(:root[data-theme='dark']) .entry-archive-panel {
+  background: #111827;
+  border-top-color: rgba(255, 255, 255, 0.08);
+}
+
+:global(:root[data-theme='dark']) .entry-archive-title,
+:global(:root[data-theme='dark']) .entry-archive-item dd {
+  color: #f1f5f9;
+}
+
+:global(:root[data-theme='dark']) .entry-archive-item,
+:global(:root[data-theme='dark']) .entry-shortlink-row {
+  border-color: rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+:global(:root[data-theme='dark']) .entry-archive-item dd.is-pending,
+:global(:root[data-theme='dark']) .entry-shortlink-empty {
+  color: #64748b;
 }
 </style>

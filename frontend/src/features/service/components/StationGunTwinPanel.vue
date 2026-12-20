@@ -5,7 +5,7 @@ import {
   GUN_STATES,
   stepStationTwinState,
 } from '../models/stationTwinSim.js'
-import { normalizeBayCode } from '../composables/useMobileCollabState.js'
+import { normalizeBayCode } from '../models/bayCode.js'
 
 // 桌面端单站逐枪实时情况（分段圆环符号）：
 // 1. 直接放在「预估排队」下方，消除原抽屉中估算枪位占用与逐枪列表的功能重合；
