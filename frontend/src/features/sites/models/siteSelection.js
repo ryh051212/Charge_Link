@@ -644,35 +644,77 @@ function isGridBaselineCoveredAtLimit(base, limit) {
     && baselineMinutes <= limit
 }
 
-// 统一构建指定车程阈值下的基线覆盖集合与未舍入网格需求权重，供 evaluateSitePlan / 贪心 / 分支定界共用
-function buildZoneDemandContext(zoneGridIds, gridBaselines, demandByGridId, limit) {
+// 仅最近站有长期折减的网格可能产生替代收益。矩阵缺失时不凭单站记录推断缺少备用站。
+export function attachStationReliability(data, stationMinutesByGrid, longReliabilityById) {
+  if (!data || !stationMinutesByGrid || !longReliabilityById) return data
+  const gridBaselines = { ...data.gridBaselines }
+  for (const [gid, base] of Object.entries(gridBaselines)) {
+    const nearest = base.baselineStationId ?? base.nearestStationId
+    const factor = longReliabilityById[nearest]
+    const times = stationMinutesByGrid[gid]
+    if (!Number.isFinite(factor) || factor < 0.2 || factor >= 1 || !Number.isFinite(times?.[nearest])) continue
+    const routes = []
+    for (const [id, minutes] of Object.entries(times)) {
+      if (!Number.isFinite(minutes) || minutes < 0) continue
+      const value = longReliabilityById[id]
+      const reliability = Number.isFinite(value) && value >= 0.2 && value <= 1 ? value : 1
+      routes.push({ id, minutes: minutes * (data.liveTrafficFactor ?? 1), reliability })
+    }
+    gridBaselines[gid] = { ...base, routes }
+  }
+  return { ...data, gridBaselines }
+}
+
+export function reachableReliability(base, limit) {
+  if (!base?.routes || !isGridBaselineCoveredAtLimit(base, limit)) return {}
+  return Object.fromEntries(base.routes.filter(route => route.minutes <= limit)
+    .map(route => [route.id, route.reliability]))
+}
+
+function bestSupply(base, limit) {
+  const factors = Object.values(reachableReliability(base, limit))
+  return factors.length ? Math.max(...factors) : 1
+}
+
+// 需求分母固定。贪心、精确求解与 L5 仅对既有供给未满足的部分计一次收益。
+export function buildZoneDemandContext(zoneGridIds, gridBaselines, demandByGridId, limit) {
   let totalEstimatedDemand = 0
-  let blindEstimatedDemand = 0
-  let hasAnyBlindGrid = false
+  let gapDemand = 0
+  let hasGap = false
   const baselineCoveredByGrid = new Map()
+  const supplyByGrid = new Map()
 
   for (const gid of zoneGridIds) {
     const covered = isGridBaselineCoveredAtLimit(gridBaselines?.[gid], limit)
     baselineCoveredByGrid.set(gid, covered)
-    if (!covered) hasAnyBlindGrid = true
+    const supply = covered ? bestSupply(gridBaselines?.[gid], limit) : 0
+    supplyByGrid.set(gid, supply)
+    if (supply < 1) hasGap = true
     const val = demandByGridId?.[gid]
     if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
       totalEstimatedDemand += val
-      if (!covered) blindEstimatedDemand += val
+      gapDemand += val * (1 - supply)
     }
   }
 
-  const useDemandWeight = totalEstimatedDemand > 1e-6 && (!hasAnyBlindGrid || blindEstimatedDemand > 1e-6)
-  const weightByGrid = new Map()
+  const useDemandWeight = totalEstimatedDemand > 0 && (!hasGap || gapDemand > 0)
+  const gapByGrid = new Map()
+  const gapGridIds = []
   let totalWeight = 0
   let baselineCoveredWeight = 0
   for (const gid of zoneGridIds) {
     const rawDemand = demandByGridId?.[gid]
     const gridDemand = typeof rawDemand === 'number' && Number.isFinite(rawDemand) ? Math.max(0, rawDemand) : 0
     const weight = useDemandWeight ? gridDemand : 1
-    weightByGrid.set(gid, weight)
     totalWeight += weight
-    if (baselineCoveredByGrid.get(gid)) baselineCoveredWeight += weight
+    const supply = supplyByGrid.get(gid)
+    // 等权回退只衡量几何覆盖，无估算需求时不凭空增加替代收益。
+    const served = useDemandWeight ? supply : Number(baselineCoveredByGrid.get(gid))
+    baselineCoveredWeight += weight * served
+    const gap = weight * (1 - served)
+    gapByGrid.set(gid, gap)
+    // 需求加权时保留已知零需求盲格，便于与后端按改善格数决胜。
+    if (gap > 0 || (!baselineCoveredByGrid.get(gid) && rawDemand === 0)) gapGridIds.push(gid)
   }
 
   return {
@@ -680,7 +722,9 @@ function buildZoneDemandContext(zoneGridIds, gridBaselines, demandByGridId, limi
     totalWeight,
     baselineCoveredWeight,
     baselineCoveredByGrid,
-    weightByGrid,
+    supplyByGrid,
+    gapByGrid,
+    gapGridIds,
   }
 }
 
@@ -698,18 +742,18 @@ export function evaluateSitePlan({
     ? travelLimitMinutes
     : FIXED_SITE_TRAVEL_LIMIT_MIN
 
-  // 统计片区总估算需求与未覆盖盲区需求；
-  // 若总需求 > 0 且盲区存在非零需求，按需求指数加权计算；若盲区 POI 需求全为 0（纯城郊空白格），
-  // 回退至等权网格空间覆盖口径并在界面如实说明，避免盲区收益全显 0.0% 误导空间判读。
   const {
     useDemandWeight,
     totalWeight,
     baselineCoveredByGrid,
-    weightByGrid,
+    baselineCoveredWeight,
+    supplyByGrid,
+    gapByGrid,
   } = buildZoneDemandContext(zoneGridIds, gridBaselines, demandByGridId, limit)
 
-  let baselineCoveredWeight = 0
-  let planCoveredWeight = 0
+  const demand = { before: 0, after: 0, total: 0 }
+  let blindGain = 0
+  let replacementGain = 0
   let existingCoveredGridCount = 0
   const newlyCoveredGridIds = []
   const uncoveredGridIds = []
@@ -724,7 +768,6 @@ export function evaluateSitePlan({
     }
     const rawDemand = demandByGridId[gid]
     const gridDemand = typeof rawDemand === 'number' && Number.isFinite(rawDemand) ? Math.max(0, rawDemand) : 0
-    const weight = weightByGrid.get(gid) ?? (useDemandWeight ? gridDemand : 1)
 
     const baselineMinutes = typeof base.baselineMinutes === 'number' && Number.isFinite(base.baselineMinutes)
       ? base.baselineMinutes
@@ -744,16 +787,20 @@ export function evaluateSitePlan({
 
     const candidateReaches = bestCandidateMinutes !== null && bestCandidateMinutes <= limit
     const coveredAfter = baselineCovered || candidateReaches
+    demand.total += gridDemand
+    const supply = supplyByGrid.get(gid)
+    const gap = gapByGrid.get(gid)
+    demand.before += gridDemand * supply
+    demand.after += candidateReaches ? gridDemand : gridDemand * supply
     let status = 'uncovered'
     if (baselineCovered) {
       status = 'existing_covered'
       existingCoveredGridCount += 1
-      baselineCoveredWeight += weight
-      planCoveredWeight += weight
+      if (candidateReaches) replacementGain += gap
     } else if (candidateReaches) {
       status = 'newly_covered'
       newlyCoveredGridIds.push(gid)
-      planCoveredWeight += weight
+      blindGain += gap
     } else {
       uncoveredGridIds.push(gid)
     }
@@ -773,10 +820,13 @@ export function evaluateSitePlan({
       bestCandidateMinutes,
       effectiveMinutes,
       routeStatus: base.routeStatus || 'ok',
-      demandValue: gridDemand,
+      demandValue: Number.isFinite(rawDemand) ? gridDemand : null,
+      baselineSupply: supply,
+      reliableGap: Number.isFinite(rawDemand) ? gridDemand * (1 - supply) : null,
     }
   }
 
+  const planCoveredWeight = Math.min(totalWeight, baselineCoveredWeight + blindGain + replacementGain)
   const baselineCoveragePct = totalWeight > 0 ? roundTo((baselineCoveredWeight / totalWeight) * 100, 1) : 0
   const planCoveragePct = totalWeight > 0 ? roundTo((planCoveredWeight / totalWeight) * 100, 1) : 0
   const gainPctPoints = roundTo(planCoveragePct - baselineCoveragePct, 1)
@@ -797,6 +847,16 @@ export function evaluateSitePlan({
     demandBasis: useDemandWeight ? 'estimated_demand' : 'grid_count_fallback',
     demandUnitLabel: useDemandWeight ? '需求指数 / 时段' : '格 / 时段',
     totalGridCount: zoneGridIds.length,
+    coverage: {
+      blindGain: roundTo(blindGain, 6),
+      replacementGain: roundTo(replacementGain, 6),
+      grid: {
+        before: existingCoveredGridCount,
+        after: existingCoveredGridCount + newlyCoveredGridIds.length,
+        total: zoneGridIds.length,
+      },
+      demand: demand.total > 0 ? demand : null,
+    },
     totalDemandWeight: roundTo(totalWeight, 1),
     baselineCoveragePct,
     planCoveragePct,
@@ -1076,15 +1136,14 @@ export function solveConstrainedGreedyMaxCoverage({
     ? travelLimitMinutes
     : FIXED_SITE_TRAVEL_LIMIT_MIN
   const zoneCtx = buildZoneDemandContext(zoneGridIds, gridBaselines, demandByGridId, limit)
-  const { totalWeight, baselineCoveredWeight, baselineCoveredByGrid, weightByGrid } = zoneCtx
+  const { totalWeight, baselineCoveredWeight, baselineCoveredByGrid, gapByGrid, gapGridIds } = zoneCtx
 
-  // 预构建各合规候选在阈值内覆盖的「建前未覆盖网格」集合，用未舍入浮点权重直接算边际，消除 0.1 量化截断
+  // 只对候选点可触达的缺口算边际，保留未舍入权重。
   const coverableByCandId = new Map()
   for (const cand of eligibleCandidates) {
     const times = candidateTravelMinutes?.[cand.id] || {}
     const coverList = []
-    for (const gid of zoneGridIds) {
-      if (baselineCoveredByGrid.get(gid)) continue
+    for (const gid of gapGridIds) {
       const m = times[gid]
       if (typeof m === 'number' && Number.isFinite(m) && m >= 0 && m <= limit) {
         coverList.push(gid)
@@ -1130,7 +1189,7 @@ export function solveConstrainedGreedyMaxCoverage({
         const newGrids = []
         for (const gid of coverList) {
           if (passCoveredNew.has(gid)) continue
-          const w = weightByGrid.get(gid) || 0
+          const w = gapByGrid.get(gid) || 0
           marginalDemand += w
           newGrids.push(gid)
         }
@@ -1188,6 +1247,8 @@ export function solveConstrainedGreedyMaxCoverage({
       passCoveredWeight += bestPick.marginalDemand
 
       const nextPct = totalWeight > 0 ? roundTo((passCoveredWeight / totalWeight) * 100, 1) : 0
+      const blind = bestPick.newGrids.filter(gid => !baselineCoveredByGrid.get(gid))
+      const blindGain = blind.reduce((sum, gid) => sum + gapByGrid.get(gid), 0)
       passRounds.push({
         round: roundIdx,
         candidateId: bestPick.candidate.id,
@@ -1196,7 +1257,9 @@ export function solveConstrainedGreedyMaxCoverage({
         marginalDemand: roundTo(bestPick.marginalDemand, 1),
         marginalPctPoints: roundTo(nextPct - prevPct, 1),
         marginalGrids: bestPick.newGrids.length,
-        newlyCoveredGridIds: bestPick.newGrids,
+        newlyCoveredGridIds: blind,
+        blindGain: roundTo(blindGain, 6),
+        replacementGain: roundTo(bestPick.marginalDemand - blindGain, 6),
         cumulativeCoveragePct: nextPct,
         remainingGapDemand: roundTo(Math.max(0, totalWeight - passCoveredWeight), 1),
       })
@@ -1283,24 +1346,15 @@ export function solveExactMaxCoverage({
   })
 
   // 与 evaluateSitePlan / 贪心严格共用同一套按 limit 重算的基线覆盖集合与未舍入需求权重
-  const { baselineCoveredByGrid, weightByGrid } = buildZoneDemandContext(
+  const { gapByGrid, gapGridIds: uncoveredGrids } = buildZoneDemandContext(
     zoneGridIds,
     gridBaselines,
     demandByGridId,
     limit,
   )
-  const uncoveredGrids = []
-  const demandWeights = []
-  let hasAnyZeroOrValid = false
-  for (const gid of zoneGridIds) {
-    if (baselineCoveredByGrid.get(gid)) continue
-    const w = weightByGrid.get(gid) || 0
-    if (w > 0) hasAnyZeroOrValid = true
-    uncoveredGrids.push(gid)
-    demandWeights.push(w)
-  }
+  const demandWeights = uncoveredGrids.map(gid => gapByGrid.get(gid))
 
-  if (budget === 0 || !hasAnyZeroOrValid) {
+  if (budget === 0 || uncoveredGrids.length === 0) {
     return {
       selectedIds: [...greedySeed.selectedIds].sort(),
       optimal: true,
@@ -1323,7 +1377,7 @@ export function solveExactMaxCoverage({
     let soloGain = 0
     for (let i = 0; i < nGrids; i += 1) {
       const m = times[uncoveredGrids[i]]
-      if (typeof m === 'number' && Number.isFinite(m) && m >= 0 && m <= limit && demandWeights[i] > 0) {
+      if (typeof m === 'number' && Number.isFinite(m) && m >= 0 && m <= limit) {
         coveredIndices.push(i)
         soloGain += demandWeights[i]
       }
@@ -1793,6 +1847,7 @@ export function rankOptimalCandidates({
       candidate: cand,
       verification,
       eligible: verification.eligible,
+      gain: singleEval.coverage.blindGain + singleEval.coverage.replacementGain,
       gainPctPoints: singleEval.gainPctPoints,
       newlyCoveredGridCount: singleEval.newlyCoveredGridCount,
       improvedGridCount,
@@ -1805,6 +1860,7 @@ export function rankOptimalCandidates({
 
   scored.sort((a, b) => (
     Number(b.eligible) - Number(a.eligible)
+    || b.gain - a.gain
     || b.gainPctPoints - a.gainPctPoints
     || b.newlyCoveredGridCount - a.newlyCoveredGridCount
     || b.totalSavedMinutes - a.totalSavedMinutes
@@ -1815,12 +1871,14 @@ export function rankOptimalCandidates({
   const best = scored.find(item => item.eligible) || null
   let bestReason = '当前片区暂无通过可建性判别的候选场地'
   if (best) {
-    if (best.newlyCoveredGridCount > 0) {
+    if (best.evaluation.coverage.replacementGain > 0) {
+      bestReason = '包含长期低可靠站替代收益，请先比较旧站整改或换桩与新建站成本。'
+    } else if (best.newlyCoveredGridCount > 0) {
       bestReason = `通过可建性判别，单站新增覆盖 +${best.gainPctPoints.toFixed(1)} 个百分点（填补 ${best.newlyCoveredGridCount} 格盲区）`
     } else if (best.improvedGridCount > 0) {
-      bestReason = `当前片区已 100% 满足 10 分钟覆盖，该点可进一步缩短 ${best.improvedGridCount} 格平均到站车程 ${best.avgSavedMinutes} 分钟`
+      bestReason = `该点可缩短 ${best.improvedGridCount} 格到站车程，平均节约 ${best.avgSavedMinutes} 分钟`
     } else {
-      bestReason = '通过可建性判别（当前片区无新增 10 分钟覆盖缺口）'
+      bestReason = '通过可建性判别，该候选点未带来新增可靠覆盖收益'
     }
   }
 
@@ -1865,6 +1923,7 @@ export function buildSiteExportPayload({
       planCoveragePct: activePlan.evaluation.planCoveragePct,
       gainPctPoints: activePlan.evaluation.gainPctPoints,
       remainingGapDemand: activePlan.evaluation.remainingGapDemand,
+      coverage: activePlan.evaluation.coverage,
       demandBasis: activePlan.evaluation.demandBasis,
       newlyCoveredGridIds: activePlan.evaluation.newlyCoveredGridIds,
     } : null,
@@ -1980,6 +2039,7 @@ export function buildDistrictDemandServiceGap({
       baselineMinutes,
       baselineCovered,
       centerWgs84,
+      supply: baselineCovered ? bestSupply(base, FIXED_SITE_TRAVEL_LIMIT_MIN) : 0,
     })
   }
 
@@ -2012,7 +2072,8 @@ export function buildDistrictDemandServiceGap({
   for (const item of rawEntries) {
     if (item.baselineCovered) {
       coveredGridCount += 1
-      coveredDemandVehicles += item.demandVehicles
+      coveredDemandVehicles += item.demandVehicles * item.supply
+      unmetDemandVehicles += item.demandVehicles * (1 - item.supply)
     } else {
       blindGridCount += 1
       unmetDemandVehicles += item.demandVehicles
@@ -2031,6 +2092,7 @@ export function buildDistrictDemandServiceGap({
       serviceShortfall = Math.min(0.28, ((item.baselineMinutes ?? 3) / 10) * 0.24)
     }
 
+    serviceShortfall = Math.max(serviceShortfall, 1 - item.supply)
     let gapTier = 'served'
     let reason = '10 分钟内可达且供需基本平衡'
     if (!item.baselineCovered && item.demandVehicles >= lowDemandFloor) {
@@ -2043,6 +2105,9 @@ export function buildDistrictDemandServiceGap({
       reason = item.baselineMinutes !== null
         ? `超出 10 分钟（${item.baselineMinutes.toFixed(1)} 分），当前需求偏低`
         : '超出 10 分钟可达边界，属远郊低需空白'
+    } else if (item.supply < 1 && item.demandVehicles > 0) {
+      gapTier = 'underserved'
+      reason = `长期可靠供给缺口 ${(item.demandVehicles * (1 - item.supply)).toFixed(1)} 辆，先比选整改与新建成本`
     } else if (
       item.stationCount === 0
       && item.baselineMinutes !== null

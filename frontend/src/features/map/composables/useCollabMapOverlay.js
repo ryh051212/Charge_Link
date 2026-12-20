@@ -17,7 +17,7 @@ function escapeHtml(text) {
 }
 
 /**
- * 计算两点间的优雅二阶贝塞尔曲线点串（用于在 2D 地图上绘制红站 -> 绿站动态改道飞线）。
+ * 计算两点间的优雅二阶贝塞尔曲线点串（用于在 2D 地图上绘制红站 -> 绿站到站决策飞线）。
  */
 function buildArcPathWgs84(start, end, steps = 28) {
   const [x1, y1] = start
@@ -46,7 +46,7 @@ function buildArcPathWgs84(start, end, steps = 28) {
 /**
  * 服务监控 2D 地图「双端实时协同态势层」：
  * 1. 移动端实况封枪告警脉冲点（点击直接聚焦站点并打开单站详情抽屉）；
- * 2. PC -> 车主活跃动态改道飞线（原站红点 -> 目标站绿点弧线 + 中点省时/削峰券/回执状态胶囊）。
+ * 2. PC -> 车主活跃到站决策飞线（原站红点 -> 目标站绿点弧线 + 中点省时/削峰券/回执状态胶囊）。
  */
 export function useCollabMapOverlay({
   getMap,
@@ -102,7 +102,7 @@ export function useCollabMapOverlay({
     // 1. 聚合未解决的移动端封枪告警，按站点去重展示脉冲标记
     const faultByKey = new Map()
     for (const rep of openReports) {
-      if (!rep || rep.status === 'resolved' || String(rep.dispatch_stage || '').toUpperCase() === 'RESOLVED') {
+      if (!rep?.bay_sealed || rep.status === 'resolved' || String(rep.dispatch_stage || '').toUpperCase() === 'RESOLVED') {
         continue
       }
       const matchedStation = findStationInList(stations, rep)
@@ -209,8 +209,8 @@ export function useCollabMapOverlay({
       nextOverlays.push(svMarker)
     }
 
-    // 2. 绘制活跃的 PC -> 车主动态改道飞线（原过载/故障站 -> 推荐空闲站）
-    if (activeDispatch?.active && activeDispatch.from_station && activeDispatch.to_station) {
+    // 2. 绘制活跃的 PC -> 车主到站决策飞线（原过载/故障站 -> 推荐空闲站）
+    if (activeDispatch?.active && activeDispatch.dispatch_kind === 'ARRIVAL_DECISION' && activeDispatch.decision_payload?.transfer && activeDispatch.from_station && activeDispatch.to_station) {
       const fromStation = findStationInList(stations, { station_name: activeDispatch.from_station })
       const toStation = findStationInList(stations, { station_name: activeDispatch.to_station })
       const fromWgs = extractStationCoord(fromStation)
@@ -253,9 +253,9 @@ export function useCollabMapOverlay({
           cursor: 'pointer',
           bubble: false,
           content: `
-            <div class="cl-map-reroute-dest" title="动态改道推荐目标站：${escapeHtml(activeDispatch.to_station)}">
+            <div class="cl-map-reroute-dest" title="到站决策推荐目标站：${escapeHtml(activeDispatch.to_station)}">
               <span class="cl-map-dest-dot"></span>
-              <span>分流目标 · 省 ${Number(activeDispatch.save_min || 15)} 分</span>
+              <span>邻站 · 预计 ${Number(activeDispatch.decision_payload.transfer.total)} 分</span>
             </div>
           `,
         })
@@ -267,20 +267,16 @@ export function useCollabMapOverlay({
 
         // 弧线中点动态回执胶囊
         const midCoord = arcMap[Math.floor(arcMap.length / 2)]
-        const acked = activeDispatch.driver_ack?.action === 'accepted'
-        const statusText = acked
-          ? '车主已领券改道'
-          : activeDispatch.driver_ack?.action === 'dismissed'
-            ? '车主已忽略'
-            : '已推车主端'
+        const acked = activeDispatch.chosen_option === 'transfer'
+        const statusText = acked ? '车主已选转站' : '待车主选择'
         const midMarker = new AMap.Marker({
           position: midCoord,
           anchor: 'center',
           zIndex: 168,
           content: `
             <div class="cl-map-dispatch-pill ${acked ? 'is-acked' : ''}">
-              <strong>改道调度</strong>
-              <span>¥${Number(activeDispatch.voucher_yuan || 0)} 券 · ${escapeHtml(statusText)}</span>
+              <strong>到站决策</strong>
+              <span>${escapeHtml(statusText)}</span>
             </div>
           `,
         })

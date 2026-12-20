@@ -1,11 +1,13 @@
 <script setup>
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { coverageComparisonNote, coverageLabel, formatGain } from '../../sites/models/planCoverage.js'
+import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
 import { fetchPlans } from '../../sites/api/plansApi.js'
 import {
   downloadMarkdownAssessmentReport,
   openPrintablePdfAssessmentReport,
 } from '../../sites/models/siteReportBuilder.js'
 import { fetchErrorReports } from '../api/errorReportsApi.js'
+import StaffReviewPanel from './StaffReviewPanel.vue'
 import ErrorReportsPanel from './ErrorReportsPanel.vue'
 
 // 个人选址工作台大面板（Carrow 冰蓝视觉风格）：
@@ -61,6 +63,7 @@ const props = defineProps({
 
 const emit = defineEmits(['close', 'unread-count-change', 'focus-report-location', 'collab-event', 'open-plans-library'])
 
+const roster = inject('collabStaff')
 const activeNav = ref('analysis')
 const searchQuery = ref('')
 const hoveredSpatialTip = ref(null) // { title, subtitle, meta, tone, xPct, yPct }
@@ -69,6 +72,7 @@ const NAV_TITLE_MAP = {
   analysis: '选址分析',
   plans: '方案对比',
   reports: '双端协同',
+  staff: '外业人员',
 }
 
 const PLAN_SCENARIO_OPTIONS = [
@@ -134,6 +138,7 @@ const navItems = computed(() => [
     badge: reportsUnreadCount.value > 0 ? String(reportsUnreadCount.value) : (reportsTotal.value > 0 ? String(reportsTotal.value) : ''),
     hasDot: reportsUnreadCount.value > 0,
   },
+  { key: 'staff', label: '外业人员', badge: roster.pendingStaffCount || '', hasDot: false },
 ])
 
 function formatPlanScenario(key) {
@@ -244,6 +249,7 @@ function formatSafePct(val, fallback = '—') {
 
 const searchPlaceholder = computed(() => {
   if (activeNav.value === 'plans') return '搜索方案名称、备注...'
+  if (activeNav.value === 'staff') return '搜索姓名、账号、角色或班组...'
   if (activeNav.value === 'reports') return '搜索站点、故障或工单号...'
   return '搜索站位、网格...'
 })
@@ -356,9 +362,9 @@ const compareKpis = computed(() => {
   return [
     {
       key: 'coverage',
-      label: '10 分钟需求覆盖率',
+      label: '10 分钟' + coverageLabel(sp?.demandBasis),
       value: Number.isFinite(afterCov) ? `${afterCov.toFixed(1)}%` : '—',
-      delta: added ? (gainPts > 0 ? `+${gainPts.toFixed(1)}%` : '持平') : '现状基线',
+      delta: added ? (gainPts > 0 ? formatGain(gainPts) : '持平') : '现状基线',
       deltaTone: added && gainPts > 0 ? 'is-blue' : 'is-flat',
       sub: Number.isFinite(baseCov)
         ? (added ? `现状基线 ${baseCov.toFixed(1)}% · 实时测算` : `当前未新增站点 · 全区现状基线`)
@@ -670,7 +676,7 @@ const lorenzCompareChart = computed(() => {
 // 列 = 当前草稿（有新增站时）+ 已勾选的归档方案；只保留决策最核心的 6 项指标，
 // 旧版未记录字段统一以轻灰「—」呈现，绝不把缺失值写成 0。
 const COMPARE_ROWS = [
-  { key: 'coverage', label: '需求覆盖率', better: 'high' },
+  { key: 'coverage', label: '建后覆盖率', better: 'high' },
   { key: 'stations', label: '规划站点' },
   { key: 'investment', label: '总投资', better: 'low' },
   { key: 'payback', label: '回本周期', better: 'low' },
@@ -689,6 +695,11 @@ function toFiniteNumber(val) {
   if (typeof val === 'string' && val.trim() === '') return null
   const num = Number(val)
   return Number.isFinite(num) ? num : null
+}
+
+function formatCompareCoverage(pct, gain, plan) {
+  if (pct == null) return '—'
+  return `${coverageLabel(plan?.snapshot?.coverage?.basis)} ${pct.toFixed(1)}%（${formatGain(gain)}）`
 }
 
 function buildDraftCompareColumn() {
@@ -712,14 +723,12 @@ function buildDraftCompareColumn() {
     .slice(0, 2)
     .map((st, idx) => extractReadableLabel(st.shortName || st.name, `P${idx + 1}`))
     .join('、')
-  const covText = coveragePct != null
-    ? `${coveragePct.toFixed(1)}%${addedCoveragePct != null && addedCoveragePct > 0 ? ` (+${addedCoveragePct.toFixed(1)}%)` : ''}`
-    : '—'
+  const covText = formatCompareCoverage(coveragePct, addedCoveragePct, props.workspace?.currentDraft)
 
   return {
     key: 'draft',
     title: '当前草稿',
-    sub: `${liveScenarioLabel.value} · ${livePlanTitle.value}`,
+    sub: `${liveScenarioLabel.value} · ${props.workspace?.currentDraft?.thresholdMinutes ?? '—'} 分钟 · ${livePlanTitle.value}`,
     isDraft: true,
     reportSource: props.workspace?.currentDraft || null,
     reportRegionName: props.workspace?.regionName || '',
@@ -752,14 +761,12 @@ function buildPlanCompareColumn(plan) {
       ? snapCandidates.reduce((sum, c) => sum + (toFiniteNumber(c?.stationConfig?.transformerKva) || 0), 0) || null
       : null)
   const paybackYears = toFiniteNumber(metrics.paybackYears)
-  const covText = coveragePct != null
-    ? `${coveragePct.toFixed(1)}%${addedCoveragePct != null && addedCoveragePct > 0 ? ` (+${addedCoveragePct.toFixed(1)}%)` : ''}`
-    : formatPlanCoverage(plan.coverage_rate)
+  const covText = formatCompareCoverage(coveragePct, addedCoveragePct, plan)
 
   return {
     key: `plan-${plan.id}`,
     title: plan.name || `方案 #${plan.id}`,
-    sub: `#${plan.id} · ${formatPlanRegion(plan.region)} · ${formatPlanScenario(plan.scenario)}`,
+    sub: `#${plan.id} · ${formatPlanRegion(plan.region)} · ${formatPlanScenario(plan.scenario)} · ${plan.threshold_minutes ?? '—'} 分钟`,
     isDraft: false,
     reportSource: plan,
     reportRegionName: formatPlanRegion(plan.region),
@@ -802,6 +809,14 @@ const compareColumns = computed(() => {
     if (!row.better) continue
     const nums = cols.map(col => col.values[row.key]?.num).filter(val => Number.isFinite(val))
     if (nums.length < 2) continue
+    if (row.key === 'coverage' || row.key === 'blindCleared') {
+      const valid = cols.filter(col => Number.isFinite(col.values[row.key]?.num))
+      const note = coverageComparisonNote(valid.map(col => col.reportSource), row.key === 'blindCleared')
+      if (note) {
+        for (const col of valid) col.values[row.key].text += ' · ' + note
+        continue
+      }
+    }
     const best = row.better === 'high' ? Math.max(...nums) : Math.min(...nums)
     for (const col of cols) {
       const cell = col.values[row.key]
@@ -966,7 +981,7 @@ onBeforeUnmount(() => {
           <div class="cs-footer">
             <div class="cs-progress-card">
               <div class="cs-pc-head">
-                <span>10 分钟需求覆盖率</span>
+                <span>10 分钟{{ coverageLabel(liveSpatialImpact?.demandBasis) }}</span>
                 <strong class="tnum">{{ sidebarProgressPct }}%</strong>
               </div>
               <div class="cs-pc-sub">
@@ -1426,7 +1441,7 @@ onBeforeUnmount(() => {
 
                   <div class="cmp-legend">
                     <span v-if="hasAddedStations"><i class="cmp-box is-gain"></i>单站净增覆盖 (+Δ%)</span>
-                    <span><i class="cmp-line is-after"></i>累计需求覆盖率 (%)</span>
+                    <span><i class="cmp-line is-after"></i>累计{{ coverageLabel(liveSpatialImpact?.demandBasis) }} (%)</span>
                   </div>
                 </section>
               </div>
@@ -1593,6 +1608,7 @@ onBeforeUnmount(() => {
             </template>
 
             <!-- 「报错单」移动端错误提醒接收与工单处理视图（含 CL-PROTO/1.0 配对与 SSE 实时推送） -->
+            <StaffReviewPanel v-else-if="activeNav === 'staff'" :search-query="searchQuery" />
             <template v-else-if="activeNav === 'reports'">
               <ErrorReportsPanel
                 :active="props.open && activeNav === 'reports'"
@@ -1601,6 +1617,7 @@ onBeforeUnmount(() => {
                 :existing-stations="liveExistingStations"
                 :sse-connected="props.sseConnected"
                 :live-report-event="props.liveReportEvent"
+                @open-staff="activeNav = 'staff'"
                 @unread-count-change="cnt => { reportsUnreadCount = cnt; emit('unread-count-change', cnt) }"
                 @total-count-change="cnt => { reportsTotal = cnt }"
                 @focus-report-location="handleFocusReportFromPanel"

@@ -24,11 +24,14 @@ from backend.auth import AuthConfigError, AuthUnauthorizedError
 from backend.db import DatabaseUnavailableError, close_db_pool
 from backend.error_reports_bridge import reset_sse_shutdown, shutdown_sse_subscribers
 from backend.paths import PROJECT_ROOT
+from backend.region_intake import RegionIntakeError
 from backend.routers import ai as ai_router
 from backend.routers import auth as auth_router
 from backend.routers import data as data_router
 from backend.routers import error_reports as error_reports_router
 from backend.routers import plans as plans_router
+from backend.routers import region_intake as region_intake_router
+from backend.routers import site_suggestions
 from backend.routers import siting as siting_router
 from backend.routers import spatial as spatial_router
 from backend.site_eval import _stop_worker as stop_site_eval_worker
@@ -53,7 +56,7 @@ app.add_middleware(GZipMiddleware, minimum_size=1024)
 _MOBILE_CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, PATCH, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, X-Protocol-Version, X-Pair-Token, X-Idempotency-Key, Last-Event-ID",
+    "Access-Control-Allow-Headers": "Content-Type, X-Protocol-Version, X-Pair-Token, X-Staff-Token, X-Member-Token, X-Idempotency-Key, Last-Event-ID",
 }
 
 
@@ -66,6 +69,8 @@ async def mobile_proto_cors_middleware(request: Request, call_next) -> Response:
     if request.method == "OPTIONS":
         return Response(status_code=204, headers=_MOBILE_CORS_HEADERS)
     response = await call_next(request)
+    if req_path.startswith("/api/v1/staff/") or "X-Staff-Token" in request.headers:
+        response.headers["Cache-Control"] = "no-store"
     for k, v in _MOBILE_CORS_HEADERS.items():
         response.headers.setdefault(k, v)
     return response
@@ -98,6 +103,9 @@ def _sanitize_json_value(value):
 @app.exception_handler(RequestValidationError)
 def handle_validation_error(_request: Request, exc: RequestValidationError) -> JSONResponse:
     """参数校验失败时同时返回可读中文 error 摘要与标准 detail 列表，兼容所有前后端调用方。"""
+    if _request.url.path.startswith("/api/v1/staff/"):
+        # 校验错误的 input 可能含明文密码或整份请求体。
+        return JSONResponse(status_code=422, content={"error": "请检查账号、角色及密码格式（密码至少 8 位）"})
     errors = _sanitize_json_value(jsonable_encoder(exc.errors()))
     first = errors[0] if errors else None
     summary = "请求参数校验失败"
@@ -142,13 +150,21 @@ def handle_ai_upstream_error(_request: Request, exc: AiUpstreamError) -> JSONRes
     return JSONResponse(status_code=502, content={"error": str(exc)})
 
 
+@app.exception_handler(RegionIntakeError)
+def handle_region_intake_error(_request: Request, exc: RegionIntakeError) -> JSONResponse:
+    """统一异常处理：新地区导入业务校验或构建前置检查失败时返回清晰中文错误。"""
+    return JSONResponse(status_code=exc.status_code, content={"error": str(exc)})
+
+
 # 挂载分模块路由
 app.include_router(ai_router.router)
 app.include_router(auth_router.router)
 app.include_router(data_router.router)
 app.include_router(siting_router.router)
 app.include_router(plans_router.router)
+app.include_router(region_intake_router.router)
 app.include_router(error_reports_router.router)
+app.include_router(site_suggestions.router)
 app.include_router(spatial_router.router)
 
 # =====================================================================

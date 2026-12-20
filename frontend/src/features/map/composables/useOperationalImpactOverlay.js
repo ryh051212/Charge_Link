@@ -35,12 +35,7 @@ function buildArcPathWgs84(start, end, steps = 24) {
   return pts
 }
 
-/**
- * 主地图「CL-OPS-STD v1.0 运营封锁跨模块联动标注层」：
- * - 服务分析（monitoring）：在地图上标注受封锁站点的 10 分钟覆盖收缩圈、警示标签与溢出分流弧线；
- * - 需求分析（demand）：仅对「累计封锁 ≥ 3 次」频繁不可用站点绘制 800m 需求受抑范围圈与折损标注（偶发封锁不绘制）；
- * - 新增选址（sites）：绘制融合「服务收缩 + 常障需求折损」的优先补盲联动圈与双因子标识。
- */
+// 服务图标注即时降容，选址图只标长期低可靠站。
 export function useOperationalImpactOverlay({
   getMap,
   getAMap,
@@ -83,7 +78,7 @@ export function useOperationalImpactOverlay({
     if (!map || !AMap) return
 
     const tab = activeTab()
-    if (tab !== 'monitoring' && tab !== 'demand' && tab !== 'sites') return
+    if (tab !== 'monitoring' && tab !== 'sites') return
     const impact = operationalImpact()
     if (!impact || !impact.hasAnyImpact) return
 
@@ -111,12 +106,8 @@ export function useOperationalImpactOverlay({
           bubble: true,
         }))
 
-        const labelText = st.fullStationSealed
-          ? '全站封锁'
-          : (isOutage ? `重度封锁 -${st.coverageLossPct}%` : `封枪 ${st.sealedGuns}/${st.totalGuns} · 降容`)
-        const tipDetail = st.fullStationSealed
-          ? '全站封锁 · 10 分钟覆盖归零'
-          : (isOutage ? `重度封锁 · 覆盖 -${st.coverageLossPct}%` : `封枪 ${st.sealedGuns}/${st.totalGuns} · 降容`)
+        const labelText = st.fullStationSealed ? '全站封锁' : '有效能力 ' + st.capacityLabel
+        const tipDetail = '停用 ' + st.sealedGuns + '/' + st.totalGuns + ' 枪 · 设备分 ' + st.reliability.equipment.toFixed(1)
 
         // 锚定在站点下方，与上方移动端红标（! DC-XX 封锁）上下分离防重叠，且胶囊仅显示简短状态不展示站名
         const marker = new AMap.Marker({
@@ -139,7 +130,7 @@ export function useOperationalImpactOverlay({
         })
         nextOverlays.push(marker)
 
-        // 重度封锁站绘制溢出分流建议线至最近空闲接管站
+        // 重度封锁站绘制邻站承接建议线至最近空闲接管站
         if (isOutage && st.reliefStation?.station) {
           const toSt = st.reliefStation.station
           if (Number.isFinite(toSt.lng) && Number.isFinite(toSt.lat)) {
@@ -160,86 +151,12 @@ export function useOperationalImpactOverlay({
       }
     }
 
-    // 2. 需求分析：仅对「累计封锁 ≥ 3 次」频繁不可用站绘制 800m 需求受抑范围与浮标
-    if (tab === 'demand') {
-      const list = (impact.chronicDemandStations || []).slice(0, 10)
-      for (const st of list) {
-        if (!Number.isFinite(st.lng) || !Number.isFinite(st.lat)) continue
-        const center = toMapCoordinate([st.lng, st.lat], 'street')
-
-        nextOverlays.push(new AMap.Circle({
-          center,
-          radius: st.demandRadiusM || 800,
-          fillColor: '#c026d3',
-          fillOpacity: dark ? 0.14 : 0.08,
-          strokeColor: '#a21caf',
-          strokeOpacity: 0.88,
-          strokeWeight: 2,
-          strokeStyle: 'dashed',
-          zIndex: 32,
-          bubble: true,
-        }))
-
-        const marker = new AMap.Marker({
-          position: center,
-          anchor: 'bottom-center',
-          offset: new AMap.Pixel(0, -14),
-          zIndex: 156,
-          cursor: 'pointer',
-          bubble: false,
-          content: `
-            <div class="cl-ops-map-tag is-chronic" title="${escapeHtml(st.stationName)} · ${escapeHtml(st.demandReason)}">
-              <span class="cl-ops-tag-dot"></span>
-              <span>常障${st.sealCount}次 · 需求-${st.demandSuppressionPct}%</span>
-            </div>
-          `,
-        })
-        marker.on('click', (ev) => {
-          ev?.originEvent?.stopPropagation?.()
-          onFocusCoords?.({ lng: st.lng, lat: st.lat, zoom: 15.6 })
-        })
-        nextOverlays.push(marker)
-      }
-    }
-
-    // 3. 新增选址：叠加服务收缩与常障替代双因子优先补盲圈
     if (tab === 'sites') {
-      const seen = new Set()
-      const targets = [
-        ...(impact.chronicDemandStations || []),
-        ...(impact.outageStations || []),
-      ].filter((st) => {
-        if (!st || seen.has(st.stationId)) return false
-        seen.add(st.stationId)
-        return true
-      }).slice(0, 8)
-
-      for (const st of targets) {
+      for (const st of impact.longTermStations) {
         if (!Number.isFinite(st.lng) || !Number.isFinite(st.lat)) continue
         const center = toMapCoordinate([st.lng, st.lat], 'street')
-        const isDual = st.siteTriggerType === 'dual'
-        const radius = isDual ? 1050 : (st.serviceAffected ? 1200 : 1000)
-
-        nextOverlays.push(new AMap.Circle({
-          center,
-          radius,
-          fillColor: isDual ? '#ea580c' : '#f59e0b',
-          fillOpacity: dark ? 0.11 : 0.065,
-          strokeColor: isDual ? '#c2410c' : '#d97706',
-          strokeOpacity: 0.82,
-          strokeWeight: 1.8,
-          strokeStyle: 'dashed',
-          zIndex: 26,
-          bubble: true,
-        }))
-
-        const tagLabel = isDual
-          ? '双因子补盲'
-          : (st.serviceAffected ? '覆盖收缩补盲' : '常障替代补盲')
-        const tipLabel = isDual
-          ? '双因子优先补盲区（覆盖收缩 + 常障替代）'
-          : (st.serviceAffected ? '封锁覆盖收缩补盲区' : '常障站点替代补盲区')
-
+        const tagLabel = '长期可靠系数 ' + st.reliability.longFactor.toFixed(2)
+        const tipLabel = '先比较旧站整改与新建成本，并检查可达备用站'
         const marker = new AMap.Marker({
           position: center,
           anchor: 'bottom-center',

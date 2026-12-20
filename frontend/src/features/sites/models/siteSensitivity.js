@@ -1,3 +1,6 @@
+import { buildZoneDemandContext } from './siteSelection.js'
+import { coverageComparisonNote, coverageLabel } from './planCoverage.js'
+
 // L5 参数敏感性分析与方案库多方案横向对比纯算法模块（零 Vue / DOM 依赖）：
 // 1. 复用与 L3/L4 完全一致的并集去重与确定性贪心口径，支持一键扫参：
 //    - 新增站数 K = 1..5（覆盖率爬坡、逐站边际增益与性价比拐点识别）
@@ -71,40 +74,20 @@ export function solveSensitivityGreedy({
     ? new Set(zoneGridIds.map(String))
     : null
 
-  const demandMap = new Map()
-  const baselineCovered = new Set()
-  const scopedEntries = []
-
-  for (const [gridId, base] of Object.entries(gridBaselines || {})) {
-    if (scopedGridSet && !scopedGridSet.has(String(gridId))) continue
-    const rawDemand = toFiniteOrNull(demandByGridId?.[gridId])
-    if (rawDemand === null || rawDemand < 0) continue
-
-    const baseMin = toFiniteOrNull(base?.baselineMinutes)
-    // 与主选址引擎保持同一口径：未严格吸附（distant_snap）不计为既有站覆盖；10 分标准直接沿用 baselineCovered
-    const isCovered = Math.abs(safeThreshold - 10) < 1e-6 && typeof base?.baselineCovered === 'boolean'
-      ? base.baselineCovered
-      : (base?.routeStatus !== 'distant_snap' && baseMin !== null && baseMin >= 0 && baseMin <= safeThreshold)
-    scopedEntries.push({ gridId, rawDemand, isCovered })
+  const validDemand = {}
+  for (const gridId of Object.keys(gridBaselines || {})) {
+    if (scopedGridSet && !scopedGridSet.has(gridId)) continue
+    const value = toFiniteOrNull(demandByGridId?.[gridId])
+    if (value !== null && value >= 0) validDemand[gridId] = value
   }
-
-  // 与 evaluateSitePlan / backend/ai.py 保持一致：若盲区需求总和为 0 且存在盲区，则回退等权网格计数
-  const rawTotalDemand = scopedEntries.reduce((sum, item) => sum + item.rawDemand, 0)
-  const hasAnyBlind = scopedEntries.some(item => !item.isCovered)
-  const rawBlindDemand = scopedEntries.reduce((sum, item) => sum + (item.isCovered ? 0 : item.rawDemand), 0)
-  const useDemandWeight = rawTotalDemand > 1e-6 && (!hasAnyBlind || rawBlindDemand > 1e-6)
-
-  let totalValidDemand = 0
-  let baselineCoveredDemand = 0
-  for (const item of scopedEntries) {
-    const weight = useDemandWeight ? item.rawDemand : 1
-    demandMap.set(item.gridId, weight)
-    totalValidDemand += weight
-    if (item.isCovered) {
-      baselineCovered.add(item.gridId)
-      baselineCoveredDemand += weight
-    }
-  }
+  const gridIds = Object.keys(validDemand)
+  const {
+    gapByGrid: demandMap, totalWeight: totalValidDemand,
+    baselineCoveredWeight: baselineCoveredDemand, baselineCoveredByGrid,
+  } = buildZoneDemandContext(gridIds, gridBaselines, validDemand, safeThreshold)
+  // 填补长期缺口增加可靠覆盖，但不增加纯盲区清零格数。
+  const blind = new Set(gridIds.filter(gid => !baselineCoveredByGrid.get(gid)))
+  const baselineCovered = new Set(gridIds.filter(gid => !demandMap.get(gid) && !blind.has(gid)))
 
   const eligibleCandidates = (Array.isArray(candidates) ? candidates : [])
     .filter(c => c && c.id && c.feasible !== false && c.verificationStatus !== 'excluded')
@@ -158,7 +141,7 @@ export function solveSensitivityGreedy({
         if (!anchorCovered.has(gid)) {
           anchorCovered.add(gid)
           anchorGain += demandMap.get(gid) || 0
-          anchorNewGridCount += 1
+          if (blind.has(gid)) anchorNewGridCount += 1
         }
       }
       anchorCapexRaw += cand.capexWan
@@ -174,7 +157,7 @@ export function solveSensitivityGreedy({
       marginalDemandGain: roundTo(anchorGain, 2),
       marginalGainPct: totalValidDemand > 0 ? roundTo((anchorGain / totalValidDemand) * 100, 1) : null,
       newlyCoveredGridCount: anchorNewGridCount,
-      cumulativeBlindCleared: anchorCovered.size - baselineCovered.size,
+      cumulativeBlindCleared: anchorNewGridCount,
       coveragePct: totalValidDemand > 0 ? roundTo((anchorCoveredDemand / totalValidDemand) * 100, 1) : null,
     }
   }
@@ -189,6 +172,7 @@ export function solveSensitivityGreedy({
     let transformerKva = anchorTransformerKva
     const usedIds = new Set(anchorUsedIds)
     const rounds = []
+    let blindCleared = anchorSummary?.cumulativeBlindCleared ?? 0
 
     for (let step = 1; step <= remainingSlots; step += 1) {
       const r = startCount + step
@@ -242,6 +226,8 @@ export function solveSensitivityGreedy({
 
       const cumCovPct = totalValidDemand > 0 ? roundTo((coveredDemand / totalValidDemand) * 100, 1) : null
       const marginalGainPct = totalValidDemand > 0 ? roundTo((bestGain / totalValidDemand) * 100, 1) : null
+      const newlyBlind = bestNewIds.filter(gid => blind.has(gid)).length
+      blindCleared += newlyBlind
       rounds.push({
         k: r,
         candidateId: best.id,
@@ -251,8 +237,8 @@ export function solveSensitivityGreedy({
         cumulativeTransformerKva: transformerKva,
         marginalDemandGain: roundTo(bestGain, 2),
         marginalGainPct,
-        newlyCoveredGridCount: bestNewIds.length,
-        cumulativeBlindCleared: covered.size - baselineCovered.size,
+        newlyCoveredGridCount: newlyBlind,
+        cumulativeBlindCleared: blindCleared,
         coveragePct: cumCovPct,
       })
     }
@@ -297,11 +283,11 @@ export function solveSensitivityGreedy({
     maxStations: safeMaxK,
     maxBudgetWan: safeBudget,
     validGridCount: demandMap.size,
-    baselineBlindCount: demandMap.size - baselineCovered.size,
+    baselineBlindCount: blind.size,
     baselineCoveragePct,
     finalCoveragePct,
     addedCoveragePct,
-    blindClearedCount: covered.size - baselineCovered.size,
+    blindClearedCount: [...blind].filter(gid => covered.has(gid)).length,
     selectedCount: startCount + rounds.length,
     selectedIds: [...(anchorSummary?.candidateIds || []), ...rounds.map(item => item.candidateId)],
     totalCapexWan: roundTo(totalCapexWan, 1),
@@ -769,6 +755,7 @@ export function buildSavedPlansComparison(plans = [], regionLabelMap = {}) {
 
     return {
       id: plan.id,
+      snapshot: snap,
       name: plan.name || `方案 #${plan.id}`,
       region: plan.region || '',
       regionLabel: regionLabelMap[plan.region] || plan.region || '未标注地区',
@@ -793,7 +780,7 @@ export function buildSavedPlansComparison(plans = [], regionLabelMap = {}) {
     { key: 'regionLabel', label: '所属研究区', format: v => v || '—', prefer: null },
     { key: 'stationCount', label: '拟新增站数', format: v => (v !== null ? `${v} 站` : '—'), prefer: null },
     { key: 'thresholdMinutes', label: '车程阈值', format: v => (v !== null ? `${v} 分钟` : '—'), prefer: null },
-    { key: 'afterCoveragePct', label: '建后需求覆盖率', format: v => (v !== null ? `${v.toFixed(1)}%` : '—'), prefer: 'max' },
+    { key: 'afterCoveragePct', label: '建后覆盖率', format: v => (v !== null ? `${v.toFixed(1)}%` : '—'), prefer: 'max' },
     { key: 'addedCoveragePct', label: '覆盖净增益', format: v => (v !== null ? `+${v.toFixed(1)} 个百分点` : '—'), prefer: 'max' },
     { key: 'blindClearedCount', label: '盲区清零网格', format: v => (v !== null ? `${Math.round(v)} 格` : '—'), prefer: 'max' },
     { key: 'totalCapexWan', label: '估算总投资', format: v => (v !== null ? `${v.toFixed(1)} 万元` : '—'), prefer: 'min' },
@@ -823,7 +810,11 @@ export function buildSavedPlansComparison(plans = [], regionLabelMap = {}) {
       .filter(item => item.val !== null)
 
     const bestIds = new Set()
-    if (spec.prefer && validNums.length >= 2) {
+    const isCoverage = ['afterCoveragePct', 'addedCoveragePct', 'blindClearedCount'].includes(spec.key)
+    const note = isCoverage ? coverageComparisonNote(
+      normalizedPlans.filter(p => Number.isFinite(p[spec.key])), spec.key === 'blindClearedCount',
+    ) : ''
+    if (!note && spec.prefer && validNums.length >= 2) {
       const targetVal = spec.prefer === 'max'
         ? Math.max(...validNums.map(item => item.val))
         : Math.min(...validNums.map(item => item.val))
@@ -834,11 +825,13 @@ export function buildSavedPlansComparison(plans = [], regionLabelMap = {}) {
 
     return {
       key: spec.key,
-      label: spec.label,
+      label: note ? `${spec.label}（${note}）` : spec.label,
       cells: normalizedPlans.map(plan => ({
         planId: plan.id,
         raw: plan[spec.key],
-        text: spec.format(plan[spec.key], plan),
+        text: spec.key === 'afterCoveragePct' && plan.afterCoveragePct !== null
+          ? `${coverageLabel(plan.snapshot.coverage?.basis)} ${spec.format(plan.afterCoveragePct)}`
+          : spec.format(plan[spec.key], plan),
         isBest: bestIds.has(plan.id),
       })),
     }

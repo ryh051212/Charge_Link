@@ -2,6 +2,8 @@
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { buildErrorReportPairQrUrl } from '../../auth/api/errorReportsApi.js'
 import {
+  buildDonutSegments,
+  computeFiveHourArrivals,
   FALLBACK_PHOTO_SVG,
   INBOX_ROLES,
 } from '../models/stationInboxModel.js'
@@ -55,6 +57,22 @@ const props = defineProps({
       leftovers: [],
     }),
   },
+  allSnapshots: {
+    type: Array,
+    default: () => [],
+  },
+  dayType: {
+    type: String,
+    default: 'weekday',
+  },
+  clockHour: {
+    type: Number,
+    default: () => new Date().getHours(),
+  },
+  hourOffset: {
+    type: Number,
+    default: 0,
+  },
   // bridge
   sseOnline: {
     type: Boolean,
@@ -91,6 +109,9 @@ const emit = defineEmits([
   'copy-shift-summary',
   'export-json',
   'open-station',
+  'focus-station-state',
+  'advance-hour',
+  'reset-hour',
   'open-record',
   'toggle-sse',
   'toggle-cold',
@@ -127,14 +148,12 @@ const plotEmptyMeta = computed(() => {
     return {
       isFiltered: false,
       title: '暂无外业候选地块回传',
-      desc: '勘察端尚未回传候选地块，可触发一条围栏漂移演练体验核验流程。',
     }
   }
   const filterLabel = PLOT_SEGMENTS.find(seg => seg.id === filterKey)?.label || filterKey
   return {
     isFiltered: true,
     title: `「${filterLabel}」下暂无候选地块`,
-    desc: `当前共有 ${total} 处外业地块处于其他围栏核验状态，清除筛选即可查看全部。`,
   }
 })
 
@@ -143,6 +162,46 @@ const reviewScopeOptions = [
   { value: '24h', label: '近 24 小时' },
   { value: 'week', label: '本周累计' },
 ]
+
+// 站点运营图表（由站点详情迁移至值班复盘统计页，支持按站点切换）
+const chartStationId = ref('')
+const hoveredDonutKey = ref('')
+
+const chartSnapshot = computed(() => {
+  const list = props.allSnapshots || []
+  if (!list.length) return null
+  if (chartStationId.value) {
+    const matched = list.find(s => String(s.station.id) === String(chartStationId.value))
+    if (matched) return matched
+  }
+  const topId = props.reviewMetrics?.rankedStations?.[0]?.station?.id
+  if (topId != null) {
+    const ranked = list.find(s => String(s.station.id) === String(topId))
+    if (ranked) return ranked
+  }
+  return list[0]
+})
+
+const fiveHourArrivals = computed(() => (
+  chartSnapshot.value
+    ? computeFiveHourArrivals(chartSnapshot.value, {
+        dayType: props.dayType,
+        baseHour: props.clockHour,
+        hourOffset: props.hourOffset,
+      })
+    : null
+))
+
+const donutData = computed(() => (
+  buildDonutSegments(chartSnapshot.value?.bays || [])
+))
+
+const donutCenterDisplay = computed(() => {
+  const segs = donutData.value?.segments || []
+  const matched = hoveredDonutKey.value ? segs.find(s => s.key === hoveredDonutKey.value) : null
+  if (matched) return { num: matched.count, label: matched.label }
+  return { num: donutData.value?.total || 0, label: '总充电枪' }
+})
 
 const bridgeScopeVal = computed(() => (
   !props.sseOnline ? 'offline' : (props.coldStartDemo ? 'cold' : 'online')
@@ -350,39 +409,15 @@ function handleCardPointerMove(event) {
       </article>
     </div>
 
-    <section v-else class="ib-panel-box">
-      <div class="ib-empty">
-        <span class="ib-empty-ico" aria-hidden="true">
-          <svg v-if="plotEmptyMeta.isFiltered" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M2.5 4h13l-5 5.6v4.2l-3 1.4V9.6L2.5 4Z" />
-          </svg>
-          <svg v-else width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M9 15.5s4.8-4 4.8-8a4.8 4.8 0 1 0-9.6 0c0 4 4.8 8 4.8 8Z" />
-            <circle cx="9" cy="7.5" r="1.7" />
-          </svg>
-        </span>
-        <strong class="ib-empty-title">{{ plotEmptyMeta.title }}</strong>
-        <span class="ib-empty-desc">{{ plotEmptyMeta.desc }}</span>
-        <div class="ib-empty-acts">
-          <button
-            v-if="plotEmptyMeta.isFiltered"
-            type="button"
-            class="ib-pill sm primary"
-            @click="emit('update:plotFilter', 'all')"
-          >
-            清除围栏筛选
-          </button>
-          <button
-            type="button"
-            class="ib-pill sm"
-            :class="plotEmptyMeta.isFiltered ? 'card-bg' : 'primary'"
-            @click="emit('run-sim', 'plot-drift')"
-          >
-            模拟勘察地块围栏漂移
-          </button>
-        </div>
+    <div v-else class="ib-empty-plain">
+      <strong>{{ plotEmptyMeta.title }}</strong>
+      <div class="ib-empty-acts">
+        <button v-if="plotEmptyMeta.isFiltered" type="button" @click="emit('update:plotFilter', 'all')">
+          清除围栏筛选
+        </button>
+        <button type="button" @click="emit('run-sim', 'plot-drift')">模拟勘察地块围栏漂移</button>
       </div>
-    </section>
+    </div>
   </div>
 
   <!-- 模块五：值班复盘 -->
@@ -510,6 +545,155 @@ function handleCardPointerMove(event) {
           </div>
         </div>
       </article>
+    </section>
+
+    <section v-if="chartSnapshot" class="ib-review-charts" aria-label="站点运营图表">
+      <div class="ib-rc-head">
+        <h2>运营图表</h2>
+        <select
+          class="ib-rc-select"
+          :value="String(chartSnapshot.station.id)"
+          aria-label="选择查看运营图表的站点"
+          @change="chartStationId = $event.target.value"
+        >
+          <option v-for="snap in props.allSnapshots" :key="snap.station.id" :value="String(snap.station.id)">
+            {{ snap.station.name }}
+          </option>
+        </select>
+        <span class="ib-rc-meta ib-num">
+          <template v-if="fiveHourArrivals">近 5h {{ fiveHourArrivals.totalCars }} 辆 · </template>空闲 {{ chartSnapshot.idle }}/{{ chartSnapshot.bays.length }} 枪
+        </span>
+        <span class="ib-sp"></span>
+        <button type="button" class="ib-chart-btn" @click="emit('open-station', chartSnapshot.station.id)">
+          查看站点 →
+        </button>
+      </div>
+
+      <div class="ib-charts-row">
+        <article v-if="fiveHourArrivals" class="ib-panel-box ib-chart-card">
+          <div class="ib-chart-hd">
+            <h3>近 5 小时来车</h3>
+            <span class="ib-chart-sub">辆</span>
+            <span class="ib-sp"></span>
+            <button
+              v-if="props.hourOffset !== 0"
+              type="button"
+              class="ib-chart-btn"
+              @click="emit('reset-hour')"
+            >
+              当前
+            </button>
+            <button type="button" class="ib-chart-btn" @click="emit('advance-hour')">
+              +1h
+            </button>
+          </div>
+
+          <div class="ib-chart-bd">
+            <div class="ib-bar-chart-stage">
+              <div class="ib-bar-y-axis" aria-hidden="true">
+                <span>{{ fiveHourArrivals.domainMax }}</span>
+                <span>{{ fiveHourArrivals.midVal }}</span>
+                <span>0</span>
+              </div>
+              <div class="ib-bar-plot-area">
+                <div class="ib-bar-grid-lines" aria-hidden="true">
+                  <i></i><i></i><i></i>
+                </div>
+                <div class="ib-bar-chart-wrap">
+                  <div
+                    v-for="slot in fiveHourArrivals.slots"
+                    :key="slot.label"
+                    class="ib-bar-col"
+                    :class="{ 'is-now': slot.isNow }"
+                    :title="`${slot.label} 来车充电 ${slot.val} 辆`"
+                  >
+                    <span class="ib-bar-val">{{ slot.val }}</span>
+                    <div class="ib-bar-track">
+                      <div class="ib-bar-fill" :style="{ height: `${slot.pct}%` }"></div>
+                    </div>
+                    <span class="ib-bar-lab">{{ slot.isNow ? `${slot.label} 今` : slot.label }}</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="ib-bar-meta-row">
+              <span>
+                5 小时累计
+                <strong class="ib-num ib-bar-meta-strong">{{ fiveHourArrivals.totalCars }} 辆</strong>
+              </span>
+              <span>
+                当前 {{ fiveHourArrivals.currentSlot?.label }} 时段
+                <strong class="ib-num ib-bar-meta-strong">{{ fiveHourArrivals.currentSlot?.val }} 辆</strong>
+              </span>
+            </div>
+          </div>
+        </article>
+
+        <article class="ib-panel-box ib-chart-card">
+          <div class="ib-chart-hd">
+            <h3>枪位状态分布</h3>
+            <span class="ib-sp"></span>
+            <span class="ib-chart-tag">{{ chartSnapshot.station.name }}</span>
+          </div>
+
+          <div class="ib-chart-bd">
+            <div v-if="donutData.total > 0" class="ib-donut-layout">
+              <div class="ib-donut-box" :class="{ 'has-hover': Boolean(hoveredDonutKey) }">
+                <svg class="ib-donut-svg" viewBox="0 0 152 152" aria-label="所选充电站枪位状态环形图">
+                  <circle class="ib-donut-track" cx="76" cy="76" r="56" />
+                  <circle
+                    v-for="seg in donutData.segments"
+                    :key="seg.key"
+                    class="ib-donut-seg"
+                    :class="{ 'is-hover': hoveredDonutKey === seg.key }"
+                    cx="76"
+                    cy="76"
+                    r="56"
+                    :stroke="seg.stroke"
+                    :stroke-dasharray="`${seg.arcLen} ${seg.circumference}`"
+                    stroke-linecap="butt"
+                    :transform="`rotate(${seg.rotate} 76 76)`"
+                    role="button"
+                    tabindex="0"
+                    :aria-label="`查看 ${seg.label}（${seg.count} 枪）并跳转处理`"
+                    @mouseenter="hoveredDonutKey = seg.key"
+                    @mouseleave="hoveredDonutKey = ''"
+                    @click="emit('focus-station-state', { stationId: chartSnapshot.station.id, stateKey: seg.key })"
+                    @keydown.enter.prevent="emit('focus-station-state', { stationId: chartSnapshot.station.id, stateKey: seg.key })"
+                    @keydown.space.prevent="emit('focus-station-state', { stationId: chartSnapshot.station.id, stateKey: seg.key })"
+                  />
+                </svg>
+                <div class="ib-donut-center">
+                  <span class="ib-dc-num">{{ donutCenterDisplay.num }}</span>
+                  <span class="ib-dc-lbl">{{ donutCenterDisplay.label }}</span>
+                </div>
+              </div>
+
+              <div class="ib-donut-legend">
+                <button
+                  v-for="seg in donutData.segments"
+                  :key="seg.key"
+                  type="button"
+                  class="ib-donut-leg-btn"
+                  @mouseenter="hoveredDonutKey = seg.key"
+                  @mouseleave="hoveredDonutKey = ''"
+                  @click="emit('focus-station-state', { stationId: chartSnapshot.station.id, stateKey: seg.key })"
+                >
+                  <i class="ib-dot" :class="seg.dot"></i>
+                  <span>{{ seg.label }}</span>
+                  <span class="ib-dl-cnt">{{ seg.count }} 枪</span>
+                  <span class="ib-dl-pct">{{ seg.pct }}%</span>
+                </button>
+              </div>
+            </div>
+
+            <div v-else class="ib-chart-empty">
+              <span>该站暂无逐枪状态统计</span>
+            </div>
+          </div>
+        </article>
+      </div>
     </section>
   </div>
 
@@ -862,8 +1046,7 @@ function handleCardPointerMove(event) {
 }
 
 .ib-plot-acts,
-.ib-plan-acts,
-.ib-empty-acts {
+.ib-plan-acts {
   display: flex;
   align-items: center;
   gap: 7px;
@@ -1178,5 +1361,381 @@ function handleCardPointerMove(event) {
 
 .is-ok-tx {
   color: var(--ib-status-ok);
+}
+
+/* 值班复盘 · 站点运营图表 */
+.ib-review-charts {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ib-rc-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
+.ib-rc-head h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 660;
+  color: var(--ib-text-primary);
+}
+
+.ib-rc-select {
+  height: 30px;
+  max-width: 280px;
+  padding: 0 9px;
+  border-radius: var(--ib-radius-control);
+  border: 1px solid var(--ib-border-strong);
+  background: var(--ib-surface-card);
+  color: var(--ib-text-primary);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 560;
+  cursor: pointer;
+}
+
+.ib-rc-select option {
+  color: CanvasText;
+  background: Canvas;
+}
+
+.ib-rc-meta {
+  font-size: 12px;
+  color: var(--ib-text-muted);
+}
+
+.ib-charts-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@container ibstage (max-width: 680px) {
+  .ib-charts-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.ib-chart-card {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.ib-chart-hd {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--ib-border-hairline);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ib-chart-hd h3 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ib-text-primary);
+}
+
+.ib-chart-sub {
+  font-size: 12px;
+  color: var(--ib-text-muted);
+}
+
+.ib-chart-btn,
+.ib-chart-tag {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 6px;
+  background: var(--ib-surface-subtle);
+  border: 1px solid var(--ib-border-hairline);
+  color: var(--ib-text-secondary);
+  font-size: 12px;
+  font-weight: 520;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ib-chart-btn {
+  cursor: pointer;
+}
+
+.ib-chart-btn:hover {
+  background: var(--ib-surface-raised);
+  color: var(--ib-text-primary);
+  border-color: var(--ib-border-strong);
+}
+
+.ib-chart-bd {
+  padding: 14px 16px;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.ib-bar-chart-stage {
+  position: relative;
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr);
+  gap: 8px;
+  height: 164px;
+  align-items: stretch;
+}
+
+.ib-bar-y-axis {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 22px 0 24px;
+  font-family: var(--ib-font-mono);
+  font-size: 12px;
+  color: var(--ib-text-muted);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.ib-bar-plot-area {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.ib-bar-grid-lines {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 24px;
+  bottom: 24px;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.ib-bar-grid-lines i {
+  display: block;
+  width: 100%;
+  height: 1px;
+  border-top: 1px dashed var(--ib-border-hairline);
+}
+
+.ib-bar-chart-wrap {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 12px;
+  height: 100%;
+  align-items: end;
+  padding: 4px 4px 0;
+}
+
+.ib-bar-col {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  min-width: 0;
+}
+
+.ib-bar-val {
+  font-family: var(--ib-font-mono);
+  font-size: 12px;
+  font-weight: 540;
+  color: var(--ib-text-secondary);
+}
+
+.ib-bar-col.is-now .ib-bar-val {
+  color: var(--ib-text-primary);
+  font-weight: 650;
+}
+
+.ib-bar-track {
+  width: 100%;
+  max-width: 42px;
+  flex: 1;
+  border-radius: 9px 9px 6px 6px;
+  background: var(--ib-bar-track);
+  display: flex;
+  align-items: flex-end;
+  overflow: hidden;
+}
+
+.ib-bar-fill {
+  width: 100%;
+  border-radius: 8px 8px 5px 5px;
+  background: #9aa4b2;
+  transition: background-color 160ms var(--ib-ease-out), height 240ms var(--ib-ease-out);
+}
+
+.ib-bar-col:hover .ib-bar-fill {
+  background: #6d7787;
+}
+
+.ib-bar-col.is-now .ib-bar-fill {
+  background: var(--ib-accent);
+}
+
+.ib-bar-lab {
+  font-family: var(--ib-font-mono);
+  font-size: 12px;
+  color: var(--ib-text-muted);
+  white-space: nowrap;
+}
+
+.ib-bar-col.is-now .ib-bar-lab {
+  color: var(--ib-text-primary);
+  font-weight: 600;
+}
+
+.ib-bar-meta-row {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ib-border-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--ib-text-muted);
+}
+
+.ib-bar-meta-strong {
+  color: var(--ib-text-primary);
+  font-weight: 600;
+}
+
+.ib-donut-layout {
+  display: grid;
+  grid-template-columns: 148px minmax(0, 1fr);
+  gap: 16px;
+  align-items: center;
+  min-height: 172px;
+}
+
+.ib-donut-box {
+  position: relative;
+  width: 148px;
+  height: 148px;
+  display: grid;
+  place-items: center;
+  margin: 0 auto;
+}
+
+.ib-donut-svg {
+  width: 148px;
+  height: 148px;
+  overflow: visible;
+}
+
+.ib-donut-track {
+  fill: none;
+  stroke: var(--ib-surface-subtle);
+  stroke-width: 16;
+}
+
+.ib-donut-seg {
+  fill: none;
+  stroke-width: 16;
+  cursor: pointer;
+  transition: stroke-width 160ms var(--ib-ease-out), opacity 160ms var(--ib-ease-out);
+}
+
+.ib-donut-box.has-hover .ib-donut-seg:not(.is-hover) {
+  opacity: 0.35;
+}
+
+.ib-donut-seg:hover,
+.ib-donut-seg.is-hover {
+  stroke-width: 19;
+}
+
+.ib-donut-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  text-align: center;
+}
+
+.ib-dc-num {
+  font-family: var(--ib-font-display);
+  font-size: 22px;
+  font-weight: 650;
+  line-height: 1.05;
+  color: var(--ib-text-primary);
+}
+
+.ib-dc-lbl {
+  font-size: 12px;
+  color: var(--ib-text-muted);
+  margin-top: 2px;
+}
+
+.ib-donut-legend {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ib-donut-leg-btn {
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: var(--ib-radius-control);
+  border: 1px solid transparent;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--ib-text-secondary);
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ib-donut-leg-btn:hover {
+  background: var(--ib-surface-subtle);
+  color: var(--ib-text-primary);
+}
+
+.ib-dl-cnt {
+  margin-left: auto;
+  font-family: var(--ib-font-mono);
+  font-weight: 560;
+  color: var(--ib-text-primary);
+}
+
+.ib-dl-pct {
+  font-family: var(--ib-font-mono);
+  font-size: 12px;
+  color: var(--ib-text-muted);
+  min-width: 36px;
+  text-align: right;
+}
+
+.ib-chart-empty {
+  min-height: 150px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ib-text-muted);
+  font-size: 12.5px;
 }
 </style>

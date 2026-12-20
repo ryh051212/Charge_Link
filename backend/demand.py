@@ -637,7 +637,7 @@ def build_grid_demand_snapshot(
 _MAX_CACHED_SNAPSHOTS = 16
 _cache_lock = threading.Lock()
 _cached_root: str | None = None
-_cached_snapshots: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+_cached_snapshots: OrderedDict[tuple[str, str, str, float | None, float], dict[str, Any]] = OrderedDict()
 
 
 def _read_json_asset(asset_key: str, region: str | None = None) -> dict[str, Any] | None:
@@ -650,13 +650,13 @@ def _read_json_asset(asset_key: str, region: str | None = None) -> dict[str, Any
         return None
 
 
-def _resolve_effective_region(region: str | None) -> tuple[str, float | None, float]:
+def _resolve_effective_region(region: str | None) -> tuple[str, float | None, float, str]:
     default_region, registry = load_regions_registry()
     cleaned = (region or "").strip()
     effective_id = cleaned or default_region
     entry = registry.get(effective_id)
     if not isinstance(entry, dict):
-        return effective_id, None, HEX_SIDE_M
+        return effective_id, None, HEX_SIDE_M, "baseline"
 
     ev_total = entry.get("ev_total_vehicles")
     resolved_ev = (
@@ -676,7 +676,7 @@ def _resolve_effective_region(region: str | None) -> tuple[str, float | None, fl
         and 500.0 <= float(raw_side) <= 2000.0
         else HEX_SIDE_M
     )
-    return effective_id, resolved_ev, resolved_side
+    return effective_id, resolved_ev, resolved_side, entry.get("asset_version") or "baseline"
 
 
 def get_scenario_demand_snapshot(
@@ -687,8 +687,8 @@ def get_scenario_demand_snapshot(
     global _cached_root
     day_type, time_period = parse_scenario_key(scenario)
     canonical = f"{day_type}_{time_period}"
-    effective_region, ev_total, side_m = _resolve_effective_region(region)
-    cache_key = (effective_region or DEFAULT_REGION_ID, canonical)
+    effective_region, ev_total, side_m, version = _resolve_effective_region(region)
+    cache_key = (effective_region or DEFAULT_REGION_ID, canonical, version, ev_total, side_m)
     current_root = str(asset_root())
 
     with _cache_lock:
@@ -727,7 +727,7 @@ def find_grid_containing_point(
     region: str | None = None,
 ) -> str | None:
     """查找包含指定 WGS84 坐标点的六边形网格编号（对齐研究区 analysis_grid_side_m）。"""
-    effective_region, _, side_m = _resolve_effective_region(region)
+    effective_region, _, side_m, _ = _resolve_effective_region(region)
     boundary = _read_json_asset("boundary", effective_region)
     grids = generate_weidu_hex_grid(boundary, side_m)
     pt = (lng, lat)

@@ -1,9 +1,11 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import RubberSegment from '../components/RubberSegment.vue'
 import { formatAnalysisPeriodLabel } from '../../features/service/models/serviceNav.js'
 import { MEASURE_TOOL_OPTIONS } from '../../features/map/models/mapMeasure.js'
-import UserProfileCarrowModal from '../../features/auth/components/UserProfileCarrowModal.vue'
 import { fetchUnreadErrorReportCount, openErrorReportEventStream } from '../../features/auth/api/errorReportsApi.js'
+
+const UserProfileCarrowModal = defineAsyncComponent(() => import('../../features/auth/components/UserProfileCarrowModal.vue'))
 
 // 仿 Felt × Atlas 风格一体化悬浮磨砂顶部导航栏（48px 悬浮圆角 + 单色线框图标 + 悬停功能浮标 + 暗夜黑主题切换）：
 // - 左区：Charge⚡Link 极简字标 + 三模块切换；
@@ -107,22 +109,6 @@ const props = defineProps({
     type: String,
     default: 'weidu',
   },
-  liveMode: {
-    type: Boolean,
-    default: false,
-  },
-  liveClockText: {
-    type: String,
-    default: '',
-  },
-  liveTrafficVisible: {
-    type: Boolean,
-    default: false,
-  },
-  liveTrafficSummary: {
-    type: String,
-    default: '',
-  },
 })
 
 const emit = defineEmits([
@@ -149,8 +135,7 @@ const emit = defineEmits([
   'logout',
   'select-region',
   'open-region-compare',
-  'toggle-live-mode',
-  'toggle-live-traffic',
+  'open-region-import',
 ])
 
 const isMonitoringTab = computed(() => props.activeTab === 'monitoring')
@@ -181,8 +166,15 @@ function handleOpenRegionCompare() {
   regionMenuOpen.value = false
   emit('open-region-compare')
 }
+
+function handleOpenRegionImport() {
+  regionMenuOpen.value = false
+  emit('open-region-import')
+}
 const userMenuRef = ref(null)
+const roster = inject('collabStaff')
 const profileModalOpen = ref(false)
+defineExpose({ handleOpenProfileMore })
 const profileInitialNav = ref('analysis')
 const unreadReportCount = ref(0)
 const sseConnected = ref(false)
@@ -246,6 +238,8 @@ async function pollUnreadErrorReports() {
 function startReportPolling() {
   stopReportPolling()
   if (!props.authUser) {
+    profileModalOpen.value = false
+    liveReportEvent.value = null
     unreadReportCount.value = 0
     return
   }
@@ -253,6 +247,9 @@ function startReportPolling() {
   void pollUnreadErrorReports()
   closeReportStream = openErrorReportEventStream({
     onOpen: () => {
+      if (!props.authUser) return
+      // 握手前或离线期间可能漏掉人员注册，重新核对数据库快照。
+      void roster.refresh()
       sseConnected.value = true
       emit('sse-status-change', true)
       reportPollFailureStreak = 0
@@ -268,7 +265,7 @@ function startReportPolling() {
         unreadReportCount.value += 1
       }
       const evtObj = { name, payload, eventId, seq: Date.now() + Math.random() }
-      liveReportEvent.value = evtObj
+      if (!name.startsWith('staff.')) liveReportEvent.value = evtObj
       emit('collab-live-event', evtObj)
     },
   })
@@ -376,6 +373,7 @@ function toggleUserMenu() {
 }
 
 function handleOpenProfileMore(initialNav = 'analysis') {
+  if (!props.authUser) return
   toolsMenuOpen.value = false
   userMenuOpen.value = false
   profileInitialNav.value = initialNav
@@ -554,65 +552,30 @@ onBeforeUnmount(() => {
             <span>跨区迁移对比…</span>
             <span class="region-compare-sub">覆盖率与选址增益</span>
           </button>
+          <button
+            type="button"
+            role="menuitem"
+            class="region-compare-entry"
+            @click="handleOpenRegionImport"
+          >
+            <span>+ 导入新地区资料…</span>
+            <span class="region-compare-sub">渠道搜集 / 上传 / 模拟</span>
+          </button>
         </div>
       </div>
     </div>
 
-    <!-- 中区：左置平铺「实时模式 + 实时路况 + 工作日/周末 + 4 节点拖拉时间滑条」 + 右置 Felt 空间测量下拉菜单 -->
     <div class="nav-center" aria-label="研究时段与空间测量工具">
-      <!-- 0. 实时北京时间联动 + 高德实时路况双开关 -->
-      <div class="live-controls-group">
-        <div class="felt-tip-host">
-          <button
-            type="button"
-            class="live-pill-btn"
-            :class="{ 'is-active': props.liveMode }"
-            :aria-pressed="props.liveMode"
-            aria-label="切换实时北京时间动态模式"
-            @click="emit('toggle-live-mode')"
-          >
-            <span class="live-pill-dot" aria-hidden="true"></span>
-            <span>{{ props.liveMode && props.liveClockText ? `实时 ${props.liveClockText}` : '实时' }}</span>
-          </button>
-          <div class="felt-hover-tip" role="tooltip">
-            <strong>{{ props.liveMode ? '正在按真实北京时间实时运行' : '开启真实时钟实时动态模式' }}</strong>
-            <span>自动对齐北京时间日型与时段，单站逐枪功率/SOC 持续动态推演，并叠加真实手机端 SSE 封枪</span>
-          </div>
-        </div>
-
-        <div class="felt-tip-host">
-          <button
-            type="button"
-            class="live-pill-btn is-traffic"
-            :class="{ 'is-active': props.liveTrafficVisible }"
-            :aria-pressed="props.liveTrafficVisible"
-            aria-label="切换高德实时路况图层"
-            @click="emit('toggle-live-traffic')"
-          >
-            <span>实时路况</span>
-          </button>
-          <div class="felt-hover-tip" role="tooltip">
-            <strong>高德官方实时交通路况</strong>
-            <span>{{ props.liveTrafficSummary || '叠加高德实时拥堵红黄绿瓦片，每 3 分钟自动刷新' }}</span>
-          </div>
-        </div>
-      </div>
-
       <!-- 1. 左侧平铺时间条件：日型切换 + 4 节点拖拉时间滑轨 -->
-      <div class="day-capsule" role="radiogroup" aria-label="日型选择">
-        <button
-          v-for="option in props.dayTypeOptions"
-          :key="option.value"
-          type="button"
-          role="radio"
-          class="day-capsule-half"
-          :class="props.dayType === option.value ? 'is-raised' : 'is-sunken'"
-          :aria-checked="props.dayType === option.value"
-          @click="selectDayType(option.value)"
-        >
-          {{ option.label }}
-        </button>
-      </div>
+      <RubberSegment
+        class="day-capsule"
+        role="radiogroup"
+        aria-label="日型选择"
+        equal-slots
+        :items="props.dayTypeOptions"
+        :model-value="props.dayType"
+        @update:model-value="selectDayType"
+      />
 
       <div
         class="time-slider-control"
@@ -882,6 +845,10 @@ onBeforeUnmount(() => {
 
       <!-- 报错单顶栏快捷方式 + 仿 Google 风格已登录用户头像 -->
       <template v-if="props.authUser">
+        <button v-if="roster.pendingStaffCount" type="button" class="felt-report-btn is-active"
+          aria-live="polite" @click="handleOpenProfileMore('staff')">
+          外业待确认 <span class="felt-report-badge">{{ roster.pendingStaffCount }}</span>
+        </button>
         <div class="felt-tip-host is-right">
           <button
             type="button"
@@ -991,8 +958,9 @@ onBeforeUnmount(() => {
       </template>
     </div>
 
-    <!-- 点击顶栏「报错单」或头像弹窗内「查看更多」后展开的个人工作台大面板 -->
+    <!-- 点击顶栏「报错单」或头像弹窗内「查看更多」后展开的个人工作台大面板（按需懒加载） -->
     <UserProfileCarrowModal
+      v-if="profileModalOpen"
       :open="profileModalOpen"
       :auth-user="props.authUser"
       :session-expiry-label="sessionExpiryLabel"
@@ -1435,43 +1403,19 @@ onBeforeUnmount(() => {
 }
 
 .day-capsule {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  height: 28px;
-  padding: 2px;
-  border-radius: 8px;
-  background: rgba(24, 24, 27, 0.06);
+  --rs-h: 28px;
+  --rs-radius: 8px;
+  --rs-thumb-radius: 6px;
+  --rs-min: 48px;
+  --rs-pad: 8px;
+  --rs-font: 11.5px;
+  --rs-track: rgba(24, 24, 27, 0.06);
+  --rs-thumb: rgba(255, 255, 255, 0.88);
+  --rs-thumb-shadow: 0 1px 2px rgba(24, 24, 27, 0.08);
+  --rs-ink: var(--text-muted, #71717a);
+  --rs-ink-active: var(--text-primary, #18181b);
+  --rs-hover-ink: var(--text-primary, #18181b);
   flex-shrink: 0;
-}
-
-.day-capsule-half {
-  min-width: 48px;
-  height: 24px;
-  padding: 0 8px;
-  border: none;
-  border-radius: 6px;
-  font-size: 11.5px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
-}
-
-.day-capsule-half.is-raised {
-  background: rgba(255, 255, 255, 0.88);
-  color: var(--text-primary, #18181b);
-  font-weight: 600;
-  box-shadow: 0 1px 2px rgba(24, 24, 27, 0.08);
-}
-
-.day-capsule-half.is-sunken {
-  background: transparent;
-  color: var(--text-muted, #71717a);
-}
-
-.day-capsule-half.is-sunken:hover {
-  color: var(--text-primary, #18181b);
 }
 
 /* 路况状态改为无按钮边框的轻量状态文字，避免与可点击按钮混淆 */
@@ -2162,79 +2106,5 @@ onBeforeUnmount(() => {
 
 :global(:root[data-theme="dark"]) .region-compare-entry {
   color: #60a5fa;
-}
-
-.live-controls-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  flex-shrink: 0;
-}
-
-.live-pill-btn {
-  height: 28px;
-  padding: 0 9px;
-  border-radius: 999px;
-  border: 1px solid rgba(15, 23, 42, 0.12);
-  background: rgba(255, 255, 255, 0.88);
-  color: #334155;
-  font-size: 11.5px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
-}
-
-.live-pill-btn:hover {
-  background: #ffffff;
-  border-color: rgba(15, 23, 42, 0.24);
-  color: #0f172a;
-}
-
-.live-pill-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #94a3b8;
-  flex-shrink: 0;
-}
-
-.live-pill-btn.is-active {
-  background: rgba(16, 185, 129, 0.14);
-  border-color: rgba(16, 185, 129, 0.45);
-  color: #047857;
-}
-
-.live-pill-btn.is-active .live-pill-dot {
-  background: #10b981;
-  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.25);
-}
-
-.live-pill-btn.is-traffic.is-active {
-  background: rgba(245, 158, 11, 0.15);
-  border-color: rgba(245, 158, 11, 0.5);
-  color: #b45309;
-}
-
-:global(:root[data-theme="dark"]) .live-pill-btn {
-  background: rgba(39, 39, 42, 0.86);
-  border-color: rgba(255, 255, 255, 0.14);
-  color: #cbd5e1;
-}
-
-:global(:root[data-theme="dark"]) .live-pill-btn.is-active {
-  background: rgba(16, 185, 129, 0.22);
-  border-color: rgba(52, 211, 153, 0.5);
-  color: #6ee7b7;
-}
-
-:global(:root[data-theme="dark"]) .live-pill-btn.is-traffic.is-active {
-  background: rgba(245, 158, 11, 0.24);
-  border-color: rgba(251, 191, 36, 0.55);
-  color: #fde68a;
 }
 </style>

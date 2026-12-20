@@ -1,0 +1,135 @@
+.cl-page {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  background: var(--p-bg);
+  color: var(--p-ink);
+}
+.cl-page .pc-map[data-map-status="error"] { height: 5rem; }
+.pc-dialog {
+  position: fixed;
+  inset: auto 0 max(16px, calc(var(--cl-bottom-inset) + 8px));
+  margin: 0 auto;
+  width: min(420px, calc(100% - 24px));
+  max-width: none;
+  max-height: 80dvh;
+  padding: 0;
+  border: none;
+  border-radius: 26px;
+  color: var(--p-ink);
+  background: var(--p-card);
+  box-shadow: 0 16px 54px rgb(4 27 53 / 18%);
+  overscroll-behavior: contain;
+}
+.pc-dialog::backdrop { background: rgb(9 22 39 / 30%); }
+.pc-card {
+  --accent: var(--p-warn);
+  --tint: var(--p-warn-soft);
+  background: var(--p-card);
+  color: var(--p-ink);
+  padding: 18px;
+  border: 1px solid var(--p-line);
+  border-radius: 22px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  overflow-wrap: anywhere;
+}
+.pc-dialog .pc-card { border: 0; }
+.pc-card[data-tone="ARRIVAL_DECISION"] { --accent: var(--p-brand); --tint: var(--p-brand-soft); }
+.pc-card[data-tone="OFFPEAK"] { --accent: var(--p-ok); --tint: var(--p-ok-soft); }
+.pc-symbol, .pc-close {
+  width: 44px;
+  height: 44px;
+  flex: none;
+  border-radius: 16px;
+  display: grid;
+  place-items: center;
+  color: var(--accent);
+  background: var(--tint);
+}
+.pc-close {
+  color: var(--p-sub);
+  background: var(--p-bg);
+  border-radius: 50%;
+}
+.pc-location { padding: 14px; background: var(--p-bg); border-radius: 16px; font-size: 15px; }
+.pc-location svg { color: var(--accent); }
+.pc-benefits { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.pc-benefits:empty { display: none; }
+.pc-benefits span {
+  padding: 4px 8px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--tint);
+  color: var(--accent);
+  border-radius: 8px;
+}
+.cl-role {
+  display: flex;
+  min-height: 78px;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 6px;
+  border-radius: 18px;
+  background: var(--p-card);
+  border: 1px solid var(--p-line);
+  color: var(--p-sub);
+  font-size: 14px;
+  font-weight: 600;
+}
+.cl-role[aria-pressed=true] {
+  border-color: var(--p-brand);
+  background: var(--p-brand-soft);
+  color: var(--p-brand);
+}
+.cl-auth-modes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border-radius: 14px;
+  padding: 4px;
+  background: var(--p-pill);
+}
+.cl-auth-modes button { font-size: 14px; min-height: 38px; color: var(--p-sub); border-radius: 11px; }
+.cl-auth-modes button[aria-pressed=true] {
+  font-weight: 700;
+  color: var(--p-ink);
+  background: var(--p-card);
+  box-shadow: 0 1px 4px rgb(10 37 64 / 9%);
+}
+.cl-field {
+  min-width: 0;
+  width: 100%;
+  background: var(--p-bg);
+  border: 1px solid var(--p-line);
+  border-radius: 14px;
+  padding: 12px 14px;
+  font-size: 16px;
+}
+.cl-field:focus { outline: 2px solid var(--p-brand); outline-offset: 1px; }
+.drawer-motion { transition: max-height 320ms var(--ease-drawer), transform 320ms var(--ease-drawer); }
+@keyframes cl-enter { from { opacity: 0; translate: 0 5px; } }
+@keyframes cl-notice { from { opacity: 0; translate: 0 18px; } }
+@keyframes cl-fade { from { opacity: 0; } }
+@media (prefers-reduced-motion: no-preference) {
+  .cl-page { animation: cl-enter 170ms var(--ease-out); }
+  .pc-dialog[open] { animation: cl-notice 220ms var(--ease-out); }
+  .pc-dialog[open]::backdrop { animation: cl-fade 170ms ease-out; }
+  .phone-screen :where(button, .pressable, a.ev-primary) {
+    transition: scale 145ms var(--ease-out), background-color 160ms ease, border-color 160ms ease, color 160ms ease;
+  }
+  .phone-screen :where(button:enabled, a.ev-primary, .pressable:not(:disabled)):active {
+    scale: .97;
+    transition-duration: 75ms;
+  }
+  .cl-mobile-tabbar [aria-current=page] svg, .cl-role[aria-pressed=true] svg { animation: cl-enter 180ms var(--ease-out); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .phone-screen *, .phone-screen *::before, .phone-screen *::after {
+    transition-duration: 0s !important;
+    animation-duration: 0s !important;
+    scroll-behavior: auto !important;
+  }
+}

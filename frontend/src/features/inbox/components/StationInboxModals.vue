@@ -1,21 +1,13 @@
 <script setup>
+import { patchErrorReport } from '../../auth/api/errorReportsApi.js'
 import { computed, ref, watch } from 'vue'
 import {
   FALLBACK_PHOTO_SVG,
   INBOX_BAY_LABEL,
   INBOX_FAULT_TYPES,
-  INBOX_STAFF_POOL,
 } from '../models/stationInboxModel.js'
+import StaffPicker from '../../auth/components/StaffPicker.vue'
 import InboxRoleIcon from './InboxRoleIcon.vue'
-
-// 站点回传协同台 v13 全套 7 类弹窗 + 灵动岛 Toast：
-// 1. lightbox（实拍大图灯箱）
-// 2. quickFix（错误上传一键修改器）
-// 3. surveyAssign（指派现场复核选人弹窗）
-// 4. dispatchConfirm（派单二次确认选人 + SLA + 优先级弹窗）
-// 5. notifyConfirm（车主通知 / 安抚券 / 代客锁桩 / 延锁 / 保底转锁二次确认弹窗）
-// 6. stateControl（状态控制二次校验弹窗：封锁/解封/停充/联动分流与检修单）
-// 7. needmoreConfirm（驳回补件二次确认弹窗）
 
 const props = defineProps({
   quickFixRecord: {
@@ -51,7 +43,6 @@ const emit = defineEmits([
   'mark-false-alarm',
   'return-needmore',
   'open-lightbox',
-  'submit-survey-assign',
   'submit-dispatch-confirm',
   'submit-notify-confirm',
   'submit-state-control',
@@ -104,7 +95,7 @@ watch(qfStationId, (nextStationId) => {
   }
 })
 
-// ==================== 2. 五类二次确认弹窗状态 ====================
+// ==================== 2. 四类确认弹窗状态 ====================
 const pickedStaffId = ref('')
 const selectedChecks = ref([])
 const dueMinVal = ref(60)
@@ -119,27 +110,52 @@ const notifyMessageVal = ref('')
 const stateReasonVal = ref('')
 const stateLinkedFlags = ref([])
 
-const surveyCheckItems = computed(() => {
-  const b = props.confirmModal?.bay
-  if (b?.st === 'blocked') {
-    return ['占位车辆全景拍照', '车牌与枪号同框核对', '地锁/锥桶状态检查', '现场劝离或清场取证']
-  }
-  return ['车位全景与枪号核对', '枪头与线缆外观检查', '桩体屏幕/急停复查', '定位围栏精度复测']
-})
-
+const channelLabels = {
+  'App 弹窗推送': 'App',
+  短信提醒: '短信',
+  短信通知: '短信',
+  语音外呼: '语音',
+}
 const notifyChannelOptions = computed(() => {
   const key = props.confirmModal?.actionKey
-  if (key === 'pushMoveOwner' || key === 'pushPickup') {
+  if (key === 'pushMoveOwner') return ['App 弹窗推送']
+  if (key === 'pushPickup') {
     return ['App 弹窗推送', '短信提醒', '语音外呼']
   }
   return ['App 弹窗推送', '短信通知']
 })
 
+const loadedPhotos = ref(new Set())
+const failedPhotos = ref(new Set())
+const proof = computed(() => props.confirmModal?.linkedRec?.raw?.backend)
+async function rejectRepair() {
+  const reason = window.prompt('请填写返工原因，枪位将保持封锁')?.trim()
+  const modal = props.confirmModal
+  if (!reason || !proof.value || modal.sending) return
+  modal.sending = true
+  try {
+    await patchErrorReport(proof.value.id, { repair_reject_reason: reason })
+    modal.sending = false
+    if (modal === props.confirmModal) emit('close')
+    emit('notify', '已退回返工，保持封锁')
+  } catch (err) {
+    emit('notify', err.message || '退回失败')
+  } finally {
+    modal.sending = false
+  }
+}
+const repairPhotos = computed(() => {
+  const record = props.confirmModal?.linkedRec
+  if (record?.raw?.event === 'fault.repaired') return (record.shots || []).map(shot => shot.src)
+  return (record?.raw?.backend?.after_photo_urls || []).filter(url => typeof url === 'string' && url.trim())
+})
+
 const stateReasonsList = computed(() => {
+  if (props.confirmModal?.linkedActKey === 'unseal') return ['维修验收通过']
   const target = props.confirmModal?.targetState || 'idle'
   const map = {
     fault: ['油车长期占位封锁', '枪头线缆破损', '急停按钮触发', '桩体屏幕无显示'],
-    idle: ['现场已完成清场', '故障检修验收通过', '远程唤醒恢复正常', '确认车主误报撤销'],
+    idle: ['现场已完成清场', '远程唤醒恢复正常', '确认车主误报撤销'],
     offline: ['心跳持续超时离线', '配电模块待检修'],
     blocked: ['非充电车占用车位', '现场锥桶隔离中'],
     locked: ['值班台人工预锁', 'VIP/应急保障留位'],
@@ -152,31 +168,10 @@ const NEEDMORE_REASONS = ['照片未拍清枪位编号', '缺少车位周边全�
 const COUPON_OPTIONS = ['5 元充电立减券', '10 元超时安抚券', '免占位费抵扣券']
 const EXTEND_OPTIONS = ['+10 分钟', '+15 分钟', '+20 分钟']
 const SLA_OPTIONS = [
-  { min: 30, label: '30 分钟紧急' },
-  { min: 60, label: '60 分钟标准' },
-  { min: 90, label: '90 分钟常规' },
+  { min: 30, label: '30 分钟' },
+  { min: 60, label: '60 分钟' },
+  { min: 90, label: '90 分钟' },
 ]
-
-const staffPoolForModal = computed(() => {
-  const cm = props.confirmModal
-  if (!cm) return []
-  if (cm.kind === 'surveyAssign') return INBOX_STAFF_POOL.survey
-  if (cm.kind === 'dispatchConfirm') return INBOX_STAFF_POOL[cm.role === 'survey' ? 'survey' : 'ops']
-  return []
-})
-
-const stateWarnText = computed(() => {
-  const cm = props.confirmModal
-  if (!cm || cm.kind !== 'stateControl') return ''
-  const b = cm.bay
-  if (b.st === 'charging') {
-    return `当前 ${b.no} 枪正在为 ${b.plate || '在充车辆'} 供电（${b.soc ?? 0}% · ${b.kw ?? 0} kW），执行变更将中断当前供电并通知车主。`
-  }
-  if (cm.targetState === 'fault') {
-    return `封锁后 ${b.no} 枪将立即从车主端下线不可预约，并同步更新站内可用数。`
-  }
-  return '变更将即时同步至移动端展示、2D/3D 沙盘与底部枪位环形图（支持 Toast 撤销）。'
-})
 
 watch(
   () => props.confirmModal,
@@ -184,22 +179,14 @@ watch(
     if (!cm) return
     const s = cm.station
     const b = cm.bay
-    if (cm.kind === 'surveyAssign') {
-      pickedStaffId.value = INBOX_STAFF_POOL.survey[0].id
-      selectedChecks.value = surveyCheckItems.value.slice(0, 2)
-      dueMinVal.value = 60
-      noteInputVal.value = `请到站核验 ${b.no} 枪实况并回传高清实拍`
-    } else if (cm.kind === 'dispatchConfirm') {
-      const pool = INBOX_STAFF_POOL[cm.role === 'survey' ? 'survey' : 'ops']
-      pickedStaffId.value = pool[0].id
+    if (cm.kind === 'dispatchConfirm') {
+      pickedStaffId.value = ''
       dueMinVal.value = cm.defaultSla || 60
       prioVal.value = cm.defaultPrio || '高'
-      noteInputVal.value = cm.defaultNote || `请尽快前往 ${s.name} ${b.no} 枪完成${cm.taskTitle}并回传实拍`
+      noteInputVal.value = cm.defaultNote || ''
     } else if (cm.kind === 'notifyConfirm') {
       const k = cm.actionKey
-      notifyChannels.value = (k === 'pushMoveOwner' || k === 'pushPickup')
-        ? ['App 弹窗推送', '短信提醒']
-        : ['App 弹窗推送', '短信通知']
+      notifyChannels.value = notifyChannelOptions.value.slice(0, 2)
       notifyExtraChoice.value = k === 'pushCoupon'
         ? COUPON_OPTIONS[1]
         : (k === 'extendLock' ? EXTEND_OPTIONS[0] : '')
@@ -207,9 +194,9 @@ watch(
       holdDurVal.value = '15 分钟'
       guaranteeBayVal.value = cm.idleAlternatives?.[0]?.no || ''
       const defaultMsgMap = {
-        pushMoveOwner: `您好，${s.name} ${b.no} 枪为新能源充电专用位，当前有车辆等待补能，请尽快挪离，感谢配合。`,
+        pushMoveOwner: `您好，请将车辆移出${s.name} ${b.no} 号充电位，谢谢。`,
         pushPickup: `您好，您在 ${s.name} ${b.no} 枪的车辆已充满（SOC 100%），请及时驶离避免产生超时占位费。`,
-        pushProgress: `您好，您正在 ${s.name} ${b.no} 枪充电，当前电量 ${b.soc || 68}% · ${b.kw || 78} kW，预计 18 分钟后充满。`,
+        pushProgress: `您好，您正在 ${s.name} ${b.no} 枪充电，${b.soc == null ? '电量未知' : b.soc + '%'} · ${b.kw == null ? '功率未知' : b.kw + ' kW'}。`,
         pushCoupon: '非常抱歉影响您的充电体验，已为您发放「10 元超时安抚券」至账户，可在本站及周边站点直接抵扣。',
         holdForOwner: `已为您代客预锁 ${s.name} ${b.no} 枪 15 分钟，到站扫码即可直接核销入充。`,
         extendLock: `已为您将 ${s.name} ${b.no} 枪的预约锁桩顺延 10 分钟，请放心前往。`,
@@ -218,8 +205,10 @@ watch(
       }
       notifyMessageVal.value = defaultMsgMap[k] || `已处理 ${s.name} ${b.no} 枪：${cm.actionLabel}`
     } else if (cm.kind === 'stateControl') {
+      loadedPhotos.value = new Set()
+      failedPhotos.value = new Set()
       stateReasonVal.value = stateReasonsList.value[0] || '值班台人工核验修正'
-      stateLinkedFlags.value = cm.targetState === 'fault' ? ['divert'] : []
+      stateLinkedFlags.value = []
       noteInputVal.value = ''
     } else if (cm.kind === 'needmoreConfirm') {
       selectedChecks.value = [NEEDMORE_REASONS[0]]
@@ -267,36 +256,17 @@ function submitQuickFix() {
   })
 }
 
-function submitSurvey() {
-  const cm = props.confirmModal
-  if (!cm) return
-  if (selectedChecks.value.length === 0) {
-    emit('notify', '请至少选择 1 项现场复核项目')
-    return
-  }
-  const picked = staffPoolForModal.value.find(x => x.id === pickedStaffId.value) || staffPoolForModal.value[0]
-  emit('submit-survey-assign', {
-    station: cm.station,
-    bay: cm.bay,
-    staffName: picked?.name || '周工',
-    checks: selectedChecks.value,
-    dueMin: Number(dueMinVal.value) || 60,
-    note: noteInputVal.value.trim(),
-  })
-}
-
 function submitDispatch() {
   const cm = props.confirmModal
   if (!cm) return
-  const picked = staffPoolForModal.value.find(x => x.id === pickedStaffId.value) || staffPoolForModal.value[0]
+  if (!pickedStaffId.value || cm.sending) return
   emit('submit-dispatch-confirm', {
     station: cm.station,
     bay: cm.bay,
     role: cm.role,
     taskTitle: cm.taskTitle,
     sourceId: cm.sourceId,
-    staffId: picked?.id || '',
-    staffName: picked?.name || '李工',
+    staffId: pickedStaffId.value,
     slaMin: Number(dueMinVal.value) || 60,
     prio: prioVal.value,
     note: noteInputVal.value.trim(),
@@ -483,164 +453,30 @@ function submitNeedmore() {
       </div>
     </div>
 
-    <!-- 3. 指派现场复核选人弹窗 -->
-    <div v-else-if="props.confirmModal?.kind === 'surveyAssign'" class="ib-modal-card">
-      <div class="ib-modal-hd">
-        <h3>
-          <InboxRoleIcon role="survey" :size="15" />
-          <span>指派现场复核 · {{ props.confirmModal.station.name }} {{ props.confirmModal.bay.no }} 枪</span>
-        </h3>
-        <button type="button" class="ib-pill icon-only" aria-label="关闭" @click="emit('close')">✕</button>
-      </div>
-
-      <div class="ib-confirm-summary">
-        <div class="ib-confirm-kv">
-          <span class="ck">复核目标</span>
-          <span class="cv">{{ props.confirmModal.station.name }} · {{ props.confirmModal.bay.no }} 枪</span>
-        </div>
-        <div class="ib-confirm-kv">
-          <span class="ck">当前状态</span>
-          <span class="cv">
-            <span class="ib-dot" :class="INBOX_BAY_LABEL[props.confirmModal.bay.st]?.dot || ''"></span>
-            {{ INBOX_BAY_LABEL[props.confirmModal.bay.st]?.label || props.confirmModal.bay.st }}
-          </span>
-        </div>
-        <div class="ib-confirm-kv is-full">
-          <span class="ck">待核查摘要</span>
-          <span class="cv">
-            {{ props.confirmModal.bay.err || props.confirmModal.bay.note || '核对现场车位与设备状态' }}
-            {{ props.confirmModal.bay.rec ? ` · 关联 ${props.confirmModal.bay.rec}` : '' }}
-          </span>
-        </div>
-      </div>
-
-      <div class="ib-confirm-section">
-        <div class="ib-confirm-sec-lbl">
-          <span>选择现场复核人员</span>
-          <small>按距站距离与当前负荷排序</small>
-        </div>
-        <div class="ib-staff-pick-grid">
-          <button
-            v-for="stf in staffPoolForModal"
-            :key="stf.id"
-            type="button"
-            class="ib-staff-card"
-            :class="{ on: pickedStaffId === stf.id }"
-            @click="pickedStaffId = stf.id"
-          >
-            <span class="ib-av" :class="stf.role"><InboxRoleIcon :role="stf.role" :size="13" /></span>
-            <span class="ib-staff-card-meta">
-              <span class="ib-staff-card-name">
-                <span>{{ stf.name }}</span>
-                <span class="ib-dot" :class="stf.busy ? 'warn' : 'ok'"></span>
-              </span>
-              <span class="ib-staff-card-sub">{{ stf.team }} · {{ stf.dist }} · {{ stf.load }}</span>
-            </span>
-            <span class="ib-staff-check">✓</span>
-          </button>
-        </div>
-      </div>
-
-      <div class="ib-confirm-section">
-        <div class="ib-confirm-sec-lbl">
-          <span>必查项目（多选）</span>
-          <small>同步下发至勘察端回执清单</small>
-        </div>
-        <div class="ib-chk-pills">
-          <button
-            v-for="item in surveyCheckItems"
-            :key="item"
-            type="button"
-            class="ib-chk-pill"
-            :class="{ on: selectedChecks.includes(item) }"
-            @click="toggleMultiItem('checks', item)"
-          >
-            {{ item }}
-          </button>
-        </div>
-      </div>
-
-      <div class="ib-modal-grid">
-        <div class="ib-field-box">
-          <label for="ibSvDue">要求到场时限</label>
-          <select id="ibSvDue" v-model.number="dueMinVal">
-            <option :value="30">30 分钟内（紧急）</option>
-            <option :value="60">60 分钟内（标准）</option>
-            <option :value="90">90 分钟内（常规）</option>
-          </select>
-        </div>
-        <div class="ib-field-box">
-          <label for="ibSvNote">补充指令</label>
-          <input id="ibSvNote" v-model="noteInputVal" type="text">
-        </div>
-      </div>
-
-      <div class="ib-modal-foot">
-        <button type="button" class="ib-pill sm card-bg" @click="emit('close')">取消</button>
-        <button type="button" class="ib-pill sm primary" @click="submitSurvey">确认指派复核</button>
-      </div>
-    </div>
-
     <!-- 4. 派单二次确认弹窗 -->
     <div v-else-if="props.confirmModal?.kind === 'dispatchConfirm'" class="ib-modal-card">
       <div class="ib-modal-hd">
-        <h3>派单二次确认 · {{ props.confirmModal.actionLabel }}</h3>
+        <h3>{{ props.confirmModal.actionLabel }}</h3>
         <button type="button" class="ib-pill icon-only" aria-label="关闭" @click="emit('close')">✕</button>
       </div>
 
-      <div class="ib-confirm-summary">
-        <div class="ib-confirm-kv">
-          <span class="ck">工单类型</span>
-          <span class="cv"><InboxRoleIcon :role="props.confirmModal.role" :size="12" />{{ props.confirmModal.taskTitle }}</span>
-        </div>
-        <div class="ib-confirm-kv">
-          <span class="ck">目标站点 · 枪位</span>
-          <span class="cv">{{ props.confirmModal.station.name }} · {{ props.confirmModal.bay.no }} 枪</span>
-        </div>
-        <div class="ib-confirm-kv">
-          <span class="ck">当前枪位实况</span>
-          <span class="cv">
-            <span class="ib-dot" :class="INBOX_BAY_LABEL[props.confirmModal.bay.st]?.dot || ''"></span>
-            {{ INBOX_BAY_LABEL[props.confirmModal.bay.st]?.label }} · {{ props.confirmModal.issueDetail }}
-          </span>
-        </div>
-        <div class="ib-confirm-kv">
-          <span class="ck">关联来源单号</span>
-          <span class="cv ib-num">{{ props.confirmModal.sourceId }}</span>
-        </div>
+      <div class="ib-action-location">
+        <strong>{{ props.confirmModal.station.name }} · {{ props.confirmModal.bay.no }} 枪</strong>
+        <span>{{ props.confirmModal.taskTitle }}</span>
+        <span v-if="props.confirmModal.sourceId !== '值班台直派'" class="ib-num">{{ props.confirmModal.sourceId }}</span>
       </div>
 
       <div class="ib-confirm-section">
         <div class="ib-confirm-sec-lbl">
-          <span>指派执行人员</span>
-          <small>确认后实时推送至对应移动端工单箱</small>
+          <span>执行人</span>
         </div>
-        <div class="ib-staff-pick-grid">
-          <button
-            v-for="stf in staffPoolForModal"
-            :key="stf.id"
-            type="button"
-            class="ib-staff-card"
-            :class="{ on: pickedStaffId === stf.id }"
-            @click="pickedStaffId = stf.id"
-          >
-            <span class="ib-av" :class="stf.role"><InboxRoleIcon :role="stf.role" :size="13" /></span>
-            <span class="ib-staff-card-meta">
-              <span class="ib-staff-card-name">
-                <span>{{ stf.name }}</span>
-                <span class="ib-dot" :class="stf.busy ? 'warn' : 'ok'"></span>
-              </span>
-              <span class="ib-staff-card-sub">{{ stf.team }} · {{ stf.dist }} · {{ stf.load }}</span>
-            </span>
-            <span class="ib-staff-check">✓</span>
-          </button>
-        </div>
+        <StaffPicker v-model="pickedStaffId" :role="props.confirmModal.role" :disabled="props.confirmModal.sending" />
+        <p v-if="props.confirmModal.error" role="alert">{{ props.confirmModal.error }}</p>
       </div>
 
       <div class="ib-confirm-section">
         <div class="ib-confirm-sec-lbl">
-          <span>响应 SLA 时限</span>
-          <small>超时将自动升级告警</small>
+          <span>响应时限</span>
         </div>
         <div class="ib-chk-pills">
           <button
@@ -658,46 +494,39 @@ function submitNeedmore() {
 
       <div class="ib-modal-grid">
         <div class="ib-field-box">
-          <label for="ibDispPrio">工单优先级</label>
+          <label for="ibDispPrio">优先级</label>
           <select id="ibDispPrio" v-model="prioVal">
-            <option value="高">P1 高优先 · 立即处置</option>
-            <option value="中">P2 标准 · 班次内闭环</option>
+            <option value="高">P1 紧急</option>
+            <option value="中">P2 标准</option>
           </select>
         </div>
         <div class="ib-field-box">
-          <label for="ibDispNote">现场处置要求</label>
+          <label for="ibDispNote">备注</label>
           <input id="ibDispNote" v-model="noteInputVal" type="text">
         </div>
       </div>
 
       <div class="ib-modal-foot">
-        <button type="button" class="ib-pill sm card-bg" @click="emit('close')">返回修改</button>
-        <button type="button" class="ib-pill sm primary" @click="submitDispatch">确认派发工单</button>
+        <button type="button" class="ib-pill sm card-bg" @click="emit('close')">取消</button>
+        <button type="button" class="ib-pill sm primary" :disabled="!pickedStaffId || props.confirmModal.sending" @click="submitDispatch">确认派单</button>
       </div>
     </div>
 
     <!-- 5. 车主通知 / 回复 / 锁桩保障二次确认弹窗 -->
     <div v-else-if="props.confirmModal?.kind === 'notifyConfirm'" class="ib-modal-card">
       <div class="ib-modal-hd">
-        <h3>{{ props.confirmModal.actionLabel }} · 二次确认</h3>
+        <h3>{{ props.confirmModal.actionLabel }}</h3>
         <button type="button" class="ib-pill icon-only" aria-label="关闭" @click="emit('close')">✕</button>
       </div>
 
-      <div class="ib-confirm-summary">
-        <div class="ib-confirm-kv">
-          <span class="ck">触达对象</span>
-          <span class="cv"><InboxRoleIcon role="owner" :size="12" />{{ props.confirmModal.targetWho }}</span>
-        </div>
-        <div class="ib-confirm-kv">
-          <span class="ck">关联位置</span>
-          <span class="cv">{{ props.confirmModal.station.name }} · {{ props.confirmModal.bay.no }} 枪</span>
-        </div>
+      <div class="ib-action-location">
+        <strong>{{ props.confirmModal.station.name }} · {{ props.confirmModal.bay.no }} 枪</strong>
+        <span><InboxRoleIcon role="owner" :size="13" />{{ props.confirmModal.targetWho }}</span>
       </div>
 
       <div class="ib-confirm-section">
         <div class="ib-confirm-sec-lbl">
-          <span>发送通道（多选）</span>
-          <small>默认 30 秒内触达车主端</small>
+          <span>发送方式</span>
         </div>
         <div class="ib-chk-pills">
           <button
@@ -705,16 +534,17 @@ function submitNeedmore() {
             :key="ch"
             type="button"
             class="ib-chk-pill"
+            :aria-pressed="notifyChannels.includes(ch)"
             :class="{ on: notifyChannels.includes(ch) }"
             @click="toggleMultiItem('channels', ch)"
           >
-            {{ ch }}
+            {{ channelLabels[ch] }}
           </button>
         </div>
       </div>
 
       <div v-if="props.confirmModal.actionKey === 'pushCoupon'" class="ib-confirm-section">
-        <div class="ib-confirm-sec-lbl"><span>选择安抚券面额</span></div>
+        <div class="ib-confirm-sec-lbl"><span>安抚券</span></div>
         <div class="ib-chk-pills">
           <button
             v-for="c in COUPON_OPTIONS"
@@ -730,7 +560,7 @@ function submitNeedmore() {
       </div>
 
       <div v-else-if="props.confirmModal.actionKey === 'extendLock'" class="ib-confirm-section">
-        <div class="ib-confirm-sec-lbl"><span>选择延锁时长</span></div>
+        <div class="ib-confirm-sec-lbl"><span>延锁时长</span></div>
         <div class="ib-chk-pills">
           <button
             v-for="c in EXTEND_OPTIONS"
@@ -776,20 +606,20 @@ function submitNeedmore() {
       </div>
 
       <div class="ib-field-box">
-        <label for="ibNotifyMsg">推送文案预览（可编辑）</label>
+        <label for="ibNotifyMsg">消息</label>
         <textarea id="ibNotifyMsg" v-model="notifyMessageVal"></textarea>
       </div>
 
       <div class="ib-modal-foot">
         <button type="button" class="ib-pill sm card-bg" @click="emit('close')">取消</button>
-        <button type="button" class="ib-pill sm primary" @click="submitNotify">确认发送</button>
+        <button type="button" class="ib-pill sm primary" :disabled="!notifyChannels.length || !notifyMessageVal.trim()" @click="submitNotify">确认发送</button>
       </div>
     </div>
 
     <!-- 6. 状态控制二次校验弹窗 -->
     <div v-else-if="props.confirmModal?.kind === 'stateControl'" class="ib-modal-card">
       <div class="ib-modal-hd">
-        <h3>{{ props.confirmModal.actionLabel }} · 状态变更确认</h3>
+        <h3>{{ props.confirmModal.actionLabel }}</h3>
         <button type="button" class="ib-pill icon-only" aria-label="关闭" @click="emit('close')">✕</button>
       </div>
 
@@ -809,14 +639,27 @@ function submitNeedmore() {
         </span>
       </div>
 
-      <div class="ib-confirm-warn-note">
-        <span>{{ stateWarnText }}</span>
+      <div v-if="props.confirmModal.bay.st === 'charging'" class="ib-confirm-warn-note">
+        将中断充电 · {{ props.confirmModal.bay.plate || props.confirmModal.bay.no + ' 枪' }}
       </div>
-
-      <div class="ib-confirm-section">
+      <p v-if="proof && props.confirmModal.linkedActKey === 'unseal'">
+        {{ proof.repair_submitted_by }} · {{ proof.repair_submitted_at }} · {{ proof.repair_actions?.join('、') }} {{ proof.repair_note }}
+        <button class="ib-pill sm soft-danger" :disabled="props.confirmModal.sending" @click="rejectRepair">退回返工</button>
+      </p>
+      <div v-if="props.confirmModal.linkedActKey === 'unseal'" class="ib-repair-proof">
+        <img
+          v-for="url in repairPhotos"
+          :key="url"
+          :src="url"
+          alt="修后实拍"
+          @load="loadedPhotos.add(url)"
+          @error="failedPhotos.add(url)"
+        >
+        <span v-if="!repairPhotos.length || failedPhotos.size === repairPhotos.length" role="alert">修后实拍不可用</span>
+      </div>
+      <div v-else class="ib-confirm-section">
         <div class="ib-confirm-sec-lbl">
           <span>变更原因</span>
-          <small>写入值班处置日志</small>
         </div>
         <div class="ib-chk-pills">
           <button
@@ -838,25 +681,17 @@ function submitNeedmore() {
           <button
             type="button"
             class="ib-chk-pill"
-            :class="{ on: stateLinkedFlags.includes('divert') }"
-            @click="toggleMultiItem('linked', 'divert')"
-          >
-            向周边排队车主推送邻站分流提示
-          </button>
-          <button
-            type="button"
-            class="ib-chk-pill"
             :class="{ on: stateLinkedFlags.includes('autoTask') }"
             @click="toggleMultiItem('linked', 'autoTask')"
           >
-            同时自动生成运维检修工单
+            派单维修
           </button>
         </div>
       </div>
 
       <div class="ib-field-box">
-        <label for="ibStateNote">补充说明（选填）</label>
-        <input id="ibStateNote" v-model="noteInputVal" type="text" placeholder="输入现场核实情况或交接备注">
+        <label for="ibStateNote">备注</label>
+        <input id="ibStateNote" v-model="noteInputVal" type="text">
       </div>
 
       <div class="ib-modal-foot">
@@ -865,9 +700,10 @@ function submitNeedmore() {
           type="button"
           class="ib-pill sm"
           :class="props.confirmModal.targetState === 'fault' ? 'soft-danger' : 'primary'"
+          :disabled="props.confirmModal.sending || (props.confirmModal.linkedActKey === 'unseal' && !repairPhotos.some(url => loadedPhotos.has(url)))"
           @click="submitState"
         >
-          {{ props.confirmModal.actionLabel?.startsWith('确认') ? props.confirmModal.actionLabel : `确认${props.confirmModal.actionLabel || '变更'}` }}
+          {{ props.confirmModal.linkedActKey === 'unseal' ? '确认修复并解封' : '确认变更' }}
         </button>
       </div>
     </div>
@@ -891,7 +727,7 @@ function submitNeedmore() {
       </div>
 
       <div class="ib-confirm-section">
-        <div class="ib-confirm-sec-lbl"><span>补件原因（多选）</span></div>
+        <div class="ib-confirm-sec-lbl"><span>补件原因</span></div>
         <div class="ib-chk-pills">
           <button
             v-for="item in NEEDMORE_REASONS"
@@ -963,7 +799,7 @@ function submitNeedmore() {
 }
 
 .ib-modal-card {
-  width: min(660px, 100%);
+  width: min(560px, 100%);
   max-height: 88vh;
   overflow-y: auto;
   background: var(--ib-modal-surface, #fbfcfe);
@@ -975,6 +811,12 @@ function submitNeedmore() {
   flex-direction: column;
   gap: 13px;
   color: var(--ib-text-primary);
+}
+
+.ib-modal-card:has(.ib-action-location, .ib-confirm-transition) .ib-field-box {
+  border: none;
+  background: transparent;
+  padding: 0;
 }
 
 .ib-modal-card.is-lightbox {
@@ -1123,6 +965,35 @@ function submitNeedmore() {
 }
 
 /* 二次确认弹窗专用布局 */
+.ib-action-location {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  color: var(--ib-text-secondary);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.ib-action-location span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ib-repair-proof {
+  display: flex;
+  gap: 8px;
+  overflow: auto;
+  flex-shrink: 0;
+}
+
+.ib-repair-proof img {
+  max-width: 100%;
+  max-height: 30vh;
+  object-fit: contain;
+}
+
 .ib-confirm-summary {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1138,10 +1009,6 @@ function submitNeedmore() {
   flex-direction: column;
   gap: 2px;
   min-width: 0;
-}
-
-.ib-confirm-kv.is-full {
-  grid-column: 1 / -1;
 }
 
 .ib-confirm-kv .ck {
@@ -1185,84 +1052,6 @@ function submitNeedmore() {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-}
-
-.ib-confirm-sec-lbl small {
-  font-weight: 500;
-  color: var(--ib-text-muted);
-  font-size: 12px;
-}
-
-.ib-staff-pick-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.ib-staff-card {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  padding: 9px 10px;
-  border-radius: var(--ib-radius-inner);
-  background: var(--ib-surface-card);
-  border: 1.5px solid var(--ib-border-strong);
-  box-shadow: var(--ib-shadow-item);
-  text-align: left;
-  cursor: pointer;
-}
-
-.ib-staff-card:hover {
-  background: var(--ib-surface-subtle);
-}
-
-.ib-staff-card.on {
-  border-color: var(--ib-ink-pill);
-  background: color-mix(in srgb, var(--ib-ink-pill) 6%, var(--ib-surface-card));
-  box-shadow: 0 0 0 1px var(--ib-ink-pill), var(--ib-shadow-float);
-}
-
-.ib-staff-card-meta {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.ib-staff-card-name {
-  font-size: 12.5px;
-  font-weight: 720;
-  color: var(--ib-text-primary);
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.ib-staff-card-sub {
-  font-size: 12px;
-  color: var(--ib-text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.ib-staff-check {
-  width: 18px;
-  height: 18px;
-  border-radius: var(--ib-radius-pill);
-  border: 1.5px solid var(--ib-border-strong);
-  display: grid;
-  place-items: center;
-  flex: none;
-  font-size: 10px;
-  color: transparent;
-}
-
-.ib-staff-card.on .ib-staff-check {
-  background: var(--ib-ink-pill);
-  border-color: var(--ib-ink-pill);
-  color: var(--ib-ink-pill-text);
 }
 
 .ib-chk-pills {

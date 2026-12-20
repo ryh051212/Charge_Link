@@ -46,13 +46,18 @@ const props = defineProps({
     type: Boolean,
     default: true,
   },
+  // 是否默认折叠为紧凑胶囊（如 3D 踏勘进入时所有面板默认不打开）
+  defaultCollapsed: {
+    type: Boolean,
+    default: false,
+  },
 })
 
 const emit = defineEmits(['jump-to', 'select-station', 'switch-to-2d'])
 
 const mapEl = ref(null)
 const isExpanded = ref(false)
-const isCollapsed = ref(false)
+const isCollapsed = ref(Boolean(props.defaultCollapsed))
 const mapReady = ref(false)
 
 let AMapRef = null
@@ -387,7 +392,13 @@ function toggleExpand() {
 function toggleCollapse() {
   isCollapsed.value = !isCollapsed.value
   if (!isCollapsed.value) {
-    scheduleResize()
+    if (!miniMap) {
+      nextTick(() => {
+        void initMiniMap()
+      })
+    } else {
+      scheduleResize()
+    }
   }
 }
 
@@ -518,7 +529,9 @@ watch(
 )
 
 onMounted(() => {
-  void initMiniMap()
+  if (!isCollapsed.value) {
+    void initMiniMap()
+  }
 })
 
 onBeforeUnmount(() => {

@@ -15,6 +15,7 @@
   - GET  /api/error-reports/pair-info 与 pair-qr.svg / POST pair-token/reset：配对信息与二维码
   - POST /api/error-reports/import-bridge：幂等导入 ChargeLink_AI 旧桥接文件中的历史工单
   - GET  /api/error-reports：分页筛选与关键词搜索
+  - GET  /api/error-reports/reliability-history：评分所需的脱敏故障与占位历史
   - PATCH /api/error-reports/{report_id}：更新工单状态 / 派修阶段 / 已读标记 / 处理备注（同步 SSE）
   - POST /api/error-reports/mark-all-read：一键全部标为已读
   - DELETE /api/error-reports/{report_id}：删除单条报错单
@@ -24,12 +25,14 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
+from datetime import datetime, timezone
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Path, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from backend import staff
 from backend.db import DatabaseUnavailableError, get_db_connection
 from backend.error_reports import (
     count_error_report_stats,
@@ -37,8 +40,10 @@ from backend.error_reports import (
     create_error_report,
     delete_error_report,
     get_error_report_by_client_msg_id,
+    get_error_report_by_ref,
     import_legacy_bridge_reports,
     list_error_reports,
+    list_reliability_history,
     mark_all_error_reports_read,
     resolve_sibling_bay_reports,
     update_error_report,
@@ -73,6 +78,7 @@ from backend.mobile_collab import (
     create_bay_lock,
     create_dispatch_task,
     create_field_survey,
+    get_field_survey_by_ref,
     delete_field_survey,
     get_latest_dispatch,
     import_legacy_surveys,
@@ -102,6 +108,201 @@ ReportStatus = Literal["pending", "processing", "resolved"]
 DispatchStage = Literal["OPEN", "ACKED", "DISPATCHED", "RESOLVED"]
 
 
+class StaffCredentials(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    username: str = Field(min_length=2, max_length=24, pattern=r"^[A-Za-z0-9一-鿿_-]+$")
+    password: str = Field(min_length=8, max_length=256, repr=False)
+    device_id: str = Field(default="", max_length=80)
+
+    @field_validator("username", mode="before")
+    @classmethod
+    def normalize_username(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("password")
+    @classmethod
+    def reject_blank_password(cls, value):
+        if not value.strip():
+            raise ValueError("密码不能全为空白")
+        return value
+
+
+class StaffRegistration(StaffCredentials):
+    role: staff.Role
+    display_name: str = Field(default="", max_length=40)
+    team: str = Field(default="", max_length=60)
+    phone: str = Field(default="", max_length=24, pattern=r"^[0-9+ -]*$")
+
+
+class StaffReview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: staff.Status | None = None
+    display_name: str | None = Field(default=None, max_length=40)
+    team: str | None = Field(default=None, max_length=60)
+    review_note: str | None = Field(default=None, max_length=200)
+
+
+def _require_pair(request: Request):
+    token = request.headers.get("X-Pair-Token", "").strip().upper()
+    if not token or not secrets.compare_digest(token.encode(), load_or_create_pair_token().encode()):
+        raise HTTPException(401, "配对码无效或已重置")
+
+
+def _staff_token(request: Request) -> str:
+    token = request.headers.get("X-Staff-Token", "").strip()
+    if not token:
+        raise HTTPException(401, "请先登录外业账号")
+    return token
+
+
+def _publish_staff(name: str, person: dict, counts: dict):
+    publish_sse_event(name, {
+        "staff": person, "pending_count": counts["pending"], "active_count": counts["active"],
+    })
+
+
+@router.post("/api/v1/staff/register", status_code=201, dependencies=[Depends(_require_pair)])
+def register_staff(payload: StaffRegistration):
+    with get_db_connection() as conn:
+        person, token = staff.register(conn, **payload.model_dump())
+        counts = staff.counts(conn)
+    _publish_staff("staff.registered", person, counts)
+    return {"ok": True, "staff": person, "token": token, "message": "等待 PC 端确认后可接单"}
+
+
+@router.post("/api/v1/staff/login", dependencies=[Depends(_require_pair)])
+def login_staff(payload: StaffCredentials):
+    with get_db_connection() as conn:
+        person, token = staff.login(conn, **payload.model_dump())
+    message = "等待 PC 端确认后可接单" if person["status"] == "pending" else "登录成功"
+    return {"ok": True, "staff": person, "token": token, "message": message}
+
+
+@router.get("/api/v1/staff/me", dependencies=[Depends(_require_pair)])
+def staff_me(token: str = Depends(_staff_token)):
+    with get_db_connection() as conn:
+        return {"ok": True, "staff": staff.current(conn, token)}
+
+
+@router.post("/api/v1/staff/logout", dependencies=[Depends(_require_pair)])
+def logout_staff(token: str = Depends(_staff_token)):
+    with get_db_connection() as conn:
+        staff.logout(conn, token)
+    return {"ok": True}
+
+
+@router.get("/api/collab/staff")
+def list_staff(role: staff.Role | None = None, status: staff.Status | None = None, _user: dict = Depends(require_auth)):
+    with get_db_connection() as conn:
+        items = staff.list_staff(conn, role, status)
+        return {"ok": True, "items": items, "counts": staff.counts(conn)}
+
+
+@router.patch("/api/collab/staff/{staff_id}")
+def review_staff(staff_id: str, payload: StaffReview, user: dict = Depends(require_auth)):
+    with get_db_connection() as conn:
+        person = staff.review(conn, staff_id.strip(), payload.model_dump(exclude_unset=True), user["username"])
+        if not person:
+            return JSONResponse(status_code=404, content={"error": "人员不存在"})
+        counts = staff.counts(conn)
+    _publish_staff("staff.updated", person, counts)
+    return {"ok": True, "staff": person, "counts": counts}
+
+
+def _mobile_actor(conn, request: Request, role: staff.Role, *, required: bool = False):
+    if not required and "X-Staff-Token" not in request.headers:
+        return None
+    _require_pair(request)
+    return staff.current(conn, _staff_token(request), role)
+
+
+def _check_task_owner(task: dict, actor: dict | None):
+    if not task.get("assignee_staff_id"):
+        return
+    if not actor:
+        raise HTTPException(401, "已委派的任务需外业账号登录")
+    if task["assignee_staff_id"] != actor["staff_id"]:
+        raise HTTPException(403, "该任务已指派给其他人员")
+
+
+def _check_bay_seal(category: str) -> None:
+    if category not in {"device_fault", "offline"}:
+        raise HTTPException(409, "该报错类型不支持设备封锁")
+
+
+def _has_valid_repair_report(report: dict) -> bool:
+    photos = report.get("after_photo_urls")
+    actions = report.get("repair_actions")
+    has_photo = isinstance(photos, list) and any(isinstance(url, str) and url.strip() for url in photos)
+    has_action = isinstance(actions, list) and any(isinstance(act, str) and act.strip() for act in actions)
+    return bool(has_photo and report.get("repair_submitted_at") and not report.get("repair_reject_reason")
+                and (has_action or (report.get("repair_note") or "").strip()))
+
+
+def _check_bay_release(conn, report_ref, updates: dict) -> None:
+    resolving = updates.get("status") == "resolved" or updates.get("dispatch_stage") == "RESOLVED"
+    rejecting = "repair_reject_reason" in updates
+    if not (resolving or rejecting or "bay_sealed" in updates or "assignee_staff_id" in updates):
+        return
+    current = get_error_report_by_ref(conn, report_ref, for_update=True)
+    if not current:
+        return
+    if resolving and current.get("category") == "price_issue":
+        if not (updates.get("handle_note", current.get("handle_note")) or "").strip():
+            raise HTTPException(409, "请填写核账处理说明")
+    if updates.get("bay_sealed"):
+        _check_bay_seal(current["category"])
+        if resolving or current["dispatch_stage"] == "RESOLVED":
+            raise HTTPException(409, "已结单不能封锁")
+    if "assignee_staff_id" in updates:
+        if current["category"] not in {"device_fault", "offline", "occupied"}:
+            raise HTTPException(409, "此类反馈仅需人工核实")
+        if current.get("assignee_staff_id") != updates["assignee_staff_id"]:
+            updates.update(repair_submitted_at=None, repair_submitted_by="")
+    if rejecting:
+        reason = (updates.get("repair_reject_reason") or "").strip()
+        if not reason or resolving or not current.get("bay_sealed") or not _has_valid_repair_report(current):
+            raise HTTPException(409, "请对待验收封锁单填写返工原因")
+        updates.update(repair_reject_reason=reason, repair_submitted_at=None)
+    if current.get("bay_sealed") and not resolving and updates.get("bay_sealed") is False:
+        raise HTTPException(409, "封枪需验收结单")
+    if not resolving:
+        return
+    has_proof = _has_valid_repair_report(current) and "assignee_staff_id" not in updates
+    if current.get("bay_sealed"):
+        if not has_proof:
+            raise HTTPException(409, "尚未收到有效修复报告单，无法解锁")
+        updates.update(status="resolved", dispatch_stage="RESOLVED")
+    if has_proof and current["dispatch_stage"] != "RESOLVED":
+        # 只记录首次验收的服务端时刻，重复结单、联动关闭同枪工单不产生验收证据。
+        updates["repair_accepted_at"] = datetime.now(timezone.utc)
+
+
+def _finish_reports(conn, updated):
+    if not updated or updated["dispatch_stage"] != "RESOLVED":
+        return [], []
+    siblings = resolve_sibling_bay_reports(conn, updated)
+    cancelled = []
+    for report in [updated, *siblings]:
+        cancelled.extend(cancel_dispatches_for_station(conn, report["station_name"], report["ticket_code"]))
+    return siblings, cancelled
+
+
+def _assign_ops(conn, updates: dict, report_ref=None):
+    # processing 未指定阶段时也会被旧协议转换为 DISPATCHED。
+    stage = updates.get("dispatch_stage")
+    implicit_dispatch = not stage and updates.get("status") == "processing"
+    if "assignee_staff_id" not in updates and stage != "DISPATCHED" and not implicit_dispatch:
+        return
+    if "assignee_staff_id" not in updates and report_ref is not None:
+        # 仅重复提交原阶段时保留历史受派人；不得据旧快照重新派发已撤销的任务。
+        current = get_error_report_by_ref(conn, report_ref, for_update=True)
+        if current and current["dispatch_stage"] == "DISPATCHED" and current.get("assignee_staff_id"):
+            return
+    staff_id, name = staff.require_assignee(conn, updates.get("assignee_staff_id"), "ops")
+    updates.update(assignee_staff_id=staff_id, operator_id=name)
+
+
 class MobileErrorReportCreateRequest(BaseModel):
     """移动端提交错误提醒请求体。"""
 
@@ -115,6 +316,7 @@ class MobileErrorReportCreateRequest(BaseModel):
     reporter_name: str = Field(default="移动端用户", max_length=60)
     reporter_phone: str = Field(default="", max_length=30)
     source: str = Field(default="mobile", max_length=30)
+    assignee_staff_id: str | None = Field(default=None, max_length=40)
     lng: float | None = Field(default=None, ge=-180, le=180, allow_inf_nan=False)
     lat: float | None = Field(default=None, ge=-90, le=90, allow_inf_nan=False)
     bay_id: str = Field(default="", max_length=30)
@@ -147,7 +349,13 @@ class ErrorReportResponse(BaseModel):
     photo_urls: list[str] = Field(default_factory=list)
     after_photo_urls: list[str] = Field(default_factory=list)
     repair_actions: list[str] = Field(default_factory=list)
+    reporter_role: str = "owner"
+    repair_note: str = ""
+    repair_submitted_at: str | None = None
+    repair_submitted_by: str = ""
+    repair_reject_reason: str = ""
     operator_id: str = ""
+    assignee_staff_id: str = ""
     device_id: str = ""
     device_info: dict[str, Any] = Field(default_factory=dict)
     scenario: str = ""
@@ -176,6 +384,8 @@ class ErrorReportListResponse(BaseModel):
 
 
 class ErrorReportUpdateRequest(BaseModel):
+    repair_reject_reason: str = Field(default="", max_length=500)
+    assignee_staff_id: str | None = Field(default=None, max_length=40)
     bay_sealed: bool | None = None
     status: ReportStatus | None = None
     dispatch_stage: DispatchStage | None = None
@@ -184,6 +394,8 @@ class ErrorReportUpdateRequest(BaseModel):
 
 
 class ClProtoStatusPatchRequest(BaseModel):
+    repair_note: str = Field(default="", max_length=500)
+    assignee_staff_id: str | None = Field(default=None, max_length=40)
     status: DispatchStage
     pc_remark: str = Field(default="", max_length=500)
     after_photos: list[Any] = Field(default_factory=list)
@@ -197,12 +409,14 @@ class DispatchPushRequest(BaseModel):
     bay_id: str = Field(default="", max_length=30)
     load_pct: int = Field(default=92, ge=10, le=100)
     wait_min: int = Field(default=22, ge=0, le=120)
-    save_min: int = Field(default=16, ge=1, le=90)
+    save_min: int = Field(default=16, ge=0, le=90)
     voucher_yuan: int = Field(default=8, ge=0, le=50)
     reason: str = Field(default="", max_length=240)
     operator: str = Field(default="PC 调度中心", max_length=60)
     ticket_ref: str = Field(default="", max_length=40)
-    dispatch_kind: Literal["REROUTE", "RECOMMEND", "OFFPEAK"] = "REROUTE"
+    dispatch_kind: Literal["ARRIVAL_DECISION", "RECOMMEND", "OFFPEAK"] = "RECOMMEND"
+    target_device_id: str = Field(default="", max_length=80)
+    decision_payload: dict[str, Any] = Field(default_factory=dict)
     linked_task_id: str = Field(default="", max_length=40)
     spatial_snapshot: dict[str, Any] = Field(default_factory=dict)
     auto_lock_station_id: str = Field(default="", max_length=80)
@@ -211,6 +425,9 @@ class DispatchPushRequest(BaseModel):
 
 
 class DispatchAckRequest(BaseModel):
+    task_id: int | None = Field(default=None, gt=0)
+    device_id: str = Field(default="", max_length=80)
+    chosen_option: Literal["stay", "transfer", "dismissed"] | None = None
     action: Literal["accepted", "dismissed"] = "accepted"
     driver_id: str = Field(default="owner_1388821", max_length=60)
 
@@ -229,7 +446,7 @@ class SurveyDispatchRequest(BaseModel):
     planned_ac: int = Field(default=2, ge=0, le=200)
     checklist: list[str] = Field(default_factory=list)
     pc_note: str = Field(default="", max_length=500)
-    surveyor_id: str = Field(default="survey_weidu_03", max_length=60)
+    assignee_staff_id: str = Field(min_length=1, max_length=40)
     linked_task_id: str = Field(default="", max_length=40)
     spatial_snapshot: dict[str, Any] = Field(default_factory=dict)
 
@@ -239,7 +456,7 @@ class SurveyReplyRequest(BaseModel):
     ac_count: int = Field(default=2, ge=0, le=200)
     tags: list[str] = Field(default_factory=list)
     note: str = Field(default="", max_length=500)
-    surveyor_id: str = Field(default="survey_weidu_03", max_length=60)
+    surveyor_id: str = Field(default="", max_length=60)
     photos: list[Any] = Field(default_factory=list)
 
 
@@ -292,11 +509,29 @@ def _authorize_pair_token_or_session(request: Request) -> bool:
 # =====================================================================
 
 @router.post("/api/mobile/error-reports", status_code=201, response_model=ErrorReportResponse)
-def submit_mobile_error_report(payload: MobileErrorReportCreateRequest):
-    """接收来自移动端的错误提醒并写入报错单表（默认未读，主界面头像自动亮红点）。"""
+def submit_mobile_error_report(payload: MobileErrorReportCreateRequest, request: Request, response: Response):
+    source = payload.source.strip()
+    dispatch = source.lower() == "pc_dispatch"
+    seal = source.lower() == "pc_seal"
+    if seal:
+        source = "pc_seal"
+    if dispatch or seal:
+        require_auth(request, response)
+    elif "assignee_staff_id" in payload.model_fields_set:
+        raise HTTPException(422, "普通上报不可指定受派人员")
     with get_db_connection() as conn:
+        if seal:
+            _check_bay_seal(payload.category)
+        if dispatch and payload.category not in {"device_fault", "offline", "occupied"}:
+            raise HTTPException(409, "此类反馈仅需人工核实")
+        assignment = {"bay_sealed": True} if seal else {}
+        if dispatch:
+            assignment = {"assignee_staff_id": payload.assignee_staff_id, "dispatch_stage": "DISPATCHED", "status": "processing"}
+            _assign_ops(conn, assignment)
         created = create_error_report(
             conn,
+            **assignment,
+            reporter_role="pc" if dispatch or seal else "owner",
             station_id=payload.station_id,
             station_name=payload.station_name,
             category=payload.category,
@@ -304,7 +539,7 @@ def submit_mobile_error_report(payload: MobileErrorReportCreateRequest):
             description=payload.description,
             reporter_name=payload.reporter_name,
             reporter_phone=payload.reporter_phone,
-            source=payload.source,
+            source="pc_dispatch" if dispatch else source,
             lng=payload.lng,
             lat=payload.lat,
             bay_id=payload.bay_id,
@@ -389,7 +624,13 @@ async def stream_desktop_error_report_events(
     _user: dict = Depends(require_auth),
 ):
     """桌面端报错单 SSE 实时推送流（支撑头像红点与报错单面板毫秒级同步）。"""
-    return await _build_sse_response(request, lastEventId)
+    return await _build_sse_response(request, lastEventId, desktop=True)
+
+
+@router.get("/api/error-reports/reliability-history")
+def get_reliability_history(_user: dict = Depends(require_auth)):
+    with get_db_connection() as conn:
+        return list_reliability_history(conn)
 
 
 @router.get("/api/error-reports", response_model=ErrorReportListResponse)
@@ -440,20 +681,11 @@ def patch_error_report(
     if updates.get("status") in {"processing", "resolved"} or updates.get("dispatch_stage") in {"ACKED", "DISPATCHED", "RESOLVED"}:
         if "is_read" not in updates:
             updates["is_read"] = True
-    siblings: list[dict[str, Any]] = []
-    auto_cancelled_dispatches: list[dict[str, Any]] = []
     with get_db_connection() as conn:
+        _assign_ops(conn, updates, report_id)
+        _check_bay_release(conn, report_id, updates)
         updated = update_error_report(conn, report_id, updates)
-        if updated and (updated.get("status") == "resolved" or updated.get("dispatch_stage") == "RESOLVED"):
-            siblings = resolve_sibling_bay_reports(conn, updated)
-            try:
-                auto_cancelled_dispatches = cancel_dispatches_for_station(
-                    conn,
-                    updated.get("station_name", ""),
-                    updated.get("ticket_code", ""),
-                )
-            except Exception:
-                auto_cancelled_dispatches = []
+        siblings, auto_cancelled_dispatches = _finish_reports(conn, updated)
         unread_count = _safe_unread_count(conn) if updated else 0
     if not updated:
         return JSONResponse(status_code=404, content={"error": f"报错单 #{report_id} 不存在"})
@@ -472,10 +704,16 @@ def remove_error_report(
 ):
     """删除单条报错单。"""
     with get_db_connection() as conn:
+        current = get_error_report_by_ref(conn, report_id, for_update=True)
+        if current and current.get("bay_sealed"):
+            raise HTTPException(409, "封枪工单不可删除")
+        cancelled = cancel_dispatches_for_station(conn, "", current["ticket_code"]) if current and current.get("device_id") else []
         deleted = delete_error_report(conn, report_id)
         unread_count = _safe_unread_count(conn)
     if not deleted:
         return JSONResponse(status_code=404, content={"error": f"报错单 #{report_id} 不存在"})
+    for disp in cancelled:
+        publish_sse_event("dispatch.updated", {"dispatch": disp})
     publish_sse_event("fault.deleted", {"id": report_id, "unread_count": unread_count})
     return {"deleted": True, "id": report_id}
 
@@ -582,7 +820,12 @@ def cl_proto_create_fault_report(request: Request, envelope: dict[str, Any]):
             "model": str(device.get("model") or "Mobile"),
             "app_version": str(device.get("app_version") or "1.0.0"),
         }
+        if device_info["client"].strip().lower() in {"pc_dispatch", "pc_seal"}:
+            raise HTTPException(422, "移动上报不可冒用桌面派单来源")
         final_msg_id = client_msg_id or f"srv_{secrets.token_hex(4)}"
+
+        raw_reporter_name = str(payload.get("reporter_name") or payload.get("reporterName") or "").strip()[:60]
+        reporter_name = raw_reporter_name or device_info["model"] or "移动端用户"
 
         created = create_error_report(
             conn,
@@ -591,7 +834,7 @@ def cl_proto_create_fault_report(request: Request, envelope: dict[str, Any]):
             category=derive_category_from_faults(fault_codes, fault_labels),
             severity=severity,
             description=desc,
-            reporter_name=device_info["model"] or "移动端用户",
+            reporter_name=reporter_name,
             source=device_info["client"] or "mobile",
             lng=lng,
             lat=lat,
@@ -601,6 +844,7 @@ def cl_proto_create_fault_report(request: Request, envelope: dict[str, Any]):
             fault_codes=fault_codes,
             fault_labels=fault_labels,
             device_id=device_info["device_id"],
+            reporter_role="ops" if _mobile_actor(conn, request, "ops") else "owner",
             device_info=device_info,
             scenario=str(payload.get("scenario") or "weekday_afternoon"),
             reward_kwh=10,
@@ -642,6 +886,8 @@ def cl_proto_create_fault_report(request: Request, envelope: dict[str, Any]):
 
 @router.get("/api/v1/fault-reports")
 def cl_proto_list_fault_reports(
+    request: Request,
+    mine: bool = False,
     device_id: str = Query(default="", description="手机端设备 ID，用于拉取个人近期进度"),
     status: str = Query(default="", description="按状态筛选：OPEN/ACKED/DISPATCHED/RESOLVED"),
     limit: int = Query(default=80, ge=1, le=200),
@@ -657,8 +903,10 @@ def cl_proto_list_fault_reports(
         desktop_status = "resolved"
 
     with get_db_connection() as conn:
+        actor = _mobile_actor(conn, request, "ops", required=True) if mine else None
         result = list_error_reports(
             conn,
+            assignee_staff_id=actor["staff_id"] if actor else None,
             status=desktop_status,
             device_id=device_id.strip() or None,
             limit=limit,
@@ -679,8 +927,8 @@ def cl_proto_patch_fault_report(
     """CL-PROTO/1.0 按工单编号或 ID 推进处置状态（需桌面登录或有效配对码）。"""
     if not _authorize_pair_token_or_session(request):
         return JSONResponse(status_code=401, content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "UNAUTHORIZED"})
-    desktop = read_session_from_request(request) is not None
-    if payload.status == "RESOLVED" and not desktop:
+    desktop = "X-Staff-Token" not in request.headers and read_session_from_request(request) is not None
+    if payload.status in {"RESOLVED", "DISPATCHED"} and not desktop:
         return JSONResponse(
             status_code=403,
             content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "PC_CONFIRMATION_REQUIRED"},
@@ -691,23 +939,50 @@ def cl_proto_patch_fault_report(
     if desktop:
         updates["is_read"] = payload.status != "OPEN"
         updates["dispatch_stage"] = payload.status
-    if payload.pc_remark.strip():
+    if desktop and payload.pc_remark.strip():
         updates["handle_note"] = payload.pc_remark.strip()
-    if payload.repair_actions:
-        updates["repair_actions_json"] = json.dumps(
-            [str(x)[:40] for x in payload.repair_actions[:8]], ensure_ascii=False
-        )
-    if payload.operator_id.strip():
-        updates["operator_id"] = payload.operator_id.strip()[:60]
-    siblings: list[dict[str, Any]] = []
+    if desktop and (payload.after_photos or payload.repair_actions or payload.repair_note):
+        raise HTTPException(403, "修复报告单须由受派运维提交")
+    if "assignee_staff_id" in payload.model_fields_set:
+        if not desktop:
+            raise HTTPException(403, "只有管理员可以委派人员")
+        updates["assignee_staff_id"] = payload.assignee_staff_id
     with get_db_connection() as conn:
-        if payload.after_photos:
-            after_urls = save_fault_photos(ticket_ref, payload.after_photos, prefix="after")
-            if after_urls:
-                updates["after_photo_urls_json"] = json.dumps(after_urls, ensure_ascii=False)
+        if desktop:
+            _assign_ops(conn, updates, ticket_ref)
+            _check_bay_release(conn, ticket_ref, updates)
+        else:
+            actor = _mobile_actor(conn, request, "ops")
+            task = get_error_report_by_ref(conn, ticket_ref, for_update=True)
+            if not task:
+                return JSONResponse(status_code=404, content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "TICKET_NOT_FOUND"})
+            _check_task_owner(task, actor)
+            if actor:
+                if not task.get("assignee_staff_id"):
+                    raise HTTPException(403, "请等待管理员委派工单")
+                updates["operator_id"] = actor["display_name"]
+            if task.get("dispatch_stage") == "RESOLVED":
+                raise HTTPException(409, "已结单不可重新提交")
+            if payload.after_photos or payload.repair_actions or payload.repair_note:
+                if not actor:
+                    raise HTTPException(403, "修复报告单须由受派运维提交")
+                actions = [act.strip()[:40] for act in payload.repair_actions if act.strip()][:8]
+                note = payload.repair_note.strip() or payload.pc_remark.strip()
+                if not payload.after_photos or not (actions or note):
+                    raise HTTPException(422, "请上传修后实拍，并填写维修动作或说明")
+                # 每次提交使用独立照片路径，旧缩略图或缓存不能替代重拍证据。
+                proof_ref = f"{task['ticket_code']}-{secrets.token_hex(6)}"
+                urls = save_fault_photos(proof_ref, payload.after_photos, prefix="after")
+                if not urls:
+                    raise HTTPException(422, "未收到有效的修后实拍")
+                updates.update(
+                    after_photo_urls_json=json.dumps(urls, ensure_ascii=False),
+                    repair_actions_json=json.dumps(actions, ensure_ascii=False),
+                    repair_note=note, repair_submitted_by=actor["display_name"],
+                    repair_submitted_at=datetime.now(timezone.utc), repair_reject_reason="",
+                )
         updated = update_error_report(conn, ticket_ref, updates)
-        if updated and (updated.get("status") == "resolved" or updated.get("dispatch_stage") == "RESOLVED"):
-            siblings = resolve_sibling_bay_reports(conn, updated)
+        siblings, cancelled = _finish_reports(conn, updated)
         unread_count = _safe_unread_count(conn) if updated else 0
     if not updated:
         return JSONResponse(status_code=404, content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "TICKET_NOT_FOUND"})
@@ -715,6 +990,8 @@ def cl_proto_patch_fault_report(
     publish_sse_event("fault.updated", {"report": updated, "ticket": ticket, "unread_count": unread_count})
     for sib in siblings:
         publish_sse_event("fault.updated", {"report": sib, "ticket": to_cl_proto_ticket(sib), "unread_count": unread_count})
+    for disp in cancelled:
+        publish_sse_event("dispatch.updated", {"dispatch": disp})
     # ok 只表示“请求已受理”；状态是否真的推进由 stage_applied 明示，
     # 避免调用方把“材料入库”误读成“工单已流转”。
     return {
@@ -748,21 +1025,23 @@ def cl_proto_get_fault_photo(ticket_ref: str, idx: int):
 
 
 # =====================================================================
-# 3. 双端动态改道调度（PC / 运维 -> 车主）& 外业实景勘察（勘察 -> PC 审核）
+# 3. 双端到站决策（PC / 运维 -> 车主）& 外业实景勘察（勘察 -> PC 审核）
 # =====================================================================
 
 
 @router.get("/api/v1/dispatch/active")
-def cl_proto_get_active_dispatch():
-    """手机车主端与运维端查询当前生效的动态改道调度。"""
+def cl_proto_get_active_dispatch(request: Request, device_id: str = Query(default="", max_length=80)):
+    """手机车主端与运维端查询当前生效的到站决策。"""
     with get_db_connection() as conn:
-        dispatch = get_latest_dispatch(conn)
+        if device_id and not _authorize_pair_token_or_session(request):
+            raise HTTPException(401, "请先配对")
+        dispatch = get_latest_dispatch(conn, device_id.strip())
     return {"protocol": PROTOCOL_VERSION, "ok": True, "dispatch": dispatch}
 
 
 @router.post("/api/v1/dispatch/push", status_code=201)
 def cl_proto_push_dispatch(request: Request, payload: DispatchPushRequest):
-    """PC 端或运维端向车主下发动态改道/智能推荐/错峰引导，可选联动预锁保障枪位。"""
+    """桌面发送到站决策，保留提醒和错峰引导。"""
     if not _authorize_pair_token_or_session(request):
         return JSONResponse(status_code=401, content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "UNAUTHORIZED"})
     if payload.auto_lock_bay_id.strip() and read_session_from_request(request) is None:
@@ -772,8 +1051,31 @@ def cl_proto_push_dispatch(request: Request, payload: DispatchPushRequest):
         )
     auto_lock: dict[str, Any] | None = None
     with get_db_connection() as conn:
+        target = payload.target_device_id.strip()
+        if payload.dispatch_kind == "ARRIVAL_DECISION":
+            if not read_session_from_request(request):
+                raise HTTPException(403, "到站决策仅可由桌面端推送")
+            report = get_error_report_by_ref(conn, payload.linked_task_id, for_update=True)
+            if (not target or not report or payload.bay_id in ("", "全站") or report.get("device_id") != target
+                    or report["reporter_role"] != "owner" or report["dispatch_stage"] == "RESOLVED"
+                    or report["station_name"] != payload.from_station or report["bay_id"] != payload.bay_id
+                    or report["category"] not in {"device_fault", "offline", "occupied"}):
+                raise HTTPException(409, "报错单已失效或与目标车主不匹配")
+            decision = payload.decision_payload
+            transfer = decision.get("transfer")
+            if (not isinstance(decision.get("stay"), dict) or decision.get("recommended") not in {"stay", "transfer"}
+                    or (transfer is not None and (not isinstance(transfer, dict) or transfer.get("name") != payload.to_station))
+                    or (not transfer and decision["recommended"] == "transfer") or payload.auto_lock_bay_id):
+                raise HTTPException(422, "到站方案不完整")
+            if not transfer and decision["stay"].get("wait") is None:
+                raise HTTPException(422, "暂无可推送的可行方案")
+            payload.linked_task_id = report["ticket_code"]
+        elif target or payload.decision_payload:
+            raise HTTPException(422, "仅到站决策支持方案快照")
         created = create_dispatch_task(
             conn,
+            target_device_id=target,
+            decision_payload=payload.decision_payload,
             from_station=payload.from_station,
             to_station=payload.to_station,
             bay_id=payload.bay_id,
@@ -809,20 +1111,35 @@ def cl_proto_push_dispatch(request: Request, payload: DispatchPushRequest):
 
 
 @router.post("/api/v1/dispatch/ack")
-def cl_proto_ack_dispatch(payload: DispatchAckRequest):
+def cl_proto_ack_dispatch(request: Request, payload: DispatchAckRequest):
     """手机车主端滑动领券接单或忽略改道调度。"""
     with get_db_connection() as conn:
-        updated = ack_active_dispatch(conn, action=payload.action, driver_id=payload.driver_id)
+        choice = payload.chosen_option or ""
+        device = payload.device_id.strip()
+        if choice or device:
+            if not _authorize_pair_token_or_session(request):
+                raise HTTPException(401, "请先配对")
+            if not choice or not device or not payload.task_id:
+                raise HTTPException(422, "请提供设备、任务和选择")
+        action = payload.action
+        if choice:
+            action = "dismissed" if choice == "dismissed" else "accepted"
+        updated = ack_active_dispatch(conn, action=action, driver_id=payload.driver_id,
+                                      device_id=device, task_id=payload.task_id, chosen_option=choice)
+        if choice and not updated.get("id"):
+            raise HTTPException(409, "决策已撤销或已回应，请刷新")
     publish_sse_event("dispatch.acked", {"dispatch": updated})
     return {"protocol": PROTOCOL_VERSION, "ok": True, "dispatch": updated}
 
 
 @router.post("/api/v1/dispatch/cancel")
 def cl_proto_cancel_dispatch(request: Request, task_id: int | None = Query(default=None)):
-    """PC 端撤销当前生效中的改道调度。"""
+    """桌面按任务编号撤销调度。"""
     if not _authorize_pair_token_or_session(request):
         return JSONResponse(status_code=401, content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "UNAUTHORIZED"})
     with get_db_connection() as conn:
+        if not read_session_from_request(request):
+            raise HTTPException(403, "只有桌面端可撤销调度")
         updated = cancel_dispatch_task(conn, task_id=task_id)
     publish_sse_event("dispatch.updated", {"dispatch": updated})
     return {"protocol": PROTOCOL_VERSION, "ok": True, "dispatch": updated}
@@ -841,10 +1158,11 @@ def desktop_get_collab_dispatch(
 
 
 @router.get("/api/v1/surveys")
-def cl_proto_list_surveys(limit: int = Query(default=60, ge=1, le=200)):
+def cl_proto_list_surveys(request: Request, mine: bool = False, limit: int = Query(default=60, ge=1, le=200)):
     """勘察端图库与 PC 端拉取外业勘察采点列表。"""
     with get_db_connection() as conn:
-        result = list_field_surveys(conn, limit=limit, offset=0)
+        actor = _mobile_actor(conn, request, "survey", required=True) if mine else None
+        result = list_field_surveys(conn, limit=limit, offset=0, assignee_staff_id=actor["staff_id"] if actor else None)
     return {"protocol": PROTOCOL_VERSION, "ok": True, "items": result["items"]}
 
 
@@ -867,6 +1185,7 @@ def cl_proto_create_survey(request: Request, body: dict[str, Any]):
     lng = float(raw_lng) if raw_lng is not None else None
     lat = float(raw_lat) if raw_lat is not None else None
     with get_db_connection() as conn:
+        actor = _mobile_actor(conn, request, "survey")
         created = create_field_survey(
             conn,
             station_id=str(body.get("station_id") or ""),
@@ -879,7 +1198,8 @@ def cl_proto_create_survey(request: Request, body: dict[str, Any]):
             s08_ac=int(body.get("s08_ac") or 0),
             tags=[str(t) for t in list(body.get("tags") or [])],
             note=str(body.get("note") or ""),
-            surveyor_id=str(body.get("surveyor_id") or "survey_weidu_03"),
+            surveyor_id=actor["display_name"] if actor else str(body.get("surveyor_id") or ""),
+            assignee_staff_id=actor["staff_id"] if actor else "",
         )
         photos_in = list(body.get("photos") or [])
         if photos_in:
@@ -975,8 +1295,12 @@ def desktop_dispatch_prospect_survey(
 ):
     """PC 在 3D 选址勘探视图一键保存当前机位快照并外派勘察员实地核验。"""
     with get_db_connection() as conn:
+        if payload.linked_task_id.strip() and get_error_report_by_ref(conn, payload.linked_task_id):
+            raise HTTPException(422, "勘探任务仅限新增选址发起，不可由报错单直接派发")
+        staff_id, name = staff.require_assignee(conn, payload.assignee_staff_id, "survey")
         created = create_field_survey(
             conn,
+            assignee_staff_id=staff_id,
             station_id=payload.station_id,
             station_name=payload.station_name,
             lng=payload.lng,
@@ -985,7 +1309,7 @@ def desktop_dispatch_prospect_survey(
             s08_ac=payload.planned_ac,
             tags=["3D选址核验", *payload.checklist[:3]],
             note="",
-            surveyor_id=payload.surveyor_id,
+            surveyor_id=name,
             status="DISPATCHED",
             task_type="PROSPECT_VERIFY",
             checklist=payload.checklist,
@@ -1007,8 +1331,13 @@ def cl_proto_reply_prospect_survey(
     """勘察员实地核验回传结论、实测枪数与现场照，保留 PC 原 3D spatial_snapshot 以便一键回原位。"""
     if not _authorize_pair_token_or_session(request):
         return JSONResponse(status_code=401, content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "UNAUTHORIZED"})
-    photo_urls = save_survey_photos(survey_ref, payload.photos) if payload.photos else []
     with get_db_connection() as conn:
+        actor = _mobile_actor(conn, request, "survey")
+        task = get_field_survey_by_ref(conn, survey_ref, for_update=True)
+        if not task:
+            return JSONResponse(status_code=404, content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "SURVEY_NOT_FOUND"})
+        _check_task_owner(task, actor)
+        photo_urls = save_survey_photos(task["survey_id"], payload.photos) if payload.photos else []
         updated = submit_field_survey_reply(
             conn,
             survey_ref,
@@ -1016,7 +1345,8 @@ def cl_proto_reply_prospect_survey(
             ac_count=payload.ac_count,
             tags=payload.tags,
             note=payload.note,
-            surveyor_id=payload.surveyor_id,
+            surveyor_id=actor["display_name"] if actor else payload.surveyor_id,
+            assignee_staff_id=actor["staff_id"] if actor else "",
             photo_urls=photo_urls,
         )
         pending_count = count_pending_field_surveys(conn) if updated else 0
@@ -1135,18 +1465,36 @@ def download_mobile_apk():
     )
 
 
-async def _build_sse_response(request: Request, last_event_id_param: str) -> StreamingResponse:
+async def _build_sse_response(request: Request, last_event_id_param: str, *, desktop: bool = False) -> StreamingResponse:
     raw_last = (request.headers.get("Last-Event-ID") or last_event_id_param or "").strip()
     last_id = int(raw_last) if raw_last.isdigit() else None
     loop = asyncio.get_running_loop()
     sub_q, missed = subscribe_sse(loop, last_id)
 
+    def event_frame(ev):
+        # 配对端的共享事件流不广播管理员花名册，移动端通过 /staff/me 查本人。
+        if not desktop and ev["event"].startswith("staff."):
+            return None
+        if not desktop:
+            data = ev.get("data") or {}
+            target = (data.get("dispatch") or {}).get("target_device_id")
+            if target and target != request.query_params.get("device_id"):
+                return None
+            if data.get("report"):
+                report = dict(data["report"])
+                report.pop("device_id", None)
+                report.pop("device_info", None)
+                ev = {**ev, "data": {**data, "report": report}}
+        payload = json.dumps(ev, ensure_ascii=False)
+        return f"id: {ev['event_id']}\nevent: {ev['event']}\ndata: {payload}\n\n"
+
     async def event_generator():
         try:
             yield f": connected {PROTOCOL_VERSION}\n\n"
             for ev in missed:
-                payload = json.dumps(ev, ensure_ascii=False)
-                yield f"id: {ev['event_id']}\nevent: {ev['event']}\ndata: {payload}\n\n"
+                frame = event_frame(ev)
+                if frame:
+                    yield frame
             while not is_sse_shutting_down():
                 if await request.is_disconnected():
                     break
@@ -1154,8 +1502,9 @@ async def _build_sse_response(request: Request, last_event_id_param: str) -> Str
                     ev = await asyncio.wait_for(sub_q.get(), timeout=25.0)
                     if ev is None:
                         break
-                    payload = json.dumps(ev, ensure_ascii=False)
-                    yield f"id: {ev['event_id']}\nevent: {ev['event']}\ndata: {payload}\n\n"
+                    frame = event_frame(ev)
+                    if frame:
+                        yield frame
                 except asyncio.TimeoutError:
                     yield f": heartbeat {now_iso()}\n\n"
         except asyncio.CancelledError:

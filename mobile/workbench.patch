@@ -1,0 +1,2257 @@
+diff --git a/src/App.tsx b/src/App.tsx
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -1,6 +1,9 @@
+ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+ import { LayoutGrid, Moon, Rows3, Sun, Wifi, WifiOff, Zap } from 'lucide-react'
+ 
++import { DispatchDialog } from '@/components/DispatchCard'
++import { StaffStatusBanner } from '@/components/StaffStatusBanner'
++import { readDispatch } from '@/lib/dispatch'
+ import { GlassButtonGroup, GlassButtonGroupItem } from '@/components/liquid-glass/glass-button-group'
+ import { GlassTabs } from '@/components/liquid-glass/glass-tabs'
+ import { GlassToaster, toast } from '@/components/liquid-glass/glass-toast'
+@@ -25,7 +28,7 @@
+   apiFetchBayLocks,
+   apiFetchSurveys,
+   apiPatchFaultReport,
+-  apiPushDispatch,
++  getOrCreateDeviceId,
+   checkBridgeHealth,
+   loadSavedBridgeConfig,
+   probeBridgeHealth,
+@@ -36,6 +39,7 @@
+   type ClProtoTicket,
+   type FaultReportPayload,
+ } from '@/lib/clProto'
++import { fetchStaffMe, loadStaffSession, logoutStaff, saveStaffSession, StaffRequestError, type StaffSession } from '@/lib/staffAuth'
+ import { cloudLogout } from '@/lib/cloudAuth'
+ import { authRequest, cleanBridgeAddress, loadMemberSession, MemberRequestError, requestGeneration, resetBridgeRequests, saveMemberSession, type MemberSession, type MobileMember } from '@/lib/memberAuth'
+ import { readFaultDrafts, removeFaultDraft, writeFaultDraft, type FaultDraft } from '@/lib/faultDrafts'
+@@ -100,23 +104,6 @@
+   survey: 'survey_tasks',
+ }
+ 
+-function mapDispatchFromServer(d: ClProtoDispatch): PcDispatchPush {
+-  return {
+-    active: Boolean(d.active),
+-    ticketRef: d.ticket_ref || 'SSE-LIVE',
+-    fromStation: d.from_station || '何能超充',
+-    toStation: d.to_station || '亨源通小鹏超充',
+-    bayId: d.bay_id || 'D09',
+-    loadPct: Number(d.load_pct ?? 96),
+-    waitMin: Number(d.wait_min ?? 24),
+-    saveMin: Number(d.save_min ?? 19),
+-    voucherYuan: Number(d.voucher_yuan ?? 8),
+-    reason: d.reason || '原站枪口故障封锁 · 建议分流免排队',
+-    operator: d.operator || 'PC 监控台',
+-    driverAck: d.driver_ack ? { action: d.driver_ack.action, ackedAt: d.driver_ack.acked_at } : null,
+-  }
+-}
+-
+ function detectMobileAppMode(): boolean {
+   if (typeof window === 'undefined') return false
+   const params = new URLSearchParams(window.location.search)
+@@ -156,13 +143,29 @@
+ 
+   const savedCfg = useMemo(() => loadSavedBridgeConfig(), [])
+   const initialSession = useMemo(() => loadMemberSession(savedCfg.baseUrl), [savedCfg.baseUrl])
++  const initialStaff = useMemo(() => loadStaffSession(savedCfg.baseUrl), [savedCfg.baseUrl])
++  const [localAccount, setLocalAccount] = useState('')
++  const [seenKey, setSeenKey] = useState(() => {
++    try { return localStorage.getItem('chargelink.dispatch.seen') || '' } catch { return '' }
++  })
+   const [memberSession, setMemberSession] = useState<MemberSession | null>(initialSession)
+   const [memberSync, setMemberSync] = useState<'online' | 'offline' | 'checking' | 'demo'>(initialSession ? 'offline' : 'demo')
+-  const [currentRole, setCurrentRole] = useState<UserRole | null>(initialSession?.member.status === 'ACTIVE' ? initialSession.member.role : null)
+-  const [navStack, setNavStack] = useState<string[]>([initialSession?.member.status === 'ACTIVE' ? ROLE_ROOT_SCREEN[initialSession.member.role] : 's_login'])
++  const [staffSession, setStaffSession] = useState<StaffSession | null>(initialStaff)
++  const [staffSync, setStaffSync] = useState<'online' | 'offline' | 'checking' | 'demo'>(initialStaff ? 'offline' : 'demo')
++  const [mineOnly, setMineOnly] = useState(false)
++  const initialRole: UserRole | null = initialStaff?.staff.status === 'active'
++    ? initialStaff.staff.role
++    : initialSession?.member.status === 'ACTIVE'
++      ? initialSession.member.role
++      : null
++  const [currentRole, setCurrentRole] = useState<UserRole | null>(initialRole)
++  const [navStack, setNavStack] = useState<string[]>([initialRole ? ROLE_ROOT_SCREEN[initialRole] : 's_login'])
+   const lastBackTapRef = useRef<number>(0)
+   const accountRef = useRef(memberSession)
+   accountRef.current = memberSession
++  const staffRef = useRef(staffSession)
++  staffRef.current = staffSession
++  const account = staffSession?.staff.username || memberSession?.member.email || localAccount
+ 
+   // PC CL-PROTO/1.0 实时桥接状态
+   const [bridgeRevision, setBridgeRevision] = useState(0)
+@@ -175,10 +178,26 @@
+   })
+ 
+   // 上报工单与 PC 确认的枪位状态分别同步。
+-  const [tickets, setTickets] = useState<ClProtoTicket[]>(initialSession || isMobileApp ? [] : INITIAL_TICKETS)
++  const hasInitialAuth = Boolean(initialSession || initialStaff)
++  const [tickets, setTickets] = useState<ClProtoTicket[]>(hasInitialAuth || isMobileApp ? [] : INITIAL_TICKETS)
+   const [activeTicketId, setActiveTicketId] = useState<string | null>(null)
+-  const [pcDispatch, setPcDispatch] = useState<PcDispatchPush>({ ...INITIAL_PC_DISPATCH, active: !initialSession && !isMobileApp })
+-  const [surveys, setSurveys] = useState<MobileSurveyRecord[]>(initialSession || isMobileApp ? [] : INITIAL_SURVEYS)
++  const [pcDispatch, setPcDispatch] = useState<PcDispatchPush>({ ...INITIAL_PC_DISPATCH, active: !hasInitialAuth && !isMobileApp })
++  // 同步期间若已收到推送，丢弃请求发出前的旧快照。
++  const dispatchRevision = useRef(0)
++  const receiveDispatch = useCallback((raw: ClProtoDispatch) => {
++    if (raw?.dispatch_kind === 'ARRIVAL_DECISION' && staffRef.current) return
++    const item = readDispatch(raw, getOrCreateDeviceId())
++    if (!item) return
++    dispatchRevision.current++
++    setPcDispatch((prev) => {
++      if (!item.active && !item.taskId && prev.decision) return INITIAL_PC_DISPATCH
++      if (prev.active && prev.decision && !prev.driverAck && item.active && !item.decision) return prev
++      if (!item.active && item.taskId && item.key !== prev.key) return prev
++      if (prev.key === item.key && (!prev.active || prev.driverAck) && item.active && !item.driverAck) return prev
++      return item
++    })
++  }, [])
++  const [surveys, setSurveys] = useState<MobileSurveyRecord[]>(hasInitialAuth || isMobileApp ? [] : INITIAL_SURVEYS)
+   const [activeSurveyStationId, setActiveSurveyStationId] = useState<string>('xpeng')
+ 
+   const [bayLocks, setBayLocks] = useState<ClProtoBayLock[]>([])
+@@ -201,9 +220,15 @@
+   const clearAccount = useCallback(() => {
+     resetBridgeRequests()
+     saveMemberSession(bridge.baseUrl, null)
++    saveStaffSession(bridge.baseUrl, null)
+     accountRef.current = null
++    staffRef.current = null
++    setLocalAccount('')
+     setMemberSession(null)
+     setMemberSync('demo')
++    setStaffSession(null)
++    setStaffSync('demo')
++    setMineOnly(false)
+     setCurrentRole(null)
+     setNavStack(['s_login'])
+     setActiveId('s_login')
+@@ -215,18 +240,101 @@
+   }, [bridge.baseUrl])
+ 
+   const logout = useCallback(() => {
+-    const previous = accountRef.current
++    const previousMember = accountRef.current
++    const previousStaff = staffRef.current
++    const baseUrl = bridge.baseUrl
++    const pairToken = bridge.pairToken
+     clearAccount()
+-    if (previous) {
+-      void cloudLogout(previous.member_token)
+-      if (bridge.baseUrl) {
+-        void authRequest(bridge.baseUrl, 'logout', { token: previous.member_token }).catch(() => {})
+-      }
+-    }
+-  }, [bridge.baseUrl, clearAccount])
++    if (previousMember) void cloudLogout(previousMember.member_token)
++    if (previousMember && baseUrl) {
++      void authRequest(baseUrl, 'logout', { token: previousMember.member_token }).catch(() => {})
++    }
++    if (previousStaff && baseUrl && pairToken) {
++      void logoutStaff(baseUrl, pairToken, previousStaff.token).catch(() => {})
++    }
++  }, [bridge.baseUrl, bridge.pairToken, clearAccount])
++
++  const completeStaffLogin = useCallback((session: StaffSession) => {
++    resetBridgeRequests()
++    saveMemberSession(bridge.baseUrl, null)
++    accountRef.current = null
++    setMemberSession(null)
++    setMemberSync('demo')
++    saveStaffSession(bridge.baseUrl, session)
++    staffRef.current = session
++    setStaffSession(session)
++    setStaffSync('online')
++    setBridge((previous) => ({ ...previous, connected: true }))
++    setCurrentRole(session.staff.role)
++    const root = session.staff.status === 'active' ? ROLE_ROOT_SCREEN[session.staff.role] : 's_login'
++    setNavStack([root])
++    setActiveId(root)
++    setTickets([])
++    setSurveys([])
++    setBayLocks([])
++    setPcDispatch({ ...INITIAL_PC_DISPATCH, active: false })
++  }, [bridge.baseUrl])
++
++  const refreshStaff = useCallback(async () => {
++    const previous = staffRef.current
++    if (!previous || !bridge.baseUrl || !bridge.pairToken) return
++    const epoch = requestGeneration()
++    if (!navigator.onLine) { setStaffSync('offline'); return }
++    setStaffSync('checking')
++    try {
++      const result = await fetchStaffMe(bridge.baseUrl, bridge.pairToken, previous.token)
++      if (epoch !== requestGeneration() || staffRef.current?.token !== previous.token) return
++      const nextStaff = result.staff
++      if (nextStaff.status === 'disabled' || nextStaff.status === 'rejected') {
++        const reason = nextStaff.status === 'disabled' ? '账号已停用' : '注册申请已驳回'
++        clearAccount()
++        toast.error(nextStaff.review_note ? `${reason}：${nextStaff.review_note}` : reason)
++        return
++      }
++      const next: StaffSession = { ...previous, staff: nextStaff }
++      staffRef.current = next
++      saveStaffSession(bridge.baseUrl, next)
++      setStaffSession(next)
++      setStaffSync('online')
++      setCurrentRole(nextStaff.role)
++      if (previous.staff.status === 'pending' && nextStaff.status === 'active') {
++        toast.success('PC 端已确认接纳，可开始接收委派任务')
++        setNavStack((stack) => (stack[stack.length - 1] === 's_login' ? [ROLE_ROOT_SCREEN[nextStaff.role]] : stack))
++        setActiveId((prevId) => (prevId === 's_login' ? ROLE_ROOT_SCREEN[nextStaff.role] : prevId))
++      }
++    } catch (error) {
++      if (epoch !== requestGeneration()) return
++      if (error instanceof StaffRequestError && (error.status === 401 || error.status === 403)) {
++        clearAccount()
++        toast.error(error.message || '外业会话已失效，请重新登录')
++      } else {
++        setStaffSync('offline')
++      }
++    }
++  }, [bridge.baseUrl, bridge.pairToken, clearAccount])
++
++  // 外业账号状态通过 GET /api/v1/staff/me 轮询与切前台刷新解锁（非桌面 SSE 已过滤 staff.*）。
++  useEffect(() => {
++    if (!staffSession) return
++    void refreshStaff()
++    const intervalMs = staffSession.staff.status === 'pending' ? 10000 : 30000
++    const refresh = () => { if (!document.hidden) void refreshStaff() }
++    const timer = window.setInterval(refresh, intervalMs)
++    window.addEventListener('online', refresh)
++    document.addEventListener('visibilitychange', refresh)
++    return () => {
++      window.clearInterval(timer)
++      window.removeEventListener('online', refresh)
++      document.removeEventListener('visibilitychange', refresh)
++    }
++  }, [staffSession?.token, staffSession?.staff.status, refreshStaff])
+ 
+   const completeMemberLogin = useCallback((session: MemberSession) => {
+     resetBridgeRequests()
++    saveStaffSession(bridge.baseUrl, null)
++    staffRef.current = null
++    setStaffSession(null)
++    setStaffSync('demo')
+     saveMemberSession(bridge.baseUrl, session)
+     accountRef.current = session
+     setMemberSession(session)
+@@ -289,8 +397,9 @@
+     }
+   }, [memberSession?.member_token, refreshMember])
+ 
+-  const loginAs = useCallback((role: UserRole) => {
++  const loginAs = useCallback((role: UserRole, name = '') => {
+     logout()
++    setLocalAccount(name)
+     setCurrentRole(role)
+     setTickets(INITIAL_TICKETS)
+     setSurveys(INITIAL_SURVEYS)
+@@ -312,27 +421,35 @@
+     })
+   }, [])
+ 
+-  const syncAllFromBridge = useCallback(async (baseUrl: string) => {
++  const syncAllFromBridge = useCallback(async (baseUrl: string, pairTokenOverride?: string) => {
+     const epoch = requestGeneration()
++    const revision = dispatchRevision.current
++    const activeStaff = staffRef.current?.staff.status === 'active' ? staffRef.current.staff : null
++    const token = pairTokenOverride ?? bridge.pairToken
++    const useMineFaults = activeStaff?.role === 'ops'
++    const useMineSurveys = activeStaff?.role === 'survey'
+     const [tRes, dRes, sRes, lockRes] = await Promise.allSettled([
+-      apiFetchFaultReports(baseUrl),
+-      apiFetchActiveDispatch(baseUrl),
+-      apiFetchSurveys(baseUrl),
++      staffRef.current && !useMineFaults ? Promise.resolve([]) : apiFetchFaultReports(baseUrl, { mine: useMineFaults, pairToken: token }),
++      apiFetchActiveDispatch(baseUrl, token),
++      staffRef.current && !useMineSurveys ? Promise.resolve([]) : apiFetchSurveys(baseUrl, { mine: useMineSurveys, pairToken: token }),
+       apiFetchBayLocks(baseUrl),
+     ])
+     if (epoch !== requestGeneration()) return
+-    if (tRes.status === 'fulfilled') {
++    if (staffRef.current && !useMineFaults) setTickets([])
++    else if (tRes.status === 'fulfilled') {
+       setTickets(tRes.value)
+     }
+     if (lockRes.status === 'fulfilled') setBayLocks(lockRes.value)
+-    if (dRes.status === 'fulfilled' && dRes.value) {
+-      setPcDispatch(mapDispatchFromServer(dRes.value))
+-    }
+-    if (sRes.status === 'fulfilled') {
++    if (dRes.status === 'fulfilled' && revision === dispatchRevision.current) {
++      if (dRes.value) receiveDispatch(dRes.value)
++      else setPcDispatch(INITIAL_PC_DISPATCH)
++    }
++    if (staffRef.current && !useMineSurveys) setSurveys([])
++    else if (sRes.status === 'fulfilled') {
+       setSurveys((prev) => [...prev.filter((survey) => survey.source === 'local'), ...sRes.value])
+     }
+     setBridge((prev) => ({ ...prev, lastSync: new Date().toTimeString().slice(0, 8) }))
+-  }, [])
++  }, [bridge.pairToken, mineOnly, receiveDispatch])
+ 
+   const connectBridge = useCallback(
+     async (preferredUrl?: string, preferredToken?: string): Promise<boolean> => {
+@@ -349,15 +466,25 @@
+         }))
+         return false
+       }
+-      if (!accountRef.current && health.baseUrl !== (preferredUrl ?? bridge.baseUrl)) {
+-        const restored = loadMemberSession(health.baseUrl)
+-        if (restored) {
+-          accountRef.current = restored
+-          setMemberSession(restored)
+-          setMemberSync('offline')
+-          const role = restored.member.status === 'ACTIVE' ? restored.member.role : null
+-          setCurrentRole(role)
+-          setNavStack([role ? ROLE_ROOT_SCREEN[role] : 's_login'])
++      if (!staffRef.current && !accountRef.current && health.baseUrl !== (preferredUrl ?? bridge.baseUrl)) {
++        const restoredStaff = loadStaffSession(health.baseUrl)
++        if (restoredStaff) {
++          staffRef.current = restoredStaff
++          setStaffSession(restoredStaff)
++          setStaffSync('offline')
++          setCurrentRole(restoredStaff.staff.role)
++          const root = restoredStaff.staff.status === 'active' ? ROLE_ROOT_SCREEN[restoredStaff.staff.role] : 's_login'
++          setNavStack([root])
++        } else {
++          const restored = loadMemberSession(health.baseUrl)
++          if (restored) {
++            accountRef.current = restored
++            setMemberSession(restored)
++            setMemberSync('offline')
++            const role = restored.member.status === 'ACTIVE' ? restored.member.role : null
++            setCurrentRole(role)
++            setNavStack([role ? ROLE_ROOT_SCREEN[role] : 's_login'])
++          }
+         }
+       }
+       setBridge({
+@@ -367,7 +494,7 @@
+         upstreamOnline: Boolean(health.upstreamBackend),
+         lastSync: new Date().toTimeString().slice(0, 8),
+       })
+-      await syncAllFromBridge(health.baseUrl)
++      await syncAllFromBridge(health.baseUrl, tokenToUse)
+       return true
+     },
+     [bridge.baseUrl, bridge.pairToken, syncAllFromBridge],
+@@ -409,6 +536,11 @@
+             ? { ...prev, baseUrl: health.baseUrl, connected: true, upstreamOnline: Boolean(health.upstreamBackend) }
+             : prev)
+           await syncAllFromBridge(health.baseUrl)
++        } else if (currentRole === 'owner' && bridge.pairToken && new URL(baseUrl).port === '8090') {
++          // 旧桥接共享一条事件流，无法携带各设备编号，前台探活时补查本机决策。
++          const revision = dispatchRevision.current
++          const item = await apiFetchActiveDispatch(baseUrl, bridge.pairToken).catch(() => null)
++          if (!cancelled && item && revision === dispatchRevision.current) receiveDispatch(item)
+         }
+       } finally {
+         checking = false
+@@ -426,60 +558,53 @@
+       window.removeEventListener('online', retry)
+       document.removeEventListener('visibilitychange', retry)
+     }
+-  }, [bridge.baseUrl, bridge.connected, isMobileApp, syncAllFromBridge])
+-
+-  // 订阅 PC 桥接 SSE 实时流（PC <-> 车主 <-> 运维 <-> 勘察 毫秒双向同步）
++  }, [bridge.baseUrl, bridge.connected, bridge.pairToken, currentRole, isMobileApp, receiveDispatch, syncAllFromBridge])
++
++  // 订阅 PC 桥接 SSE 实时流（PC <-> 车主 <-> 运维 <-> 勘察 毫秒双向同步；不监听 staff.*，外业状态走 /api/v1/staff/me）
+   useEffect(() => {
+-    if ((!memberSession && !currentRole) || !bridge.connected || !bridge.baseUrl || typeof EventSource === 'undefined') return
++    if ((!memberSession && !staffSession && !currentRole) || !bridge.connected || !bridge.baseUrl || typeof EventSource === 'undefined') return
+     const epoch = requestGeneration()
+-    const es = new EventSource(`${bridge.baseUrl}/api/v1/events/stream`)
+-    const onFaultCreated = (ev: MessageEvent) => {
++    const streamUrl = `${bridge.baseUrl}/api/v1/events/stream${bridge.pairToken ? '?token=' + encodeURIComponent(bridge.pairToken) : ''}`
++    const url = new URL(streamUrl)
++    url.searchParams.set('device_id', getOrCreateDeviceId())
++    const es = new EventSource(url.href)
++    const onFault = (ev: MessageEvent) => {
+       if (epoch !== requestGeneration()) return
+       try {
+         const msg = JSON.parse(ev.data)
+-        if (msg?.data?.ticket_id) upsertTicket(msg.data as ClProtoTicket)
++        const ticket = (msg?.data?.ticket ?? msg?.data) as ClProtoTicket | undefined
++        if (!ticket?.ticket_id) return
++        if (staffSession && (staffSession.staff.status !== 'active' || staffSession.staff.role !== 'ops'
++          || ticket.assignee_staff_id !== staffSession.staff.staff_id)) {
++          setTickets(prev => prev.filter(t => t.ticket_id !== ticket.ticket_id))
++          return
++        }
++        upsertTicket(ticket)
+       } catch {
+         // ignore malformed frame
+       }
+     }
+-    const onFaultUpdated = (ev: MessageEvent) => {
++    const onDispatch = (event: MessageEvent) => {
++      if (epoch !== requestGeneration()) return
++      try {
++        const { data } = JSON.parse(event.data)
++        if (currentRole === 'owner') receiveDispatch(data?.dispatch ?? data)
++      } catch {
++        // 忽略无效帧，保留上一条可操作消息。
++      }
++    }
++    const onSurvey = (ev: MessageEvent) => {
+       if (epoch !== requestGeneration()) return
+       try {
+         const msg = JSON.parse(ev.data)
+-        if (msg?.data?.ticket_id) upsertTicket(msg.data as ClProtoTicket)
+-      } catch {
+-        // ignore
+-      }
+-    }
+-    const onDispatchPushed = (ev: MessageEvent) => {
+-      if (epoch !== requestGeneration()) return
+-      try {
+-        const msg = JSON.parse(ev.data)
+-        if (msg?.data) {
+-          setPcDispatch(mapDispatchFromServer(msg.data as ClProtoDispatch))
+-          toast.info('收到 PC 监控台实时调度推送', {
+-            description: `${msg.data.from_station || '原站'} → ${msg.data.to_station || '分流站'} · 赠 ¥${msg.data.voucher_yuan ?? 8}`,
+-          })
++        const survey = (msg?.data?.survey ?? msg?.data) as ClProtoSurvey | undefined
++        if (staffSession && (staffSession.staff.status !== 'active' || staffSession.staff.role !== 'survey'
++          || survey?.assignee_staff_id !== staffSession.staff.staff_id)) {
++          setSurveys(prev => prev.filter(s => s.survey_id !== survey?.survey_id))
++          return
+         }
+-      } catch {
+-        // ignore
+-      }
+-    }
+-    const onDispatchAcked = (ev: MessageEvent) => {
+-      if (epoch !== requestGeneration()) return
+-      try {
+-        const msg = JSON.parse(ev.data)
+-        if (msg?.data) setPcDispatch(mapDispatchFromServer(msg.data as ClProtoDispatch))
+-      } catch {
+-        // ignore
+-      }
+-    }
+-    const onSurveyCreated = (ev: MessageEvent) => {
+-      if (epoch !== requestGeneration()) return
+-      try {
+-        const msg = JSON.parse(ev.data)
+-        if (msg?.data?.survey_id) {
+-          setSurveys((prev) => [msg.data as ClProtoSurvey, ...prev.filter((s) => s.survey_id !== msg.data.survey_id)])
++        if (survey?.survey_id) {
++          setSurveys((prev) => [survey, ...prev.filter((s) => s.survey_id !== survey.survey_id)])
+         }
+       } catch {
+         // ignore
+@@ -489,10 +614,11 @@
+       if (epoch !== requestGeneration()) return
+       try {
+         const { data } = JSON.parse(event.data)
+-        if (!data?.lock_code) return
++        const lock = data?.bay_lock ?? data
++        if (!lock?.lock_code) return
+         setBayLocks((current) => {
+-          const remaining = current.filter((lock) => lock.lock_code !== data.lock_code)
+-          return data.status === 'ACTIVE' ? [...remaining, data as ClProtoBayLock] : remaining
++          const remaining = current.filter((item) => item.lock_code !== lock.lock_code)
++          return lock.status === 'ACTIVE' ? [...remaining, lock as ClProtoBayLock] : remaining
+         })
+       } catch {
+         // 丢弃无效事件，下次同步以 PC 列表为准。
+@@ -500,22 +626,25 @@
+     }
+     es.addEventListener('bay_lock.created', onBayLock)
+     es.addEventListener('bay_lock.updated', onBayLock)
+-    es.addEventListener('fault.created', onFaultCreated)
+-    es.addEventListener('fault.updated', onFaultUpdated)
+-    es.addEventListener('dispatch.pushed', onDispatchPushed)
+-    es.addEventListener('dispatch.acked', onDispatchAcked)
+-    es.addEventListener('survey.created', onSurveyCreated)
+-    es.addEventListener('survey.updated', onSurveyCreated)
++    es.addEventListener('fault.created', onFault)
++    es.addEventListener('fault.updated', onFault)
++    es.addEventListener('dispatch.pushed', onDispatch)
++    es.addEventListener('dispatch.acked', onDispatch)
++    es.addEventListener('dispatch.updated', onDispatch)
++    es.addEventListener('survey.created', onSurvey)
++    es.addEventListener('survey.updated', onSurvey)
++    es.addEventListener('survey.dispatched', onSurvey)
++    es.addEventListener('survey.returned', onSurvey)
+     const onMemberUpdated = () => { void refreshMember() }
+     es.addEventListener('member.updated', onMemberUpdated)
+     return () => {
+       es.close()
+     }
+-  }, [bridge.connected, bridge.baseUrl, upsertTicket, memberSession?.member_token, currentRole, refreshMember, bridgeRevision])
++  }, [bridge.connected, bridge.baseUrl, bridge.pairToken, upsertTicket, receiveDispatch, memberSession?.member_token, staffSession?.token, staffSession?.staff.status, currentRole, refreshMember, bridgeRevision])
+ 
+   useEffect(() => {
+     if (currentRole && bridge.connected && bridge.baseUrl) void syncAllFromBridge(bridge.baseUrl)
+-  }, [memberSession?.member_token, currentRole, bridge.connected, bridge.baseUrl, syncAllFromBridge])
++  }, [memberSession?.member_token, staffSession?.token, staffSession?.staff.status, currentRole, bridge.connected, bridge.baseUrl, mineOnly, syncAllFromBridge])
+ 
+   const updateBridgeConfig = useCallback(
+     async (baseUrl: string, pairToken: string) => {
+@@ -526,13 +655,25 @@
+       resetBridgeRequests()
+       setBridgeRevision((value) => value + 1)
+       if (bridge.baseUrl !== cleanBase) {
+-        const restored = loadMemberSession(cleanBase)
+-        setMemberSession(restored)
+-        accountRef.current = restored
+-        setMemberSync(restored ? 'offline' : 'demo')
+-        const role = restored?.member.status === 'ACTIVE' ? restored.member.role : null
++        const restoredStaff = loadStaffSession(cleanBase)
++        const restoredMember = restoredStaff ? null : loadMemberSession(cleanBase)
++        staffRef.current = restoredStaff
++        setStaffSession(restoredStaff)
++        setStaffSync(restoredStaff ? 'offline' : 'demo')
++        setMemberSession(restoredMember)
++        accountRef.current = restoredMember
++        setMemberSync(restoredMember ? 'offline' : 'demo')
++        setMineOnly(false)
++        const role: UserRole | null = restoredStaff
++          ? restoredStaff.staff.role
++          : restoredMember?.member.status === 'ACTIVE'
++            ? restoredMember.member.role
++            : null
++        const root = restoredStaff
++          ? (restoredStaff.staff.status === 'active' ? ROLE_ROOT_SCREEN[restoredStaff.staff.role] : 's_login')
++          : (role ? ROLE_ROOT_SCREEN[role] : 's_login')
+         setCurrentRole(role)
+-        setNavStack([role ? ROLE_ROOT_SCREEN[role] : 's_login'])
++        setNavStack([root])
+         setTickets([])
+         setSurveys([])
+         setBayLocks([])
+@@ -587,12 +728,13 @@
+       const epoch = requestGeneration()
+       if (bridge.connected && bridge.baseUrl) {
+         try {
++          // 非桌面端仅回传处置材料，流转阶段由 PC 端确认（后端拦截非桌面设 DISPATCHED/RESOLVED）。
+           const updated = await apiPatchFaultReport(bridge.baseUrl, bridge.pairToken, opts.ticketId, {
+-            status: 'DISPATCHED',
++            status: 'ACKED',
+             pc_remark: opts.remark,
+             after_photos: opts.afterPhotos,
+             repair_actions: opts.repairActions,
+-            operator_id: memberSession?.member.member_id || 'demo_ops',
++            operator_id: staffSession?.staff.display_name || memberSession?.member.member_id || 'demo_ops',
+           })
+           if (epoch !== requestGeneration()) return false
+           upsertTicket(updated)
+@@ -604,61 +746,38 @@
+       if (epoch !== requestGeneration()) return false
+       setTickets((prev) => prev.map((ticket) => ticket.ticket_id === opts.ticketId ? {
+         ...ticket,
+-        pc_remark: opts.remark,
++        repair_note: opts.remark,
+         after_photo_urls: opts.afterPhotos.length ? opts.afterPhotos : ticket.after_photo_urls,
+         repair_actions: opts.repairActions,
+       } : ticket))
+       return false
+     },
+-    [bridge.connected, bridge.baseUrl, bridge.pairToken, upsertTicket, memberSession],
++    [bridge.connected, bridge.baseUrl, bridge.pairToken, upsertTicket, memberSession, staffSession],
+   )
+ 
++  const acknowledge = useCallback(async (action: 'accepted' | 'dismissed', choice?: 'stay' | 'transfer' | 'dismissed') => {
++    const revision = dispatchRevision.current
++    if (pcDispatch.demo) {
++      setPcDispatch((prev) => ({ ...prev, active: action === 'accepted', driverAck: { action } }))
++      return
++    }
++    if (!bridge.connected || !bridge.baseUrl) throw Error('PC 暂未连接')
++    const result = await apiAckDispatch(bridge.baseUrl, action, memberSession?.member.member_id || 'demo_owner',
++      bridge.pairToken, pcDispatch.taskId, choice)
++    const item = result && readDispatch(result, getOrCreateDeviceId())
++    if (!item || item.key !== pcDispatch.key || item.driverAck?.action !== action) throw Error('回执未确认')
++    if (revision === dispatchRevision.current) setPcDispatch(item)
++  }, [bridge.connected, bridge.baseUrl, bridge.pairToken, pcDispatch, memberSession?.member.member_id])
++
+   const dismissPcDispatch = useCallback(() => {
+-    setPcDispatch((prev) => ({ ...prev, active: false }))
+-    if (bridge.connected && bridge.baseUrl) {
+-      void apiAckDispatch(bridge.baseUrl, 'dismissed', memberSession?.member.member_id || 'demo_owner')
+-    }
+-  }, [bridge.connected, bridge.baseUrl, memberSession?.member.member_id])
+-
+-  const triggerPcDispatch = useCallback(
+-    async (custom?: Partial<PcDispatchPush>) => {
+-      const epoch = requestGeneration()
+-      const nextLocal: PcDispatchPush = { ...pcDispatch, ...custom, active: true, driverAck: null }
+-      setPcDispatch(nextLocal)
+-      if (bridge.connected && bridge.baseUrl) {
+-        try {
+-          const srv = await apiPushDispatch(bridge.baseUrl, bridge.pairToken, {
+-            from_station: nextLocal.fromStation,
+-            to_station: nextLocal.toStation,
+-            bay_id: nextLocal.bayId,
+-            load_pct: nextLocal.loadPct,
+-            wait_min: nextLocal.waitMin,
+-            save_min: nextLocal.saveMin,
+-            voucher_yuan: nextLocal.voucherYuan,
+-            reason: nextLocal.reason,
+-            operator: currentRole === 'ops' ? '运维协同 PC 调度' : 'PC 监控台',
+-          })
+-          if (epoch === requestGeneration()) setPcDispatch(mapDispatchFromServer(srv))
+-        } catch {
+-          // keep local state
+-        }
+-      }
+-    },
+-    [pcDispatch, bridge.connected, bridge.baseUrl, bridge.pairToken, currentRole],
+-  )
+-
+-  const acceptPcDispatch = useCallback(async () => {
+-    const epoch = requestGeneration()
+-    setPcDispatch((prev) => ({ ...prev, driverAck: { action: 'accepted', ackedAt: new Date().toISOString() } }))
+-    if (bridge.connected && bridge.baseUrl) {
+-      try {
+-        const srv = await apiAckDispatch(bridge.baseUrl, 'accepted', memberSession?.member.member_id || 'demo_owner')
+-        if (srv && epoch === requestGeneration()) setPcDispatch(mapDispatchFromServer(srv))
+-      } catch {
+-        // keep optimistic ack
+-      }
+-    }
+-  }, [bridge.connected, bridge.baseUrl, memberSession?.member.member_id])
++    void acknowledge('dismissed').catch(() => toast.error('未能忽略，请检查 PC 连接'))
++  }, [acknowledge])
++  const acceptPcDispatch = useCallback(() => acknowledge('accepted'), [acknowledge])
++
++  const triggerPcDispatch = useCallback(async (custom?: Partial<PcDispatchPush>) => {
++    dispatchRevision.current++
++    setPcDispatch({ ...INITIAL_PC_DISPATCH, ...custom, key: 'demo-' + Date.now(), active: true })
++  }, [])
+ 
+   const submitSurveyRecord = useCallback(
+     async (payload: {
+@@ -688,7 +807,7 @@
+             s08_ac: payload.s08Ac,
+             tags: payload.tags,
+             note: payload.note,
+-            surveyor_id: memberSession?.member.member_id || 'demo_survey',
++            surveyor_id: staffSession?.staff.display_name || memberSession?.member.member_id || 'demo_survey',
+             photos: payload.photos,
+           })
+           if (epoch !== requestGeneration()) throw Error('账号或 PC 已切换。')
+@@ -712,7 +831,7 @@
+         s08_ac: payload.s08Ac,
+         tags: payload.tags,
+         note: payload.note,
+-        surveyor_id: memberSession?.member.member_id || 'demo_survey',
++        surveyor_id: staffSession?.staff.display_name || memberSession?.member.member_id || 'demo_survey',
+         photo_urls: payload.photos,
+         status: 'SUBMITTED',
+         created_at: new Date().toISOString(),
+@@ -720,16 +839,23 @@
+       setSurveys((prev) => [localRec, ...prev])
+       return localRec
+     },
+-    [bridge.connected, bridge.baseUrl, bridge.pairToken, memberSession],
++    [bridge.connected, bridge.baseUrl, bridge.pairToken, memberSession, staffSession?.staff.display_name],
+   )
+ 
+   const liveValue = useMemo(
+     () => ({
++      account,
+       currentRole,
+       memberSession,
+       memberSync,
+       completeMemberLogin,
+       refreshMember,
++      staffSession,
++      staffSync,
++      completeStaffLogin,
++      refreshStaff,
++      mineOnly,
++      setMineOnly,
+       loginAs,
+       logout,
+       bridge,
+@@ -754,11 +880,17 @@
+       submitSurveyRecord,
+     }),
+     [
++      account,
+       currentRole,
+       memberSession,
+       memberSync,
+       completeMemberLogin,
+       refreshMember,
++      staffSession,
++      staffSync,
++      completeStaffLogin,
++      refreshStaff,
++      mineOnly,
+       loginAs,
+       logout,
+       bridge,
+@@ -795,19 +927,28 @@
+ 
+   const navigateMobile = useCallback(
+     (targetId: string) => {
++      if (targetId === 's08' && pcDispatch.decision && !pcDispatch.driverAck) {
++        setSeenKey('')
++        return
++      }
+       setNavStack((prev) => {
+         const top = prev[prev.length - 1]
+         if (top === targetId) return prev
+-        if (targetId === 's_login') return ['s_login']
++        if (targetId === 's_login') return [...prev.slice(-7), targetId]
+         const roleRoot = currentRole ? ROLE_ROOT_SCREEN[currentRole] : ROLE_ROOT_SCREEN.owner
+         if (targetId === roleRoot) return [roleRoot]
+         return [...prev.slice(-7), targetId]
+       })
+     },
+-    [currentRole],
++    [currentRole, pcDispatch],
+   )
+ 
+   const goBackMobile = useCallback((): 'handled' | 'background' => {
++    const notice = document.querySelector<HTMLDialogElement>('dialog[data-cl-dispatch][open]')
++    if (notice) {
++      notice.dispatchEvent(new Event('cancel'))
++      return 'handled'
++    }
+     const aiDialog = document.querySelector<HTMLDialogElement>('dialog[data-cl-pair][open], dialog[data-cl-ai][open]')
+     if (aiDialog) {
+       aiDialog.close()
+@@ -837,15 +978,36 @@
+     const fallbackRoot = currentRole ? ROLE_ROOT_SCREEN[currentRole] : 's_login'
+     const currentId = navStack[navStack.length - 1] ?? fallbackRoot
+     const requestedScreen = SCREENS.find((s) => s.id === currentId)
+-    const allowed = currentRole && (!memberSession || memberSession.member.status === 'ACTIVE')
++    const allowed = Boolean(currentRole && (!memberSession || memberSession.member.status === 'ACTIVE'))
+     const currentScreen = requestedScreen && (requestedScreen.group === 'auth' || (allowed && requestedScreen.group === currentRole))
+-      ? requestedScreen : SCREENS.find((s) => s.id === (allowed ? ROLE_ROOT_SCREEN[currentRole] : 's_login'))!
++      ? requestedScreen : SCREENS.find((s) => s.id === (allowed && currentRole ? ROLE_ROOT_SCREEN[currentRole] : 's_login'))!
++    const showNotice = currentRole === 'owner' && currentId !== 's_login' && pcDispatch.active &&
++      !pcDispatch.driverAck && seenKey !== pcDispatch.key
++    const closeNotice = () => {
++      setSeenKey(pcDispatch.key)
++      if (pcDispatch.demo) return
++      try {
++        localStorage.setItem('chargelink.dispatch.seen', pcDispatch.key)
++      } catch {
++        // 存储不可用时只在本次会话内去重。
++      }
++    }
+     return (
+       <ChargeLinkLiveContext.Provider value={liveValue}>
+         <MobileRuntimeContext.Provider value={{ ...appearance, isMobileApp: true, onBack: goBackMobile }}>
+           <GlassToaster side="top" align="end" title="ChargeLink 智充" />
+           <div className={`phone-screen native-full-app ${darkPhone ? 'dark' : ''}`}>
+-            {currentScreen.render(navigateMobile)}
++            {currentId !== 's_login' && <StaffStatusBanner />}
++            <div className="cl-page" key={currentId}>{currentScreen.render(navigateMobile)}</div>
++            {showNotice && <DispatchDialog key={pcDispatch.key} item={pcDispatch} onClose={closeNotice}
++              onChoose={async choice => {
++                const epoch = requestGeneration()
++                await acknowledge(choice === 'dismissed' ? 'dismissed' : 'accepted', choice)
++                if (epoch !== requestGeneration()) return
++                closeNotice()
++                if (choice === 'transfer') setNavStack(stack => [...stack.slice(-7), 's08'])
++              }}
++              onOpen={() => { closeNotice(); navigateMobile('s08') }} />}
+           </div>
+         </MobileRuntimeContext.Provider>
+       </ChargeLinkLiveContext.Provider>
+diff --git a/src/components/AiChatEntry.tsx b/src/components/AiChatEntry.tsx
+--- a/src/components/AiChatEntry.tsx
++++ b/src/components/AiChatEntry.tsx
+@@ -1,21 +1,21 @@
+ import { useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react'
+-import { ArrowUpRight, AudioLines, FileText, KeyRound, Mic, Send, Square, WifiOff, X } from 'lucide-react'
++import { ArrowUpRight, AudioLines, FileText, KeyRound, Mic, Square, Trash2, WifiOff, X } from 'lucide-react'
+ 
+ import { AiStationCards, AI_STATION_OPTIONS, aiAnswerCaption, aiStationIds } from '@/components/AiStationCards'
+ import { useChargeLinkLive } from '@/data/appState'
+ import { checkBridgeHealth } from '@/lib/clProto'
+ import { AiRequestError, aiRequest, cleanAiAddress, fetchAiSpeech, recordVoice, streamAnswer, transcribeVoice,
+-  type AiMessage, type VoiceRecording } from '@/lib/mobileAi'
+-import { offlineAnswer, type LocalAction, type LocalReply } from '@/lib/offlineAssistant'
++  type VoiceRecording } from '@/lib/mobileAi'
++import { chatContext, HISTORY_LIMIT, readHistory, type ChatMessage } from '@/lib/aiHistory'
++import { offlineAnswer, type LocalAction } from '@/lib/offlineAssistant'
+ 
+ type Phase = 'idle' | 'pairing' | 'permission' | 'recording' | 'transcribing' | 'answering' | 'speaking'
+-type ChatMessage = AiMessage & Partial<LocalReply>
+ 
+ const PHASE_LABEL: Record<Phase, string> = {
+   idle: '',
+   pairing: '正在检查 AI 配对',
+   permission: '等待麦克风授权',
+-  recording: '正在录音，点结束发送',
++  recording: '正在录音，点左下角发送',
+   transcribing: '正在转成字幕',
+   answering: 'AI 正在回答',
+   speaking: 'AI 正在朗读',
+@@ -29,7 +29,8 @@
+   onLocalAction: (action: LocalAction) => void
+   onDrafts: () => void
+ }) {
+-  const { bridge, faultDrafts } = useChargeLinkLive()
++  const { bridge, faultDrafts, currentRole, account } = useChargeLinkLive()
++  const historyKey = 'chargelink.ai.history.v1.' + (currentRole || 'owner') + '.' + (account || '@guest')
+   const [opened, setOpened] = useState(false)
+   const [reachable, setReachable] = useState<boolean | null>(null)
+   const [baseUrl, setBaseUrl] = useState('')
+@@ -38,6 +39,9 @@
+   const [showPair, setShowPair] = useState(false)
+   const [pairDraft, setPairDraft] = useState('')
+   const [messages, setMessages] = useState<ChatMessage[]>([])
++  const [historyWarning, setHistoryWarning] = useState('')
++  const [confirmClear, setConfirmClear] = useState(false)
++  const [question, setQuestion] = useState('')
+   const [subtitle, setSubtitle] = useState('')
+   const [voiceCaption, setVoiceCaption] = useState('')
+   const [phase, setPhase] = useState<Phase>('idle')
+@@ -54,7 +58,8 @@
+   const timer = useRef<number | undefined>(undefined)
+   const previewTimer = useRef<number | undefined>(undefined)
+   const preview = useRef<AbortController | null>(null)
+-  const pendingText = useRef('')
++  const composing = useRef(false)
++  const loadedKey = useRef('')
+   const offline = !navigator.onLine || reachable === false
+   const localMode = offline || !access
+ 
+@@ -105,45 +110,48 @@
+   useEffect(() => {
+     const log = scroll.current
+     if (log) log.scrollTop = log.scrollHeight
+-  }, [messages, subtitle, phase])
++  }, [messages, question, subtitle, phase, opened, showPair])
++
++  useEffect(() => {
++    if (!opened || !baseUrl) return
++    const disconnect = () => {
++      setReachable(false)
++      if (!active.current || active.current === pairingRequest.current) return
++      release()
++      setQuestion('')
++      setSubtitle('')
++      setVoiceCaption('')
++      setPhase('idle')
++      if (question) addLocalReply(question)
++      else setError('网络已断开，可以继续打字。')
++    }
++    window.addEventListener('offline', disconnect)
++    return () => window.removeEventListener('offline', disconnect)
++  }, [baseUrl, canReport, opened, question, messages])
+ 
+   useEffect(() => {
+     if (!opened || !baseUrl) return
+     let cancelled = false
+     let checking = false
+-    const disconnect = () => {
+-      setReachable(false)
+-      if (!active.current || active.current === pairingRequest.current) return
+-      const text = pendingText.current
+-      pendingText.current = ''
+-      release()
+-      setSubtitle('')
+-      setVoiceCaption('')
+-      setPhase('idle')
+-      if (text) addLocalReply(text)
+-      else setError('网络已断开，可以继续打字。')
+-    }
+     const check = async () => {
+-      if (!navigator.onLine || checking) return
++      if (!navigator.onLine || checking || active.current) return
+       checking = true
+       const health = await checkBridgeHealth(baseUrl)
+       checking = false
+-      if (cancelled || !navigator.onLine) return
+-      if (health) setReachable(true)
+-      else disconnect()
++      if (cancelled || !navigator.onLine || active.current) return
++      // 普通健康检查偶发超时不能取消正在走原生 HTTP 的会话。
++      setReachable(Boolean(health))
+     }
+     const retry = () => { void check() }
+     retry()
+     const timer = window.setInterval(retry, 8000)
+     window.addEventListener('online', retry)
+-    window.addEventListener('offline', disconnect)
+     return () => {
+       cancelled = true
+       window.clearInterval(timer)
+       window.removeEventListener('online', retry)
+-      window.removeEventListener('offline', disconnect)
+-    }
+-  }, [baseUrl, canReport, opened])
++    }
++  }, [baseUrl, opened])
+ 
+   function openChat() {
+     let address = bridge.baseUrl
+@@ -153,6 +161,16 @@
+       saved = localStorage.getItem('chargelink.ai.pair.' + address) ?? ''
+     } catch {
+       // 本地存储受限时仍可以本次配对。
++    }
++    if (loadedKey.current !== historyKey) {
++      loadedKey.current = historyKey
++      try {
++        setMessages(readHistory(historyKey))
++        setHistoryWarning('')
++      } catch {
++        setMessages([])
++        setHistoryWarning('无法读取本机记录，本次对话可能无法保存。')
++      }
+     }
+     setBaseUrl(address)
+     setAddressDraft(address)
+@@ -184,7 +202,9 @@
+   function onClose() {
+     if (dialog.current?.open) return
+     setOpened(false)
+-    pendingText.current = ''
++    composing.current = false
++    setConfirmClear(false)
++    setQuestion('')
+     release()
+     dialog.current?.style.removeProperty('--cl-ai-viewport-height')
+     dialog.current?.style.removeProperty('--cl-ai-keyboard-lift')
+@@ -196,6 +216,7 @@
+   }
+ 
+   function prepare(next: Phase) {
++    setConfirmClear(false)
+     const request = new AbortController()
+     active.current = request
+     setError('')
+@@ -209,40 +230,60 @@
+     setPhase('idle')
+   }
+ 
++  function saveHistory(next: ChatMessage[]) {
++    setConfirmClear(false)
++    try {
++      if (next.length) localStorage.setItem(historyKey, JSON.stringify(next))
++      else localStorage.removeItem(historyKey)
++      setMessages(next)
++      setHistoryWarning('')
++    } catch {
++      if (next.length) setMessages(next)
++      setHistoryWarning(next.length ? '保存失败，本轮仅在当前页面可见。' : '无法清除本机记录，请检查存储权限。')
++    }
++  }
++
++  function completeTurn(text: string, reply: ChatMessage) {
++    const user: ChatMessage = { role: 'user', content: text, bridgeUrl: reply.bridgeUrl }
++    saveHistory([...messages, user, reply].slice(-HISTORY_LIMIT))
++    setQuestion('')
++  }
++
+   function addLocalReply(text: string) {
+-    const reply = offlineAnswer(text, canReport)
+-    setMessages((current) => {
+-      const last = current.at(-1)
+-      const history = last?.role === 'user' && last.content === text
+-        ? current
+-        : [...current, { role: 'user', content: text } satisfies AiMessage]
+-      return [...history, { role: 'assistant', ...reply } satisfies ChatMessage].slice(-12)
+-    })
++    completeTurn(text, { role: 'assistant', ...offlineAnswer(text, canReport) })
+     setError('')
++  }
++
++  function stopTurn() {
++    release()
++    setError('')
++    if (question) setDraft(current => current || question)
++    setQuestion('')
++    setSubtitle('')
++    setVoiceCaption('')
++    setPhase('idle')
+   }
+ 
+   async function answer(text: string, request: AbortController, speak: boolean) {
+     request.signal.throwIfAborted()
+-    const previous = messages.at(-1)
+-    const history = previous?.role === 'user' && previous.content === text
+-      ? messages
+-      : [...messages, { role: 'user', content: text } satisfies AiMessage].slice(-11)
+-    setMessages(history)
++    setQuestion(text)
+     setSubtitle('')
+     setVoiceCaption('')
+     setPhase('answering')
+     const reply = await streamAnswer(baseUrl, access, {
+-      messages: history.map(({ role, content }) => ({ role, content: content.slice(0, 1800) })),
++      messages: chatContext(messages, baseUrl, text),
+       station_options: AI_STATION_OPTIONS,
+     }, request.signal, (partial) => {
+       if (!request.signal.aborted) setSubtitle(aiAnswerCaption(partial))
+     })
+     request.signal.throwIfAborted()
+-    const caption = aiAnswerCaption(reply)
+-    setMessages([...history, { role: 'assistant', content: caption, stations: aiStationIds(reply) }])
++    const stations = aiStationIds(reply)
++    const caption = aiAnswerCaption(reply) || (stations.length ? '请查看下方推荐站点。' : '')
++    if (!caption) throw Error('AI 没有返回文字，请重试。')
++    completeTurn(text, { role: 'assistant', content: caption, stations, bridgeUrl: baseUrl })
+     setSubtitle('')
+     const player = audio.current
+-    if (!speak || !player || !caption) return
++    if (!speak || !player) return
+     setPhase('speaking')
+     try {
+       const responseAudio = await fetchAiSpeech(baseUrl, access, caption.slice(0, 1200), request.signal)
+@@ -284,10 +325,9 @@
+       if (active.current !== request) return
+       request.abort()
+       setSubtitle('')
+-      if (restoreDraft) {
+-        pendingText.current = ''
+-        setDraft(restoreDraft)
+-      }
++      setQuestion('')
++      setVoiceCaption('')
++      if (restoreDraft) setDraft(current => current || restoreDraft)
+       setError('请求超时，请重试。')
+       finish(request)
+     }, 75000)
+@@ -295,14 +335,20 @@
+ 
+   async function send(prompt?: string) {
+     const text = (prompt ?? composer.current?.value ?? draft).trim()
+-    if (!text || active.current) return
+-    setDraft('')
++    if (!text) return
++    // 语音答案已保存，用户可直接打字打断朗读，不必等待音频播放结束。
++    if (phase === 'speaking' && active.current) stopTurn()
++    if (active.current) {
++      setError('请先点左下角的方块结束当前任务，输入内容已保留。')
++      return
++    }
++    setConfirmClear(false)
++    if (!prompt) setDraft('')
+     if (localMode || !baseUrl) {
+       addLocalReply(text)
+       return
+     }
+     const request = prepare('answering')
+-    pendingText.current = text
+     startTimeout(request, text)
+     try {
+       await answer(text, request, false)
+@@ -315,12 +361,12 @@
+         setReachable(false)
+         addLocalReply(text)
+       } else {
+-        setDraft(text)
++        setDraft(current => current || text)
+         reportError(problem, request)
+       }
+     } finally {
+       if (active.current === request) {
+-        pendingText.current = ''
++        setQuestion('')
+         window.clearTimeout(timer.current)
+         setSubtitle('')
+         finish(request)
+@@ -346,6 +392,7 @@
+     } finally {
+       if (active.current === request) {
+         window.clearTimeout(timer.current)
++        setQuestion('')
+         setSubtitle('')
+         setVoiceCaption('')
+         finish(request)
+@@ -379,12 +426,12 @@
+       const ctx = audio.current ?? new AudioContext({ sampleRate: 48000 })
+       audio.current = ctx
+       void ctx.resume().catch(() => {})
+-      recorder.current = await recordVoice(ctx, request.signal)
++      const recording = await recordVoice(ctx, request.signal)
+       if (request.signal.aborted) {
+-        try { recorder.current.stop() } catch { /* 许可返回前已经关闭。 */ }
+-        recorder.current = null
++        try { recording.stop() } catch { /* 许可返回前已经关闭。 */ }
+         return
+       }
++      recorder.current = recording
+       setPhase('recording')
+       previewTimer.current = window.setInterval(() => void updateVoiceCaption(), 2100)
+       timer.current = window.setTimeout(() => void stopAndSend(), 18000)
+@@ -397,6 +444,10 @@
+   function toggleVoice() {
+     if (phase === 'recording') {
+       void stopAndSend()
++      return
++    }
++    if (active.current) {
++      stopTurn()
+       return
+     }
+     void startVoice()
+@@ -433,7 +484,10 @@
+   }
+ 
+   const busy = phase !== 'idle'
+-  const recording = phase === 'recording'
++  let micLabel = '开始语音输入'
++  if (phase === 'recording') micLabel = '结束并发送录音'
++  else if (phase === 'speaking') micLabel = '停止朗读'
++  else if (busy) micLabel = '停止当前任务'
+ 
+   return (
+     <>
+@@ -442,7 +496,6 @@
+       </button>
+       <dialog ref={dialog} data-cl-ai="" aria-label="AI 对话" className="cl-ai-dialog" onClose={onClose}>
+         <div className="cl-ai-header">
+-          <div className="cl-ai-title-icon"><AudioLines aria-hidden size={21} /></div>
+           <div className="min-w-0 flex-1">
+             <div className="flex flex-wrap items-center gap-1.5">
+               <h2 className="cl-section-title">AI 对话</h2>
+@@ -452,13 +505,17 @@
+             </div>
+             <p className={busy ? 'cl-caption' : 'sr-only'} role="status">{PHASE_LABEL[phase]}</p>
+           </div>
++          {!showPair && messages.length > 0 && !busy && (
++            <button type="button" className="ev-icon-button pressable" aria-label="清空聊天记录"
++              onClick={() => setConfirmClear(value => !value)}><Trash2 aria-hidden size={17} /></button>
++          )}
+           {canReport && <button type="button" className="ev-icon-button pressable relative" aria-label="查看上报草稿"
+             onClick={() => { dialog.current?.close(); onDrafts() }}>
+             <FileText aria-hidden size={18} />
+             {faultDrafts.length > 0 && <span aria-hidden className="cl-ai-draft-count">{faultDrafts.length}</span>}
+           </button>}
+           <button type="button" className="ev-icon-button pressable" aria-label="AI 配对设置"
+-            disabled={busy} onClick={() => { setShowPair((value) => !value); setError('') }}>
++            disabled={busy} onClick={() => { setConfirmClear(false); setShowPair((value) => !value); setError('') }}>
+             <KeyRound aria-hidden size={18} />
+           </button>
+           <button type="button" className="ev-icon-button pressable" aria-label="关闭 AI 对话" onClick={() => dialog.current?.close()}>
+@@ -466,6 +523,13 @@
+           </button>
+         </div>
+ 
++        {confirmClear && (
++          <div className="flex items-center gap-3 px-3 text-sm">
++            <span className="flex-1">清空当前身份的本机对话？</span>
++            <button type="button" className="min-h-11" onClick={() => setConfirmClear(false)}>取消</button>
++            <button type="button" className="min-h-11 text-red-600" onClick={() => saveHistory([])}>确认清空</button>
++          </div>
++        )}
+         {showPair ? (
+           <form className="cl-ai-empty cl-ai-pair-form" onSubmit={(event) => void savePair(event)}>
+             <label>
+@@ -489,16 +553,15 @@
+                 <p>{offline ? '使用已收录的站点和入口资料。' : '可以直接打字查站。在线对话和语音可在右上角配对。'}</p>
+               </div>
+             )}
+-            {messages.length === 0 && !localMode && (
++            {messages.length === 0 && !localMode && !busy && (
+               <div className="cl-ai-empty">
+                 <button
+                   type="button"
+                   className="ev-icon-button pressable cl-ai-empty-voice"
+-                  aria-label={recording ? '结束并发送语音练习' : '开始语音练习'}
+-                  disabled={busy && !recording}
+-                  onClick={toggleVoice}
++                  aria-label="开始语音练习"
++                  onClick={() => void startVoice()}
+                 >
+-                  {recording ? <Square aria-hidden size={24} /> : <AudioLines aria-hidden size={29} />}
++                  <AudioLines aria-hidden size={29} />
+                 </button>
+               </div>
+             )}
+@@ -527,10 +590,12 @@
+                 )}
+               </div>
+             ))}
++            {question && <p className="cl-ai-bubble" data-role="user">{question}</p>}
+             {subtitle && <p className="cl-ai-bubble" data-role="assistant" data-streaming="true">{subtitle}</p>}
+           </div>
+         )}
+         {voiceCaption && <p className="cl-ai-live-caption" aria-label="录音即时字幕"><Mic aria-hidden size={14} />{voiceCaption}</p>}
++        {historyWarning && <p className="cl-ai-error" role="status">{historyWarning}</p>}
+         {error && <p className="cl-ai-error" role="alert">{error}</p>}
+         {!showPair && localMode && (
+           <div className="cl-ai-local-shortcuts" aria-label="本机助手快捷操作">
+@@ -540,24 +605,39 @@
+           </div>
+         )}
+         {!showPair && (
+-          <form className="cl-ai-compose" onSubmit={(event) => { event.preventDefault(); void send() }}>
+-            <button type="button" className="ev-icon-button pressable cl-ai-mic" aria-label={phase === 'recording' ? '结束并发送录音' : '开始语音输入'}
+-              disabled={localMode || (busy && !recording)}
++          <form className="cl-ai-compose" onSubmit={event => {
++            event.preventDefault()
++            if (!composing.current) void send()
++          }}>
++            <button type="button" className="ev-icon-button pressable cl-ai-mic" aria-label={micLabel}
++              disabled={localMode && !busy}
+               onClick={toggleVoice}>
+-              {recording ? <Square aria-hidden size={16} /> : <Mic aria-hidden size={18} />}
++              {busy ? <Square aria-hidden size={16} fill="currentColor" /> : <Mic aria-hidden size={18} />}
+             </button>
+-            <input ref={composer} aria-label="输入消息" placeholder="输入消息" enterKeyHint="send" className="cl-ai-input min-w-0 flex-1"
+-              value={draft} maxLength={1800} onChange={(event) => setDraft(event.target.value)}
+-              onCompositionEnd={(event) => setDraft(event.currentTarget.value)}
+-              onKeyDown={(event) => {
+-                if (event.key !== 'Enter' || event.nativeEvent.isComposing) return
++            <input ref={composer} type="text" inputMode="text" aria-label="输入消息" placeholder="输入消息" enterKeyHint="send" className="cl-ai-input min-w-0 flex-1"
++              value={draft} maxLength={1800} autoComplete="off"
++              onChange={event => setDraft(event.currentTarget.value)}
++              onCompositionStart={() => { composing.current = true }}
++              onCompositionEnd={event => {
++                composing.current = false
++                setDraft(event.currentTarget.value)
++              }}
++              onBlur={() => { composing.current = false }}
++              onKeyDown={event => {
++                if (event.key !== 'Enter') return
++                if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+                 event.preventDefault()
++                if (!composing.current) void send()
++              }} />
++            <button type="button" className="cl-ai-send pressable min-h-11 shrink-0 rounded-2xl px-3 text-sm font-bold" aria-label="发送消息"
++              disabled={!draft.trim() || (busy && phase !== 'speaking')}
++              onPointerDown={event => event.preventDefault()}
++              onClick={() => {
++                // 点发送是明确操作，不依赖 Android 输入法是否已派发 compositionend。
++                if (composing.current) composer.current?.blur()
++                composing.current = false
+                 void send()
+-              }} />
+-            <button type="button" className="ev-icon-button cl-ai-send pressable" aria-label="发送消息" disabled={!draft.trim() || busy}
+-              onClick={() => void send()}>
+-              <Send aria-hidden size={18} />
+-            </button>
++              }}>发送</button>
+           </form>
+         )}
+       </dialog>
+diff --git a/src/components/AmapView.tsx b/src/components/AmapView.tsx
+--- a/src/components/AmapView.tsx
++++ b/src/components/AmapView.tsx
+@@ -8,6 +8,7 @@
+ 
+ interface AmapViewProps {
+   mode: 'home' | 'wish' | 'dispatch'
++  dispatchPoint?: [number, number]
+   selectedId?: string
+   onSelectStation?: (id: string) => void
+   styleVariant?: 'whitesmoke' | 'normal' | 'darkblue'
+@@ -25,6 +26,7 @@
+  */
+ export function AmapView({
+   mode,
++  dispatchPoint,
+   selectedId = 'heneng',
+   onSelectStation,
+   styleVariant = 'whitesmoke',
+@@ -47,14 +49,11 @@
+   const mapStyle = `amap://styles/${darkPhone ? 'darkblue' : styleVariant}`
+   const visibleStationKey = visibleStationIds?.join('|')
+ 
+-  const defaultCenter: [number, number] =
+-    mode === 'wish'
+-      ? [113.8255, 34.0415]
+-      : mode === 'dispatch'
+-        ? [113.8365, 34.0265]
+-        : [113.8265, 34.0225]
+-
+-  const defaultZoom = mode === 'dispatch' ? 13.4 : mode === 'wish' ? 14 : 14.2
++  let defaultCenter: [number, number] = [113.8265, 34.0225]
++  if (mode === 'wish') defaultCenter = [113.8255, 34.0415]
++  if (mode === 'dispatch' && dispatchPoint) defaultCenter = dispatchPoint
++
++  const defaultZoom = mode === 'dispatch' ? 16 : mode === 'wish' ? 14 : 14.2
+ 
+   // 初始化高德底图实例
+   useEffect(() => {
+@@ -125,8 +124,6 @@
+ 
+     const palette = getComputedStyle(containerRef.current)
+     const accent = palette.getPropertyValue('--primary').trim()
+-    const secondary = palette.getPropertyValue('--series-alt').trim()
+-    const danger = palette.getPropertyValue('--p-err').trim()
+     const nextOverlays: any[] = []
+ 
+     if (mode === 'home') {
+@@ -194,44 +191,15 @@
+         </div>`,
+       })
+       nextOverlays.push(blindCircle, pin)
+-    } else if (mode === 'dispatch') {
+-      const alt = WEIDU_STATIONS[1] // 亨源通小鹏超充
+-      const orig = WEIDU_STATIONS[0] // 何能超充
+-      const reroute = new AMap.Polyline({
+-        path: [WEIDU_USER_POS, [113.837, 34.0285], alt.lngLat],
+-        strokeColor: secondary,
+-        strokeWeight: 5,
+-        strokeOpacity: 0.95,
+-        lineJoin: 'round',
+-        lineCap: 'round',
+-      })
+-      const blocked = new AMap.Polyline({
+-        path: [WEIDU_USER_POS, orig.lngLat],
+-        strokeColor: danger,
+-        strokeWeight: 3.5,
+-        strokeStyle: 'dashed',
+-        strokeOpacity: 0.75,
+-      })
+-      const altPin = new AMap.Marker({
+-        position: alt.lngLat,
+-        anchor: 'bottom-center',
+-        content: `<div style="display:flex;flex-direction:column;align-items:center;">
+-          <div style="background:var(--p-card);color:var(--p-ink);font-size:12px;font-weight:800;padding:4px 10px;border-radius:999px;white-space:nowrap;box-shadow:0 4px 14px rgba(0,0,0,0.35);">亨源通超充 · 3 闲枪</div>
+-          <div style="margin-top:4px;width:14px;height:14px;border-radius:999px;background:var(--p-brand-sky);border:3px solid var(--p-card);"></div>
+-        </div>`,
+-      })
+-      const etaPin = new AMap.Marker({
+-        position: [113.837, 34.0285],
+-        anchor: 'bottom-center',
+-        content: `<div style="background:var(--p-action);color:var(--p-action-ink);font-size:12px;font-weight:700;padding:4px 10px;border-radius:999px;white-space:nowrap;box-shadow:0 4px 12px rgba(37,99,235,0.45);">6 分钟到达</div>`,
+-      })
+-      nextOverlays.push(blocked, reroute, altPin, etaPin)
++    } else if (mode === 'dispatch' && dispatchPoint) {
++      map.setZoomAndCenter(defaultZoom, dispatchPoint, true)
++      nextOverlays.push(new AMap.Marker({ position: dispatchPoint, anchor: 'bottom-center' }))
+     }
+ 
+     map.add(nextOverlays)
+     overlaysRef.current = nextOverlays
+     // eslint-disable-next-line react-hooks/exhaustive-deps
+-  }, [mode, selectedId, status, visibleStationKey, darkPhone])
++  }, [mode, selectedId, status, visibleStationKey, darkPhone, dispatchPoint])
+ 
+   return (
+     <div
+diff --git a/src/data/appState.ts b/src/data/appState.ts
+--- a/src/data/appState.ts
++++ b/src/data/appState.ts
+@@ -2,6 +2,7 @@
+ 
+ import type { ClProtoBayLock, ClProtoSurvey, ClProtoTicket, FaultReportPayload } from '@/lib/clProto'
+ import type { MemberSession } from '@/lib/memberAuth'
++import type { StaffSession } from '@/lib/staffAuth'
+ import type { FaultDraft } from '@/lib/faultDrafts'
+ 
+ export type UserRole = 'owner' | 'ops' | 'survey'
+@@ -16,6 +17,12 @@
+ }
+ 
+ export interface PcDispatchPush {
++  taskId?: number
++  decision?: import('@/lib/clProto').ArrivalDecision
++  key: string
++  kind: string
++  demo?: boolean
++  coords?: [number, number]
+   active: boolean
+   ticketRef: string
+   fromStation: string
+@@ -42,12 +49,19 @@
+ }
+ 
+ export interface ChargeLinkLiveContextValue {
++  account?: string
+   currentRole: UserRole | null
+   memberSession: MemberSession | null
+   memberSync: 'online' | 'offline' | 'checking' | 'demo'
+   completeMemberLogin: (session: MemberSession) => void
+   refreshMember: () => Promise<void>
+-  loginAs: (role: UserRole) => void
++  staffSession: StaffSession | null
++  staffSync: 'online' | 'offline' | 'checking' | 'demo'
++  completeStaffLogin: (session: StaffSession) => void
++  refreshStaff: () => Promise<void>
++  mineOnly: boolean
++  setMineOnly: (value: boolean) => void
++  loginAs: (role: UserRole, account?: string) => void
+   logout: () => void
+ 
+   bridge: BridgeLinkState
+@@ -176,7 +190,10 @@
+ export const INITIAL_LOCKED_GUNS: LockedGunRecord[] = deriveLockedGuns(INITIAL_TICKETS)
+ 
+ export const INITIAL_PC_DISPATCH: PcDispatchPush = {
+-  active: true,
++  key: 'demo',
++  demo: true,
++  kind: 'RECOMMEND',
++  active: false,
+   ticketRef: 'SSE-1430',
+   fromStation: '何能超充',
+   toStation: '亨源通小鹏超充',
+@@ -185,7 +202,7 @@
+   waitMin: 24,
+   saveMin: 19,
+   voucherYuan: 8,
+-  reason: 'D09 枪故障封锁，建议分流',
++  reason: 'D09 枪检修中',
+   operator: 'PC 监控台',
+   driverAck: null,
+ }
+@@ -196,6 +213,12 @@
+   memberSync: 'demo',
+   completeMemberLogin: () => {},
+   refreshMember: async () => {},
++  staffSession: null,
++  staffSync: 'demo',
++  completeStaffLogin: () => {},
++  refreshStaff: async () => {},
++  mineOnly: false,
++  setMineOnly: () => {},
+   loginAs: () => {},
+   logout: () => {},
+   bridge: {
+diff --git a/src/index.css b/src/index.css
+--- a/src/index.css
++++ b/src/index.css
+@@ -1,4 +1,7 @@
+-@import "tailwindcss";
++@import "tailwindcss" source(none);
++@import './interaction.css';
++@source './';
++@source '../index.html';
+ 
+ @custom-variant dark (&:where(.dark, .dark *));
+ 
+@@ -36,25 +39,6 @@
+   :focus-visible {
+     outline: 2px solid #2563eb;
+     outline-offset: 2px;
+-  }
+-}
+-
+-/* ── 响应式按压微交互（removeuiskill 动效规范：精确属性 + 强 ease-out + scale 0.97） ── */
+-.pressable {
+-  transition: transform 140ms var(--ease-out), background-color 150ms ease, border-color 150ms ease;
+-}
+-.pressable:active {
+-  transform: scale(0.97);
+-}
+-
+-.drawer-motion {
+-  transition: max-height 320ms var(--ease-drawer), transform 320ms var(--ease-drawer);
+-}
+-
+-@media (prefers-reduced-motion: reduce) {
+-  .pressable,
+-  .drawer-motion {
+-    transition-duration: 0.01ms !important;
+   }
+ }
+ 
+diff --git a/src/lib/clProto.ts b/src/lib/clProto.ts
+--- a/src/lib/clProto.ts
++++ b/src/lib/clProto.ts
+@@ -1,4 +1,5 @@
+ import { bridgeRequest, cleanBridgeAddress, memberHeaders } from './memberAuth'
++import { staffHeaders } from './staffAuth'
+ 
+ export interface ClProtoBayLock {
+   lock_code: string
+@@ -26,8 +27,12 @@
+   note?: string
+   photo_urls: string[]
+   after_photo_urls?: string[]
++  repair_note?: string
++  repair_reject_reason?: string
++  repair_submitted_at?: string
+   repair_actions?: string[]
+   operator_id?: string
++  assignee_staff_id?: string
+   assignee_id?: string | null
+   assignee_name?: string | null
+   assignee_email?: string | null
+@@ -44,7 +49,20 @@
+   }
+ }
+ 
++export type ArrivalChoice = 'stay' | 'transfer' | 'dismissed'
++export interface ArrivalDecision {
++  recommended: 'stay' | 'transfer'
++  notice: string
++  stay: { wait: number | null; freeBay?: string; fastest: { bayCode: string; soc: number; kw: number; remainingMinutes: number }[] }
++  transfer: null | { name: string; drive: number; wait: number; total: number; idle: number; released: number; guided: number; background: number; queue: number; net: number; risk: 'high' | 'medium' | 'low' }
++}
+ export interface ClProtoDispatch {
++  id?: number
++  dispatch_kind?: string
++  target_device_id?: string
++  chosen_option?: string
++  decision_payload?: ArrivalDecision
++  spatial_snapshot?: { station_name?: string; gcj02?: number[] }
+   active: boolean
+   ticket_ref: string
+   from_station: string
+@@ -77,6 +95,7 @@
+   tags: string[]
+   note?: string
+   surveyor_id?: string
++  assignee_staff_id?: string
+   assignee_id?: string | null
+   assignee_name?: string | null
+   assignee_email?: string | null
+@@ -108,7 +127,7 @@
+     localStorage.setItem(KEY_DEV, id)
+     return id
+   } catch {
+-    return 'dev_mobile_v32'
++    return ''
+   }
+ }
+ 
+@@ -158,7 +177,10 @@
+ async function fetchJsonWithTimeout<T>(url: string, init?: RequestInit, timeoutMs = 5000): Promise<T> {
+   const headers = new Headers(init?.headers)
+   const address = new URL(url)
+-  if (address.pathname !== '/api/v1/health') Object.entries(memberHeaders(address.origin)).forEach(([key, value]) => headers.set(key, value))
++  if (address.pathname !== '/api/v1/health') {
++    Object.entries(memberHeaders(address.origin)).forEach(([key, value]) => headers.set(key, value))
++    Object.entries(staffHeaders(address.origin)).forEach(([key, value]) => headers.set(key, value))
++  }
+   return bridgeRequest<T>(url, { ...init, headers }, timeoutMs)
+ }
+ 
+@@ -231,10 +253,19 @@
+   return Array.isArray(data.items) ? data.items : []
+ }
+ 
+-export async function apiFetchFaultReports(baseUrl: string): Promise<ClProtoTicket[]> {
++export async function apiFetchFaultReports(
++  baseUrl: string,
++  options?: { mine?: boolean; pairToken?: string },
++): Promise<ClProtoTicket[]> {
++  const params = new URLSearchParams({ limit: '60' })
++  const headers: Record<string, string> = {}
++  if (options?.mine) {
++    params.set('mine', '1')
++    if (options.pairToken) headers['X-Pair-Token'] = options.pairToken.trim().toUpperCase()
++  }
+   const data = await fetchJsonWithTimeout<{ items?: ClProtoTicket[] }>(
+-    `${baseUrl}/api/v1/fault-reports?limit=60`,
+-    { method: 'GET' },
++    `${baseUrl}/api/v1/fault-reports?${params.toString()}`,
++    { method: 'GET', headers },
+     3500,
+   )
+   return Array.isArray(data.items) ? data.items : []
+@@ -316,7 +347,7 @@
+       },
+       body: JSON.stringify({
+         status: payload.status,
+-        pc_remark: payload.pc_remark,
++        repair_note: payload.pc_remark,
+         after_photos: (payload.after_photos || []).map((p) => ({ data_url: p })),
+         repair_actions: payload.repair_actions || [],
+         operator_id: payload.operator_id || 'demo_ops',
+@@ -328,61 +359,54 @@
+   return resp.item
+ }
+ 
+-export async function apiFetchActiveDispatch(baseUrl: string): Promise<ClProtoDispatch | null> {
++export async function apiFetchActiveDispatch(baseUrl: string, pairToken: string): Promise<ClProtoDispatch | null> {
+   const data = await fetchJsonWithTimeout<{ dispatch?: ClProtoDispatch }>(
+-    `${baseUrl}/api/v1/dispatch/active`,
+-    { method: 'GET' },
++    `${baseUrl}/api/v1/dispatch/active?device_id=${encodeURIComponent(getOrCreateDeviceId())}`,
++    { method: 'GET', headers: { 'X-Pair-Token': pairToken } },
+     3000,
+   )
+   return data.dispatch || null
+ }
+ 
+-export async function apiPushDispatch(
+-  baseUrl: string,
++export async function apiAckDispatch(
++  baseUrl: string,
++  action: 'accepted' | 'dismissed',
++  driverId: string,
+   pairToken: string,
+-  payload: Partial<ClProtoDispatch>,
+-): Promise<ClProtoDispatch> {
+-  const data = await fetchJsonWithTimeout<{ dispatch?: ClProtoDispatch }>(
+-    `${baseUrl}/api/v1/dispatch/push`,
+-    {
+-      method: 'POST',
+-      headers: {
+-        'Content-Type': 'application/json',
+-        'X-Protocol-Version': '1.0',
+-        'X-Pair-Token': pairToken,
+-      },
+-      body: JSON.stringify(payload),
+-    },
+-    4000,
+-  )
+-  if (!data.dispatch) throw new Error('EMPTY_DISPATCH')
+-  return data.dispatch
+-}
+-
+-export async function apiAckDispatch(
+-  baseUrl: string,
+-  action: 'accepted' | 'dismissed',
+-  driverId = 'demo_owner',
++  taskId?: number,
++  choice?: ArrivalChoice,
+ ): Promise<ClProtoDispatch | null> {
+   const data = await fetchJsonWithTimeout<{ dispatch?: ClProtoDispatch }>(
+     `${baseUrl}/api/v1/dispatch/ack`,
+     {
+       method: 'POST',
+       headers: {
++        'X-Pair-Token': pairToken,
+         'Content-Type': 'application/json',
+         'X-Protocol-Version': '1.0',
+       },
+-      body: JSON.stringify({ action, driver_id: driverId }),
++      body: JSON.stringify({ action, driver_id: driverId, task_id: taskId,
++        ...(choice ? { device_id: getOrCreateDeviceId(), chosen_option: choice } : {}) }),
+     },
+     3500,
+   )
+   return data.dispatch || null
+ }
+ 
+-export async function apiFetchSurveys(baseUrl: string): Promise<ClProtoSurvey[]> {
++export async function apiFetchSurveys(
++  baseUrl: string,
++  options?: { mine?: boolean; pairToken?: string },
++): Promise<ClProtoSurvey[]> {
++  const params = new URLSearchParams()
++  const headers: Record<string, string> = {}
++  if (options?.mine) {
++    params.set('mine', '1')
++    if (options.pairToken) headers['X-Pair-Token'] = options.pairToken.trim().toUpperCase()
++  }
++  const query = params.toString()
+   const data = await fetchJsonWithTimeout<{ items?: ClProtoSurvey[] }>(
+-    `${baseUrl}/api/v1/surveys`,
+-    { method: 'GET' },
++    `${baseUrl}/api/v1/surveys${query ? '?' + query : ''}`,
++    { method: 'GET', headers },
+     3500,
+   )
+   return Array.isArray(data.items) ? data.items : []
+diff --git a/src/screens/AuthAndProfileScreens.tsx b/src/screens/AuthAndProfileScreens.tsx
+--- a/src/screens/AuthAndProfileScreens.tsx
++++ b/src/screens/AuthAndProfileScreens.tsx
+@@ -14,6 +14,8 @@
+   Zap,
+ } from 'lucide-react'
+ 
++import { getOrCreateDeviceId } from '@/lib/clProto'
++import { loginStaff, registerStaff, StaffRequestError, validateStaffUsername, validateStaffPhone, validateStaffPassword, STAFF_STATUS_LABEL } from '@/lib/staffAuth'
+ import { toast } from '@/components/liquid-glass/glass-toast'
+ import { HomeBarOnly, NavHeader, PhoneThemeButton, RoleTabBar, StatusBar } from '@/components/PhoneChrome'
+ import { useChargeLinkLive, type UserRole } from '@/data/appState'
+@@ -153,10 +155,13 @@
+ 
+ /* ── 仿 Google 极简账号登录与邮箱验证码注册界面（保留原版视觉与动效） ── */
+ export function ScreenGoogleLogin({ onJump }: ScreenProps) {
+-  const { bridge, loginAs, memberSession, completeMemberLogin, refreshMember, memberSync, logout } = useChargeLinkLive()
++  const { completeStaffLogin, staffSession, refreshStaff, bridge, loginAs, memberSession, completeMemberLogin, refreshMember, memberSync, logout } = useChargeLinkLive()
+   const [mode, setMode] = useState<'login' | 'register'>('login')
+   const [role, setRole] = useState<UserRole>('owner')
+   const [email, setEmail] = useState(() => loadLastEmail(SUPABASE_URL))
++  const [username, setUsername] = useState('')
++  const [phone, setPhone] = useState('')
++  const [team, setTeam] = useState('')
+   const [emailCode, setEmailCode] = useState('')
+   const [password, setPassword] = useState('')
+   const [showPassword, setShowPassword] = useState(false)
+@@ -183,7 +188,7 @@
+       requestRef.current?.abort()
+       codeRequestRef.current?.abort()
+     }
+-  }, [bridge.baseUrl, bridge.pairToken, mode])
++  }, [bridge.baseUrl, bridge.pairToken, mode, role])
+ 
+   useEffect(() => {
+     if (cooldown <= 0) return
+@@ -210,7 +215,7 @@
+       if (controller.signal.aborted) return
+       setCooldown(60)
+       toast.info('验证码已发送至邮箱', {
+-        description: '请查收邮件中的数字验证码（若未看到请检查垃圾箱）',
++        description: '请查收邮件中的 6 位数字验证码（若未看到请检查垃圾箱）',
+       })
+     } catch (problem) {
+       if (controller.signal.aborted) return
+@@ -234,6 +239,21 @@
+     setSubmitting(true)
+     setError('')
+     try {
++      if (role !== 'owner') {
++        if (!bridge.baseUrl || !bridge.pairToken) return setError('请先完成 PC 配对')
++        const invalid = validateStaffUsername(username) ||
++          (mode === 'register' && (validateStaffPassword(password) || validateStaffPhone(phone)))
++        if (invalid) return setError(invalid)
++        const credentials = { username, password, device_id: getOrCreateDeviceId() }
++        const session = mode === 'register'
++          ? await registerStaff(bridge.baseUrl, bridge.pairToken, { ...credentials, display_name: displayName, team, phone, role }, controller.signal)
++          : await loginStaff(bridge.baseUrl, bridge.pairToken, credentials, controller.signal)
++        if (controller.signal.aborted) return
++        setPassword('')
++        completeStaffLogin(session)
++        if (session.staff.status === 'active') onJump(ROLE_META[session.staff.role].homeScreen)
++        return
++      }
+       const result = mode === 'register'
+         ? await cloudVerifyAndRegister(
+             {
+@@ -268,7 +288,8 @@
+       }
+     } catch (problem) {
+       if (controller.signal.aborted) return
+-      if (problem instanceof CloudAuthError) {
++      if (problem instanceof StaffRequestError) setError(problem.message)
++      else if (problem instanceof CloudAuthError) {
+         setError(problem.message)
+         if (problem.code === 'invalid_credentials') setPassword('')
+       } else {
+@@ -305,10 +326,10 @@
+               <Zap className="size-5 fill-current" />
+             </div>
+             <h1 className="text-[24px] leading-tight font-semibold tracking-tight">
+-              {pending ? '等待 PC 确认' : mode === 'login' ? '登录' : '邮箱注册'}
++              {pending || staffSession?.staff.status === 'pending' ? '等待 PC 确认' : mode === 'login' ? '登录' : '注册'}
+             </h1>
+             <p className="text-[13px] text-[var(--p-muted)]">
+-              {pending
++              {role !== 'owner' || staffSession ? '外业账号由 PC 工作台确认' : pending
+                 ? '账号审核通过后即可进入工作台'
+                 : mode === 'login'
+                   ? '已有账号直接登录 · 没有账号请先邮箱注册'
+@@ -316,7 +337,13 @@
+             </p>
+           </div>
+ 
+-          {pending ? (
++          {staffSession?.staff.status === 'pending' ? (
++            <section className="space-y-4">
++              <p>等待 PC 管理员确认 · {staffSession.staff.display_name}</p>
++              <button className={BUTTON} onClick={() => void refreshStaff()}>刷新确认状态</button>
++              <button className={BUTTON} onClick={logout}>退出登录</button>
++            </section>
++          ) : pending ? (
+             <section className="space-y-4 rounded-2xl border border-[var(--p-line)] bg-[var(--p-surface)] p-4">
+               <p className="break-words font-semibold">{memberSession.member.display_name}</p>
+               <p className="break-all text-sm text-[var(--p-muted)]">{memberSession.member.email}</p>
+@@ -385,7 +412,14 @@
+ 
+               {/* Google Material Outlined 断口描边输入框 */}
+               <div className="space-y-4">
+-                <div className="relative">
++                {role !== 'owner' ? <>
++                  <input className={OUTLINED_INPUT} required aria-label="账号" placeholder="外业账号" value={username} onChange={e => setUsername(e.target.value)} />
++                  {mode === 'register' && <>
++                    <input className={OUTLINED_INPUT} aria-label="手机" placeholder="手机号" value={phone} onChange={e => setPhone(e.target.value)} />
++                    <input className={OUTLINED_INPUT} aria-label="班组" placeholder="班组或片区" value={team} onChange={e => setTeam(e.target.value)} />
++                  </>}
++                  <p>外业账号需先完成 PC 配对，由值班员确认后接单。</p>
++                </> : <div className="relative">
+                   <label htmlFor="cl-auth-email" className={OUTLINED_LABEL}>邮箱账号</label>
+                   <input
+                     id="cl-auth-email"
+@@ -402,21 +436,21 @@
+                     className={OUTLINED_INPUT + ' pr-11'}
+                   />
+                   <RoleIcon className="pointer-events-none absolute top-1/2 right-3.5 size-4 -translate-y-1/2 text-[#2563EB]/75" />
+-                </div>
+-
+-                {mode === 'register' && (
++                </div>}
++
++                {role === 'owner' && mode === 'register' && (
+                   <div className="relative">
+                     <label htmlFor="cl-auth-code" className={OUTLINED_LABEL}>邮箱验证码</label>
+                     <input
+                       id="cl-auth-code"
+                       type="text"
+                       inputMode="numeric"
+-                      pattern="[0-9]{6,8}"
++                      pattern="[0-9]{6}"
+                       required
+-                      maxLength={8}
++                      maxLength={6}
+                       value={emailCode}
+-                      onChange={(e) => setEmailCode(e.target.value.replace(/\D/g, '').slice(0, 8))}
+-                      placeholder="邮箱中的数字验证码"
++                      onChange={(e) => setEmailCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
++                      placeholder="6 位数字验证码"
+                       autoComplete="one-time-code"
+                       disabled={submitting}
+                       className={OUTLINED_INPUT + ' pr-28 tabular-nums tracking-widest'}
+@@ -498,7 +532,7 @@
+         </div>
+ 
+         {/* Google 标志性底部双操作行 + 静谧页脚 */}
+-        {!pending && (
++        {!pending && staffSession?.staff.status !== 'pending' && (
+           <div className="space-y-4 pt-5">
+             <div className="flex items-center justify-between gap-2">
+               <button
+@@ -510,7 +544,7 @@
+                 }}
+                 className="pressable cursor-pointer whitespace-nowrap rounded-lg px-2 py-2 text-[13px] font-semibold text-[#2563EB] hover:bg-[#EFF6FF] dark:hover:bg-[#2563EB]/15"
+               >
+-                {mode === 'login' ? '没有账号？去邮箱注册' : '已有账号？返回登录'}
++                {mode === 'login' ? '没有账号？去注册' : '已有账号？返回登录'}
+               </button>
+               <button
+                 type="submit"
+@@ -569,7 +603,8 @@
+ }
+ 
+ export function ScreenRoleProfile({ role, onJump }: { role: UserRole; onJump: (screenId: string) => void }) {
+-  const { memberSession, memberSync, logout, tickets, surveys, bridge, refreshMember } = useChargeLinkLive()
++  const { staffSession, memberSession, memberSync, logout, tickets, surveys, bridge, refreshMember } = useChargeLinkLive()
++  const staff = staffSession?.staff.role === role ? staffSession.staff : null
+   const member = memberSession?.member.role === role ? memberSession.member : null
+   const meta = ROLE_META[role]
+   const Icon = meta.Icon
+@@ -580,7 +615,7 @@
+     : role === 'ops'
+       ? [{ title: '我的工单', value: ownTickets.length ? String(ownTickets.length) : '—', target: 'ops_tickets' }, { title: '场站监控', value: '查看', target: 'ops_monitor' }]
+       : [{ title: '实景采点', value: '采集', target: 'survey_capture' }, { title: '我的勘察记录', value: ownSurveys.length ? String(ownSurveys.length) : '—', target: 'survey_gallery' }]
+-  const syncText = !member ? '演练身份 · 不代表真实账号' : memberSync === 'online' ? '账号已与 PC 同步' : memberSync === 'checking' ? '正在校验账号…' : '离线缓存会话'
++  const syncText = staff ? STAFF_STATUS_LABEL[staff.status] : !member ? '演练身份 · 不代表真实账号' : memberSync === 'online' ? '账号已与 PC 同步' : memberSync === 'checking' ? '正在校验账号…' : '离线缓存会话'
+ 
+   return (
+     <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--p-bg)] text-[var(--p-ink)]">
+@@ -593,12 +628,12 @@
+               <Icon className="size-6" />
+             </span>
+             <div className="min-w-0">
+-              <h2 className="break-words text-xl font-bold">{member?.display_name || `演练${meta.short}`}</h2>
+-              <p className="break-all text-sm text-[var(--p-muted)]">{member?.email || '未登录真实账号'}</p>
++              <h2 className="break-words text-xl font-bold">{staff?.display_name || member?.display_name || `演练${meta.short}`}</h2>
++              <p className="break-all text-sm text-[var(--p-muted)]">{staff?.username || member?.email || '未登录真实账号'}</p>
+             </div>
+           </div>
+           <span className="inline-block rounded-full bg-[var(--p-brand-soft)] px-3 py-1 text-xs font-bold text-[var(--p-brand)]">
+-            {meta.short}{member ? '账号' : '演练'}
++            {meta.short}{staff || member ? '账号' : '演练'}
+           </span>
+           <p role="status" className="text-xs text-[var(--p-muted)]">{syncText}</p>
+           <dl className="space-y-2 text-sm">
+diff --git a/src/screens/ExtendedScreens.tsx b/src/screens/ExtendedScreens.tsx
+--- a/src/screens/ExtendedScreens.tsx
++++ b/src/screens/ExtendedScreens.tsx
+@@ -25,13 +25,13 @@
+ import { CameraCaptureSlot } from '@/components/CameraCaptureSlot'
+ import { Switch } from '@/components/liquid-glass/controls/Switch'
+ import { GlassActionButton } from '@/components/liquid-glass/glass-action-button'
+-import { GlassButton } from '@/components/liquid-glass/glass-button'
++import { DispatchCard } from '@/components/DispatchCard'
+ import { GlassCard } from '@/components/liquid-glass/glass-card'
+ import { GlassSlideToConfirm } from '@/components/liquid-glass/glass-slide-to-confirm'
+ import { GlassTabs } from '@/components/liquid-glass/glass-tabs'
+ import { toast } from '@/components/liquid-glass/glass-toast'
+ import { HomeBarOnly, NavHeader, OwnerTabBar, PhoneThemeButton, StatusBar, useMobileRuntime } from '@/components/PhoneChrome'
+-import { RouteNodes } from '@/components/RouteNodes'
++import { dispatchView } from '@/lib/dispatch'
+ import { TactileStepper } from '@/components/TactileStepper'
+ import { useChargeLinkLive } from '@/data/appState'
+ import { sleep, WEIDU_STATIONS } from '@/data/stations'
+@@ -532,79 +532,62 @@
+   )
+ }
+ 
+-/* 改道先给出收益与路线，再提供地图与原有回执操作。 */
+ export function Screen08Dispatch() {
+-  const { bridge, lockedGuns, pcDispatch, acceptPcDispatch, dismissPcDispatch } = useChargeLinkLive()
+-  const [skipped, setSkipped] = useState(false)
++  const { bridge, pcDispatch: item, acceptPcDispatch, dismissPcDispatch } = useChargeLinkLive()
+   const [recenterTick, setRecenterTick] = useState(0)
+-  const lockedList = lockedGuns.map((gun) => gun.gunId).join('、') || pcDispatch.bayId || 'D09'
+-
++  const { name, coords, coupon, reroute } = dispatchView(item)
++  const accepted = item.driverAck?.action === 'accepted'
++  const canReply = item.demo || bridge.connected
++  let confirm = '滑动确认已读'
++  if (coupon && item.voucherYuan) confirm = '滑动领取优惠'
++  if (item.demo) confirm = '滑动模拟确认'
+   return (
+     <>
+       <StatusBar />
+-      <NavHeader title="改道建议" right={<span className="cl-caption">{bridge.connected ? 'PC 在线' : '演练'}</span>} />
+-      <div className="p-scroll flex flex-1 flex-col gap-3 px-4 pt-3 pb-3">
+-        {skipped ? (
+-          <div className="cl-sheet space-y-3 p-4">
+-            <p className="cl-section-title">已忽略，继续前往原站</p>
+-            <GlassButton material="tinted" size="md" onClick={() => setSkipped(false)}>重新查看</GlassButton>
+-          </div>
+-        ) : (
++      <NavHeader title="调度消息" right={<span className="cl-caption">{item.demo ? '演练' : item.ticketRef}</span>} />
++      <div className="p-scroll flex flex-1 flex-col gap-3 px-4 py-3" key={item.key}>
++        {!item.active ? <p className="cl-sheet p-5 text-center">暂无待处理的调度消息</p> : (
+           <>
+-            <section aria-label="改道收益" className="cl-sheet space-y-3 p-3.5">
+-              <div className="flex items-end justify-between gap-3">
+-                <div>
+-                  <p className="cl-caption">预计节省</p>
+-                  <p className="cl-number text-[40px] leading-none font-bold text-[var(--p-brand)]">{pcDispatch.saveMin}<span className="ml-1.5 text-base">分钟</span></p>
+-                </div>
+-                <span className="rounded-full bg-[var(--p-ok-soft)] px-3 py-1.5 text-sm font-semibold text-[var(--p-ok)]">赠 ¥{pcDispatch.voucherYuan} 券</span>
+-              </div>
+-              <RouteNodes
+-                top={`${pcDispatch.fromStation} · 预计等 ${pcDispatch.waitMin} 分`}
+-                bottom={`${pcDispatch.toStation} · 备选站`}
+-                topColor="var(--p-err)"
+-                bottomColor="var(--p-brand)"
+-              />
+-              <p className="cl-caption flex gap-1.5 border-t border-[var(--p-line)] pt-2.5">
+-                <Lock aria-hidden className="mt-0.5 size-3.5 shrink-0 text-[var(--p-err)]" />
+-                <span>{pcDispatch.reason || `原站 ${lockedList} 枪故障封锁，建议分流`}</span>
+-              </p>
+-              <p className="cl-caption">原站负荷 {pcDispatch.loadPct}%</p>
+-            </section>
+-            <AmapView compact mode="dispatch" recenterSignal={recenterTick}>
+-              <div className="absolute top-2 right-2 z-10">
+-                <GlassButton size="sm" aria-label="回中定位" onClick={() => setRecenterTick((tick) => tick + 1)}><Target /></GlassButton>
+-              </div>
+-            </AmapView>
++            <DispatchCard item={item} />
++            {coords ? (
++              <>
++                <AmapView compact className="pc-map" mode="dispatch" dispatchPoint={coords} recenterSignal={recenterTick}
++                  preferFallback={!navigator.onLine}
++                  fallback={<div className="absolute inset-0 grid place-content-center gap-1 text-center text-sm">
++                    <strong>地图暂不可用</strong><span>高德坐标 · {coords.map(n => n.toFixed(5)).join(', ')}</span>
++                  </div>}>
++                  <button className="ev-icon-button absolute right-2 bottom-2 z-10" aria-label="回到目标站"
++                    onClick={() => setRecenterTick(tick => tick + 1)}><Target size={18} /></button>
++                </AmapView>
++                <button className="ev-primary w-full shrink-0" onClick={() => {
++                  if (!triggerNativeAmapNavi({ short: name, lngLat: coords })) toast.info('请在手机高德地图中打开')
++                }}><Route size={18} />导航到{reroute ? '推荐站' : '该站'}</button>
++              </>
++            ) : (
++              <section className="cl-sheet space-y-2 p-4 text-sm">
++                <p>未确认站点坐标，请核对站名后再出发。</p>
++                {name && <a className="ev-primary" href={'https://uri.amap.com/search?city=许昌&keyword=' + encodeURIComponent(name)}>
++                  在高德搜索站名
++                </a>}
++              </section>
++            )}
++            {accepted && <p role="status" className="cl-sheet p-3 text-center text-sm">
++              {item.demo ? '本机演练已确认' : 'PC 已收到回执'}{item.voucherYuan > 0 && ' · ¥' + item.voucherYuan + ' 券'}
++            </p>}
++            {!accepted && !canReply && <p className="cl-caption">重新连接 PC 后可提交回执</p>}
+           </>
+         )}
+       </div>
+-      {!skipped && (
+-        <footer aria-label="改道操作" className="shrink-0 overflow-x-clip px-4 pb-2">
++      {item.active && !item.decision && !accepted && canReply && (
++        <footer className="shrink-0 px-4 pb-2" key={'reply-' + item.key}>
+           <div className="cl-sheet flex items-center gap-2 p-2.5">
+-            <button
+-              type="button"
+-              className="pressable min-h-11 shrink-0 rounded-full px-3 text-sm font-semibold"
+-              onClick={() => { dismissPcDispatch(); setSkipped(true) }}
+-            >
+-              忽略
+-            </button>
++            <button className="min-h-11 shrink-0 px-3 text-sm font-semibold" onClick={dismissPcDispatch}>忽略</button>
+             <div className="min-w-0 flex-1">
+-              <GlassSlideToConfirm
+-                size="md"
+-                shimmer={false}
+-                className="text-[var(--p-sub)]"
++              <GlassSlideToConfirm size="md" shimmer={false} className="text-[var(--p-sub)]"
+                 fillClassName="bg-[var(--p-action)] text-[var(--p-action-ink)]"
+-                pendingLabel="提交回执"
+-                successLabel={`已领 ¥${pcDispatch.voucherYuan} 券`}
+-                resetAfter={2600}
+-                onConfirm={async () => {
+-                  await acceptPcDispatch()
+-                  triggerNativeAmapNavi(WEIDU_STATIONS[1])
+-                  toast.success(`已领取 ¥${pcDispatch.voucherYuan} 券`)
+-                }}
+-              >
+-                滑动领券并改道
++                pendingLabel="提交回执" successLabel="已确认" onConfirm={acceptPcDispatch}
++                onConfirmError={() => toast.error('PC 未确认，请刷新后重试')}>
++                {confirm}
+               </GlassSlideToConfirm>
+             </div>
+           </div>
+diff --git a/src/screens/OpsScreens.tsx b/src/screens/OpsScreens.tsx
+--- a/src/screens/OpsScreens.tsx
++++ b/src/screens/OpsScreens.tsx
+@@ -1,4 +1,4 @@
+-import { useState } from 'react'
++import { useEffect, useState } from 'react'
+ import {
+   BellRing,
+   Camera,
+@@ -37,12 +37,13 @@
+ 
+ /* ── 运维 Tab 1：故障工单列表（实时同步车主拍照上报与 PC 监控台状态） ── */
+ export function ScreenOpsTickets({ onJump }: ScreenProps) {
+-  const { tickets, bridge, setActiveTicketId, refreshBridgeSync, memberSession } = useChargeLinkLive()
+-  const [mineOnly, setMineOnly] = useState(false)
++  const { tickets, bridge, setActiveTicketId, refreshBridgeSync, memberSession, staffSession, mineOnly, setMineOnly } = useChargeLinkLive()
+   const [filter, setFilter] = useState<'active' | 'all' | 'resolved'>('active')
++  const actorId = staffSession?.staff.staff_id || memberSession?.member.member_id || ''
++  const isPendingStaff = staffSession?.staff.status === 'pending'
+ 
+   const filtered = tickets.filter((t) => {
+-    if (mineOnly && (!memberSession || t.assignee_id !== memberSession.member.member_id)) return false
++    if (mineOnly && (!actorId || (t.assignee_staff_id || t.assignee_id) !== actorId)) return false
+     if (filter === 'active') return t.status !== 'RESOLVED'
+     if (filter === 'resolved') return t.status === 'RESOLVED'
+     return true
+@@ -109,7 +110,7 @@
+           })}
+         </div>
+ 
+-        <button type="button" aria-pressed={mineOnly} onClick={() => setMineOnly(!mineOnly)} className="min-h-11 rounded-xl border border-[var(--p-line)] bg-[var(--p-surface)] px-3 text-sm font-semibold text-[var(--p-brand)]">{mineOnly ? '✓ ' : ''}指派给我{!memberSession ? '（演练身份无委派）' : ''}</button>
++        <button type="button" disabled={Boolean(staffSession)} aria-pressed={Boolean(staffSession) || mineOnly} onClick={() => setMineOnly(!mineOnly)} className="min-h-11 rounded-xl border border-[var(--p-line)] bg-[var(--p-surface)] px-3 text-sm font-semibold text-[var(--p-brand)]">{staffSession || mineOnly ? '✓ ' : ''}指派给我{!actorId ? '（演示态无委派）' : isPendingStaff ? '（待 PC 确认）' : ''}</button>
+         {filtered.length === 0 ? (
+           <div className="flex flex-1 flex-col items-center justify-center gap-2 rounded-[22px] border border-dashed border-[var(--p-line)] bg-[var(--p-surface)] py-12 text-center">
+             <Check className="size-6 text-[var(--p-ok)]" />
+@@ -145,7 +146,7 @@
+                     </span>
+                   </div>
+ 
+-                  <p className="break-words text-xs text-[var(--p-brand)]">PC 委派 · {t.assignee_name || t.assignee_email || (t.assignee_id ? '已指派成员' : '未指派')}</p>
++                  <p className="break-words text-xs text-[var(--p-brand)]">PC 委派 · {(t.assignee_staff_id ? t.operator_id : '') || t.assignee_name || t.assignee_email || (t.assignee_staff_id || t.assignee_id ? '已指派成员' : '未指派')}</p>
+                   <div className="flex items-center gap-2.5">
+                     {firstPhoto ? (
+                       <img
+@@ -209,12 +210,20 @@
+   const { tickets, activeTicketId, bridge, submitRepairReport } = useChargeLinkLive()
+   const [afterPhoto, setAfterPhoto] = useState<string | null>(null)
+   const [afterKb, setAfterKb] = useState(0)
+-  const [selectedTags, setSelectedTags] = useState<string[]>(['更换枪头', '通信重连'])
++  const [selectedTags, setSelectedTags] = useState<string[]>([])
++  const [note, setNote] = useState('')
+ 
+   const targetTicket =
+     tickets.find((t) => t.ticket_id === activeTicketId) ||
+     tickets.find((t) => t.status !== 'RESOLVED') ||
+     tickets[0]
++
++  useEffect(() => {
++    setNote('')
++    setSelectedTags([])
++    setAfterPhoto(null)
++    setAfterKb(0)
++  }, [targetTicket?.ticket_id, targetTicket?.repair_reject_reason])
+ 
+   const isLocked = targetTicket?.bay_sealed === true && targetTicket.status !== 'RESOLVED'
+   const canReport = Boolean(targetTicket && targetTicket.status !== 'RESOLVED')
+@@ -232,7 +241,7 @@
+     : null
+ 
+   const toggleTag = (t: string) => {
+-    setSelectedTags((prev) => (prev.includes(t) ? (prev.length > 1 ? prev.filter((x) => x !== t) : prev) : [...prev, t]))
++    setSelectedTags((prev) => (prev.includes(t) ? prev.filter((x) => x !== t) : [...prev, t]))
+   }
+ 
+   const repairActions = [
+@@ -366,7 +375,9 @@
+           </div>
+         </div>
+ 
+-        {/* 仅同步现场处置记录，待 PC 审核。 */}
++        {targetTicket?.repair_reject_reason && <p role="alert">请返工 · {targetTicket.repair_reject_reason}</p>}
++        <textarea aria-label="处置说明" className="cl-sheet w-full p-3" value={note} onChange={e => setNote(e.target.value)}
++          maxLength={500} placeholder="上传修后实拍，并选择动作或填写处置说明" />
+         <div className="flex justify-center pt-0.5">
+           <GlassActionButton
+             material="tinted"
+@@ -381,14 +392,23 @@
+                 onJump('ops_tickets')
+                 return
+               }
++              if (!afterPhoto || (!selectedTags.length && !note.trim())) {
++                toast.error('请上传实拍，并选择动作或填写说明')
++                return
++              }
+               const synced = await submitRepairReport({
+                 ticketId: targetTicket.ticket_id,
+-                remark: `现场处置：${selectedTags.join('、')}`,
++                remark: note.trim(),
+                 afterPhotos: afterPhoto ? [afterPhoto] : [],
+                 repairActions: selectedTags,
+               })
+               if (synced) toast.success('处置记录已上报，等待 PC 核实')
+-              else toast.info('本次已记录，尚未同步 PC')
++              else {
++                toast.info('尚未同步 PC，请检查连接后重试')
++                return
++              }
++              setNote('')
++              setSelectedTags([])
+               setAfterPhoto(null)
+               setAfterKb(0)
+             }}
+@@ -405,7 +425,7 @@
+ 
+ /* ── 运维 Tab 3：场站监控与 PC 改道回传 ── */
+ export function ScreenOpsMonitor({ onJump }: ScreenProps) {
+-  const { lockedGuns, triggerPcDispatch, pcDispatch } = useChargeLinkLive()
++  const { lockedGuns } = useChargeLinkLive()
+   const [selectedId, setSelectedId] = useState('heneng')
+ 
+   return (
+@@ -468,38 +488,6 @@
+           })}
+         </div>
+ 
+-        {/* 一键向车主下发 PC 动态改道调度 */}
+-        <div className="flex items-center justify-between gap-2 rounded-[20px] border border-[var(--p-line)] bg-[var(--p-brand-soft)] p-3">
+-          <div className="min-w-0">
+-            <div className="flex items-center gap-1.5 whitespace-nowrap text-xs font-extrabold text-[var(--p-brand)]">
+-              <BellRing className="size-3.5 shrink-0" />
+-              <span>改道通知</span>
+-            </div>
+-            <div className="mt-0.5 truncate whitespace-nowrap text-xs text-[var(--p-sub)]">
+-              {pcDispatch.driverAck?.action === 'accepted'
+-                ? '车主已接单改道 → 亨源通超充'
+-                : '给车主发送改道建议 · ¥8 券'}
+-            </div>
+-          </div>
+-          <button
+-            type="button"
+-            onClick={async () => {
+-              await triggerPcDispatch({
+-                fromStation: '何能超充',
+-                toStation: '亨源通小鹏超充',
+-                bayId: lockedGuns[0]?.gunId || 'D09',
+-                voucherYuan: 8,
+-                saveMin: 19,
+-                reason: `${lockedGuns[0]?.gunId || 'D09'} 枪故障封锁 · 运维协同 PC 下发分流`,
+-              })
+-              toast.success('已向车主端推送改道弹窗', { description: '同步更新 PC 监控台调度状态' })
+-            }}
+-            className="pressable shrink-0 cursor-pointer whitespace-nowrap rounded-full bg-[var(--p-action)] px-3 py-1.5 text-xs font-bold text-[var(--p-action-ink)]"
+-          >
+-            推送改道
+-          </button>
+-        </div>
+-
+         <AmapView compact mode="home" selectedId={selectedId} onSelectStation={setSelectedId} styleVariant="whitesmoke" />
+       </div>
+ 
+diff --git a/src/screens/OwnerScreens.tsx b/src/screens/OwnerScreens.tsx
+--- a/src/screens/OwnerScreens.tsx
++++ b/src/screens/OwnerScreens.tsx
+@@ -17,7 +17,6 @@
+   Target,
+   Volume2,
+   Wallet,
+-  X,
+   Zap,
+ } from 'lucide-react'
+ 
+@@ -32,6 +31,7 @@
+ import { TactileStepper } from '@/components/TactileStepper'
+ import { useChargeLinkLive } from '@/data/appState'
+ import { computeFinderRows, sleep, WEIDU_STATIONS } from '@/data/stations'
++import { dispatchView } from '@/lib/dispatch'
+ import { triggerNativeAmapNavi } from '@/lib/amap'
+ 
+ interface ScreenProps {
+@@ -40,7 +40,8 @@
+ 
+ /* 地图就绪时保留真实站点，失败时以已有站点画点位示意。 */
+ export function Screen01Home({ onJump }: ScreenProps) {
+-  const { bridge, lockedGuns, pcDispatch, dismissPcDispatch, triggerPcDispatch } = useChargeLinkLive()
++  const { bridge, lockedGuns, pcDispatch, triggerPcDispatch } = useChargeLinkLive()
++  const notice = dispatchView(pcDispatch)
+   const { darkPhone, aiStationSelection, selectFaultReportTarget } = useMobileRuntime()
+   const [pinId, setPinId] = useState(() => aiStationSelection?.id ?? 'heneng')
+   const [query, setQuery] = useState('')
+@@ -178,19 +179,27 @@
+           </div>
+         )}
+ 
+-        {pcDispatch.active ? (
++        {pcDispatch.active && (
+           <div className="cl-sheet flex items-center gap-2 p-3">
+             <BellRing aria-hidden className="size-4 shrink-0 text-[var(--p-brand)]" strokeWidth={1.8} />
+             <button type="button" onClick={() => onJump('s08')} className="pressable min-h-11 min-w-0 flex-1 text-left">
+-              <span className="block font-bold">{bridge.connected ? '改道建议' : '改道演练'} · 省 {pcDispatch.saveMin} 分</span>
+-              <span className="cl-caption block break-words">{pcDispatch.fromStation} → {pcDispatch.toStation}</span>
++              <span className="block font-bold">{notice.title} · {pcDispatch.driverAck ? '已确认' : '查看详情'}</span>
++              <span className="cl-caption block break-words">{notice.name || pcDispatch.reason}</span>
+             </button>
+-            <button type="button" aria-label="暂时收起调度推送" onClick={dismissPcDispatch} className="pressable grid size-11 shrink-0 place-items-center text-[var(--p-muted)]">
+-              <X aria-hidden className="size-4" strokeWidth={1.8} />
+-            </button>
+-          </div>
+-        ) : (
+-          <button type="button" onClick={() => void triggerPcDispatch()} className="cl-sheet pressable min-h-11 px-3 text-left text-sm">改道演练</button>
++          </div>
++        )}
++        {(!pcDispatch.active || pcDispatch.demo) && (
++          <section className="cl-sheet p-3">
++            <h2 className="cl-caption mb-2">本机演练 · 预览 PC 消息</h2>
++            <div className="grid grid-cols-2 gap-2 text-sm font-semibold text-[var(--p-brand)]">
++              <button className="min-h-11 rounded-xl bg-[var(--p-brand-soft)]" onClick={() => void triggerPcDispatch({
++                kind: 'OFFPEAK', reason: '晚间错峰充电优惠，可在本站使用。', bayId: '',
++              })}>优惠</button>
++              <button className="min-h-11 rounded-xl bg-[var(--p-brand-soft)]" onClick={() => void triggerPcDispatch({
++                kind: 'RECOMMEND', reason: '充电已结束，请及时移车。', voucherYuan: 0,
++              })}>提醒</button>
++            </div>
++          </section>
+         )}
+       </div>
+       <OwnerTabBar active="home" onSelect={onJump} />
+diff --git a/src/screens/SurveyScreens.tsx b/src/screens/SurveyScreens.tsx
+--- a/src/screens/SurveyScreens.tsx
++++ b/src/screens/SurveyScreens.tsx
+@@ -47,10 +47,11 @@
+ 
+ /* ── 勘察 Tab 1：外业勘察任务地图与点位清单 ── */
+ export function ScreenSurveyTasks({ onJump }: ScreenProps) {
+-  const { surveys, activeSurveyStationId, setActiveSurveyStationId, bridge, memberSession } = useChargeLinkLive()
+-  const [mineOnly, setMineOnly] = useState(false)
++  const { surveys, activeSurveyStationId, setActiveSurveyStationId, bridge, memberSession, staffSession, mineOnly, setMineOnly } = useChargeLinkLive()
++  const actorId = staffSession?.staff.staff_id || memberSession?.member.member_id || ''
++  const isPendingStaff = staffSession?.staff.status === 'pending'
+   const recordedSites = new Set(surveys.map((s) => resolveSurveySiteId(s)))
+-  const visibleSites = SURVEY_SITES.filter((site) => !mineOnly || (memberSession && surveys.some((record) => resolveSurveySiteId(record) === site.id && record.assignee_id === memberSession.member.member_id)))
++  const visibleSites = SURVEY_SITES.filter((site) => !mineOnly || (actorId && surveys.some((record) => resolveSurveySiteId(record) === site.id && (record.assignee_staff_id || record.assignee_id) === actorId)))
+ 
+   return (
+     <div className="relative flex flex-1 flex-col overflow-hidden bg-[var(--p-bg)]">
+@@ -71,12 +72,12 @@
+           <span className="cl-caption">{SURVEY_SITES.filter((site) => recordedSites.has(site.id)).length} / {SURVEY_SITES.length} 有记录</span>
+         </div>
+ 
+-        <button type="button" aria-pressed={mineOnly} onClick={() => setMineOnly(!mineOnly)} className="min-h-11 rounded-xl border border-[var(--p-line)] bg-[var(--p-surface)] px-3 text-sm font-semibold text-[var(--p-brand)]">{mineOnly ? '✓ ' : ''}指派给我{!memberSession ? '（演练身份无委派）' : ''}</button>
++        <button type="button" aria-pressed={mineOnly} onClick={() => setMineOnly(!mineOnly)} className="min-h-11 rounded-xl border border-[var(--p-line)] bg-[var(--p-surface)] px-3 text-sm font-semibold text-[var(--p-brand)]">{mineOnly ? '✓ ' : ''}指派给我{!actorId ? '（演示态无委派）' : isPendingStaff ? '（待 PC 确认）' : ''}</button>
+         {visibleSites.length === 0 && <p className="py-6 text-center text-sm text-[var(--p-muted)]">暂无指派给我的点位</p>}
+         <div className="space-y-2">
+           {visibleSites.map((site) => {
+             const done = recordedSites.has(site.id)
+-            const assignment = surveys.find((record) => resolveSurveySiteId(record) === site.id && record.assignee_id)
++            const assignment = surveys.find((record) => resolveSurveySiteId(record) === site.id && (record.assignee_staff_id || record.assignee_id))
+             const stInfo = WEIDU_STATIONS.find((w) => w.id === site.id)
+             return (
+               <div
+@@ -101,7 +102,7 @@
+                   <div className="mt-1 truncate whitespace-nowrap text-xs text-[var(--p-muted)] tabular-nums">
+                     {site.road} · S08 直流 {site.s08Dc} / 交流 {site.s08Ac} · {stInfo ? `${stInfo.distKm}km` : '魏都区'}
+                   </div>
+-                  <p className="mt-1 break-words text-xs text-[var(--p-brand)]">PC 委派 · {assignment?.assignee_name || assignment?.assignee_email || (assignment?.assignee_id ? '已指派成员' : '未指派')}</p>
++                  <p className="mt-1 break-words text-xs text-[var(--p-brand)]">PC 委派 · {(assignment?.assignee_staff_id ? assignment.surveyor_id : '') || assignment?.assignee_name || assignment?.assignee_email || (assignment?.assignee_staff_id || assignment?.assignee_id ? '已指派成员' : '未指派')}</p>
+                 </div>
+                 <button
+                   type="button"

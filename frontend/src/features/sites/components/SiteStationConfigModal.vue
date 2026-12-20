@@ -42,6 +42,7 @@ watch(
         : 1000
     }
   },
+  { immediate: true },
 )
 
 function selectTier(tierKey) {

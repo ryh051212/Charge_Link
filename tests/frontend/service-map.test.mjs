@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { computed, effectScope, nextTick, ref } from 'vue'
+import { useServiceMapLayers } from '../../frontend/src/features/service/composables/useServiceMapLayers.js'
 import {
   classifyServiceStation,
   computePopoverWireLayout,
@@ -74,6 +76,63 @@ const SAMPLE_GEOJSON = {
     },
   ],
 }
+
+test('选址切入工作台并同步选站时，每个标记只更新一次，返回时仍遵守选址范围', async t => {
+  const tab = ref('sites')
+  const hasSavedRange = ref(false)
+  const writes = []
+  class Marker {
+    on() {}
+    show() { this.visible = true }
+    hide() { this.visible = false }
+    setOptions(options) { writes.push(options) }
+  }
+  let markers
+  class OverlayGroup {
+    constructor(items) { markers = items }
+    hide() {}
+  }
+  t.mock.method(globalThis, 'fetch', async () => Response.json(SAMPLE_GEOJSON))
+  const scope = effectScope()
+  const layers = scope.run(() => useServiceMapLayers({
+    getMap: () => ({ add() {}, remove() {} }),
+    getAMap: () => ({ CircleMarker: Marker, OverlayGroup }),
+    isUnmounted: () => false,
+    isMonitoringTab: computed(() => tab.value === 'monitoring'),
+    isSitesTab: computed(() => tab.value === 'sites'),
+    isInboxTab: computed(() => tab.value === 'inbox'),
+    getSiteSelectionContext: () => ({ hasSavedRange: hasSavedRange.value }),
+    getSiteShowServiceVoronoi: () => false,
+    dayType: () => 'weekday',
+    timePeriod: () => 'morning',
+    activeMeasureTool: () => '',
+    darkTheme: () => false,
+    updateSelectedServiceStationProjection() {},
+  }))
+  t.after(() => {
+    scope.stop()
+    layers.dispose()
+  })
+  layers.stationsVisible.value = true
+  await layers.loadWeiduStations()
+  assert.equal(layers.stationsError.value, '')
+  assert.equal(markers[0].visible, true)
+  assert.equal(markers[1].visible, false)
+  writes.length = 0
+  tab.value = 'inbox'
+  layers.selectedServiceStationId.value = 'st-open'
+  await nextTick()
+  assert.equal(writes.length, markers.length)
+  assert.ok(writes[0].radius > writes[1].radius)
+  assert.ok(markers.every(marker => marker.visible))
+  tab.value = 'sites'
+  hasSavedRange.value = true
+  await nextTick()
+  assert.ok(markers.every(marker => !marker.visible))
+  hasSavedRange.value = false
+  await nextTick()
+  assert.equal(markers[0].visible, true)
+})
 
 test('classifyServiceStation and summarizeServiceStations distinguish available, unavailable, and review stations', () => {
   const available = classifyServiceStation(SAMPLE_GEOJSON.features[0])

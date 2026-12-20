@@ -50,7 +50,7 @@ test('normalizeBayCode 与 matchStationToRecord 兼容移动端缩写与坐标�
 
 test('getStationLockedBays 过滤已解决工单并提取实况封枪状态', () => {
   const reports = [
-    { id: 1, ticket_code: 'CL-1208-001', station_id: 'heneng', bay_id: 'D04', status: 'pending', dispatch_stage: 'OPEN', fault_labels: ['无法启动'] },
+    { id: 1, bay_sealed: true, ticket_code: 'CL-1208-001', station_id: 'heneng', bay_id: 'D04', status: 'pending', dispatch_stage: 'OPEN', fault_labels: ['无法启动'] },
     { id: 2, ticket_code: 'CL-1208-002', station_id: 'heneng', bay_id: 'D02', status: 'resolved', dispatch_stage: 'RESOLVED', fault_labels: ['地锁失灵'] },
     { id: 3, ticket_code: 'CL-1208-003', station_id: 'xpeng', bay_id: 'D01', status: 'pending', dispatch_stage: 'OPEN', fault_labels: ['离线'] },
   ]
@@ -131,6 +131,23 @@ test('useMobileCollabState 实时响应 SSE 封枪、解封、改道回执与外
     },
   })
   assert.equal(getStationOwnerLockedBays(ST_HENENG, collab.bayLocks.value).length, 0)
+})
+
+test('重复进入工作台保留空列表引用，服务端清空时仍移除旧记录', async (t) => {
+  let items = []
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ items, history: [] }))
+  const collab = useMobileCollabState()
+  const lists = [collab.openFaultReports, collab.fieldSurveys, collab.bayLocks]
+  const initial = lists.map(list => list.value)
+  await collab.refreshCollabState()
+  lists.forEach((list, index) => assert.equal(list.value, initial[index]))
+
+  items = [{ id: 1, status: 'ACTIVE' }]
+  await collab.refreshCollabState()
+  for (const list of lists) assert.equal(list.value.length, 1)
+  items = []
+  await collab.refreshCollabState()
+  for (const list of lists) assert.deepEqual(list.value, [])
 })
 
 test('刷新期间保留新收到的报错和勘察，并防止旧快照恢复已删除或释放的记录', async (t) => {

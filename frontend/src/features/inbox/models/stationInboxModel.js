@@ -4,6 +4,7 @@ import {
   extractStationCoord,
   findStationInList,
   getStationLatestSurvey,
+  hasValidRepairReport,
   matchStationToRecord,
   normalizeBayCode,
 } from '../../service/composables/useMobileCollabState.js'
@@ -17,10 +18,11 @@ import {
 // 2. 复用 stationTwinSim.js 的确定性单站逐枪状态机生成真实枪位矩阵，再叠加后端移动端报错单、车主锁桩、外业勘察与 PC 人工纠偏；
 // 3. 严格区分真实后端回传（PostgreSQL/SSE）与本地演练模拟回传，以及缺失值 null 与已知零值 0。
 
-export const OWNER_REPORT_GATE = 3
+export const OWNER_REPORT_GATE = 1
 export const DEFAULT_FENCE_MAX_OFFSET = 25
 
 export const INBOX_ROLES = {
+  pc: { name: '值班台', glyph: '台', side: '桌面端', hint: '人工建单' },
   owner: { name: '车主', glyph: '车', side: '车主端', hint: '锁桩 · 占位 · 现场报错' },
   ops: { name: '运维', glyph: '运', side: '运维端', hint: '封枪 · 检修 · 实况核验' },
   survey: { name: '勘察', glyph: '勘', side: '勘察端', hint: '实拍 · 围栏 · 选址核验' },
@@ -79,6 +81,26 @@ export const INBOX_FAULT_TYPES = [
   '误报（现场正常）',
 ]
 
+function reportActions(report, isOccupied) {
+  if (report.bay_sealed === true) {
+    if (!hasValidRepairReport(report)) return []
+    return [{ key: 'unseal', label: '验收解封' }]
+  }
+  if (!['device_fault', 'offline', 'occupied'].includes(report.category)) {
+    return [{ key: 'reply', label: '回复车主说明' }]
+  }
+  if (isOccupied) {
+    return [
+      { key: 'toOps', label: '通知运维清场', note: '生成运维现场清场单' },
+      { key: 'reply', label: '回复车主进度', note: '标记已阅并回执' },
+    ]
+  }
+  return [
+    { key: 'seal', label: '确认封枪', note: '封锁此枪' },
+    { key: 'needmore', label: '驳回补件', note: '要求补拍铭牌与故障码' },
+  ]
+}
+
 export const INBOX_BAY_ACTIONS = {
   charging: [
     { key: 'pushProgress', role: 'owner', label: '推送进度', push: true },
@@ -100,13 +122,10 @@ export const INBOX_BAY_ACTIONS = {
   ],
   fault: [
     { key: 'dispatchRepair', role: 'ops', label: '派修复单', task: '现场检修' },
-    { key: 'toSurvey', role: 'survey', label: '现场复核', task: '现场复核' },
-    { key: 'unseal', role: 'ops', label: '确认解封', control: true },
   ],
   blocked: [
     { key: 'dispatchClear', role: 'ops', label: '派清场单', task: '占位清场' },
     { key: 'pushMoveOwner', role: 'owner', label: '提醒挪车', push: true },
-    { key: 'toSurvey', role: 'survey', label: '现场复核', task: '现场复核' },
   ],
   offline: [
     { key: 'dispatchInspect', role: 'ops', label: '离线巡检', task: '离线巡检' },
@@ -124,26 +143,13 @@ export const INBOX_ACTION_ROLE = {
   revertCover: 'ops',
   adopt: 'survey',
   prospect: 'survey',
-  needmore: 'survey',
+  needmore: 'owner',
   reply: 'owner',
   offpeak: 'owner',
   redeem: 'owner',
 }
 
-export const INBOX_STAFF_POOL = {
-  ops: [
-    { id: 'ops-li', name: '李工', role: 'ops', team: '运维一组', dist: '1.1 km', load: '空闲可立即出发', busy: false, phone: '138****4102' },
-    { id: 'ops-wang', name: '王工', role: 'ops', team: '运维二组', dist: '1.8 km', load: '1 单在途 · 约 18m', busy: true, phone: '139****7721' },
-    { id: 'ops-zhao', name: '赵工', role: 'ops', team: '夜班机动运维', dist: '2.4 km', load: '空闲 · 配备工具车', busy: false, phone: '136****9085' },
-    { id: 'ops-pool', name: '待指派（广播抢单池）', role: 'ops', team: '自动派发', dist: '3 km 内', load: '同步推送至 3 名在线运维', busy: false, phone: '' },
-  ],
-  survey: [
-    { id: 'sv-zhou', name: '周工', role: 'survey', team: '勘察核验组', dist: '0.9 km', load: '空闲 · 距站最近', busy: false, phone: '137****6310' },
-    { id: 'sv-chen', name: '陈工', role: 'survey', team: '勘察核验组', dist: '2.1 km', load: '1 单在途 · 约 20m', busy: true, phone: '135****8824' },
-    { id: 'sv-lin', name: '林工', role: 'survey', team: '站区巡检', dist: '1.4 km', load: '空闲 · 携高清终端', busy: false, phone: '150****2193' },
-    { id: 'ops-li-sv', name: '李工（运维兼核查）', role: 'ops', team: '运维协同', dist: '1.1 km', load: '可现场兼做复核取证', busy: false, phone: '138****4102' },
-  ],
-}
+
 
 export const INBOX_TASK_STATUS_DOT = {
   待接单: 'warn',
@@ -159,9 +165,69 @@ export const INBOX_TASK_RANK = {
   已完成: 3,
 }
 
+// 设备故障上报在确认前进入核实队列，不改变枪位运行状态或可用容量。
+export function isUnverifiedFault(record) {
+  return record?.sourceKind === 'backend_fault'
+    && record.status !== 'closed'
+    && record.raw?.event === 'fault.reported'
+    && record.raw.backend?.bay_sealed !== true
+}
+
+/**
+ * 判定一条回传记录是否归入「回传处理单」模块及其细分桶：
+ * - resolved：已解决 / 已闭环记录（含后端已结单、已验收、已入库与已释放记录）
+ * - repair：情况修复回传（运维已提交修复报告单待验收）
+ * - survey：勘察回传（外业站点/地块勘察与核验）
+ * - aftersales：其他售后与纠错（价格/位置/服务反馈及枪号冲突、围栏漂移纠错）
+ * - null：未解决的实时故障、占位与预约锁桩，统一归入右侧「移动端信息」侧边栏与单枪处置区
+ */
+export function classifyInboxTriageBucket(record) {
+  if (!record) return null
+  if (record.status === 'closed') return 'resolved'
+
+  const backend = record.raw?.backend
+  if (
+    hasValidRepairReport(backend)
+    || Boolean(backend?.repair_submitted_at)
+    || (Array.isArray(record.flags) && record.flags.includes('待验收'))
+    || (Array.isArray(record.actions) && record.actions.some(a => a.key === 'unseal'))
+  ) {
+    return 'repair'
+  }
+
+  if (
+    record.sourceKind === 'backend_survey'
+    || record.sourceKind === 'curated_plot'
+    || record.role === 'survey'
+  ) {
+    return 'survey'
+  }
+
+  if (record.uploadIssue) return 'aftersales'
+
+  if (record.sourceKind === 'backend_fault') {
+    const cat = String(backend?.category || '').trim()
+    if (cat && !['device_fault', 'offline', 'occupied'].includes(cat)) {
+      return 'aftersales'
+    }
+  }
+
+  return null
+}
+
+function hasOpenReport(snap) {
+  return snap.unread > 0 || snap.pending > 0 || snap.needmore > 0
+    || (Array.isArray(snap.reps) && snap.reps.some(r => r && r.status !== 'closed'))
+}
+
+export function isAbnormalStation(snap) {
+  return snap.fault > 0 || snap.unverifiedFaults > 0 || snap.uploadIssues > 0
+    || snap.blocked > 0 || snap.queue > 0 || snap.fullStationSealed || hasOpenReport(snap)
+}
+
 // 现场异常筛选（默认仅展示异常站点，不展示正常态；如需查看正常站可手动切至「全部站点」） × 处置进度筛选（3 项）
 export const INBOX_FIELD_CHANNELS = [
-  { id: 'abnormal', name: '异常站点', test: st => st.fault > 0 || st.uploadIssues > 0 || st.blocked > 0 || st.queue > 0 || st.fullStationSealed },
+  { id: 'abnormal', name: '异常站点', test: isAbnormalStation },
   { id: 'fault', name: '故障封枪', test: st => st.fault > 0 },
   { id: 'blocked', name: '油车占位', test: st => st.blocked > 0 },
   { id: 'issue', name: '枪号 / 围栏纠错', test: st => st.uploadIssues > 0 },
@@ -316,16 +382,18 @@ export function buildInboxStations(rawStations = []) {
 /**
  * 将后端报错单/锁桩记录里的枪号（如 D04 / DC-04 / 04）解析为本站车位序号（如 '04'）。
  */
-export function resolveBayNoInBays(bays, rawBayId) {
+export function resolveBayNoInBays(bays, rawBayId, { exactOnly = false } = {}) {
   if (!Array.isArray(bays) || bays.length === 0 || !rawBayId) return ''
   const raw = String(rawBayId).trim()
-  if (/^\d{1,2}$/.test(raw)) {
+  if (/^\d+$/.test(raw)) {
     const padded = raw.padStart(2, '0')
     if (bays.some(b => b.no === padded)) return padded
   }
   const norm = normalizeBayCode(raw)
   const exactCode = bays.find(b => b.bayCode === norm)
   if (exactCode) return exactCode.no
+  // 工单跳转不能把不存在的 AC-01 当作矩阵第一把枪。
+  if (exactOnly) return ''
   const m = raw.match(/(\d+)/)
   if (m) {
     const idx = Number.parseInt(m[1], 10)
@@ -390,6 +458,8 @@ export function buildBaselineInboxBays(station, { dayType = 'weekday', activeHou
       bayCode,
       kind: gun.kind === 'ac' ? 'ac' : 'dc',
       kindLabel: gun.kind === 'ac' ? '交流' : '直流',
+      remainingMinutes: gun.remainingMinutes ?? null,
+      targetSocPct: gun.targetSocPct ?? null,
       ratedKw: gun.ratedKw ?? null,
       vehicleLabel: gun.vehicleLabel || '',
       st,
@@ -435,9 +505,8 @@ export function buildInboxRecords({
     const status = patch.status || mapErrorReportStatus(rep)
     const unread = patch.unread !== undefined ? patch.unread : (rep.is_read === false && status !== 'closed')
     const isOccupied = rep.category === 'occupied'
-      || /占位/.test(String(rep.description || ''))
-      || (Array.isArray(rep.fault_labels) && rep.fault_labels.some(t => /占位/.test(t)))
-    const role = isOccupied ? 'owner' : 'ops'
+    const role = rep.reporter_role || 'owner'
+    const equipment = ['device_fault', 'offline'].includes(rep.category)
     const recvAt = formatClockFromIso(rep.created_at) || formatClockNow()
     const labelsText = Array.isArray(rep.fault_labels) && rep.fault_labels.length > 0
       ? rep.fault_labels.join(' / ')
@@ -467,10 +536,10 @@ export function buildInboxRecords({
       title: patch.title || `${matched?.name || rep.station_name || '充电站'} ${bayRaw ? `${bayRaw} ` : ''}${labelsText}`.trim(),
       desc: patch.desc || rep.description || `${role === 'owner' ? '车主' : '运维'}端直传工单 · ${rep.dispatch_stage || 'OPEN'}`,
       recvAt,
-      flags: patch.flags || [rep.dispatch_stage || 'OPEN', ...(isOccupied ? ['车位占位'] : ['申请封枪'])],
+      flags: patch.flags || [rep.dispatch_stage || 'OPEN', ...(isOccupied ? ['车位占位'] : []), ...(equipment ? ['设备核查'] : []), ...(hasValidRepairReport(rep) ? ['待验收'] : [])],
       uploadIssue: patch.uploadIssue !== undefined ? patch.uploadIssue : null,
       origin: {
-        device: rep.device_id ? `移动端 · ${rep.device_id}` : '移动端 CL-PROTO/1.0',
+        device: INBOX_ROLES[role]?.side || '移动端',
         who: rep.reporter_name || (role === 'owner' ? '车主上报' : '运维人员'),
         gps: Number.isFinite(Number(rep.lng)) && Number.isFinite(Number(rep.lat))
           ? `${Number(rep.lng).toFixed(4)}, ${Number(rep.lat).toFixed(4)}`
@@ -482,17 +551,8 @@ export function buildInboxRecords({
       ],
       shots: photos,
       events: patch.events || [{ t: recvAt, name: isOccupied ? 'owner.feedback' : 'fault.reported', note: `后端工单 ${id}` }],
-      actions: isOccupied
-        ? [
-            { key: 'toOps', label: '通知运维清场', note: '生成运维现场清场单' },
-            { key: 'reply', label: '回复车主进度', note: '标记已阅并回执' },
-          ]
-        : [
-            { key: 'seal', label: '确认封枪并派修', note: '推进工单至已派修' },
-            { key: 'unseal', label: '确认完成并解封', note: '标记工单已解决并恢复枪位' },
-            { key: 'needmore', label: '驳回补件', note: '要求补拍铭牌与故障码' },
-          ],
-      raw: { event: isOccupied ? 'owner.feedback' : 'fault.reported', backend: rep },
+      actions: reportActions(rep, isOccupied),
+      raw: { event: isOccupied ? 'owner.feedback' : (equipment ? 'fault.reported' : 'report.feedback'), backend: rep },
     })
   }
 
@@ -503,7 +563,8 @@ export function buildInboxRecords({
     const id = lk.lock_code || `LK-${lk.id}`
     const patch = recordPatches[id] || {}
     const upper = String(lk.status || 'ACTIVE').toUpperCase()
-    const status = patch.status || (upper === 'ACTIVE' ? 'unread' : 'closed')
+    const expired = lk.expires_at && Date.parse(lk.expires_at) <= Date.now()
+    const status = patch.status || (upper === 'ACTIVE' && !expired ? 'unread' : 'closed')
     const unread = patch.unread !== undefined ? patch.unread : (upper === 'ACTIVE')
     const recvAt = formatClockFromIso(lk.created_at) || formatClockNow()
 
@@ -611,7 +672,7 @@ export function buildInboxRecords({
 
 /**
  * 构建克制且多类型的精选运营基线（总量控制在约 20 条，覆盖 10 种不同异常/协同类型），
- * 避免全区 220 站同时冒出上百条重复报错，同时内置「高频常障站(>=3次)」与「偶发封锁站(1次)」以便直接体验跨模块联动标准。
+ * 仅用于手动演练，对比多枪与单枪停服，不写入可靠度历史。
  */
 export function buildCuratedInboxBaseline(stations = [], {
   entrancePhoto = '',
@@ -621,7 +682,7 @@ export function buildCuratedInboxBaseline(stations = [], {
 } = {}) {
   const list = Array.isArray(stations) ? stations : []
   if (list.length === 0) {
-    return { records: [], coverOverrides: {}, plots: [], baselineSealCounts: {} }
+    return { records: [], coverOverrides: {}, plots: [] }
   }
 
   // 优先挑选「公开在服且非暂停开放、枪数 >= 6」且空间分散的真实站点，避免给停运站分配「在充冲突/预约锁桩」等矛盾事件
@@ -662,7 +723,7 @@ export function buildCuratedInboxBaseline(stations = [], {
     return String(num).padStart(2, '0')
   }
 
-  const s0 = pickAt(0) // 故障封停 #1：高频常障站（累计封锁 4 次，联动服务收缩 + 需求受抑 + 选址补盲）
+  const s0 = pickAt(0) // 故障封停 #1：高频常障站（累计封锁 4 次，联动服务能力收缩）
   const s1 = pickAt(1) // 故障封停 #2：偶发单枪故障站（累计 1 次 < 3 次门槛，仅服务降容、不影响需求）
   const s2 = pickAt(2) // 回传纠错 #1：枪号与在充遥测心跳冲突
   const s3 = pickAt(3) // 回传纠错 #2：封面实拍疑似误传
@@ -687,7 +748,7 @@ export function buildCuratedInboxBaseline(stations = [], {
       bayRaw: bayFor(s0, 1),
       bayNo: bayFor(s0, 1),
       title: `${shortStationName(s0.name)} ${bayFor(s0, 1)} 枪 · 枪头线缆破损紧急封枪`,
-      desc: '该站近 7 日已累计封锁 4 次，当前 2 枪停服，触发服务覆盖收缩与片区需求受抑评估',
+      desc: '该站近 7 日已累计封锁 4 次，当前 2 枪停服，服务覆盖收缩，潜在需求不变',
       recvAt: '09:42',
       flags: ['高频常障', '枪头破损'],
       uploadIssue: null,
@@ -697,7 +758,6 @@ export function buildCuratedInboxBaseline(stations = [], {
       events: [{ t: '09:42', name: 'fault.reported', note: '巡检发现枪头外皮开裂并立即封枪' }],
       actions: [
         { key: 'seal', label: '确认封枪并派修', note: '派运维更换枪线组件' },
-        { key: 'unseal', label: '确认完成并解封', note: '恢复枪位运营' },
       ],
       raw: { event: 'fault.reported', faultType: '枪头线缆破损' },
     },
@@ -738,7 +798,7 @@ export function buildCuratedInboxBaseline(stations = [], {
       bayRaw: bayFor(s1, 2),
       bayNo: bayFor(s1, 2),
       title: `${shortStationName(s1.name)} ${bayFor(s1, 2)} 枪 · 地锁卡滞无法抬起`,
-      desc: '偶发单枪故障（累计 1 次 < 3 次门槛），仅局部折减服务容量，不触发片区需求折损',
+      desc: '单枪故障仅折减服务容量，片区需求保持不变',
       recvAt: '09:11',
       flags: ['地锁故障', '偶发单次'],
       uploadIssue: null,
@@ -904,17 +964,10 @@ export function buildCuratedInboxBaseline(stations = [], {
     },
   ]
 
-  // 仅保留 1 处常障站（4 次）与 1 处偶发站（1 次）作为联动对照
-  const baselineSealCounts = {
-    [s0.id]: 4,
-    [s1.id]: 1,
-  }
-
   return {
     records: curatedRecords,
     coverOverrides,
     plots,
-    baselineSealCounts,
   }
 }
 
@@ -1028,10 +1081,11 @@ export function computeInboxStationSnapshot(station, {
   const bays = buildBaselineInboxBays(station, { dayType, activeHour: safeHour })
   const stationRecords = (records || []).filter(r => r.stationId === station.id)
 
+  const sealedBays = new Map()
   // 将回传记录绑定到真实枪位并叠加车位状态（纯计算不修改外部 record 对象）
   for (const r of stationRecords) {
     if (r.status === 'closed') continue
-    const bayNo = r.bayNo || resolveBayNoInBays(bays, r.bayRaw)
+    const bayNo = resolveBayNoInBays(bays, r.bayRaw) || r.bayNo
     if (!bayNo) continue
     const target = bays.find(b => b.no === bayNo)
     if (!target) continue
@@ -1042,10 +1096,13 @@ export function computeInboxStationSnapshot(station, {
       continue
     }
 
+    // 历史工单可能缺少分类，已封枪标记仍须生效。
+    if (r.raw?.backend?.bay_sealed === true) sealedBays.set(bayNo, r)
+    if (r.raw?.event === 'report.feedback') continue
     target.rec = r.id
     if (r.recvAt) target.at = r.recvAt
     const ev = r.raw?.event
-    if (r.sourceKind === 'backend_fault' && r.raw?.backend?.bay_sealed !== true) {
+    if (r.sourceKind === 'backend_fault' && r.raw?.backend?.bay_sealed !== true && ev !== 'owner.feedback') {
       target.note = '现场上报 · 待核实'
       continue
     }
@@ -1056,12 +1113,12 @@ export function computeInboxStationSnapshot(station, {
       target.kw = 0
       target.err = r.title.replace(/^.*?(?:枪|[DA]\d{1,2})\s*/, '').trim() || 'PC 确认封枪'
     } else if (ev === 'fault.repaired') {
-      target.st = 'idle'
+      target.st = 'fault'
       target.plate = ''
       target.soc = null
       target.kw = 0
       target.err = ''
-      target.note = '已修复 · 待解封'
+      target.note = '待验收'
     } else if (ev === 'bay_lock.created') {
       target.st = 'locked'
       target.soc = null
@@ -1082,13 +1139,37 @@ export function computeInboxStationSnapshot(station, {
     }
   }
 
-  // 应用 PC 人工一键修正（最高优先级，实时同步到卡片、2D 与 3D）
+  // 后端封枪优先于本地修正、预约与模拟回传。
   const stationOverrides = bayOverridesByStation[station.id] || {}
   for (const [bayNo, patch] of Object.entries(stationOverrides)) {
     const target = bays.find(b => b.no === bayNo)
     if (target && patch) {
       Object.assign(target, patch)
     }
+  }
+
+  // 本地空闲修正不能覆盖仍在生效的预约与占位。
+  for (const r of stationRecords) {
+    if (r.status === 'closed' || r.uploadIssue?.code === 'wrong_bay') continue
+    const blocked = r.raw?.backend?.category === 'occupied'
+    if (!blocked && r.sourceKind !== 'backend_lock') continue
+    const no = resolveBayNoInBays(bays, r.bayRaw) || r.bayNo
+    const bay = bays.find(b => b.no === no)
+    if (bay && bay.st !== 'fault' && bay.st !== 'blocked') {
+      bay.st = blocked ? 'blocked' : 'locked'
+      bay.soc = null
+      bay.kw = 0
+      bay.rec = r.id
+    }
+  }
+
+  for (const [no, record] of sealedBays) {
+    const bay = bays.find(item => item.no === no)
+    Object.assign(bay, {
+      st: 'fault', plate: '', soc: null, kw: 0, rec: record.id,
+      err: record.raw.backend.fault_labels?.join(' / ') || '故障封枪',
+      note: '', stationHold: false,
+    })
   }
 
   const cover = resolveStationCover(station, { fieldSurveys, coverOverrides })
@@ -1116,6 +1197,7 @@ export function computeInboxStationSnapshot(station, {
     locked: count('locked'),
     blocked: count('blocked'),
     fault: faultCount,
+    unverifiedFaults: stationRecords.filter(isUnverifiedFault).length,
     offline: offlineCount,
     conflictCount,
     queue: live.queueVehicles || 0,
@@ -1221,18 +1303,16 @@ export function buildBayConditionMeta(bay, fbCount = 0, ownerGate = OWNER_REPORT
       tone: '',
       title: '车位资料待核实',
       badge: '无枪位数据',
-      desc: '该站暂无明确枪数记录，可通过 2D/3D 视图查看周边位置或发起外业勘察补录。',
+      desc: '该站暂无明确枪数记录，可通过 2D/3D 视图查看周边位置，地块核验请从 3D 新增选址发起。',
     }
   }
   const gateOn = fbCount >= gate
   if (bay.st === 'blocked') {
     return {
       tone: gateOn ? 'ready' : 'warn',
-      title: '解决条件 · 车主占位上报门槛',
-      badge: `${fbCount}/${gate}${gateOn ? ' 已达标' : ' 待补报'}`,
-      desc: gateOn
-        ? `已达 ${gate} 位车主核验门槛，可直接派发修复/清场单或推送挪车提醒。`
-        : `满 ${gate} 条车主上报自动触发派单，也可先推送挪车提醒或转勘察复核。`,
+      title: '占位核实',
+      badge: `上报 ${fbCount}/${gate} 条`,
+      desc: '核实后可提醒挪车或派运维清场，无需封枪。',
     }
   }
   if (bay.st === 'fault') {
@@ -1240,7 +1320,7 @@ export function buildBayConditionMeta(bay, fbCount = 0, ownerGate = OWNER_REPORT
       tone: 'danger',
       title: '解决条件 · 故障封枪与解封验收',
       badge: bay.err ? '待修验收' : '已封枪',
-      desc: '需派发运维检修并验收修后实拍方可解封；如为误封可直接一键解封恢复空闲。',
+      desc: '验收修后实拍并确认修复成功后解封。',
     }
   }
   if (bay.st === 'full') {
@@ -1317,8 +1397,11 @@ export function filterAndSortInboxSnapshots(snapshots, {
 
   const sorted = filtered.slice()
   if (sort === 'fault') {
+    const openStations = new Set(filtered.filter(hasOpenReport))
     sorted.sort((a, b) => (
-      (b.fault * 3 + b.uploadIssues * 2 + b.blocked) - (a.fault * 3 + a.uploadIssues * 2 + a.blocked)
+      Number(openStations.has(b)) - Number(openStations.has(a))
+      || (b.fault * 3 + b.uploadIssues * 2 + b.blocked) - (a.fault * 3 + a.uploadIssues * 2 + a.blocked)
+      || (b.unverifiedFaults ?? 0) - (a.unverifiedFaults ?? 0)
       || b.unread - a.unread
       || b.reps.length - a.reps.length
       || b.queue - a.queue
@@ -1362,8 +1445,24 @@ export function buildBayOverridesFor3D(snapshotsMap) {
   return out
 }
 
+// 通知只带站名，先核对全名。简称命中多座站时保留原文，避免跳错站。
+function dispatchStationId(stations, name) {
+  if (!name) return ''
+  const exact = stations.filter(st => st.name === name)
+  const matches = exact.length ? exact : stations.filter(st => matchStationToRecord(st, { station_name: name }))
+  return matches.length === 1 ? matches[0].id : ''
+}
+
+function driverResponse(dispatch) {
+  const choice = { stay: '留在本站', transfer: '前往邻站', dismissed: '稍后再看' }[dispatch.chosen_option]
+  if (choice) return choice
+  if (dispatch.driver_ack?.action === 'dismissed') return '稍后再看'
+  if (dispatch.driver_ack) return '车主已响应'
+  return dispatch.active ? '待车主确认' : '未收到回执'
+}
+
 /**
- * 将后端动态改道调度历史与已派发外业勘察单转换为统一任务清单条目，与本地派发工单融合。
+ * 将后端车主决策与通知历史与已派发外业勘察单转换为统一任务清单条目，与本地派发工单融合。
  */
 export function buildInboxTasks({
   stations = [],
@@ -1375,17 +1474,26 @@ export function buildInboxTasks({
 
   for (const d of (dispatchHistory || [])) {
     if (!d) continue
-    const matched = findStationInList(stations, { station_name: d.from_station })
+    const arrival = d.dispatch_kind === 'ARRIVAL_DECISION'
+    const destination = d.to_station && d.to_station !== d.from_station ? d.to_station : ''
+    const summary = { ARRIVAL_DECISION: '到站决策', OFFPEAK: '错峰优惠', REROUTE: '分流通知' }[d.dispatch_kind]
     list.push({
-      id: d.ticket_ref || `DS-${d.id}`,
+      // SSE 编号可能重复，以后端主键区分展开行。
+      key: `dispatch-${d.id ?? d.ticket_ref}`,
+      id: arrival ? `DS-${d.id}` : d.ticket_ref || `DS-${d.id}`,
       to: 'owner',
-      stationId: matched?.id || '',
-      stationName: d.from_station || matched?.name || '调度站点',
+      stationId: dispatchStationId(stations, d.from_station),
+      stationName: d.from_station || '调度站点',
+      destination,
+      destinationId: dispatchStationId(stations, destination),
       bay: d.bay_id || '全站',
-      title: `动态改道 → ${d.to_station || '附近空闲站'}（省 ${d.save_min || 10} 分钟）`,
-      source: d.ticket_ref || 'PC 调度',
-      who: d.driver_ack ? '车主已响应' : '待车主确认',
-      due: formatClockFromIso(d.pushed_at) || '实时',
+      summary: summary || '车主通知',
+      title: [d.reason, d.decision_payload?.notice].filter(Boolean).join('\n') || '历史通知',
+      source: d.linked_task_id || d.ticket_ref || 'PC 调度',
+      who: driverResponse(d),
+      pushedAt: formatClockFromIso(d.pushed_at),
+      ackedAt: formatClockFromIso(d.driver_ack?.acked_at),
+      operator: d.operator,
       status: d.active ? (d.driver_ack ? '已接单' : '待接单') : '已完成',
       readonlyBackend: true,
     })
@@ -1395,6 +1503,7 @@ export function buildInboxTasks({
     if (!sv) continue
     const upper = String(sv.status || '').toUpperCase()
     const matched = findStationInList(stations, sv)
+    const id = sv.survey_id || `SV-${sv.id}`
     const statusMap = {
       DISPATCHED: '已接单',
       SUBMITTED: '待验收',
@@ -1402,15 +1511,16 @@ export function buildInboxTasks({
       REJECTED: '待接单',
     }
     list.push({
-      id: sv.survey_id || `SV-${sv.id}`,
+      id,
       to: 'survey',
       stationId: matched?.id || '',
       stationName: matched?.name || sv.station_name || '勘察点位',
       bay: '现场',
-      title: `外业实景勘察核验（DC ${sv.dc_count ?? 0} / AC ${sv.ac_count ?? 0}）`,
-      source: sv.survey_id || '勘察单',
+      summary: '外业勘察',
+      title: `外业实景勘察核验（DC ${sv.dc_count ?? '—'} / AC ${sv.ac_count ?? '—'}）`,
+      source: id,
       who: sv.surveyor || sv.surveyor_id || '外业勘察组',
-      due: formatClockFromIso(sv.updated_at || sv.created_at) || '实时',
+      updatedAt: formatClockFromIso(sv.updated_at || sv.created_at),
       status: statusMap[upper] || '待验收',
       readonlyBackend: true,
     })
@@ -1576,7 +1686,7 @@ export function buildShiftSummaryText({
 }
 
 /**
- * 为存在排队或故障的站点寻找距离最近的健康空闲站，用于在 2D 地图无后端活跃改道时提供建议分流弧线。
+ * 为存在排队或故障的站点寻找距离最近的健康空闲站，用于在 2D 地图无活跃调度时提供建议分流弧线。
  */
 export function findNearestIdleReliefStation(sourceStation, allSnapshots = []) {
   if (!sourceStation || !Number.isFinite(sourceStation.lng) || !Number.isFinite(sourceStation.lat)) {

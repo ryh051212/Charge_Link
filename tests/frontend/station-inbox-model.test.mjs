@@ -11,6 +11,7 @@ import {
   buildInboxTasks,
   buildShiftSummaryText,
   buildStationMicroBar,
+  classifyInboxTriageBucket,
   collectInboxRecordsForCleanup,
   computeFiveHourArrivals,
   computeInboxStationSnapshot,
@@ -20,11 +21,13 @@ import {
   findNearestIdleReliefStation,
   getSenderInitial,
   getUrgentNoChargeRecords,
+  INBOX_BAY_ACTIONS,
   INBOX_BRIDGE_MODULE,
   INBOX_NAV_CHANNELS,
   INBOX_RAIL_MODULES,
   isActiveBackendErrorReport,
   OWNER_REPORT_GATE,
+  resolveBayNoInBays,
 } from '../../frontend/src/features/inbox/models/stationInboxModel.js'
 import {
   classifyStationVisualScene,
@@ -198,9 +201,9 @@ test('buildBayOverridesFor3D 将回传台人工修正同步至真实 3D 沙盘�
 })
 
 test('buildBayConditionMeta 与 buildInboxTasks 正确处理门槛与后端任务聚合', () => {
-  const condBelow = buildBayConditionMeta({ st: 'blocked' }, 2)
+  const condBelow = buildBayConditionMeta({ st: 'blocked' }, 0)
   assert.equal(condBelow.tone, 'warn')
-  assert.ok(condBelow.badge.includes(`2/${OWNER_REPORT_GATE}`))
+  assert.ok(condBelow.badge.includes(`0/${OWNER_REPORT_GATE}`))
 
   const condReady = buildBayConditionMeta({ st: 'blocked' }, 3)
   assert.equal(condReady.tone, 'ready')
@@ -216,6 +219,57 @@ test('buildBayConditionMeta 与 buildInboxTasks 正确处理门槛与后端任�
   assert.equal(tasks[0].id, 'WO-01')
   assert.equal(tasks[1].id, 'DS-01')
   assert.equal(tasks[2].id, 'SV-02')
+})
+
+test('工单精确追踪枪位，交直流编号不混用，异常编号不猜测', () => {
+  const bays = [{ no: '01', bayCode: 'DC-01' }, { no: '02', bayCode: 'AC-01' }]
+  const strict = { exactOnly: true }
+  assert.equal(resolveBayNoInBays(bays, 'A1', strict), '02')
+  assert.equal(resolveBayNoInBays(bays, 'DC-01', strict), '01')
+  assert.equal(resolveBayNoInBays(bays, '2', strict), '02')
+  for (const raw of ['AC-02', '全站', '现场', '无效-01', null]) {
+    assert.equal(resolveBayNoInBays(bays, raw, strict), '')
+  }
+  assert.equal(resolveBayNoInBays(bays, '枪位2'), '02')
+})
+
+test('同编号通知独立追踪，区分推送与截止、结束与车主选择', () => {
+  const stations = [
+    { id: 'east', name: '文峰广场东区' },
+    { id: 'west', name: '文峰广场西区' },
+    { id: 'main', name: '文峰广场' },
+  ]
+  const base = {
+    ticket_ref: 'SSE-5856', from_station: '文峰广场', to_station: '文峰广场东区',
+    active: false, pushed_at: '19:58', reason: '通知原文', bay_id: 'AC-01',
+  }
+  const [first, second, decision, survey] = buildInboxTasks({
+    stations,
+    dispatchHistory: [
+      { ...base, id: 11 },
+      { ...base, id: 12, from_station: '文峰', active: true, to_station: '文峰' },
+      { ...base, id: 13, dispatch_kind: 'ARRIVAL_DECISION', linked_task_id: 'ER-1',
+        chosen_option: 'transfer', driver_ack: { acked_at: '20:10' }, decision_payload: { notice: '到站说明' } },
+    ],
+    fieldSurveys: [{ id: 1, dc_count: 0, ac_count: null, updated_at: '20:01' }],
+  })
+  assert.notEqual(first.key, second.key)
+  assert.equal(first.stationId, 'main')
+  assert.equal(first.destinationId, 'east')
+  assert.equal(first.title, '通知原文')
+  assert.equal(first.pushedAt, '19:58')
+  assert.equal(first.due, undefined)
+  assert.equal(first.who, '未收到回执')
+  assert.equal(second.who, '待车主确认')
+  assert.equal(second.stationId, '')
+  assert.equal(second.destination, '')
+  assert.equal(decision.source, 'ER-1')
+  assert.equal(decision.who, '前往邻站')
+  assert.equal(decision.ackedAt, '20:10')
+  assert.match(decision.title, /到站说明/)
+  assert.equal(survey.source, 'SV-1')
+  assert.equal(survey.updatedAt, '20:01')
+  assert.match(survey.title, /DC 0 .*AC —/)
 })
 
 test('v12 双图表计算（5小时柱状图、空心环形图）、9 频道筛选与最近空闲站分流推荐', () => {
@@ -549,7 +603,7 @@ test('充电枪锁止或维修完成后，处置台和三维详情不再沿用�
   const baseline = computeInboxStationSnapshot(station, { activeHour: 10 })
   const charging = baseline.bays.find(bay => bay.st === 'charging' && bay.kw > 0)
   assert.ok(charging)
-  for (const [event, state] of [['bay_lock.created', 'locked'], ['fault.repaired', 'idle']]) {
+  for (const [event, state] of [['bay_lock.created', 'locked'], ['fault.repaired', 'fault']]) {
     const snapshot = computeInboxStationSnapshot(station, {
       activeHour: 10,
       records: [{ id: 'test', stationId: station.id, bayNo: charging.no, title: '现场回传', raw: { event } }],
@@ -559,4 +613,140 @@ test('充电枪锁止或维修完成后，处置台和三维详情不再沿用�
     assert.equal(bay.soc, null)
     assert.equal(bay.kw, 0)
   }
+})
+
+test('占位无需复核，预约释放独立于故障验收', () => {
+  assert.deepEqual(INBOX_BAY_ACTIONS.blocked.map(a => a.key), ['dispatchClear', 'pushMoveOwner'])
+  assert.deepEqual(INBOX_BAY_ACTIONS.fault.map(a => a.key), ['dispatchRepair'])
+  assert.ok(INBOX_BAY_ACTIONS.locked.some(a => a.key === 'releaseLock'))
+})
+
+test('封枪仅凭现场照片不可解封，有修后实拍仍待人工验收', () => {
+  const stations = buildInboxStations(SAMPLE_STATIONS)
+  const station = stations[0]
+  for (const urls of [undefined, [], [' ', null], ['/after/1']]) {
+    const records = buildInboxRecords({
+      stations,
+      errorReports: [{
+        id: 1, station_id: station.id, station_name: station.name, bay_id: 'D01',
+        status: 'processing', dispatch_stage: 'DISPATCHED', bay_sealed: true,
+        photo_urls: ['/before/1'], after_photo_urls: urls, repair_note: '复测', repair_submitted_at: '2026-12-17',
+      }],
+    })
+    const snap = computeInboxStationSnapshot(station, {
+      records,
+      bayOverridesByStation: { [station.id]: { '01': { st: 'idle', kw: 32 } } },
+    })
+    assert.equal(snap.bays[0].st, 'fault')
+    assert.equal(snap.bays[0].kw, 0)
+    assert.equal(records[0].actions.some(a => a.key === 'unseal'), urls?.[0] === '/after/1')
+  }
+})
+
+
+test('D03 桩体故障先进入异常站点，确认封枪才影响可用枪位，闭环后移出', () => {
+  const stations = buildInboxStations(SAMPLE_STATIONS)
+  const station = stations[0]
+  const report = {
+    id: 66, station_id: station.id, bay_id: 'D03', category: 'device_fault',
+    reporter_role: 'owner', is_read: false, dispatch_stage: 'OPEN', bay_sealed: false,
+  }
+  const snapshot = (patch) => {
+    const records = buildInboxRecords({ stations, errorReports: [{ ...report, ...patch }] })
+    return computeInboxStationSnapshot(station, { records, activeHour: 10 })
+  }
+  const baseline = computeInboxStationSnapshot(station, { activeHour: 10 })
+  const inChannel = (snap, channel) => filterAndSortInboxSnapshots([snap], { channel }).length
+  assert.equal(inChannel(baseline, 'abnormal'), 0)
+  for (const patch of [{}, { is_read: true, dispatch_stage: 'ACKED' }, { category: 'offline', dispatch_stage: 'DISPATCHED' }]) {
+    const snap = snapshot(patch)
+    assert.equal(snap.unverifiedFaults, 1)
+    assert.equal(inChannel(snap, 'abnormal'), 1)
+    assert.equal(inChannel(snap, 'fault'), 0)
+    assert.equal(snap.bays[2].st, baseline.bays[2].st)
+    assert.equal(snap.idle, baseline.idle)
+  }
+  const confirmed = snapshot({ bay_sealed: true })
+  assert.equal(confirmed.unverifiedFaults, 0)
+  assert.equal(inChannel(confirmed, 'abnormal'), 1)
+  assert.equal(inChannel(confirmed, 'fault'), 1)
+  assert.equal(confirmed.bays[2].st, 'fault')
+  const feedback = snapshot({ category: 'price_issue' })
+  assert.equal(feedback.unverifiedFaults, 0)
+  assert.equal(inChannel(feedback, 'abnormal'), 1)
+  assert.equal(inChannel(feedback, 'fault'), 0)
+  for (const patch of [{ dispatch_stage: 'RESOLVED' }, { status: 'resolved' }]) {
+    const snap = snapshot(patch)
+    assert.equal(snap.unverifiedFaults, 0)
+    assert.equal(inChannel(snap, 'abnormal'), 0)
+  }
+})
+
+test('未闭环回传所属站必入问题总览，默认排在仅有现场异常的站点之前', () => {
+  const [first, second] = buildInboxStations(SAMPLE_STATIONS)
+  const base = computeInboxStationSnapshot(first, { activeHour: 10 })
+  const faultOnly = { ...base, station: second, fault: 1 }
+  const closed = { ...base, reps: [null, { status: 'closed' }] }
+  const overview = snapshots => filterAndSortInboxSnapshots(snapshots, { channel: 'abnormal' })
+  assert.deepEqual(overview([closed, faultOnly]), [faultOnly])
+  for (const patch of [
+    { unread: 1 }, { pending: 1 }, { needmore: 1 },
+    { reps: [...closed.reps, { status: 'awaiting' }] },
+  ]) {
+    const open = { ...base, ...patch }
+    assert.deepEqual(overview([faultOnly, open]), [open, faultOnly])
+  }
+})
+
+test('车主故障、占位与普通反馈分开处理，来源不随受派角色改变', () => {
+  const stations = buildInboxStations(SAMPLE_STATIONS)
+  const station = stations[0]
+  const baseline = computeInboxStationSnapshot(station)
+  for (const category of ['device_fault', 'offline', 'occupied', 'price_issue', 'location_error', 'other']) {
+    const records = buildInboxRecords({ stations, errorReports: [{
+      id: 42, category, bay_id: 'D01', station_id: station.id, station_name: station.name,
+      reporter_role: 'owner', dispatch_stage: 'DISPATCHED', assignee_staff_id: 'ops',
+    }] })
+    const snap = computeInboxStationSnapshot(station, { records })
+    assert.equal(records[0].role, 'owner')
+    assert.equal(records[0].actions.some(a => a.key === 'seal'), ['device_fault', 'offline'].includes(category))
+    assert.equal(snap.bays[0].st, category === 'occupied' ? 'blocked' : baseline.bays[0].st)
+  }
+})
+
+test('回传处理单分桶：仅接收情况修复、勘察、其他售后与已解决，未解决现场故障/占位/锁桩归入右侧栏', () => {
+  const stations = buildInboxStations(SAMPLE_STATIONS)
+  const station = stations[0]
+  const openFault = buildInboxRecords({
+    stations,
+    errorReports: [{ id: 101, category: 'device_fault', bay_id: 'D03', station_id: station.id, station_name: station.name, dispatch_stage: 'ACKED', bay_sealed: true }],
+  })[0]
+  const openOccupied = buildInboxRecords({
+    stations,
+    errorReports: [{ id: 102, category: 'occupied', bay_id: 'D02', station_id: station.id, station_name: station.name, dispatch_stage: 'OPEN' }],
+  })[0]
+  const repairReturn = buildInboxRecords({
+    stations,
+    errorReports: [{
+      id: 103, category: 'device_fault', bay_id: 'D03', station_id: station.id, station_name: station.name,
+      bay_sealed: true, repair_submitted_at: '2026-12-18T10:15:00Z', repair_note: '已更换地锁电机',
+      after_photo_urls: ['/uploads/after.jpg'],
+    }],
+  })[0]
+  const aftersales = buildInboxRecords({
+    stations,
+    errorReports: [{ id: 104, category: 'price_issue', bay_id: 'D01', station_id: station.id, station_name: station.name, dispatch_stage: 'OPEN' }],
+  })[0]
+  const survey = buildInboxRecords({
+    stations,
+    fieldSurveys: [{ id: 201, station_id: station.id, station_name: station.name, status: 'pending' }],
+  })[0]
+  const resolved = { ...openFault, id: 'CL-RESOLVED-1', status: 'closed' }
+
+  assert.equal(classifyInboxTriageBucket(openFault), null)
+  assert.equal(classifyInboxTriageBucket(openOccupied), null)
+  assert.equal(classifyInboxTriageBucket(repairReturn), 'repair')
+  assert.equal(classifyInboxTriageBucket(aftersales), 'aftersales')
+  assert.equal(classifyInboxTriageBucket(survey), 'survey')
+  assert.equal(classifyInboxTriageBucket(resolved), 'resolved')
 })

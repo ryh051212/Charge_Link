@@ -29,7 +29,8 @@ const props = defineProps({
   bestCandidateId: { type: String, default: '' },
   postImpact: { type: Object, default: null },
   spatialImpact: { type: Object, default: null },
-  operationalImpact: { type: Object, default: null },
+  reliabilityNotice: { type: String, default: '' },
+  hasLongDiscount: Boolean,
   loading: { type: Boolean, default: false },
   regionLabel: { type: String, default: '许昌 · 魏都区' },
 })
@@ -60,7 +61,7 @@ const filterMode = ref('all') // 'all' | 'high_demand' | 'high_value'
 const filterMenuOpen = ref(false)
 const filterMenuRef = ref(null)
 const currentPage = ref(1)
-// 选址补盲联动明细默认折叠隐藏，点击展开受影响站数与受加权候选清单
+// 默认收起长期替代候选清单。
 const opsPanelOpen = ref(false)
 
 const activeFilterLabel = computed(() => (
@@ -148,19 +149,21 @@ const filteredCandidates = computed(() => {
     return true
   })
 
-  // 优先按综合分值（含 CL-OPS-STD v1.0 双因子补盲加权）降序排序，体现运营联动对候选优先级的真实调整
-  return [...list].sort((a, b) => {
-    const scoreDiff = (b.score ?? b.compositeScore ?? 0) - (a.score ?? a.compositeScore ?? 0)
-    if (Math.abs(scoreDiff) > 0.05) return scoreDiff
+  return list.sort((a, b) => {
     if (a.id === props.bestCandidateId) return -1
     if (b.id === props.bestCandidateId) return 1
-    return (b.opsImpact?.totalBoost || 0) - (a.opsImpact?.totalBoost || 0)
+    const gainA = a.gains ? a.gains.blindGain + a.gains.replacementGain : 0
+    const gainB = b.gains ? b.gains.blindGain + b.gains.replacementGain : 0
+    return gainB - gainA || (b.score ?? b.compositeScore ?? 0) - (a.score ?? a.compositeScore ?? 0)
   })
 })
 
-const opsBoostedCandidates = computed(() => (
-  filteredCandidates.value.filter(c => Boolean(c.opsImpact)).slice(0, 4)
-))
+const replacementCandidates = computed(() => filteredCandidates.value.filter(c => c.gains?.replacementGain > 0))
+
+function gainTitle(gains) {
+  if (!gains) return ''
+  return `纯盲区 +${gains.blindGain.toFixed(2)} · 长期替代 +${gains.replacementGain.toFixed(2)}（${gains.unit}）`
+}
 
 function formatCandidateCode(cand, index) {
   const code = String(cand.code || '').trim()
@@ -218,9 +221,8 @@ const displayItems = computed(() => {
       address: parts.join(' · ') || '魏都区候选点位',
       badgeText: badge.text,
       badgeTone: badge.tone,
-      opsTag: cand.opsImpact?.tag || '',
-      opsMode: cand.opsImpact?.mode || '',
-      opsReason: (cand.opsImpact?.reasons || []).join('；'),
+      opsTag: cand.gains?.replacementGain > 0 ? '长期替代' : '',
+      opsReason: gainTitle(cand.gains),
       isSelected: props.selectedCandidateId === cand.id,
       isInPlan: stagedIdSet.value.has(cand.id),
       raw: cand,
@@ -465,32 +467,26 @@ function goNextPage() {
 
       <p v-if="props.bufferError" class="inline-error">{{ props.bufferError }}</p>
 
-      <!-- CL-OPS-STD v1.0 选址补盲联动（融入选址轻卡片风：默认折叠单行，点击才展开受影响站数与加权候选清单） -->
       <section
-        v-if="!hasActiveBuffer && props.operationalImpact?.hasAnyImpact"
+        v-if="props.reliabilityNotice || (!hasActiveBuffer && props.hasLongDiscount)"
         class="site-ops-fold"
         :class="{ 'is-open': opsPanelOpen }"
-        aria-label="运营封锁选址补盲联动"
+        aria-label="长期可靠供给缺口"
       >
         <button
           type="button"
           class="sob-toggle"
           :aria-expanded="opsPanelOpen"
-          :title="opsPanelOpen ? '收起选址联动明细' : '点击查看服务覆盖收缩与常障站对选址排序的联动影响'"
+          :title="opsPanelOpen ? '收起选址联动明细' : '点击查看既有站可靠性与替代缺口'"
           @click="opsPanelOpen = !opsPanelOpen"
         >
           <span class="sob-left">
             <span class="sob-dot" aria-hidden="true"></span>
-            <span class="sob-title">补盲联动</span>
+            <span class="sob-title">可靠供给</span>
           </span>
           <span class="sob-right">
             <span class="sob-summary">
-              <template v-if="props.operationalImpact.boostedCandidateCount > 0">
-                已加权 {{ props.operationalImpact.boostedCandidateCount }} 个候选点
-              </template>
-              <template v-else>
-                服务收缩 {{ props.operationalImpact.serviceAffectedStations.length }} 站 · 常障 {{ props.operationalImpact.chronicDemandStations.length }} 站
-              </template>
+              {{ props.reliabilityNotice || `${replacementCandidates.length} 个候选点可补长期缺口` }}
             </span>
             <svg class="sob-chevron" :class="{ 'is-open': opsPanelOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
               <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
@@ -500,20 +496,19 @@ function goNextPage() {
 
         <div v-if="opsPanelOpen" class="sob-body">
           <p class="sob-desc">
-            服务覆盖收缩 <strong>{{ props.operationalImpact.serviceAffectedStations.length }}</strong> 站、常障抑需求
-            <strong>{{ props.operationalImpact.chronicDemandStations.length }}</strong> 站，下方候选列表综合分与排序已同步加权。
+            区域需求固定。按 10 分钟内最可靠的既有站计算缺口，有替代收益时请先比较旧站整改或换桩与新建站成本。
           </p>
-          <div v-if="opsBoostedCandidates.length" class="sob-cand-list">
+          <div v-if="replacementCandidates.length" class="sob-cand-list">
             <button
-              v-for="cand in opsBoostedCandidates"
+              v-for="cand in replacementCandidates.slice(0, 4)"
               :key="cand.id"
               type="button"
               class="sob-cand-btn"
-              :title="(cand.opsImpact?.reasons || []).join('；')"
+              :title="gainTitle(cand.gains)"
               @click="emit('select-candidate', cand)"
             >
               <span class="sob-cand-code">{{ cand.code || cand.id }}</span>
-              <span class="sob-cand-tag">{{ cand.opsImpact?.tag }}</span>
+              <span class="sob-cand-tag">替代 +{{ cand.gains.replacementGain.toFixed(2) }}</span>
             </button>
           </div>
         </div>
@@ -539,8 +534,7 @@ function goNextPage() {
                 <span v-if="item.isInPlan" class="sic-staged-tag">✓ 已入方案</span>
                 <span
                   v-if="item.opsTag"
-                  class="sic-ops-tag"
-                  :class="item.opsMode === 'dual' ? 'is-dual' : 'is-single'"
+                  class="sic-ops-tag is-single"
                   :title="item.opsReason"
                 >
                   {{ item.opsTag }}
@@ -1499,11 +1493,6 @@ function goNextPage() {
   padding: 1px 6px;
   border-radius: 999px;
   white-space: nowrap;
-}
-
-.sic-ops-tag.is-dual {
-  background: rgba(234, 88, 12, 0.16);
-  color: #c2410c;
 }
 
 .sic-ops-tag.is-single {

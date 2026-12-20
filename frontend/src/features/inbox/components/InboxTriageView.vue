@@ -1,6 +1,8 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { canSendDecision } from '../models/arrivalDecision.js'
+import { computed, inject, ref, watch } from 'vue'
 import {
+  classifyInboxTriageBucket,
   FALLBACK_PHOTO_SVG,
   INBOX_RECORD_STATUS,
   INBOX_ROLES,
@@ -29,7 +31,7 @@ const props = defineProps({
   },
   kindCounts: {
     type: Object,
-    default: () => ({ all: 0, wrong_bay: 0, gps_drift: 0 }),
+    default: () => ({ all: 0, open: 0, repair: 0, survey: 0, aftersales: 0, resolved: 0 }),
   },
   flashConfirmId: {
     type: String,
@@ -50,7 +52,7 @@ const emit = defineEmits([
   'revert-cover',
   'adopt-record',
   'update-status',
-  'push-reroute',
+  'move-reminder',
   'delete-record',
   'open-lightbox',
   'open-quickfix',
@@ -59,25 +61,33 @@ const emit = defineEmits([
   'reset',
 ])
 
+const TRIAGE_KIND_LABELS = {
+  all: '全部处理单',
+  repair: '情况修复',
+  survey: '勘察回传',
+  aftersales: '其他售后',
+  resolved: '已解决',
+}
+
 const scopeOptions = computed(() => [
   { value: 'all', label: `全部处理单 (${props.kindCounts.all ?? 0})` },
-  { value: 'wrong_bay', label: `枪号冲突 (${props.kindCounts.wrong_bay ?? 0})` },
-  { value: 'gps_drift', label: `围栏漂移 (${props.kindCounts.gps_drift ?? 0})` },
+  { value: 'repair', label: `情况修复 (${props.kindCounts.repair ?? 0})` },
+  { value: 'survey', label: `勘察回传 (${props.kindCounts.survey ?? 0})` },
+  { value: 'aftersales', label: `其他售后 (${props.kindCounts.aftersales ?? 0})` },
+  { value: 'resolved', label: `已解决 (${props.kindCounts.resolved ?? 0})` },
 ])
 
-// 区分「无待处理回传单」与「角色/类型筛选过滤为空」
+// 区分「无回传处理单」与「角色/类型筛选过滤为空」
 const emptyStateMeta = computed(() => {
   const totalAll = props.kindCounts?.all ?? 0
   const roleKey = props.triageRole
   const kindKey = props.triageKind
   const roleName = INBOX_ROLES[roleKey]?.name || roleKey
-  const kindLabel = kindKey === 'wrong_bay' ? '枪号冲突' : kindKey === 'gps_drift' ? '围栏漂移' : '全部处理单'
+  const kindLabel = TRIAGE_KIND_LABELS[kindKey] || '全部处理单'
 
   if (totalAll === 0 && roleKey === 'all') {
     return {
-      isFiltered: false,
-      title: '当前暂无待处理回传单',
-      desc: '移动端三端回传均已同步处理，可前往站点实况查看实时枪位状态。',
+      title: '暂无修复、勘察、售后或已解决处理单（未解决现场异常在右侧边栏）',
       primaryLabel: '前往站点实况',
       primaryAction: 'stations',
       secondaryLabel: '',
@@ -85,9 +95,7 @@ const emptyStateMeta = computed(() => {
   }
   if (roleKey !== 'all' && kindKey !== 'all') {
     return {
-      isFiltered: true,
       title: '当前筛选下暂无回传单',
-      desc: `已按右侧「${roleName}」和「${kindLabel}」同时过滤，可先清除角色筛选。`,
       primaryLabel: `清除「${roleName}」筛选`,
       primaryAction: 'clear-role',
       secondaryLabel: '重置全部筛选',
@@ -95,18 +103,14 @@ const emptyStateMeta = computed(() => {
   }
   if (roleKey !== 'all') {
     return {
-      isFiltered: true,
       title: `「${roleName}」端暂无匹配回传单`,
-      desc: `右侧信息流已锁定「${roleName}」角色，清除后可查看全部待处理单据。`,
       primaryLabel: `清除「${roleName}」筛选`,
       primaryAction: 'clear-role',
       secondaryLabel: '',
     }
   }
   return {
-    isFiltered: true,
     title: `当前暂无「${kindLabel}」类回传`,
-    desc: `全部处理队列中还有 ${totalAll} 条其他类型单据等待处理。`,
     primaryLabel: '查看全部处理单',
     primaryAction: 'clear-kind',
     secondaryLabel: '',
@@ -168,10 +172,15 @@ function statusMeta(r) {
 }
 
 function primaryTag(r) {
+  const bucket = classifyInboxTriageBucket(r)
+  if (bucket === 'repair') return '情况修复'
+  if (bucket === 'survey') return '勘察回传'
   if (r.uploadIssue?.code === 'wrong_bay') return '枪号冲突'
   if (r.uploadIssue?.code === 'gps_drift') return '围栏漂移'
+  if (bucket === 'aftersales') return '其他售后'
+  if (bucket === 'resolved') return '已解决'
   if (Array.isArray(r.flags) && r.flags.length) return r.flags[0]
-  return r.raw?.faultType || '现场异常'
+  return r.raw?.faultType || '售后回传'
 }
 
 function severityLabel(r) {
@@ -204,13 +213,7 @@ function submitStatus(stage) {
   remarkDraft.value = ''
 }
 
-function submitReroute() {
-  if (!activeRecord.value) return
-  emit('push-reroute', {
-    record: activeRecord.value,
-    note: remarkDraft.value,
-  })
-}
+const openArrival = inject('openArrivalDecision')
 </script>
 
 <template>
@@ -315,6 +318,16 @@ function submitReroute() {
           <div class="ib-sd-desc-box">{{ activeRecord.desc || activeRecord.title }}</div>
         </div>
 
+        <div v-if="activeRecord.raw?.backend?.repair_note" class="ib-sd-section">
+          <div class="ib-sd-label">修后反馈说明</div>
+          <div class="ib-sd-desc-box">{{ activeRecord.raw.backend.repair_note }}</div>
+        </div>
+
+        <div v-if="activeRecord.status === 'closed' && activeRecord.raw?.backend?.handle_note" class="ib-sd-section">
+          <div class="ib-sd-label">结单处理记录</div>
+          <div class="ib-sd-desc-box">{{ activeRecord.raw.backend.handle_note }}</div>
+        </div>
+
         <div v-if="activeRecord.shots?.length" class="ib-sd-section">
           <div class="ib-sd-label">现场实拍（点击放大）</div>
           <div class="ib-sd-shots">
@@ -382,13 +395,23 @@ function submitReroute() {
             <button
               type="button"
               class="ib-pill sm card-bg"
-              @click="submitReroute"
+              v-if="canSendDecision(activeRecord.raw?.backend)"
+              @click="openArrival(activeRecord.raw.backend)"
             >
-              推送改道
+              预览到站双方案
+            </button>
+            <button
+              v-if="activeRecord.raw?.backend?.category === 'occupied' && activeRecord.status !== 'closed'"
+              type="button"
+              class="ib-pill sm card-bg"
+              @click="emit('move-reminder', activeRecord)"
+            >
+              提醒挪车
             </button>
             <button
               type="button"
               class="ib-pill sm soft-danger"
+              v-if="!activeRecord.raw?.backend?.bay_sealed"
               @click="emit('delete-record', activeRecord)"
             >
               删除
@@ -408,51 +431,34 @@ function submitReroute() {
               type="button"
               class="ib-pill sm card-bg"
               :disabled="activeRecord.status === 'closed'"
+              v-if="!activeRecord.raw?.backend || ['device_fault','offline','occupied'].includes(activeRecord.raw.backend.category)"
               @click="submitStatus('DISPATCHED')"
             >
-              派单维修
+              {{ activeRecord.raw?.backend?.category === 'occupied' ? '派清场单' : '派单维修' }}
             </button>
             <button
               type="button"
               class="ib-pill sm card-bg"
-              :disabled="activeRecord.status === 'closed'"
+              :disabled="activeRecord.status === 'closed' || (activeRecord.raw?.backend?.bay_sealed && !activeRecord.actions?.some(a => a.key === 'unseal'))"
               @click="submitStatus('RESOLVED')"
             >
-              标记已解决
+              {{ activeRecord.raw?.backend?.bay_sealed ? '验收解锁' : '标记已解决' }}
+              <span v-if="activeRecord.raw?.backend?.bay_sealed && !activeRecord.actions?.some(a => a.key === 'unseal')"> · 等待修复报告单</span>
             </button>
           </div>
         </div>
       </article>
     </div>
 
-    <section v-else class="ib-panel-box">
-      <div class="ib-empty">
-        <span class="ib-empty-ico" aria-hidden="true">
-          <svg v-if="emptyStateMeta.isFiltered" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M2.5 4h13l-5 5.6v4.2l-3 1.4V9.6L2.5 4Z" />
-          </svg>
-          <svg v-else width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M3 5.5A1.5 1.5 0 0 1 4.5 4h9A1.5 1.5 0 0 1 15 5.5v7a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 3 12.5v-7Z" />
-            <path d="M3 10h3.6l1.2 1.6h2.4L11.4 10H15" />
-          </svg>
-        </span>
-        <strong class="ib-empty-title">{{ emptyStateMeta.title }}</strong>
-        <span class="ib-empty-desc">{{ emptyStateMeta.desc }}</span>
-        <div class="ib-empty-acts">
-          <button type="button" class="ib-pill sm primary" @click="handleEmptyPrimary">
-            {{ emptyStateMeta.primaryLabel }}
-          </button>
-          <button
-            v-if="emptyStateMeta.secondaryLabel"
-            type="button"
-            class="ib-pill sm card-bg"
-            @click="emit('reset')"
-          >
-            {{ emptyStateMeta.secondaryLabel }}
-          </button>
-        </div>
+    <div v-else class="ib-empty-plain">
+      <strong>{{ emptyStateMeta.title }}</strong>
+      <div class="ib-empty-acts">
+        <button type="button" @click="handleEmptyPrimary">{{ emptyStateMeta.primaryLabel }}</button>
+        <button v-if="emptyStateMeta.secondaryLabel" type="button" @click="emit('reset')">
+          {{ emptyStateMeta.secondaryLabel }}
+        </button>
       </div>
-    </section>
+    </div>
   </div>
 </template>
 
@@ -815,6 +821,10 @@ function submitReroute() {
   align-items: center;
   gap: 7px;
   flex-wrap: wrap;
+}
+
+.ib-sd-act-row .soft-danger {
+  margin-inline-start: auto;
 }
 
 .ib-sd-act-row button:disabled {

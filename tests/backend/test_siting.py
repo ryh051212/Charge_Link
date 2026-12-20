@@ -2,6 +2,7 @@
 from fastapi.testclient import TestClient
 
 from backend.main import app
+from backend import site_eval
 from backend.siting import (
     SitingCandidateInput,
     SitingConstraints,
@@ -11,6 +12,97 @@ from backend.siting import (
 )
 
 client = TestClient(app)
+
+
+def test_reliable_supply_gap_keeps_demand_and_takes_best_reachable_station():
+    """复算两个固定需求 100 的网格，低分站单独覆盖缺 38，另有备用站时仅缺 3.5。"""
+    body = {
+        "max_stations": 1,
+        "grids": [
+            {"grid_id": "G1", "demand": 100, "baseline_travel_minutes": 10,
+             "reachable_reliability_by_station": {"B": 0.62}},
+            {"grid_id": "G2", "demand": 100, "baseline_travel_minutes": 6,
+             "reachable_reliability_by_station": {"A": 0.965, "B": 0.62}},
+        ],
+        "candidates": [
+            {"candidate_id": "C1", "travel_minutes_by_grid": {"G1": 10}},
+            {"candidate_id": "C2", "travel_minutes_by_grid": {"G2": 3}},
+        ],
+    }
+    greedy = client.post("/api/siting/greedy", json=body).json()
+    compared = client.post("/api/siting/optimize", json=body).json()
+    for result in [greedy, compared["greedy"], compared["exact"]]:
+        assert result["total_valid_demand"] == 200
+        assert result["baseline_covered_demand"] == 158.5
+        assert result["selected_candidate_ids"] == ["C1"]
+        assert result["added_covered_demand"] == result["replacement_gain"] == 38
+        assert result["blind_gain"] == 0
+        assert result["remaining_uncovered_demand"] == 3.5
+        assert result["remaining_uncovered_grid_ids"] == ["G2"]
+        assert result["final_coverage_rate"] == 0.9825
+    scores = greedy["rounds"][0]["candidate_scores"]
+    assert [item["replacement_gain"] for item in scores] == [38, 3.5]
+
+
+def test_blind_and_replacement_gains_obey_budget_and_do_not_overlap():
+    grids = [
+        SitingGridInput("blind", 25, 10.01, {"out_of_range": 1}),
+        SitingGridInput("weak", 100, 2, {"low": 0.2}),
+        SitingGridInput("backup", 100, 2, {"low": 0.2, "good": 1}),
+        SitingGridInput("unknown", 100, 8),
+        SitingGridInput("missing", None, 8, {"low": 0.2}),
+        SitingGridInput("zero", 0, 8, {"low": 0.2}),
+    ]
+    candidates = [
+        SitingCandidateInput("costly", {"blind": 7, "weak": 8}, capex_wan=10),
+        SitingCandidateInput("A", {"weak": 3, "backup": 5, "unknown": 6}, capex_wan=2),
+        SitingCandidateInput("B", {"weak": 9, "blind": 5, "missing": 8, "zero": 1}, capex_wan=4),
+    ]
+    result = compare_greedy_and_exact_siting(grids, candidates, constraints=SitingConstraints(max_budget_wan=6))
+    for solution in [result["greedy"], result["exact"]]:
+        assert solution["total_valid_demand"] == 325
+        assert solution["baseline_covered_demand"] == 220
+        assert solution["added_covered_demand"] == 105
+        assert solution["blind_gain"] == 25
+        assert solution["replacement_gain"] == 80
+        assert solution["final_coverage_rate"] == 1
+        assert solution["remaining_uncovered_grid_ids"] == []
+        assert solution["missing_demand_grid_ids"] == ["missing"]
+    assert result["exact"]["selected_candidate_ids"] == ["B"]
+    # 让 A 额外覆盖更大盲区，从而先当选；第二轮 B 不能重复计算弱站缺口。
+    grids.append(SitingGridInput("far", 50, None))
+    candidates[1] = SitingCandidateInput("A", {"weak": 3, "far": 5}, capex_wan=2)
+    rounds = solve_greedy_max_coverage(grids, candidates[1:])["rounds"]
+    assert [(r["blind_gain"], r["replacement_gain"]) for r in rounds] == [(50, 80), (25, 0)]
+
+
+def test_reliability_input_rejects_invalid_factors():
+    for invalid in [0.19, 1.01, None, True, "0.8"]:
+        grid = {"grid_id": "G", "demand": 10, "baseline_travel_minutes": 8,
+                "reachable_reliability_by_station": {"S": invalid}}
+        response = client.post("/api/siting/optimize", json={"grids": [grid], "candidates": []})
+        assert response.status_code == 422
+
+
+def test_station_travel_validates_region_scenario_and_worker_failure(monkeypatch):
+    def fake_worker(payload):
+        assert payload == {"action": "station_travel", "params": {"scenario": "weekday_night", "region": "weidu"}}
+        return {"stationMinutesByGrid": {"G1": {"A": 7.5, "B": 10}}}
+
+    monkeypatch.setattr(site_eval, "_call_worker", fake_worker)
+    route = "/api/site-selection/station-travel"
+    params = {"region": "weidu", "scenario": "weekday_night"}
+    assert client.get(route, params=params).json()["stationMinutesByGrid"]["G1"] == {"A": 7.5, "B": 10}
+    assert client.get(route, params={"scenario": "invalid"}).status_code == 400
+    assert client.get(route, params={"region": "../invalid"}).status_code == 400
+
+    def unavailable(payload):
+        raise site_eval.SiteEvaluationUnavailableError("车程计算超时")
+
+    monkeypatch.setattr(site_eval, "_call_worker", unavailable)
+    response = client.get(route, params=params)
+    assert response.status_code == 503
+    assert response.json()["error"] == "车程计算超时"
 
 
 def test_hand_calculated_3_grids_2_candidates_stops_early_when_no_gain():

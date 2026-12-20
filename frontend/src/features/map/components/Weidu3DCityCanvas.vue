@@ -12,8 +12,19 @@ import {
 } from '../models/city3dStations.js'
 import { buildStationModelPlacements, indexCityGeometry, STATION_BAYS_PER_PAGE, STATION_DETAIL_ZOOM } from '../models/city3dPlacement.js'
 import {
-  buildCityDetails, buildStreetTrees, CITY_DETAIL_ZOOM, cityDetailColor, landuseColor, ROAD_CLASS, roadColor, roadWidth, treeColor,
+  buildCityDetails, buildStreetTrees, CITY_DETAIL_ZOOM,
 } from '../models/city3dDetails.js'
+import {
+  applyCity3DEnvironmentPalette,
+  buildCity3DLightConfig,
+  buildCityArchitectureLayers,
+  buildCityRoadLayers,
+  buildCityStationExtrusionLayers,
+  buildCityWaterAndLanduseLayers,
+  registerStationBayPillImages,
+  setCity3DLayerGroupVisibility,
+} from '../models/city3dSharedLayers.js'
+import { useCity3dCloseupLayer } from '../composables/useCity3dCloseupLayer.js'
 import { buildXuduDistrict, THEATER_KEY } from '../models/xuduDistrict.js'
 import { buildTrafficPaths, TRAFFIC_ZOOM } from '../models/city3dTraffic.js'
 import { QUEUE_STEP } from '../models/city3dQueue.js'
@@ -143,8 +154,6 @@ const district = computed(() => placementGeometry.value?.district)
 const detailBounds = shallowRef([])
 const showOriginalTheater = ref(false)
 const closeupZoom = ref(false)
-let districtLayer = null
-const theaterRendered = ref(false)
 
 let map = null
 let initialized = false
@@ -453,12 +462,7 @@ function buildWeiduLightGrey3DStyle() {
     version: 8,
     glyphs: '/api/city3d/glyphs/{fontstack}/{range}.pbf',
     // 复刻 8772 柔和暖白定向日光，让浅灰建筑产生清晰雕塑级顶面/侧面明暗分层
-    light: {
-      anchor: 'viewport',
-      color: '#fffdf7',
-      intensity: 0.46,
-      position: [1.35, 195, 38],
-    },
+    light: buildCity3DLightConfig({ dark: false, sunAzimuth: 195 }),
     sources: {
       landuse: { type: 'geojson', data: city3dLayerUrl('landuse') },
       water: { type: 'geojson', data: city3dLayerUrl('water') },
@@ -488,46 +492,7 @@ function buildWeiduLightGrey3DStyle() {
     },
     layers: [
       { id: 'bg', type: 'background', paint: { 'background-color': '#f1f4f8' } },
-      {
-        id: 'landuse-fill',
-        type: 'fill',
-        source: 'landuse',
-        // 大范围绿地作为底色，让校园、住宅、公园等小地块显示在上方。
-        layout: { 'fill-sort-key': ['match', ['get', 'kind'], 'green', 0, 'developed', 1, 2] },
-        paint: {
-          'fill-color': landuseColor(false),
-          'fill-opacity': 0.9,
-        },
-      },
-      {
-        id: 'water-fill',
-        type: 'fill',
-        source: 'water',
-        filter: ['==', ['geometry-type'], 'Polygon'],
-        paint: { 'fill-color': '#b5dff5', 'fill-opacity': 0.92 },
-      },
-      {
-        id: 'water-bank',
-        type: 'line',
-        source: 'water',
-        minzoom: 13,
-        filter: ['==', ['geometry-type'], 'Polygon'],
-        paint: {
-          'line-color': '#579ca9',
-          'line-opacity': 0.58,
-          'line-width': ['interpolate', ['linear'], ['zoom'], 13, 0.8, 17, 2.4, 20, 6],
-        },
-      },
-      {
-        id: 'water-line',
-        type: 'line',
-        source: 'water',
-        filter: ['==', ['geometry-type'], 'LineString'],
-        paint: {
-          'line-color': '#6ab8e6',
-          'line-width': ['interpolate', ['exponential', 2], ['zoom'], 12, 1.6, 16, 6, 20, 96],
-        },
-      },
+      ...buildCityWaterAndLanduseLayers({ dark: false, satellite: false }),
       // 需求分析六边形底面热力（铺在浅灰建筑底层，柔和透出不喧宾夺主）
       {
         id: 'demand-hex-fill',
@@ -652,37 +617,7 @@ function buildWeiduLightGrey3DStyle() {
         },
       },
       // 地面线与站坪退让共用道路分级，虚线仅示意主要道路的走向。
-      ...['roads-casing', 'roads-main'].map(id => ({
-        id,
-        type: 'line',
-        source: 'roads',
-        filter: ['!=', ROAD_CLASS, 'standard_gauge'],
-        layout: { 'line-join': 'round', 'line-cap': 'round' },
-        paint: {
-          'line-color': id === 'roads-casing' ? '#cbd5e1' : roadColor(false),
-          'line-width': roadWidth(id === 'roads-casing'),
-        },
-      })),
-      {
-        id: 'road-centerlines',
-        type: 'line',
-        source: 'roads',
-        minzoom: 15.5,
-        filter: ['in', ROAD_CLASS, ['literal', ['motorway', 'trunk', 'primary', 'secondary', 'tertiary']]],
-        paint: {
-          'line-color': '#fff8dc',
-          'line-opacity': ['interpolate', ['linear'], ['zoom'], 15.5, 0, 17, 0.84],
-          'line-width': ['interpolate', ['exponential', 2], ['zoom'], 16, 1, 20, 3.2],
-          'line-dasharray': [6, 5],
-        },
-      },
-      {
-        id: 'rail-line',
-        type: 'line',
-        source: 'roads',
-        filter: ['==', ROAD_CLASS, 'standard_gauge'],
-        paint: { 'line-color': '#94a3b8', 'line-width': 2.0, 'line-dasharray': [4, 3] },
-      },
+      ...buildCityRoadLayers({ dark: false, satellite: false }),
       // 魏都区外围柔灰聚焦遮罩与石墨灰行政边界
       {
         id: 'weidu-mask-fill',
@@ -795,78 +730,19 @@ function buildWeiduLightGrey3DStyle() {
           'fill-extrusion-vertical-gradient': true,
         },
       },
-      // 柔化建筑落地边界。与主体共用轮廓和剖视筛选，避免隐藏建筑后残留暗边。
-      {
-        id: 'building-footing',
-        type: 'line',
-        source: 'buildings',
-        minzoom: 14,
-        paint: {
-          'line-color': '#28394b',
-          'line-opacity': 0.19,
-          'line-width': ['interpolate', ['exponential', 2], ['zoom'], 14, 1.6, 17, 5, 20, 24],
-          'line-blur': ['interpolate', ['exponential', 2], ['zoom'], 14, 1, 17, 4, 20, 18],
-        },
-      },
-      {
-        id: 'city-buildings-3d',
-        type: 'fill-extrusion',
-        source: 'buildings',
-        minzoom: 11.8,
-        paint: {
-          'fill-extrusion-color': [
-            'interpolate', ['linear'], ['coalesce', ['get', 'h'], ['get', 'height'], 10],
-            4, '#d7dee7',
-            16, '#e2e8f0',
-            30, '#ebeff5',
-            56, '#f4f7fb',
-          ],
-          'fill-extrusion-height': ['coalesce', ['get', 'h'], ['get', 'height'], 10],
-          'fill-extrusion-base': 0,
-          'fill-extrusion-opacity': 0.92,
-          'fill-extrusion-vertical-gradient': true,
-        },
-      },
-      // 14 处分层精模地标（统一协调为浅灰银色雕塑质感，保留阶梯层次而不抢彩色充电站焦点）
-      {
-        id: 'hero-landmarks-3d',
-        type: 'fill-extrusion',
-        source: 'hero_3d',
-        paint: {
-          'fill-extrusion-color': [
-            'interpolate', ['linear'], ['coalesce', ['get', 'height'], 18],
-            6, '#cdd6e2',
-            24, '#dde4ee',
-            48, '#edf2f7',
-          ],
-          'fill-extrusion-base': ['coalesce', ['get', 'base'], 0],
-          'fill-extrusion-height': ['coalesce', ['get', 'height'], 18],
-          'fill-extrusion-opacity': 0.95,
-          'fill-extrusion-vertical-gradient': true,
-        },
-      },
-      ...['theater', 'facades'].map(source => ({
-        id: source === 'theater' ? 'xudu-theater' : 'city-facades',
-        source,
-        type: 'fill-extrusion',
-        minzoom: source === 'theater' ? STATION_DETAIL_ZOOM : CITY_DETAIL_ZOOM,
-        paint: {
-          'fill-extrusion-base': ['get', 'base'],
-          'fill-extrusion-height': ['get', 'height'],
-          'fill-extrusion-color': source === 'theater' ? ['get', 'color'] : cityDetailColor(false),
-        },
-      })),
-      {
-        id: 'street-trees',
-        source: 'street_trees',
-        type: 'fill-extrusion',
-        minzoom: CITY_DETAIL_ZOOM,
-        paint: {
-          'fill-extrusion-base': ['get', 'base'],
-          'fill-extrusion-height': ['get', 'height'],
-          'fill-extrusion-color': treeColor(false),
-        },
-      },
+      // 共享建筑落地阴影、实测建筑、14 处分层地标、许都大剧院、立面窗带与行道树图层
+      ...buildCityArchitectureLayers({
+        dark: false,
+        heightFactor: 1,
+        buildingOpacity: 0.92,
+        landmarkOriginalColor: false,
+        buildingsLayerId: 'city-buildings-3d',
+        landmarksLayerId: 'hero-landmarks-3d',
+        buildingsSourceId: 'buildings',
+        landmarksSourceId: 'hero_3d',
+        buildingsMinZoom: 11.8,
+        landmarkFallbackHeight: 18,
+      }),
       // 保留完整建筑的命中体，开剖后指针仍可在原屋顶和暴露车位间移动。
       {
         id: 'indoor-building-hit',
@@ -900,58 +776,8 @@ function buildWeiduLightGrey3DStyle() {
           'fill-extrusion-vertical-gradient': true,
         },
       },
-      // 充电站 3D 建筑体块（地坪、雨棚与充电桩）
-      {
-        id: 'stations-structures-3d',
-        type: 'fill-extrusion',
-        source: 'stations_structures',
-        minzoom: 14,
-        paint: {
-          'fill-extrusion-color': ['get', 'color'],
-          'fill-extrusion-base': ['coalesce', ['get', 'base'], 0],
-          'fill-extrusion-height': ['coalesce', ['get', 'height'], 4],
-          'fill-extrusion-opacity': 0.96,
-          'fill-extrusion-vertical-gradient': true,
-        },
-      },
-      // 充电车位与情景车辆
-      {
-        id: 'stations-vehicles-3d',
-        type: 'fill-extrusion',
-        source: 'stations_vehicles',
-        minzoom: 14,
-        paint: {
-          'fill-extrusion-color': ['get', 'color'],
-          'fill-extrusion-base': ['coalesce', ['get', 'base'], 0.3],
-          'fill-extrusion-height': ['coalesce', ['get', 'height'], 1.5],
-          'fill-extrusion-opacity': 0.98,
-          'fill-extrusion-vertical-gradient': true,
-        },
-      },
-      // Three.js 曲面不能被地图查询，沿用原车身和座舱的高度及枪号作为透明命中体。
-      {
-        id: 'station-vehicle-hit',
-        type: 'fill-extrusion',
-        source: 'stations_vehicles',
-        filter: ['literal', false],
-        paint: {
-          'fill-extrusion-base': ['get', 'base'],
-          'fill-extrusion-height': ['get', 'height'],
-          'fill-extrusion-opacity': 0,
-        },
-      },
-      {
-        id: 'station-bay-numbers',
-        type: 'symbol',
-        source: 'station_bay_labels',
-        minzoom: STATION_DETAIL_ZOOM,
-        layout: {
-          'icon-image': ['concat', 'bay-pill-', ['get', 'shortCode'], '-', ['get', 'bayState'], '-', ['get', 'shortStatus']],
-          'icon-size': ['interpolate', ['linear'], ['zoom'], 17, 0.56, 19.2, 0.86, 20.2, 1],
-          'icon-padding': 0,
-          'icon-ignore-placement': true,
-        },
-      },
+      // 共享充电站 3D 建筑体块、情景车辆、透明命中体与车位状态胶囊图层
+      ...buildCityStationExtrusionLayers(),
       // 中远景充电站发光状态环与点标（选中态统一琥珀橙高亮反馈）。
       {
         id: 'stations-point-halo',
@@ -1003,52 +829,7 @@ function updateGeoJSONSource(sourceId, data) {
 function syncChargingSources() {
   if (!map || !ready.value) return
   const { bayLabels } = liveStations3D.value
-  // 按车位编号 + 实时 5 态（在充/空闲/占位/故障/封锁/失联）生成高清离线胶囊图标，俯斜视一眼读清每个车位状态
-  let drawing = null
-  const W = 120
-  const H = 36
-  for (const feature of bayLabels.features) {
-    const p = feature.properties || {}
-    const shortCode = String(p.shortCode || p.label || '01')
-    const bayState = String(p.bayState || 'idle')
-    const shortStatus = String(p.shortStatus || '空闲')
-    const pillBg = String(p.pillBg || '#15803d')
-    const imageId = `bay-pill-${shortCode}-${bayState}-${shortStatus}`
-    if (map.hasImage(imageId)) continue
-    if (!drawing) {
-      const canvas = document.createElement('canvas')
-      canvas.width = W
-      canvas.height = H
-      drawing = canvas.getContext('2d')
-      if (!drawing) break
-      drawing.textBaseline = 'middle'
-    }
-    drawing.clearRect(0, 0, W, H)
-    // 圆角底胶囊
-    const r = 10
-    drawing.beginPath()
-    drawing.moveTo(r + 2, 3)
-    drawing.lineTo(W - r - 2, 3)
-    drawing.quadraticCurveTo(W - 2, 3, W - 2, r + 3)
-    drawing.lineTo(W - 2, H - r - 3)
-    drawing.quadraticCurveTo(W - 2, H - 3, W - r - 2, H - 3)
-    drawing.lineTo(r + 2, H - 3)
-    drawing.quadraticCurveTo(2, H - 3, 2, H - r - 3)
-    drawing.lineTo(2, r + 3)
-    drawing.quadraticCurveTo(2, 3, r + 2, 3)
-    drawing.closePath()
-    drawing.fillStyle = pillBg
-    drawing.fill()
-    drawing.lineWidth = p.liveLocked ? 2.6 : 1.8
-    drawing.strokeStyle = p.liveLocked ? '#fef08a' : 'rgba(255,255,255,0.92)'
-    drawing.stroke()
-    // 文本：D01 空闲 / D02 72% / D03 封锁
-    drawing.font = 'bold 16px "Microsoft YaHei", "PingFang SC", sans-serif'
-    drawing.textAlign = 'center'
-    drawing.fillStyle = '#ffffff'
-    drawing.fillText(`${shortCode} ${shortStatus}`, W / 2, H / 2 + 1)
-    map.addImage(imageId, drawing.getImageData(0, 0, W, H), { pixelRatio: 2 })
-  }
+  registerStationBayPillImages(map, bayLabels)
   updateGeoJSONSource('stations_points', liveStations3D.value.stationPoints)
   updateGeoJSONSource('stations_structures', liveStations3D.value.stationStructures)
   updateGeoJSONSource('stations_vehicles', liveStations3D.value.liveVehicles)
@@ -1077,66 +858,15 @@ function syncDynamicSources() {
   }
 }
 
-function syncVehicleLayers(stationId) {
-  const body = stationId ? ['all',
-    ['==', ['get', 'stationId'], stationId],
-    ['in', ['get', 'part'], ['literal', ['ev_body', 'ev_cabin']]],
-  ] : null
-  map.setFilter('stations-vehicles-3d', body ? ['!', body] : null)
-  map.setFilter('station-vehicle-hit', body || ['literal', false])
-}
-
-function removeDistrictLayer() {
-  if (districtLayer && map?.getLayer(districtLayer.id)) {
-    map.removeLayer(districtLayer.id)
-  }
-  districtLayer = null
-  theaterRendered.value = false
-  if (ready.value && map) syncVehicleLayers(null)
-}
-
-watch([theaterModel, detailModel, heightScale, sunAzimuth, () => props.darkMode], async (
-  [theater, station, height, azimuth, dark], [oldTheater, oldStation, oldHeight], onCleanup,
-) => {
-  if ((!theater && !station) || !map || !ready.value) {
-    if (districtLayer) removeDistrictLayer()
-    return
-  }
-  const scene = map
-  let cancelled = false
-  onCleanup(() => { cancelled = true })
-  const initial = !districtLayer
-  try {
-    if (initial) {
-      const { createDistrictLayer } = await import('../models/districtDetailLayer.js')
-      if (cancelled || map !== scene) return
-      const layer = createDistrictLayer(error => {
-        if (map !== scene || districtLayer !== layer) return
-        removeDistrictLayer()
-        console.warn('近景渲染失败，已恢复基础模型。', error)
-      })
-      districtLayer = layer
-      scene.addLayer(layer, 'station-bay-numbers')
-    }
-    if (initial || theater !== oldTheater || height !== oldHeight) {
-      const origin = theater ? MercatorCoordinate.fromLngLat(theater.center) : null
-      districtLayer.setTheater(origin, theater, height)
-      theaterRendered.value = Boolean(theater)
-    }
-    if (initial || station !== oldStation) {
-      const origin = station ? MercatorCoordinate.fromLngLat(station.placement.center) : null
-      districtLayer.setStation(origin, station?.placement, station?.bays)
-      if (initial || station?.stationId !== oldStation?.stationId) {
-        syncVehicleLayers(station?.stationId)
-      }
-    }
-    districtLayer.setLighting(azimuth, dark)
-    scene.triggerRepaint()
-  } catch (error) {
-    if (cancelled || map !== scene) return
-    removeDistrictLayer()
-    console.warn('精细模型不可用，保留原始建筑、车位和充电桩。', error)
-  }
+const { theaterRendered, removeDistrictLayer } = useCity3dCloseupLayer({
+  getMap: () => map,
+  isReady: ready,
+  theaterModel,
+  stationModel: detailModel,
+  heightScale,
+  sunAzimuth,
+  darkMode: () => props.darkMode,
+  warningPrefix: '近景',
 })
 
 const trafficView = shallowRef(null)
@@ -1880,22 +1610,10 @@ watch(
   },
 )
 
-// 动态切换 3D 城市场景的浅灰建筑白模 ⇄ Atlas 纯炭灰暗黑城市（保持红偏紫充电站与薄荷绿需求热力高对比凸显）
+// 动态切换 3D 城市场景的浅灰建筑白模 ⇄ Atlas 纯炭灰暗黑城市（共享基础调板由 sync3DVisualConfig 统一同步）
 function apply3DThemePalette() {
   if (!map || !ready.value) return
   const dark = Boolean(props.darkMode)
-  if (map.getLayer('bg')) {
-    map.setPaintProperty('bg', 'background-color', dark ? '#0c0c0e' : '#f1f4f8')
-  }
-  if (map.getLayer('landuse-fill')) {
-    map.setPaintProperty('landuse-fill', 'fill-color', landuseColor(dark))
-  }
-  if (map.getLayer('water-fill')) {
-    map.setPaintProperty('water-fill', 'fill-color', dark ? '#111e24' : '#b5dff5')
-  }
-  if (map.getLayer('water-line')) {
-    map.setPaintProperty('water-line', 'line-color', dark ? '#1f4b57' : '#6ab8e6')
-  }
   if (map.getLayer('demand-hex-fill')) {
     map.setPaintProperty('demand-hex-fill', 'fill-color', dark
       ? [
@@ -1921,12 +1639,6 @@ function apply3DThemePalette() {
           ],
         ])
   }
-  if (map.getLayer('roads-casing')) {
-    map.setPaintProperty('roads-casing', 'line-color', dark ? '#0a0a0c' : '#cbd5e1')
-  }
-  if (map.getLayer('roads-main')) {
-    map.setPaintProperty('roads-main', 'line-color', roadColor(dark))
-  }
   if (map.getLayer('weidu-mask-fill')) {
     map.setPaintProperty('weidu-mask-fill', 'fill-color', dark ? '#070709' : '#e2e8f0')
   }
@@ -1940,38 +1652,6 @@ function apply3DThemePalette() {
   if (map.getLayer('water-labels')) {
     map.setPaintProperty('water-labels', 'text-color', dark ? '#10e8a0' : '#0369a1')
     map.setPaintProperty('water-labels', 'text-halo-color', dark ? '#0c0c0e' : '#f0f9ff')
-  }
-  if (map.getLayer('city-buildings-3d')) {
-    map.setPaintProperty('city-buildings-3d', 'fill-extrusion-color', dark
-      ? [
-          'interpolate', ['linear'], ['coalesce', ['get', 'h'], ['get', 'height'], 10],
-          4, '#1a1a1e',
-          16, '#232328',
-          30, '#2c2c33',
-          56, '#383842',
-        ]
-      : [
-          'interpolate', ['linear'], ['coalesce', ['get', 'h'], ['get', 'height'], 10],
-          4, '#d7dee7',
-          16, '#e2e8f0',
-          30, '#ebeff5',
-          56, '#f4f7fb',
-        ])
-  }
-  if (map.getLayer('hero-landmarks-3d')) {
-    map.setPaintProperty('hero-landmarks-3d', 'fill-extrusion-color', dark
-      ? [
-          'interpolate', ['linear'], ['coalesce', ['get', 'height'], 18],
-          6, '#26262c',
-          24, '#32323a',
-          48, '#40404a',
-        ]
-      : [
-          'interpolate', ['linear'], ['coalesce', ['get', 'height'], 18],
-          6, '#cdd6e2',
-          24, '#dde4ee',
-          48, '#edf2f7',
-        ])
   }
   if (map.getLayer('stations-point-dot')) {
     map.setPaintProperty('stations-point-dot', 'circle-color', [
@@ -1997,20 +1677,9 @@ watch(
   },
 )
 
-function setLayerGroupVisibility(layerIds, visible) {
-  if (!map) return
-  const value = visible ? 'visible' : 'none'
-  for (const id of layerIds) {
-    if (map.getLayer(id)) {
-      map.setLayoutProperty(id, 'visibility', value)
-    }
-  }
-}
-
 function sync3DVisualConfig() {
   if (!map || !ready.value) return
   const cfg = merge3DConfig(props.map3dConfig)
-  const ml = cfg.modelLayers
   const dark = Boolean(props.darkMode)
 
   // 1. 为全城建筑打上所属六边形 gridId（仅在建筑数据和六边形网格就绪或网格变更时执行一次）
@@ -2024,84 +1693,30 @@ function sync3DVisualConfig() {
     }
   }
 
-  // 2. 同步 08_魏都区3D城市建模 全套建模文件图层开关
-  setLayerGroupVisibility(['city-buildings-3d', 'city-facades', 'building-footing'], Boolean(ml.buildings))
-  setLayerGroupVisibility(['hero-landmarks-3d', 'xudu-theater'], Boolean(ml.landmarks))
-  setLayerGroupVisibility(['roads-casing', 'roads-main', 'road-centerlines', 'rail-line'], Boolean(ml.roads))
-  setLayerGroupVisibility(['road-labels'], Boolean(ml.roadLabels))
-  setLayerGroupVisibility(['water-fill', 'water-bank', 'water-line', 'water-labels'], Boolean(ml.water))
-  setLayerGroupVisibility(['landuse-fill', 'street-trees'], Boolean(ml.landuse))
-  map.setPaintProperty('street-trees', 'fill-extrusion-color', treeColor(dark))
-  setLayerGroupVisibility(['weidu-mask-fill', 'weidu-boundary-glow', 'weidu-boundary-line'], Boolean(ml.maskBoundary))
-  setLayerGroupVisibility(stationHitLayers, Boolean(ml.stations3D))
+  // 2. 通过共享 3D 环境同步函数统一更新全城建模图层开关、外观、高度、地标原色与日照方向
+  const buildingsColorExpr = buildMapLibreBuildingColorExpression(
+    props.hexGridGeojson,
+    cfg.buildingColorMode,
+    cfg.buildingCustomColor,
+    { darkMode: dark, highlightedZoneId: cfg.highlightedZoneId },
+  )
+  applyCity3DEnvironmentPalette(map, {
+    dark,
+    heightFactor: heightScale.value,
+    buildingOpacity: cfg.buildingOpacity,
+    landmarkOriginalColor: Boolean(cfg.landmarkOriginalColor),
+    sunAzimuth: sunAzimuth.value,
+    modelLayers: cfg.modelLayers,
+    bgLayerId: 'bg',
+    buildingsLayerId: 'city-buildings-3d',
+    landmarksLayerId: 'hero-landmarks-3d',
+    buildingsColorExpr,
+    landmarkFallbackHeight: 18,
+    stationLayerIds: stationHitLayers,
+  })
   syncFloatingStationMarkers()
 
-  // 3. 更新全城 3D 建筑外观（建模分区 fz / 需求融色 / 素雅白模 / 自定义色 + 楼高倍率 + 透明度）
-  const heightFactor = heightScale.value
-  for (const layer of ['xudu-theater', 'city-facades']) {
-    map.setPaintProperty(layer, 'fill-extrusion-base', ['*', ['get', 'base'], heightFactor])
-    map.setPaintProperty(layer, 'fill-extrusion-height', ['*', ['get', 'height'], heightFactor])
-  }
-  map.setPaintProperty('city-facades', 'fill-extrusion-color', cityDetailColor(dark))
-  const neutralStone = dark ? '#414d58' : '#dae3e9'
-  map.setPaintProperty('xudu-theater', 'fill-extrusion-color', cfg.landmarkOriginalColor ? ['get', 'color'] : neutralStone)
-  if (map.getLayer('city-buildings-3d')) {
-    const opacity = Math.max(0.2, Math.min(1, Number(cfg.buildingOpacity) || 0.92))
-    map.setPaintProperty('city-facades', 'fill-extrusion-opacity', opacity)
-    map.setPaintProperty('city-buildings-3d', 'fill-extrusion-height', [
-      '*',
-      ['coalesce', ['get', 'h'], ['get', 'height'], 10],
-      heightFactor,
-    ])
-    map.setPaintProperty('city-buildings-3d', 'fill-extrusion-opacity', opacity)
-    const colorExpr = buildMapLibreBuildingColorExpression(
-      props.hexGridGeojson,
-      cfg.buildingColorMode,
-      cfg.buildingCustomColor,
-      { darkMode: dark, highlightedZoneId: cfg.highlightedZoneId },
-    )
-    map.setPaintProperty('city-buildings-3d', 'fill-extrusion-color', colorExpr)
-  }
-
-  // 4. 更新 14 座魏都区特色分层地标外观（支持建模原色 / 随主题银灰）
-  if (map.getLayer('hero-landmarks-3d')) {
-    map.setPaintProperty('hero-landmarks-3d', 'fill-extrusion-height', [
-      '*',
-      ['coalesce', ['get', 'height'], 18],
-      heightFactor,
-    ])
-    map.setPaintProperty('hero-landmarks-3d', 'fill-extrusion-base', [
-      '*',
-      ['coalesce', ['get', 'base'], 0],
-      heightFactor,
-    ])
-    if (cfg.landmarkOriginalColor) {
-      map.setPaintProperty('hero-landmarks-3d', 'fill-extrusion-color', [
-        'coalesce', ['get', 'color'], dark ? '#383d4a' : '#dde4ee',
-      ])
-    } else {
-      map.setPaintProperty(
-        'hero-landmarks-3d',
-        'fill-extrusion-color',
-        dark
-          ? ['interpolate', ['linear'], ['coalesce', ['get', 'height'], 18], 6, '#26262c', 24, '#32323a', 48, '#40404a']
-          : ['interpolate', ['linear'], ['coalesce', ['get', 'height'], 18], 6, '#cdd6e2', 24, '#dde4ee', 48, '#edf2f7'],
-      )
-    }
-  }
-
-  // 5. 更新日照光照方向
-  const azimuth = sunAzimuth.value
-  if (typeof map.setLight === 'function') {
-    map.setLight({
-      anchor: 'viewport',
-      color: dark ? '#dce8ff' : '#fffdf7',
-      intensity: dark ? 0.5 : 0.48,
-      position: [1.35, azimuth, 38],
-    })
-  }
-
-  // 6. 更新需求分析地面功能区饼盘、点击单饼盘高亮与点击功能区色标全城高亮
+  // 3. 更新需求分析地面功能区饼盘、点击单饼盘高亮与点击功能区色标全城高亮
   const sectorsData = demandZoneSectorsOverlay.value.sectors
   const haloData = demandZoneSectorsOverlay.value.selectedHalo
   const showSectors = props.activeTab === 'demand'
@@ -2114,7 +1729,8 @@ function sync3DVisualConfig() {
   const baseOpacity = Math.max(0.12, Math.min(0.65, Number(cfg.groundSectorsOpacity) || 0.28))
   const hasZoneFocus = Boolean(cfg.highlightedZoneId)
 
-  setLayerGroupVisibility(
+  setCity3DLayerGroupVisibility(
+    map,
     [
       'demand-zone-sectors-fill',
       'demand-zone-sectors-selected-fill',

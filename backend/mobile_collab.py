@@ -1,7 +1,7 @@
-"""移动端 × PC 端协同业务（动态改道调度 & 外业实景勘察）的 PostgreSQL 数据访问层。
+"""移动端 × PC 端协同业务（到站决策调度 & 外业实景勘察）的 PostgreSQL 数据访问层。
 
 设计要点：
-1. 独立维护 `mobile_dispatch_tasks`（PC/运维下发动态改道与车主领券回执）与
+1. 独立维护 `mobile_dispatch_tasks`（PC/运维下发到站决策与车主领券回执）与
    `mobile_field_surveys`（勘察端水印实景采点、枪数核验与 PC 端审核入库状态）；
 2. 全部 SQL 采用 psycopg2 的 %s 参数化占位符，防 SQL 注入；
 3. 首次访问按连接 DSN 单次幂等建表与建索引，兼容单测假连接对象。
@@ -14,7 +14,7 @@ from pathlib import Path
 import threading
 from typing import Any
 
-from backend.error_reports_bridge import PROTOCOL_VERSION, now_iso
+from backend.error_reports_bridge import PROTOCOL_VERSION, is_task_row_id, now_iso
 
 _collab_schema_lock = threading.Lock()
 _collab_schema_dsns: set[str] = set()
@@ -50,6 +50,10 @@ ALTER TABLE mobile_dispatch_tasks ADD COLUMN IF NOT EXISTS dispatch_kind VARCHAR
 ALTER TABLE mobile_dispatch_tasks ADD COLUMN IF NOT EXISTS linked_task_id VARCHAR(40) NOT NULL DEFAULT '';
 ALTER TABLE mobile_dispatch_tasks ADD COLUMN IF NOT EXISTS spatial_snapshot_json TEXT NOT NULL DEFAULT '{}';
 
+ALTER TABLE mobile_dispatch_tasks ADD COLUMN IF NOT EXISTS target_device_id VARCHAR(80) NOT NULL DEFAULT '';
+ALTER TABLE mobile_dispatch_tasks ADD COLUMN IF NOT EXISTS decision_payload_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE mobile_dispatch_tasks ADD COLUMN IF NOT EXISTS chosen_option VARCHAR(20) NOT NULL DEFAULT '';
+UPDATE mobile_dispatch_tasks SET active = FALSE WHERE active AND dispatch_kind = 'REROUTE';
 CREATE INDEX IF NOT EXISTS idx_mobile_dispatch_active_pushed
     ON mobile_dispatch_tasks (active, pushed_at DESC, id DESC);
 
@@ -66,7 +70,7 @@ CREATE TABLE IF NOT EXISTS mobile_field_surveys (
     s08_ac INTEGER NOT NULL DEFAULT 0,
     tags_json TEXT NOT NULL DEFAULT '[]',
     note TEXT NOT NULL DEFAULT '',
-    surveyor_id VARCHAR(60) NOT NULL DEFAULT 'survey_weidu_03',
+    surveyor_id VARCHAR(60) NOT NULL DEFAULT '',
     photo_urls_json TEXT NOT NULL DEFAULT '[]',
     status VARCHAR(20) NOT NULL DEFAULT 'SUBMITTED',
     review_note TEXT NOT NULL DEFAULT '',
@@ -81,6 +85,8 @@ CREATE TABLE IF NOT EXISTS mobile_field_surveys (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE mobile_field_surveys ADD COLUMN IF NOT EXISTS assignee_staff_id VARCHAR(40) NOT NULL DEFAULT '';
+ALTER TABLE mobile_field_surveys ALTER COLUMN surveyor_id SET DEFAULT '';
 ALTER TABLE mobile_field_surveys ADD COLUMN IF NOT EXISTS task_type VARCHAR(30) NOT NULL DEFAULT 'FIELD_SUBMIT';
 ALTER TABLE mobile_field_surveys ADD COLUMN IF NOT EXISTS checklist_json TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE mobile_field_surveys ADD COLUMN IF NOT EXISTS pc_note TEXT NOT NULL DEFAULT '';
@@ -139,6 +145,9 @@ _DISPATCH_COLUMNS = (
     "dispatch_kind",
     "linked_task_id",
     "spatial_snapshot_json",
+    "target_device_id",
+    "decision_payload_json",
+    "chosen_option",
     "pushed_at",
     "updated_at",
 )
@@ -157,6 +166,7 @@ _SURVEY_COLUMNS = (
     "tags_json",
     "note",
     "surveyor_id",
+    "assignee_staff_id",
     "photo_urls_json",
     "status",
     "review_note",
@@ -238,7 +248,7 @@ def ensure_mobile_collab_tables(conn) -> None:
 
 
 # =====================================================================
-# 1. 动态改道调度（PC / 运维 -> 车主）
+# 1. 到站决策调度（PC / 运维 -> 车主）
 # =====================================================================
 
 
@@ -262,6 +272,9 @@ def _row_to_dispatch_dict(row: tuple) -> dict[str, Any]:
         dispatch_kind,
         linked_task_id,
         spatial_snapshot_json,
+        target_device_id,
+        decision_payload_json,
+        chosen_option,
         pushed_at,
         updated_at,
     ) = row
@@ -289,6 +302,9 @@ def _row_to_dispatch_dict(row: tuple) -> dict[str, Any]:
         "dispatch_kind": (dispatch_kind or "REROUTE").upper(),
         "linked_task_id": linked_task_id or "",
         "spatial_snapshot": _safe_json_dict(spatial_snapshot_json),
+        "target_device_id": target_device_id,
+        "decision_payload": _safe_json_dict(decision_payload_json),
+        "chosen_option": chosen_option,
         "pushed_at": _iso_or_empty(pushed_at),
         "updated_at": _iso_or_empty(updated_at),
         "driver_ack": driver_ack,
@@ -310,7 +326,7 @@ def default_idle_dispatch() -> dict[str, Any]:
         "voucher_yuan": 0,
         "reason": "",
         "operator": "PC 调度中心",
-        "dispatch_kind": "REROUTE",
+        "dispatch_kind": "RECOMMEND",
         "linked_task_id": "",
         "spatial_snapshot": {},
         "pushed_at": now_iso(),
@@ -319,7 +335,7 @@ def default_idle_dispatch() -> dict[str, Any]:
     }
 
 
-def get_latest_dispatch(conn) -> dict[str, Any]:
+def get_latest_dispatch(conn, device_id: str | None = None) -> dict[str, Any]:
     """读取最近一条调度指令（供手机端初始化与 PC 调度台状态卡片展示）。"""
     ensure_mobile_collab_tables(conn)
     cols_sql = ", ".join(_DISPATCH_COLUMNS)
@@ -328,9 +344,10 @@ def get_latest_dispatch(conn) -> dict[str, Any]:
             f"""
             SELECT {cols_sql}
             FROM mobile_dispatch_tasks
-            ORDER BY active DESC, pushed_at DESC, id DESC
+            WHERE active AND (%s OR target_device_id IN ('', %s))
+            ORDER BY (target_device_id <> '' AND chosen_option = '') DESC, pushed_at DESC, id DESC
             LIMIT 1;
-            """
+            """, (device_id is None, device_id or ""),
         )
         row = cur.fetchone()
     return _row_to_dispatch_dict(row) if row else default_idle_dispatch()
@@ -367,33 +384,38 @@ def create_dispatch_task(
     reason: str = "",
     operator: str = "PC 调度中心",
     ticket_ref: str = "",
-    dispatch_kind: str = "REROUTE",
+    dispatch_kind: str,
+    target_device_id: str = "",
+    decision_payload: dict[str, Any] | None = None,
     linked_task_id: str = "",
     spatial_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """下发一条新的动态改道/智能推荐/错峰引导调度，并将先前生效中的调度归档为 inactive。"""
+    """同一设备只保留一条有效决策，独立于公共通知。"""
     ensure_mobile_collab_tables(conn)
     clean_ref = ticket_ref.strip() or f"SSE-{datetime.now().strftime('%H%M%S')[-4:]}"
     clean_bay = bay_id.strip()[:30]
-    clean_kind = str(dispatch_kind or "REROUTE").strip().upper()[:30]
-    if clean_kind not in {"REROUTE", "RECOMMEND", "OFFPEAK"}:
-        clean_kind = "REROUTE"
-    clean_reason = reason.strip() or (
-        f"{clean_bay} 枪异常封锁 · 建议改道免排队" if clean_bay else "当前站点高峰过载 · 建议分流免排队"
-    )
+    clean_kind = dispatch_kind.strip().upper()
+    if clean_kind not in {"ARRIVAL_DECISION", "RECOMMEND", "OFFPEAK"}:
+        raise ValueError("不支持此调度类型")
+    clean_reason = reason.strip() or "站点服务通知"
     snap_json = json.dumps(spatial_snapshot or {}, ensure_ascii=False)
     cols_sql = ", ".join(_DISPATCH_COLUMNS)
     with conn.cursor() as cur:
-        cur.execute("UPDATE mobile_dispatch_tasks SET active = FALSE, updated_at = NOW() WHERE active = TRUE;")
+        # 串行化同设备的替换，避免同时推送时出现两张有效卡片。
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (target_device_id,))
+        cur.execute(
+            "UPDATE mobile_dispatch_tasks SET active = FALSE, updated_at = NOW() WHERE active AND target_device_id = %s",
+            (target_device_id,),
+        )
         cur.execute(
             f"""
             INSERT INTO mobile_dispatch_tasks (
                 ticket_ref, active, from_station, to_station, bay_id,
                 load_pct, wait_min, save_min, voucher_yuan, reason, operator,
-                dispatch_kind, linked_task_id, spatial_snapshot_json,
+                dispatch_kind, linked_task_id, spatial_snapshot_json, target_device_id, decision_payload_json,
                 pushed_at, updated_at
             )
-            VALUES (%s, TRUE, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), NOW())
+            VALUES (%s, TRUE, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), NOW())
             RETURNING {cols_sql};
             """,
             (
@@ -403,13 +425,15 @@ def create_dispatch_task(
                 clean_bay,
                 max(10, min(100, int(load_pct))),
                 max(0, min(120, int(wait_min))),
-                max(1, min(90, int(save_min))),
+                max(0, min(90, int(save_min))),
                 max(0, min(50, int(voucher_yuan))),
                 clean_reason[:240],
                 operator.strip()[:60] or "PC 调度中心",
                 clean_kind,
                 str(linked_task_id or "").strip()[:40],
                 snap_json,
+                target_device_id,
+                json.dumps(decision_payload or {}, ensure_ascii=False),
             ),
         )
         row = cur.fetchone()
@@ -421,19 +445,24 @@ def ack_active_dispatch(
     *,
     action: str = "accepted",
     driver_id: str = "owner_1388821",
+    device_id: str = "",
+    task_id: int | None = None,
+    chosen_option: str = "",
 ) -> dict[str, Any]:
-    """车主端滑动领券接单或忽略当前改道调度。"""
+    """只允许回应仍有效、属于该设备且未回应过的任务。"""
     ensure_mobile_collab_tables(conn)
     norm_action = "dismissed" if str(action).strip().lower() == "dismissed" else "accepted"
-    next_active = norm_action != "dismissed"
+    next_active = norm_action != "dismissed" and chosen_option != "stay"
     cols_sql = ", ".join(_DISPATCH_COLUMNS)
     with conn.cursor() as cur:
         cur.execute(
             """
             SELECT id FROM mobile_dispatch_tasks
-            ORDER BY active DESC, pushed_at DESC, id DESC
-            LIMIT 1;
-            """
+            WHERE active AND target_device_id = %s AND chosen_option = ''
+              AND (%s IS NULL OR id = %s)
+              AND (%s <> 'transfer' OR decision_payload_json::jsonb ->> 'transfer' IS NOT NULL)
+            ORDER BY pushed_at DESC, id DESC LIMIT 1 FOR UPDATE;
+            """, (device_id, task_id, task_id, chosen_option),
         )
         hit = cur.fetchone()
         if not hit:
@@ -442,6 +471,7 @@ def ack_active_dispatch(
             f"""
             UPDATE mobile_dispatch_tasks
             SET active = %s,
+                chosen_option = %s,
                 driver_ack_action = %s,
                 driver_ack_id = %s,
                 driver_acked_at = NOW(),
@@ -449,14 +479,14 @@ def ack_active_dispatch(
             WHERE id = %s
             RETURNING {cols_sql};
             """,
-            (next_active, norm_action, (driver_id or "owner_1388821").strip()[:60], int(hit[0])),
+            (next_active, chosen_option, norm_action, (driver_id or "owner_1388821").strip()[:60], int(hit[0])),
         )
         row = cur.fetchone()
     return _row_to_dispatch_dict(row) if row else default_idle_dispatch()
 
 
 def cancel_dispatch_task(conn, task_id: int | None = None) -> dict[str, Any]:
-    """PC 端撤销当前生效的改道调度。"""
+    """PC 端撤销当前生效的调度。"""
     ensure_mobile_collab_tables(conn)
     cols_sql = ", ".join(_DISPATCH_COLUMNS)
     with conn.cursor() as cur:
@@ -465,14 +495,14 @@ def cancel_dispatch_task(conn, task_id: int | None = None) -> dict[str, Any]:
                 f"""
                 UPDATE mobile_dispatch_tasks
                 SET active = FALSE, updated_at = NOW()
-                WHERE id = %s
+                WHERE id = %s AND active
                 RETURNING {cols_sql};
                 """,
                 (int(task_id),),
             )
             row = cur.fetchone()
             return _row_to_dispatch_dict(row) if row else default_idle_dispatch()
-        cur.execute("UPDATE mobile_dispatch_tasks SET active = FALSE, updated_at = NOW() WHERE active = TRUE;")
+        cur.execute("UPDATE mobile_dispatch_tasks SET active = FALSE, updated_at = NOW() WHERE active AND target_device_id = '';")
     return get_latest_dispatch(conn)
 
 
@@ -501,6 +531,7 @@ def _row_to_survey_dict(row: tuple) -> dict[str, Any]:
         tags_json,
         note,
         surveyor_id,
+        assignee_staff_id,
         photo_urls_json,
         status,
         review_note,
@@ -534,7 +565,8 @@ def _row_to_survey_dict(row: tuple) -> dict[str, Any]:
         "s08_ac": int(s08_ac or 0),
         "tags": _safe_json_list(tags_json),
         "note": note or "",
-        "surveyor_id": surveyor_id or "survey_weidu_03",
+        "surveyor_id": surveyor_id or "",
+        "assignee_staff_id": assignee_staff_id or "",
         "photo_urls": _safe_json_list(photo_urls_json),
         "status": norm_status,
         "review_note": review_note or "",
@@ -550,15 +582,14 @@ def _row_to_survey_dict(row: tuple) -> dict[str, Any]:
     }
 
 
-def get_field_survey_by_ref(conn, survey_ref: int | str) -> dict[str, Any] | None:
+def get_field_survey_by_ref(conn, survey_ref: int | str, *, for_update: bool = False) -> dict[str, Any] | None:
     ensure_mobile_collab_tables(conn)
     cols_sql = ", ".join(_SURVEY_COLUMNS)
     ref_str = str(survey_ref).strip()
     with conn.cursor() as cur:
-        if ref_str.isdigit():
-            cur.execute(f"SELECT {cols_sql} FROM mobile_field_surveys WHERE id = %s;", (int(ref_str),))
-        else:
-            cur.execute(f"SELECT {cols_sql} FROM mobile_field_surveys WHERE survey_id = %s;", (ref_str,))
+        key = "id" if is_task_row_id(ref_str) else "survey_id"
+        lock = " FOR UPDATE" if for_update else ""
+        cur.execute(f"SELECT {cols_sql} FROM mobile_field_surveys WHERE {key} = %s{lock}", (ref_str,))
         row = cur.fetchone()
     return _row_to_survey_dict(row) if row else None
 
@@ -574,6 +605,7 @@ def count_pending_field_surveys(conn) -> int:
 def list_field_surveys(
     conn,
     *,
+    assignee_staff_id: str | None = None,
     status: str | None = None,
     keyword: str | None = None,
     limit: int = 50,
@@ -582,6 +614,9 @@ def list_field_surveys(
     ensure_mobile_collab_tables(conn)
     clauses: list[str] = []
     params: list[Any] = []
+    if assignee_staff_id is not None:
+        clauses.append("assignee_staff_id = %s")
+        params.append(assignee_staff_id)
     clean_status = (status or "").strip().upper()
     if clean_status in VALID_SURVEY_STATUSES:
         clauses.append("status = %s")
@@ -634,7 +669,8 @@ def create_field_survey(
     s08_ac: int = 0,
     tags: list[str] | None = None,
     note: str = "",
-    surveyor_id: str = "survey_weidu_03",
+    surveyor_id: str = "",
+    assignee_staff_id: str = "",
     photo_urls: list[str] | None = None,
     survey_id: str = "",
     status: str = "SUBMITTED",
@@ -665,7 +701,8 @@ def create_field_survey(
         max(0, int(s08_ac)),
         json.dumps([str(t)[:24] for t in list(tags or [])[:10]], ensure_ascii=False),
         note.strip()[:500],
-        surveyor_id.strip()[:60] or "survey_weidu_03",
+        surveyor_id.strip()[:60],
+        assignee_staff_id,
         json.dumps(list(photo_urls or []), ensure_ascii=False),
         norm_status,
         str(task_type or "FIELD_SUBMIT").strip().upper()[:30],
@@ -682,14 +719,14 @@ def create_field_survey(
             INSERT INTO mobile_field_surveys (
                 survey_id, station_id, station_name, lng, lat,
                 dc_count, ac_count, s08_dc, s08_ac,
-                tags_json, note, surveyor_id, photo_urls_json, status,
+                tags_json, note, surveyor_id, assignee_staff_id, photo_urls_json, status,
                 task_type, checklist_json, pc_note, linked_task_id, spatial_snapshot_json,
                 created_at, updated_at
             )
             VALUES (
                 %s, %s, %s, %s, %s,
                 %s, %s, %s, %s,
-                %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s, %s,
                 %s, %s, %s, %s, %s,
                 {ts_expr}, {ts_expr}
             )
@@ -719,13 +756,14 @@ def submit_field_survey_reply(
     tags: list[str] | None = None,
     note: str = "",
     surveyor_id: str = "",
+    assignee_staff_id: str = "",
     photo_urls: list[str] | None = None,
 ) -> dict[str, Any] | None:
     """勘察员实地核验回传：回填实测数据与照片，状态流转为 SUBMITTED，保留原 3D spatial_snapshot。"""
     ensure_mobile_collab_tables(conn)
     ref_str = str(survey_ref).strip()
-    where_col = "id" if ref_str.isdigit() else "survey_id"
-    where_val: int | str = int(ref_str) if ref_str.isdigit() else ref_str
+    where_col = "id" if is_task_row_id(ref_str) else "survey_id"
+    where_val = ref_str
     cols_sql = ", ".join(_SURVEY_COLUMNS)
     with conn.cursor() as cur:
         cur.execute(
@@ -735,6 +773,7 @@ def submit_field_survey_reply(
                 ac_count = %s,
                 tags_json = %s,
                 note = %s,
+                assignee_staff_id = COALESCE(NULLIF(%s, ''), assignee_staff_id),
                 surveyor_id = CASE WHEN %s <> '' THEN %s ELSE surveyor_id END,
                 photo_urls_json = CASE WHEN %s <> '[]' THEN %s ELSE photo_urls_json END,
                 status = 'SUBMITTED',
@@ -747,6 +786,7 @@ def submit_field_survey_reply(
                 max(0, int(ac_count)),
                 json.dumps([str(t)[:24] for t in list(tags or [])[:10]], ensure_ascii=False),
                 note.strip()[:500],
+                assignee_staff_id,
                 surveyor_id.strip()[:60],
                 surveyor_id.strip()[:60],
                 json.dumps(list(photo_urls or []), ensure_ascii=False),
@@ -1012,7 +1052,7 @@ def cancel_dispatches_for_station(conn, station_name: str, ticket_code: str = ""
             SET active = FALSE, updated_at = NOW()
             WHERE active = TRUE
               AND (
-                (%s <> '' AND from_station = %s)
+                (target_device_id = '' AND %s <> '' AND from_station = %s)
                 OR (%s <> '' AND (ticket_ref = %s OR linked_task_id = %s))
               )
             RETURNING {cols_sql};
@@ -1026,8 +1066,8 @@ def cancel_dispatches_for_station(conn, station_name: str, ticket_code: str = ""
 def update_field_survey_photos(conn, survey_ref: int | str, photo_urls: list[str]) -> dict[str, Any] | None:
     ensure_mobile_collab_tables(conn)
     ref_str = str(survey_ref).strip()
-    where_col = "id" if ref_str.isdigit() else "survey_id"
-    where_val: int | str = int(ref_str) if ref_str.isdigit() else ref_str
+    where_col = "id" if is_task_row_id(ref_str) else "survey_id"
+    where_val = ref_str
     cols_sql = ", ".join(_SURVEY_COLUMNS)
     with conn.cursor() as cur:
         cur.execute(
@@ -1057,8 +1097,8 @@ def review_field_survey(
     if norm_status not in VALID_SURVEY_STATUSES:
         raise ValueError(f"非法审核状态：{status}")
     ref_str = str(survey_ref).strip()
-    where_col = "id" if ref_str.isdigit() else "survey_id"
-    where_val: int | str = int(ref_str) if ref_str.isdigit() else ref_str
+    where_col = "id" if is_task_row_id(ref_str) else "survey_id"
+    where_val = ref_str
     cols_sql = ", ".join(_SURVEY_COLUMNS)
     with conn.cursor() as cur:
         cur.execute(
@@ -1081,8 +1121,8 @@ def review_field_survey(
 def delete_field_survey(conn, survey_ref: int | str) -> bool:
     ensure_mobile_collab_tables(conn)
     ref_str = str(survey_ref).strip()
-    where_col = "id" if ref_str.isdigit() else "survey_id"
-    where_val: int | str = int(ref_str) if ref_str.isdigit() else ref_str
+    where_col = "id" if is_task_row_id(ref_str) else "survey_id"
+    where_val = ref_str
     with conn.cursor() as cur:
         cur.execute(f"DELETE FROM mobile_field_surveys WHERE {where_col} = %s;", (where_val,))
         return cur.rowcount > 0
@@ -1120,7 +1160,7 @@ def import_legacy_surveys(conn, surveys_file: Path) -> dict[str, Any]:
             s08_ac=int(raw.get("s08_ac") or 0),
             tags=list(raw.get("tags") or []),
             note=str(raw.get("note") or ""),
-            surveyor_id=str(raw.get("surveyor_id") or "survey_weidu_03"),
+            surveyor_id=str(raw.get("surveyor_id") or ""),
             photo_urls=list(raw.get("photo_urls") or []),
             status=str(raw.get("status") or "SUBMITTED"),
             created_at=str(raw.get("created_at") or "") or None,

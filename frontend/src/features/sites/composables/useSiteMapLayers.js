@@ -41,13 +41,9 @@ export function useSiteMapLayers({
   stationsVisible,
   poiVisible,
   enabledPoiCategories,
-  rawRoadSpeedsWgs84,
   serviceVoronoiPayload,
-  loadServiceRoadData,
-  syncRoadNetworkStyles,
   loadServiceVoronoiData,
   syncVoronoiVisibility,
-  syncStationMarkerStyles,
   setHexGridOverlayVisibility,
   flyToCoordinates,
   emitSelectSiteCandidate,
@@ -56,7 +52,6 @@ export function useSiteMapLayers({
   emitPickSitePoint,
 }) {
   const siteActiveMode = ref(siteSelectionContext()?.mapMode || 'demand_gap')
-  const siteShowRoads = ref(false)
   const siteShowDemandHex = ref(false)
   const siteShowServiceVoronoi = ref(false)
   const siteShowSubstations = ref(true)
@@ -129,14 +124,6 @@ export function useSiteMapLayers({
     const pixel = map.lngLatToContainer(new AMapRef.LngLat(gcj[0], gcj[1]))
     if (!pixel || !Number.isFinite(pixel.x) || !Number.isFinite(pixel.y)) return null
     return { x: pixel.x, y: pixel.y }
-  }
-
-  function toggleSiteRoads() {
-    siteShowRoads.value = !siteShowRoads.value
-    if (siteShowRoads.value && !rawRoadSpeedsWgs84.value) {
-      void loadServiceRoadData()
-    }
-    syncRoadNetworkStyles()
   }
 
   function toggleSiteDemandHex() {
@@ -350,7 +337,6 @@ export function useSiteMapLayers({
     return {
       showDemandHex: siteShowDemandHex.value,
       showServiceVoronoi: siteShowServiceVoronoi.value,
-      showRoads: siteShowRoads.value,
       showSubstations: siteShowSubstations.value,
       stationsVisible: stationsVisible.value,
       poiVisible: poiVisible.value,
@@ -415,7 +401,7 @@ export function useSiteMapLayers({
     }
   }
 
-  function syncSiteSelectionOverlays({ fitView = false } = {}) {
+  function syncSiteSelectionOverlays() {
     clearSiteSelectionOverlays()
     const map = getMap()
     const AMapRef = getAMap()
@@ -865,8 +851,7 @@ export function useSiteMapLayers({
       return
     }
 
-    const shouldFit = fitView || lastFittedSiteZoneId !== 'weidu_all'
-    if (shouldFit && siteZonePolygons.length) {
+    if (lastFittedSiteZoneId !== 'weidu_all' && siteZonePolygons.length) {
       lastFittedSiteZoneId = 'weidu_all'
       if (!getActiveGridOrigin()) map.setFitView(siteZonePolygons, false, [60, 76, 344, 96], 13.0)
     }
@@ -921,11 +906,8 @@ export function useSiteMapLayers({
         lastFittedSiteZoneId = ''
         return
       }
-      syncStationMarkerStyles()
-      const zoneChanged = lastFittedSiteZoneId !== 'weidu_all'
-      syncSiteSelectionOverlays({ fitView: Boolean(zoneChanged) })
+      syncSiteSelectionOverlays()
     },
-    { deep: true },
   )
 
   watch(
@@ -987,7 +969,6 @@ export function useSiteMapLayers({
 
   return {
     siteActiveMode,
-    siteShowRoads,
     siteShowDemandHex,
     siteShowServiceVoronoi,
     siteShowSubstations,
@@ -997,7 +978,6 @@ export function useSiteMapLayers({
     curtainStageSize,
     syncCurtainStageSize,
     projectWgs84ToContainer,
-    toggleSiteRoads,
     toggleSiteDemandHex,
     toggleSiteServiceVoronoi,
     syncSubstationsVisibility,
@@ -1006,7 +986,6 @@ export function useSiteMapLayers({
     focusNearestSubstation,
     getSiteLayerState,
     clearSiteSelectionOverlays,
-    syncSiteSelectionOverlays,
     clearSiteCompareFocusMarker,
     focusSiteCandidate,
     focusSiteLocation,

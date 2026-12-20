@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import RubberSegment from '../../../shared/components/RubberSegment.vue'
 import {
   buildMonitoringAlerts,
   buildStationOverviewSummary,
@@ -117,7 +118,12 @@ const emit = defineEmits([
 ])
 
 // 默认停留在「全区总览」，与「站点清单」互换位置
-const activeTab = ref('overview') // 'overview' | 'sites' | 'layers'
+const panelTabs = [
+  { value: 'overview', label: '全区总览' },
+  { value: 'sites', label: '站点清单' },
+  { value: 'layers', label: '图层视图' },
+]
+const activeTab = ref('overview')
 const collapsed = ref(false)
 const searchQuery = ref('')
 const siteFilter = ref('all') // 'all' | 'high_load' | 'closed' | 'congested'
@@ -193,7 +199,7 @@ onBeforeUnmount(() => {
   activeResizeCleanup = null
 })
 
-// ==================== 全区汇总模型（融合 CL-OPS-STD v1.0 实时封锁联动，同步修改自身供给/告警/清单指标） ====================
+// ==================== 全区汇总模型（融合 CL-OPS-STD v2.0 实时封锁联动，同步修改自身供给/告警/清单指标） ====================
 const effectiveStationsForService = computed(() => {
   const list = Array.isArray(props.stations) ? props.stations : []
   const byId = props.operationalImpact?.stationImpactsById || null
@@ -215,7 +221,7 @@ const effectiveStationsForService = computed(() => {
       : 0.92
     return {
       ...st,
-      availabilityRate: Number(Math.max(0.08, baseAvail * ops.serviceCapacityFactor).toFixed(3)),
+      availabilityRate: Number((baseAvail * ops.serviceCapacityFactor).toFixed(3)),
     }
   })
 })
@@ -450,7 +456,7 @@ const enrichedStations = computed(() => {
     const isUnavailable = st.statusKey === 'unavailable' || isFullSealed
     const isOpen = !isUnavailable && mask.hours[hour] !== false
     const effectiveAvail = (ops?.serviceAffected && !isFullSealed)
-      ? Math.max(0.08, (st.availabilityRate ?? 0.92) * ops.serviceCapacityFactor)
+      ? (st.availabilityRate ?? 0.92) * ops.serviceCapacityFactor
       : st.availabilityRate
     const rawLoadPct = isOpen ? estimateStationLoadPct(baseLoad, effectiveAvail) : null
     const loadPct = rawLoadPct != null && ops?.serviceAffected && !isFullSealed
@@ -474,7 +480,7 @@ const enrichedStations = computed(() => {
       tagLabel = `重度封锁 ${ops.sealedGuns}/${ops.totalGuns}`
       tagTone = 'danger'
     } else if (ops?.serviceAffected) {
-      tagLabel = `封枪 ${ops.sealedGuns}/${ops.totalGuns}`
+      tagLabel = `能力 ${ops.capacityLabel}`
       tagTone = 'warn'
     } else if (isUnavailable) {
       tagLabel = st.accessPolicy || '暂停'
@@ -647,50 +653,26 @@ function openFilteredSites(filterKey) {
         </button>
       </div>
 
-      <div class="segmented-control" role="tablist" aria-label="服务监控面板页签">
-        <button
-          type="button"
-          role="tab"
-          class="seg-btn"
-          :class="{ 'is-active': activeTab === 'overview' }"
-          :aria-selected="activeTab === 'overview'"
-          @click="activeTab = 'overview'"
-        >
-          <svg class="tab-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+      <RubberSegment
+        v-model="activeTab" :items="panelTabs" equal-slots
+        class="segmented-control" role="tablist" aria-label="服务监控面板页签"
+      >
+        <template #item="{ item }">
+          <svg v-if="item.value === 'overview'" class="tab-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
             <path d="M2.2 10.2a5.2 5.2 0 1 1 9.6 0" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
             <path d="M7 9.6 9.5 6.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
           </svg>
-          <span>全区总览</span>
-          <span v-if="alertSummary.activeAlertCount > 0" class="tab-dot" aria-hidden="true"></span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="seg-btn"
-          :class="{ 'is-active': activeTab === 'sites' }"
-          :aria-selected="activeTab === 'sites'"
-          @click="activeTab = 'sites'"
-        >
-          <svg class="tab-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+          <svg v-else-if="item.value === 'sites'" class="tab-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
             <path d="M5 3.5h7M5 7h7M5 10.5h7M2.2 3.5h.6M2.2 7h.6M2.2 10.5h.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
           </svg>
-          <span>站点清单</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="seg-btn"
-          :class="{ 'is-active': activeTab === 'layers' }"
-          :aria-selected="activeTab === 'layers'"
-          @click="activeTab = 'layers'"
-        >
-          <svg class="tab-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+          <svg v-else class="tab-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
             <path d="M7 2.2 12 4.9 7 7.6 2 4.9 7 2.2Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
             <path d="M2.2 7.8 7 10.4l4.8-2.6" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
-          <span>图层视图</span>
-        </button>
-      </div>
+          <span>{{ item.label }}</span>
+          <span v-if="item.value === 'overview' && alertSummary.activeAlertCount > 0" class="tab-dot" aria-hidden="true"></span>
+        </template>
+      </RubberSegment>
     </header>
 
     <!-- 全区总览按当前情景显示估算负荷、供给与告警 -->
@@ -765,7 +747,7 @@ function openFilteredSites(filterKey) {
               :key="item.stationId"
               type="button"
               class="ops-link-row"
-              :title="item.demandReason"
+              :title="'有效能力 ' + item.capacityLabel"
               @click="emit('select-station', props.stations.find(s => String(s.id) === String(item.stationId)) || { id: item.stationId, name: item.stationName, lng: item.lng, lat: item.lat })"
             >
               <span class="ops-link-dot" :class="item.serviceLevel === 'outage' ? 'is-danger' : 'is-warn'"></span>
@@ -1524,38 +1506,18 @@ function openFilteredSites(filterKey) {
 
 /* 三分段控制条 */
 .segmented-control {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 2px;
-  padding: 2.5px;
-  border-radius: 9px;
-  background: rgba(15, 23, 42, 0.05);
-}
-
-.seg-btn {
-  position: relative;
-  height: 27px;
-  padding: 0 4px;
-  border: none;
-  border-radius: 7px;
-  background: transparent;
-  font-size: 11.5px;
-  font-weight: 500;
-  color: #64748b;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
-}
-
-.seg-btn.is-active {
-  background: rgba(255, 255, 255, 0.88);
-  color: #2563eb;
-  font-weight: 600;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+  width: 100%;
+  --rs-h: 32px;
+  --rs-inset: 2.5px;
+  --rs-radius: 9px;
+  --rs-thumb-radius: 7px;
+  --rs-pad: 4px;
+  --rs-font: 11.5px;
+  --rs-track: rgba(15, 23, 42, 0.05);
+  --rs-thumb: rgba(255, 255, 255, 0.88);
+  --rs-thumb-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+  --rs-ink: #64748b;
+  --rs-ink-active: #2563eb;
 }
 
 .tab-sym {

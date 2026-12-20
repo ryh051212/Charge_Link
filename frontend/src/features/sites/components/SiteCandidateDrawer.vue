@@ -51,7 +51,6 @@ const props = defineProps({
   isBest: { type: Boolean, default: false },
   stagedCandidateIds: { type: Array, default: () => [] },
   inspectedImpact: { type: Object, default: null },
-  operationalImpact: { type: Object, default: null },
 })
 
 const emit = defineEmits([
@@ -144,7 +143,7 @@ const isInStagedPlan = computed(() => Boolean(
 ))
 const showingRegion = computed(() => Boolean(props.contourRegion))
 const loadEcon = computed(() => props.postImpact?.loadEcon || null)
-// 选址抽屉运营联动加权明细默认折叠，点击展开分项加分与理由
+// 单站新增收益按纯盲区和长期供给缺口分列。
 const opsDetailOpen = ref(false)
 watch(() => candidate.value?.id || '', () => {
   opsDetailOpen.value = false
@@ -618,8 +617,7 @@ const regionCoordText = computed(() => {
           </div>
           <p class="drawer-sub">
             {{ isBlocked ? '暂不可建设' : (isCustom ? `缓冲可建 · ${candidate.searchRadiusM || props.bufferRadiusM}m` : (candidate.sourceType === 'amap_parking_poi' ? '公共停车场候选' : '可建候选场地')) }}
-            <template v-if="!isBlocked && ((typeof candidate.baseScore === 'number' && candidate.baseScore > 0) || (!candidate.opsImpact && typeof candidate.score === 'number' && candidate.score > 0))"> · 综合 {{ candidate.score.toFixed(1) }} 分</template>
-            <template v-else-if="!isBlocked && candidate.opsImpact"> · {{ candidate.opsImpact.tag }}</template>
+            <template v-if="!isBlocked && Number.isFinite(candidate.score) && candidate.score > 0"> · 综合 {{ candidate.score.toFixed(1) }} 分</template>
             <template v-if="props.isBest && !isBlocked"> · ★ 优选推荐</template>
           </p>
         </div>
@@ -710,12 +708,11 @@ const regionCoordText = computed(() => {
           </div>
         </section>
 
-        <!-- 1.5 CL-OPS-STD v1.0 运营封锁双因子选址联动（融入抽屉紧凑卡风：默认折叠，点击才展开分项加分与依据） -->
         <section
-          v-if="candidate?.opsImpact"
+          v-if="candidate?.gains"
           class="compact-card ops-site-fold"
           :class="{ 'is-open': opsDetailOpen }"
-          aria-label="运营封锁联动加权依据"
+          aria-label="可靠供给缺口分项"
         >
           <button
             type="button"
@@ -725,10 +722,10 @@ const regionCoordText = computed(() => {
           >
             <span class="ops-site-left">
               <span class="ops-site-dot" aria-hidden="true"></span>
-              <span class="card-title">运营补盲加权</span>
+              <span class="card-title">可靠覆盖收益</span>
             </span>
             <span class="ops-site-right">
-              <span class="load-pill is-ops-boost">{{ candidate.opsImpact.tag }}</span>
+              <span class="load-pill is-ops-boost">{{ candidate.gains.unit }}</span>
               <svg class="ops-site-chevron" :class="{ 'is-open': opsDetailOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
                 <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
               </svg>
@@ -737,17 +734,17 @@ const regionCoordText = computed(() => {
           <div v-if="opsDetailOpen" class="ops-site-body">
             <div class="ops-boost-grid">
               <div class="ob-cell">
-                <small>服务覆盖补盲</small>
-                <strong>+{{ candidate.opsImpact.serviceReliefBonus }} 分</strong>
+                <small>纯盲区新增覆盖</small>
+                <strong>+{{ candidate.gains.blindGain.toFixed(2) }}</strong>
               </div>
               <div class="ob-cell">
-                <small>常障站点替代</small>
-                <strong>+{{ candidate.opsImpact.chronicReplacementBonus }} 分</strong>
+                <small>长期低可靠站替代</small>
+                <strong>+{{ candidate.gains.replacementGain.toFixed(2) }}</strong>
               </div>
             </div>
-            <ul class="ops-boost-reasons">
-              <li v-for="(reason, idx) in candidate.opsImpact.reasons" :key="idx">{{ reason }}</li>
-            </ul>
+            <p v-if="candidate.gains.replacementGain > 0" class="ops-boost-reasons">
+              先比较旧站整改或换桩成本与新建替代站成本。已按 10 分钟内最可靠的既有站扣除备用供给。
+            </p>
           </div>
         </section>
 
@@ -1968,6 +1965,7 @@ const regionCoordText = computed(() => {
 }
 
 .ops-site-fold {
+  flex: none;
   padding: 0 !important;
   overflow: hidden;
   transition: border-color 140ms ease, background-color 140ms ease;

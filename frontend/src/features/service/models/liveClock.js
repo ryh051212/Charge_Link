@@ -72,6 +72,7 @@ export function resolveBeijingTimeSnapshot(date = new Date()) {
 }
 
 export function formatLiveTrafficSummary(payload, factorInfo = null) {
+  if (factorInfo?.basis === 'pending') return '路况更新中 · 暂用静态基线 ×1.00'
   const factorTag = factorInfo && Number.isFinite(factorInfo.factor) && Math.abs(factorInfo.factor - 1) >= 0.005
     ? ` · 路阻 ×${factorInfo.factor.toFixed(2)}`
     : ''
@@ -80,7 +81,13 @@ export function formatLiveTrafficSummary(payload, factorInfo = null) {
   }
   if (payload.configured && payload.ok) {
     const parts = []
-    if (payload.status_label) parts.push(payload.status_label)
+    if (payload.probe_mode === 'amap_v5_driving_tmcs') {
+      const count = payload.corridor_count
+      parts.push(Number.isInteger(count) && count > 0 ? `${count} 条走廊采样` : '走廊采样')
+      if (Number.isFinite(payload.avg_speed_kmh)) parts.push(`均速 ${payload.avg_speed_kmh} km/h`)
+    } else if (payload.status_label) {
+      parts.push(payload.status_label)
+    }
     if (typeof payload.expedite_pct === 'number' && Number.isFinite(payload.expedite_pct)) {
       parts.push(`畅通 ${payload.expedite_pct}%`)
     }
@@ -116,6 +123,10 @@ export function computeLiveTrafficFactor({
       basis: 'static',
       label: '',
     }
+  }
+
+  if (trafficPayload == null) {
+    return { enabled: true, factor: 1, tone: 'neutral', basis: 'pending', label: '更新中 · 静态基线' }
   }
 
   // 1. 优先使用高德 Web 服务 API 返回的真实区域畅通/缓行/拥堵占比

@@ -1,5 +1,8 @@
 <script setup>
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { canSendDecision } from '../../inbox/models/arrivalDecision.js'
+import { hasValidRepairReport } from '../../service/composables/useMobileCollabState.js'
+import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
+import StaffPicker from './StaffPicker.vue'
 import CollabDispatchTab from './CollabDispatchTab.vue'
 import CollabSurveysTab from './CollabSurveysTab.vue'
 import {
@@ -20,7 +23,7 @@ import {
 
 const STAGE_DEFAULT_REMARKS = {
   ACKED: 'PC 报错台已确认收到异常，正在核对监控记录',
-  DISPATCHED: '已派单至许昌魏都运维组前往现场检修',
+  DISPATCHED: '已派单至运维人员前往现场检修',
   RESOLVED: '现场桩体已修复恢复投运，10 度超充券已到账',
 }
 
@@ -56,6 +59,7 @@ const emit = defineEmits([
   'total-count-change',
   'focus-report-location',
   'collab-event',
+  'open-staff',
 ])
 
 const reportsItems = ref([])
@@ -66,6 +70,10 @@ const reportsLoading = ref(false)
 const reportsError = ref('')
 const reportsNotice = ref('')
 const selectedReportId = ref(null)
+const roster = inject('collabStaff')
+const opsId = ref('')
+let stageRequest = null
+watch(selectedReportId, () => { opsId.value = '' })
 const editingReportNote = ref('')
 const busyReportAction = ref(false)
 const simulatingMobileReport = ref(false)
@@ -87,18 +95,11 @@ const lightboxPhotoUrl = ref('')
 const activeCollabTab = ref('faults') // 'faults' | 'dispatch' | 'surveys'
 const hasActiveDispatch = ref(false)
 const pendingSurveyCount = ref(0)
-const dispatchPrefill = ref(null)
-
-function handleQuickDispatchFromReport(report) {
-  if (!report) return
-  dispatchPrefill.value = {
-    from_station: report.station_name || '',
-    bay_id: report.bay_id || '',
-    reason: `${report.bay_id ? `${report.bay_id} 枪` : '站点'}异常封锁（${(report.fault_labels || []).join('、') || '设备故障'}），建议分流免排队`,
-    seq: Date.now(),
-  }
-  activeCollabTab.value = 'dispatch'
-}
+const openArrival = inject('openArrivalDecision')
+const canAssign = computed(() => ['device_fault', 'offline', 'occupied'].includes(selectedReport.value?.category))
+const loadedProof = ref('')
+const proofReady = computed(() => hasValidRepairReport(selectedReport.value)
+  && loadedProof.value === selectedReport.value.repair_submitted_at)
 
 let reportsAbortController = null
 let reportsSearchTimer = null
@@ -252,6 +253,17 @@ async function handleSelectReport(report) {
 async function handleUpdateReportStage(nextStage) {
   const target = selectedReport.value
   if (!target || busyReportAction.value) return
+  if (nextStage === 'RESOLVED' && target.category === 'price_issue' && !editingReportNote.value.trim()) {
+    reportsError.value = '请填写核账处理说明'
+    return
+  }
+  const reject = nextStage === 'REWORK'
+  const reason = reject ? window.prompt('请填写返工原因，枪位将保持封锁')?.trim() : ''
+  if (reject && !reason) return
+  const dispatch = nextStage === 'DISPATCHED'
+  if (dispatch && !roster.activeOpsStaff.some(p => p.staff_id === opsId.value)) return
+  const controller = new AbortController()
+  stageRequest = controller
   busyReportAction.value = true
   reportsError.value = ''
   reportsNotice.value = ''
@@ -259,11 +271,13 @@ async function handleUpdateReportStage(nextStage) {
   try {
     const wasUnread = !target.is_read && !markingReadIds.has(target.id)
     if (wasUnread) markingReadIds.add(target.id)
-    const updated = await patchErrorReport(target.id, {
+    const updated = await patchErrorReport(target.id, reject ? { repair_reject_reason: reason } : {
       dispatch_stage: nextStage,
       is_read: true,
       handle_note: noteToSave,
-    })
+      ...(dispatch ? { assignee_staff_id: opsId.value } : {}),
+    }, { signal: controller.signal })
+    if (controller.signal.aborted) return
     reportsItems.value = reportsItems.value.map(item => (item.id === updated.id ? updated : item))
     if (selectedReportId.value === target.id) {
       syncSelectedReport(updated)
@@ -282,10 +296,15 @@ async function handleUpdateReportStage(nextStage) {
       await loadErrorReportsList({ silent: true })
     }
   } catch (err) {
+    if (controller.signal.aborted) return
+    if (dispatch && err.status === 422) void roster.refresh()
     reportsError.value = err?.message || '更新报错单状态失败'
   } finally {
+    if (stageRequest === controller) {
+      stageRequest = null
+      busyReportAction.value = false
+    }
     markingReadIds.delete(target.id)
-    busyReportAction.value = false
   }
 }
 
@@ -542,6 +561,7 @@ watch(() => props.liveReportEvent, (evt) => {
 })
 
 onBeforeUnmount(() => {
+  stageRequest?.abort()
   reportsAbortController?.abort()
   if (reportsSearchTimer) {
     window.clearTimeout(reportsSearchTimer)
@@ -639,8 +659,8 @@ onBeforeUnmount(() => {
         :class="{ 'is-active': activeCollabTab === 'dispatch' }"
         @click="activeCollabTab = 'dispatch'"
       >
-        <span>动态改道调度</span>
-        <i v-if="hasActiveDispatch" class="er-tab-dot" title="存在生效中的改道调度"></i>
+        <span>到站决策记录</span>
+        <i v-if="hasActiveDispatch" class="er-tab-dot" title="存在生效中的到站建议"></i>
       </button>
 
       <button
@@ -841,14 +861,15 @@ onBeforeUnmount(() => {
                   class="er-photo-btn is-after"
                   @click="lightboxPhotoUrl = url"
                 >
-                  <img :src="url" :alt="`修后验收照片 ${idx + 1}`" />
+                  <img :key="selectedReport.repair_submitted_at" :src="url" :alt="`修后验收照片 ${idx + 1}`"
+                    @load="loadedProof = selectedReport.repair_submitted_at" />
                 </button>
               </div>
             </div>
           </div>
 
           <div v-if="selectedReport.repair_actions?.length || selectedReport.operator_id" class="er-ops-meta">
-            <span>运维处置动作<template v-if="selectedReport.operator_id"> · 工号 {{ selectedReport.operator_id }}</template></span>
+            <span>运维处置动作<template v-if="selectedReport.operator_id"> · {{ selectedReport.operator_id }}<template v-if="!selectedReport.assignee_staff_id">（历史记录）</template></template></span>
             <div class="er-detail-tags">
               <span v-for="act in (selectedReport.repair_actions || [])" :key="act" class="cr-ops-chip">{{ act }}</span>
             </div>
@@ -863,6 +884,16 @@ onBeforeUnmount(() => {
             ></textarea>
           </label>
 
+          <p v-if="selectedReport.repair_reject_reason">已退回 · {{ selectedReport.repair_reject_reason }}</p>
+          <p v-else-if="hasValidRepairReport(selectedReport)">
+            {{ selectedReport.repair_submitted_by }} · {{ selectedReport.repair_submitted_at }}
+            {{ selectedReport.repair_actions?.join('、') }} {{ selectedReport.repair_note }}
+          </p>
+          <p v-else-if="selectedReport.bay_sealed && selectedReport.after_photo_urls?.length">
+            修复资料不完整，请运维重新提交修后实拍和维修动作或处理说明。
+          </p>
+          <p v-else-if="selectedReport.bay_sealed">等待修复报告单</p>
+          <StaffPicker v-if="canAssign" v-model="opsId" role="ops" in-profile :disabled="busyReportAction" @open-staff="emit('open-staff')" />
           <div class="cp-detail-foot">
             <div class="cp-export-group">
               <button
@@ -876,15 +907,15 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="cp-mini-btn is-accent"
-                title="一键带入该站点与故障桩号，向周边车主下发改道与削峰电券"
-                @click="handleQuickDispatchFromReport(selectedReport)"
+                v-if="canSendDecision(selectedReport)"
+                @click="openArrival(selectedReport)"
               >
-                推送改道
+                预览到站双方案
               </button>
               <button
                 type="button"
                 class="cp-mini-btn is-danger"
-                :disabled="busyReportAction"
+                :disabled="busyReportAction || selectedReport.bay_sealed"
                 @click="handleDeleteReport(selectedReport)"
               >
                 删除
@@ -896,7 +927,7 @@ onBeforeUnmount(() => {
                 type="button"
                 class="cp-mini-btn"
                 :class="{ 'is-primary-solid': !selectedReport.dispatch_stage || selectedReport.dispatch_stage === 'OPEN' }"
-                :disabled="busyReportAction || selectedReport.dispatch_stage === 'ACKED'"
+                :disabled="busyReportAction || selectedReport.dispatch_stage !== 'OPEN'"
                 @click="handleUpdateReportStage('ACKED')"
               >
                 确认收到
@@ -905,19 +936,25 @@ onBeforeUnmount(() => {
                 type="button"
                 class="cp-mini-btn"
                 :class="{ 'is-primary-solid': selectedReport.dispatch_stage === 'ACKED' }"
-                :disabled="busyReportAction || selectedReport.dispatch_stage === 'DISPATCHED'"
+                v-if="canAssign && selectedReport.dispatch_stage !== 'RESOLVED'"
+                :disabled="busyReportAction || !opsId || selectedReport.assignee_staff_id === opsId"
                 @click="handleUpdateReportStage('DISPATCHED')"
               >
-                派单维修
+                {{ selectedReport.category === 'occupied' ? '派清场单' : '派单维修' }}
+              </button>
+              <button v-if="selectedReport.bay_sealed && hasValidRepairReport(selectedReport)"
+                type="button" class="cp-mini-btn is-danger" :disabled="busyReportAction"
+                @click="handleUpdateReportStage('REWORK')">
+                退回返工
               </button>
               <button
                 type="button"
                 class="cm-sign-btn"
                 :class="{ 'is-primary-solid': selectedReport.dispatch_stage === 'DISPATCHED' }"
-                :disabled="busyReportAction || selectedReport.dispatch_stage === 'RESOLVED'"
+                :disabled="busyReportAction || selectedReport.dispatch_stage === 'RESOLVED' || (selectedReport.bay_sealed && !proofReady)"
                 @click="handleUpdateReportStage('RESOLVED')"
               >
-                标记已解决
+                {{ selectedReport.bay_sealed ? '确认修复并解封' : '标记已解决' }}
               </button>
             </div>
           </div>
@@ -932,8 +969,6 @@ onBeforeUnmount(() => {
     <CollabDispatchTab
       v-else-if="activeCollabTab === 'dispatch'"
       :active="props.active && activeCollabTab === 'dispatch'"
-      :existing-stations="props.existingStations"
-      :prefill="dispatchPrefill"
       :live-report-event="props.liveReportEvent"
       @active-change="val => { hasActiveDispatch = val }"
       @collab-event="evt => emit('collab-event', evt)"

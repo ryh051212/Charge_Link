@@ -70,4 +70,11 @@ docs/learning/*
 !docs/learning/2026-12-12-魏都区全域三维细节.md
 !docs/learning/2026-12-12-全区车流与分时排队.md
 !docs/learning/2026-12-12-现场运维与移动端来信.md
+!docs/learning/2026-12-16-移动调度追踪.md
+!docs/learning/2026-12-16-移动AI对话.md
+!docs/learning/2026-12-16-DeepSeek协作审查.md
+!docs/learning/2026-12-17-到站决策与修复验收.md
+!docs/learning/2026-12-18-站点可靠度与固定需求.md
+!docs/learning/2026-12-18-回传台空状态与工单追踪.md
+!docs/learning/2026-12-18-设备上报与枪位操作分组.md
 *.ai.md

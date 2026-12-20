@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { sendAiChat } from '../api/aiApi.js'
+import { coverageLabel } from '../../sites/models/planCoverage.js'
 import { createPlan } from '../../sites/api/plansApi.js'
 
 const props = defineProps({
@@ -12,6 +13,7 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  regionEpoch: { type: Number, default: 0 },
   activeRegionId: {
     type: String,
     default: 'weidu',
@@ -45,7 +47,7 @@ const quickPrompts = computed(() => {
   return [
     '预算250万内优化选址并看最优Gap',
     '对比已注册研究区的覆盖与补盲效益',
-    '排查当前故障封枪站点并给改道建议',
+    '排查当前故障封枪站点并给邻站承接建议',
     '查许昌学院附近充电站',
   ]
 })
@@ -60,14 +62,13 @@ function nextMsgId(prefix) {
   msgSeq += 1
   return `${prefix}-${Date.now()}-${msgSeq}`
 }
-const messages = ref([
-  {
-    id: 'welcome',
-    role: 'assistant',
-    content: '你好呀，我是 ChargeLink AI 助手「小可儿」。我可以帮欧尼酱定位查站、分析盲区、按预算/配变/排队约束优化选址并汇报精确最优 Gap、横向对比多个研究区、排查故障封枪站点并给出改道建议～',
-    actions: [],
-  },
-])
+const welcome = {
+  id: 'welcome',
+  role: 'assistant',
+  content: '你好呀，我是 ChargeLink AI 助手「小可儿」。我可以帮欧尼酱定位查站、分析盲区、按预算/配变/排队约束优化选址并汇报精确最优 Gap、横向对比多个研究区、排查故障封枪站点并给出邻站承接建议～',
+  actions: [],
+}
+const messages = ref([welcome])
 
 function formatReplyText(text) {
   return String(text || '').replace(/\*\*(.+?)\*\*/g, '$1')
@@ -84,15 +85,19 @@ function formatDistance(meters) {
   return `${Math.round(meters)} m`
 }
 
+function executeCardAction(action) {
+  if (props.open) emit('execute-actions', [action], props.activeRegionId, props.regionEpoch)
+}
+
 function flyToPoint(name, lng, lat, zoom = 16) {
   if (typeof lng !== 'number' || typeof lat !== 'number') return
-  emit('execute-actions', [{
+  executeCardAction({
     type: 'fly_to',
     name,
     lng,
     lat,
     zoom,
-  }])
+  })
 }
 
 async function saveGeneratedPlan(act, msgId, actIdx) {
@@ -120,6 +125,9 @@ async function saveGeneratedPlan(act, msgId, actIdx) {
       note: '由 AI 地图助手生成并保存',
       snapshot: {
         source: 'ai_assistant',
+        coverage: act.coverage,
+        constraints: act.constraints,
+        stationConfig: act.station_tier ? { tier: act.station_tier } : undefined,
         scenario: act.scenario || 'weekday_morning',
         candidates: formattedSites,
         presetSites: formattedSites,
@@ -156,25 +164,32 @@ onMounted(() => {
   window.addEventListener('keydown', handlePanelKeydown, true)
 })
 
-onBeforeUnmount(() => {
-  window.removeEventListener('keydown', handlePanelKeydown, true)
+function cancelPrompt() {
+  if (activeController && messages.value.at(-1)?.role === 'user') messages.value.pop()
   activeController?.abort()
   activeController = null
+  sending.value = false
+}
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handlePanelKeydown, true)
+  cancelPrompt()
 })
 
+watch([() => props.activeRegionId, () => props.regionEpoch], () => {
+  cancelPrompt()
+  messages.value = [welcome]
+  inputText.value = ''
+}, { flush: 'sync' })
+
 watch(() => props.open, async (isOpen) => {
-  if (isOpen) {
-    await scrollToBottom()
-    inputRef.value?.focus?.()
-  } else {
-    // 面板关闭时立即中止在途请求，防止后台完成后突然切换页签或劫持地图视角
-    if (activeController) {
-      activeController.abort()
-      activeController = null
-      sending.value = false
-    }
+  if (!isOpen) {
+    cancelPrompt()
+    return
   }
-})
+  await scrollToBottom()
+  if (props.open) inputRef.value?.focus?.()
+}, { immediate: true, flush: 'sync' })
 
 async function scrollToBottom() {
   await nextTick()
@@ -185,9 +200,15 @@ async function scrollToBottom() {
 
 async function submitPrompt(presetText) {
   const text = String(presetText ?? inputText.value).trim()
-  if (!text || sending.value) return
+  if (!text || sending.value || !props.open) return
 
   // 立即同步加锁，避免 await scrollToBottom 期间重复点击/回车绕过并发守卫
+  const region = props.activeRegionId
+  const epoch = props.regionEpoch
+  const controller = new AbortController()
+  activeController = controller
+  const isCurrent = () => activeController === controller && !controller.signal.aborted
+    && props.open && props.activeRegionId === region && props.regionEpoch === epoch
   sending.value = true
   inputText.value = ''
   const history = messages.value
@@ -201,20 +222,15 @@ async function submitPrompt(presetText) {
     content: text,
     actions: [],
   })
-  await scrollToBottom()
-
-  activeController?.abort()
-  const controller = new AbortController()
-  activeController = controller
-
+  void scrollToBottom()
   try {
     const result = await sendAiChat({
       message: text,
       history,
-      region: props.activeRegionId,
+      region,
       signal: controller.signal,
     })
-    if (controller.signal.aborted || !props.open) return
+    if (!isCurrent()) return
     messages.value.push({
       id: nextMsgId('assistant'),
       role: 'assistant',
@@ -222,10 +238,10 @@ async function submitPrompt(presetText) {
       actions: result.actions,
     })
     if (result.actions.length) {
-      emit('execute-actions', result.actions)
+      emit('execute-actions', result.actions, region, epoch)
     }
   } catch (err) {
-    if (err?.name === 'AbortError' || controller.signal.aborted) return
+    if (err?.name === 'AbortError' || !isCurrent()) return
     if (!inputText.value) {
       inputText.value = text
     }
@@ -240,8 +256,8 @@ async function submitPrompt(presetText) {
     if (activeController === controller) {
       activeController = null
       sending.value = false
+      await scrollToBottom()
     }
-    await scrollToBottom()
   }
 }
 </script>
@@ -283,7 +299,7 @@ async function submitPrompt(presetText) {
                 v-if="act.type === 'fly_to'"
                 type="button"
                 class="ai-action-chip"
-                @click="emit('execute-actions', [act])"
+                @click="executeCardAction(act)"
               >
                 ✈ 飞往 {{ act.name }}
               </button>
@@ -345,7 +361,7 @@ async function submitPrompt(presetText) {
 
               <div v-else-if="act.type === 'siting_plan'" class="ai-plan-card">
                 <div class="ai-plan-head">
-                  <strong>{{ act.scenario_label }} · 选址方案</strong>
+                  <strong>{{ act.scenario_label }} · 选址方案 · {{ coverageLabel(act.demand_basis) }}</strong>
                   <span class="ai-plan-rate">
                     {{ formatCoveragePct(act.baseline_coverage_rate) }} → {{ formatCoveragePct(act.final_coverage_rate) }}
                   </span>
@@ -383,7 +399,7 @@ async function submitPrompt(presetText) {
                     v-if="act._savedPlanId"
                     type="button"
                     class="ai-open-plans-btn"
-                    @click="emit('execute-actions', [{ type: 'open_plans' }])"
+                    @click="executeCardAction({ type: 'open_plans' })"
                   >
                     打开方案库
                   </button>
@@ -393,7 +409,7 @@ async function submitPrompt(presetText) {
 
               <div v-else-if="act.type === 'siting_optimize'" class="ai-plan-card">
                 <div class="ai-plan-head">
-                  <strong>{{ act.scenario_label }} · 约束优化</strong>
+                  <strong>{{ act.scenario_label }} · 约束优化 · {{ coverageLabel(act.demand_basis) }}</strong>
                   <span class="ai-plan-rate">
                     {{ formatCoveragePct(act.baseline_coverage_rate) }} → {{ formatCoveragePct(act.final_coverage_rate) }}
                   </span>
@@ -441,7 +457,7 @@ async function submitPrompt(presetText) {
                     v-if="act._savedPlanId"
                     type="button"
                     class="ai-open-plans-btn"
-                    @click="emit('execute-actions', [{ type: 'open_plans' }])"
+                    @click="executeCardAction({ type: 'open_plans' })"
                   >
                     打开方案库
                   </button>
@@ -460,7 +476,7 @@ async function submitPrompt(presetText) {
                     :key="reg.id"
                     type="button"
                     class="ai-plan-site-btn"
-                    @click="emit('execute-actions', [{ type: 'switch_region', region_id: reg.id }])"
+                    @click="executeCardAction({ type: 'switch_region', region_id: reg.id })"
                   >
                     <span class="ai-site-main">
                       <span class="ai-site-code">{{ reg.name }}</span>
@@ -498,7 +514,7 @@ async function submitPrompt(presetText) {
                       </span>
                     </div>
                     <div v-if="st.diversion_stations?.length" class="ai-ops-alt-row">
-                      <span>改道推荐：</span>
+                      <span>邻站承接推荐：</span>
                       <button
                         v-for="alt in st.diversion_stations"
                         :key="alt.station_id"
@@ -526,7 +542,7 @@ async function submitPrompt(presetText) {
                   <button
                     type="button"
                     class="ai-open-plans-btn"
-                    @click="emit('execute-actions', [{ type: 'open_plans' }])"
+                    @click="executeCardAction({ type: 'open_plans' })"
                   >
                     查看
                   </button>

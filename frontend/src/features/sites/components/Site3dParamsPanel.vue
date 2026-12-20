@@ -19,7 +19,7 @@ import {
 // 3. 兼容 ChargeLink 浅色 Felt 磨砂玻璃与 Atlas 炭黑暗夜双主题。
 
 const props = defineProps({
-  open: { type: Boolean, default: true },
+  open: { type: Boolean, default: false },
   advancedOpen: { type: Boolean, default: false },
   candidate: { type: Object, default: null },
   stationConfig: { type: Object, default: null },
@@ -402,6 +402,9 @@ function resetAllDefaults() {
             </button>
             <span class="s3d-step-hint">2–32 枪</span>
           </div>
+          <p v-if="activeStationConfig.gunCount > 16" class="s3d-bay-cap-note">
+            3D 近景单页最多展示前 16 个车位，容量与投资仍按 {{ activeStationConfig.gunCount }} 枪测算
+          </p>
         </div>
 
         <!-- 3. 单枪功率 -->
@@ -1033,6 +1036,17 @@ function resetAllDefaults() {
   margin-left: auto;
   font-size: 11px;
   color: var(--p-sub);
+}
+
+.s3d-bay-cap-note {
+  margin: 4px 0 0;
+  font-size: 10px;
+  line-height: 1.35;
+  color: #b45309;
+}
+
+.s3d-params-root.is-dark .s3d-bay-cap-note {
+  color: #fbbf24;
 }
 
 input[type="range"].s3d-range {

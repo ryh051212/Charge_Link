@@ -11,6 +11,8 @@ import { sanitizeExportFilename } from './planExport.js'
 // - 同级燃油乘用车百公里油耗 7.8 L × 2.30 kgCO2/L = 0.1794 kgCO2/km -> 替代燃油排放约 1.1213 kgCO2/kWh
 // - 华中区域电网平均碳排放因子 0.5703 kgCO2/kWh
 // - 净减排系数 = 1.12125 - 0.5703 = 0.5510 kgCO2/kWh；单吨 CO2 折合 54 棵成年乔木年固碳量
+import { coverageReportRows, formatGain } from './planCoverage.js'
+
 export const CARBON_SCENARIO_PARAMS = {
   kwhPer100Km: 16,
   fuelLitersPer100Km: 7.8,
@@ -156,6 +158,7 @@ export function buildSitingAssessmentReportData(planOrDraft, options = {}) {
     },
     sites,
     coverage: {
+      rows: coverageReportRows(snap.coverage, { baselineCoveragePct, afterCoveragePct, addedCoveragePct }),
       baselineCoveragePct,
       afterCoveragePct,
       addedCoveragePct,
@@ -218,7 +221,8 @@ export function renderReportToMarkdown(report) {
     '',
     '| 指标 | 建前现状 | 建后规划 | 净变化 |',
     '| --- | --- | --- | --- |',
-    `| 需求覆盖率 | ${fmtNum(report.coverage.baselineCoveragePct, 1, '%')} | ${fmtNum(report.coverage.afterCoveragePct, 1, '%')} | ${report.coverage.addedCoveragePct !== null ? `+${report.coverage.addedCoveragePct.toFixed(1)} 个百分点` : '—'} |`,
+    ...report.coverage.rows.map(row =>
+      `| ${row.label} | ${fmtNum(row.before, 1, '%')} | ${fmtNum(row.after, 1, '%')} | ${formatGain(row.gain)}（建前 / 建后 / 总量：${row.detail}） |`),
     `| 空间公平性 Gini 系数（越低越均衡） | ${fmtNum(report.coverage.beforeGini, 3)} | ${fmtNum(report.coverage.afterGini, 3)} | ${fmtNum(report.coverage.giniDelta, 3)} |`,
     `| 盲区清零网格数 | — | ${report.coverage.blindClearedCount !== null ? `${Math.round(report.coverage.blindClearedCount)} 格` : '—'} | 剩余盲区 ${report.coverage.remainingBlindCount !== null ? `${Math.round(report.coverage.remainingBlindCount)} 格` : '—'} |`,
     `| 寻桩与等待平均省时 | — | — | ${report.coverage.savedJourneyMin !== null ? `-${report.coverage.savedJourneyMin.toFixed(1)} 分钟` : '—'} |`,
@@ -446,9 +450,10 @@ export function renderReportToPrintableHtml(report) {
 
     <section class="kpi-grid">
       <div class="kpi-card">
-        <div class="kpi-label">建后需求覆盖率</div>
-        <div class="kpi-val">${escapeHtml(fmtNum(report.coverage.afterCoveragePct, 1, '%'))}</div>
-        <div class="kpi-sub">净增 ${report.coverage.addedCoveragePct !== null ? `+${report.coverage.addedCoveragePct.toFixed(1)}%` : '—'} · 清零 ${report.coverage.blindClearedCount !== null ? Math.round(report.coverage.blindClearedCount) : '—'} 格</div>
+        ${report.coverage.rows.map(row => `<div class="kpi-label">${row.label} · ${formatGain(row.gain)}</div>
+        <div class="kpi-val">${fmtNum(row.before, 1, '%')} → ${fmtNum(row.after, 1, '%')}</div>
+        <div class="kpi-sub">建前 / 建后 / 总量：${row.detail}</div>`).join('')}
+        <div class="kpi-sub">清零 ${report.coverage.blindClearedCount ?? '—'} 格</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">估算总投资 / 回本</div>

@@ -37,6 +37,8 @@ FAULT_CODE_TO_CATEGORY: dict[str, str] = {
     "CANNOT_START": "device_fault",
     "LOCK_MALFUNCTION": "device_fault",
     "LOW_POWER": "device_fault",
+    "OFFLINE": "offline",
+    "OTHER": "other",
     "ICE_OCCUPIED": "occupied",
     "WRONG_LOCATION": "location_error",
     "BILLING_ERROR": "price_issue",
@@ -350,6 +352,11 @@ def derive_category_from_faults(fault_codes: list[str], fault_labels: list[str])
     return "device_fault"
 
 
+def is_task_row_id(ref: str) -> bool:
+    """仅把 PostgreSQL SERIAL 范围内的 ASCII 数字当作行号，其余按业务编号查找。"""
+    return len(ref) <= 10 and ref.isascii() and ref.isdigit() and 0 < int(ref) <= 2_147_483_647
+
+
 def normalize_stage_and_status(
     *,
     status: str | None = None,
@@ -404,8 +411,14 @@ def to_cl_proto_ticket(report: dict[str, Any]) -> dict[str, Any]:
         "note": report.get("description") or "",
         "photo_urls": list(report.get("photo_urls") or []),
         "after_photo_urls": list(report.get("after_photo_urls") or []),
+        "reporter_role": report.get("reporter_role"),
+        "repair_note": report.get("repair_note"),
+        "repair_submitted_at": report.get("repair_submitted_at"),
+        "repair_submitted_by": report.get("repair_submitted_by"),
+        "repair_reject_reason": report.get("repair_reject_reason"),
         "repair_actions": list(report.get("repair_actions") or []),
         "operator_id": str(report.get("operator_id") or ""),
+        "assignee_staff_id": str(report.get("assignee_staff_id") or ""),
         "location": location,
         "scenario": report.get("scenario") or "",
         "device": report.get("device_info") or {},

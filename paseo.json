@@ -1,0 +1,13 @@
+{
+  "metadataGeneration": {
+    "branchName": {
+      "instructions": "分支以 feat/ 或 fix/ 开头，后面用简短英文描述，如 feat/hex-layer、fix/popup-style"
+    },
+    "commitMessage": {
+      "instructions": "使用带 scope 的 Conventional Commits，如 feat(map): 新增六边形分级着色，中文描述"
+    },
+    "pullRequest": {
+      "instructions": "先写一段中文摘要说明改了什么、为什么，再包含 Test plan 部分说明怎么验证的"
+    }
+  }
+}

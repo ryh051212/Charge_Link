@@ -1,5 +1,16 @@
 // 新增选址贪心计算前端请求层（对接 FastAPI POST /api/siting/greedy）
-import { evaluateCandidateVerification, FIXED_SITE_TRAVEL_LIMIT_MIN } from '../models/siteSelection.js'
+import { evaluateCandidateVerification, FIXED_SITE_TRAVEL_LIMIT_MIN, reachableReliability } from '../models/siteSelection.js'
+
+export async function fetchStationTravel(region, scenario, signal) {
+  const query = new URLSearchParams({ region, scenario })
+  const response = await fetch(`/api/site-selection/station-travel?${query}`, { signal })
+  if (!response.ok) throw new Error(`加载既有站路网车程失败（HTTP ${response.status}）`)
+  const { stationMinutesByGrid } = await response.json()
+  if (!stationMinutesByGrid || typeof stationMinutesByGrid !== 'object' || Array.isArray(stationMinutesByGrid)) {
+    throw new Error('既有站路网车程格式无效')
+  }
+  return stationMinutesByGrid
+}
 
 // 仅转换真实非负有限数字，严格拦截 null / undefined / 空串 / 布尔值，防止 Number(null) 静默变 0
 function toNonNegativeOrNull(value) {
@@ -35,6 +46,7 @@ export function buildGreedySitingPayload({
       grid_id: String(gid),
       demand: toNonNegativeOrNull(rawDemand),
       baseline_travel_minutes: useBaselineMinutes ? baselineMinutes : null,
+      reachable_reliability_by_station: reachableReliability(baseline, threshold),
     }
   })
 
@@ -47,9 +59,7 @@ export function buildGreedySitingPayload({
     const travelMinutesByGrid = {}
     for (const gid of zoneGridIds || []) {
       const m = rawMinutesMap[gid]
-      travelMinutesByGrid[String(gid)] = m == null || !Number.isFinite(Number(m))
-        ? null
-        : Math.max(0, Number(m))
+      travelMinutesByGrid[String(gid)] = toNonNegativeOrNull(m)
     }
     return {
       candidate_id: String(cand.id),

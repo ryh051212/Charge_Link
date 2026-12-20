@@ -15,12 +15,15 @@ from pathlib import Path
 import threading
 from typing import Any
 
+from psycopg2.extensions import STATUS_READY
+
 _reports_schema_lock = threading.Lock()
 _reports_schema_dsns: set[str] = set()
 
 from backend.error_reports_bridge import (
     STATUS_TO_DEFAULT_STAGE,
     derive_category_from_faults,
+    is_task_row_id,
     normalize_stage_and_status,
 )
 
@@ -68,6 +71,7 @@ ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS fault_labels_json TEXT
 ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS photo_urls_json TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS after_photo_urls_json TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS repair_actions_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS assignee_staff_id VARCHAR(40) NOT NULL DEFAULT '';
 ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS operator_id VARCHAR(60) NOT NULL DEFAULT '';
 ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS device_id VARCHAR(80) NOT NULL DEFAULT '';
 ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS device_info_json TEXT NOT NULL DEFAULT '{}';
@@ -75,10 +79,18 @@ ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS scenario VARCHAR(40) N
 ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS reward_kwh INTEGER NOT NULL DEFAULT 10;
 ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS dispatch_stage VARCHAR(20) NOT NULL DEFAULT 'OPEN';
 ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS bay_sealed BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS reporter_role VARCHAR(16) NOT NULL DEFAULT 'owner';
+ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS repair_note TEXT NOT NULL DEFAULT '';
+ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS repair_submitted_at TIMESTAMPTZ;
+ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS repair_accepted_at TIMESTAMPTZ;
+ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS repair_submitted_by VARCHAR(60) NOT NULL DEFAULT '';
+ALTER TABLE mobile_error_reports ADD COLUMN IF NOT EXISTS repair_reject_reason TEXT NOT NULL DEFAULT '';
+UPDATE mobile_error_reports SET reporter_role = 'pc'
+    WHERE source IN ('pc_dispatch', 'pc_seal') AND reporter_role = 'owner';
 -- 迁移旧版 PC 已明确确认封枪的工单，普通上报或接单不参与迁移。
 UPDATE mobile_error_reports
     SET bay_sealed = TRUE
-    WHERE NOT bay_sealed AND dispatch_stage = 'DISPATCHED'
+    WHERE category IN ('device_fault', 'offline') AND NOT bay_sealed AND dispatch_stage = 'DISPATCHED'
       AND handle_note = 'PC 回传台确认封枪并派修';
 
 CREATE INDEX IF NOT EXISTS idx_mobile_error_reports_read_created
@@ -117,12 +129,18 @@ _REPORT_COLUMNS = (
     "after_photo_urls_json",
     "repair_actions_json",
     "operator_id",
+    "assignee_staff_id",
     "device_id",
     "device_info_json",
     "scenario",
     "reward_kwh",
     "dispatch_stage",
     "bay_sealed",
+    "reporter_role",
+    "repair_note",
+    "repair_submitted_at",
+    "repair_submitted_by",
+    "repair_reject_reason",
     "created_at",
     "updated_at",
 )
@@ -137,7 +155,13 @@ _UPDATABLE_COLUMNS = frozenset({
     "after_photo_urls_json",
     "repair_actions_json",
     "operator_id",
+    "assignee_staff_id",
     "ticket_code",
+    "repair_note",
+    "repair_submitted_at",
+    "repair_submitted_by",
+    "repair_reject_reason",
+    "repair_accepted_at",
 })
 
 
@@ -187,12 +211,18 @@ def _row_to_report_dict(row: tuple) -> dict[str, Any]:
         after_photo_urls_json,
         repair_actions_json,
         operator_id,
+        assignee_staff_id,
         device_id,
         device_info_json,
         scenario,
         reward_kwh,
         dispatch_stage,
         bay_sealed,
+        reporter_role,
+        repair_note,
+        repair_submitted_at,
+        repair_submitted_by,
+        repair_reject_reason,
         created_at,
         updated_at,
     ) = row
@@ -216,7 +246,13 @@ def _row_to_report_dict(row: tuple) -> dict[str, Any]:
         "photo_urls": _safe_json_loads(photo_urls_json, []),
         "after_photo_urls": _safe_json_loads(after_photo_urls_json, []),
         "repair_actions": _safe_json_loads(repair_actions_json, []),
+        "reporter_role": reporter_role,
+        "repair_note": repair_note,
+        "repair_submitted_by": repair_submitted_by,
+        "repair_reject_reason": repair_reject_reason,
+        "repair_submitted_at": repair_submitted_at.isoformat() if repair_submitted_at else None,
         "operator_id": operator_id or "",
+        "assignee_staff_id": assignee_staff_id or "",
         "device_id": device_id or "",
         "device_info": _safe_json_loads(device_info_json, {}),
         "scenario": scenario or "",
@@ -240,12 +276,16 @@ def _row_to_report_dict(row: tuple) -> dict[str, Any]:
 def ensure_error_reports_table(conn) -> None:
     """确保 mobile_error_reports 表、扩展列与索引存在；同一真实库按进程单次初始化，避免每次只读查询申请表级锁。"""
     dsn = getattr(conn, "dsn", None)
-    if isinstance(dsn, str) and dsn:
+    if isinstance(dsn, str) and dsn and dsn in _reports_schema_dsns:
+        return
+    # 事务中不可提前提交或缓存迁移结果，也不能拿着进程锁等待别的事务释放表锁。
+    if isinstance(dsn, str) and dsn and conn.status == STATUS_READY:
         with _reports_schema_lock:
             if dsn in _reports_schema_dsns:
                 return
             with conn.cursor() as cur:
                 cur.execute(CREATE_ERROR_REPORTS_TABLE_SQL)
+            conn.commit()
             _reports_schema_dsns.add(dsn)
         return
     with conn.cursor() as cur:
@@ -268,16 +308,15 @@ def get_error_report_by_client_msg_id(conn, client_msg_id: str) -> dict[str, Any
     return _row_to_report_dict(row) if row else None
 
 
-def get_error_report_by_ref(conn, report_ref: int | str) -> dict[str, Any] | None:
+def get_error_report_by_ref(conn, report_ref: int | str, *, for_update: bool = False) -> dict[str, Any] | None:
     """按主键 ID 或工单编号（如 CL-1206-001）查询报错单。"""
     ensure_error_reports_table(conn)
     cols_sql = ", ".join(_REPORT_COLUMNS)
     ref_str = str(report_ref).strip()
     with conn.cursor() as cur:
-        if ref_str.isdigit():
-            cur.execute(f"SELECT {cols_sql} FROM mobile_error_reports WHERE id = %s;", (int(ref_str),))
-        else:
-            cur.execute(f"SELECT {cols_sql} FROM mobile_error_reports WHERE ticket_code = %s;", (ref_str,))
+        key = "id" if is_task_row_id(ref_str) else "ticket_code"
+        lock = " FOR UPDATE" if for_update else ""
+        cur.execute(f"SELECT {cols_sql} FROM mobile_error_reports WHERE {key} = %s{lock}", (ref_str,))
         row = cur.fetchone()
     return _row_to_report_dict(row) if row else None
 
@@ -310,6 +349,7 @@ def create_error_report(
     after_photo_urls: list[str] | None = None,
     repair_actions: list[str] | None = None,
     operator_id: str = "",
+    assignee_staff_id: str = "",
     device_id: str = "",
     device_info: dict[str, Any] | None = None,
     scenario: str = "",
@@ -318,6 +358,8 @@ def create_error_report(
     status: str = "pending",
     is_read: bool = False,
     handle_note: str = "",
+    bay_sealed: bool = False,
+    reporter_role: str = "owner",
     created_at: str | None = None,
 ) -> dict[str, Any]:
     """新增一条来自移动端的错误上报工单（默认未读 is_read=FALSE，触发主界面红点）。"""
@@ -334,8 +376,8 @@ def create_error_report(
             status, is_read, handle_note,
             ticket_code, client_msg_id, bay_id, alt_bay,
             fault_codes_json, fault_labels_json, photo_urls_json,
-            after_photo_urls_json, repair_actions_json, operator_id,
-            device_id, device_info_json, scenario, reward_kwh, dispatch_stage,
+            after_photo_urls_json, repair_actions_json, operator_id, assignee_staff_id,
+            device_id, device_info_json, scenario, reward_kwh, dispatch_stage, bay_sealed, reporter_role,
             created_at, updated_at
         )
         VALUES (
@@ -344,9 +386,9 @@ def create_error_report(
             %s, %s, %s,
             %s, %s, %s, %s,
             %s, %s, %s,
-            %s, %s, %s,
-            %s, %s, %s, %s, %s,
-            {ts_expr}, {ts_expr}
+            %s, %s, %s, %s,
+            %s, %s, %s, %s, %s, %s,
+            %s, {ts_expr}, {ts_expr}
         )
         RETURNING {cols_sql};
     """
@@ -374,11 +416,14 @@ def create_error_report(
         json.dumps(list(after_photo_urls or []), ensure_ascii=False),
         json.dumps(list(repair_actions or []), ensure_ascii=False),
         operator_id.strip()[:60],
+        assignee_staff_id,
         device_id.strip(),
         json.dumps(dict(device_info or {}), ensure_ascii=False),
         scenario.strip(),
         int(reward_kwh),
         final_stage,
+        bay_sealed,
+        reporter_role,
     ]
     if created_at:
         params.extend([created_at, created_at])
@@ -428,6 +473,46 @@ def count_error_report_stats(conn) -> dict[str, int]:
     }
 
 
+def list_reliability_history(conn) -> list[dict[str, Any]]:
+    """读取独立于工单分页的评分证据，设备仅在本次快照内编号。"""
+    ensure_error_reports_table(conn)
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT station_id, station_name, bay_id, category, device_id, created_at,
+                   bay_sealed, dispatch_stage = 'RESOLVED', repair_accepted_at,
+                   repair_submitted_at IS NOT NULL AND repair_reject_reason = '',
+                   fault_codes_json
+            FROM mobile_error_reports
+            WHERE category IN ('device_fault', 'offline', 'occupied')
+              AND bay_id <> '' AND (station_id <> '' OR station_name <> '')
+              AND reporter_name NOT LIKE '%(模拟移动端)'
+              AND lower(scenario) NOT IN ('wrong_bay', 'false_alarm')
+              AND handle_note NOT IN ('确认车主误报撤销', '误报（现场正常）', '驳回误报')
+            ORDER BY created_at, id
+        """)
+        rows = cur.fetchall()
+
+    devices = {}
+    history = []
+    for (station_id, station_name, bay, category, device, created, sealed,
+         resolved, accepted, submitted, codes) in rows:
+        if any(str(code).lower() in {"wrong_bay", "false_alarm"} for code in _safe_json_loads(codes, [])):
+            continue
+        # 旧单的已读或备注也会改写 updated_at，不能据此推断验收时长。
+        history.append({
+            "station_id": station_id,
+            "station_name": station_name,
+            "bay_id": bay,
+            "category": category,
+            "device_key": devices.setdefault(device, len(devices) + 1) if device else None,
+            "created_at": created.isoformat(),
+            "verified": sealed or (resolved and (accepted is not None or submitted)),
+            "resolved": resolved,
+            "accepted_at": accepted.isoformat() if resolved and accepted else None,
+        })
+    return history
+
+
 def list_error_reports(
     conn,
     *,
@@ -435,6 +520,7 @@ def list_error_reports(
     unread_only: bool = False,
     keyword: str | None = None,
     device_id: str | None = None,
+    assignee_staff_id: str | None = None,
     limit: int = 20,
     offset: int = 0,
 ) -> dict[str, Any]:
@@ -448,6 +534,9 @@ def list_error_reports(
         params.append(status)
     if unread_only:
         clauses.append("is_read = FALSE")
+    if assignee_staff_id is not None:
+        clauses.append("assignee_staff_id = %s")
+        params.append(assignee_staff_id)
     if device_id and device_id.strip():
         clauses.append("device_id = %s")
         params.append(device_id.strip())
@@ -507,14 +596,16 @@ def update_error_report(conn, report_id: int | str, updates: dict[str, Any]) -> 
             clean_updates["dispatch_stage"] = norm_stage
         if norm_stage == "RESOLVED":
             clean_updates["bay_sealed"] = False
+        elif norm_stage:
+            clean_updates["repair_accepted_at"] = None
 
     filtered = {k: v for k, v in clean_updates.items() if k in _UPDATABLE_COLUMNS}
     if not filtered:
         return get_error_report_by_ref(conn, report_id)
 
     ref_str = str(report_id).strip()
-    where_col = "id" if ref_str.isdigit() else "ticket_code"
-    where_val: int | str = int(ref_str) if ref_str.isdigit() else ref_str
+    where_col = "id" if is_task_row_id(ref_str) else "ticket_code"
+    where_val = ref_str
 
     set_parts = [f"{col} = %s" for col in filtered]
     set_parts.append("updated_at = NOW()")
@@ -571,10 +662,10 @@ def resolve_sibling_bay_reports(conn, resolved_report: dict[str, Any]) -> list[d
             f"""
             SELECT {cols_sql}
             FROM mobile_error_reports
-            WHERE id <> %s
+            WHERE id <> %s AND NOT bay_sealed AND category = %s
               AND (status <> 'resolved' OR dispatch_stage <> 'RESOLVED');
             """,
-            (source_id,),
+            (source_id, resolved_report["category"]),
         )
         candidates = [_row_to_report_dict(r) for r in cur.fetchall()]
 
@@ -585,8 +676,8 @@ def resolve_sibling_bay_reports(conn, resolved_report: dict[str, Any]) -> list[d
         st_id = str(item.get("station_id") or "").strip()
         st_name = str(item.get("station_name") or "").strip()
         same_station = (
-            (target_station_id and st_id and target_station_id == st_id)
-            or (target_station_name and st_name and target_station_name == st_name)
+            target_station_id == st_id if target_station_id and st_id
+            else bool(target_station_name and target_station_name == st_name)
         )
         if same_station:
             sibling_ids.append(int(item["id"]))
@@ -607,7 +698,7 @@ def resolve_sibling_bay_reports(conn, resolved_report: dict[str, Any]) -> list[d
                     is_read = TRUE,
                     handle_note = CASE WHEN handle_note = '' THEN %s ELSE handle_note END,
                     updated_at = NOW()
-                WHERE id = %s
+                WHERE id = %s AND NOT bay_sealed
                 RETURNING {cols_sql};
                 """,
                 (note, sid),

@@ -6,12 +6,12 @@
 核心业务口径：
 1. 贪心是近似求解，不保证全局最优；一旦所有剩余候选都没有正增益或候选耗尽就提前停止，
    绝不为凑满 max_stations 强行选择无贡献点位。
-2. 既有站已覆盖的网格与前几轮新覆盖的网格统一放入集合去重，绝不把重复覆盖计入新增覆盖。
+2. 潜在需求固定。阈值内既有站取最大长期可靠度托底，新站只补剩余缺口，重复覆盖不再计分。
 3. 边际增益相同时采用确定性并列规则：优先新增覆盖网格数多者，再按 candidate_id 升序，
    保证相同输入在任何环境下复算结果完全一致。
 4. 需求为 None 的网格单独列在 missing_demand_grid_ids，不进入分母；分母为 0 时覆盖率返回 None。
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import time
 
@@ -26,6 +26,8 @@ class SitingGridInput:
     demand: float | None
     # 既有充电站到该网格的最短道路耗时（分钟）；None 表示既有站不可达
     baseline_travel_minutes: float | None
+    # 仅列阈值内的既有站，未达长期折减门槛的站取 1，缺省保留几何覆盖口径。
+    reachable_reliability_by_station: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -84,10 +86,12 @@ def _prepare_siting_inputs(
     _validate_optional_non_negative(safe_constraints.max_total_transformer_kva, "配变总容量上限 max_total_transformer_kva")
     _validate_optional_non_negative(safe_constraints.max_queue_minutes, "排队上限 max_queue_minutes")
 
-    valid_demand_by_grid: dict[str, float] = {}
+    gap_by_grid: dict[str, float] = {}
+    blind_grid_ids: set[str] = set()
+    total_valid_demand = 0.0
+    baseline_covered_demand = 0.0
     missing_demand_grid_ids: list[str] = []
     seen_grid_ids: set[str] = set()
-    covered_grid_ids: set[str] = set()
 
     for grid in grids:
         if grid.grid_id in seen_grid_ids:
@@ -103,23 +107,31 @@ def _prepare_siting_inputs(
         ):
             raise ValueError(f"网格 {grid.grid_id} 的基线耗时必须为非负有限数值")
 
-        valid_demand_by_grid[grid.grid_id] = float(grid.demand)
-        if (
-            grid.baseline_travel_minutes is not None
-            and grid.baseline_travel_minutes <= threshold_minutes
-        ):
-            covered_grid_ids.add(grid.grid_id)
+        factors = grid.reachable_reliability_by_station.values()
+        for factor in factors:
+            if isinstance(factor, bool) or not isinstance(factor, (int, float)) or not 0.2 <= factor <= 1:
+                raise ValueError(f"网格 {grid.grid_id} 的长期可靠度必须在 0.2 到 1 之间")
 
-    total_valid_demand = sum(valid_demand_by_grid.values())
-    baseline_covered_demand = sum(valid_demand_by_grid[gid] for gid in covered_grid_ids)
+        total_valid_demand += grid.demand
+        if grid.baseline_travel_minutes is None or grid.baseline_travel_minutes > threshold_minutes:
+            blind_grid_ids.add(grid.grid_id)
+            gap_by_grid[grid.grid_id] = grid.demand
+            continue
+
+        # L01 的路网可达判定优先。已覆盖但缺少可靠度数据时，不凭空制造替代收益。
+        best_factor = max(factors, default=1.0)
+        baseline_covered_demand += grid.demand * best_factor
+        if best_factor < 1 and grid.demand > 0:
+            gap_by_grid[grid.grid_id] = grid.demand * (1 - best_factor)
+
     baseline_coverage_rate = (
         round(baseline_covered_demand / total_valid_demand, 6)
         if total_valid_demand > 0
         else None
     )
 
-    # 只对「建前尚未覆盖且需求有效」的网格建立 bit 索引，便于精确求解和快速求并集
-    uncovered_grid_list = sorted(gid for gid in valid_demand_by_grid if gid not in covered_grid_ids)
+    # 纯盲区和可靠性缺口共用位索引，确保两种求解器按同一缺口求并集。
+    uncovered_grid_list = sorted(gap_by_grid)
     bit_by_grid = {gid: idx for idx, gid in enumerate(uncovered_grid_list)}
 
     candidate_cover_sets: dict[str, set[str]] = {}
@@ -137,15 +149,13 @@ def _prepare_siting_inputs(
         coverable: set[str] = set()
         mask = 0
         for grid_id, minutes in cand.travel_minutes_by_grid.items():
-            if grid_id not in valid_demand_by_grid or minutes is None:
+            if minutes is None:
                 continue
             if not math.isfinite(minutes) or minutes < 0:
                 raise ValueError(f"候选点 {cand.candidate_id} 到网格 {grid_id} 的耗时必须为非负有限数值")
-            if minutes <= threshold_minutes:
+            if minutes <= threshold_minutes and grid_id in bit_by_grid:
                 coverable.add(grid_id)
-                bit_idx = bit_by_grid.get(grid_id)
-                if bit_idx is not None:
-                    mask |= 1 << bit_idx
+                mask |= 1 << bit_by_grid[grid_id]
 
         candidate_cover_sets[cand.candidate_id] = coverable
         candidate_masks[cand.candidate_id] = mask
@@ -153,9 +163,9 @@ def _prepare_siting_inputs(
 
     return {
         "constraints": safe_constraints,
-        "valid_demand_by_grid": valid_demand_by_grid,
+        "gap_by_grid": gap_by_grid,
+        "blind_grid_ids": blind_grid_ids,
         "missing_demand_grid_ids": missing_demand_grid_ids,
-        "covered_grid_ids": covered_grid_ids,
         "total_valid_demand": total_valid_demand,
         "baseline_covered_demand": baseline_covered_demand,
         "baseline_coverage_rate": baseline_coverage_rate,
@@ -227,7 +237,19 @@ def _summarize_resource_usage(
     }
 
 
-def _decode_mask_grids(mask: int, uncovered_grid_list: list[str], valid_demand_by_grid: dict[str, float]) -> tuple[list[str], float]:
+def _split_gain(grid_ids: list[str], gap_by_grid: dict[str, float], blind_grid_ids: set[str]) -> dict[str, float]:
+    """按网格建前状态拆分补盲与替代，不对后续轮次重复计分。"""
+    blind = 0.0
+    replacement = 0.0
+    for gid in grid_ids:
+        if gid in blind_grid_ids:
+            blind += gap_by_grid[gid]
+        else:
+            replacement += gap_by_grid[gid]
+    return {"blind_gain": round(blind, 4), "replacement_gain": round(replacement, 4)}
+
+
+def _decode_mask_grids(mask: int, uncovered_grid_list: list[str], gap_by_grid: dict[str, float]) -> tuple[list[str], float]:
     """把位掩码还原为新增覆盖网格列表与总新增需求。"""
     grid_ids: list[str] = []
     gain = 0.0
@@ -237,7 +259,7 @@ def _decode_mask_grids(mask: int, uncovered_grid_list: list[str], valid_demand_b
         idx = lsb.bit_length() - 1
         gid = uncovered_grid_list[idx]
         grid_ids.append(gid)
-        gain += valid_demand_by_grid[gid]
+        gain += gap_by_grid[gid]
         m ^= lsb
     return grid_ids, gain
 
@@ -277,9 +299,9 @@ def solve_constrained_greedy_max_coverage(
         constraints=constraints,
     )
     safe_constraints: SitingConstraints = prep["constraints"]
-    valid_demand_by_grid: dict[str, float] = prep["valid_demand_by_grid"]
+    gap_by_grid: dict[str, float] = prep["gap_by_grid"]
+    blind_grid_ids: set[str] = prep["blind_grid_ids"]
     missing_demand_grid_ids: list[str] = prep["missing_demand_grid_ids"]
-    covered_grid_ids: set[str] = set(prep["covered_grid_ids"])
     total_valid_demand: float = prep["total_valid_demand"]
     baseline_covered_demand: float = prep["baseline_covered_demand"]
     baseline_coverage_rate: float | None = prep["baseline_coverage_rate"]
@@ -302,7 +324,7 @@ def solve_constrained_greedy_max_coverage(
     )
 
     def _run_greedy_pass(strategy: str) -> dict:
-        covered_ids: set[str] = set(prep["covered_grid_ids"])
+        covered_ids: set[str] = set()
         remaining_ids = list(remaining_candidate_ids)
         selected_ids: list[str] = []
         rounds_log: list[dict] = []
@@ -344,11 +366,12 @@ def solve_constrained_greedy_max_coverage(
 
             for cid in round_feasible_ids:
                 newly_covered_ids = sorted(candidate_cover_sets[cid] - covered_ids)
-                marginal_gain = sum(valid_demand_by_grid[gid] for gid in newly_covered_ids)
+                marginal_gain = sum(gap_by_grid[gid] for gid in newly_covered_ids)
                 round_scores.append(
                     {
                         "candidate_id": cid,
                         "marginal_gain": round(marginal_gain, 4),
+                        **_split_gain(newly_covered_ids, gap_by_grid, blind_grid_ids),
                         "newly_covered_grid_ids": newly_covered_ids,
                     }
                 )
@@ -418,6 +441,7 @@ def solve_constrained_greedy_max_coverage(
                     "round": round_index,
                     "selected_candidate_id": chosen_id,
                     "marginal_gain": round(chosen_gain, 4),
+                    **_split_gain(chosen_new_grids, gap_by_grid, blind_grid_ids),
                     "newly_covered_grid_ids": chosen_new_grids,
                     "cumulative_covered_demand": round(covered_demand, 4),
                     "cumulative_coverage_rate": cumulative_rate,
@@ -466,7 +490,7 @@ def solve_constrained_greedy_max_coverage(
         else None
     )
     added_covered_demand = current_covered_demand - baseline_covered_demand
-    remaining_uncovered_grid_ids = sorted(set(valid_demand_by_grid.keys()) - covered_grid_ids)
+    remaining_uncovered_grid_ids = sorted(gap_by_grid.keys() - covered_grid_ids)
 
     return {
         "method": _method_name,
@@ -478,6 +502,7 @@ def solve_constrained_greedy_max_coverage(
         "final_covered_demand": round(current_covered_demand, 4),
         "final_coverage_rate": final_coverage_rate,
         "added_covered_demand": round(added_covered_demand, 4),
+        **_split_gain(sorted(covered_grid_ids), gap_by_grid, blind_grid_ids),
         "remaining_uncovered_demand": round(total_valid_demand - current_covered_demand, 4),
         "selected_candidate_ids": selected_candidate_ids,
         "stop_reason": stop_reason,
@@ -511,9 +536,8 @@ def solve_exact_max_coverage(
         constraints=constraints,
     )
     safe_constraints: SitingConstraints = prep["constraints"]
-    valid_demand_by_grid: dict[str, float] = prep["valid_demand_by_grid"]
+    gap_by_grid: dict[str, float] = prep["gap_by_grid"]
     missing_demand_grid_ids: list[str] = prep["missing_demand_grid_ids"]
-    covered_grid_ids: set[str] = prep["covered_grid_ids"]
     total_valid_demand: float = prep["total_valid_demand"]
     baseline_covered_demand: float = prep["baseline_covered_demand"]
     baseline_coverage_rate: float | None = prep["baseline_coverage_rate"]
@@ -533,7 +557,7 @@ def solve_exact_max_coverage(
     seed_mask = 0
     for cid in seed_ids:
         seed_mask |= candidate_masks[cid]
-    seed_grids, seed_gain = _decode_mask_grids(seed_mask, uncovered_grid_list, valid_demand_by_grid)
+    seed_grids, seed_gain = _decode_mask_grids(seed_mask, uncovered_grid_list, gap_by_grid)
 
     best_state = {
         "gain": seed_gain,
@@ -550,7 +574,7 @@ def solve_exact_max_coverage(
         mask = candidate_masks[cand.candidate_id]
         if mask == 0:
             continue
-        grid_ids, solo_gain = _decode_mask_grids(mask, uncovered_grid_list, valid_demand_by_grid)
+        grid_ids, solo_gain = _decode_mask_grids(mask, uncovered_grid_list, gap_by_grid)
         if solo_gain <= 0:
             continue
         feasible_items.append(
@@ -625,7 +649,7 @@ def solve_exact_max_coverage(
             new_mask = mask & ~current_mask
             if new_mask == 0:
                 continue
-            new_grids, m_gain = _decode_mask_grids(new_mask, uncovered_grid_list, valid_demand_by_grid)
+            new_grids, m_gain = _decode_mask_grids(new_mask, uncovered_grid_list, gap_by_grid)
             if m_gain <= 0:
                 continue
             branch_candidates.append((m_gain, len(new_grids), cid, mask, cost, kva, idx))
@@ -657,7 +681,7 @@ def solve_exact_max_coverage(
 
     best_ids = list(best_state["ids"])
     newly_covered_grid_ids, added_demand = _decode_mask_grids(
-        best_state["mask"], uncovered_grid_list, valid_demand_by_grid
+        best_state["mask"], uncovered_grid_list, gap_by_grid
     )
     final_covered_demand = baseline_covered_demand + added_demand
     final_coverage_rate = (
@@ -665,8 +689,7 @@ def solve_exact_max_coverage(
         if total_valid_demand > 0
         else None
     )
-    covered_after_set = set(covered_grid_ids) | set(newly_covered_grid_ids)
-    remaining_uncovered_grid_ids = sorted(set(valid_demand_by_grid.keys()) - covered_after_set)
+    remaining_uncovered_grid_ids = sorted(gap_by_grid.keys() - set(newly_covered_grid_ids))
     elapsed_ms = round((time.perf_counter() - started_at) * 1000, 2)
 
     return {
@@ -682,6 +705,7 @@ def solve_exact_max_coverage(
         "final_covered_demand": round(final_covered_demand, 4),
         "final_coverage_rate": final_coverage_rate,
         "added_covered_demand": round(added_demand, 4),
+        **_split_gain(newly_covered_grid_ids, gap_by_grid, prep["blind_grid_ids"]),
         "remaining_uncovered_demand": round(total_valid_demand - final_covered_demand, 4),
         "selected_candidate_ids": best_ids,
         "newly_covered_grid_ids": sorted(newly_covered_grid_ids),

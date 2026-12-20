@@ -202,7 +202,7 @@ def verify_and_create_session(username: str, password: str) -> tuple[str, dict]:
     expected_user, salt, expected_digest = _load_configured_credentials()
     candidate_digest = hashlib.pbkdf2_hmac(
         "sha256", password.encode("utf-8"), salt, PASSWORD_ITERATIONS
-    )
+    )     
 
     user_ok = hmac.compare_digest(username.strip(), expected_user)
     pass_ok = hmac.compare_digest(candidate_digest, expected_digest)

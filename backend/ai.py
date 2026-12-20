@@ -59,7 +59,7 @@ SYSTEM_PROMPT = (
     "4) 当用户要求生成常规选址方案（无预算/配变/排队硬约束）时，调用 generate_siting_plan。"
     "5) 当用户提出预算上限、配变容量上限、高峰排队限制，或询问贪心解与全局精确最优解的 Gap 时，必须调用 optimize_siting_plan。"
     "6) 当用户要求对比多个研究区或不同城市的覆盖率、盲区与补盲效益时，必须调用 compare_regions。"
-    "7) 当用户询问故障充电站、封枪/运维异常站点或周边改道建议时，必须调用 inspect_station_ops。"
+    "7) 当用户询问故障充电站、封枪/运维异常站点或周边邻站承接建议时，必须调用 inspect_station_ops。"
     "8) 当用户明确要求把方案保存、存入方案库时，必须调用 save_siting_plan；如尚未生成候选站点，可先调用选址工具再保存。"
 )
 
@@ -308,7 +308,7 @@ INSPECT_STATION_OPS_TOOL: dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "inspect_station_ops",
-        "description": "查询当前研究区存在未解决报错单或已封枪的高故障充电站态势，并自动就近推荐可用的改道替代充电站与直线距离。",
+        "description": "查询当前研究区存在未解决报错单或已封枪的高故障充电站态势，并自动就近推荐可用的备用充电站与直线距离。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -416,7 +416,7 @@ def _extract_point_records(
 
 _places_cache_lock = threading.Lock()
 _places_cache_root: str | None = None
-_places_cache_by_region: dict[str, tuple[dict[str, Any], ...]] = {}
+_places_cache_by_region: dict[tuple[str, str], tuple[dict[str, Any], ...]] = {}
 
 
 def _resolve_effective_region_id(region: str | None) -> str:
@@ -430,9 +430,12 @@ def _load_searchable_places(region: str | None = None) -> tuple[dict[str, Any], 
     global _places_cache_root
     current_root = str(asset_root())
     effective_region = _resolve_effective_region_id(region)
+    _, registry = load_regions_registry()
+    version = registry.get(effective_region, {}).get("asset_version") or "baseline"
+    cache_key = (effective_region, version)
     with _places_cache_lock:
-        if _places_cache_root == current_root and effective_region in _places_cache_by_region:
-            return _places_cache_by_region[effective_region]
+        if _places_cache_root == current_root and cache_key in _places_cache_by_region:
+            return _places_cache_by_region[cache_key]
 
     pois = _extract_point_records("pois", "poi", region=effective_region)
     stations = _extract_point_records("stationsDedup", "station", region=effective_region)
@@ -444,7 +447,10 @@ def _load_searchable_places(region: str | None = None) -> tuple[dict[str, Any], 
             if _places_cache_root != current_root:
                 _places_cache_by_region.clear()
                 _places_cache_root = current_root
-            _places_cache_by_region[effective_region] = combined
+            for previous in list(_places_cache_by_region):
+                if previous[0] == effective_region:
+                    del _places_cache_by_region[previous]
+            _places_cache_by_region[cache_key] = combined
     return combined
 
 
@@ -763,6 +769,36 @@ def build_weighted_siting_inputs(
 _build_weighted_siting_inputs = build_weighted_siting_inputs
 
 
+def _coverage_snapshot(grids, candidates, selected_ids, weighted, scenario, region, limit):
+    """保留两套分子与分母，等权补盲时不把网格数当成需求。"""
+    region_id = _resolve_effective_region_id(region)
+    _, registry = load_regions_registry()
+    details = get_scenario_demand_snapshot(scenario, region=region).get("details_by_grid_id") or {}
+    times = [c.travel_minutes_by_grid for c in candidates if c.candidate_id in selected_ids]
+    grid = {"before": 0, "after": 0, "total": len(grids)}
+    demand = {"before": 0.0, "after": 0.0, "total": 0.0}
+    for g in grids:
+        before = g.baseline_travel_minutes is not None and 0 <= g.baseline_travel_minutes <= limit
+        after = before or any(
+            t is not None and 0 <= t <= limit for t in (row.get(g.grid_id) for row in times)
+        )
+        weight = max(0.0, float(details.get(g.grid_id, {}).get("demand_index") or 0))
+        demand["total"] += weight
+        if before:
+            grid["before"] += 1
+            demand["before"] += weight
+        if after:
+            grid["after"] += 1
+            demand["after"] += weight
+    return {
+        "region": region_id, "scenario": scenario, "thresholdMinutes": limit,
+        "trafficSource": "static", "trafficFactor": 1,
+        "assetVersion": registry.get(region_id, {}).get("asset_version") or "baseline",
+        "basis": "estimated_demand" if weighted else "grid_count_fallback",
+        "grid": grid, "demand": demand if demand["total"] > 0 else None,
+    }
+
+
 def run_siting_plan_for_ai(
     max_stations: int = 3,
     scenario: str = "weekday_morning",
@@ -821,6 +857,9 @@ def run_siting_plan_for_ai(
         "max_stations": clamped_max,
         "demand_weighted": demand_weighted,
         "demand_basis": "estimated_demand" if demand_weighted else "grid_count_fallback",
+        "coverage": _coverage_snapshot(
+            grids, candidates, {s["id"] for s in sites}, demand_weighted, actual_scenario, region, safe_threshold,
+        ),
         "baseline_coverage_rate": result.get("baseline_coverage_rate"),
         "final_coverage_rate": result.get("final_coverage_rate"),
         "stop_reason": result.get("stop_reason"),
@@ -978,6 +1017,15 @@ def optimize_siting_plan_for_ai(
         "threshold_minutes": safe_threshold,
         "max_stations": clamped_max,
         "demand_weighted": demand_weighted,
+        "demand_basis": "estimated_demand" if demand_weighted else "grid_count_fallback",
+        "coverage": _coverage_snapshot(
+            grids, base_candidates, {s["id"] for s in sites}, demand_weighted, actual_scenario, region, safe_threshold,
+        ),
+        "constraints": {
+            "maxBudgetWan": constraints.max_budget_wan,
+            "maxTotalTransformerKva": constraints.max_total_transformer_kva,
+            "maxQueueMinutes": constraints.max_queue_minutes,
+        },
         "baseline_coverage_rate": greedy.get("baseline_coverage_rate"),
         "final_coverage_rate": greedy.get("final_coverage_rate"),
         "stop_reason": greedy.get("stop_reason"),
@@ -1112,12 +1160,12 @@ def inspect_station_ops_for_ai(
     limit: int = 5,
     region: str | None = None,
 ) -> dict[str, Any]:
-    """查询高故障/已封枪充电站实时运维工单态势，并为异常站就近推荐可用改道替代站。"""
+    """查询高故障/已封枪充电站实时运维工单态势，并为异常站就近推荐可用备用站。"""
     safe_limit = max(1, min(10, int(limit or 5)))
     cleaned_kw = (station_keyword or "").strip().lower()
     effective_region = _resolve_effective_region_id(region)
 
-    # 读取当前研究区站点坐标底表（供坐标回填与附近改道替代站搜索）
+    # 读取当前研究区站点坐标底表（供坐标回填与附近备用站搜索）
     stations_by_id: dict[str, dict[str, Any]] = {}
     stations_by_name: dict[str, dict[str, Any]] = {}
     st_file = resolve_region_asset_file(effective_region, "stations")
@@ -1152,7 +1200,7 @@ def inspect_station_ops_for_ai(
         }
 
     default_region, _ = load_regions_registry()
-    # 先汇总当前研究区全量异常站点 ID（避免按关键词过滤后把周边其他故障/封枪站误推为改道替代站）
+    # 先汇总当前研究区全量异常站点 ID（避免按关键词过滤后把周边其他故障/封枪站误推为备用站）
     all_abnormal_ids: set[str] = set()
     grouped: dict[str, dict[str, Any]] = {}
     for rep in active_reports:
@@ -1282,37 +1330,19 @@ def save_siting_plan_for_ai(
         )
         if computed_plan.get("ok"):
             candidate_ids = [site["id"] for site in computed_plan.get("sites") or []]
-            if coverage_rate is None:
-                coverage_rate = computed_plan.get("final_coverage_rate")
-    elif candidate_ids and coverage_rate is None and not load_err and raw is not None:
-        # 显式传入 selected_candidate_ids 且未提供 coverage_rate 时，按当前需求权重精确复算覆盖率
-        grids, cand_inputs, _, _ = _build_weighted_siting_inputs(
-            raw,
-            actual_scenario,
-            region=region,
-            require_coordinates=False,
+    coverage = computed_plan.get("coverage") if computed_plan else None
+    if candidate_ids and not computed_plan and not load_err and raw is not None:
+        grids, candidates, lookup, weighted = _build_weighted_siting_inputs(
+            raw, actual_scenario, region=region, require_coordinates=False, threshold_minutes=safe_threshold,
         )
-        selected_set = set(candidate_ids)
-        cand_map = {c.candidate_id: c.travel_minutes_by_grid for c in cand_inputs if c.candidate_id in selected_set}
-        total_w = sum(g.demand for g in grids if g.demand >= 0)
-        covered_w = 0.0
-        for g in grids:
-            if g.demand < 0:
-                continue
-            is_cov = (
-                g.baseline_travel_minutes is not None
-                and 0.0 <= g.baseline_travel_minutes <= safe_threshold
+        if all(cid in lookup for cid in candidate_ids):
+            coverage = _coverage_snapshot(
+                grids, candidates, set(candidate_ids), weighted, actual_scenario, region, safe_threshold,
             )
-            if not is_cov:
-                for mins_map in cand_map.values():
-                    m = mins_map.get(g.grid_id)
-                    if m is not None and 0.0 <= m <= safe_threshold:
-                        is_cov = True
-                        break
-            if is_cov:
-                covered_w += g.demand
-        if total_w > 0:
-            coverage_rate = covered_w / total_w
+    if coverage:
+        primary = coverage["demand"] if coverage["basis"] == "estimated_demand" else coverage["grid"]
+        if primary and primary["total"]:
+            coverage_rate = primary["after"] / primary["total"]
 
     safe_cov: float | None = None
     if coverage_rate is not None and not isinstance(coverage_rate, bool):
@@ -1343,6 +1373,9 @@ def save_siting_plan_for_ai(
     snapshot = {
         "source": "ai_assistant",
         "scenario": actual_scenario,
+        "coverage": coverage,
+        "constraints": {},
+        "stationConfig": {"tier": "standard"},
         "candidates": snapshot_sites,
         "presetSites": snapshot_sites,
     }
@@ -1551,6 +1584,7 @@ def _execute_tool_call(
             "max_stations": plan["max_stations"],
             "demand_weighted": plan["demand_weighted"],
             "demand_basis": plan["demand_basis"],
+            "coverage": plan["coverage"],
             "baseline_coverage_rate": plan["baseline_coverage_rate"],
             "final_coverage_rate": plan["final_coverage_rate"],
             "stop_reason": plan["stop_reason"],
@@ -1580,6 +1614,9 @@ def _execute_tool_call(
             "scenario": opt_res["scenario"],
             "scenario_label": opt_res["scenario_label"],
             "station_tier": opt_res["station_tier"],
+            "coverage": opt_res["coverage"],
+            "constraints": opt_res["constraints"],
+            "demand_basis": opt_res["coverage"]["basis"],
             "threshold_minutes": opt_res["threshold_minutes"],
             "max_stations": opt_res["max_stations"],
             "baseline_coverage_rate": opt_res["baseline_coverage_rate"],
@@ -1680,7 +1717,7 @@ def _build_fallback_reply(collected_actions: list[dict[str, Any]]) -> str:
             return f"已汇总 {reg_count} 个研究区在「{act.get('scenario_label') or '当前情景'}」下的覆盖率与补盲效益对比。"
         if act_type == "station_ops":
             st_count = len(act.get("stations") or [])
-            return f"已排查当前研究区运维工单，共定位 {st_count} 座异常/封枪站点并匹配周边可用改道替代站。"
+            return f"已排查当前研究区运维工单，共定位 {st_count} 座异常/封枪站点并匹配周边可用备用站。"
         if act_type == "siting_plan":
             scenario_label = act.get("scenario_label") or act.get("scenario") or "当前情景"
             site_count = len(act.get("sites") or [])

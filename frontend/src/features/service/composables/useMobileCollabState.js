@@ -1,4 +1,6 @@
+import { canonicalStationId } from '../models/stationIdentity.js'
 import { ref } from 'vue'
+import { useStaffRoster } from './useStaffRoster.js'
 import {
   cancelCollabDispatch,
   fetchBayLocks,
@@ -7,6 +9,14 @@ import {
   fetchErrorReports,
   pushCollabDispatch,
 } from '../../auth/api/errorReportsApi.js'
+
+export function hasValidRepairReport(report) {
+  const actions = report?.repair_actions
+  const hasAction = Array.isArray(actions) && actions.some(item => typeof item === 'string' && item.trim())
+  return Boolean(report?.repair_submitted_at && !report.repair_reject_reason && (hasAction || report.repair_note?.trim()))
+    && Array.isArray(report?.after_photo_urls)
+    && report.after_photo_urls.some(url => typeof url === 'string' && url.trim())
+}
 
 /**
  * 将手机端/桌面端不同写法的枪位编号统一归一化为逐枪孪生格式（如 D04 / dc4 / DC-4 -> DC-04）。
@@ -77,6 +87,8 @@ export function matchStationToRecord(station, record) {
   const stId = String(station.id || '').trim()
   const recId = String(record.station_id || record.stationId || '').trim()
   if (stId && recId && stId === recId) return true
+  const canonical = canonicalStationId(recId)
+  if (stId.startsWith('amap:') && canonical.startsWith('amap:')) return stId === canonical
 
   const stName = String(station.name || '')
   const recName = String(record.station_name || record.stationName || record.name || '')
@@ -113,6 +125,7 @@ export function getStationLockedBays(station, openReports) {
   if (!station || !Array.isArray(openReports) || openReports.length === 0) return []
   const matched = openReports.filter(rep => (
     rep
+    && rep.bay_sealed === true
     && rep.status !== 'resolved'
     && String(rep.dispatch_stage || '').toUpperCase() !== 'RESOLVED'
     && matchStationToRecord(station, rep)
@@ -121,13 +134,14 @@ export function getStationLockedBays(station, openReports) {
   for (const rep of matched) {
     const rawBayId = String(rep.bay_id || '').trim() || 'D01'
     const bayCode = normalizeBayCode(rawBayId)
-    const ticketCode = rep.ticket_code || `#${rep.id}`
+    const ticketCode = rep.ticket_code || `ER-${rep.id}`
     if (!byBay.has(bayCode)) {
       byBay.set(bayCode, {
         bayCode,
         rawBayId,
         reportId: rep.id,
         reportIds: [rep.id],
+        repairReady: hasValidRepairReport(rep),
         ticketCode,
         ticketCodes: [ticketCode],
         stage: String(rep.dispatch_stage || 'OPEN').toUpperCase(),
@@ -141,6 +155,7 @@ export function getStationLockedBays(station, openReports) {
       })
     } else {
       const existing = byBay.get(bayCode)
+      existing.repairReady = existing.repairReady && hasValidRepairReport(rep)
       if (!existing.reportIds.includes(rep.id)) existing.reportIds.push(rep.id)
       if (!existing.ticketCodes.includes(ticketCode)) existing.ticketCodes.push(ticketCode)
     }
@@ -315,8 +330,21 @@ function mergeCollabSnapshot(items, changes) {
   return [...added.reverse(), ...snapshot]
 }
 
-export function useMobileCollabState() {
+function updateSnapshot(list, items, changes) {
+  // 空列表没有增量时保留原引用，避免切回工作台就重算全区枪位。
+  if (!list.value.length && !items.length && !changes.size) return
+  list.value = mergeCollabSnapshot(items, changes)
+}
+
+function isBackendReportResolved(item) {
+  if (!item) return false
+  return item.status === 'resolved' || String(item.dispatch_stage || '').toUpperCase() === 'RESOLVED'
+}
+
+export function useMobileCollabState(openStaffReview) {
+  const roster = useStaffRoster(openStaffReview)
   const openFaultReports = ref([])
+  const resolvedFaultReports = ref([])
   const activeDispatch = ref(null)
   const dispatchHistory = ref([])
   const fieldSurveys = ref([])
@@ -326,35 +354,45 @@ export function useMobileCollabState() {
   let currentRefresh = null
 
   async function refreshCollabState() {
-    const changes = { reports: new Map(), surveys: new Map(), locks: new Map() }
+    const changes = {
+      dispatches: new Map(),
+      reports: new Map(),
+      resolvedReports: new Map(),
+      surveys: new Map(),
+      locks: new Map(),
+    }
     currentRefresh = changes
     loading.value = true
     try {
       const [reportsRes, dispatchRes, surveysRes, locksRes] = await Promise.all([
         fetchErrorReports({ limit: 100, offset: 0 }).catch(() => null),
-        fetchCollabDispatch({ limit: 20 }).catch(() => null),
+        fetchCollabDispatch({ limit: 100 }).catch(() => null),
         fetchCollabSurveys({ limit: 100, offset: 0 }).catch(() => null),
         fetchBayLocks({ limit: 80 }).catch(() => null),
       ])
       if (currentRefresh !== changes) return
       if (Array.isArray(reportsRes?.items)) {
-        const openReports = reportsRes.items.filter(item => (
-          item.status !== 'resolved'
-          && String(item.dispatch_stage || '').toUpperCase() !== 'RESOLVED'
-        ))
-        openFaultReports.value = mergeCollabSnapshot(openReports, changes.reports)
-      }
-      if (dispatchRes?.active !== undefined) {
-        activeDispatch.value = dispatchRes.active
+        const openReports = reportsRes.items.filter(item => !isBackendReportResolved(item))
+        const closedReports = reportsRes.items.filter(item => isBackendReportResolved(item))
+        updateSnapshot(openFaultReports, openReports, changes.reports)
+        updateSnapshot(resolvedFaultReports, closedReports, changes.resolvedReports)
       }
       if (Array.isArray(dispatchRes?.history)) {
-        dispatchHistory.value = dispatchRes.history
+        const history = mergeCollabSnapshot(dispatchRes.history, changes.dispatches)
+        const activeTargets = new Set()
+        for (const item of history) {
+          if (!item.active) continue
+          if (activeTargets.has(item.target_device_id)) item.active = false
+          activeTargets.add(item.target_device_id)
+        }
+        dispatchHistory.value = history
+        activeDispatch.value = history.find(item => item.active) || null
       }
       if (Array.isArray(surveysRes?.items)) {
-        fieldSurveys.value = mergeCollabSnapshot(surveysRes.items, changes.surveys)
+        updateSnapshot(fieldSurveys, surveysRes.items, changes.surveys)
       }
       if (Array.isArray(locksRes?.items)) {
-        bayLocks.value = mergeCollabSnapshot(locksRes.items, changes.locks)
+        updateSnapshot(bayLocks, locksRes.items, changes.locks)
       }
       lastSyncedAt.value = new Date().toISOString()
     } finally {
@@ -366,9 +404,11 @@ export function useMobileCollabState() {
   }
 
   function clearCollabState() {
+    roster.clear()
     currentRefresh = null
     loading.value = false
     openFaultReports.value = []
+    resolvedFaultReports.value = []
     activeDispatch.value = null
     dispatchHistory.value = []
     fieldSurveys.value = []
@@ -379,22 +419,36 @@ export function useMobileCollabState() {
   function applyLiveCollabEvent(evt) {
     if (!evt || !evt.name) return
     const { name, payload } = evt
+    if (name === 'staff.registered' || name === 'staff.updated') {
+      roster.applyStaff(payload?.staff)
+      return
+    }
     if ((name === 'fault.created' || name === 'fault.updated') && payload?.report) {
       const report = payload.report
-      const isResolved = report.status === 'resolved' || String(report.dispatch_stage || '').toUpperCase() === 'RESOLVED'
+      const isResolved = isBackendReportResolved(report)
       applyLiveItem(openFaultReports, currentRefresh?.reports, report, isResolved)
+      applyLiveItem(resolvedFaultReports, currentRefresh?.resolvedReports, report, !isResolved)
       return
     }
     if (name === 'fault.deleted' && payload?.id != null) {
       applyLiveItem(openFaultReports, currentRefresh?.reports, payload, true)
+      applyLiveItem(resolvedFaultReports, currentRefresh?.resolvedReports, payload, true)
       return
     }
     if ((name === 'dispatch.pushed' || name === 'dispatch.acked' || name === 'dispatch.updated') && payload?.dispatch) {
-      activeDispatch.value = payload.dispatch
+      const incoming = payload.dispatch
+      currentRefresh?.dispatches.set(String(incoming.id), incoming)
+      if (incoming.active) {
+        dispatchHistory.value = dispatchHistory.value.map(item => (
+          item.active && item.target_device_id === incoming.target_device_id && item.id !== incoming.id
+            ? { ...item, active: false } : item
+        ))
+      }
       const exists = dispatchHistory.value.some(it => it.id === payload.dispatch.id)
       dispatchHistory.value = exists
         ? dispatchHistory.value.map(it => (it.id === payload.dispatch.id ? payload.dispatch : it))
         : [payload.dispatch, ...dispatchHistory.value]
+      activeDispatch.value = dispatchHistory.value.find(item => item.active) || null
       return
     }
     if ((name === 'survey.created' || name === 'survey.updated' || name === 'survey.dispatched'
@@ -428,7 +482,9 @@ export function useMobileCollabState() {
   }
 
   return {
+    roster,
     openFaultReports,
+    resolvedFaultReports,
     activeDispatch,
     dispatchHistory,
     fieldSurveys,

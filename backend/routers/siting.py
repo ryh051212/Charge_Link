@@ -1,17 +1,19 @@
 """需求覆盖率计算、最大覆盖贪心选址与实时选址评估路由。"""
 import math
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend.coverage import GridCoverageInput, calculate_demand_coverage
+from backend.paths import SCENARIO_KEYS, load_regions_registry
 from backend.site_eval import (
     SiteEvaluationError,
     SiteEvaluationUnavailableError,
     evaluate_district_buildable,
     evaluate_site_point,
+    evaluate_station_travel,
 )
 from backend.siting import (
     SitingCandidateInput,
@@ -85,6 +87,9 @@ class SitingGridItem(BaseModel):
     baseline_travel_minutes: float | None = Field(
         default=None, ge=0, allow_inf_nan=False, description="既有充电站到该网格的最短耗时（分钟）；不可达传 null"
     )
+    reachable_reliability_by_station: dict[
+        Annotated[str, Field(min_length=1)], Annotated[float, Field(strict=True, ge=0.2, le=1)]
+    ] = Field(default_factory=dict, description="阈值内全部既有站的长期可靠度，未达折减门槛取 1")
 
 
 class SitingCandidateItem(BaseModel):
@@ -144,7 +149,14 @@ class GreedySitingRequest(BaseModel):
         return value
 
 
-class CandidateRoundScore(BaseModel):
+class CoverageGain(BaseModel):
+    """新增覆盖由纯盲区补足和长期低可靠站缺口补足组成。"""
+
+    blind_gain: float
+    replacement_gain: float
+
+
+class CandidateRoundScore(CoverageGain):
     """单轮中单个剩余候选点的边际贡献明细。"""
 
     candidate_id: str
@@ -152,7 +164,7 @@ class CandidateRoundScore(BaseModel):
     newly_covered_grid_ids: list[str]
 
 
-class GreedyRoundDetail(BaseModel):
+class GreedyRoundDetail(CoverageGain):
     """贪心算法单轮选点结果。"""
 
     round: int
@@ -165,7 +177,7 @@ class GreedyRoundDetail(BaseModel):
     candidate_scores: list[CandidateRoundScore]
 
 
-class GreedySitingResponse(BaseModel):
+class GreedySitingResponse(CoverageGain):
     """POST /api/siting/greedy 响应体模型。"""
 
     method: str
@@ -189,11 +201,7 @@ class GreedySitingResponse(BaseModel):
 def compute_greedy_siting(payload: GreedySitingRequest) -> GreedySitingResponse:
     """执行最大覆盖贪心近似选址，计算过程委托给纯算法模块 backend/siting.py。"""
     grid_inputs = [
-        SitingGridInput(
-            grid_id=item.grid_id,
-            demand=item.demand,
-            baseline_travel_minutes=item.baseline_travel_minutes,
-        )
+        SitingGridInput(**item.model_dump())
         for item in payload.grids
     ]
     candidate_inputs = [
@@ -249,7 +257,7 @@ class ConstrainedGreedyResponse(GreedySitingResponse):
     resource_usage: ResourceUsageSummary
 
 
-class ExactSitingResponse(BaseModel):
+class ExactSitingResponse(CoverageGain):
     method: str
     optimal: bool
     nodes_explored: int
@@ -293,29 +301,14 @@ class OptimizeSitingResponse(BaseModel):
 def compute_constrained_optimize_siting(payload: OptimizeSitingRequest) -> OptimizeSitingResponse:
     """在预算、配变容量与排队上限约束下执行贪心求解，并对照零依赖分支定界全局最优。"""
     grid_inputs = [
-        SitingGridInput(
-            grid_id=item.grid_id,
-            demand=item.demand,
-            baseline_travel_minutes=item.baseline_travel_minutes,
-        )
+        SitingGridInput(**item.model_dump())
         for item in payload.grids
     ]
     candidate_inputs = [
-        SitingCandidateInput(
-            candidate_id=item.candidate_id,
-            travel_minutes_by_grid=item.travel_minutes_by_grid,
-            capex_wan=item.capex_wan,
-            transformer_load_kva=item.transformer_load_kva,
-            transformer_capacity_kva=item.transformer_capacity_kva,
-            estimated_queue_minutes=item.estimated_queue_minutes,
-        )
+        SitingCandidateInput(**item.model_dump())
         for item in payload.candidates
     ]
-    constraints = SitingConstraints(
-        max_budget_wan=payload.constraints.max_budget_wan,
-        max_total_transformer_kva=payload.constraints.max_total_transformer_kva,
-        max_queue_minutes=payload.constraints.max_queue_minutes,
-    )
+    constraints = SitingConstraints(**payload.constraints.model_dump())
     result = compare_greedy_and_exact_siting(
         grids=grid_inputs,
         candidates=candidate_inputs,
@@ -336,6 +329,26 @@ def _parse_bool_flag(raw: str | None, default: bool) -> bool:
     if cleaned in ("0", "false"):
         return False
     return default
+
+
+@router.get("/api/site-selection/station-travel")
+def get_station_travel(
+    scenario: str = Query(default="weekday_morning", description="选址情景键"),
+    region: str | None = Query(default=None, description="研究区 ID"),
+) -> JSONResponse:
+    """计算网格到各营业站的有向路网车程，供选址比较同一阈值内的可靠备用站。"""
+    if scenario not in SCENARIO_KEYS:
+        return JSONResponse(status_code=400, content={"error": "选址情景无效"})
+    default_region, registry = load_regions_registry()
+    region_id = (region or "").strip() or default_region
+    if region_id not in registry:
+        return JSONResponse(status_code=400, content={"error": "研究区未登记"})
+    try:
+        return JSONResponse(content=evaluate_station_travel(scenario, region_id))
+    except SiteEvaluationUnavailableError as exc:
+        return JSONResponse(status_code=503, content={"error": str(exc)})
+    except SiteEvaluationError as exc:
+        return JSONResponse(status_code=400, content={"error": str(exc)})
 
 
 @router.get("/api/site-selection/evaluate-point")

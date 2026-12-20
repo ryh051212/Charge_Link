@@ -293,11 +293,7 @@ export function useServiceMapLayers({
         else item.marker.hide()
       }
     }
-    if (!monitoring && !inbox) {
-      syncSelectedServiceHalo(null)
-    } else if (selectedServiceStation.value) {
-      syncSelectedServiceHalo(selectedServiceStation.value)
-    }
+    syncSelectedServiceHalo(selectedServiceStation.value)
   }
 
   function handleStationMarkerClick(stationId) {
@@ -313,9 +309,7 @@ export function useServiceMapLayers({
       }
     }
     const matched = serviceStationSummary.value.stations.find(item => item.id === stationId) || null
-    syncSelectedServiceHalo(matched)
     if (isInboxTab?.value && matched) {
-      syncStationMarkerStyles()
       onSelectInboxStation?.(matched)
     }
   }
@@ -352,6 +346,56 @@ export function useServiceMapLayers({
     stationOverlayGroup?.show()
   }
 
+  function rebuildStationMarkersIfReady() {
+    const rawWgs84Stations = rawStationsWgs84.value
+    const map = getMap()
+    const AMapRef = getAMap()
+    if (!rawWgs84Stations || !Array.isArray(rawWgs84Stations.features) || !map || !AMapRef) return
+
+    if (stationOverlayGroup) {
+      map.remove(stationOverlayGroup)
+      stationOverlayGroup = null
+    }
+    stationMarkerItems = []
+
+    const displayGcj02Stations = toMapGeoJSON(rawWgs84Stations, 'street')
+    const markers = []
+    for (let i = 0; i < displayGcj02Stations.features.length; i += 1) {
+      const displayFeature = displayGcj02Stations.features[i]
+      const rawFeature = rawWgs84Stations.features[i] || displayFeature
+      const coords = displayFeature?.geometry?.coordinates
+      if (!Array.isArray(coords) || coords.length < 2) continue
+
+      const stationId = String(
+        rawFeature?.properties?.id || rawFeature?.properties?.source_id || `station-${i}`,
+      )
+      const marker = new AMapRef.CircleMarker({
+        center: [coords[0], coords[1]],
+        radius: 5.5,
+        fillColor: '#2563eb',
+        fillOpacity: 0.95,
+        strokeColor: '#ffffff',
+        strokeWeight: 1.8,
+        zIndex: 60,
+        bubble: true,
+      })
+
+      marker.on('click', () => {
+        handleStationMarkerClick(stationId)
+      })
+
+      stationMarkerItems.push({ marker, stationId, feature: rawFeature })
+      markers.push(marker)
+    }
+
+    stationOverlayGroup = new AMapRef.OverlayGroup(markers)
+    map.add(stationOverlayGroup)
+    syncStationMarkerStyles()
+    if (!stationsVisible.value) {
+      stationOverlayGroup.hide()
+    }
+  }
+
   async function loadWeiduStations() {
     stationAbortController?.abort()
     const controller = new AbortController()
@@ -378,52 +422,7 @@ export function useServiceMapLayers({
       rawStationsWgs84.value = rawWgs84Stations
       stationTotalCount.value = rawWgs84Stations.features.length
 
-      const map = getMap()
-      const AMapRef = getAMap()
-      if (map && AMapRef) {
-        if (stationOverlayGroup) {
-          map.remove(stationOverlayGroup)
-          stationOverlayGroup = null
-        }
-        stationMarkerItems = []
-
-        const displayGcj02Stations = toMapGeoJSON(rawWgs84Stations, 'street')
-        const markers = []
-        for (let i = 0; i < displayGcj02Stations.features.length; i += 1) {
-          const displayFeature = displayGcj02Stations.features[i]
-          const rawFeature = rawWgs84Stations.features[i] || displayFeature
-          const coords = displayFeature?.geometry?.coordinates
-          if (!Array.isArray(coords) || coords.length < 2) continue
-
-          const stationId = String(
-            rawFeature?.properties?.id || rawFeature?.properties?.source_id || `station-${i}`,
-          )
-          const marker = new AMapRef.CircleMarker({
-            center: [coords[0], coords[1]],
-            radius: 5.5,
-            fillColor: '#2563eb',
-            fillOpacity: 0.95,
-            strokeColor: '#ffffff',
-            strokeWeight: 1.8,
-            zIndex: 60,
-            bubble: true,
-          })
-
-          marker.on('click', () => {
-            handleStationMarkerClick(stationId)
-          })
-
-          stationMarkerItems.push({ marker, stationId, feature: rawFeature })
-          markers.push(marker)
-        }
-
-        stationOverlayGroup = new AMapRef.OverlayGroup(markers)
-        map.add(stationOverlayGroup)
-        syncStationMarkerStyles()
-        if (!stationsVisible.value) {
-          stationOverlayGroup.hide()
-        }
-      }
+      rebuildStationMarkersIfReady()
 
       stationsLoaded.value = true
     } catch (error) {
@@ -561,7 +560,6 @@ export function useServiceMapLayers({
       }
     }
     syncSingleVoronoiPolygons()
-    syncStationMarkerStyles()
   }
 
   function rebuildVoronoiPolygonsIfReady() {
@@ -625,7 +623,8 @@ export function useServiceMapLayers({
 
   if (typeof getOperationalImpact === 'function') {
     watch(
-      () => getOperationalImpact(),
+      // 分区样式只依赖受影响的站点及服务等级，忽略其余运营统计变化。
+      () => JSON.stringify(getOperationalImpact()?.serviceAffectedStations?.map(s => [s.stationId, s.serviceLevel])),
       () => {
         if (serviceVoronoiPayload.value) {
           rebuildVoronoiPolygonsIfReady()
@@ -647,6 +646,7 @@ export function useServiceMapLayers({
 
     const cached = voronoiCacheByScenario.get(cacheKey)
     if (cached) {
+      if (cached === serviceVoronoiPayload.value && voronoiOverlayGroup) return
       serviceVoronoiPayload.value = cached
       rebuildVoronoiPolygonsIfReady()
       return
@@ -687,7 +687,6 @@ export function useServiceMapLayers({
     } else {
       visibleServiceStatusKeys.value = [...visibleServiceStatusKeys.value, statusKey]
     }
-    syncStationMarkerStyles()
   }
 
   function rebuildRoadPolylinesIfReady() {
@@ -815,21 +814,19 @@ export function useServiceMapLayers({
     },
   )
 
-  watch(serviceActiveMode, () => {
-    syncRoadNetworkStyles()
-    syncVoronoiVisibility()
-  })
+  watch(serviceActiveMode, syncRoadNetworkStyles)
 
-  watch(
-    [voronoiMode, selectedServiceStationId, activeSingleVoronoiId],
-    () => {
-      syncVoronoiVisibility()
-    },
-  )
-
-  watch(visibleServiceStatusKeys, () => {
-    syncStationMarkerStyles()
-  })
+  // 等页签、选站和可见性更新完成，同一轮切换只给全站标记写一次样式。
+  const layerInputs = [
+    isMonitoringTab, isSitesTab, () => Boolean(isInboxTab?.value),
+    serviceActiveMode, voronoiMode, selectedServiceStationId, activeSingleVoronoiId,
+  ]
+  watch(layerInputs, syncVoronoiVisibility, { flush: 'post' })
+  watch([
+    ...layerInputs,
+    visibleServiceStatusKeys,
+    () => isSitesTab.value && Boolean(getSiteSelectionContext()?.hasSavedRange),
+  ], syncStationMarkerStyles, { flush: 'post' })
 
   watch(
     () => selectedServiceStation.value?.id || '',
@@ -936,6 +933,7 @@ export function useServiceMapLayers({
     focusServiceStation,
     toggleStationsVisibility,
     showStationsOverlayGroup,
+    rebuildStationMarkersIfReady,
     loadWeiduStations,
     clearRoadOverlays,
     syncRoadNetworkStyles,

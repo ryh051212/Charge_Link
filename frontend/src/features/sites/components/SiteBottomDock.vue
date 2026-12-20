@@ -1,4 +1,5 @@
 <script setup>
+import ReliabilitySensitivity from './ReliabilitySensitivity.vue'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { DAY_TYPE_LABELS } from '../../map/models/gridDemand.js'
 import {
@@ -51,7 +52,7 @@ const emit = defineEmits([
 
 const cardRef = ref(null)
 const expanded = ref(false)
-const activeViewTab = ref('area') // 'area' | 'econ' | 'sensitivity'
+const activeViewTab = ref('area')
 const sensitivityDimension = ref('stations') // 'stations' | 'threshold' | 'budget'
 const hoveredSensitivityIdx = ref(null)
 
@@ -461,7 +462,7 @@ const stationRows = computed(() => {
 })
 
 function expandDock(tab = 'area') {
-  activeViewTab.value = ['area', 'econ', 'sensitivity'].includes(tab) ? tab : 'area'
+  activeViewTab.value = ['area', 'econ', 'sensitivity', 'reliability'].includes(tab) ? tab : 'area'
   expanded.value = true
 }
 
@@ -843,6 +844,12 @@ const CAPEX_TONES = {
         >
           L5 敏感性
         </button>
+        <button type="button" role="tab" class="view-tab-btn"
+          :class="{ 'is-active': activeViewTab === 'reliability' }"
+          :aria-selected="activeViewTab === 'reliability'"
+          @click="activeViewTab = 'reliability'">
+          L5 可靠度
+        </button>
       </div>
 
       <div class="head-right">
@@ -1187,6 +1194,8 @@ const CAPEX_TONES = {
       </div>
       <p v-else class="dock-empty-state" role="status">选择新增方案后查看投资构成与 10 年折现回本测算。</p>
     </div>
+
+    <ReliabilitySensitivity v-else-if="activeViewTab === 'reliability'" />
 
     <!-- Tab 3：L5 参数敏感性分析（极简左图 + 右三项核心决策数，随选站实时变化） -->
     <div v-else-if="activeViewTab === 'sensitivity'" class="dock-tab-body">

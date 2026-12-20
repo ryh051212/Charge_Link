@@ -105,6 +105,7 @@ const emit = defineEmits([
   'select-measure-tool',
   'clear-measurements',
   'open-site-plans',
+  'open-region-import',
   'export-site-plan',
 ])
 
@@ -408,7 +409,7 @@ onBeforeUnmount(() => {
                 <path d="M11.2 5.4 15 3.6" stroke="#ef4444" stroke-width="2.1" stroke-linecap="round" />
               </svg>
             </span>
-            <span class="rp-layer-name">分时道路拥堵</span>
+            <span class="rp-layer-name">道路情况（实时）</span>
             <span class="rp-eye" :class="{ 'is-on': props.layerState?.showRoads }" aria-hidden="true">
               <svg v-if="props.layerState?.showRoads" viewBox="0 0 16 16" width="14" height="14" fill="none">
                 <path d="M1.8 8s2.4-4 6.2-4 6.2 4 6.2 4-2.4 4-6.2 4-6.2-4-6.2-4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
@@ -643,12 +644,12 @@ onBeforeUnmount(() => {
         <span v-if="props.stagedCount > 0" class="rail-count-badge" aria-hidden="true">{{ props.stagedCount }}</span>
       </button>
       <span v-if="openPanel !== 'export'" class="rail-tooltip" role="tooltip">
-        {{ props.stagedCount > 0 ? `方案与导出 · 已选 ${props.stagedCount} 站` : '方案与导出' }}
+        {{ props.stagedCount > 0 ? `方案与导入 · 已选 ${props.stagedCount} 站` : '方案与导入' }}
       </span>
 
-      <div v-if="openPanel === 'export'" class="rail-popover is-export-popover" role="menu" aria-label="方案管理与导出">
+      <div v-if="openPanel === 'export'" class="rail-popover is-export-popover" role="menu" aria-label="方案管理与导入导出">
         <div class="rp-head">
-          <span class="rp-title">方案与导出</span>
+          <span class="rp-title">方案与导入</span>
           <span v-if="props.stagedCount > 0" class="rp-staged-pill">已选 {{ props.stagedCount }} 站</span>
         </div>
 
@@ -673,6 +674,26 @@ onBeforeUnmount(() => {
               <span class="rp-export-text">
                 <strong>方案库</strong>
                 <small>保存当前方案与历史检索</small>
+              </span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="menuitem"
+            class="rp-menu-btn is-export-item"
+            @click="emit('open-region-import'), openPanel = ''"
+          >
+            <span class="rp-menu-left">
+              <span class="rp-sym-box is-json" aria-hidden="true">
+                <svg viewBox="0 0 18 18" width="15" height="15" fill="none">
+                  <circle cx="9" cy="9" r="6" fill="rgba(124, 58, 237, 0.12)" stroke="#7c3aed" stroke-width="1.35" />
+                  <path d="M9 6.2v5.6M6.2 9h5.6" stroke="#7c3aed" stroke-width="1.45" stroke-linecap="round" />
+                </svg>
+              </span>
+              <span class="rp-export-text">
+                <strong>导入新地区资料</strong>
+                <small>渠道采集、手动上传与缺口模拟</small>
               </span>
             </span>
           </button>

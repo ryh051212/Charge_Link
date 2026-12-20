@@ -1,27 +1,36 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import '../styles/inboxDesignTokens.css'
 import {
   INBOX_BRIDGE_MODULE,
   INBOX_FIELD_CHANNELS,
   INBOX_RAIL_MODULES,
-  INBOX_RECORD_STATUS,
   INBOX_ROLES,
   INBOX_STAGE_FILTERS,
+  isAbnormalStation,
+  resolveBayNoInBays,
   shortStationName,
 } from '../models/stationInboxModel.js'
+import { useDesignSystemTokens } from '../composables/useDesignSystemTokens.js'
+import DsTokenDrawer from './DsTokenDrawer.vue'
+import InboxKpiStrip from './InboxKpiStrip.vue'
+import InboxStationMatrix from './InboxStationMatrix.vue'
+import InboxRightSummaryCard from './InboxRightSummaryCard.vue'
+import InboxMobileFeedTable from './InboxMobileFeedTable.vue'
 import InboxOverviewGallery from './InboxOverviewGallery.vue'
 import InboxStationDetail from './InboxStationDetail.vue'
 import InboxTriageView from './InboxTriageView.vue'
 import InboxTasksView from './InboxTasksView.vue'
 import InboxOpsViews from './InboxOpsViews.vue'
-import InboxRoleIcon from './InboxRoleIcon.vue'
 import StationInboxModals from './StationInboxModals.vue'
 
-// ChargeLink 站点回传协同台主工作台（v13 完整 Vue 结构）：
-// - 左侧 58px 极简图标轨 + Hover 弹出白灰悬浮子栏（移入子栏可直接筛选/点选，释放 236px 主舞台宽度）
-// - 中央 48px 顶栏（符号化「主图」「导出」操作）+ 单行值班状态条（含空闲枪与 SSE 状态入口）+ 独立滚动六模块主舞台
-// - 右侧 296px 移动端信息流（可折叠为 48px 竖条，快捷键 `]`），作为全工作台唯一的回传角色筛选依据
-// - 2D/3D 空间舞台完全复用真实高德地图与魏都 3D 城市建筑建模，并支持 2D 沉浸式全屏
+// ChargeLink 站点运维协同台主工作台（Design System 三段式主舞台 + 左侧双层导航）：
+// - 左侧 60px 一级模块图标轨 + 232px 常驻可折叠二级菜单栏（快捷键 `[`）
+// - 中央 52px 顶栏 + 六模块主舞台；站点总览态为「顶部 KPI → 中左 7:5 矩阵与汇总 → 底部全宽移动端回传表」
+// - 内置 DsTokenDrawer 实时调优面板（挂在 .inbox-v13-shell 内不 Teleport，快捷键 `]`，Esc 优先退出）
+// - 2D/3D 空间舞台完全复用真实高德地图与魏都 3D 城市建筑建模，并支持沉浸式全屏
+
+let hasInitializedOverviewDefaults = false
 
 const props = defineProps({
   inboxState: {
@@ -72,20 +81,28 @@ const emit = defineEmits([
 ])
 
 const searchInputRef = ref(null)
+const kpiStripRef = ref(null)
 const mainScrollRef = ref(null)
-const navSidebarRef = ref(null)
-const hoverSubpanelRef = ref(null)
 const subBodyRef = ref(null)
-const topbarRef = ref(null)
-const hookBannerRef = ref(null)
-const mobileRailListRef = ref(null)
-const simMenuOpen = ref(false)
-const simMenuRef = ref(null)
+const feedSectionRef = ref(null)
+const midSectionRef = ref(null)
+
+// Design System 动态 Token 引擎与工作台三段式交互态
+const dsTokens = useDesignSystemTokens()
+const dsDrawerOpen = ref(false)
+const dsModules = computed(() => dsTokens.settings.value.modules)
+const hiddenKpiCards = ref([])
+const kpiScope = ref('network') // 'network' | 'station'
+const drilledStationId = ref('')
+const drilledBayNo = ref('')
+const bayMatrixMetricMode = ref('kw') // 'kw' | 'soc'
+const matrixSelectedStationId = ref('')
+const feedProgressMode = ref('stage') // 'stage' | 'impact' | 'urgency'
+const collabStaff = inject('collabStaff', null)
 
 // 滚动容器底部 24px 渐隐遮罩状态（内容滚到底或未溢出时自动消失）
 const fadeMainStage = ref(false)
 const fadeSubBody = ref(false)
-const fadeMobileRail = ref(false)
 let scrollFadeObserver = null
 let scrollFadeMutationObserver = null
 let fadeSyncRaf = null
@@ -101,7 +118,6 @@ function updateScrollFade(el, targetRef) {
 function syncAllScrollFades() {
   updateScrollFade(mainScrollRef.value, fadeMainStage)
   updateScrollFade(subBodyRef.value, fadeSubBody)
-  updateScrollFade(mobileRailListRef.value, fadeMobileRail)
 }
 
 function handleMainStageScroll() {
@@ -112,10 +128,6 @@ function handleSubBodyScroll() {
   updateScrollFade(subBodyRef.value, fadeSubBody)
 }
 
-function handleMobileRailScroll() {
-  updateScrollFade(mobileRailListRef.value, fadeMobileRail)
-}
-
 function scheduleSyncScrollFades() {
   if (fadeSyncRaf !== null) return
   fadeSyncRaf = window.requestAnimationFrame(() => {
@@ -124,78 +136,18 @@ function scheduleSyncScrollFades() {
   })
 }
 
-// 左侧窄图标轨 hover 悬浮白灰子栏状态（让出顶部面包屑与状态条，其余位置以父按钮中心垂直对齐）
-const hoveredModule = ref('')
-const hoveredAnchorCenterY = ref(0)
-const subpanelTopPx = ref(112)
-const subpanelSafeTopPx = ref(112)
-const subpanelNotchTopPx = ref(24)
-const showSubpanelNotch = ref(true)
-let hoverCloseTimer = null
-
-function clearHoverCloseTimer() {
-  if (hoverCloseTimer !== null) {
-    window.clearTimeout(hoverCloseTimer)
-    hoverCloseTimer = null
-  }
-}
-
-// 计算子栏顶部安全下沿，保证展开时不遮挡顶栏面包屑与可见的值班状态条
-function computeSubpanelSafeTop() {
-  if (!navSidebarRef.value) return 0
-  const sTop = navSidebarRef.value.getBoundingClientRect().top
-  const topbarBottom = topbarRef.value ? topbarRef.value.getBoundingClientRect().bottom : sTop
-  const hookBottom = hookBannerRef.value ? hookBannerRef.value.getBoundingClientRect().bottom : topbarBottom
-  const clearBottom = Math.max(topbarBottom, hookBottom)
-  return Math.max(0, Math.ceil(clearBottom - sTop) + 6)
-}
-
-function repositionHoverSubpanel() {
-  if (!hoveredModule.value || !navSidebarRef.value || !hoverSubpanelRef.value) return
-  const sidebarH = navSidebarRef.value.clientHeight
-  const safeTop = computeSubpanelSafeTop()
-  subpanelSafeTopPx.value = safeTop
-  const panelH = hoverSubpanelRef.value.offsetHeight
-  const rawTop = hoveredAnchorCenterY.value - panelH / 2
-  const maxTop = Math.max(safeTop, sidebarH - panelH)
-  const clampedTop = Math.round(Math.min(Math.max(safeTop, rawTop), maxTop))
-  subpanelTopPx.value = clampedTop
-  const idealNotch = hoveredAnchorCenterY.value - clampedTop
-  showSubpanelNotch.value = idealNotch >= 14 && idealNotch <= panelH - 14
-  subpanelNotchTopPx.value = Math.round(Math.min(Math.max(18, idealNotch), Math.max(18, panelH - 18)))
-  updateScrollFade(subBodyRef.value, fadeSubBody)
-}
-
-function openHoverSubpanel(modId, event) {
-  clearHoverCloseTimer()
-  const btnEl = event?.currentTarget
-  if (btnEl && navSidebarRef.value) {
-    const sRect = navSidebarRef.value.getBoundingClientRect()
-    const bRect = btnEl.getBoundingClientRect()
-    hoveredAnchorCenterY.value = (bRect.top - sRect.top) + (bRect.height / 2)
-  }
-  hoveredModule.value = modId
-  nextTick(repositionHoverSubpanel)
-}
-
-function scheduleCloseHoverSubpanel() {
-  clearHoverCloseTimer()
-  hoverCloseTimer = window.setTimeout(() => {
-    hoveredModule.value = ''
-    hoverCloseTimer = null
-  }, 150)
-}
-
-function closeHoverSubpanelNow() {
-  clearHoverCloseTimer()
-  hoveredModule.value = ''
-}
-
-const hoverModuleMeta = computed(() => {
-  if (hoveredModule.value === 'bridge') return INBOX_BRIDGE_MODULE
-  if (hoveredModule.value === 'triage') return { ...INBOX_RAIL_MODULES[1], title: '回传处理单' }
-  return INBOX_RAIL_MODULES.find(m => m.id === hoveredModule.value) || INBOX_RAIL_MODULES[0]
+const activeNavModuleMeta = computed(() => {
+  const modId = st.value.navModule.value
+  if (modId === 'bridge') return INBOX_BRIDGE_MODULE
+  if (modId === 'triage') return { ...INBOX_RAIL_MODULES[1], title: '回传处理单' }
+  return INBOX_RAIL_MODULES.find(m => m.id === modId) || INBOX_RAIL_MODULES[0]
 })
+
+const REVIEW_RANGE_OPTIONS = [
+  { id: 'shift', label: '当前班次' },
+  { id: '24h', label: '近 24 小时' },
+  { id: 'week', label: '本周累计' },
+]
 
 // 重点站点按异常类型分组抽屉展开态（全部默认折叠，点击按需展开）
 const watchGroupOpen = ref({
@@ -204,9 +156,16 @@ const watchGroupOpen = ref({
   blocked: false,
 })
 
-// 右侧移动端信息流默认仅展示前 3 条，点击底部按钮可展开全部
-const mobileRailExpanded = ref(false)
 const pendingTriageRecords = ref(new Set())
+
+function openMoveReminder(record) {
+  const snap = st.value.snapshotsById.value[record.stationId]
+  const bay = snap?.bays.find(item => item.no === record.bayNo)
+  if (!bay) return st.value.showToast('请先核对占位枪号')
+  st.value.openNotifyConfirmModal(snap.station, bay, {
+    key: 'pushMoveOwner', actionLabel: '提醒挪车', linkedRec: record,
+  })
+}
 
 async function updateTriageStatus(payload) {
   const id = payload.record.id
@@ -218,18 +177,6 @@ async function updateTriageStatus(payload) {
     pendingTriageRecords.value.delete(id)
   }
 }
-
-const MOBILE_RAIL_DEFAULT_LIMIT = 3
-
-const displayedMobileRailRecords = computed(() => {
-  const list = st.value.mobileRailRecords.value || []
-  return mobileRailExpanded.value ? list : list.slice(0, MOBILE_RAIL_DEFAULT_LIMIT)
-})
-
-const hiddenMobileRailCount = computed(() => {
-  const total = (st.value.mobileRailRecords.value || []).length
-  return Math.max(0, total - MOBILE_RAIL_DEFAULT_LIMIT)
-})
 
 function toggleWatchGroup(groupKey) {
   watchGroupOpen.value = {
@@ -269,26 +216,12 @@ const topIssueBrief = computed(() => {
   return `地块 ${top.plot || ''}`
 })
 
-const SIM_EVENT_BTNS = [
-  { key: 'wrong-bay', dot: 'danger', name: '填错枪号', side: '改绑' },
-  { key: 'fault', dot: 'danger', name: '故障封枪', side: '运维' },
-  { key: 'owner-block', dot: 'warn', name: '油车占位', side: '车主' },
-  { key: 'repair', dot: 'ok', name: '修后回传', side: '运维' },
-  { key: 'lock', dot: 'accent', name: '预约锁桩', side: '车主' },
-  { key: 'plot-drift', dot: 'warn', name: '地块围栏漂移', side: '勘察' },
-]
-
-const MOBILE_ROLE_CHIPS = [
-  { key: 'all', label: '全部', cls: '' },
-  { key: 'owner', label: '车主', cls: 'c-owner' },
-  { key: 'ops', label: '运维', cls: 'c-ops' },
-  { key: 'survey', label: '勘察', cls: 'c-survey' },
-]
-
 const TRIAGE_KIND_LIST = [
-  { id: 'all', label: '全部回传', dot: 'accent' },
-  { id: 'wrong_bay', label: '枪号冲突', dot: 'danger' },
-  { id: 'gps_drift', label: '围栏漂移', dot: 'warn' },
+  { id: 'all', label: '全部处理单', dot: 'accent' },
+  { id: 'repair', label: '情况修复', dot: 'violet' },
+  { id: 'survey', label: '勘察回传', dot: 'sky' },
+  { id: 'aftersales', label: '其他售后', dot: 'warn' },
+  { id: 'resolved', label: '已解决', dot: 'ok' },
 ]
 
 const PLOT_FILTER_LIST = [
@@ -301,7 +234,7 @@ const PLOT_FILTER_LIST = [
 function railBadgeCount(modId) {
   const sum = st.value.overviewSummary.value
   if (modId === 'stations') return sum.alertStations
-  if (modId === 'triage') return sum.activeIssueCount
+  if (modId === 'triage') return st.value.triageKindCounts.value.open ?? sum.activeIssueCount
   if (modId === 'tasks') return sum.openTasksCount
   if (modId === 'plots') return sum.driftPlots
   return 0
@@ -310,6 +243,7 @@ function railBadgeCount(modId) {
 function quickStationBadge(snap) {
   if (snap.fullStationSealed) return { text: '全站封停', cls: 'sealed', dot: 'danger', group: 'fault' }
   if (snap.fault > 0) return { text: `${snap.fault}故障`, cls: 'hot', dot: 'danger', group: 'fault' }
+  if (snap.unverifiedFaults > 0) return { text: `${snap.unverifiedFaults}待核实`, cls: 'warn', dot: 'warn', group: 'fault' }
   if (snap.uploadIssues > 0) return { text: `${snap.uploadIssues}纠错`, cls: 'issue', dot: 'violet', group: 'issue' }
   if (snap.blocked > 0) return { text: `${snap.blocked}占位`, cls: 'warn', dot: 'warn', group: 'blocked' }
   if (snap.queue > 0) return { text: `排${snap.queue}车`, cls: 'warn', dot: 'warn', group: 'blocked' }
@@ -334,25 +268,507 @@ const watchStationGroups = computed(() => {
   ].filter(g => g.items.length > 0)
 })
 
-function mobileCardStatusMeta(recItem) {
-  if (recItem.uploadIssue && recItem.status !== 'closed') {
-    return { cls: 'is-issue', label: '待纠错' }
+// 站网总览态：聚合真实充/满/占枪数与平均负载供顶部 KPI 卡与中右汇总卡共享（严守 null !== 0）
+const isOverviewStage = computed(() => (
+  !isMapFs.value && st.value.activeView.value === 'main' && !st.value.currentSnapshot.value
+))
+
+const isOverviewSpatialMode = computed(() => (
+  !drilledStationId.value && (st.value.gridMode.value === 'map' || st.value.gridMode.value === '3d')
+))
+
+const isMidSingleCol = computed(() => (
+  !dsModules.value.matrix || !dsModules.value.summary
+))
+
+// 合并单行顶栏：仅总览态（非全屏地图、非单站详情）隐藏多余的 52px .ib-topbar
+const isMergedHeader = computed(() => (
+  !isMapFs.value && st.value.activeView.value === 'main' && !st.value.currentStation.value
+))
+
+const mergedCrumbLabel = computed(() => {
+  const drilled = drilledStationSnapshot.value
+  if (drilled) {
+    const name = drilled.station?.name || '充电站枪位矩阵'
+    return `${name}${drilledBayNo.value ? ` · ${drilledBayNo.value} 枪` : ''}`
   }
-  const stKey = recItem.status || 'pending'
-  const baseLabel = INBOX_RECORD_STATUS[stKey]?.label || stKey
-  const text = recItem.bayNo ? `${recItem.bayNo} 枪 · ${baseLabel}` : baseLabel
-  if (stKey === 'unread') return { cls: 'is-unread', label: text }
-  if (stKey === 'needmore') return { cls: 'is-needmore', label: text }
-  if (stKey === 'closed') return { cls: 'is-closed', label: text }
-  if (stKey === 'awaiting') return { cls: 'is-awaiting', label: text }
-  return { cls: 'is-pending', label: text }
+  return currentFieldMeta.value.name === '异常站点' ? '问题站总览' : currentFieldMeta.value.name
+})
+
+// 固定中段/底表高度仅在双列总览（非 2D/3D 全图、非全屏地图）生效
+const isFixedStageLayout = computed(() => (
+  !isMapFs.value && !isMidSingleCol.value && !isOverviewSpatialMode.value
+))
+
+function toFiniteNumberOrNull(value) {
+  if (value === null || value === undefined || value === '') return null
+  const num = Number(value)
+  return Number.isFinite(num) ? num : null
+}
+
+const kpiOverviewSummary = computed(() => {
+  const base = st.value.overviewSummary.value || {}
+  const snaps = st.value.allSnapshots.value || []
+  if (snaps.length === 0) {
+    return {
+      ...base,
+      totalCharging: null,
+      totalFull: null,
+      totalBlocked: null,
+      loadPct: null,
+    }
+  }
+  let totalCharging = 0
+  let chargingSamples = 0
+  let totalFull = 0
+  let fullSamples = 0
+  let totalBlocked = 0
+  let blockedSamples = 0
+  let loadSum = 0
+  let loadCount = 0
+  for (const snap of snaps) {
+    const charging = toFiniteNumberOrNull(snap?.charging)
+    if (charging !== null) {
+      totalCharging += charging
+      chargingSamples += 1
+    }
+    const full = toFiniteNumberOrNull(snap?.full)
+    if (full !== null) {
+      totalFull += full
+      fullSamples += 1
+    }
+    const blocked = toFiniteNumberOrNull(snap?.blocked)
+    if (blocked !== null) {
+      totalBlocked += blocked
+      blockedSamples += 1
+    }
+    const load = toFiniteNumberOrNull(snap?.loadPct)
+    if (load !== null) {
+      loadSum += load
+      loadCount += 1
+    }
+  }
+  return {
+    ...base,
+    totalCharging: chargingSamples > 0 ? totalCharging : null,
+    totalFull: fullSamples > 0 ? totalFull : null,
+    totalBlocked: blockedSamples > 0 ? totalBlocked : null,
+    loadPct: loadCount > 0 ? Math.round(loadSum / loadCount) : null,
+  }
+})
+
+const kpiMobileCounts = computed(() => {
+  const openList = (st.value.allRecords.value || []).filter(r => r && r.status !== 'closed')
+  let unread = 0
+  let alertCount = 0
+  for (const rec of openList) {
+    if (rec.unread) unread += 1
+    if (rec.uploadIssue || rec.prio === 'high') alertCount += 1
+  }
+  return {
+    open: openList.length,
+    unread,
+    issue: alertCount,
+  }
+})
+
+const kpiSyncLabel = computed(() => {
+  if (!effectiveSseOnline.value) return `离线快照 ${st.value.lastSyncAt.value}`
+  return props.sseConnected
+    ? `SSE 同步 ${st.value.lastSyncAt.value}`
+    : `轮询同步 ${st.value.lastSyncAt.value}`
+})
+
+const activeRoleLabel = computed(() => {
+  const roleKey = st.value.mobileRailRole.value
+  if (!roleKey || roleKey === 'all') return '全部角色'
+  return INBOX_ROLES[roleKey]?.name || roleKey
+})
+
+const drilledStationSnapshot = computed(() => (
+  drilledStationId.value ? (st.value.snapshotsById.value[drilledStationId.value] || null) : null
+))
+
+const drilledBayObject = computed(() => {
+  const snap = drilledStationSnapshot.value
+  if (!snap || !Array.isArray(snap.bays) || snap.bays.length === 0) return null
+  if (!drilledBayNo.value) return null
+  return snap.bays.find(b => b.no === drilledBayNo.value) || null
+})
+
+// 顶部 KPI「当前选中站」解析：优先已进站 / 已点选站 / 地图焦点站，未选时自动展示首座问题站
+const kpiTargetStationMeta = computed(() => {
+  const byId = st.value.snapshotsById.value || {}
+  const explicitId = drilledStationId.value || matrixSelectedStationId.value || st.value.mapOverviewStationId.value || ''
+  if (explicitId && byId[explicitId]) {
+    return { snapshot: byId[explicitId], explicit: true }
+  }
+  const all = st.value.allSnapshots.value || []
+  const firstProblem = all.find(isAbnormalStation) || all[0] || null
+  return { snapshot: firstProblem, explicit: false }
+})
+
+const kpiSelectedStationStats = computed(() => {
+  const snap = kpiTargetStationMeta.value.snapshot
+  if (!snap?.station?.id) return {}
+  const sid = snap.station.id
+  const openRecs = (st.value.allRecords.value || []).filter(r => r && r.status !== 'closed' && r.stationId === sid)
+  let unreadRecords = 0
+  let alertRecords = 0
+  for (const r of openRecs) {
+    if (r.unread) unreadRecords += 1
+    if (r.uploadIssue || r.prio === 'high') alertRecords += 1
+  }
+  const stTasks = (st.value.allTasks.value || []).filter(t => t && t.stationId === sid && t.status !== '已完成')
+  const waitAssignTasks = stTasks.filter(t => t.status === '待接单').length
+  const processingTasks = Math.max(0, stTasks.length - waitAssignTasks)
+  const impact = st.value.operationalImpact.value?.stationImpactsById?.[sid] || null
+  return {
+    openRecords: openRecs.length,
+    unreadRecords,
+    alertRecords,
+    waitAssignTasks,
+    processingTasks,
+    coverageLossPct: impact?.coverageLossPct ?? null,
+  }
+})
+
+// 中右「移动端事件处置面板」当前选中的事件（与底部回传表强联动，默认自动选中第一条未闭环事件）
+const activeTriageRecord = computed(() => {
+  const openList = st.value.mobileRailRecords.value || []
+  if (st.value.selectedRecId.value) {
+    const matched = openList.find(r => r.id === st.value.selectedRecId.value)
+      || (st.value.allRecords.value || []).find(r => r.id === st.value.selectedRecId.value)
+    if (matched) return matched
+  }
+  return openList[0] || null
+})
+
+const activeTriageStationSnapshot = computed(() => {
+  if (drilledStationSnapshot.value) return drilledStationSnapshot.value
+  const sid = activeTriageRecord.value?.stationId
+  return sid ? (st.value.snapshotsById.value[sid] || null) : null
+})
+
+const feedStationMap = computed(() => {
+  const map = Object.create(null)
+  const snaps = st.value.snapshotsById.value || {}
+  const impacts = st.value.operationalImpact.value?.stationImpactsById || {}
+  for (const [id, snap] of Object.entries(snaps)) {
+    const impact = impacts[id] || null
+    map[id] = impact
+      ? { ...snap, sealedRatio: impact.sealedRatio, coverageLossPct: impact.coverageLossPct }
+      : snap
+  }
+  const focusedId = drilledStationId.value || matrixSelectedStationId.value || st.value.selectedStationId.value || ''
+  if (focusedId) map.selectedStationId = focusedId
+  return map
+})
+
+const feedStaffMap = computed(() => {
+  const map = Object.create(null)
+  const list = Array.isArray(collabStaff?.staffList) ? collabStaff.staffList : []
+  for (const person of list) {
+    if (!person?.staff_id) continue
+    map[String(person.staff_id)] = person
+  }
+  return map
+})
+
+const feedArrivingIds = computed(() => Array.from(st.value.recordArrivals.value.keys()))
+
+function openCustomizerFromKpi() {
+  dsDrawerOpen.value = true
+}
+
+function restoreAllKpiCards() {
+  if (hiddenKpiCards.value.length === 0) return
+  hiddenKpiCards.value = []
+  st.value.showToast('已恢复全部 KPI 卡片')
+}
+
+function handleRunSimFromOverview(actKey) {
+  st.value.runSimulation(actKey || 'pack', { stayInOverview: true })
+}
+
+function handleClearSim() {
+  st.value.clearDemoSimulation()
+  // 一键清零复原：退出演练驱动的进站矩阵与点选站，回到真实站网的问题站总览。
+  drilledStationId.value = ''
+  drilledBayNo.value = ''
+  matrixSelectedStationId.value = ''
+}
+
+function toggleKpiCard(cardKey) {
+  if (!cardKey) return
+  if (hiddenKpiCards.value.includes(cardKey)) {
+    hiddenKpiCards.value = hiddenKpiCards.value.filter(k => k !== cardKey)
+  } else {
+    hiddenKpiCards.value = [...hiddenKpiCards.value, cardKey]
+  }
+}
+
+function handleKpiClick(cardKey) {
+  if (cardKey === 'stations') {
+    drilledStationId.value = ''
+    drilledBayNo.value = ''
+    const nextChannel = st.value.activeChannel.value === 'abnormal' ? 'all' : 'abnormal'
+    st.value.activeChannel.value = nextChannel
+    st.value.stageFilter.value = 'all'
+    st.value.showToast(nextChannel === 'abnormal' ? '已筛选问题站点' : '已显示全部站点')
+    return
+  }
+  if (cardKey === 'charging') {
+    const targetSnap = kpiTargetStationMeta.value.snapshot
+    if (targetSnap?.station?.id) {
+      enterStationBayMatrix({ stationId: targetSnap.station.id })
+    }
+    return
+  }
+  if (cardKey === 'mobile') {
+    if (!dsModules.value.feed) dsTokens.setModule('feed', true)
+    nextTick(() => {
+      feedSectionRef.value?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+    })
+    return
+  }
+  if (cardKey === 'dispatch') {
+    st.value.selectNavModule('tasks', false)
+  }
+}
+
+// 点击任意站点进入中左「站内 7 列枪位矩阵层」（保留顶部 KPI、中右事件处置面板与底部回传表）
+function enterStationBayMatrix({ stationId, bayNo = null, mode = 'bays' } = {}) {
+  if (!stationId) return
+  const snap = st.value.snapshotsById.value[stationId]
+  if (!snap) {
+    st.value.showToast('该站点暂不可用')
+    return
+  }
+  if (mode === 'map' || mode === '3d') {
+    openStationSpatial(stationId, mode)
+    return
+  }
+  st.value.mapFullscreen.value = false
+  st.value.activeView.value = 'main'
+  st.value.navModule.value = 'stations'
+  st.value.selectedStationId.value = ''
+  drilledStationId.value = stationId
+  matrixSelectedStationId.value = stationId
+  st.value.mapOverviewStationId.value = stationId
+
+  const resolvedBay = bayNo
+    || snap.errorBays?.[0]?.no
+    || snap.bays?.find(b => b.rec)?.no
+    || snap.bays?.[0]?.no
+    || ''
+  drilledBayNo.value = resolvedBay
+
+  // 若该枪或该站有未闭环回传事件，同步联动至中右事件处置面板
+  const bayRec = resolvedBay
+    ? (st.value.mobileRailRecords.value || []).find(r => r.stationId === stationId && r.bayNo === resolvedBay)
+    : null
+  const stRec = bayRec || (st.value.mobileRailRecords.value || []).find(r => r.stationId === stationId)
+  if (stRec?.id) {
+    st.value.selectedRecId.value = stRec.id
+  }
+  if (mainScrollRef.value) mainScrollRef.value.scrollTop = 0
+}
+
+function exitStationBayMatrix() {
+  drilledStationId.value = ''
+  drilledBayNo.value = ''
+}
+
+function openStationSpatial(stationId, mode = 'map') {
+  drilledStationId.value = ''
+  drilledBayNo.value = ''
+  st.value.activeView.value = 'main'
+  st.value.selectedStationId.value = ''
+  if (stationId) {
+    matrixSelectedStationId.value = stationId
+    st.value.mapOverviewStationId.value = stationId
+  }
+  st.value.gridMode.value = mode === '3d' ? '3d' : 'map'
+}
+
+function handleSelectBayInMatrix(bayNo) {
+  drilledBayNo.value = bayNo
+  const sid = drilledStationId.value
+  if (!sid || !bayNo) return
+  const openList = st.value.mobileRailRecords.value || []
+  const matched = openList.find(r => r.stationId === sid && r.bayNo === bayNo)
+    || openList.find(r => r.stationId === sid)
+  if (matched?.id) {
+    st.value.selectedRecId.value = matched.id
+  }
+}
+
+// 来信同步总览：确保所属站点已分页可见，并把其卡片滚入中左可视区
+function ensureStationPaged(stationId) {
+  const isPaged = () => (st.value.pagedSnapshots.value || []).some(s => s.station?.id === stationId)
+  if (isPaged()) return true
+  const total = st.value.visibleSnapshots.value.length
+  for (let guard = 0; guard < 20; guard += 1) {
+    const before = st.value.pagedSnapshots.value.length
+    if (before >= total) break
+    st.value.loadMoreList()
+    if (st.value.pagedSnapshots.value.length === before) break
+    if (isPaged()) return true
+  }
+  return isPaged()
+}
+
+function scrollStationCardIntoView(stationId) {
+  nextTick(() => {
+    const root = mainScrollRef.value
+    if (!root || isMapFs.value) return
+    const cards = root.querySelectorAll('.ib-scard[data-station-id], .ib-list-row[data-station-id]')
+    for (const el of cards) {
+      if (el.getAttribute('data-station-id') === stationId) {
+        el.scrollIntoView?.({ behavior: 'smooth', block: 'nearest', inline: 'nearest' })
+        break
+      }
+    }
+  })
+}
+
+function syncStationFromFeedRecord(rec, { allowSwitch = true } = {}) {
+  if (!rec?.stationId) return
+  const stationId = rec.stationId
+  matrixSelectedStationId.value = stationId
+  st.value.mapOverviewStationId.value = stationId
+
+  // 已钻取到另一站的枪位矩阵：平滑切到该回传所属站并同步选中其枪位
+  if (allowSwitch && drilledStationId.value && drilledStationId.value !== stationId) {
+    if (st.value.snapshotsById.value[stationId]) {
+      enterStationBayMatrix({ stationId, bayNo: rec.bayNo || null })
+      st.value.selectedRecId.value = rec.id
+      return
+    }
+  }
+  if (drilledStationId.value === stationId && rec.bayNo) {
+    drilledBayNo.value = rec.bayNo
+  }
+
+  if (!isOverviewStage.value) return
+  if (!dsModules.value.matrix) dsTokens.setModule('matrix', true)
+  if (drilledStationId.value || isOverviewSpatialMode.value) return
+  if (ensureStationPaged(stationId)) scrollStationCardIntoView(stationId)
+}
+
+function handleSelectFeedRecord(recId) {
+  if (!recId) return
+  st.value.selectedRecId.value = recId
+  const rec = (st.value.allRecords.value || []).find(r => r.id === recId)
+  if (!rec) return
+  syncStationFromFeedRecord(rec)
+  if (!dsModules.value.summary) dsTokens.setModule('summary', true)
+}
+
+function handleLocateEventOnMap(record) {
+  if (!record) return
+  drilledStationId.value = ''
+  drilledBayNo.value = ''
+  st.value.activeView.value = 'main'
+  st.value.selectedStationId.value = ''
+  st.value.gridMode.value = 'map'
+  if (record.stationId) {
+    matrixSelectedStationId.value = record.stationId
+    st.value.mapOverviewStationId.value = record.stationId
+  }
+  const snap = record.stationId ? st.value.snapshotsById.value[record.stationId] : null
+  const lng = Number(record.raw?.backend?.lng ?? record.lng ?? snap?.station?.lng)
+  const lat = Number(record.raw?.backend?.lat ?? record.lat ?? snap?.station?.lat)
+  if (Number.isFinite(lng) && Number.isFinite(lat)) {
+    st.value.mapPendingFlyTo.value = { lng, lat, zoom: 16.4, seq: Date.now() }
+  }
+  st.value.showToast(`已定位现场：${record.stationName || record.id}`)
+}
+
+function handleDispatchFromFeed(record, note = '') {
+  if (!record) return
+  if (record.role === 'survey') {
+    st.value.openRecordContext(record.id)
+    st.value.showToast('勘察类回传请在候选地块核验或 3D 选址处置')
+    return
+  }
+  const snap = record.stationId ? st.value.snapshotsById.value[record.stationId] : null
+  const bay = snap?.bays?.find(b => b.no === record.bayNo)
+    || snap?.bays?.[0]
+    || { no: record.bayNo || '01', bayCode: record.bayRaw || 'DC-01' }
+  const station = snap?.station || { id: record.stationId || '', name: record.stationName || '充电站' }
+  st.value.openDispatchConfirmModal(station, bay, {
+    role: 'ops',
+    actionLabel: record.raw?.backend?.category === 'occupied' || record.flags?.includes('油车占位') ? '派清场单' : '派单维修',
+    taskTitle: record.title || '现场检修',
+    sourceId: record.id,
+    defaultNote: String(note || '').trim(),
+    linkedRec: record,
+  })
+}
+
+function escapeCsvCell(value) {
+  const raw = String(value ?? '').replace(/\r?\n/g, ' ')
+  const safe = /^[=+\-@\t]/.test(raw) ? `'${raw}` : raw
+  return /[",]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe
+}
+
+function handleExportFeed(format = 'json') {
+  const list = st.value.mobileRailRecords.value || []
+  if (list.length === 0) {
+    st.value.showToast('当前没有可导出的移动端回传记录')
+    return
+  }
+  const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')
+  let blob
+  let filename
+  if (format === 'csv') {
+    const header = ['单号', '角色', '上报人', '站点', '枪位', '报错情况', '状态', '时间']
+    const lines = [header.join(',')]
+    for (const r of list) {
+      lines.push([
+        r.id,
+        INBOX_ROLES[r.role]?.name || r.role || '',
+        r.origin?.who || '',
+        r.stationName || r.plot || '',
+        r.bayNo || r.bayRaw || '',
+        r.title || '',
+        r.raw?.backend?.dispatch_stage || r.status || '',
+        r.raw?.backend?.created_at || r.recvAt || '',
+      ].map(escapeCsvCell).join(','))
+    }
+    blob = new Blob([`\ufeff${lines.join('\n')}`], { type: 'text/csv;charset=utf-8' })
+    filename = `chargelink-mobile-feed-${stamp}.csv`
+  } else {
+    blob = new Blob([JSON.stringify(list, null, 2)], { type: 'application/json;charset=utf-8' })
+    filename = `chargelink-mobile-feed-${stamp}.json`
+  }
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  URL.revokeObjectURL(url)
+  st.value.showToast(`已导出 ${list.length} 条移动端回传（${String(format).toUpperCase()}）`)
 }
 
 function openStationAndScrollTop({ stationId, mode = 'bays', focusBay = false, bayNo = null }) {
   if (mode !== '3d') st.value.mapFullscreen.value = false
   st.value.openStation(stationId, { mode, focusBay, bayNo })
-  closeHoverSubpanelNow()
   if (mainScrollRef.value) mainScrollRef.value.scrollTop = 0
+}
+
+function openTaskStation({ stationId, bay }) {
+  const snap = st.value.snapshotsById.value[stationId]
+  if (!snap) return st.value.showToast('该站点暂不可用')
+  const bayNo = resolveBayNoInBays(snap.bays, bay, { exactOnly: true })
+  openStationAndScrollTop({ stationId, bayNo, focusBay: Boolean(bayNo) })
+  if (bay && bay !== '全站' && bay !== '现场' && !bayNo) {
+    st.value.showToast(`未匹配到枪位 ${bay}，已打开站点`)
+  }
 }
 
 function handleSelectStationInMap(stationId, isOverview) {
@@ -376,42 +792,47 @@ function handleOpenSurvey(surveyId) {
   }
 }
 
-function handleSimTrigger(actKey) {
-  simMenuOpen.value = false
-  st.value.runSimulation(actKey)
-}
-
 function handleRailHome() {
-  st.value.goOverview({ channel: 'abnormal', stage: 'all' })
-  closeHoverSubpanelNow()
+  drilledStationId.value = ''
+  drilledBayNo.value = ''
+  st.value.goOverview({ channel: 'abnormal', stage: 'all', mode: 'cards' })
 }
 
 function pickSubpanelModuleAction(modId, callback) {
   st.value.selectNavModule(modId, false)
   callback?.()
-  closeHoverSubpanelNow()
+}
+
+function selectReviewRangeFromNav(rangeId) {
+  st.value.selectNavModule('review', false)
+  st.value.reviewRange.value = rangeId
+  const label = REVIEW_RANGE_OPTIONS.find(opt => opt.id === rangeId)?.label || rangeId
+  st.value.showToast(`复盘统计范围已切至：${label}`)
 }
 
 function handleHookAction(actKey) {
+  drilledStationId.value = ''
+  drilledBayNo.value = ''
+  const nextMode = isOverviewSpatialMode.value ? 'cards' : st.value.gridMode.value
   if (actKey === 'fault') {
-    st.value.goOverview({ channel: 'fault', stage: 'all', mode: 'cards' })
+    st.value.goOverview({ channel: 'fault', stage: 'all', mode: nextMode })
+  } else if (actKey === 'unverified') {
+    st.value.goOverview({ channel: 'abnormal', stage: 'all', mode: nextMode })
   } else if (actKey === 'top-issue') {
     const top = st.value.overviewSummary.value.topIssue
-    if (top) st.value.openRecordContext(top.id)
+    if (top) handleSelectFeedRecord(top.id)
     else st.value.selectNavModule('triage', false)
   } else if (actKey === 'tasks') {
     st.value.selectNavModule('tasks', false)
   }
 }
 
-function handleDocClick(event) {
-  if (simMenuOpen.value && simMenuRef.value && !simMenuRef.value.contains(event.target)) {
-    simMenuOpen.value = false
-  }
-}
-
 function handleKeydown(event) {
   if (event.key === 'Escape') {
+    if (dsDrawerOpen.value) {
+      dsDrawerOpen.value = false
+      return
+    }
     if (st.value.isAnyModalOpen.value) {
       st.value.closeAllModals()
       return
@@ -420,16 +841,12 @@ function handleKeydown(event) {
       st.value.toggleMapFullscreen(false)
       return
     }
-    if (hoveredModule.value) {
-      closeHoverSubpanelNow()
-      return
-    }
-    if (simMenuOpen.value) {
-      simMenuOpen.value = false
-      return
-    }
     if (event.target?.tagName === 'INPUT') {
       event.target.blur()
+      return
+    }
+    if (drilledStationId.value) {
+      exitStationBayMatrix()
       return
     }
     if (st.value.selectedStationId.value && st.value.bayFocused.value) {
@@ -444,7 +861,8 @@ function handleKeydown(event) {
 
   const tag = event.target?.tagName
   if (
-    st.value.isAnyModalOpen.value
+    dsDrawerOpen.value
+    || st.value.isAnyModalOpen.value
     || tag === 'INPUT'
     || tag === 'SELECT'
     || tag === 'TEXTAREA'
@@ -456,27 +874,121 @@ function handleKeydown(event) {
   }
   if (event.key === '/') {
     event.preventDefault()
-    searchInputRef.value?.focus()
+    if (isMergedHeader.value) kpiStripRef.value?.focusSearch?.()
+    else searchInputRef.value?.focus()
+  } else if (event.key === '[') {
+    event.preventDefault()
+    st.value.toggleNavPanel()
   } else if (event.key === ']') {
     event.preventDefault()
-    st.value.toggleMobileRail()
+    dsDrawerOpen.value = !dsDrawerOpen.value
   }
 }
 
 function handleWorkspaceResize() {
-  repositionHoverSubpanel()
   syncAllScrollFades()
 }
 
+// ==================== 三段式面板尺寸拖拽（中左右占比 / 中段高度 / 底表高度） ====================
+const DS_DEFAULT_LAYOUT = { midHeight: 500, splitPct: 58, feedHeight: 300 }
+const layoutDragKind = ref('')
+let layoutDrag = null
+
+function beginLayoutDrag(event, kind) {
+  if (event.button !== undefined && event.button !== 0) return
+  if (layoutDrag) endLayoutDrag()
+  event.preventDefault()
+  layoutDrag = {
+    kind,
+    startX: event.clientX,
+    startY: event.clientY,
+    layout: { ...dsTokens.settings.value.layout },
+    midWidth: midSectionRef.value?.getBoundingClientRect?.().width || 0,
+  }
+  layoutDragKind.value = kind
+  // 拖拽期间禁止选中文本，避免指针划过卡片/表格时误选
+  document.body.style.userSelect = 'none'
+  document.body.style.cursor = kind === 'split' ? 'col-resize' : 'row-resize'
+  window.addEventListener('pointermove', handleLayoutDrag)
+  window.addEventListener('pointerup', endLayoutDrag)
+  window.addEventListener('pointercancel', endLayoutDrag)
+}
+
+function handleLayoutDrag(event) {
+  if (!layoutDrag) return
+  const { kind, startX, startY, layout, midWidth } = layoutDrag
+  if (kind === 'split') {
+    if (midWidth <= 0) return
+    const pct = layout.splitPct + ((event.clientX - startX) / midWidth) * 100
+    dsTokens.setLayout({ splitPct: Math.round(pct) })
+  } else if (kind === 'midHeight') {
+    dsTokens.setLayout({ midHeight: Math.round(layout.midHeight + event.clientY - startY) })
+  } else {
+    dsTokens.setLayout({ feedHeight: Math.round(layout.feedHeight + event.clientY - startY) })
+  }
+  scheduleSyncScrollFades()
+}
+
+function endLayoutDrag() {
+  if (!layoutDrag) return
+  layoutDrag = null
+  layoutDragKind.value = ''
+  document.body.style.userSelect = ''
+  document.body.style.cursor = ''
+  window.removeEventListener('pointermove', handleLayoutDrag)
+  window.removeEventListener('pointerup', endLayoutDrag)
+  window.removeEventListener('pointercancel', endLayoutDrag)
+  scheduleSyncScrollFades()
+}
+
+function resetLayoutHandle(kind) {
+  const key = kind === 'split' ? 'splitPct' : (kind === 'midHeight' ? 'midHeight' : 'feedHeight')
+  dsTokens.setLayout({ [key]: DS_DEFAULT_LAYOUT[key] })
+  scheduleSyncScrollFades()
+}
+
 watch(
-  [watchGroupOpen, () => st.value.showHealthyInRail.value, hoveredModule],
-  () => {
-    if (hoveredModule.value) {
-      nextTick(repositionHoverSubpanel)
-    } else {
-      fadeSubBody.value = false
+  () => st.value.searchQuery.value,
+  (val) => {
+    if (String(val || '').trim()) {
+      drilledStationId.value = ''
+      drilledBayNo.value = ''
     }
   },
+)
+
+// 移动端新回传到达（SSE 到达动效）时同步高亮所属站点，不打断当前钻取层
+let lastArrivalKeys = new Set()
+watch(
+  () => [...st.value.recordArrivals.value.keys()],
+  (keys) => {
+    const added = keys.filter(key => !lastArrivalKeys.has(key))
+    lastArrivalKeys = new Set(keys)
+    if (added.length === 0) return
+    const latestId = added[added.length - 1]
+    const rec = (st.value.allRecords.value || []).find(r => r.id === latestId)
+    if (rec) syncStationFromFeedRecord(rec, { allowSwitch: false })
+  },
+  { flush: 'post' },
+)
+
+watch(
+  () => dsModules.value.kpi,
+  (visible) => {
+    if (visible && hiddenKpiCards.value.length >= 4) {
+      hiddenKpiCards.value = []
+    }
+  },
+)
+
+watch(
+  [
+    watchGroupOpen,
+    () => st.value.showHealthyInRail.value,
+    () => st.value.navModule.value,
+    () => st.value.navCollapsed.value,
+  ],
+  scheduleSyncScrollFades,
   { deep: true },
 )
 
@@ -489,38 +1001,40 @@ watch(
     () => st.value.pagedSnapshots.value.length,
     () => st.value.triageRecords.value.length,
     () => st.value.visibleTasks.value.length,
-    () => displayedMobileRailRecords.value.length,
-    () => st.value.mobileRailCollapsed.value,
-    mobileRailExpanded,
+    () => st.value.mobileRailRecords.value.length,
+    () => dsModules.value.kpi,
+    () => dsModules.value.matrix,
+    () => dsModules.value.summary,
+    () => dsModules.value.feed,
   ],
-  () => {
-    nextTick(syncAllScrollFades)
-  },
+  scheduleSyncScrollFades,
 )
 
 onMounted(() => {
-  document.addEventListener('click', handleDocClick)
+  if (!hasInitializedOverviewDefaults) {
+    hasInitializedOverviewDefaults = true
+    if (st.value.gridMode.value === 'matrix') st.value.gridMode.value = 'cards'
+    st.value.activeChannel.value = 'abnormal'
+  }
   document.addEventListener('keydown', handleKeydown)
   window.addEventListener('resize', handleWorkspaceResize)
   if (typeof ResizeObserver !== 'undefined') {
-    scrollFadeObserver = new ResizeObserver(() => {
-      scheduleSyncScrollFades()
-    })
+    // 首次布局完成后读取尺寸，避免挂载时强制浏览器同步排版。
+    scrollFadeObserver = new ResizeObserver(syncAllScrollFades)
     if (mainScrollRef.value) scrollFadeObserver.observe(mainScrollRef.value)
-    if (mobileRailListRef.value) scrollFadeObserver.observe(mobileRailListRef.value)
+    if (subBodyRef.value) scrollFadeObserver.observe(subBodyRef.value)
+  } else {
+    scheduleSyncScrollFades()
   }
   // 监听主区内部展开/折叠导致的高度变化，及时刷新底部 24px 渐隐遮罩
   if (typeof MutationObserver !== 'undefined' && mainScrollRef.value) {
-    scrollFadeMutationObserver = new MutationObserver(() => {
-      scheduleSyncScrollFades()
-    })
+    scrollFadeMutationObserver = new MutationObserver(scheduleSyncScrollFades)
     scrollFadeMutationObserver.observe(mainScrollRef.value, { childList: true, subtree: true })
   }
-  nextTick(syncAllScrollFades)
 })
 
 onBeforeUnmount(() => {
-  clearHoverCloseTimer()
+  endLayoutDrag()
   if (fadeSyncRaf !== null) {
     window.cancelAnimationFrame(fadeSyncRaf)
     fadeSyncRaf = null
@@ -529,7 +1043,6 @@ onBeforeUnmount(() => {
   scrollFadeObserver = null
   scrollFadeMutationObserver?.disconnect()
   scrollFadeMutationObserver = null
-  document.removeEventListener('click', handleDocClick)
   document.removeEventListener('keydown', handleKeydown)
   window.removeEventListener('resize', handleWorkspaceResize)
 })
@@ -538,17 +1051,17 @@ onBeforeUnmount(() => {
 <template>
   <div
     class="inbox-v13-shell"
+    v-bind="dsTokens.shellAttrs.value"
     :class="{
       'is-dark': props.darkTheme,
       'is-map-fullscreen': isMapFs,
     }"
   >
-    <!-- 1. 左侧 58px 雾化玻璃图标轨 + Hover 居中弹出白灰悬浮子栏（释放 236px 宽幅主舞台） -->
+    <!-- 1. 左侧浮动双层 2 级侧边栏：60px 一级图标轨 + 232px 常驻可折叠二级菜单栏 -->
     <div
       v-if="!isMapFs"
-      ref="navSidebarRef"
       class="ib-nav-sidebar"
-      @mouseleave="scheduleCloseHoverSubpanel"
+      :class="{ 'is-collapsed': st.navCollapsed.value }"
     >
       <aside class="ib-nav-rail" aria-label="一级模块导航">
         <button
@@ -556,7 +1069,6 @@ onBeforeUnmount(() => {
           class="ib-rail-brand"
           title="回到主地图"
           aria-label="回到主地图"
-          @mouseenter="closeHoverSubpanelNow"
           @click="emit('select-app-tab', 'monitoring')"
         >
           <svg class="ib-rail-brand-bolt" viewBox="0 0 14 18" fill="none" aria-hidden="true">
@@ -570,13 +1082,11 @@ onBeforeUnmount(() => {
             :key="mod.id"
             type="button"
             class="ib-rail-btn"
-            :class="{ on: st.navModule.value === mod.id, 'is-hovered': hoveredModule === mod.id }"
+            :class="{ on: st.navModule.value === mod.id }"
             :aria-pressed="st.navModule.value === mod.id"
             :aria-label="mod.title"
             :title="mod.title"
-            @mouseenter="openHoverSubpanel(mod.id, $event)"
-            @focus="openHoverSubpanel(mod.id, $event)"
-            @click="st.selectNavModule(mod.id, false)"
+            @click="st.selectNavModule(mod.id, true)"
           >
             <svg v-if="mod.icon === 'grid'" width="20" height="20" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <rect x="1.8" y="1.8" width="4.2" height="4.2" rx="1.2" />
@@ -612,12 +1122,10 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="ib-rail-util"
-            :class="{ on: st.navModule.value === 'bridge', 'is-hovered': hoveredModule === 'bridge' }"
+            :class="{ on: st.navModule.value === 'bridge' }"
             title="通道与规则（SSE 心跳 / 扫码配对 / 守卫规则）"
             aria-label="通道与规则"
-            @mouseenter="openHoverSubpanel('bridge', $event)"
-            @focus="openHoverSubpanel('bridge', $event)"
-            @click="st.selectNavModule('bridge', false)"
+            @click="st.selectNavModule('bridge', true)"
           >
             <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="9" cy="9" r="1.7" />
@@ -631,7 +1139,6 @@ onBeforeUnmount(() => {
             class="ib-rail-util"
             :title="props.darkTheme ? '切换为浅色主题' : '切换为暗夜主题'"
             aria-label="切换深浅主题"
-            @mouseenter="closeHoverSubpanelNow"
             @click="emit('toggle-theme')"
           >
             <svg v-if="props.darkTheme" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
@@ -642,57 +1149,80 @@ onBeforeUnmount(() => {
               <path d="M13.2 9.8A5.4 5.4 0 0 1 6.2 2.8a5.6 5.6 0 1 0 7 7z" />
             </svg>
           </button>
+
+          <button
+            type="button"
+            class="ib-rail-util"
+            :title="st.navCollapsed.value ? '展开二级菜单栏 ([)' : '收起二级菜单栏 ([)'"
+            aria-label="切换二级菜单栏"
+            :aria-expanded="!st.navCollapsed.value"
+            @click="st.toggleNavPanel()"
+          >
+            <svg v-if="st.navCollapsed.value" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="2.5" width="12" height="11" rx="2" />
+              <path d="M6 2.5v11M9 6l2 2-2 2" />
+            </svg>
+            <svg v-else width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="2.5" width="12" height="11" rx="2" />
+              <path d="M6 2.5v11M11 6l-2 2 2 2" />
+            </svg>
+          </button>
         </div>
       </aside>
 
-      <!-- Hover 悬浮白灰子栏（不透明实底并让出顶栏面包屑与状态条，移入可自由选择） -->
-      <Transition name="ib-sub-pop">
-        <aside
-          v-if="hoveredModule"
-          ref="hoverSubpanelRef"
-          class="ib-hover-subpanel"
-          :style="{
-            top: `${subpanelTopPx}px`,
-            '--ib-sub-safe-top': `${subpanelSafeTopPx}px`,
-            '--ib-sub-notch-y': `${subpanelNotchTopPx}px`,
-          }"
-          aria-label="模块快捷子栏"
-          @mouseenter="clearHoverCloseTimer"
-          @mouseleave="scheduleCloseHoverSubpanel"
-        >
-          <span v-if="showSubpanelNotch" class="ib-sub-notch" aria-hidden="true"></span>
-          <div class="ib-sub-hd">
-            <h2 class="ib-panel-hd-title">{{ hoverModuleMeta.title }}</h2>
-            <span v-if="hoveredModule === 'stations'" class="ib-panel-hd-meta ib-num">
+      <!-- 第二层导航：常驻 232px 上下文二级菜单栏（可一键收起，继承外框雾化玻璃） -->
+      <aside
+        class="ib-nav-panel"
+        :class="{ 'is-collapsed': st.navCollapsed.value }"
+        :aria-hidden="st.navCollapsed.value"
+        :inert="st.navCollapsed.value || undefined"
+        aria-label="模块二级菜单"
+      >
+        <div class="ib-nav-panel-inner">
+          <div class="ib-panel-hd">
+            <h2 class="ib-panel-hd-title">{{ activeNavModuleMeta.title }}</h2>
+            <span v-if="st.navModule.value === 'stations'" class="ib-panel-hd-meta ib-num">
               {{ st.overviewSummary.value.alertStations }}/{{ st.overviewSummary.value.totalStations }} 站
             </span>
             <span
-              v-else-if="hoveredModule === 'triage'"
+              v-else-if="st.navModule.value === 'triage'"
               class="ib-panel-hd-meta"
-              :class="st.overviewSummary.value.activeIssueCount ? 'danger' : 'ok'"
+              :class="(st.triageKindCounts.value.open ?? 0) > 0 ? 'danger' : 'ok'"
             >
-              {{ st.overviewSummary.value.activeIssueCount }} 待纠错
+              {{ st.triageKindCounts.value.open ?? 0 }} 待办 · {{ st.triageKindCounts.value.resolved ?? 0 }} 已解
             </span>
             <span
-              v-else-if="hoveredModule === 'tasks'"
+              v-else-if="st.navModule.value === 'tasks'"
               class="ib-panel-hd-meta"
               :class="st.openTasksCount.value ? 'danger' : 'ok'"
             >
               {{ st.openTasksCount.value }} 待办
             </span>
             <span
-              v-else-if="hoveredModule === 'plots'"
+              v-else-if="st.navModule.value === 'plots'"
               class="ib-panel-hd-meta"
               :class="st.plotStats.value.drift_out ? 'danger' : 'ok'"
             >
               {{ st.plotStats.value.total }} 处
             </span>
-            <span v-else-if="hoveredModule === 'review'" class="ib-panel-hd-meta ok">
+            <span v-else-if="st.navModule.value === 'review'" class="ib-panel-hd-meta ok">
               {{ st.reviewMetrics.value.closeRate }}%
             </span>
             <span v-else class="ib-panel-hd-meta" :class="effectiveSseOnline ? 'ok' : 'danger'">
               {{ effectiveSseOnline ? '在线' : '断开' }}
             </span>
+
+            <button
+              type="button"
+              class="ib-panel-fold-btn"
+              title="收起二级菜单栏 ([)"
+              aria-label="收起二级菜单栏"
+              @click="st.toggleNavPanel(true)"
+            >
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M10 3.5 5.5 8 10 12.5" />
+              </svg>
+            </button>
           </div>
 
           <div
@@ -701,13 +1231,13 @@ onBeforeUnmount(() => {
             :class="{ 'has-bottom-fade': fadeSubBody }"
             @scroll.passive="handleSubBodyScroll"
           >
-            <!-- 子栏 A：站点实况（不重复回传角色，角色统一以右侧移动端信息为准） -->
-            <template v-if="hoveredModule === 'stations'">
+            <!-- 二级栏 A：站点实况（角色筛选统一以右侧移动端信息为准，不重复） -->
+            <template v-if="st.navModule.value === 'stations'">
               <div class="ib-panel-kpi-strip">
                 <button
                   type="button"
                   class="ib-pk-cell"
-                  @click="pickSubpanelModuleAction('stations', () => st.goOverview({ channel: 'abnormal', stage: 'all', mode: 'cards' }))"
+                  @click="pickSubpanelModuleAction('stations', () => { exitStationBayMatrix(); st.goOverview({ channel: 'abnormal', stage: 'all' }) })"
                 >
                   <span class="v ib-num">{{ st.overviewSummary.value.alertStations }}<small>/{{ st.overviewSummary.value.totalStations }}</small></span>
                   <span class="l"><i v-if="st.overviewSummary.value.alertStations > 0" class="ib-dot danger"></i>异常站</span>
@@ -723,7 +1253,7 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   class="ib-pk-cell"
-                  @click="pickSubpanelModuleAction('stations', () => st.goOverview({ channel: 'all', stage: 'all', mode: 'cards' }))"
+                  @click="pickSubpanelModuleAction('stations', () => { exitStationBayMatrix(); st.goOverview({ channel: 'all', stage: 'all' }) })"
                 >
                   <span class="v ib-num">{{ st.overviewSummary.value.totalIdle }}<small>/{{ st.overviewSummary.value.totalBays }}</small></span>
                   <span class="l">空闲枪</span>
@@ -778,8 +1308,8 @@ onBeforeUnmount(() => {
                         :key="snap.station.id"
                         type="button"
                         class="ib-menu-btn"
-                        :class="{ on: st.activeView.value === 'main' && st.selectedStationId.value === snap.station.id }"
-                        @click="openStationAndScrollTop({ stationId: snap.station.id, mode: st.selectedStationId.value ? st.detailMode.value : 'bays' })"
+                        :class="{ on: st.activeView.value === 'main' && (drilledStationId === snap.station.id || st.selectedStationId.value === snap.station.id) }"
+                        @click="enterStationBayMatrix({ stationId: snap.station.id })"
                       >
                         <span class="ib-dot" :class="quickStationBadge(snap).dot"></span>
                         <span class="ib-m-text"><span class="ib-m-main">{{ snap.station.name }}</span></span>
@@ -800,8 +1330,8 @@ onBeforeUnmount(() => {
                     :key="snap.station.id"
                     type="button"
                     class="ib-menu-btn"
-                    :class="{ on: st.activeView.value === 'main' && st.selectedStationId.value === snap.station.id }"
-                    @click="openStationAndScrollTop({ stationId: snap.station.id, mode: st.selectedStationId.value ? st.detailMode.value : 'bays' })"
+                    :class="{ on: st.activeView.value === 'main' && (drilledStationId === snap.station.id || st.selectedStationId.value === snap.station.id) }"
+                    @click="enterStationBayMatrix({ stationId: snap.station.id })"
                   >
                     <span class="ib-dot" :class="quickStationBadge(snap).dot"></span>
                     <span class="ib-m-text"><span class="ib-m-main">{{ snap.station.name }}</span></span>
@@ -813,8 +1343,8 @@ onBeforeUnmount(() => {
               </div>
             </template>
 
-            <!-- 子栏 B：回传处理单（角色筛选统一跟随右侧移动端信息） -->
-            <template v-else-if="hoveredModule === 'triage'">
+            <!-- 二级栏 B：回传处理单 -->
+            <template v-else-if="st.navModule.value === 'triage'">
               <div class="ib-menu-sec">
                 <div class="ib-menu-sec-hd"><span>处理单类型</span></div>
                 <button
@@ -830,7 +1360,9 @@ onBeforeUnmount(() => {
                   <span
                     class="ib-menu-cnt"
                     :class="{
-                      hot: item.id !== 'all' && (st.triageKindCounts.value[item.id] ?? 0) > 0,
+                      hot: item.id === 'repair' && (st.triageKindCounts.value[item.id] ?? 0) > 0,
+                      warn: item.id === 'aftersales' && (st.triageKindCounts.value[item.id] ?? 0) > 0,
+                      ok: item.id === 'resolved' && (st.triageKindCounts.value[item.id] ?? 0) > 0,
                       'is-zero': (st.triageKindCounts.value[item.id] ?? 0) === 0,
                     }"
                   >
@@ -840,8 +1372,8 @@ onBeforeUnmount(() => {
               </div>
             </template>
 
-            <!-- 子栏 C：协同工单（角色筛选统一跟随右侧移动端信息） -->
-            <template v-else-if="hoveredModule === 'tasks'">
+            <!-- 二级栏 C：协同工单 -->
+            <template v-else-if="st.navModule.value === 'tasks'">
               <div class="ib-panel-kpi-strip">
                 <button
                   type="button"
@@ -892,8 +1424,8 @@ onBeforeUnmount(() => {
               </div>
             </template>
 
-            <!-- 子栏 D：候选地块核验 -->
-            <template v-else-if="hoveredModule === 'plots'">
+            <!-- 二级栏 D：候选地块核验 -->
+            <template v-else-if="st.navModule.value === 'plots'">
               <div class="ib-menu-sec">
                 <div class="ib-menu-sec-hd"><span>围栏状态</span></div>
                 <button
@@ -919,24 +1451,35 @@ onBeforeUnmount(() => {
               </div>
             </template>
 
-            <!-- 子栏 E：值班复盘 -->
-            <template v-else-if="hoveredModule === 'review'">
+            <!-- 二级栏 E：值班复盘 -->
+            <template v-else-if="st.navModule.value === 'review'">
               <div class="ib-menu-sec">
-                <div class="ib-menu-sec-hd"><span>复盘与交接</span></div>
-                <button type="button" class="ib-menu-btn" @click="pickSubpanelModuleAction('review')">
-                  <span class="ib-dot accent"></span>
-                  <span class="ib-m-text"><span class="ib-m-main">查看班次复盘</span></span>
+                <div class="ib-menu-sec-hd"><span>统计范围</span></div>
+                <button
+                  v-for="opt in REVIEW_RANGE_OPTIONS"
+                  :key="opt.id"
+                  type="button"
+                  class="ib-menu-btn"
+                  :class="{ on: st.reviewRange.value === opt.id }"
+                  @click="selectReviewRangeFromNav(opt.id)"
+                >
+                  <span class="ib-dot" :class="st.reviewRange.value === opt.id ? 'accent' : ''"></span>
+                  <span class="ib-m-text"><span class="ib-m-main">{{ opt.label }}</span></span>
                 </button>
-                <button type="button" class="ib-menu-btn" @click="st.copyShiftSummary(); closeHoverSubpanelNow()">
+              </div>
+
+              <div class="ib-menu-sec">
+                <div class="ib-menu-sec-hd"><span>交接与导出</span></div>
+                <button type="button" class="ib-menu-btn" @click="st.copyShiftSummary()">
                   <span class="ib-m-text"><span class="ib-m-main">复制交接摘要</span></span>
                 </button>
-                <button type="button" class="ib-menu-btn" @click="st.exportSnapshotJson(); closeHoverSubpanelNow()">
+                <button type="button" class="ib-menu-btn" @click="st.exportSnapshotJson()">
                   <span class="ib-m-text"><span class="ib-m-main">导出快照 JSON</span></span>
                 </button>
               </div>
             </template>
 
-            <!-- 子栏 F：通道与规则 -->
+            <!-- 二级栏 F：通道与规则 -->
             <template v-else>
               <div class="ib-bridge-card">
                 <div class="ib-bridge-card-hd">
@@ -952,18 +1495,34 @@ onBeforeUnmount(() => {
                   style="margin-top:4px"
                   @click="pickSubpanelModuleAction('bridge')"
                 >
-                  <span class="ib-m-text"><span class="ib-m-main">打开配对二维码与规则</span></span>
+                  <span class="ib-m-text"><span class="ib-m-main">查看配对二维码与规则</span></span>
                 </button>
               </div>
             </template>
           </div>
-        </aside>
-      </Transition>
+
+          <div class="ib-panel-foot">
+            <button
+              type="button"
+              class="ib-bridge-foot-btn"
+              title="打开通道与规则（SSE 实时通道 / 扫码配对）"
+              @click="st.selectNavModule('bridge', false)"
+            >
+              <span class="ib-dot" :class="effectiveSseOnline ? 'ok' : 'warn'"></span>
+              <span class="ib-foot-idle ib-num">空闲 {{ st.overviewSummary.value.totalIdle }}/{{ st.overviewSummary.value.totalBays }}</span>
+              <span class="ib-sp"></span>
+              <span class="ib-foot-tag ib-num" :class="{ 'is-off': !effectiveSseOnline }">
+                {{ effectiveSseOnline ? `SSE ${st.lastSyncAt.value}` : '离线' }}
+              </span>
+            </button>
+          </div>
+        </div>
+      </aside>
     </div>
 
     <!-- 2. 中央主工作区（52px 浮动雾化顶栏 + 独立滚动主舞台） -->
     <div class="ib-workspace">
-      <header v-if="!isMapFs" ref="topbarRef" class="ib-topbar">
+      <header v-if="!isMapFs && !isMergedHeader" class="ib-topbar">
         <div class="ib-brand-crumb">
           <button
             type="button"
@@ -996,6 +1555,14 @@ onBeforeUnmount(() => {
             <span class="ib-crumb-sep">/</span>
             <span class="ib-crumb-cur">
               {{ st.currentStation.value.name }}{{ st.bayFocused.value && st.currentBay.value ? ` · ${st.currentBay.value.no} 枪处置` : '' }}
+            </span>
+          </template>
+          <template v-else-if="drilledStationSnapshot">
+            <span class="ib-crumb-sep">/</span>
+            <button type="button" class="ib-crumb-btn" @click="exitStationBayMatrix">问题站总览</button>
+            <span class="ib-crumb-sep">/</span>
+            <span class="ib-crumb-cur">
+              {{ drilledStationSnapshot.station.name }}{{ drilledBayNo ? ` · ${drilledBayNo} 枪` : '' }}
             </span>
           </template>
           <template v-else>
@@ -1033,78 +1600,20 @@ onBeforeUnmount(() => {
           <span class="ib-kbd">/</span>
         </label>
 
+        <!-- 顶栏仅保留品牌面包屑、全局搜索 `/`、返回主地图；导出/演练/面板调优统一收口至主标题行右侧 -->
         <div class="ib-acts">
           <button
             type="button"
-            class="ib-pill icon-only ghost"
+            class="ib-pill ghost"
             title="返回主地图（需求 / 服务 / 选址）"
             aria-label="返回主地图"
             @click="emit('select-app-tab', 'monitoring')"
           >
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M2 3.8 5.8 2.2l4.4 1.6L14 2.2v9.9l-3.8 1.6-4.4-1.6L2 13.7z" />
               <path d="M5.8 2.2v9.9M10.2 3.8v9.9" />
             </svg>
-          </button>
-
-          <button
-            type="button"
-            class="ib-pill icon-only ghost"
-            title="导出站点快照 JSON"
-            aria-label="导出站点快照 JSON"
-            @click="st.exportSnapshotJson()"
-          >
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M8 2.5v7.5M5.2 7.4 8 10.2l2.8-2.8" />
-              <path d="M2.8 11.4v1.3a1 1 0 0 0 1 1h8.4a1 1 0 0 0 1-1v-1.3" />
-            </svg>
-          </button>
-
-          <div ref="simMenuRef" class="ib-menu-wrap">
-            <button
-              type="button"
-              class="ib-pill card-bg"
-              :aria-expanded="simMenuOpen"
-              @click.stop="simMenuOpen = !simMenuOpen"
-            >
-              <span>演练</span>
-              <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M3 4.5 6 7.5l3-3" />
-              </svg>
-            </button>
-
-            <div v-if="simMenuOpen" class="ib-pop-menu" role="menu">
-              <div class="ib-mcap">异常上报演练</div>
-              <button
-                v-for="item in SIM_EVENT_BTNS"
-                :key="item.key"
-                type="button"
-                class="ib-mi"
-                @click="handleSimTrigger(item.key)"
-              >
-                <span class="ib-dot" :class="item.dot"></span>
-                <span>{{ item.name }}</span>
-                <small>{{ item.side }}</small>
-              </button>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            class="ib-pill icon-only"
-            :title="st.mobileRailCollapsed.value ? '展开右侧移动端信息流 (])' : '收起右侧移动端信息流 (])'"
-            aria-label="切换右侧移动端信息流"
-            :aria-expanded="!st.mobileRailCollapsed.value"
-            @click="st.toggleMobileRail()"
-          >
-            <svg v-if="st.mobileRailCollapsed.value" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="2" y="2.5" width="12" height="11" rx="2" />
-              <path d="M10 2.5v11M7 6l-2 2 2 2" />
-            </svg>
-            <svg v-else width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="2" y="2.5" width="12" height="11" rx="2" />
-              <path d="M10 2.5v11M5 6l2 2-2 2" />
-            </svg>
+            <span>返回主地图</span>
           </button>
         </div>
       </header>
@@ -1117,10 +1626,9 @@ onBeforeUnmount(() => {
           tabindex="-1"
           @scroll.passive="handleMainStageScroll"
         >
-          <!-- 顶部值班状态条（雾化浅底 + 黑色边框） -->
+          <!-- 顶部值班状态条（非总览页保留；总览页仅在离线/冷启动态保留重连与配对入口，正常态由 InboxKpiStrip 承接） -->
           <section
-            v-if="!isMapFs && !(st.activeView.value === 'main' && st.currentSnapshot.value)"
-            ref="hookBannerRef"
+            v-if="!isMapFs && !(st.activeView.value === 'main' && st.currentSnapshot.value) && (!isOverviewStage || !effectiveSseOnline || st.coldStartDemo.value)"
             class="ib-hook-banner"
             :class="{ 'is-offline': !effectiveSseOnline }"
             aria-label="值班状态概览"
@@ -1160,7 +1668,16 @@ onBeforeUnmount(() => {
                   <i class="ib-dot danger"></i>
                   <span>{{ st.overviewSummary.value.faultStations }} 站故障</span>
                 </button>
-                <span v-else class="ib-hook-clause is-ok">
+                <button
+                  v-if="st.overviewSummary.value.unverifiedStations > 0"
+                  type="button"
+                  class="ib-hook-clause is-warn"
+                  @click="handleHookAction('unverified')"
+                >
+                  <i class="ib-dot warn"></i>
+                  <span>{{ st.overviewSummary.value.unverifiedStations }} 站故障待核实</span>
+                </button>
+                <span v-else-if="!st.overviewSummary.value.faultStations" class="ib-hook-clause is-ok">
                   <i class="ib-dot ok"></i>
                   <span>0 站故障</span>
                 </span>
@@ -1193,15 +1710,16 @@ onBeforeUnmount(() => {
                   <button
                     type="button"
                     class="ib-hook-clause is-muted-link"
-                    title="点击前往服务分析查看 10 分钟覆盖收缩与需求/选址联动（CL-OPS-STD v1.0）"
+                    title="点击前往服务分析查看 10 分钟覆盖收缩与需求/选址联动（CL-OPS-STD v2.0）"
                     @click="emit('select-app-tab', 'monitoring')"
                   >
-                    <span>联动 {{ st.operationalImpact.value.serviceAffectedStations.length }} 站{{ st.operationalImpact.value.chronicDemandStations.length ? ` · ${st.operationalImpact.value.chronicDemandStations.length} 站常障` : '' }}</span>
+                    <span>联动 {{ st.operationalImpact.value.serviceAffectedStations.length }} 站{{ st.operationalImpact.value.longTermStations.length ? ` · ${st.operationalImpact.value.longTermStations.length} 站长期低可靠` : '' }}</span>
                   </button>
                 </template>
               </div>
 
-              <div class="ib-hook-right">
+              <!-- 二级菜单栏收起时在状态条右端兜底展示全网空闲枪与 SSE 状态，展开时由左二栏底脚承接避免重复 -->
+              <div v-if="st.navCollapsed.value" class="ib-hook-right">
                 <span class="ib-hook-idle ib-num" title="全网实时空闲充电枪 / 总枪数">
                   空闲 {{ st.overviewSummary.value.totalIdle }}/{{ st.overviewSummary.value.totalBays }}
                 </span>
@@ -1238,7 +1756,7 @@ onBeforeUnmount(() => {
             @revert-cover="sid => st.revertStationCover(sid)"
             @adopt-record="recObj => st.handleRecordAction(recObj, 'adopt')"
             @update-status="updateTriageStatus"
-            @push-reroute="payload => st.handleTriagePushReroute(payload)"
+            @move-reminder="openMoveReminder"
             @delete-record="recObj => st.handleTriageDelete(recObj)"
             @open-lightbox="payload => { st.lightboxData.value = payload }"
             @open-quickfix="recId => { st.quickFixRecId.value = recId }"
@@ -1250,6 +1768,7 @@ onBeforeUnmount(() => {
           <InboxTasksView
             v-else-if="st.activeView.value === 'tasks'"
             :tasks="st.visibleTasks.value"
+            :records="st.allRecords.value"
             :task-role-filter="st.taskRoleFilter.value"
             :task-status-scope="st.taskStatusScope.value"
             :task-stats="st.taskStats.value"
@@ -1257,7 +1776,8 @@ onBeforeUnmount(() => {
             @update:task-role-filter="val => { st.taskRoleFilter.value = val }"
             @update:task-status-scope="val => { st.taskStatusScope.value = val }"
             @task-action="({ task, action }) => st.handleTaskAction(task, action)"
-            @jump-station="({ stationId, bayNo }) => openStationAndScrollTop({ stationId, mode: 'bays', focusBay: true, bayNo })"
+            @jump-station="openTaskStation"
+            @open-record="recId => { st.quickFixRecId.value = recId }"
             @go-triage="st.selectNavModule('triage', false)"
             @reset="st.taskRoleFilter.value = 'all'; st.taskStatusScope.value = 'all'"
           />
@@ -1271,6 +1791,10 @@ onBeforeUnmount(() => {
             :fence-max-offset="st.fenceMaxOffset.value"
             :review-range="st.reviewRange.value"
             :review-metrics="st.reviewMetrics.value"
+            :all-snapshots="st.allSnapshots.value"
+            :day-type="props.dayType"
+            :clock-hour="st.clockHour.value"
+            :hour-offset="st.hourOffset.value"
             :sse-online="effectiveSseOnline"
             :cold-start-demo="st.coldStartDemo.value"
             :last-sync-at="st.lastSyncAt.value"
@@ -1285,6 +1809,9 @@ onBeforeUnmount(() => {
             @copy-shift-summary="st.copyShiftSummary()"
             @export-json="st.exportSnapshotJson()"
             @open-station="sid => openStationAndScrollTop({ stationId: sid, mode: 'bays' })"
+            @focus-station-state="({ stationId, stateKey }) => { openStationAndScrollTop({ stationId, mode: 'bays' }); st.focusBayByState(stateKey) }"
+            @advance-hour="st.advanceChartHour()"
+            @reset-hour="st.resetChartHour()"
             @open-record="recId => st.openRecordContext(recId)"
             @toggle-sse="val => st.toggleSseOfflineSim(val)"
             @toggle-cold="val => st.toggleColdStartDemo(val)"
@@ -1305,17 +1832,12 @@ onBeforeUnmount(() => {
             :detail-mode="st.detailMode.value"
             :scene3d-scope="st.scene3dScope.value"
             :conflict-record="st.currentConflictRecord.value"
-            :bay-condition="st.currentBayCondition.value"
             :bay-actions="st.currentBayActions.value"
             :active-record="st.currentBayActiveRecord.value"
             :site-record="st.currentSiteRecord.value"
-            :site-record-busy="pendingTriageRecords.has(st.currentSiteRecord.value?.id)"
+            :site-record-busy="pendingTriageRecords.has(st.currentSiteRecord.value?.id) || pendingTriageRecords.has(st.currentBayActiveRecord.value?.id)"
             :owner-fb-count="st.currentBayOwnerFbCount.value"
             :owner-gate="st.ownerGate.value"
-            :push-banner="st.pushBanner.value"
-            :five-hour-arrivals="st.currentFiveHourArrivals.value"
-            :donut-data="st.currentDonutData.value"
-            :hour-offset="st.hourOffset.value"
             :all-snapshots="st.allSnapshots.value"
             :stations="props.stations"
             :boundary-geojson="props.boundaryGeojson"
@@ -1337,17 +1859,18 @@ onBeforeUnmount(() => {
             @update:bay-plan-tab="val => { st.bayPlanTab.value = val }"
             @select-bay="bayNo => st.selectBay(bayNo, { focus: true })"
             @exit-bay-focus="st.exitBayFocus()"
-            @focus-state="key => st.focusBayByState(key)"
             @focus-first-error="st.focusFirstErrorBay()"
             @request-quick-state="({ stationId, bayNo, state }) => st.requestQuickBayState(stationId, bayNo, state)"
             @open-state-control="({ station, bay, targetState, actionLabel }) => st.openStateControlModal(station, bay, { targetState, actionLabel })"
-            @quick-set-state="({ stationId, bayNo, state, reason }) => st.quickSetBayState(stationId, bayNo, state, reason)"
             @toggle-full-seal="({ stationId, seal }) => st.toggleStationFullSeal(stationId, { seal })"
             @jump-app-tab="tabKey => emit('select-app-tab', tabKey)"
             @bay-action="key => st.handleBayAction(key)"
             @dispatch-gate-repair="st.handleDispatchGateRepair()"
             @record-action="({ record, actionKey }) => st.handleRecordAction(record, actionKey)"
             @update-record-status="updateTriageStatus"
+            @move-reminder="openMoveReminder"
+            @delete-record="recObj => st.handleTriageDelete(recObj)"
+            @adopt-record="recObj => st.handleRecordAction(recObj, 'adopt')"
             @jump-task="taskId => st.jumpToTaskFromReceipt(taskId)"
             @quick-reassign="({ recordId, newBayNo }) => st.quickReassignBay(recordId, newBayNo)"
             @quick-false-alarm="recId => st.quickMarkFalseAlarm(recId)"
@@ -1357,8 +1880,6 @@ onBeforeUnmount(() => {
             @restore-history-cover="sid => st.restoreStationHistoryCover(sid)"
             @approve-cover="sid => st.approveStationCover(sid)"
             @run-sim="({ actKey, stationId, bayNo }) => st.runSimulation(actKey, { stationId, bayNo })"
-            @advance-hour="st.advanceChartHour()"
-            @reset-hour="st.resetChartHour()"
             @select-station="sid => handleSelectStationInMap(sid, false)"
             @open-survey="handleOpenSurvey"
             @toggle-layer="key => st.toggleMapLayer(key)"
@@ -1368,243 +1889,202 @@ onBeforeUnmount(() => {
             @notify="msg => st.showToast(msg)"
           />
 
-          <InboxOverviewGallery
-            v-else
-            :active-channel="st.activeChannel.value"
-            :active-role="st.mobileRailRole.value"
-            :search-query="st.searchQuery.value"
-            :scope-options="st.fieldScopeOptions.value"
-            :grid-mode="st.gridMode.value"
-            :sort-by="st.sortBy.value"
-            :paged-snapshots="st.pagedSnapshots.value"
-            :total-visible-count="st.visibleSnapshots.value.length"
-            :all-snapshots="st.allSnapshots.value"
-            :focus-snapshot="st.spatialFocusSnapshot.value"
-            :stations="props.stations"
-            :boundary-geojson="props.boundaryGeojson"
-            :field-surveys="props.fieldSurveys"
-            :plots="st.allPlots.value"
-            :active-dispatch="props.activeDispatch"
-            :open-fault-reports="props.openFaultReports"
-            :bay-overrides-for3-d="st.bayOverridesFor3D.value"
-            :map-layers="st.mapLayers.value"
-            :map-fullscreen="st.mapFullscreen.value"
-            :map-callout-hidden="st.mapCalloutHidden.value"
-            :pending-fly-to="st.mapPendingFlyTo.value"
-            :day-type="props.dayType"
-            :active-hour="props.activeHour"
-            :dark-theme="props.darkTheme"
-            :operational-impact="st.operationalImpact.value"
-            @update:active-channel="val => { st.activeChannel.value = val; st.stageFilter.value = 'all' }"
-            @clear-role="st.mobileRailRole.value = 'all'"
-            @clear-search="st.searchQuery.value = ''"
-            @update:grid-mode="val => { st.gridMode.value = val }"
-            @update:sort-by="val => { st.sortBy.value = val }"
-            @select-overview-station="sid => handleSelectStationInMap(sid, true)"
-            @open-station="openStationAndScrollTop"
-            @load-more="st.loadMoreList()"
-            @reset-filters="st.resetFilters()"
-            @fix-bay="({ stationId, bayNo }) => openStationAndScrollTop({ stationId, mode: 'bays', focusBay: true, bayNo })"
-            @fix-cover="sid => st.revertStationCover(sid)"
-            @open-survey="handleOpenSurvey"
-            @toggle-layer="key => st.toggleMapLayer(key)"
-            @toggle-fullscreen="st.toggleMapFullscreen()"
-            @update:map-callout-hidden="val => { st.mapCalloutHidden.value = val }"
-            @notify="msg => st.showToast(msg)"
-          />
+          <div v-else class="ds-stage-overview" :class="{ 'is-map-fs': isMapFs }">
+            <!-- 顶段：主标题操作栏（全局唯一 面板调优/导出/演练）+ 全区/选中站滑块 + 4 格实心亮色图标 KPI 卡 -->
+            <InboxKpiStrip
+              v-if="!isMapFs"
+              ref="kpiStripRef"
+              :merged-header="isMergedHeader"
+              :search-query="st.searchQuery.value"
+              :crumb-label="mergedCrumbLabel"
+              :show-cards="dsModules.kpi"
+              :overview-summary="kpiOverviewSummary"
+              :task-stats="st.taskStats.value"
+              :mobile-counts="kpiMobileCounts"
+              :impact-count="st.operationalImpact.value.serviceAffectedStations.length"
+              :sync-label="kpiSyncLabel"
+              :active-role-label="activeRoleLabel"
+              :hidden-cards="hiddenKpiCards"
+              :kpi-scope="kpiScope"
+              :selected-station-snapshot="kpiTargetStationMeta.snapshot"
+              :selected-station-explicit="kpiTargetStationMeta.explicit"
+              :selected-station-stats="kpiSelectedStationStats"
+              :demo-active="st.demoSimulationActive.value"
+              @update:kpi-scope="val => { kpiScope = val }"
+              @update:search-query="val => { st.searchQuery.value = val }"
+              @go-home="handleRailHome"
+              @select-app-tab="tabKey => emit('select-app-tab', tabKey)"
+              @open-customizer="openCustomizerFromKpi"
+              @export-snapshot="st.exportSnapshotJson()"
+              @run-sim="handleRunSimFromOverview"
+              @clear-sim="handleClearSim"
+              @kpi-click="handleKpiClick"
+              @toggle-card="toggleKpiCard"
+              @restore-cards="restoreAllKpiCards"
+            />
+
+            <!-- 中段：左 7（问题站总览 / 2D·3D 全图 / 点击进站后的 7 列枪位矩阵）: 右 5（移动端事件处置面板） -->
+            <div
+              v-if="isMapFs || dsModules.matrix || dsModules.summary"
+              ref="midSectionRef"
+              class="ds-stage-mid"
+              :class="{
+                'is-single': isMapFs || isMidSingleCol,
+                'is-map-fs': isMapFs,
+                'is-fixed': isFixedStageLayout,
+              }"
+            >
+              <div v-if="isMapFs || dsModules.matrix" class="ds-stage-mid-left" :class="{ 'is-map-fs': isMapFs }">
+                <InboxStationMatrix
+                  v-if="!isMapFs && drilledStationSnapshot"
+                  :snapshot="drilledStationSnapshot"
+                  :selected-bay-no="drilledBayNo"
+                  :metric-mode="bayMatrixMetricMode"
+                  @back="exitStationBayMatrix"
+                  @select-bay="handleSelectBayInMatrix"
+                  @update:metric-mode="val => { bayMatrixMetricMode = val }"
+                  @toggle-full-seal="({ stationId, seal }) => st.toggleStationFullSeal(stationId, { seal })"
+                  @open-spatial="mode => openStationSpatial(drilledStationId, mode)"
+                />
+
+                <InboxOverviewGallery
+                  v-else
+                  :active-channel="st.activeChannel.value"
+                  :active-role="st.mobileRailRole.value"
+                  :search-query="st.searchQuery.value"
+                  :scope-options="st.fieldScopeOptions.value"
+                  :grid-mode="st.gridMode.value === 'matrix' ? 'cards' : st.gridMode.value"
+                  :sort-by="st.sortBy.value"
+                  :paged-snapshots="st.pagedSnapshots.value"
+                  :total-visible-count="st.visibleSnapshots.value.length"
+                  :all-snapshots="st.allSnapshots.value"
+                  :abnormal-count="st.overviewSummary.value.alertStations"
+                  :selected-station-id="matrixSelectedStationId"
+                  :focus-snapshot="st.spatialFocusSnapshot.value"
+                  :stations="props.stations"
+                  :boundary-geojson="props.boundaryGeojson"
+                  :field-surveys="props.fieldSurveys"
+                  :plots="st.allPlots.value"
+                  :active-dispatch="props.activeDispatch"
+                  :open-fault-reports="props.openFaultReports"
+                  :bay-overrides-for3-d="st.bayOverridesFor3D.value"
+                  :map-layers="st.mapLayers.value"
+                  :map-fullscreen="st.mapFullscreen.value"
+                  :map-callout-hidden="st.mapCalloutHidden.value"
+                  :pending-fly-to="st.mapPendingFlyTo.value"
+                  :day-type="props.dayType"
+                  :active-hour="props.activeHour"
+                  :dark-theme="props.darkTheme"
+                  :operational-impact="st.operationalImpact.value"
+                  @update:active-channel="val => { st.activeChannel.value = val; st.stageFilter.value = 'all' }"
+                  @clear-role="st.mobileRailRole.value = 'all'"
+                  @clear-search="st.searchQuery.value = ''"
+                  @update:grid-mode="val => { st.gridMode.value = val }"
+                  @update:sort-by="val => { st.sortBy.value = val }"
+                  @select-overview-station="sid => { matrixSelectedStationId = sid; handleSelectStationInMap(sid, true) }"
+                  @open-station="enterStationBayMatrix"
+                  @load-more="st.loadMoreList()"
+                  @reset-filters="st.resetFilters()"
+                  @fix-bay="({ stationId, bayNo }) => enterStationBayMatrix({ stationId, bayNo })"
+                  @fix-cover="sid => st.revertStationCover(sid)"
+                  @open-survey="handleOpenSurvey"
+                  @toggle-layer="key => st.toggleMapLayer(key)"
+                  @toggle-fullscreen="st.toggleMapFullscreen()"
+                  @toggle-full-seal="({ stationId, seal }) => st.toggleStationFullSeal(stationId, { seal })"
+                  @open-state-control="({ station, bay, targetState, actionLabel }) => st.openStateControlModal(station, bay, { targetState, actionLabel })"
+                  @run-sim="handleRunSimFromOverview"
+                  @update:map-callout-hidden="val => { st.mapCalloutHidden.value = val }"
+                  @notify="msg => st.showToast(msg)"
+                />
+              </div>
+
+              <!-- 中左 ↔ 中右 垂直拖拽分隔条：双击恢复默认占比 -->
+              <div
+                v-if="isFixedStageLayout"
+                class="ds-resize-v"
+                :class="{ 'is-active': layoutDragKind === 'split' }"
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="拖动调节中左与中右宽度占比，双击恢复默认"
+                title="拖动调节左右占比 · 双击恢复默认"
+                @pointerdown="beginLayoutDrag($event, 'split')"
+                @dblclick="resetLayoutHandle('split')"
+              ></div>
+
+              <div v-if="!isMapFs && dsModules.summary" class="ds-stage-mid-right">
+                <InboxRightSummaryCard
+                  :record="activeTriageRecord"
+                  :records="st.mobileRailRecords.value"
+                  :station-snapshot="activeTriageStationSnapshot"
+                  :selected-bay="drilledBayObject"
+                  :busy="pendingTriageRecords.has(activeTriageRecord?.id)"
+                  @select-record="handleSelectFeedRecord"
+                  @locate-record="handleLocateEventOnMap"
+                  @update-status="updateTriageStatus"
+                  @dispatch-record="({ record, note }) => handleDispatchFromFeed(record, note)"
+                  @open-lightbox="payload => { st.lightboxData.value = payload }"
+                  @open-quickfix="recId => { st.quickFixRecId.value = recId }"
+                  @open-state-control="({ station, bay, targetState, actionLabel }) => st.openStateControlModal(station, bay, { targetState, actionLabel })"
+                  @run-sim="handleRunSimFromOverview"
+                />
+              </div>
+            </div>
+
+            <!-- 中段 ↔ 底表 水平拖拽分隔条：双击恢复默认中段高度 -->
+            <div
+              v-if="!isMapFs && dsModules.feed && (dsModules.matrix || dsModules.summary)"
+              class="ds-resize-h"
+              :class="{ 'is-active': layoutDragKind === 'midHeight' }"
+              role="separator"
+              aria-orientation="horizontal"
+              aria-label="拖动调节中段高度，双击恢复默认"
+              title="拖动调节中段高度 · 双击恢复默认"
+              @pointerdown="beginLayoutDrag($event, 'midHeight')"
+              @dblclick="resetLayoutHandle('midHeight')"
+            ></div>
+
+            <!-- 底段：全宽 7 列移动端回传处置表（点击任意行在中右直接处置） -->
+            <div v-if="!isMapFs && dsModules.feed" ref="feedSectionRef" class="ds-stage-feed">
+              <InboxMobileFeedTable
+                :records="st.mobileRailRecords.value"
+                :role-filter="st.mobileRailRole.value"
+                :role-counts="st.roleOpenCounts.value"
+                :station-map="feedStationMap"
+                :staff-map="feedStaffMap"
+                :progress-mode="feedProgressMode"
+                :selected-record-id="activeTriageRecord?.id || ''"
+                :arriving-ids="feedArrivingIds"
+                @update:role-filter="val => { st.mobileRailRole.value = val }"
+                @open-record="handleSelectFeedRecord"
+                @dispatch-record="rec => handleDispatchFromFeed(rec)"
+                @export-feed="handleExportFeed"
+              />
+            </div>
+
+            <!-- 底表下沿水平拖拽分隔条：双击恢复默认底表高度 -->
+            <div
+              v-if="!isMapFs && dsModules.feed"
+              class="ds-resize-h"
+              :class="{ 'is-active': layoutDragKind === 'feedHeight' }"
+              role="separator"
+              aria-orientation="horizontal"
+              aria-label="拖动调节底表高度，双击恢复默认"
+              title="拖动调节底表高度 · 双击恢复默认"
+              @pointerdown="beginLayoutDrag($event, 'feedHeight')"
+              @dblclick="resetLayoutHandle('feedHeight')"
+            ></div>
+
+            <div
+              v-if="!isMapFs && !dsModules.kpi && !dsModules.matrix && !dsModules.summary && !dsModules.feed"
+              class="ib-empty-plain"
+            >
+              <strong>当前所有总览模块均已隐藏</strong>
+              <button type="button" @click="dsDrawerOpen = true">打开面板调优恢复展示</button>
+            </div>
+          </div>
         </main>
       </div>
     </div>
-
-    <!-- 3. 右侧镜像雾化浮动面板（300px，可一键折叠成 48px 竖条） -->
-    <aside
-      v-if="!isMapFs"
-      class="ib-mobile-rail"
-      :class="{ 'is-collapsed': st.mobileRailCollapsed.value }"
-      aria-label="移动端信息流"
-    >
-      <div v-if="st.mobileRailCollapsed.value" class="ib-mrail-collapsed-strip">
-        <button
-          type="button"
-          class="ib-mrail-expand-btn"
-          title="展开移动端信息流 (])"
-          aria-label="展开移动端信息流"
-          @click="st.toggleMobileRail(false)"
-        >
-          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="2" y="2.5" width="12" height="11" rx="2" />
-            <path d="M10 2.5v11M7 6l-2 2 2 2" />
-          </svg>
-        </button>
-        <span
-          class="ib-menu-cnt"
-          :class="{ hot: st.roleUnreadCounts.value.all > 0 }"
-          style="margin:0"
-        >
-          {{ st.roleUnreadCounts.value.all > 0 ? st.roleUnreadCounts.value.all : st.allRecords.value.length }}
-        </span>
-        <span class="ib-mrail-vert-lbl">移动端信息</span>
-      </div>
-
-      <template v-else>
-        <div class="ib-mrail-hd">
-          <div class="ib-mrail-title-row">
-            <h2>移动端信息</h2>
-            <span class="ib-mrail-cnt">{{ st.mobileRailRecords.value.length }}</span>
-            <button
-              v-if="st.selectedStationId.value"
-              type="button"
-              class="ib-mrail-scope-btn"
-              :class="{ on: st.mobileRailOnlyCurStation.value }"
-              @click="st.mobileRailOnlyCurStation.value = !st.mobileRailOnlyCurStation.value"
-            >
-              {{ st.mobileRailOnlyCurStation.value ? '仅本站' : '全站' }}
-            </button>
-            <button
-              type="button"
-              class="ib-mrail-fold-btn"
-              title="收起右侧信息流 (])"
-              aria-label="收起右侧信息流"
-              @click="st.toggleMobileRail(true)"
-            >
-              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="2" y="2.5" width="12" height="11" rx="2" />
-                <path d="M10 2.5v11M5 6l2 2-2 2" />
-              </svg>
-            </button>
-          </div>
-
-          <div class="ib-mrail-filters" title="切换角色将同步筛选站点实况、处理单与协同工单">
-            <button
-              v-for="chip in MOBILE_ROLE_CHIPS"
-              :key="chip.key"
-              type="button"
-              class="ib-mrail-chip"
-              :class="[chip.cls, { on: st.mobileRailRole.value === chip.key }]"
-              @click="st.mobileRailRole.value = chip.key"
-            >
-              <InboxRoleIcon :role="chip.key" :size="12" />
-              <span>{{ chip.label }}</span>
-              <span v-if="chip.key !== 'all'" class="ib-mchip-cnt ib-num">{{ st.roleOpenCounts.value[chip.key] ?? 0 }}</span>
-            </button>
-          </div>
-        </div>
-
-        <div
-          ref="mobileRailListRef"
-          class="ib-mrail-list ib-scroll-fade"
-          :class="{ 'has-bottom-fade': fadeMobileRail }"
-          @scroll.passive="handleMobileRailScroll"
-        >
-          <button
-            v-for="recItem in displayedMobileRailRecords"
-            :key="recItem.id"
-            type="button"
-            class="ib-mcard"
-            :class="[
-              `role-${recItem.role}`,
-              {
-                'is-urgent': Boolean(recItem.uploadIssue && recItem.status !== 'closed'),
-                'is-sel': st.selectedRecId.value === recItem.id,
-              },
-            ]"
-            @click="st.openRecordContext(recItem.id)"
-          >
-            <span
-              v-if="st.recordArrivals.value.has(recItem.id)"
-              :key="st.recordArrivals.value.get(recItem.id).startedAt"
-              class="ib-mcard-arrival"
-              :data-severity="st.recordArrivals.value.get(recItem.id).severity"
-              aria-hidden="true"
-            ></span>
-            <div class="ib-mcard-top">
-              <span class="ib-mcard-id-badge">
-                <InboxRoleIcon :role="recItem.role" :size="12" />
-                <span>{{ INBOX_ROLES[recItem.role]?.side || '移动端' }}</span>
-              </span>
-              <span class="ib-mcard-time">
-                <i v-if="recItem.unread" class="ib-dot accent"></i>
-                <span>{{ recItem.recvAt }}</span>
-              </span>
-            </div>
-
-            <div class="ib-mcard-title">{{ recItem.title }}</div>
-
-            <div class="ib-mcard-foot">
-              <span class="ib-mcard-loc">
-                {{ recItem.stationId ? `${shortStationName(recItem.stationName)}${recItem.bayNo ? ` · ${recItem.bayNo}枪` : ''}` : `候选点 ${recItem.plot || recItem.stationName || '-'}` }}
-              </span>
-              <span
-                class="ib-mcard-pill"
-                :class="mobileCardStatusMeta(recItem).cls"
-              >
-                <i class="ib-mcard-st-dot" aria-hidden="true"></i>
-                <span>{{ mobileCardStatusMeta(recItem).label }}</span>
-              </span>
-            </div>
-          </button>
-
-          <button
-            v-if="hiddenMobileRailCount > 0"
-            type="button"
-            class="ib-mrail-more-btn"
-            @click="mobileRailExpanded = !mobileRailExpanded"
-          >
-            <span>{{ mobileRailExpanded ? '收起，仅看前 3 条' : `展开其余 ${hiddenMobileRailCount} 条` }}</span>
-            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" :style="{ transform: mobileRailExpanded ? 'rotate(180deg)' : 'none' }" aria-hidden="true">
-              <path d="M2.5 4.5 6 8l3.5-3.5" />
-            </svg>
-          </button>
-
-          <div v-if="st.mobileRailRecords.value.length === 0" class="ib-mrail-empty">
-            <span class="ib-empty-ico" aria-hidden="true">
-              <svg v-if="st.mobileRailRole.value !== 'all' || (st.selectedStationId.value && st.mobileRailOnlyCurStation.value)" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M2.5 3.5h13l-4.8 5.6v4.4l-3.4 1.5V9.1L2.5 3.5z" />
-              </svg>
-              <svg v-else width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="3" y="3.5" width="12" height="11" rx="2" />
-                <path d="M3 10.5h3.5l1.2 1.6h2.6l1.2-1.6H15" />
-              </svg>
-            </span>
-            <template v-if="st.selectedStationId.value && st.mobileRailOnlyCurStation.value">
-              <strong class="ib-empty-title">本站暂无回传记录</strong>
-              <span class="ib-empty-desc">
-                已限定「仅本站」{{ st.mobileRailRole.value !== 'all' ? `与「${INBOX_ROLES[st.mobileRailRole.value]?.name || ''}」角色` : '' }}
-              </span>
-              <div class="ib-empty-acts">
-                <button type="button" class="ib-pill xs card-bg" @click="st.mobileRailOnlyCurStation.value = false">
-                  切回全站
-                </button>
-                <button
-                  v-if="st.mobileRailRole.value !== 'all'"
-                  type="button"
-                  class="ib-pill xs card-bg"
-                  @click="st.mobileRailRole.value = 'all'"
-                >
-                  清除角色筛选
-                </button>
-              </div>
-            </template>
-            <template v-else-if="st.mobileRailRole.value !== 'all'">
-              <strong class="ib-empty-title">该角色下暂无回传</strong>
-              <span class="ib-empty-desc">
-                当前仅显示「{{ INBOX_ROLES[st.mobileRailRole.value]?.name || st.mobileRailRole.value }}」角色，共 {{ st.allRecords.value.length }} 条全部回传
-              </span>
-              <button type="button" class="ib-pill xs card-bg" @click="st.mobileRailRole.value = 'all'">
-                清除角色筛选
-              </button>
-            </template>
-            <template v-else>
-              <strong class="ib-empty-title">暂无移动端回传信息</strong>
-              <span class="ib-empty-desc">手机端上报故障、锁桩或勘察后将在此实时显示</span>
-              <button type="button" class="ib-pill xs card-bg" @click="st.runSimulation('owner-block')">
-                模拟回传演练
-              </button>
-            </template>
-          </div>
-        </div>
-      </template>
-    </aside>
 
     <!-- 4. 全套 7 类弹窗 + 灵动岛 Toast -->
     <StationInboxModals
@@ -1620,7 +2100,6 @@ onBeforeUnmount(() => {
       @mark-false-alarm="recId => st.quickMarkFalseAlarm(recId)"
       @return-needmore="payload => st.returnNeedmore(payload)"
       @open-lightbox="payload => { st.lightboxData.value = payload }"
-      @submit-survey-assign="payload => st.submitSurveyAssign(payload)"
       @submit-dispatch-confirm="payload => st.submitDispatchConfirm(payload)"
       @submit-notify-confirm="payload => st.submitNotifyConfirm(payload)"
       @submit-state-control="payload => st.submitStateControl(payload)"
@@ -1629,6 +2108,15 @@ onBeforeUnmount(() => {
       @pause-toast="st.pauseToast()"
       @resume-toast="st.resumeToast()"
       @notify="msg => st.showToast(msg)"
+    />
+
+    <!-- 5. 面板调优实时 Token 抽屉（挂载在 .inbox-v13-shell 内，禁止 Teleport to body） -->
+    <DsTokenDrawer
+      v-model:open="dsDrawerOpen"
+      :tokens="dsTokens"
+      :feed-progress-mode="feedProgressMode"
+      @update:feed-progress-mode="val => { feedProgressMode = val }"
+      @reset="restoreAllKpiCards"
     />
   </div>
 </template>
@@ -1648,8 +2136,8 @@ onBeforeUnmount(() => {
   --ib-font-mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
 
   --ib-rail-w: 60px;
-  --ib-mobile-rail-w: 300px;
-  --ib-mobile-rail-collapsed-w: 48px;
+  --ib-panel-w: 232px;
+  --ib-dock-h: 42px;
   --ib-sidebar-gap: 6px;
   --ib-topbar-h: 52px;
 
@@ -1680,12 +2168,6 @@ onBeforeUnmount(() => {
   --ib-sidebar-glass-border: rgba(255, 255, 255, 0.62);
   --ib-sidebar-chrome-bg: rgba(236, 241, 248, 0.36);
   --ib-sidebar-card-bg: rgba(248, 250, 253, 0.66);
-  /* 左侧 Hover 白灰悬浮子栏（不透明实底映射全站 --surface-card，防止透出背后页面文字） */
-  --ib-subpanel-bg: var(--surface-card);
-  --ib-subpanel-hd-bg: var(--surface-subtle);
-  --ib-subpanel-border: rgba(255, 255, 255, 0.88);
-  --ib-subpanel-ring: var(--border-strong);
-  --ib-subpanel-shadow: 0 18px 42px -10px rgba(15, 23, 42, 0.18), 0 4px 14px -4px rgba(15, 23, 42, 0.08);
 
   --ib-rail-bg: rgba(225, 231, 241, 0.46);
   --ib-rail-hover: rgba(37, 99, 235, 0.08);
@@ -1757,10 +2239,6 @@ onBeforeUnmount(() => {
   --ib-mono-err-fill: #f6e2e5;
   --ib-mono-err-stripe: #d48d98;
   --ib-mono-err-border: #ad6672;
-  --ib-mchip-bg: #fcfdff;
-  --ib-mchip-stroke: #181c24;
-  --ib-mchip-shadow: 0 3px 10px -3px rgba(15, 23, 42, 0.14), 0 1px 2px rgba(15, 23, 42, 0.08);
-  --ib-mchip-shadow-on: 0 5px 14px -3px rgba(37, 99, 235, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.22);
 
   --ib-text-primary: var(--text-primary);
   --ib-text-secondary: var(--text-secondary);
@@ -1804,20 +2282,8 @@ onBeforeUnmount(() => {
   --ib-status-violet-soft: rgba(98, 83, 135, 0.08);
 
   /* 原版 v13 极轻浅色角色晕染 + 透底半透明白板 */
-  --ib-mcard-owner-a: rgba(124, 96, 188, 0.08);
-  --ib-mcard-owner-b: rgba(255, 255, 255, 0.56);
-  --ib-mcard-owner-pill-bg: rgba(124, 96, 188, 0.11);
-  --ib-mcard-owner-pill-ink: #5d4a88;
 
-  --ib-mcard-ops-a: rgba(61, 125, 168, 0.08);
-  --ib-mcard-ops-b: rgba(255, 255, 255, 0.56);
-  --ib-mcard-ops-pill-bg: rgba(61, 125, 168, 0.11);
-  --ib-mcard-ops-pill-ink: #2f5f7e;
 
-  --ib-mcard-survey-a: rgba(74, 152, 126, 0.08);
-  --ib-mcard-survey-b: rgba(255, 255, 255, 0.56);
-  --ib-mcard-survey-pill-bg: rgba(74, 152, 126, 0.11);
-  --ib-mcard-survey-pill-ink: #2e6654;
 
   --ib-scard-hover-bg: #ffffff;
   --ib-bar-track: #e8ecf2;
@@ -1851,8 +2317,6 @@ onBeforeUnmount(() => {
   --ib-sidebar-glass-border: rgba(255, 255, 255, 0.12);
   --ib-sidebar-chrome-bg: rgba(31, 31, 35, 0.44);
   --ib-sidebar-card-bg: rgba(28, 28, 33, 0.68);
-  --ib-subpanel-border: rgba(255, 255, 255, 0.12);
-  --ib-subpanel-shadow: 0 20px 44px -8px rgba(0, 0, 0, 0.64), 0 4px 12px -2px rgba(0, 0, 0, 0.44);
 
   --ib-rail-bg: rgba(22, 22, 25, 0.56);
   --ib-rail-hover: rgba(59, 130, 246, 0.16);
@@ -1908,10 +2372,6 @@ onBeforeUnmount(() => {
   --ib-mono-err-fill: #472830;
   --ib-mono-err-stripe: #d48996;
   --ib-mono-err-border: #dfa0ab;
-  --ib-mchip-bg: rgba(245, 248, 255, 0.94);
-  --ib-mchip-stroke: #141820;
-  --ib-mchip-shadow: 0 3px 10px -2px rgba(0, 0, 0, 0.44);
-  --ib-mchip-shadow-on: 0 5px 14px -2px rgba(37, 99, 235, 0.52), 0 0 0 1px rgba(96, 165, 250, 0.32);
 
   --ib-accent: #3b82f6;
   --ib-accent-hover: #2563eb;
@@ -1929,20 +2389,8 @@ onBeforeUnmount(() => {
   --ib-status-violet: #aba0c9;
   --ib-status-violet-soft: rgba(171, 160, 201, 0.12);
 
-  --ib-mcard-owner-a: rgba(182, 162, 222, 0.10);
-  --ib-mcard-owner-b: rgba(25, 32, 48, 0.60);
-  --ib-mcard-owner-pill-bg: rgba(182, 162, 222, 0.18);
-  --ib-mcard-owner-pill-ink: #e4dbf6;
 
-  --ib-mcard-ops-a: rgba(124, 182, 217, 0.10);
-  --ib-mcard-ops-b: rgba(25, 32, 48, 0.60);
-  --ib-mcard-ops-pill-bg: rgba(124, 182, 217, 0.18);
-  --ib-mcard-ops-pill-ink: #d4ecf8;
 
-  --ib-mcard-survey-a: rgba(124, 197, 173, 0.10);
-  --ib-mcard-survey-b: rgba(25, 32, 48, 0.60);
-  --ib-mcard-survey-pill-bg: rgba(124, 197, 173, 0.18);
-  --ib-mcard-survey-pill-ink: #d0f0e4;
 
   --ib-scard-hover-bg: var(--surface-subtle);
   --ib-bar-track: var(--surface-subtle);
@@ -2306,31 +2754,38 @@ onBeforeUnmount(() => {
   100% { box-shadow: var(--ib-shadow-card); }
 }
 
-/* ==================== 1. 左侧 58px 图标轨 + Hover 白灰悬浮子栏 ==================== */
+/* ==================== 1. 左侧浮动双层 2 级侧边栏（60px 图标轨 + 232px 常驻二级菜单） ==================== */
 .ib-nav-sidebar {
   position: relative;
   flex: none;
   margin: var(--ib-sidebar-gap);
   height: calc(100% - var(--ib-sidebar-gap) * 2);
+  border-radius: var(--ib-radius-sidebar);
+  background: var(--ib-sidebar-glass-bg);
+  backdrop-filter: blur(26px) saturate(165%);
+  -webkit-backdrop-filter: blur(26px) saturate(165%);
+  box-shadow: var(--ib-shadow-sidebar), inset 0 1px 0 var(--ib-sidebar-glass-border), 0 0 0 1px var(--ib-sidebar-glass-border);
   display: flex;
-  overflow: visible;
-  z-index: 65;
+  overflow: hidden;
+  z-index: 45;
 }
 
 .ib-nav-rail {
   width: var(--ib-rail-w);
   flex: none;
   height: 100%;
-  border-radius: var(--ib-radius-sidebar);
   background: var(--ib-rail-bg);
-  backdrop-filter: blur(26px) saturate(165%);
-  -webkit-backdrop-filter: blur(26px) saturate(165%);
-  box-shadow: var(--ib-shadow-sidebar), inset 0 1px 0 var(--ib-sidebar-glass-border), 0 0 0 1px var(--ib-sidebar-glass-border);
+  border-right: 1px solid var(--ib-rail-border);
   display: flex;
   flex-direction: column;
   align-items: center;
   padding: 12px 0 14px;
   user-select: none;
+  transition: border-color 180ms var(--ib-ease-out);
+}
+
+.ib-nav-sidebar.is-collapsed .ib-nav-rail {
+  border-right-color: transparent;
 }
 
 .ib-rail-brand {
@@ -2387,8 +2842,7 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 
-.ib-rail-btn:hover,
-.ib-rail-btn.is-hovered:not(.on) {
+.ib-rail-btn:hover {
   background: var(--ib-rail-hover);
   color: var(--ib-rail-ink-hover);
 }
@@ -2460,8 +2914,7 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 
-.ib-rail-util:hover,
-.ib-rail-util.is-hovered:not(.on) {
+.ib-rail-util:hover {
   background: var(--ib-rail-hover);
   color: var(--ib-rail-ink-hover);
 }
@@ -2469,73 +2922,56 @@ onBeforeUnmount(() => {
 .ib-rail-util.on {
   background: var(--ib-rail-active-bg);
   color: var(--ib-rail-ink-active);
+  box-shadow: 0 6px 16px -4px var(--ib-rail-active-ring), 0 0 0 1px rgba(255, 255, 255, 0.14);
 }
 
-/* Hover 弹出白灰悬浮子栏（不透明实底 + 让出顶栏面包屑与状态条 + 左侧过渡桥防移入闪退） */
-.ib-hover-subpanel {
-  position: absolute;
-  left: calc(100% + 10px);
-  top: 0;
-  width: 246px;
-  max-height: calc(100% - var(--ib-sub-safe-top, 112px));
-  border-radius: var(--ib-radius-sidebar);
-  background: var(--ib-subpanel-bg);
-  border: 1px solid var(--ib-subpanel-border);
-  box-shadow: var(--ib-subpanel-shadow), 0 0 0 1px var(--ib-subpanel-ring);
+/* 第二层导航：常驻 232px 二级菜单栏（透明继承外框雾化玻璃，支持平滑折叠） */
+.ib-nav-panel {
+  width: var(--ib-panel-w);
+  flex: none;
+  height: 100%;
+  background: transparent;
   display: flex;
   flex-direction: column;
-  z-index: 70;
+  overflow: hidden;
+  transition: width 220ms var(--ib-ease-drawer);
 }
 
-/* 上延 64px 左侧透明过渡桥，确保从顶部按钮斜向右下方进入让位后的子栏不触发闪退 */
-.ib-hover-subpanel::before {
-  content: '';
-  position: absolute;
-  top: -64px;
-  bottom: -12px;
-  left: -16px;
-  width: 18px;
+.ib-nav-panel.is-collapsed {
+  width: 0;
 }
 
-.ib-sub-notch {
-  position: absolute;
-  left: -5px;
-  top: var(--ib-sub-notch-y, 24px);
-  width: 10px;
-  height: 10px;
-  margin-top: -5px;
-  transform: rotate(45deg);
-  background: var(--ib-subpanel-bg);
-  border-left: 1px solid var(--ib-subpanel-ring);
-  border-bottom: 1px solid var(--ib-subpanel-ring);
-  pointer-events: none;
+.ib-nav-panel-inner {
+  width: var(--ib-panel-w);
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
 
-.ib-sub-hd {
-  height: 44px;
+.ib-nav-panel .ib-panel-hd {
+  height: var(--ib-topbar-h);
   flex: none;
-  padding: 0 14px;
+  padding: 0 10px 0 14px;
   border-bottom: 1px solid var(--ib-border-hairline);
-  border-radius: var(--ib-radius-sidebar) var(--ib-radius-sidebar) 0 0;
-  background: var(--ib-subpanel-hd-bg);
+  background: var(--ib-sidebar-chrome-bg);
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
 }
 
 .ib-panel-hd-title {
   margin: 0;
   font-family: var(--ib-font-display);
-  font-size: 13.5px;
-  font-weight: 680;
+  font-size: 14px;
+  font-weight: 720;
   color: var(--ib-text-primary);
   white-space: nowrap;
 }
 
 .ib-panel-hd-meta {
   font-size: 12px;
-  font-weight: 560;
+  font-weight: 600;
   padding: 2px 7px;
   border-radius: var(--ib-radius-pill);
   background: var(--ib-surface-card);
@@ -2547,6 +2983,25 @@ onBeforeUnmount(() => {
 .ib-panel-hd-meta.ok { background: var(--ib-status-ok-soft); border-color: transparent; color: var(--ib-status-ok); }
 .ib-panel-hd-meta.danger { background: var(--ib-status-danger-soft); border-color: transparent; color: var(--ib-status-danger); }
 
+.ib-panel-fold-btn {
+  margin-left: auto;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: var(--ib-radius-control);
+  background: transparent;
+  color: var(--ib-text-muted);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  flex: none;
+}
+
+.ib-panel-fold-btn:hover {
+  background: var(--ib-surface-subtle);
+  color: var(--ib-text-primary);
+}
+
 .ib-sub-body {
   flex: 1;
   min-height: 0;
@@ -2554,21 +3009,53 @@ onBeforeUnmount(() => {
   padding: 10px 10px 12px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 11px;
 }
 
-.ib-sub-pop-enter-active {
-  transition: opacity 140ms var(--ib-ease-out), transform 160ms var(--ib-ease-out);
+.ib-panel-foot {
+  height: var(--ib-dock-h);
+  flex: none;
+  padding: 0 10px;
+  border-top: 1px solid var(--ib-border-hairline);
+  background: var(--ib-sidebar-chrome-bg);
+  display: flex;
+  align-items: center;
 }
 
-.ib-sub-pop-leave-active {
-  transition: opacity 100ms var(--ib-ease-out), transform 120ms var(--ib-ease-out);
+.ib-bridge-foot-btn {
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--ib-radius-control);
+  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--ib-text-secondary);
+  cursor: pointer;
 }
 
-.ib-sub-pop-enter-from,
-.ib-sub-pop-leave-to {
-  opacity: 0;
-  transform: translateX(-6px);
+.ib-bridge-foot-btn:hover {
+  background: var(--ib-sidebar-card-bg);
+  color: var(--ib-text-primary);
+}
+
+.ib-foot-idle {
+  white-space: nowrap;
+}
+
+.ib-foot-tag {
+  font-size: 12px;
+  font-weight: 660;
+  color: var(--ib-status-ok);
+  white-space: nowrap;
+}
+
+.ib-foot-tag.is-off {
+  color: var(--ib-status-warn);
 }
 
 .ib-panel-kpi-strip {
@@ -2962,7 +3449,7 @@ onBeforeUnmount(() => {
   box-shadow: var(--ib-shadow-item);
 }
 
-@container ibwork (max-width: 660px) {
+@container ibwork (max-width: 720px) {
   .ib-kbd {
     display: none;
   }
@@ -3189,408 +3676,229 @@ button.ib-hook-clause:hover {
   color: var(--ib-status-warn);
 }
 
-/* ==================== 3. 右侧镜像雾化浮动面板（300px / 折叠 48px） ==================== */
-.ib-mobile-rail {
-  width: var(--ib-mobile-rail-w);
+/* ==================== 3. Design System 三段式总览主舞台 ==================== */
+.ds-stage-overview {
   flex: none;
-  margin: var(--ib-sidebar-gap);
-  height: calc(100% - var(--ib-sidebar-gap) * 2);
-  background: var(--ib-sidebar-glass-bg);
-  backdrop-filter: blur(26px) saturate(165%);
-  -webkit-backdrop-filter: blur(26px) saturate(165%);
-  border-radius: var(--ib-radius-sidebar);
-  box-shadow: var(--ib-shadow-sidebar), inset 0 1px 0 var(--ib-sidebar-glass-border), 0 0 0 1px var(--ib-sidebar-glass-border);
   display: flex;
   flex-direction: column;
-  overflow: hidden;
-  z-index: 35;
-  transition: width 220ms var(--ib-ease-drawer);
-}
-
-.ib-mobile-rail.is-collapsed {
-  width: var(--ib-mobile-rail-collapsed-w);
-}
-
-.ib-mrail-collapsed-strip {
-  height: 100%;
-  padding: 12px 6px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-}
-
-.ib-mrail-expand-btn {
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
-  background: var(--ib-btn-sec-bg);
-  border: 1px solid var(--ib-btn-border);
-  box-shadow: var(--ib-shadow-btn);
-  color: var(--ib-text-primary);
-  display: grid;
-  place-items: center;
-  cursor: pointer;
-}
-
-.ib-mrail-vert-lbl {
-  writing-mode: vertical-rl;
-  font-size: 12px;
-  font-weight: 660;
-  color: var(--ib-text-secondary);
-  letter-spacing: 0.08em;
-}
-
-.ib-mrail-hd {
-  flex: none;
-  padding: 12px 13px 10px;
-  background: var(--ib-sidebar-chrome-bg);
-  border-bottom: 1px solid var(--ib-border-hairline);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.ib-mrail-title-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.ib-mrail-title-row h2 {
-  margin: 0;
-  font-family: var(--ib-font-display);
-  font-size: 14px;
-  font-weight: 760;
-  color: var(--ib-text-primary);
-  white-space: nowrap;
-}
-
-.ib-mrail-cnt {
-  font-family: var(--ib-font-mono);
-  font-size: 12px;
-  font-weight: 700;
-  padding: 1px 7px;
-  border-radius: var(--ib-radius-pill);
-  background: var(--ib-surface-subtle);
-  color: var(--ib-text-secondary);
-}
-
-.ib-mrail-scope-btn {
-  margin-left: auto;
-  height: 26px;
-  padding: 0 8px;
-  border-radius: var(--ib-radius-pill);
-  border: 1px solid var(--ib-btn-border);
-  background: var(--ib-btn-sec-bg);
-  color: var(--ib-text-primary);
-  font-size: 12px;
-  font-weight: 620;
-  cursor: pointer;
-}
-
-.ib-mrail-scope-btn.on {
-  background: var(--ib-accent-soft);
-  border-color: var(--ib-accent-border);
-  color: var(--ib-accent);
-}
-
-.ib-mrail-fold-btn {
-  margin-left: auto;
-  width: 28px;
-  height: 28px;
-  border: 0;
-  background: transparent;
-  border-radius: var(--ib-radius-control);
-  color: var(--ib-text-muted);
-  display: grid;
-  place-items: center;
-  cursor: pointer;
-}
-
-.ib-mrail-scope-btn + .ib-mrail-fold-btn {
-  margin-left: 0;
-}
-
-.ib-mrail-fold-btn:hover {
-  background: var(--ib-surface-subtle);
-  color: var(--ib-text-primary);
-}
-
-/* 原版 v13 角色过滤胶囊：白底黑线勾勒 + 柔和立体投影，选中反转黑底白字 */
-.ib-mrail-filters {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex-wrap: nowrap;
-}
-
-.ib-mrail-chip {
-  flex: 1;
+  gap: calc(14px * var(--ds-density, 1));
   min-width: 0;
-  height: 29px;
-  padding: 0 4px;
-  border-radius: var(--ib-radius-pill);
-  font-size: 12px;
-  font-weight: 640;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 3px;
-  border: 1px solid var(--ib-mchip-stroke);
-  background: var(--ib-mchip-bg);
-  color: var(--ib-mchip-stroke);
-  box-shadow: var(--ib-mchip-shadow);
-  white-space: nowrap;
-  cursor: pointer;
-  transition: transform 140ms var(--ib-ease-out), box-shadow 140ms var(--ib-ease-out);
 }
 
-.ib-mchip-cnt {
-  font-size: 10.5px;
-  font-weight: 600;
-  color: inherit;
-  opacity: 0.72;
-  line-height: 1;
-}
-
-.ib-mrail-chip:hover:not(.on) {
-  transform: translateY(-0.5px);
-  box-shadow: var(--ib-mchip-shadow-on);
-}
-
-.ib-mrail-chip.on {
-  background: var(--ib-ink-pill);
-  color: var(--ib-ink-pill-text);
-  border-color: var(--ib-ink-pill);
-  font-weight: 660;
-  box-shadow: var(--ib-mchip-shadow-on);
-}
-
-.ib-mrail-list {
+.ds-stage-overview.is-map-fs,
+.ds-stage-mid.is-map-fs,
+.ds-stage-mid-left.is-map-fs {
   flex: 1;
   min-height: 0;
-  overflow-y: auto;
-  padding: 10px 11px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
+  height: 100%;
+  gap: 0;
 }
 
-/* 原版 v13 右侧雾化信息卡：轻透白底 + 极轻角色晕染 + 柔和投影 */
-.ib-mcard {
+.ds-stage-mid.is-map-fs {
+  display: flex;
+  flex-direction: column;
+}
+
+.ds-stage-mid {
+  display: grid;
+  grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
+  gap: calc(14px * var(--ds-density, 1));
+  align-items: start;
+  min-width: 0;
+}
+
+.ds-stage-mid.is-single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/* 固定中段高度：底表位置不随上方面板内容增减而跳动；中左中右严格等高齐底 */
+.ds-stage-mid.is-fixed {
+  height: var(--ds-mid-height, 500px);
+  min-height: 0;
+  grid-template-columns: calc(var(--ds-split-pct, 58%) - 5px) 10px minmax(0, 1fr);
+  gap: 0;
+  align-items: stretch;
+}
+
+.ds-stage-mid.is-fixed > .ds-stage-mid-left,
+.ds-stage-mid.is-fixed > .ds-stage-mid-right {
+  height: 100%;
+  min-height: 0;
+}
+
+.ds-stage-overview:not(.is-map-fs) > .ds-stage-feed {
+  flex: none;
+  height: var(--ds-feed-height, 300px);
+  min-height: 0;
+}
+
+.ds-stage-mid-left,
+.ds-stage-mid-right,
+.ds-stage-feed {
+  min-width: 0;
+}
+
+.ds-stage-mid-left {
+  display: flex;
+  flex-direction: column;
+  gap: calc(8px * var(--ds-density, 1));
+}
+
+/* ==================== 三段式面板拖拽手柄 ==================== */
+.ds-resize-v,
+.ds-resize-h {
   position: relative;
-  flex: 0 0 auto;
-  width: 100%;
-  text-align: left;
-  padding: 11px 12px 10px;
-  border-radius: 13px;
-  border: 1px solid var(--ib-border-hairline);
-  background: var(--ib-sidebar-card-bg);
-  box-shadow: var(--ib-shadow-wing-item);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  cursor: pointer;
-  overflow: hidden;
-  transition: border-color 150ms var(--ib-ease-out), transform 150ms var(--ib-ease-out), box-shadow 150ms var(--ib-ease-out);
+  touch-action: none;
+  z-index: 2;
 }
 
-.ib-mcard.role-owner {
-  background: linear-gradient(145deg, var(--ib-mcard-owner-a) 0%, var(--ib-mcard-owner-b) 42%, var(--ib-sidebar-card-bg) 100%);
+.ds-resize-v {
+  min-width: 0;
+  height: 100%;
+  cursor: col-resize;
 }
 
-.ib-mcard.role-ops {
-  background: linear-gradient(145deg, var(--ib-mcard-ops-a) 0%, var(--ib-mcard-ops-b) 42%, var(--ib-sidebar-card-bg) 100%);
-}
-
-.ib-mcard.role-survey {
-  background: linear-gradient(145deg, var(--ib-mcard-survey-a) 0%, var(--ib-mcard-survey-b) 42%, var(--ib-sidebar-card-bg) 100%);
-}
-
-.ib-mcard:hover {
-  transform: translateY(-1px);
-  border-color: var(--ib-border-strong);
-  box-shadow: var(--ib-shadow-float);
-}
-
-.ib-mcard.is-sel {
-  border-color: var(--ib-ink-pill);
-  box-shadow: 0 0 0 2px var(--ib-ink-pill), var(--ib-shadow-float);
-}
-
-.ib-mcard-arrival {
-  --arrival-color: #d97706;
-  --arrival-width: 1px;
-  --arrival-strength: 66%;
-  --arrival-blur: 17px;
-  --arrival-glow: 27%;
+.ds-resize-v::after {
+  content: '';
   position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  pointer-events: none;
-  box-shadow:
-    inset 0 0 0 var(--arrival-width) color-mix(in srgb, var(--arrival-color) var(--arrival-strength), transparent),
-    inset 0 0 var(--arrival-blur) color-mix(in srgb, var(--arrival-color) var(--arrival-glow), transparent);
-  animation: ib-mobile-arrival 2600ms ease-out both;
+  left: 50%;
+  top: 50%;
+  width: 3px;
+  height: 44px;
+  border-radius: 999px;
+  background: var(--ds-border-strong, var(--ib-border-strong, rgba(24, 24, 27, 0.18)));
+  transform: translate(-50%, -50%);
+  transition: background-color 140ms ease-out, height 140ms ease-out;
 }
 
-.ib-mcard-arrival[data-severity='high'] {
-  --arrival-color: #dc2626;
-  --arrival-width: 2px;
-  --arrival-strength: 95%;
-  --arrival-blur: 24px;
-  --arrival-glow: 38%;
+.ds-resize-v:hover::after,
+.ds-resize-v.is-active::after {
+  height: 76px;
+  background: var(--ds-accent, var(--ib-accent, #2563eb));
 }
 
-.ib-mcard-arrival[data-severity='low'] {
-  --arrival-color: #3b82f6;
-  --arrival-strength: 44%;
-  --arrival-blur: 9px;
-  --arrival-glow: 18%;
+.ds-resize-h {
+  flex: none;
+  height: 10px;
+  margin-block: calc(-8px * var(--ds-density, 1));
+  cursor: row-resize;
 }
 
-@keyframes ib-mobile-arrival {
-  0%, 77% { opacity: 1; }
-  100% { opacity: 0; }
+.ds-resize-h::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 56px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--ds-border-strong, var(--ib-border-strong, rgba(24, 24, 27, 0.18)));
+  transform: translate(-50%, -50%);
+  transition: background-color 140ms ease-out, width 140ms ease-out;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .ib-mcard-arrival { animation: none; }
+.ds-resize-h:hover::after,
+.ds-resize-h.is-active::after {
+  width: 96px;
+  background: var(--ds-accent, var(--ib-accent, #2563eb));
 }
 
-.ib-mcard-top {
+.ds-matrix-filter-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
+  padding: calc(7px * var(--ds-density, 1)) calc(12px * var(--ds-density, 1));
+  border: 1px solid var(--ds-border, var(--ib-border-hairline));
+  border-radius: var(--ds-radius-control, 8px);
+  background: var(--ds-surface, var(--ib-surface-card));
+  color: var(--ds-text-2, var(--ib-text-secondary));
+  font-size: calc(12px * var(--ds-font-scale, 1));
 }
 
-.ib-mcard-id-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 22px;
-  padding: 0 8px;
-  border-radius: var(--ib-radius-pill);
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--ib-text-secondary);
-  background: var(--ib-surface-subtle);
-  white-space: nowrap;
-}
-
-.ib-mcard.role-owner .ib-mcard-id-badge { background: var(--ib-mcard-owner-pill-bg); color: var(--ib-mcard-owner-pill-ink); }
-.ib-mcard.role-ops .ib-mcard-id-badge { background: var(--ib-mcard-ops-pill-bg); color: var(--ib-mcard-ops-pill-ink); }
-.ib-mcard.role-survey .ib-mcard-id-badge { background: var(--ib-mcard-survey-pill-bg); color: var(--ib-mcard-survey-pill-ink); }
-
-.ib-mcard-time {
-  font-family: var(--ib-font-mono);
-  font-size: 11.5px;
-  color: var(--ib-text-muted);
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.ib-mcard-title {
-  font-size: 13px;
-  font-weight: 660;
-  line-height: 1.38;
-  color: var(--ib-text-primary);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-
-.ib-mcard-loc {
+.ds-mf-label {
   min-width: 0;
-  flex: 1;
-  font-size: 12px;
-  color: var(--ib-text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.ib-mcard-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  margin-top: 2px;
-}
-
-.ib-mcard-pill {
-  height: 23px;
-  padding: 0 9px;
-  border-radius: var(--ib-radius-pill);
-  background: var(--ib-surface-subtle);
-  border: 1px solid var(--ib-border-hairline);
-  box-shadow: var(--ib-shadow-wing-item);
-  font-size: 12px;
-  font-weight: 620;
-  color: var(--ib-text-secondary);
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  white-space: nowrap;
+.ds-mf-reset {
   flex: none;
-}
-
-.ib-mcard-st-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 999px;
-  background: var(--ib-text-muted);
-  flex: none;
-}
-
-.ib-mcard-pill.is-issue { background: var(--ib-status-danger-fill); color: var(--ib-on-danger); }
-.ib-mcard-pill.is-issue .ib-mcard-st-dot { background: var(--ib-status-danger-dot); }
-.ib-mcard-pill.is-unread { background: var(--ib-status-sky-soft); color: var(--ib-status-sky); }
-.ib-mcard-pill.is-unread .ib-mcard-st-dot { background: var(--ib-status-sky); }
-.ib-mcard-pill.is-pending { background: var(--ib-status-warn-fill); color: var(--ib-on-warn); }
-.ib-mcard-pill.is-pending .ib-mcard-st-dot { background: var(--ib-status-warn-dot); }
-.ib-mcard-pill.is-needmore { background: var(--ib-status-warn-fill); color: var(--ib-on-warn); }
-.ib-mcard-pill.is-needmore .ib-mcard-st-dot { background: var(--ib-status-warn-dot); }
-.ib-mcard-pill.is-awaiting { background: var(--ib-status-violet-soft); color: var(--ib-status-violet); }
-.ib-mcard-pill.is-awaiting .ib-mcard-st-dot { background: var(--ib-status-violet); }
-.ib-mcard-pill.is-closed { color: var(--ib-text-muted); }
-.ib-mcard-pill.is-closed .ib-mcard-st-dot { background: var(--ib-status-ok-fill); }
-
-.ib-mrail-more-btn {
-  width: 100%;
-  height: 30px;
-  border-radius: 8px;
-  border: 1px dashed var(--ib-border-strong);
+  padding: 3px 8px;
+  border: 1px solid var(--ds-border-strong, var(--ib-border-strong));
+  border-radius: var(--ds-radius-pill, 999px);
   background: transparent;
-  color: var(--ib-text-secondary);
-  font-size: 12px;
-  font-weight: 500;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
+  color: var(--ds-accent, var(--ib-accent));
+  font: inherit;
+  font-size: calc(11px * var(--ds-font-scale, 1));
+  font-weight: 550;
   cursor: pointer;
-  flex: none;
 }
 
-.ib-mrail-more-btn:hover {
-  background: var(--ib-surface-subtle);
-  color: var(--ib-text-primary);
+.ds-mf-reset:hover {
+  background: var(--ds-accent-soft, var(--ib-accent-soft));
 }
 
-.ib-mrail-empty {
-  padding: 26px 12px;
+/* 窄屏安全降级：纵排且左右各自固定高度独立滚动，不溢出 */
+@container ibstage (max-width: 1100px) {
+  .ds-stage-mid,
+  .ds-stage-mid.is-fixed {
+    height: auto;
+    min-height: 0;
+    grid-template-columns: minmax(0, 1fr);
+    gap: calc(10px * var(--ds-density, 1));
+  }
+
+  .ds-stage-mid .ds-resize-v { display: none; }
+
+  .ds-stage-mid.is-fixed > .ds-stage-mid-left,
+  .ds-stage-mid.is-fixed > .ds-stage-mid-right {
+    height: var(--ds-mid-height, 500px);
+    min-height: 0;
+  }
+}
+
+.ib-main-stage > :deep(:has(> .ib-empty-plain)) {
+  flex: 1 0 auto;
+}
+
+.inbox-v13-shell :deep(.ib-empty-plain) {
+  flex: 1 0 auto;
   display: flex;
   flex-direction: column;
   align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 18px 10px;
+  color: var(--ib-text-secondary);
   text-align: center;
-  gap: 8px;
-  color: var(--ib-text-muted);
-  font-size: 12px;
+  overflow-wrap: anywhere;
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+.inbox-v13-shell :deep(.ib-empty-plain strong) {
+  font-weight: 500;
+}
+
+.inbox-v13-shell :deep(.ib-empty-plain .ib-empty-acts) {
+  margin: 0;
+}
+
+.inbox-v13-shell :deep(.ib-empty-plain button) {
+  padding: 3px 5px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.inbox-v13-shell :deep(.ib-empty-plain button:hover) {
+  color: var(--ib-text-primary);
 }
 
 /* 动效降级：系统开启减少动态效果时取消位移/缩放动画，保留状态切换的即时视觉反馈 */
@@ -3606,15 +3914,11 @@ button.ib-hook-clause:hover {
   }
 
   .inbox-v13-shell :deep(.ib-scard:hover),
-  .inbox-v13-shell :deep(.ib-mcard:hover),
   .inbox-v13-shell :deep(.ib-pill:hover),
   .inbox-v13-shell :deep(.ib-bay-tile:hover),
   .inbox-v13-shell :deep(.ib-hook-clause:hover),
-  .inbox-v13-shell :deep(.ib-mrail-chip:hover),
   .inbox-v13-shell :deep(.ib-rail-brand:active),
-  .inbox-v13-shell :deep(.ib-qst-btn:active),
-  .inbox-v13-shell :deep(.ib-sub-pop-enter-from),
-  .inbox-v13-shell :deep(.ib-sub-pop-leave-to) {
+  .inbox-v13-shell :deep(.ib-qst-btn:active) {
     transform: none !important;
   }
 }

@@ -1,6 +1,8 @@
 // 选址方案纯前端导出工具（A1）：
 // 将 PostgreSQL 返回的方案对象与 snapshot 快照序列化为结构化 JSON 或 Excel 兼容的 UTF-8 BOM CSV。
 
+import { coverageLabel, coverageReportRows, formatGain } from './planCoverage.js'
+
 const CSV_HEADERS = [
   '方案ID',
   '方案名称',
@@ -14,6 +16,8 @@ const CSV_HEADERS = [
   '经度',
   '纬度',
   '备注',
+  '覆盖口径',
+  '建前 / 建后 / 总量与增益',
   '所属研究区',
 ]
 
@@ -103,6 +107,9 @@ export function serializePlanToCsv(plan) {
     ? payload.candidates
     : [{ id: '', name: '', type: '', lng: '', lat: '' }]
 
+  const coverage = payload.snapshot.coverage
+  const details = coverageReportRows(coverage, {}).map(row =>
+    `${row.label}：${row.detail}（${formatGain(row.gain)}）`).join('；')
   const lines = [
     CSV_HEADERS.map(escapeCsvCell).join(','),
     ...rows.map((cand) => [
@@ -118,6 +125,8 @@ export function serializePlanToCsv(plan) {
       cand.lng,
       cand.lat,
       payload.note,
+      coverageLabel(coverage?.basis),
+      details,
       payload.region,
     ].map(escapeCsvCell).join(',')),
   ]

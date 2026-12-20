@@ -1,7 +1,9 @@
 """移动端报错单路由测试（含免登录上报、CL-PROTO/1.0 鉴权与幂等去重、照片预览、配对二维码与权限校验）。"""
 import base64
+import json
 from contextlib import contextmanager
-from unittest.mock import patch
+from datetime import datetime, timezone
+from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
 
@@ -98,6 +100,46 @@ def test_error_reports_list_and_unread_require_auth():
     assert res_list.status_code in (401, 503)
     assert res_unread.status_code in (401, 503)
     assert res_pair.status_code in (401, 503)
+    assert client.get("/api/error-reports/reliability-history").status_code in (401, 503)
+
+
+def test_reliability_history_is_anonymous_and_not_truncated(monkeypatch):
+    monkeypatch.setitem(app.dependency_overrides, require_auth, lambda: {"username": "tester"})
+    conn = MagicMock()
+    cursor = conn.cursor.return_value.__enter__.return_value
+    created = datetime(2026, 12, 17, 1, tzinfo=timezone.utc)
+    accepted = datetime(2026, 12, 17, 3, tzinfo=timezone.utc)
+    row = ("st", "站", "D01", "device_fault", "private-device", created)
+    cursor.fetchall.return_value = [
+        (*row, True, False, None, False, "[]"),
+        (*row, False, True, accepted, True, "[]"),
+        (*row, False, True, None, True, "[]"),
+        (*row, False, True, None, False, '["WRONG_BAY"]'),
+        (*row, False, True, None, False, '["false_alarm"]'),
+        ("st", "站", "A01", "occupied", "", created, False, False, None, False, "[]"),
+        *[("st", "站", "D01", "offline", f"device-{i}", created, False, False, None, False, "[]")
+          for i in range(100)],
+    ]
+    with patch("backend.routers.error_reports.get_db_connection") as factory, patch(
+        "backend.error_reports.ensure_error_reports_table",
+    ):
+        factory.return_value.__enter__.return_value = conn
+        response = client.get("/api/error-reports/reliability-history")
+    assert response.status_code == 200
+    assert "LIMIT" not in cursor.execute.call_args.args[0].upper()
+    assert "private-device" not in response.text
+    items = response.json()
+    assert len(items) == 104
+    assert items[0] == {
+        "station_id": "st", "station_name": "站", "bay_id": "D01", "category": "device_fault",
+        "created_at": created.isoformat(), "device_key": 1, "verified": True,
+        "accepted_at": None, "resolved": False,
+    }
+    assert items[1]["device_key"] == items[0]["device_key"]
+    assert items[1]["verified"] and items[1]["accepted_at"] == accepted.isoformat()
+    assert items[2]["verified"] and items[2]["resolved"] and items[2]["accepted_at"] is None
+    assert items[3]["device_key"] is None and not items[3]["verified"]
+    assert len({item["device_key"] for item in items[4:]}) == 100
 
 
 def test_authenticated_error_reports_crud_flow():
@@ -142,6 +184,10 @@ def test_authenticated_error_reports_crud_flow():
             assert r_read.json() == {"marked_count": 2, "unread_count": 0}
 
         with patch("backend.routers.error_reports.get_db_connection", _fake_conn), patch(
+            "backend.routers.error_reports.get_error_report_by_ref", return_value=_sample_report(1),
+        ), patch(
+            "backend.routers.error_reports.cancel_dispatches_for_station", return_value=[],
+        ), patch(
             "backend.routers.error_reports.delete_error_report",
             return_value=True,
         ):
@@ -292,6 +338,9 @@ def test_ops_after_photos_dispatch_and_surveys_collab_flow(tmp_path, monkeypatch
         "operator_id": "ops_weidu_01",
     }
     with patch("backend.routers.error_reports.get_db_connection", _fake_conn), patch(
+        "backend.routers.error_reports.get_error_report_by_ref",
+        return_value={**reported, "assignee_staff_id": "ops"},
+    ), patch("backend.routers.error_reports._mobile_actor", return_value={"staff_id": "ops", "display_name": "运维"}), patch(
         "backend.routers.error_reports.update_error_report",
         return_value=reported,
     ) as mock_upd, patch(
@@ -310,7 +359,7 @@ def test_ops_after_photos_dispatch_and_surveys_collab_flow(tmp_path, monkeypatch
             "/api/v1/fault-reports/CL-1208-108",
             headers={"X-Pair-Token": "CL7766"},
             json={
-                "status": "DISPATCHED",
+                "status": "ACKED",
                 "pc_remark": "现场已更换锁扣并通电复测",
                 "after_photos": [{"data_url": f"data:image/png;base64,{_TINY_PNG_B64}"}],
                 "repair_actions": ["重启充电桩", "更换枪头锁扣"],
@@ -323,13 +372,14 @@ def test_ops_after_photos_dispatch_and_surveys_collab_flow(tmp_path, monkeypatch
         assert item["after_photo_urls"] == ["/api/v1/fault-reports/CL-1208-108/after-photos/0"]
         assert item["repair_actions"] == ["重启充电桩", "更换枪头锁扣"]
         assert item["operator_id"] == "ops_weidu_01"
-        assert "after_photo_urls_json" in mock_upd.call_args[0][2]
+        proof_url = json.loads(mock_upd.call_args[0][2]["after_photo_urls_json"])[0]
+        assert proof_url.startswith("/api/v1/fault-reports/CL-1208-108-")
         assert "dispatch_stage" not in mock_upd.call_args[0][2]
         # 手机端不得替 PC 消除未读红点，也不得让调用方误以为状态已推进
         assert "is_read" not in mock_upd.call_args[0][2]
         assert body["stage_applied"] is False
         assert body["pending_pc_confirmation"] is True
-        assert body["requested_status"] == "DISPATCHED"
+        assert body["requested_status"] == "ACKED"
         assert item["bay_sealed"] is True
         mock_siblings.assert_not_called()
 
@@ -349,7 +399,7 @@ def test_ops_after_photos_dispatch_and_surveys_collab_flow(tmp_path, monkeypatch
         assert mock_upd.call_args[0][2]["dispatch_stage"] == "ACKED"
         assert mock_upd.call_args[0][2]["is_read"] is True
 
-    r_after = client.get("/api/v1/fault-reports/CL-1208-108/after-photos/0")
+    r_after = client.get(proof_url)
     assert r_after.status_code == 200
     assert r_after.headers["content-type"].startswith("image/png")
 
@@ -428,7 +478,8 @@ def test_ops_after_photos_dispatch_and_surveys_collab_flow(tmp_path, monkeypatch
             assert r_hist.status_code == 200
             assert len(r_hist.json()["history"]) == 1
 
-            r_cancel = client.post("/api/v1/dispatch/cancel?task_id=9", headers={"X-Pair-Token": "CL7766"})
+            with patch("backend.routers.error_reports.read_session_from_request", return_value={"username": "admin"}):
+                r_cancel = client.post("/api/v1/dispatch/cancel?task_id=9", headers={"X-Pair-Token": "CL7766"})
             assert r_cancel.status_code == 200
             assert r_cancel.json()["dispatch"]["active"] is False
         finally:
@@ -515,3 +566,36 @@ def test_ops_after_photos_dispatch_and_surveys_collab_flow(tmp_path, monkeypatch
         finally:
             app.dependency_overrides.pop(require_auth, None)
 
+
+def test_sealed_bay_requires_repair_photo_and_desktop_acceptance():
+    sealed = {**_sample_report(), "bay_sealed": True, "after_photo_urls": [" "]}
+    app.dependency_overrides[require_auth] = lambda: {"username": "tester"}
+    try:
+        with patch("backend.routers.error_reports.get_db_connection", _fake_conn), patch(
+            "backend.routers.error_reports.get_error_report_by_ref", return_value=sealed,
+        ) as lookup, patch("backend.routers.error_reports.update_error_report") as update, patch(
+            "backend.routers.error_reports.delete_error_report",
+        ) as delete, patch("backend.routers.error_reports.cancel_dispatches_for_station", return_value=[]), patch("backend.routers.error_reports.resolve_sibling_bay_reports", return_value=[]), patch(
+            "backend.routers.error_reports.read_session_from_request", return_value={"username": "tester"},
+        ):
+            url = "/api/error-reports/1"
+            for payload in ({"status": "resolved"}, {"dispatch_stage": "RESOLVED"}, {"bay_sealed": False}):
+                assert client.patch(url, json=payload).status_code == 409
+            assert client.delete(url).status_code == 409
+            assert client.patch("/api/v1/fault-reports/1", json={"status": "RESOLVED"}).status_code == 409
+            assert lookup.call_args.kwargs["for_update"]
+            update.assert_not_called()
+            delete.assert_not_called()
+            sealed["after_photo_urls"] = ["/after-photos/0"]
+            assert client.patch(url, json={"bay_sealed": False}).status_code == 409
+            assert client.patch(url, json={"dispatch_stage": "RESOLVED"}).status_code == 409
+            sealed.update(repair_note="复测", repair_submitted_at="2026-12-17")
+            update.return_value = _sample_report(status="resolved", dispatch_stage="RESOLVED")
+            assert client.patch(url, json={"dispatch_stage": "RESOLVED"}).status_code == 200
+            assert update.call_args.args[2]["status"] == "resolved"
+            assert update.call_args.args[2]["repair_accepted_at"].tzinfo is timezone.utc
+            sealed.update(dispatch_stage="RESOLVED", status="resolved", bay_sealed=False)
+            assert client.patch(url, json={"dispatch_stage": "RESOLVED"}).status_code == 200
+            assert "repair_accepted_at" not in update.call_args.args[2]
+    finally:
+        app.dependency_overrides.pop(require_auth, None)

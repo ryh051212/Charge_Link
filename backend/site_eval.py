@@ -180,3 +180,8 @@ def evaluate_site_point(params: dict[str, Any]) -> dict[str, Any]:
 def evaluate_district_buildable(params: dict[str, Any]) -> dict[str, Any]:
     """向常驻选址评估工作进程发送全区可建空间轮廓请求并返回 GeoJSON 汇总。"""
     return _call_worker({"action": "district_buildable", "params": params})
+
+
+def evaluate_station_travel(scenario: str, region: str) -> dict[str, Any]:
+    """复用选址路网，返回按网格和既有站索引的车程分钟数。"""
+    return _call_worker({"action": "station_travel", "params": {"scenario": scenario, "region": region}})

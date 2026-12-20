@@ -91,6 +91,7 @@ test('buildLiveChargingStations3D 近景采用无棚顶车位建模并展示逐�
         station_id: 'st_outdoor',
         station_name: '胖东来露天快充站',
         bay_id: 'D04',
+        bay_sealed: true,
         status: 'pending',
         dispatch_stage: 'OPEN',
         fault_labels: ['无法启动'],

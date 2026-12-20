@@ -67,6 +67,17 @@ export async function fetchUnreadErrorReportCount({ signal } = {}) {
   return Number(data?.unread_count) || 0
 }
 
+export async function fetchReliabilityHistory({ signal } = {}) {
+  const res = await fetch('/api/error-reports/reliability-history', {
+    credentials: 'same-origin',
+    cache: 'no-store',
+    signal,
+  })
+  const items = await parseJsonOrThrow(res, '加载可靠度历史失败')
+  if (!Array.isArray(items)) throw new Error('可靠度历史响应格式错误')
+  return items
+}
+
 export async function fetchErrorReports({
   status = '',
   unreadOnly = false,
@@ -94,6 +105,7 @@ export async function submitMobileErrorReport(payload, { signal } = {}) {
   const res = await fetch('/api/mobile/error-reports', {
     method: 'POST',
     headers: DEFAULT_HEADERS,
+    credentials: 'same-origin',
     body: JSON.stringify(payload),
     signal,
   })
@@ -220,6 +232,22 @@ export async function updateBayLock(lockRef, payload, { signal } = {}) {
   return parseJsonOrThrow(res, '更新锁桩状态失败')
 }
 
+export async function fetchCollabStaff({ role, status, signal } = {}) {
+  const query = new URLSearchParams()
+  if (role) query.set('role', role)
+  if (status) query.set('status', status)
+  const res = await fetch('/api/collab/staff' + (query.size ? '?' + query : ''), {
+    credentials: 'include', cache: 'no-store', signal,
+  })
+  return parseJsonOrThrow(res, '外业人员加载失败')
+}
+export async function updateCollabStaff(staffId, payload, { signal } = {}) {
+  const res = await fetch(`/api/collab/staff/${encodeURIComponent(staffId)}`, {
+    method: 'PATCH', headers: DEFAULT_HEADERS, credentials: 'include',
+    body: JSON.stringify(payload), signal,
+  })
+  return parseJsonOrThrow(res, '人员审核失败')
+}
 export async function fetchCollabDispatch({ limit = 20, signal } = {}) {
   const res = await fetch(`/api/collab/dispatch?limit=${encodeURIComponent(limit)}`, {
     credentials: 'same-origin',
@@ -237,7 +265,7 @@ export async function pushCollabDispatch(payload, { signal } = {}) {
     body: JSON.stringify(payload),
     signal,
   })
-  return parseJsonOrThrow(res, '下发动态改道调度失败')
+  return parseJsonOrThrow(res, '发送车主通知失败')
 }
 
 export async function cancelCollabDispatch(taskId = null, { signal } = {}) {
@@ -342,6 +370,8 @@ export function openErrorReportEventStream({
   }
 
   const eventNames = [
+    'staff.registered',
+    'staff.updated',
     'fault.created',
     'fault.updated',
     'fault.deleted',

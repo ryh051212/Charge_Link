@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 // 导入高德 JS API 2.0 单例加载器
 import { loadAMapSDK } from '../config/amapLoader.js'
 // 导入高德多套官方底图预设、坐标纠偏与核心工具
@@ -30,11 +30,12 @@ import { findStationInList } from '../../service/composables/useMobileCollabStat
 import { useDemandMapLayers } from '../composables/useDemandMapLayers.js'
 import { useServiceMapLayers } from '../../service/composables/useServiceMapLayers.js'
 import { useSiteMapLayers } from '../../sites/composables/useSiteMapLayers.js'
-// 导入底图切换、全画布 3D 沙盘、2D 参考小地图与主地图卷帘组件
+// 导入底图切换，以及按需懒加载的 3D 沙盘、2D 参考小地图与主地图卷帘组件（首屏 2D 不加载 MapLibre）
+import RubberSegment from '../../../shared/components/RubberSegment.vue'
 import MapBasemapSwitcher from './MapBasemapSwitcher.vue'
-import Weidu3DCityCanvas from './Weidu3DCityCanvas.vue'
-import Mini2DReferenceMap from './Mini2DReferenceMap.vue'
-import SiteCurtainOverlay from '../../sites/components/SiteCurtainOverlay.vue'
+const Weidu3DCityCanvas = defineAsyncComponent(() => import('./Weidu3DCityCanvas.vue'))
+const Mini2DReferenceMap = defineAsyncComponent(() => import('./Mini2DReferenceMap.vue'))
+const SiteCurtainOverlay = defineAsyncComponent(() => import('../../sites/components/SiteCurtainOverlay.vue'))
 import { createDefault3DConfig, filterStationsInViewport } from '../models/map3dStyle.js'
 // 导入模板中用到的服务监控与选址常量/格式化函数
 import { formatStationShortTitle } from '../../service/models/serviceLiveStatus.js'
@@ -115,7 +116,7 @@ const props = defineProps({
     type: String,
     default: '',
   },
-  // CL-OPS-STD v1.0 跨模块运营封锁联动快照（服务 10 分钟覆盖 / 常障需求折损 / 新增选址双因子补盲）
+  // CL-OPS-STD v2.0 跨模块运营封锁联动快照（有效服务能力与长期可靠供给）
   operationalImpact: {
     type: Object,
     default: null,
@@ -151,6 +152,7 @@ const emit = defineEmits([
   'scan-around-demand-grid',
   'panel-context-change',
   'service-map-context',
+  'toggle-live-traffic',
   'select-site-candidate',
   'place-site-in-buffer',
   'select-contour-region',
@@ -183,7 +185,17 @@ const ERROR_TOAST_DURATION_MS = 5000
 // 【状态区 1：DOM 引用、地图核心实例与弹窗投影坐标】
 const mapStageEl = ref(null)
 const mapContainerEl = ref(null)
+const hasEntered3D = ref(false)
 const weidu3dRef = ref(null)
+let pending3DEnterCamera = null
+
+watch(weidu3dRef, (instance) => {
+  if (instance && pending3DEnterCamera && is3DMode.value) {
+    const payload = pending3DEnterCamera
+    pending3DEnterCamera = null
+    instance.enterFrom2DCamera?.(payload)
+  }
+})
 const mapStageSize = ref({ width: 800, height: 540 })
 const selectedGridPixelPoint = ref(null)
 const selectedServiceStationPixelPoint = ref(null)
@@ -390,7 +402,6 @@ demandLayers = useDemandMapLayers({
   analysisGridSideM: () => props.activeRegionMeta?.analysis_grid_side_m ?? 500,
   getActiveGridOrigin: () => activeGridOrigin.value,
   getSiteShowDemandHex: () => siteLayers?.siteShowDemandHex.value ?? false,
-  getOperationalImpact: () => props.operationalImpact,
   getLocating: () => locating.value,
   userLocationWgs84: userLocationWgs84Proxy,
   fitDistrictBounds,
@@ -524,7 +535,8 @@ serviceLayers = useServiceMapLayers({
   is3DMode,
   getWeidu3DRef: () => weidu3dRef.value,
   getSiteSelectionContext: () => props.siteSelectionContext,
-  getSiteShowRoads: () => siteLayers?.siteShowRoads.value ?? false,
+  // 选址只显示高德路况，静态道路留给服务监控的「道路耗时」。
+  getSiteShowRoads: () => false,
   getSiteShowServiceVoronoi: () => siteLayers?.siteShowServiceVoronoi.value ?? false,
   getOperationalImpact: () => props.operationalImpact,
   rawStationsWgs84,
@@ -569,6 +581,7 @@ const {
   focusServiceStation,
   toggleStationsVisibility,
   showStationsOverlayGroup,
+  rebuildStationMarkersIfReady,
   loadWeiduStations,
   syncRoadNetworkStyles,
   syncVoronoiVisibility,
@@ -646,13 +659,9 @@ siteLayers = useSiteMapLayers({
   stationsVisible,
   poiVisible,
   enabledPoiCategories,
-  rawRoadSpeedsWgs84,
   serviceVoronoiPayload,
-  loadServiceRoadData,
-  syncRoadNetworkStyles,
   loadServiceVoronoiData,
   syncVoronoiVisibility,
-  syncStationMarkerStyles,
   setHexGridOverlayVisibility,
   flyToCoordinates,
   emitSelectSiteCandidate: id => emit('select-site-candidate', id),
@@ -663,7 +672,6 @@ siteLayers = useSiteMapLayers({
 
 const {
   siteActiveMode,
-  siteShowRoads,
   siteShowDemandHex,
   siteShowServiceVoronoi,
   siteShowSubstations,
@@ -673,7 +681,6 @@ const {
   curtainStageSize,
   syncCurtainStageSize,
   projectWgs84ToContainer,
-  toggleSiteRoads,
   toggleSiteDemandHex,
   toggleSiteServiceVoronoi,
   syncSubstationsVisibility,
@@ -681,12 +688,31 @@ const {
   toggleSiteSubstations,
   focusNearestSubstation,
   getSiteLayerState,
-  clearSiteSelectionOverlays,
-  syncSiteSelectionOverlays,
   focusSiteCandidate,
   focusSiteLocation,
-  resetLastFittedSiteZoneId,
 } = siteLayers
+
+const serviceModes = [
+  ...SERVICE_VORONOI_MODES.map(({ key, label, note }) => ({ value: key, label, title: note })),
+  { value: 'travel_time', label: '道路耗时' },
+]
+const serviceView = computed({
+  get: () => serviceActiveMode.value === 'travel_time' ? 'travel_time' : voronoiMode.value,
+  set(mode) {
+    if (mode === 'travel_time') setServiceMapMode(mode)
+    else setVoronoiMode(mode)
+  },
+})
+const siteModes = computed(() => SITE_MAP_MODES.map(({ key, label }) => ({
+  value: key,
+  label,
+  disabled: key === 'coverage_gain' && !props.siteSelectionContext?.activePlan,
+})))
+
+function selectSiteMode(mode) {
+  siteActiveMode.value = mode
+  emit('change-site-map-mode', mode)
+}
 
 // 5. 空间测量与 PostGIS 附近站检索 composable
 const measureLayers = useMapMeasureLayers({
@@ -750,7 +776,7 @@ const {
   },
 })
 
-// 6.5 运营封锁跨模块联动标注覆盖层（服务 10 分钟覆盖收缩 / 频繁封锁需求受抑 / 选址双因子补盲圈）
+// 6.5 运营封锁跨模块联动标注覆盖层（服务覆盖收缩与长期低可靠站点）
 const {
   renderOverlays: renderOpsImpactOverlays,
   clearOverlays: clearOpsImpactOverlays,
@@ -886,7 +912,6 @@ watch(
     boundaryLoading,
     stationsLoading,
     stationsError,
-    siteShowRoads,
     siteShowDemandHex,
     siteShowServiceVoronoi,
     siteShowSubstations,
@@ -1213,19 +1238,26 @@ function toggle3DMode() {
       zoom: targetZoom,
       bearing: -14,
     }
-    weidu3dRef.value?.enterFrom2DCamera?.({
+    const enterPayload = {
       lng: targetLng,
       lat: targetLat,
       zoom: targetZoom,
       pitch: 54,
       bearing: -14,
       focusStationId,
-    })
+    }
+    hasEntered3D.value = true
+    if (weidu3dRef.value?.enterFrom2DCamera) {
+      weidu3dRef.value.enterFrom2DCamera(enterPayload)
+    } else {
+      pending3DEnterCamera = enterPayload
+    }
     currentResolutionM.value = null
     currentZoom.value = targetZoom
     return
   }
 
+  pending3DEnterCamera = null
   const exitCam = weidu3dRef.value?.easeToFlatForExit?.()
   if (map) {
     if (exitCam && Number.isFinite(exitCam.lng) && Number.isFinite(exitCam.lat)) {
@@ -1458,99 +1490,56 @@ watch([activeGridOrigin, () => props.activeTab, mapLoaded], () => {
   focusGridOrigin()
 }, { flush: 'post' })
 
-watch(isSitesTab, nextSites => {
-  if (nextSites) {
-    setHexGridOverlayVisibility(siteShowDemandHex.value)
-    calloutOpen.value = false
-    void loadServiceRoadData()
-    void loadWeiduSubstations()
-    if (siteShowServiceVoronoi.value) {
-      void loadServiceVoronoiData()
-    }
-    syncStationMarkerStyles()
-    syncRoadNetworkStyles()
-    syncVoronoiVisibility()
-    syncSubstationsVisibility()
-    syncSiteSelectionOverlays({ fitView: true })
-  } else {
-    clearSiteSelectionOverlays()
-    syncSubstationsVisibility()
-    resetLastFittedSiteZoneId()
-    if (isDemandTab.value && hexGridVisible.value) {
-      setHexGridOverlayVisibility(true)
-    }
-    syncStationMarkerStyles()
-  }
-})
-
-watch(isMonitoringTab, nextMonitoring => {
-  if (nextMonitoring) {
-    savedDemandHexVisible = hexGridVisible.value
-    hexGridVisible.value = false
-    setHexGridOverlayVisibility(false)
-    calloutOpen.value = false
-    if (!stationsVisible.value) {
-      stationsVisible.value = true
-      showStationsOverlayGroup()
-    }
-    void loadServiceRoadData()
-    void loadServiceVoronoiData()
-  } else {
-    if (!(isSitesTab.value && siteShowServiceVoronoi.value)) {
-      abortVoronoiFetch()
-    }
-    hexGridVisible.value = savedDemandHexVisible
-    if (isDemandTab.value) {
-      setHexGridOverlayVisibility(savedDemandHexVisible)
-    }
+// 一次页签变更只处理一次离场和入场，图层统一读取最终状态。
+watch(() => props.activeTab, (tab, previous, onCleanup) => {
+  if (previous === 'monitoring') {
+    if (!isSitesTab.value || !siteShowServiceVoronoi.value) abortVoronoiFetch()
     selectedServiceStationId.value = ''
     selectedRoadOsmId.value = ''
+    hexGridVisible.value = savedDemandHexVisible
   }
-  syncStationMarkerStyles()
-  syncRoadNetworkStyles()
-  syncVoronoiVisibility()
-})
+  if (previous === 'inbox') sync2DSelectedStationHighlight(null)
 
-watch(isInboxTab, nextInbox => {
-  if (nextInbox) {
-    savedDemandHexVisible = hexGridVisible.value
-    setHexGridOverlayVisibility(false)
-    calloutOpen.value = false
+  if (tab === 'monitoring' || tab === 'inbox') {
+    if (tab === 'monitoring') {
+      savedDemandHexVisible = hexGridVisible.value
+      hexGridVisible.value = false
+    }
     if (!stationsVisible.value) {
       stationsVisible.value = true
       showStationsOverlayGroup()
     }
-    const targetId = props.inboxSelectedStationId
-    if (targetId) {
-      selected3DStationId.value = targetId
-      selectedServiceStationId.value = targetId
-      const matched = findStationByAnyId(targetId)
-      if (matched) sync2DSelectedStationHighlight(matched)
-    }
-  } else {
-    sync2DSelectedStationHighlight(null)
-    if (isDemandTab.value && savedDemandHexVisible) {
-      hexGridVisible.value = true
-      setHexGridOverlayVisibility(true)
-    }
   }
-  syncStationMarkerStyles()
-  syncRoadNetworkStyles()
-  syncVoronoiVisibility()
-  renderCollabOverlays()
-  renderOpsImpactOverlays()
+  if (tab !== 'demand') calloutOpen.value = false
+  if (tab === 'demand' && hexGridVisible.value) {
+    // 先让面板完成一帧绘制，再显示全区网格。切走或卸载会取消未执行的回调。
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        if (isDemandTab.value && hexGridVisible.value) setHexGridOverlayVisibility(true)
+      })
+    })
+    onCleanup(() => cancelAnimationFrame(frame))
+  } else {
+    setHexGridOverlayVisibility(isSitesTab.value && siteShowDemandHex.value)
+  }
+  if (tab === 'sites' || previous === 'sites') syncSubstationsVisibility()
+  if (tab === 'sites') void loadWeiduSubstations()
+  if (tab === 'sites' || tab === 'monitoring') {
+    void loadServiceRoadData()
+    if (tab === 'monitoring' || siteShowServiceVoronoi.value) void loadServiceVoronoiData()
+  } else {
+    syncRoadNetworkStyles()
+  }
 })
 
 watch(
-  () => props.inboxSelectedStationId,
-  (nextId) => {
-    if (!isInboxTab.value) return
+  [isInboxTab, () => props.inboxSelectedStationId],
+  ([inbox, nextId]) => {
+    if (!inbox) return
     const sid = String(nextId || '')
     selected3DStationId.value = sid
     selectedServiceStationId.value = sid
-    const matched = sid ? findStationByAnyId(sid) : null
-    sync2DSelectedStationHighlight(matched)
-    syncStationMarkerStyles()
+    sync2DSelectedStationHighlight(sid ? findStationByAnyId(sid) : null)
   },
 )
 
@@ -1619,7 +1608,7 @@ watch(
     siteLayers?.resetLastFittedSiteZoneId?.()
     emit('select-grid', null)
 
-    if (mapLoaded.value) {
+    if (mapLoaded.value || mapError.value) {
       void loadWeiduBoundary({ forceFit: true })
       void loadWeiduPois()
       void loadWeiduStations()
@@ -1742,25 +1731,15 @@ function focus3DStation(station) {
   }
 }
 
-function syncLiveTrafficLayer(visible = props.liveTrafficVisible) {
+const showLiveTrafficLayer = computed(() => props.liveTrafficVisible
+  && !is3DMode.value
+  && !(isMonitoringTab.value && serviceActiveMode.value === 'travel_time'))
+
+watch(showLiveTrafficLayer, function syncLiveTrafficLayer(visible) {
   if (!trafficLayer) return
-  if (visible && !is3DMode.value) {
-    trafficLayer.show()
-  } else {
-    trafficLayer.hide()
-  }
-}
-
-function setLiveTrafficVisible(nextVisible) {
-  syncLiveTrafficLayer(Boolean(nextVisible))
-}
-
-watch(
-  [() => props.liveTrafficVisible, is3DMode],
-  ([visible]) => {
-    syncLiveTrafficLayer(visible)
-  },
-)
+  if (visible) trafficLayer.show()
+  else trafficLayer.hide()
+})
 
 function resetDemandFilters() {
   resetPoiFilters()
@@ -1788,7 +1767,6 @@ defineExpose({
   togglePoiVisibility,
   togglePoiCategory,
   resetDemandFilters,
-  setLiveTrafficVisible,
   handleSelectSearchSuggestion,
   setServiceMapMode,
   setVoronoiMode,
@@ -1801,11 +1779,9 @@ defineExpose({
   set3DTopView,
   resetDistrictView,
   clearMeasurements,
-  toggleSiteRoads,
   toggleSiteDemandHex,
   toggleSiteServiceVoronoi,
   toggleSiteSubstations,
-  getSiteShowRoads: () => siteShowRoads.value,
   getSiteLayerState,
   clearServiceStation: clearSelectedServiceStation,
   retryPois: loadWeiduPois,
@@ -1845,6 +1821,9 @@ onMounted(async () => {
     }
   }
 
+  // 并行先拉取真实充电站点数据，避免等待外网高德 SDK 阻塞运维协同台与主地图共用站网状态
+  void loadWeiduStations()
+
   try {
     const AMap = await loadAMapSDK()
     if (isUnmounted || !mapContainerEl.value) return
@@ -1863,7 +1842,7 @@ onMounted(async () => {
       zIndex: 12,
       autoRefresh: true,
       interval: 180,
-      visible: Boolean(props.liveTrafficVisible && !is3DMode.value),
+      visible: showLiveTrafficLayer.value,
     })
     buildings3DLayer = new AMap.Buildings({
       zooms: [14, 20],
@@ -1916,14 +1895,17 @@ onMounted(async () => {
 
     if (isInboxTab.value) {
       stationsVisible.value = true
-      hexGridVisible.value = false
     }
     if (!isSitesTab.value && !isInboxTab.value) {
       locateUser({ isInitial: true })
     }
     void loadWeiduBoundary()
     void loadWeiduPois()
-    void loadWeiduStations()
+    if (stationsLoaded.value) {
+      rebuildStationMarkersIfReady()
+    } else if (!stationsLoading.value) {
+      void loadWeiduStations()
+    }
     if (isMonitoringTab.value) {
       void loadServiceRoadData()
       void loadServiceVoronoiData()
@@ -1936,7 +1918,11 @@ onMounted(async () => {
   } catch (error) {
     if (!isUnmounted) {
       mapError.value = error?.message || '高德地图 JS API 2.0 初始化失败，请检查密钥与网络连接'
-      void loadWeiduStations()
+      void loadWeiduBoundary()
+      void loadWeiduPois()
+      if (!stationsLoaded.value && !stationsLoading.value) {
+        void loadWeiduStations()
+      }
       if (isMonitoringTab.value) {
         void loadServiceRoadData()
       }
@@ -2025,8 +2011,9 @@ onBeforeUnmount(() => {
         @inspect-station="payload => emit('inspect-site-impact', payload)"
       />
 
-      <!-- 全画布浅灰/暗黑 3D 城市空间沙盘（点击 3D 按钮时平滑仰起切入，点击 2D 无缝回切高德平面地图） -->
+      <!-- 全画布浅灰/暗黑 3D 城市空间沙盘（首次切入 3D 时按需加载，之后常驻保活便于 2D/3D 无缝切换） -->
       <Weidu3DCityCanvas
+        v-if="hasEntered3D"
         ref="weidu3dRef"
         :active="is3DMode"
         :embedded="isInboxTab"
@@ -2082,31 +2069,13 @@ onBeforeUnmount(() => {
         role="region"
         aria-label="服务监控图层视图快捷切换"
       >
-        <div class="voronoi-seg-group" role="tablist" aria-label="视图模式">
-          <button
-            v-for="mode in SERVICE_VORONOI_MODES"
-            :key="mode.key"
-            type="button"
-            role="tab"
-            class="voronoi-seg-btn"
-            :class="{ 'is-active': serviceActiveMode === 'partition' && voronoiMode === mode.key }"
-            :aria-selected="serviceActiveMode === 'partition' && voronoiMode === mode.key"
-            :title="mode.note"
-            @click="setVoronoiMode(mode.key)"
-          >
-            <span>{{ mode.label }}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            class="voronoi-seg-btn"
-            :class="{ 'is-active': serviceActiveMode === 'travel_time' }"
-            :aria-selected="serviceActiveMode === 'travel_time'"
-            @click="setServiceMapMode('travel_time')"
-          >
-            <span>道路耗时</span>
-          </button>
-        </div>
+        <RubberSegment
+          v-model="serviceView"
+          class="map-view-segment"
+          role="tablist"
+          aria-label="视图模式"
+          :items="serviceModes"
+        />
 
         <template v-if="serviceActiveMode === 'partition'">
           <span v-if="!voronoiMeta" class="voronoi-meta-stat" role="status">当前情景服务区暂未就绪</span>
@@ -2130,54 +2099,25 @@ onBeforeUnmount(() => {
         role="region"
         aria-label="新增选址地图视图快捷切换"
       >
-        <div class="voronoi-seg-group" role="tablist" aria-label="选址视图模式">
-          <button
-            v-for="mode in SITE_MAP_MODES"
-            :key="mode.key"
-            type="button"
-            role="tab"
-            class="voronoi-seg-btn"
-            :class="{ 'is-active': siteDisplayedMode === mode.key }"
-            :aria-selected="siteDisplayedMode === mode.key"
-            :disabled="mode.key === 'coverage_gain' && !props.siteSelectionContext?.activePlan"
-            @click="() => { siteActiveMode = mode.key; emit('change-site-map-mode', mode.key) }"
-          >
-            <span>{{ mode.label }}</span>
-          </button>
-        </div>
-
-        <template v-if="!props.siteSelectionContext?.hasSavedRange">
-          <span v-if="props.siteSelectionContext?.pickingLoading" class="voronoi-meta-stat is-picking">
-            正在扫描 {{ props.siteSelectionContext?.searchRadiusM || 1000 }}m 缓冲可建区…
-          </span>
-          <span
-            v-else-if="siteDisplayedMode === 'blank_spots' && props.siteSelectionContext?.districtBuildableLoading"
-            class="voronoi-meta-stat is-picking"
-          >
-            正在绘制全区可建空间…
-          </span>
-          <span
-            v-else-if="siteDisplayedMode === 'blank_spots' && props.siteSelectionContext?.districtBuildable"
-            class="voronoi-meta-stat is-buildable-ok"
-          >
-            全区可建 {{ props.siteSelectionContext.districtBuildable.buildableRegionCount }} 片 · {{ props.siteSelectionContext.districtBuildable.buildableAreaKm2 }} km²（{{ props.siteSelectionContext.districtBuildable.buildableSharePct }}%）· 点击蓝区踏勘
-          </span>
-          <span
-            v-else-if="siteDisplayedMode === 'blank_spots' && props.siteSelectionContext?.districtBuildableError"
-            class="voronoi-meta-stat"
-          >
-            {{ props.siteSelectionContext.districtBuildableError }}
-          </span>
-        </template>
+        <RubberSegment
+          class="map-view-segment"
+          role="tablist"
+          aria-label="选址视图模式"
+          :items="siteModes"
+          :model-value="siteDisplayedMode"
+          :equal-slots="false"
+          :stretch="100" :squash="3" :glide="75" draggable
+          @update:model-value="selectSiteMode"
+        />
 
         <span class="pill-divider" aria-hidden="true"></span>
         <button
           type="button"
-          class="voronoi-seg-btn"
-          :class="{ 'is-active': siteShowRoads }"
-          :aria-pressed="siteShowRoads"
-          title="在新增选址地图上叠加分时道路拥堵情况"
-          @click="toggleSiteRoads"
+          class="voronoi-seg-btn traffic-toggle"
+          :class="{ 'is-active': props.liveTrafficVisible }"
+          :aria-pressed="props.liveTrafficVisible"
+          :title="props.liveTrafficSummary || '切换实时路况图层（高德实时拥堵，每 3 分钟自动刷新）'"
+          @click="emit('toggle-live-traffic')"
         >
           <span>道路情况</span>
         </button>
@@ -2387,7 +2327,7 @@ onBeforeUnmount(() => {
       </aside>
 
       <div
-        v-if="props.liveTrafficVisible && !is3DMode && !isInboxTab"
+        v-if="showLiveTrafficLayer && !isInboxTab"
         class="live-traffic-hud"
         role="status"
         aria-label="高德实时路况状态"
@@ -2592,25 +2532,6 @@ onBeforeUnmount(() => {
               <span class="rl-item"><i class="rl-line is-mild"></i>轻</span>
             </div>
           </div>
-
-          <template v-if="siteShowRoads">
-            <span class="service-legend-divider" aria-hidden="true"></span>
-            <div class="service-legend-section">
-              <span class="service-legend-title">情景路况（TTI）</span>
-              <span class="service-legend-entry">
-                <span class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.smooth.color }"></span>
-                <span>畅通</span>
-              </span>
-              <span class="service-legend-entry">
-                <span class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.slow.color }"></span>
-                <span>缓行</span>
-              </span>
-              <span class="service-legend-entry">
-                <span class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.congested.color }"></span>
-                <span>拥堵</span>
-              </span>
-            </div>
-          </template>
         </template>
 
         <template v-else-if="!serviceLegendCollapsed && isInboxTab">
@@ -3219,7 +3140,7 @@ onBeforeUnmount(() => {
 
 .live-traffic-hud {
   position: absolute;
-  top: 112px;
+  top: 120px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 26;
@@ -3242,7 +3163,7 @@ onBeforeUnmount(() => {
 .live-traffic-swatches {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 5px;
 }
 
 .live-traffic-swatches i {
@@ -3993,6 +3914,23 @@ onBeforeUnmount(() => {
   line-height: 1.35;
 }
 
+.map-view-segment {
+  --rs-track: rgba(15, 23, 42, 0.05);
+  --rs-thumb: #2563eb;
+  --rs-ink: #475569;
+  --rs-ink-active: #ffffff;
+  --rs-idle: 1;
+  --rs-pad: 11px;
+  --rs-weight: 600;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .voronoi-seg-btn.traffic-toggle {
+    transition: background-color 160ms var(--ease-out), color 160ms var(--ease-out), transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
+  }
+  .traffic-toggle:active { transform: scale(0.96); }
+}
+
 .voronoi-seg-group {
   display: inline-flex;
   align-items: center;
@@ -4079,11 +4017,6 @@ onBeforeUnmount(() => {
   width: 1px;
   height: 16px;
   background: rgba(15, 23, 42, 0.12);
-}
-
-.voronoi-meta-stat.is-picking {
-  color: #2563eb;
-  font-weight: 600;
 }
 
 .map-stage.is-site-picking,
@@ -5007,7 +4940,7 @@ onBeforeUnmount(() => {
   color: #6ee7b7;
 }
 
-/* CL-OPS-STD v1.0 跨模块运营联动地图标注胶囊 */
+/* CL-OPS-STD v2.0 跨模块运营联动地图标注胶囊 */
 :global(.cl-ops-map-tag) {
   display: inline-flex;
   align-items: center;

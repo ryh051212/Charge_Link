@@ -282,6 +282,7 @@ def list_regions_summary() -> dict[str, Any]:
             "center_wgs84": entry.get("center_wgs84"),
             "default_zoom": entry.get("default_zoom", 12),
             "ev_total_vehicles": entry.get("ev_total_vehicles"),
+            "asset_version": entry.get("asset_version") or "baseline",
             "is_simulated": bool(entry.get("is_simulated", False)),
             "is_default": region_id == default_region,
             "scale_tier": entry.get("scale_tier") or "district",

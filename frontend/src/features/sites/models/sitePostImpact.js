@@ -384,6 +384,7 @@ export function computeSpatialCoverageAndEquity({
 
   return {
     beforeCoveragePct: afterEval.baselineCoveragePct,
+    demandBasis: afterEval.demandBasis,
     afterCoveragePct: afterEval.planCoveragePct,
     gainPctPoints: afterEval.gainPctPoints,
     baselineBlindCount,

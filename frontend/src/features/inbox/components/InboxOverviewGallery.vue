@@ -4,10 +4,12 @@ import {
   buildStationMicroBar,
   FALLBACK_PHOTO_SVG,
   INBOX_ROLES,
+  isAbnormalStation,
 } from '../models/stationInboxModel.js'
 import { classifyStationVisualScene } from '../models/stationCoverMatcher.js'
 import { resolveStationCoverWithAssets } from '../models/stationCoverAssets.js'
-import InboxPageScopeSelect from './InboxPageScopeSelect.vue'
+import RubberSegment from '../../../shared/components/RubberSegment.vue'
+import DsIcon from './DsIcon.vue'
 import InboxRoleIcon from './InboxRoleIcon.vue'
 import InboxSpatialStage from './InboxSpatialStage.vue'
 
@@ -117,6 +119,14 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  abnormalCount: {
+    type: Number,
+    default: 0,
+  },
+  selectedStationId: {
+    type: String,
+    default: '',
+  },
 })
 
 const emit = defineEmits([
@@ -134,6 +144,9 @@ const emit = defineEmits([
   'open-survey',
   'toggle-layer',
   'toggle-fullscreen',
+  'toggle-full-seal',
+  'open-state-control',
+  'run-sim',
   'update:mapCalloutHidden',
   'notify',
 ])
@@ -148,9 +161,7 @@ const emptyStateMeta = computed(() => {
 
   if (totalStations === 0) {
     return {
-      isFiltered: false,
       title: '暂无站点实况数据',
-      desc: '充电站档案尚未加载完成，请稍后刷新或在通道与规则中核查连接。',
       primaryLabel: '',
       primaryAction: '',
       secondaryLabel: '',
@@ -158,9 +169,7 @@ const emptyStateMeta = computed(() => {
   }
   if (query) {
     return {
-      isFiltered: true,
       title: `未找到包含「${query}」的站点`,
-      desc: `当前共监控 ${totalStations} 座站点，可清空搜索词或重置全部条件。`,
       primaryLabel: '清空搜索',
       primaryAction: 'clear-search',
       secondaryLabel: (roleKey !== 'all' || props.activeChannel !== 'all') ? '重置全部筛选' : '',
@@ -168,33 +177,39 @@ const emptyStateMeta = computed(() => {
   }
   if (roleKey !== 'all') {
     return {
-      isFiltered: true,
       title: `「${roleName}」筛选下无匹配站点`,
-      desc: `右侧移动端信息流已锁定「${roleName}」视角，清除角色筛选可恢复站点列表。`,
       primaryLabel: `清除「${roleName}」筛选`,
       primaryAction: 'clear-role',
       secondaryLabel: props.activeChannel !== 'all' ? '查看全部站点' : '',
+      showAll: true,
     }
   }
   if (props.activeChannel === 'abnormal') {
     return {
-      isFiltered: false,
-      title: '当前暂无异常站点',
-      desc: `全部 ${totalStations} 座监控站点运行平稳，可切换查看全部站点实况。`,
-      primaryLabel: '查看全部站点',
+      title: '当前暂无异常问题站点',
+      primaryLabel: `查看全部站点 (${totalStations})`,
       primaryAction: 'show-all',
-      secondaryLabel: '',
+      secondaryLabel: '一键演练模拟异常',
+      secondaryAction: 'run-sim',
     }
   }
   return {
-    isFiltered: true,
     title: `「${channelLabel}」下暂无匹配站点`,
-    desc: `当前共有 ${totalStations} 座监控站点处于其他状态，可清除筛选恢复默认列表。`,
     primaryLabel: '清除筛选',
     primaryAction: 'reset',
     secondaryLabel: '',
   }
 })
+
+function handleEmptySecondary() {
+  if (emptyStateMeta.value.secondaryAction === 'run-sim') {
+    emit('run-sim', 'pack')
+    return
+  }
+  const showAll = emptyStateMeta.value.showAll
+  emit('reset-filters')
+  if (showAll) emit('update:activeChannel', 'all')
+}
 
 function handleEmptyPrimary() {
   const act = emptyStateMeta.value.primaryAction
@@ -218,12 +233,16 @@ const COVER_DISPLAY_MODES = [
   { id: 'satellite', label: '卫星航拍' },
 ]
 
-const GRID_MODES = [
-  { id: 'cards', label: '卡片视图' },
-  { id: 'list', label: '列表视图' },
-  { id: 'map', label: '2D 地图' },
-  { id: '3d', label: '3D 站网' },
+const CHANNELS = [
+  { value: 'abnormal', label: '问题站' },
+  { value: 'all', label: '全部站' },
 ]
+const GRID_MODES = [
+  { value: 'cards', label: '卡片', icon: 'station' },
+  { value: 'list', label: '列表', icon: 'list' },
+  { value: 'map', label: '2D', icon: 'map' },
+  { value: '3d', label: '3D', icon: 'cube' },
+].map(mode => ({ ...mode, title: mode.label }))
 
 const SORT_MODES = [
   { id: 'fault', label: '异常优先' },
@@ -231,9 +250,13 @@ const SORT_MODES = [
   { id: 'name', label: '名称' },
 ]
 
+const totalAllStations = computed(() => (Array.isArray(props.allSnapshots) ? props.allSnapshots.length : 0))
+const isProblemChannel = computed(() => props.activeChannel !== 'all')
+const isSpatialView = computed(() => props.gridMode === 'map' || props.gridMode === '3d')
+
 const activeSpatialFocus = computed(() => {
   if (props.focusSnapshot) return props.focusSnapshot
-  const topErr = (props.allSnapshots || []).find(s => s.fault > 0 || s.uploadIssues > 0 || s.blocked > 0)
+  const topErr = (props.allSnapshots || []).find(isAbnormalStation)
   return topErr || props.pagedSnapshots[0] || props.allSnapshots[0] || null
 })
 
@@ -273,11 +296,27 @@ function resolveStationAvatarMeta(snap) {
   return { initial, tone: 'roadside', sceneLabel: scene.label }
 }
 
+// 与底部回传表同步的新回传枪位提示：只取未闭环回传，聚合其枪号，避免与已闭环单混淆
+function buildReportBayHint(snap) {
+  const reps = Array.isArray(snap?.reps) ? snap.reps.filter(r => r && r.status !== 'closed') : []
+  if (reps.length === 0) return null
+  const bayNos = [...new Set(reps.map(r => String(r.bayNo || '')).filter(Boolean))]
+  const unread = reps.filter(r => r.unread).length
+  const bayText = bayNos.length
+    ? `${bayNos.slice(0, 2).map(n => `${n} 枪`).join('、')}${bayNos.length > 2 ? '…' : ''}`
+    : ''
+  return {
+    short: bayText ? `新回传 · ${bayText}` : `${unread ? '新回传' : '待处置回传'} ${reps.length} 条`,
+    title: `${reps.length} 条未闭环回传${unread ? `（${unread} 条新到）` : ''}${bayText ? ` · 枪位 ${bayNos.join('、')}` : ''}`,
+  }
+}
+
 const pagedCardsWithCover = computed(() => (
   (props.pagedSnapshots || []).map(snap => ({
     snap,
     avatar: resolveStationAvatarMeta(snap),
     nameInfo: formatListStationName(snap.station?.name),
+    reportHint: buildReportBayHint(snap),
     cover: resolveStationCoverWithAssets(snap.station, {
       activeHour: props.activeHour,
       uploadedCover: snap.cover,
@@ -306,7 +345,7 @@ function handleCoverError(event, cover) {
 
 function cardToneClass(snap) {
   if (snap.fault > 0 || snap.uploadIssues > 0) return 'has-alert'
-  if (snap.blocked > 0 || snap.queue > 0) return 'has-warn'
+  if (snap.unverifiedFaults > 0 || snap.blocked > 0 || snap.queue > 0) return 'has-warn'
   return ''
 }
 
@@ -319,6 +358,7 @@ function coverBadges(snap) {
   } else if (snap.stationClosed) {
     list.push({ cls: 'muted', text: '暂停开放' })
   }
+  if (snap.unverifiedFaults > 0) list.push({ cls: 'warn', text: `${snap.unverifiedFaults} 条故障待核实` })
   if (snap.conflictCount > 0) list.push({ cls: 'danger', text: `${snap.conflictCount} 枪冲突` })
   if (snap.blocked > 0) list.push({ cls: 'warn', text: `${snap.blocked} 枪占位` })
   return list.slice(0, 2)
@@ -347,81 +387,79 @@ function locateErrorOnOverviewMap() {
 
 <template>
   <div
-    class="ib-overview-wrap"
+    class="ib-overview-wrap ds-overview-card"
     :class="{ 'is-map-fs': props.mapFullscreen, 'is-dark-view': props.darkTheme }"
   >
-    <!-- 顶部栏：大标题 + 雾化范围选择胶囊 + 视图切换（卡片墙/2D地图/3D站网）+ 排序 -->
-    <div v-if="!props.mapFullscreen" class="ib-head-bar">
-      <div class="ib-head-title">
-        <h1>站点实况</h1>
-        <InboxPageScopeSelect
-          :model-value="props.activeChannel"
-          :options="props.scopeOptions"
-          aria-label="选择站点范围"
-          @update:model-value="val => emit('update:activeChannel', val)"
-        />
+    <!-- 统一 Design System 顶栏：标题 + 问题站/全部站 一键切换 + 卡片/列表/2D/3D + 全图模式 -->
+    <header v-if="!props.mapFullscreen" class="ds-ov-hd">
+      <div class="ds-ov-hd-left">
+        <div class="ds-ov-title-wrap">
+          <DsIcon name="station" :size="16" />
+          <h2 class="ds-ov-title">{{ isProblemChannel ? '问题站点总览' : '全部站点总览' }}</h2>
+        </div>
+
+        <RubberSegment
+          class="ds-ov-switch" role="tablist" aria-label="问题站与全部站切换"
+          :items="CHANNELS" :model-value="isProblemChannel ? 'abnormal' : 'all'"
+          @update:model-value="emit('update:activeChannel', $event)"
+        >
+          <template #item="{ item }">
+            <span>{{ item.label }}</span>
+            <em v-if="item.value === 'abnormal'" class="ds-ov-cnt ds-num" :class="{ 'is-hot': props.abnormalCount > 0 }">{{ props.abnormalCount }}</em>
+            <em v-else class="ds-ov-cnt ds-num">{{ totalAllStations }}</em>
+          </template>
+        </RubberSegment>
+
         <button
           v-if="props.activeRole !== 'all'"
           type="button"
           class="ib-role-sync-chip"
-          title="点击清除右侧移动端角色筛选"
+          title="点击清除移动端回传角色筛选"
           @click="emit('clear-role')"
         >
           <InboxRoleIcon :role="props.activeRole" :size="12" />
-          <span>按右侧「{{ INBOX_ROLES[props.activeRole]?.name || props.activeRole }}」筛选</span>
+          <span>{{ INBOX_ROLES[props.activeRole]?.name || props.activeRole }}</span>
           <span class="ib-rsc-x" aria-hidden="true">×</span>
         </button>
       </div>
-      <span class="ib-sp"></span>
 
-      <div class="ib-seg ib-view-seg" role="tablist" aria-label="总览视图切换">
+      <div class="ds-ov-hd-right">
         <button
-          v-for="m in GRID_MODES"
-          :key="m.id"
+          v-if="isSpatialView"
           type="button"
-          role="tab"
-          class="ib-view-icon-btn"
-          :data-ib-tip="m.label"
-          :aria-label="m.label"
-          :aria-selected="props.gridMode === m.id"
-          :class="{ on: props.gridMode === m.id }"
-          @click="emit('update:gridMode', m.id)"
+          class="ds-ov-fs-btn"
+          title="一键放大至全图模式，可在全图内查看与调整站点状态"
+          @click="emit('toggle-fullscreen')"
         >
-          <svg v-if="m.id === 'cards'" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="2" y="2" width="4.8" height="4.8" rx="1.3" />
-            <rect x="9.2" y="2" width="4.8" height="4.8" rx="1.3" />
-            <rect x="2" y="9.2" width="4.8" height="4.8" rx="1.3" />
-            <rect x="9.2" y="9.2" width="4.8" height="4.8" rx="1.3" />
+          <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8.8 2H12v3.2M5.2 12H2V8.8M12 2 8.2 5.8M2 12l3.8-3.8" />
           </svg>
-          <svg v-else-if="m.id === 'list'" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="3.1" cy="4" r="1.1" fill="currentColor" stroke="none" />
-            <path d="M6.2 4h7.6" />
-            <circle cx="3.1" cy="8" r="1.1" fill="currentColor" stroke="none" />
-            <path d="M6.2 8h7.6" />
-            <circle cx="3.1" cy="12" r="1.1" fill="currentColor" stroke="none" />
-            <path d="M6.2 12h7.6" />
-          </svg>
-          <svg v-else-if="m.id === 'map'" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M2 4.1 5.8 2.4l4.4 1.7L14 2.4v9.5l-3.8 1.7-4.4-1.7L2 13.6z" />
-            <path d="M5.8 2.4v9.5M10.2 4.1v9.5" />
-          </svg>
-          <svg v-else width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M8 1.8 13.8 5v6L8 14.2 2.2 11V5z" />
-            <path d="M8 8 13.8 5M8 8v6.2M8 8 2.2 5" />
-          </svg>
+          <span>放大全图</span>
         </button>
-      </div>
-    </div>
 
-    <!-- 卡片墙与列表共用工具条：卡片模式切封面来源，列表模式给简洁提示，右侧统一排序 -->
-    <div v-if="props.gridMode === 'cards' || props.gridMode === 'list'" class="ib-cards-toolbar">
+        <RubberSegment
+          class="ds-ov-switch is-icon-tab" role="tablist" aria-label="总览视图切换"
+          :items="GRID_MODES" :model-value="props.gridMode"
+          @update:model-value="emit('update:gridMode', $event)"
+        >
+          <template #item="{ item }">
+            <DsIcon :name="item.icon" :size="14" />
+            <span>{{ item.label }}</span>
+          </template>
+        </RubberSegment>
+      </div>
+    </header>
+
+    <!-- 卡片墙与列表共用子工具条：封面来源 / 站数提示 + 排序 -->
+    <div v-if="!props.mapFullscreen && (props.gridMode === 'cards' || props.gridMode === 'list')" class="ib-cards-toolbar">
       <div class="ib-cards-toolbar-left">
-        <div v-if="props.gridMode === 'cards'" class="ib-seg" role="tablist" aria-label="封面影像来源切换">
+        <div v-if="props.gridMode === 'cards'" class="ds-ov-seg" role="tablist" aria-label="封面影像来源切换">
           <button
             v-for="cm in COVER_DISPLAY_MODES"
             :key="cm.id"
             type="button"
             role="tab"
+            class="ds-ov-seg-btn"
             :aria-selected="coverDisplayMode === cm.id"
             :class="{ on: coverDisplayMode === cm.id }"
             @click="coverDisplayMode = cm.id"
@@ -429,16 +467,17 @@ function locateErrorOnOverviewMap() {
             {{ cm.label }}
           </button>
         </div>
-        <span v-else class="ib-list-hint">
-          共 {{ props.totalVisibleCount }} 座站点 · 悬停站名可查看完整名称
+        <span class="ib-list-hint">
+          共 {{ props.totalVisibleCount }} 座站点 · 点击任意站点进入 7 列枪位矩阵
         </span>
       </div>
 
-      <div class="ib-seg" aria-label="站点排序">
+      <div class="ds-ov-seg" aria-label="站点排序">
         <button
           v-for="s in SORT_MODES"
           :key="s.id"
           type="button"
+          class="ds-ov-seg-btn"
           :class="{ on: props.sortBy === s.id }"
           @click="emit('update:sortBy', s.id)"
         >
@@ -450,7 +489,7 @@ function locateErrorOnOverviewMap() {
     <!-- 视图 A：2D 魏都区真实高德站点地图总览 -->
     <section
       v-if="props.gridMode === 'map'"
-      class="ib-panel-box"
+      class="ib-panel-box ds-spatial-box"
       :class="{ 'is-fs-box': props.mapFullscreen }"
     >
       <div v-if="!props.mapFullscreen" class="ib-panel-hd">
@@ -491,6 +530,8 @@ function locateErrorOnOverviewMap() {
             @switch-to-3d="emit('update:gridMode', '3d')"
             @toggle-layer="key => emit('toggle-layer', key)"
             @toggle-fullscreen="emit('toggle-fullscreen')"
+            @toggle-full-seal="payload => emit('toggle-full-seal', payload)"
+            @open-state-control="payload => emit('open-state-control', payload)"
             @update:map-callout-hidden="val => emit('update:mapCalloutHidden', val)"
             @notify="msg => emit('notify', msg)"
           />
@@ -499,7 +540,7 @@ function locateErrorOnOverviewMap() {
     </section>
 
     <!-- 视图 B：3D 魏都站网真实城市沙盘总览（进入直接 flyTo 最高优先级异常站点） -->
-    <section v-else-if="props.gridMode === '3d'" class="ib-panel-box" :class="{ 'is-fs-box': props.mapFullscreen }">
+    <section v-else-if="props.gridMode === '3d'" class="ib-panel-box ds-spatial-box" :class="{ 'is-fs-box': props.mapFullscreen }">
       <div class="ib-panel-bd" :class="{ 'is-fs-bd': props.mapFullscreen }">
         <div class="ib-spatial-tall" :class="{ 'is-fs-tall': props.mapFullscreen }">
           <InboxSpatialStage
@@ -527,6 +568,8 @@ function locateErrorOnOverviewMap() {
             @select-station="sid => emit('select-overview-station', sid)"
             @enter-station="payload => emit('open-station', payload)"
             @fix-bay="payload => emit('fix-bay', payload)"
+            @toggle-full-seal="payload => emit('toggle-full-seal', payload)"
+            @open-state-control="payload => emit('open-state-control', payload)"
             @notify="msg => emit('notify', msg)"
           />
         </div>
@@ -534,33 +577,14 @@ function locateErrorOnOverviewMap() {
     </section>
 
     <!-- 视图 C：v13 充实型站点卡片墙（宽景封面 + 多异常角标 + 站型功率 + 黑白微缩枪位条 + 空闲/报错脚栏） -->
-    <template v-else>
-      <div v-if="props.pagedSnapshots.length === 0" class="ib-panel-box">
-        <div class="ib-empty">
-          <span class="ib-empty-ico" aria-hidden="true">
-            <svg v-if="emptyStateMeta.isFiltered" width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M2.5 4h13l-5 5.6v4.2l-3 1.4V9.6L2.5 4Z" />
-            </svg>
-            <svg v-else width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-              <circle cx="9" cy="9" r="6" />
-              <path d="m6.4 9.2 1.8 1.8 3.6-3.8" />
-            </svg>
-          </span>
-          <strong class="ib-empty-title">{{ emptyStateMeta.title }}</strong>
-          <span class="ib-empty-desc">{{ emptyStateMeta.desc }}</span>
-          <div v-if="emptyStateMeta.primaryLabel" class="ib-empty-acts">
-            <button type="button" class="ib-pill sm primary" @click="handleEmptyPrimary">
-              {{ emptyStateMeta.primaryLabel }}
-            </button>
-            <button
-              v-if="emptyStateMeta.secondaryLabel"
-              type="button"
-              class="ib-pill sm card-bg"
-              @click="emit('reset-filters')"
-            >
-              {{ emptyStateMeta.secondaryLabel }}
-            </button>
-          </div>
+    <div v-else class="ib-ov-scroll">
+      <div v-if="props.pagedSnapshots.length === 0" class="ib-empty-plain">
+        <strong>{{ emptyStateMeta.title }}</strong>
+        <div v-if="emptyStateMeta.primaryLabel" class="ib-empty-acts">
+          <button type="button" @click="handleEmptyPrimary">{{ emptyStateMeta.primaryLabel }}</button>
+          <button v-if="emptyStateMeta.secondaryLabel" type="button" @click="handleEmptySecondary">
+            {{ emptyStateMeta.secondaryLabel }}
+          </button>
         </div>
       </div>
 
@@ -568,12 +592,13 @@ function locateErrorOnOverviewMap() {
         <!-- 视图 C1：横向列表排列（首字分色头像 + ≤6字站名悬停看全称 + 对齐参数/枪位条/状态 + 浅灰圆角外阴影） -->
         <div v-if="props.gridMode === 'list'" class="ib-list-stack" role="list" aria-label="站点列表视图">
           <button
-            v-for="{ snap, avatar, nameInfo } in pagedCardsWithCover"
+            v-for="{ snap, avatar, nameInfo, reportHint } in pagedCardsWithCover"
             :key="snap.station.id"
             type="button"
             role="listitem"
             class="ib-list-row"
-            :class="cardToneClass(snap)"
+            :class="[cardToneClass(snap), { 'is-overview-selected': props.selectedStationId === snap.station.id }]"
+            :data-station-id="snap.station.id"
             @click="emit('open-station', { stationId: snap.station.id, mode: 'bays' })"
           >
             <span
@@ -625,6 +650,11 @@ function locateErrorOnOverviewMap() {
 
             <span class="ib-list-status-col">
               <span
+                v-if="reportHint"
+                class="ib-list-report-hint"
+                :title="reportHint.title"
+              >{{ reportHint.short }}</span>
+              <span
                 v-for="bd in coverBadges(snap).filter(item => item.text !== '全站封停' && item.text !== '暂停开放').slice(0, 1)"
                 :key="bd.text"
                 class="ib-list-alert-pill"
@@ -634,11 +664,11 @@ function locateErrorOnOverviewMap() {
                 <span>{{ bd.text }}</span>
               </span>
               <span
-                v-if="stationImpactOf(snap.station.id)?.demandAffected"
+                v-if="stationImpactOf(snap.station.id)?.reliability.longFactor < 1"
                 class="ib-scard-impact-pill is-chronic"
-                :title="stationImpactOf(snap.station.id).demandReason"
+                title="长期设备分偏低，选址时核对备用站"
               >
-                常障 {{ stationImpactOf(snap.station.id).sealCount }} 次
+                长期低可靠
               </span>
               <span
                 v-else-if="stationImpactOf(snap.station.id)?.serviceLevel === 'outage'"
@@ -665,11 +695,12 @@ function locateErrorOnOverviewMap() {
         <!-- 视图 C2：站点卡片墙 -->
         <div v-else class="ib-gallery-grid">
           <button
-            v-for="{ snap, cover } in pagedCardsWithCover"
+            v-for="{ snap, cover, reportHint } in pagedCardsWithCover"
             :key="snap.station.id"
             type="button"
             class="ib-scard"
-            :class="cardToneClass(snap)"
+            :class="[cardToneClass(snap), { 'is-overview-selected': props.selectedStationId === snap.station.id }]"
+            :data-station-id="snap.station.id"
             @click="emit('open-station', { stationId: snap.station.id, mode: 'bays' })"
           >
             <div class="ib-scard-cover" :class="[`is-light-${cover.lightingMode}`, { 'is-sat': cover.isSatellite }]">
@@ -741,14 +772,20 @@ function locateErrorOnOverviewMap() {
                 ></i>
               </div>
 
+              <span
+                v-if="reportHint"
+                class="ib-scard-report-hint"
+                :title="reportHint.title"
+              >{{ reportHint.short }}</span>
+
               <div class="ib-scard-meta">
                 <span class="ib-scard-idle">空闲 {{ snap.idle }}/{{ snap.bays.length }}</span>
                 <span
-                  v-if="stationImpactOf(snap.station.id)?.demandAffected"
+                  v-if="stationImpactOf(snap.station.id)?.reliability.longFactor < 1"
                   class="ib-scard-impact-pill is-chronic"
-                  :title="stationImpactOf(snap.station.id).demandReason"
+                  title="长期设备分偏低，选址时核对备用站"
                 >
-                  常障 {{ stationImpactOf(snap.station.id).sealCount }} 次
+                  长期低可靠
                 </span>
                 <span
                   v-else-if="stationImpactOf(snap.station.id)?.serviceLevel === 'outage'"
@@ -779,23 +816,180 @@ function locateErrorOnOverviewMap() {
           </button>
         </div>
       </template>
-    </template>
+    </div>
   </div>
 </template>
 
 <style scoped>
 .ib-overview-wrap {
-  flex: none;
+  box-sizing: border-box;
+  flex: 1 1 auto;
+  height: 100%;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 13px;
+  overflow: hidden;
+  gap: calc(11px * var(--ds-density, 1));
+}
+
+.ds-overview-card:not(.is-map-fs) {
+  box-sizing: border-box;
+  padding: calc(14px * var(--ds-density, 1)) calc(16px * var(--ds-density, 1));
+  border-radius: var(--ds-radius-card, 14px);
+  border: 1px solid var(--ds-border, var(--ib-border-hairline));
+  background: var(--ds-surface, var(--ib-surface-card));
+  box-shadow: var(--ds-shadow-card, none);
 }
 
 .ib-overview-wrap.is-map-fs {
-  flex: 1;
+  flex: 1 1 auto;
   min-height: 0;
   height: 100%;
   gap: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.ds-ov-hd {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 12px;
+  flex-wrap: wrap;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--ds-border, var(--ib-border-hairline));
+}
+
+.ds-ov-hd-left,
+.ds-ov-hd-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ds-ov-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--ds-accent, #2563eb);
+}
+
+.ds-ov-title {
+  margin: 0;
+  font-size: calc(14px * var(--ds-font-scale, 1));
+  font-weight: 650;
+  color: var(--ds-text-1, var(--ib-text-primary));
+  white-space: nowrap;
+}
+
+.ds-ov-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--ds-radius-control, 8px);
+  border: 1px solid var(--ds-border, var(--ib-border-hairline));
+  background: var(--ds-surface-subtle, var(--ib-surface-subtle));
+}
+
+.ds-ov-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 25px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: calc(var(--ds-radius-control, 8px) - 2px);
+  background: transparent;
+  color: var(--ds-text-3, var(--ib-text-muted));
+  font: inherit;
+  font-size: calc(11.5px * var(--ds-font-scale, 1));
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ds-ov-seg-btn:hover {
+  color: var(--ds-text-1, var(--ib-text-primary));
+}
+
+.ds-ov-seg-btn.on {
+  background: var(--ds-surface, var(--ib-surface-card));
+  color: var(--ds-text-1, var(--ib-text-primary));
+  font-weight: 650;
+  box-shadow: var(--ds-shadow-card, 0 1px 2px rgba(15, 23, 42, 0.08));
+}
+
+.ds-ov-switch {
+  border: 1px solid var(--ds-border, var(--ib-border-hairline));
+  --rs-h: 31px;
+  --rs-pad: 9px;
+  --rs-radius: var(--ds-radius-control, 8px);
+  --rs-thumb-radius: calc(var(--ds-radius-control, 8px) - 2px);
+  --rs-track: var(--ds-surface-subtle, var(--ib-surface-subtle));
+  --rs-thumb: var(--ds-surface, var(--ib-surface-card));
+  --rs-thumb-shadow: var(--ds-shadow-card, 0 1px 2px rgba(15, 23, 42, 0.08));
+  --rs-ink: var(--ds-text-3, var(--ib-text-muted));
+  --rs-ink-active: var(--ds-text-1, var(--ib-text-primary));
+  --rs-hover-ink: var(--ds-text-1, var(--ib-text-primary));
+  --rs-font: calc(11.5px * var(--ds-font-scale, 1));
+  --rs-weight: 550;
+  --rs-weight-active: 650;
+}
+
+.ds-ov-switch.is-icon-tab {
+  --rs-ink-active: var(--ds-accent, #2563eb);
+}
+
+.ds-ov-cnt {
+  font-style: normal;
+  font-size: calc(10.5px * var(--ds-font-scale, 1));
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--ds-surface-subtle, rgba(24, 24, 27, 0.06));
+  color: var(--ds-text-2, var(--ib-text-secondary));
+}
+
+.ds-ov-cnt.is-hot {
+  background: var(--ds-danger-soft, rgba(220, 38, 38, 0.12));
+  color: var(--ds-danger, #dc2626);
+}
+
+.ds-ov-fs-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 29px;
+  padding: 0 10px;
+  border-radius: var(--ds-radius-control, 8px);
+  border: 1px solid color-mix(in srgb, var(--ds-accent, #2563eb) 36%, transparent);
+  background: var(--ds-accent-soft, rgba(37, 99, 235, 0.09));
+  color: var(--ds-accent, #2563eb);
+  font: inherit;
+  font-size: calc(12px * var(--ds-font-scale, 1));
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ds-ov-fs-btn:hover {
+  background: var(--ds-accent, #2563eb);
+  color: #ffffff;
+}
+
+.ds-spatial-box:not(.is-fs-box) {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--ds-radius-control, 10px);
+  overflow: hidden;
+  border: 1px solid var(--ds-border, var(--ib-border-hairline));
 }
 
 .ib-head-bar {
@@ -815,6 +1009,35 @@ function locateErrorOnOverviewMap() {
   gap: 10px;
   flex-wrap: wrap;
   padding: 0 2px;
+}
+
+/* 卡片墙 / 列表独立滚动区：撑满头部以下全部高度，细滚动条不外溢 */
+.ib-ov-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--ds-text-3, #8e929b) 32%, transparent) transparent;
+  padding-right: 2px;
+}
+
+.ib-ov-scroll::-webkit-scrollbar { width: 6px; }
+.ib-ov-scroll::-webkit-scrollbar-track { background: transparent; }
+.ib-ov-scroll::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--ds-text-3, #8e929b) 28%, transparent);
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background-clip: content-box;
+}
+.ib-ov-scroll::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--ds-text-3, #8e929b) 48%, transparent);
+  background-clip: content-box;
+}
+
+.ib-panel-hd {
+  flex: none;
 }
 
 .ib-cards-toolbar-left {
@@ -884,22 +1107,33 @@ function locateErrorOnOverviewMap() {
 }
 
 .ib-spatial-tall {
-  height: calc(100vh - 282px);
-  min-height: 390px;
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
 }
 
 .ib-panel-box.is-fs-box {
-  flex: 1;
+  flex: 1 1 auto;
   min-height: 0;
   height: 100%;
+  display: flex;
+  flex-direction: column;
   border: 0;
   background: transparent;
   box-shadow: none;
   border-radius: var(--ib-radius-sidebar);
 }
 
+.ib-panel-bd {
+  box-sizing: border-box;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .ib-panel-bd.is-fs-bd {
-  flex: 1;
+  flex: 1 1 auto;
   min-height: 0;
   padding: 0;
   height: 100%;
@@ -907,22 +1141,18 @@ function locateErrorOnOverviewMap() {
 
 .ib-spatial-tall.is-fs-tall {
   height: 100%;
-  min-height: 100%;
+  min-height: 0;
 }
 
 .ib-gallery-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 13px;
+  gap: calc(11px * var(--ds-density, 1));
 }
 
-@container ibstage (max-width: 660px) {
+@container ibstage (max-width: 1220px) {
   .ib-gallery-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 11px;
-  }
-  .ib-head-title h1 {
-    font-size: 21px;
   }
 }
 
@@ -1190,6 +1420,37 @@ function locateErrorOnOverviewMap() {
   height: 4px;
   border-radius: var(--ib-radius-pill);
   background: var(--ib-mono-err-border);
+}
+
+/* 底部回传表选中的事件所属站点：中左卡片墙/列表同步高亮 */
+.ib-scard.is-overview-selected,
+.ib-list-row.is-overview-selected {
+  border-color: var(--ds-accent, var(--ib-accent, #2563eb));
+  box-shadow: 0 0 0 1px var(--ds-accent, var(--ib-accent, #2563eb)), var(--ds-shadow-card, var(--ib-shadow-card, none));
+}
+
+/* 与底部回传表同步的新回传枪位提示 */
+.ib-scard-report-hint,
+.ib-list-report-hint {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 1px 7px;
+  border-radius: var(--ib-radius-pill);
+  border: 1px solid color-mix(in srgb, var(--ds-accent, #2563eb) 32%, transparent);
+  background: var(--ds-accent-soft, rgba(37, 99, 235, 0.09));
+  color: var(--ds-accent, #2563eb);
+  font-size: 12px;
+  font-weight: 640;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ib-list-report-hint {
+  align-self: center;
+  flex: 0 1 auto;
 }
 
 .ib-scard-meta {

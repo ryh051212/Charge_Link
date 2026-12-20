@@ -1,18 +1,46 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { Map as MapLibreMap, Marker as MapLibreMarker, ScaleControl, setWorkerUrl } from 'maplibre-gl'
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url'
 import 'maplibre-gl/dist/maplibre-gl.css'
 import { fetchLocalCity3DScene } from '../../map/api/mapData.js'
 import Mini2DReferenceMap from '../../map/components/Mini2DReferenceMap.vue'
+import { useCity3dCloseupLayer } from '../../map/composables/useCity3dCloseupLayer.js'
+import {
+  buildCityDetails,
+  buildStreetTrees,
+  CITY_DETAIL_ZOOM,
+} from '../../map/models/city3dDetails.js'
+import {
+  buildStationModelPlacements,
+  indexCityGeometry,
+  STATION_DETAIL_ZOOM,
+} from '../../map/models/city3dPlacement.js'
+import {
+  applyCity3DEnvironmentPalette,
+  applyCity3DSatelliteBlending,
+  buildCity3DLightConfig,
+  buildCityArchitectureLayers,
+  buildCityClayBuildingColorExpression,
+  buildCityRoadLayers,
+  buildCityStationExtrusionLayers,
+  buildCityWaterAndLanduseLayers,
+  registerStationBayPillImages,
+} from '../../map/models/city3dSharedLayers.js'
+import {
+  buildLiveChargingStations3D,
+  deduplicateNearbyStationsFor3D,
+} from '../../map/models/city3dStations.js'
+import { createDefault3DConfig, merge3DConfig } from '../../map/models/map3dStyle.js'
+import { buildXuduDistrict, THEATER_KEY } from '../../map/models/xuduDistrict.js'
 import Site3dParamsPanel from './Site3dParamsPanel.vue'
+import Site3dSurveyDispatchPopover from './Site3dSurveyDispatchPopover.vue'
 
 // MapLibre GL v6 将渲染 Worker 拆分为独立 ESM 文件，在 Vite 预构建与生产打包下显式指定其真实静态 URL
 setWorkerUrl(maplibreWorkerUrl)
 import {
   buildDirectionGuides3DGeoJSON,
   buildLocalRadiusCircleGeoJSON,
-  buildProposedStation3DGeoJSON,
 } from '../models/site3dPreview.js'
 import {
   formatTelemetryHud,
@@ -122,6 +150,22 @@ const props = defineProps({
     type: String,
     default: 'weidu',
   },
+  map3dConfig: {
+    type: Object,
+    default: () => createDefault3DConfig(),
+  },
+  dayType: {
+    type: String,
+    default: 'weekday',
+  },
+  activeHour: {
+    type: Number,
+    default: 9,
+  },
+  openFaultReports: {
+    type: Array,
+    default: () => [],
+  },
 })
 
 const emit = defineEmits([
@@ -138,20 +182,26 @@ const emit = defineEmits([
   'change-max-queue-minutes',
   'reset-solver-constraints',
   'update-checklist',
+  'survey-dispatched',
 ])
 
+const EMPTY_FC = { type: 'FeatureCollection', features: [] }
+
 const mapContainerRef = ref(null)
+const mapReady = ref(false)
 const loading = ref(false)
 const errorMsg = ref('')
-const leftParamsOpen = ref(true)
+const leftParamsOpen = ref(false)
 const advancedParamsOpen = ref(false)
 const symbologyMode = ref('fzone') // 'fzone' | 'height' | 'clay'
 const cameraPreset = ref('closeup') // 'closeup' | 'neighborhood' | 'topdown'
 const satelliteEnabled = ref(true)
-const orbitActive = ref(false)
 const visionMode = ref('normal') // 'normal' | 'noir' | 'flir' | 'nvg'
 const visionMenuOpen = ref(false)
 const drawMenuOpen = ref(false)
+const dispatchModalOpen = ref(false)
+const dispatchToast = ref('')
+let dispatchToastTimer = null
 const activeDrawTool = ref('') // '' | 'pin' | 'line' | 'polygon' | 'circle'
 const drawStyle = ref(createDefaultDrawStyle())
 const drawItems = ref([])
@@ -160,10 +210,10 @@ const drawHoverCoord = ref(null)
 let drawLabelMarkers = []
 let drawSeq = 0
 const stationHeadingDeg = ref(12)
-let orbitRafId = null
-let lastOrbitTs = 0
 let stationDragState = null
 let stationDragCleanup = null
+const localGeometry = shallowRef(null)
+const closeupZoom = ref(false)
 
 const ESRI_SATELLITE_TILES = [
   'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
@@ -194,6 +244,7 @@ const compassRotationDeg = computed(() => {
 function openInspectSection(sectionKey) {
   visionMenuOpen.value = false
   drawMenuOpen.value = false
+  dispatchModalOpen.value = false
   if (inspectSidebarOpen.value && activeInspectSection.value === sectionKey) {
     inspectSidebarOpen.value = false
     return
@@ -207,6 +258,7 @@ function toggleVisionMenu() {
   if (next) {
     inspectSidebarOpen.value = false
     drawMenuOpen.value = false
+    dispatchModalOpen.value = false
   }
   visionMenuOpen.value = next
 }
@@ -216,9 +268,40 @@ function toggleDrawMenu() {
   if (next) {
     inspectSidebarOpen.value = false
     visionMenuOpen.value = false
+    dispatchModalOpen.value = false
   }
   drawMenuOpen.value = next
 }
+
+function toggleDispatchModal() {
+  const next = !dispatchModalOpen.value
+  if (next) {
+    inspectSidebarOpen.value = false
+    visionMenuOpen.value = false
+    drawMenuOpen.value = false
+  }
+  dispatchModalOpen.value = next
+}
+
+function handleSurveyDispatched(eventPayload) {
+  emit('survey-dispatched', eventPayload)
+  const staffName = eventPayload?.receipt?.staffName || '外业人员'
+  const surveyId = eventPayload?.receipt?.surveyId || ''
+  if (dispatchToastTimer !== null) {
+    window.clearTimeout(dispatchToastTimer)
+  }
+  dispatchToast.value = `已派发 ${staffName} 前往当前区域实地核验${surveyId ? `（${surveyId}）` : ''}`
+  dispatchToastTimer = window.setTimeout(() => {
+    dispatchToast.value = ''
+    dispatchToastTimer = null
+  }, 3600)
+}
+
+const drawSummaryTexts = computed(() => (
+  drawItems.value
+    .map(item => summarizeDrawItem(item, centerCoords.value)?.label || '')
+    .filter(Boolean)
+))
 
 const activeDrawMeta = computed(() => (
   DRAW_TOOL_OPTIONS.find(t => t.key === activeDrawTool.value) || null
@@ -286,7 +369,6 @@ function setDrawTool(toolKey) {
   drawDraftPoints.value = []
   drawHoverCoord.value = null
   if (next) {
-    stopOrbit()
     map?.doubleClickZoom?.disable?.()
     if (map) map.getCanvas().style.cursor = 'crosshair'
   } else {
@@ -402,19 +484,16 @@ function selectVisionMode(key) {
 
 function zoomIn3D() {
   if (!map) return
-  stopOrbit()
   map.zoomIn({ duration: 240 })
 }
 
 function zoomOut3D() {
   if (!map) return
-  stopOrbit()
   map.zoomOut({ duration: 240 })
 }
 
 function resetNorth3D() {
   if (!map) return
-  stopOrbit()
   map.easeTo({ bearing: 0, duration: 420 })
 }
 
@@ -600,10 +679,15 @@ const SYMBOLOGY_OPTIONS = [
 ]
 
 const CAMERA_OPTIONS = [
-  { key: 'closeup', label: '近景站棚' },
+  { key: 'closeup', label: '近景站点' },
   { key: 'neighborhood', label: '街区环览' },
   { key: 'topdown', label: '总平俯视' },
 ]
+
+function metersPerDegLng(lat) {
+  const safeLat = Number.isFinite(Number(lat)) ? Number(lat) : 34.035
+  return 111200 * Math.max(0.2, Math.cos((safeLat * Math.PI) / 180))
+}
 
 const centerCoords = computed(() => {
   const c = props.candidate?.coordinates || props.localImpact?.anchorCoords
@@ -614,40 +698,161 @@ const centerCoords = computed(() => {
 const stationCode = computed(() => props.candidate?.code || props.localImpact?.anchorCode || 'P1')
 const stationName = computed(() => props.candidate?.shortName || props.candidate?.name || '拟建充电站')
 
-function buildBuildingColorExpression(mode) {
+const merged3DConfig = computed(() => merge3DConfig(props.map3dConfig))
+const heightScale = computed(() => Math.max(0.4, Math.min(2.6, Number(merged3DConfig.value.buildingHeightFactor) || 1)))
+const sunAzimuth = computed(() => {
+  const value = Number(merged3DConfig.value.sunAzimuth ?? 195)
+  return Number.isFinite(value) ? Math.max(0, Math.min(360, value)) : 195
+})
+
+const proposedStationId = computed(() => String(props.candidate?.id || 'proposed_p1'))
+const proposedGunCount = computed(() => Math.max(1, Math.round(Number(props.stationConfig?.gunCount) || 10)))
+const isBayDisplayCapped = computed(() => proposedGunCount.value > 16)
+const footDataSourceText = computed(() => (
+  props.regionId === 'weidu'
+    ? '数据源：08_魏都区3D城市建模（37,071 栋 WGS84 实测建筑 + 14 处分层精模）'
+    : '数据源：当前研究区 3D 城市建模（WGS84 实测建筑与路网）'
+))
+
+const nearbyPhysicalStations = computed(() => {
+  const center = centerCoords.value
+  if (!center) return []
+  const maxDist = (Number(props.radiusM) || 1000) + 120
+  const mPerLng = metersPerDegLng(center[1])
+  const nearby = []
+  for (const st of props.stations || []) {
+    if (!st || st.insideBoundary === false) continue
+    const coords = Array.isArray(st.coordinates)
+      ? st.coordinates
+      : (typeof st.lng === 'number' && typeof st.lat === 'number' ? [st.lng, st.lat] : null)
+    if (!coords) continue
+    const dist = Math.hypot((coords[0] - center[0]) * mPerLng, (coords[1] - center[1]) * 111200)
+    if (dist <= maxDist) nearby.push(st)
+  }
+  return deduplicateNearbyStationsFor3D(nearby)
+})
+
+const localStationPlacements = computed(() => {
+  const center = centerCoords.value
+  const geometry = localGeometry.value
+  const mapPlacements = new Map()
+  if (geometry) {
+    const base = buildStationModelPlacements({
+      stations: nearbyPhysicalStations.value,
+      ...geometry,
+    })
+    for (const [id, placement] of base.placements.entries()) {
+      mapPlacements.set(id, placement)
+    }
+  }
+  if (center) {
+    const inDistrict = Boolean(geometry?.district && geometry.district.distance(center) <= 500)
+    mapPlacements.set(proposedStationId.value, {
+      center,
+      headingRad: (stationHeadingDeg.value * Math.PI) / 180,
+      scale: 1,
+      indoor: false,
+      hasHost: false,
+      inDistrict,
+      offsetM: 0,
+    })
+  }
+  return mapPlacements
+})
+
+const localLiveStations3D = computed(() => {
+  const center = centerCoords.value
+  if (!center) {
+    return {
+      stationPoints: EMPTY_FC,
+      stationStructures: EMPTY_FC,
+      liveVehicles: EMPTY_FC,
+      bayLabels: EMPTY_FC,
+      closeupBays: [],
+    }
+  }
+  const proposedTarget = {
+    ...(props.candidate || {}),
+    id: proposedStationId.value,
+    code: stationCode.value,
+    name: stationName.value,
+    shortName: stationName.value,
+    coordinates: center,
+  }
+  return buildLiveChargingStations3D({
+    stations: nearbyPhysicalStations.value,
+    physicalStations: nearbyPhysicalStations.value,
+    dayType: props.dayType,
+    activeHour: props.activeHour,
+    selectedStationId: proposedStationId.value,
+    proposedStation: proposedTarget,
+    stationConfig: props.stationConfig,
+    placements: localStationPlacements.value,
+    detailedStations: props.regionId === 'weidu',
+    detailBounds: null,
+    focusedDetail: { stationId: proposedStationId.value, page: 0 },
+    openFaultReports: props.openFaultReports,
+  })
+})
+
+const localDistrict = computed(() => localGeometry.value?.district || null)
+
+const theaterModel = computed(() => {
+  if (!props.open || !mapReady.value || !localDistrict.value) return null
+  if (merged3DConfig.value.modelLayers?.landmarks === false) return null
+  if (merged3DConfig.value.landmarkOriginalColor === false) return null
+  return localDistrict.value
+})
+
+const proposedDetailModel = computed(() => {
+  if (!props.open || !mapReady.value || !closeupZoom.value) return null
+  if (merged3DConfig.value.modelLayers?.stations3D === false) return null
+  const placement = localStationPlacements.value.get(proposedStationId.value)
+  const bays = localLiveStations3D.value.closeupBays || []
+  if (!placement || bays.length === 0) return null
+  return { placement, bays, stationId: proposedStationId.value }
+})
+
+function buildBuildingColorExpression(mode, dark = Boolean(props.darkTheme)) {
   if (mode === 'clay') {
-    return [
-      'interpolate', ['linear'], ['coalesce', ['get', 'h'], 10],
-      0, '#e2e8f0',
-      25, '#f1f5f9',
-      60, '#ffffff',
-    ]
+    return buildCityClayBuildingColorExpression(dark)
   }
   if (mode === 'height') {
-    return [
-      'interpolate', ['linear'], ['coalesce', ['get', 'h'], 10],
-      4, '#cbd5e1',
-      14, '#93c5fd',
-      28, '#3b82f6',
-      50, '#1d4ed8',
-      85, '#4f46e5',
-    ]
+    return dark
+      ? [
+          'interpolate', ['linear'], ['coalesce', ['get', 'h'], ['get', 'height'], 10],
+          4, '#273043',
+          14, '#1d4ed8',
+          28, '#2563eb',
+          50, '#38bdf8',
+          85, '#10e8a0',
+        ]
+      : [
+          'interpolate', ['linear'], ['coalesce', ['get', 'h'], ['get', 'height'], 10],
+          4, '#cbd5e1',
+          14, '#93c5fd',
+          28, '#3b82f6',
+          50, '#1d4ed8',
+          85, '#4f46e5',
+        ]
   }
+  // 同步主界面 map3dStyle.js 的 BUILDING_FZ_COLORS 分区设色口径
   return [
     'match', ['coalesce', ['get', 'fz'], 'other'],
-    'residential', '#93c5fd',
-    'commercial', '#fb923c',
-    'work_ind', '#818cf8',
-    'public_edu', '#2dd4bf',
-    'leisure_park', '#4ade80',
+    'residential', '#8b7ce0',
+    'commercial', '#ea9540',
+    'work_ind', '#4a8cd4',
+    'public_edu', '#d86f94',
+    'leisure_park', '#28ab90',
+    'parking_hub', '#38bdf8',
     'xcu_preserved', '#38bdf8',
-    '#cbd5e1',
+    dark ? '#2a2c36' : '#dce3ed',
   ]
 }
 
 function buildAnchorHexGeoJSON() {
   const anchor = props.localImpact?.localGrids?.find(g => g.isAnchor)
-  if (!anchor?.ring?.length) return { type: 'FeatureCollection', features: [] }
+  if (!anchor?.ring?.length) return EMPTY_FC
   return {
     type: 'FeatureCollection',
     features: [
@@ -660,50 +865,26 @@ function buildAnchorHexGeoJSON() {
   }
 }
 
-function buildNearbyExistingStationsGeoJSON(center, radiusM) {
-  if (!center) return { type: 'FeatureCollection', features: [] }
-  const features = []
-  for (const st of props.stations || []) {
-    if (!st || st.insideBoundary === false) continue
-    const coords = Array.isArray(st.coordinates)
-      ? st.coordinates
-      : (typeof st.lng === 'number' && typeof st.lat === 'number' ? [st.lng, st.lat] : null)
-    if (!coords) continue
-    const dist = Math.hypot((coords[0] - center[0]) * 92200, (coords[1] - center[1]) * 111200)
-    if (dist > radiusM + 100) continue
-    features.push({
-      type: 'Feature',
-      properties: {
-        id: st.id,
-        name: st.name || '既有充电站',
-        unavailable: st.statusKey === 'unavailable' || st.publicAccess === false,
-      },
-      geometry: { type: 'Point', coordinates: coords },
-    })
-  }
-  return { type: 'FeatureCollection', features }
-}
+const LOCAL_STATION_LAYER_IDS = [
+  'stations-structures-3d',
+  'stations-vehicles-3d',
+  'station-vehicle-hit',
+  'station-bay-numbers',
+  'stations-point-halo',
+  'stations-point-dot',
+]
 
-function buildMapStyle(scene, center) {
-  const proposed3d = buildProposedStation3DGeoJSON({
-    coordinates: center,
-    stationConfig: props.stationConfig,
-    headingDeg: stationHeadingDeg.value,
-    stationLabel: stationCode.value,
-  })
+function buildMapStyle(scene, center, districtData) {
+  const dark = Boolean(props.darkTheme)
+  const cfg = merged3DConfig.value
   const radiusCircle = buildLocalRadiusCircleGeoJSON(center, scene.radiusM || props.radiusM)
   const anchorHex = buildAnchorHexGeoJSON()
   const guides = buildDirectionGuides3DGeoJSON(props.localImpact)
-  const existingStations = buildNearbyExistingStationsGeoJSON(center, scene.radiusM || props.radiusM)
+  const live = localLiveStations3D.value
 
   return {
     version: 8,
-    light: {
-      anchor: 'viewport',
-      color: '#ffffff',
-      intensity: 0.42,
-      position: [1.3, 210, 38],
-    },
+    light: buildCity3DLightConfig({ dark, sunAzimuth: sunAzimuth.value }),
     sources: {
       esriSatellite: {
         type: 'raster',
@@ -711,23 +892,29 @@ function buildMapStyle(scene, center) {
         tileSize: 256,
         maxzoom: 19,
       },
-      landuse: { type: 'geojson', data: scene.landuse },
-      water: { type: 'geojson', data: scene.water },
-      roads: { type: 'geojson', data: scene.roads },
-      buildings: { type: 'geojson', data: scene.buildings },
-      landmarks: { type: 'geojson', data: scene.landmarks },
+      landuse: { type: 'geojson', data: scene.landuse || EMPTY_FC },
+      water: { type: 'geojson', data: scene.water || EMPTY_FC },
+      roads: { type: 'geojson', data: scene.roads || EMPTY_FC },
+      buildings: { type: 'geojson', data: scene.buildings || EMPTY_FC, tolerance: 0.45 },
+      landmarks: { type: 'geojson', data: scene.landmarks || EMPTY_FC },
+      theater: { type: 'geojson', data: districtData?.theater || EMPTY_FC, tolerance: 0, maxzoom: 20 },
+      facades: { type: 'geojson', data: EMPTY_FC, tolerance: 0, maxzoom: 20 },
+      street_trees: { type: 'geojson', data: EMPTY_FC, tolerance: 0, maxzoom: 20 },
       radiusCircle: { type: 'geojson', data: radiusCircle },
       anchorHex: { type: 'geojson', data: anchorHex },
       directionLines: { type: 'geojson', data: guides.lines },
-      existingStations: { type: 'geojson', data: existingStations },
-      proposedStation: { type: 'geojson', data: proposed3d },
+      stations_points: { type: 'geojson', data: live.stationPoints },
+      stations_structures: { type: 'geojson', maxzoom: 20, tolerance: 0, data: live.stationStructures },
+      stations_vehicles: { type: 'geojson', maxzoom: 20, tolerance: 0, data: live.liveVehicles },
+      // 车位编号胶囊图标在 map load 后注册完 canvas 图片再写入，避免首帧缺失 sprite 报错
+      station_bay_labels: { type: 'geojson', data: EMPTY_FC },
       drawShapes: { type: 'geojson', data: buildDrawFeaturesGeoJSON(drawItems.value, currentDrawDraft.value) },
     },
     layers: [
       {
         id: 'bg-canvas',
         type: 'background',
-        paint: { 'background-color': '#eef2f7' },
+        paint: { 'background-color': dark ? '#0c0c0e' : '#f1f4f8' },
       },
       {
         id: 'satellite-imagery',
@@ -737,64 +924,12 @@ function buildMapStyle(scene, center) {
           visibility: satelliteEnabled.value ? 'visible' : 'none',
         },
         paint: {
-          'raster-opacity': 0.94,
+          'raster-opacity': 0.92,
           'raster-fade-duration': 180,
         },
       },
-      {
-        id: 'landuse-fill',
-        type: 'fill',
-        source: 'landuse',
-        paint: {
-          'fill-color': [
-            'match', ['get', 'kind'],
-            'green', '#dcfce7',
-            'water', '#bae6fd',
-            '#f8fafc',
-          ],
-          'fill-opacity': satelliteEnabled.value ? 0.12 : 0.85,
-        },
-      },
-      {
-        id: 'water-line',
-        type: 'line',
-        source: 'water',
-        paint: {
-          'line-color': '#7dd3fc',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 13, 3, 17, 14],
-          'line-opacity': 0.85,
-        },
-      },
-      {
-        id: 'roads-casing',
-        type: 'line',
-        source: 'roads',
-        paint: {
-          'line-color': '#cbd5e1',
-          'line-width': [
-            'match', ['get', 'cls'],
-            'primary', 6,
-            'secondary', 4.5,
-            'tertiary', 3.4,
-            2.2,
-          ],
-        },
-      },
-      {
-        id: 'roads-inner',
-        type: 'line',
-        source: 'roads',
-        paint: {
-          'line-color': '#ffffff',
-          'line-width': [
-            'match', ['get', 'cls'],
-            'primary', 4.2,
-            'secondary', 3.0,
-            'tertiary', 2.2,
-            1.3,
-          ],
-        },
-      },
+      ...buildCityWaterAndLanduseLayers({ dark, satellite: satelliteEnabled.value }),
+      ...buildCityRoadLayers({ dark, satellite: satelliteEnabled.value }),
       {
         id: 'radius-circle-fill',
         type: 'fill',
@@ -846,51 +981,44 @@ function buildMapStyle(scene, center) {
           'line-opacity': 0.88,
         },
       },
+      ...buildCityArchitectureLayers({
+        dark,
+        heightFactor: heightScale.value,
+        buildingOpacity: cfg.buildingOpacity,
+        landmarkOriginalColor: Boolean(cfg.landmarkOriginalColor),
+        buildingsLayerId: 'buildings-3d',
+        landmarksLayerId: 'landmarks-3d',
+        buildingsSourceId: 'buildings',
+        landmarksSourceId: 'landmarks',
+        buildingsColorExpr: buildBuildingColorExpression(symbologyMode.value, dark),
+        landmarkFallbackHeight: 20,
+      }),
+      ...buildCityStationExtrusionLayers(),
       {
-        id: 'buildings-3d',
-        type: 'fill-extrusion',
-        source: 'buildings',
-        paint: {
-          'fill-extrusion-color': buildBuildingColorExpression(symbologyMode.value),
-          'fill-extrusion-height': ['coalesce', ['get', 'h'], 10],
-          'fill-extrusion-base': 0,
-          'fill-extrusion-opacity': 0.9,
-          'fill-extrusion-vertical-gradient': true,
-        },
-      },
-      {
-        id: 'landmarks-3d',
-        type: 'fill-extrusion',
-        source: 'landmarks',
-        paint: {
-          'fill-extrusion-color': ['coalesce', ['get', 'color'], '#2563eb'],
-          'fill-extrusion-height': ['coalesce', ['get', 'height'], 20],
-          'fill-extrusion-base': ['coalesce', ['get', 'base'], 0],
-          'fill-extrusion-opacity': 0.96,
-          'fill-extrusion-vertical-gradient': true,
-        },
-      },
-      {
-        id: 'existing-stations-dots',
+        id: 'stations-point-halo',
         type: 'circle',
-        source: 'existingStations',
+        source: 'stations_points',
         paint: {
-          'circle-radius': ['interpolate', ['linear'], ['zoom'], 14, 4, 17, 6.5],
-          'circle-color': ['case', ['get', 'unavailable'], '#ef4444', '#0ea5e9'],
+          'circle-radius': [
+            'interpolate', ['linear'], ['zoom'],
+            13.8, ['case', ['get', 'isProposed'], 14, 8],
+            16.5, ['case', ['get', 'isProposed'], 12, 4],
+          ],
+          'circle-color': ['case', ['get', 'isProposed'], '#2563eb', ['get', 'color']],
+          'circle-opacity': ['interpolate', ['linear'], ['zoom'], 14, 0.32, 16.8, ['case', ['get', 'isProposed'], 0.25, 0.04]],
+        },
+      },
+      {
+        id: 'stations-point-dot',
+        type: 'circle',
+        source: 'stations_points',
+        paint: {
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 14, ['case', ['get', 'isProposed'], 7, 4.5], 17, ['case', ['get', 'isProposed'], 5, 2.2]],
+          'circle-color': ['case', ['get', 'isProposed'], '#2563eb', ['get', 'color']],
           'circle-stroke-color': '#ffffff',
           'circle-stroke-width': 1.8,
-        },
-      },
-      {
-        id: 'proposed-station-3d',
-        type: 'fill-extrusion',
-        source: 'proposedStation',
-        paint: {
-          'fill-extrusion-color': ['coalesce', ['get', 'color'], '#2563eb'],
-          'fill-extrusion-height': ['coalesce', ['get', 'height'], 4.5],
-          'fill-extrusion-base': ['coalesce', ['get', 'base'], 0],
-          'fill-extrusion-opacity': 0.98,
-          'fill-extrusion-vertical-gradient': true,
+          'circle-opacity': ['interpolate', ['linear'], ['zoom'], 14, 0.95, 16.8, ['case', ['get', 'isProposed'], 0.9, 0.18]],
+          'circle-stroke-opacity': ['interpolate', ['linear'], ['zoom'], 14, 0.95, 16.8, ['case', ['get', 'isProposed'], 0.9, 0.18]],
         },
       },
       // 3D 踏勘空间测量与标注绘图数据驱动图层（每条图形独立保留颜色、粗细、大小与透明度）
@@ -935,15 +1063,94 @@ function buildMapStyle(scene, center) {
   }
 }
 
+function syncLocalStations3D() {
+  if (!map || !mapReady.value) return
+  const live = localLiveStations3D.value
+  registerStationBayPillImages(map, live.bayLabels)
+  map.getSource('stations_points')?.setData(live.stationPoints)
+  map.getSource('stations_structures')?.setData(live.stationStructures)
+  map.getSource('stations_vehicles')?.setData(live.liveVehicles)
+  map.getSource('station_bay_labels')?.setData(live.bayLabels)
+}
+
+function syncLocalCityDetails() {
+  if (!map || !mapReady.value) return
+  const geometry = localGeometry.value
+  const zoom = map.getZoom()
+  const ml = merged3DConfig.value.modelLayers
+  if (props.regionId !== 'weidu' || !geometry || zoom < CITY_DETAIL_ZOOM) {
+    map.getSource('facades')?.setData(EMPTY_FC)
+    map.getSource('street_trees')?.setData(EMPTY_FC)
+    return
+  }
+  const c = map.getCenter()
+  const b = map.getBounds()
+  const bounds = [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()]
+  const facades = ml?.buildings === false
+    ? EMPTY_FC
+    : buildCityDetails(geometry.index.buildingIndex, [c.lng, c.lat], bounds, zoom)
+  map.getSource('facades')?.setData(facades)
+  const showTrees = ml?.landuse !== false && geometry.water?.features?.length
+  const trees = showTrees
+    ? buildStreetTrees(geometry.index, localStationPlacements.value, [c.lng, c.lat], bounds, zoom)
+    : EMPTY_FC
+  map.getSource('street_trees')?.setData(trees)
+}
+
+function syncTheaterFilters() {
+  if (!map || !mapReady.value) return
+  if (map.getLayer('landmarks-3d')) {
+    map.setFilter('landmarks-3d', localDistrict.value
+      ? ['any', ['<', ['zoom'], STATION_DETAIL_ZOOM], ['!=', ['get', 'key'], THEATER_KEY]]
+      : null)
+  }
+  if (map.getLayer('xudu-theater')) {
+    map.setFilter('xudu-theater', theaterRendered.value ? ['!=', ['get', 'key'], THEATER_KEY] : null)
+  }
+}
+
+const { theaterRendered, removeDistrictLayer } = useCity3dCloseupLayer({
+  getMap: () => map,
+  isReady: mapReady,
+  theaterModel,
+  stationModel: proposedDetailModel,
+  heightScale,
+  sunAzimuth,
+  darkMode: () => props.darkTheme,
+  onTheaterRenderedChange: () => syncTheaterFilters(),
+  warningPrefix: '3D 踏勘近景',
+})
+
+function syncLocalVisualConfig() {
+  if (!map || !mapReady.value) return
+  const cfg = merged3DConfig.value
+  const dark = Boolean(props.darkTheme)
+  applyCity3DEnvironmentPalette(map, {
+    dark,
+    heightFactor: heightScale.value,
+    buildingOpacity: cfg.buildingOpacity,
+    landmarkOriginalColor: Boolean(cfg.landmarkOriginalColor),
+    sunAzimuth: sunAzimuth.value,
+    modelLayers: cfg.modelLayers,
+    bgLayerId: 'bg-canvas',
+    buildingsLayerId: 'buildings-3d',
+    landmarksLayerId: 'landmarks-3d',
+    buildingsColorExpr: buildBuildingColorExpression(symbologyMode.value, dark),
+    landmarkFallbackHeight: 20,
+    stationLayerIds: LOCAL_STATION_LAYER_IDS,
+  })
+  syncSatelliteBasemap()
+  syncTheaterFilters()
+}
+
 function applyCameraPreset(presetKey, immediate = false) {
-  stopOrbit()
   cameraPreset.value = presetKey
   if (!map || !centerCoords.value) return
   const target = {
-    closeup: { zoom: 17.2, pitch: 58, bearing: -24 },
+    closeup: { zoom: 17.6, pitch: 58, bearing: -24 },
     neighborhood: { zoom: 15.6, pitch: 52, bearing: -16 },
     topdown: { zoom: 16.0, pitch: 0, bearing: 0 },
-  }[presetKey] || { zoom: 17.2, pitch: 58, bearing: -24 }
+  }[presetKey] || { zoom: 17.6, pitch: 58, bearing: -24 }
 
   if (immediate) {
     map.jumpTo({ center: centerCoords.value, ...target })
@@ -953,16 +1160,7 @@ function applyCameraPreset(presetKey, immediate = false) {
 }
 
 function syncSatelliteBasemap() {
-  if (!map) return
-  if (map.getLayer('satellite-imagery')) {
-    map.setLayoutProperty('satellite-imagery', 'visibility', satelliteEnabled.value ? 'visible' : 'none')
-  }
-  if (map.getLayer('landuse-fill')) {
-    map.setPaintProperty('landuse-fill', 'fill-opacity', satelliteEnabled.value ? 0.12 : 0.85)
-  }
-  if (map.getLayer('water-line')) {
-    map.setPaintProperty('water-line', 'line-opacity', satelliteEnabled.value ? 0.42 : 0.85)
-  }
+  applyCity3DSatelliteBlending(map, satelliteEnabled.value)
 }
 
 function toggleSatelliteBasemap() {
@@ -970,74 +1168,10 @@ function toggleSatelliteBasemap() {
   syncSatelliteBasemap()
 }
 
-function stopOrbit() {
-  if (orbitRafId !== null) {
-    window.cancelAnimationFrame(orbitRafId)
-    orbitRafId = null
-  }
-  lastOrbitTs = 0
-  orbitActive.value = false
-}
-
-function startOrbit() {
-  if (!map || !centerCoords.value) return
-  stopOrbit()
-  orbitActive.value = true
-
-  // 正俯视角度下自动抬升至立体斜视，并回中到拟建站以便平滑环绕
-  const currentPitch = typeof map.getPitch === 'function' ? map.getPitch() : 58
-  const targetPitch = currentPitch < 30 ? 54 : currentPitch
-  map.jumpTo({
-    center: centerCoords.value,
-    pitch: targetPitch,
-  })
-
-  const prefersReduced = typeof window !== 'undefined'
-    && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
-  const degPerSec = prefersReduced ? 4 : 10
-
-  function step(ts) {
-    if (!orbitActive.value || !map) {
-      stopOrbit()
-      return
-    }
-    if (!lastOrbitTs) {
-      lastOrbitTs = ts
-    }
-    const dtSec = Math.min(0.1, Math.max(0, (ts - lastOrbitTs) / 1000))
-    lastOrbitTs = ts
-    const nextBearing = (map.getBearing() + degPerSec * dtSec) % 360
-    map.setBearing(nextBearing)
-    orbitRafId = window.requestAnimationFrame(step)
-  }
-
-  orbitRafId = window.requestAnimationFrame(step)
-}
-
-function toggleOrbit() {
-  if (orbitActive.value) {
-    stopOrbit()
-  } else {
-    startOrbit()
-  }
-}
-
-function updateProposedStationSource() {
-  if (!map || !centerCoords.value) return
-  const source = map.getSource('proposedStation')
-  if (!source) return
-  source.setData(buildProposedStation3DGeoJSON({
-    coordinates: centerCoords.value,
-    stationConfig: props.stationConfig,
-    headingDeg: stationHeadingDeg.value,
-    stationLabel: stationCode.value,
-  }))
-}
-
 function updateSymbology(mode) {
   symbologyMode.value = mode
   if (!map || !map.getLayer('buildings-3d')) return
-  map.setPaintProperty('buildings-3d', 'fill-extrusion-color', buildBuildingColorExpression(mode))
+  map.setPaintProperty('buildings-3d', 'fill-extrusion-color', buildBuildingColorExpression(mode, Boolean(props.darkTheme)))
 }
 
 const miniFocusPoint = computed(() => {
@@ -1053,14 +1187,16 @@ const miniFocusPoint = computed(() => {
 function syncMiniCameraFromMap() {
   if (!map) return
   const c = map.getCenter()
+  const zoom = map.getZoom()
   const b = map.getBounds?.()
   const bounds = b
     ? [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()]
     : null
+  closeupZoom.value = zoom >= 18.2
   miniCameraState.value = {
     lng: c.lng,
     lat: c.lat,
-    zoom: map.getZoom(),
+    zoom,
     pitch: map.getPitch(),
     bearing: map.getBearing(),
     bounds,
@@ -1072,7 +1208,6 @@ const hudTelemetry = computed(() => formatTelemetryHud(miniCameraState.value))
 
 function handleMiniMapJump({ lng, lat } = {}) {
   if (!map || typeof lng !== 'number' || typeof lat !== 'number') return
-  stopOrbit()
   map.easeTo({
     center: [lng, lat],
     duration: 520,
@@ -1091,7 +1226,7 @@ function handleMiniMapSelectStation(station) {
 
 function computePointerAngleDeg(lngLat, center) {
   if (!lngLat || !center) return null
-  const dxM = (lngLat.lng - center[0]) * 92200
+  const dxM = (lngLat.lng - center[0]) * metersPerDegLng(center[1])
   const dyM = (lngLat.lat - center[1]) * 111200
   if (Math.hypot(dxM, dyM) < 1.2) return null
   return (Math.atan2(dyM, dxM) * 180) / Math.PI
@@ -1109,10 +1244,23 @@ function cleanupStationDrag() {
   map?.dragPan?.enable?.()
 }
 
+function resetAllOverlayPanels() {
+  leftParamsOpen.value = false
+  advancedParamsOpen.value = false
+  inspectSidebarOpen.value = false
+  visionMenuOpen.value = false
+  drawMenuOpen.value = false
+  dispatchModalOpen.value = false
+  inspectedBuilding.value = null
+}
+
 function disposeMap() {
   cleanupStationDrag()
-  stopOrbit()
   clearDrawLabelMarkers()
+  removeDistrictLayer()
+  mapReady.value = false
+  closeupZoom.value = false
+  localGeometry.value = null
   advancedParamsOpen.value = false
   activeDrawTool.value = ''
   drawItems.value = []
@@ -1128,6 +1276,10 @@ function disposeMap() {
   miniSelectedStationId.value = ''
 }
 
+function isProposedStationEvent(event) {
+  return Boolean(event?.features?.some(feat => feat?.properties?.isProposed))
+}
+
 async function initLocal3DScene() {
   if (!props.open || !centerCoords.value) {
     disposeMap()
@@ -1137,6 +1289,9 @@ async function initLocal3DScene() {
   inspectedBuilding.value = null
   errorMsg.value = ''
   loading.value = true
+
+  // 同步主界面默认建筑着色模式（素雅白模 / 分区设色）
+  symbologyMode.value = merged3DConfig.value.buildingColorMode === 'default' ? 'clay' : 'fzone'
 
   const seq = ++fetchSeq
   const controller = new AbortController()
@@ -1153,19 +1308,31 @@ async function initLocal3DScene() {
     })
     if (seq !== fetchSeq || !props.open) return
 
+    const geometry = {
+      buildings: scene.buildings,
+      landmarks: scene.landmarks,
+      roads: scene.roads,
+      water: scene.water,
+    }
+    geometry.index = indexCityGeometry(geometry)
+    if (props.regionId === 'weidu' && scene.roads?.features?.length && scene.water?.features?.length) {
+      geometry.district = buildXuduDistrict(geometry)
+    }
+    localGeometry.value = geometry
+
     await nextTick()
     if (seq !== fetchSeq || !props.open || !mapContainerRef.value) return
 
     map = new MapLibreMap({
       container: mapContainerRef.value,
-      style: buildMapStyle(scene, center),
+      style: buildMapStyle(scene, center, geometry.district),
       center,
-      zoom: 17.2,
+      zoom: 17.6,
       pitch: 58,
       bearing: -24,
       maxPitch: 76,
       minZoom: 13.8,
-      maxZoom: 19.2,
+      maxZoom: 20.2,
       antialias: true,
       attributionControl: false,
     })
@@ -1178,11 +1345,12 @@ async function initLocal3DScene() {
       if (!feat) return
       const p = feat.properties || {}
       const distM = Math.round(
-        Math.hypot((event.lngLat.lng - center[0]) * 92200, (event.lngLat.lat - center[1]) * 111200),
+        Math.hypot((event.lngLat.lng - center[0]) * metersPerDegLng(center[1]), (event.lngLat.lat - center[1]) * 111200),
       )
+      const hVal = typeof p.h === 'number' ? p.h : (typeof p.height === 'number' ? p.height : null)
       inspectedBuilding.value = {
-        name: p.n || p.cl || '实测建筑',
-        heightM: typeof p.h === 'number' ? Number(p.h).toFixed(1) : '—',
+        name: p.n || p.name || p.cl || '实测建筑',
+        heightM: hVal !== null ? Number(hVal).toFixed(1) : '—',
         floors: p.f || '—',
         areaM2: typeof p.a === 'number' ? Math.round(p.a) : null,
         fzoneLabel: FZONE_LABEL_MAP[p.fz] || '综合建筑',
@@ -1196,7 +1364,7 @@ async function initLocal3DScene() {
       if (!feat) return
       const p = feat.properties || {}
       const distM = Math.round(
-        Math.hypot((event.lngLat.lng - center[0]) * 92200, (event.lngLat.lat - center[1]) * 111200),
+        Math.hypot((event.lngLat.lng - center[0]) * metersPerDegLng(center[1]), (event.lngLat.lat - center[1]) * 111200),
       )
       inspectedBuilding.value = {
         name: p.name || '魏都地标',
@@ -1217,73 +1385,77 @@ async function initLocal3DScene() {
       })
     }
 
-    // 支持在 3D 场景中直接左键拖动拟建站棚旋转朝向
-    map.on('mouseenter', 'proposed-station-3d', () => {
-      if (map && !activeDrawTool.value && !stationDragState) {
-        map.getCanvas().style.cursor = 'grab'
-      }
-    })
-    map.on('mouseleave', 'proposed-station-3d', () => {
-      if (map && !stationDragState) {
-        map.getCanvas().style.cursor = activeDrawTool.value ? 'crosshair' : ''
-      }
-    })
-    map.on('mousedown', 'proposed-station-3d', event => {
-      if (activeDrawTool.value || event.originalEvent?.button !== 0) return
-      event.preventDefault?.()
-      event.originalEvent?.stopPropagation?.()
-      stopOrbit()
-      cleanupStationDrag()
-
-      const startAngle = computePointerAngleDeg(event.lngLat, center)
-      stationDragState = {
-        startPointerDeg: startAngle ?? 0,
-        startHeadingDeg: stationHeadingDeg.value,
-      }
-      map?.dragPan?.disable?.()
-      if (map) map.getCanvas().style.cursor = 'grabbing'
-
-      const onMove = moveEvent => {
-        if (!stationDragState || !moveEvent?.lngLat) return
-        const curAngle = computePointerAngleDeg(moveEvent.lngLat, center)
-        if (curAngle == null) return
-        stationHeadingDeg.value = normalizeSignedDeg(
-          stationDragState.startHeadingDeg + (curAngle - stationDragState.startPointerDeg),
-        )
-      }
-      const onEnd = () => {
+    // 支持在 3D 场景中直接左键拖动拟建充电站旋转朝向
+    for (const stationLayerId of ['stations-structures-3d', 'stations-vehicles-3d', 'station-vehicle-hit']) {
+      map.on('mouseenter', stationLayerId, event => {
+        if (map && !activeDrawTool.value && !stationDragState && isProposedStationEvent(event)) {
+          map.getCanvas().style.cursor = 'grab'
+        }
+      })
+      map.on('mouseleave', stationLayerId, () => {
+        if (map && !stationDragState) {
+          map.getCanvas().style.cursor = activeDrawTool.value ? 'crosshair' : ''
+        }
+      })
+      map.on('mousedown', stationLayerId, event => {
+        if (activeDrawTool.value || event.originalEvent?.button !== 0 || !isProposedStationEvent(event)) return
+        event.preventDefault?.()
+        event.originalEvent?.stopPropagation?.()
         cleanupStationDrag()
-        if (map) map.getCanvas().style.cursor = activeDrawTool.value ? 'crosshair' : ''
-      }
 
-      map.on('mousemove', onMove)
-      window.addEventListener('mouseup', onEnd)
-      window.addEventListener('blur', onEnd)
-      stationDragCleanup = () => {
-        map?.off?.('mousemove', onMove)
-        window.removeEventListener('mouseup', onEnd)
-        window.removeEventListener('blur', onEnd)
-      }
-    })
+        const startAngle = computePointerAngleDeg(event.lngLat, center)
+        stationDragState = {
+          startPointerDeg: startAngle ?? 0,
+          startHeadingDeg: stationHeadingDeg.value,
+        }
+        map?.dragPan?.disable?.()
+        if (map) map.getCanvas().style.cursor = 'grabbing'
 
-    // 同步 3D 踏勘镜头位置、朝向与视野范围给右下角 2D 参考小地图
-    syncMiniCameraFromMap()
-    map.on('load', syncMiniCameraFromMap)
-    map.on('move', syncMiniCameraFromMap)
-    map.on('moveend', syncMiniCameraFromMap)
+        const onMove = moveEvent => {
+          if (!stationDragState || !moveEvent?.lngLat) return
+          const curAngle = computePointerAngleDeg(moveEvent.lngLat, center)
+          if (curAngle == null) return
+          stationHeadingDeg.value = normalizeSignedDeg(
+            stationDragState.startHeadingDeg + (curAngle - stationDragState.startPointerDeg),
+          )
+        }
+        const onEnd = () => {
+          cleanupStationDrag()
+          if (map) map.getCanvas().style.cursor = activeDrawTool.value ? 'crosshair' : ''
+        }
 
-    // 用户手动拖拽、缩放或旋转视角时，自动暂停 360° 环绕巡航，把控制权立即交还用户
-    for (const evt of ['dragstart', 'wheel', 'rotatestart', 'touchstart']) {
-      map.on(evt, () => {
-        if (orbitActive.value) stopOrbit()
+        map.on('mousemove', onMove)
+        window.addEventListener('mouseup', onEnd)
+        window.addEventListener('blur', onEnd)
+        stationDragCleanup = () => {
+          map?.off?.('mousemove', onMove)
+          window.removeEventListener('mouseup', onEnd)
+          window.removeEventListener('blur', onEnd)
+        }
       })
     }
+
+    // 同步 3D 踏勘镜头位置、朝向与视野范围给 2D 参考小地图与精细模型图层
+    syncMiniCameraFromMap()
+    map.on('load', () => {
+      if (seq !== fetchSeq || !map) return
+      mapReady.value = true
+      syncMiniCameraFromMap()
+      syncLocalVisualConfig()
+      syncLocalStations3D()
+      syncLocalCityDetails()
+      syncDrawOverlays()
+    })
+    map.on('move', syncMiniCameraFromMap)
+    map.on('moveend', () => {
+      syncMiniCameraFromMap()
+      syncLocalCityDetails()
+    })
 
     // 绑定 3D 踏勘空间测量与绘图交互事件
     map.on('click', handleMapClickForDraw)
     map.on('dblclick', handleMapDblClickForDraw)
     map.on('mousemove', handleMapMouseMoveForDraw)
-    map.on('load', syncDrawOverlays)
   } catch (error) {
     if (error?.name === 'AbortError' || seq !== fetchSeq) return
     errorMsg.value = error?.message || '局部 3D 实景加载失败'
@@ -1306,6 +1478,22 @@ function handleKeydown(event) {
       setDrawTool('')
       return
     }
+    if (dispatchModalOpen.value) {
+      dispatchModalOpen.value = false
+      return
+    }
+    if (visionMenuOpen.value) {
+      visionMenuOpen.value = false
+      return
+    }
+    if (drawMenuOpen.value) {
+      drawMenuOpen.value = false
+      return
+    }
+    if (inspectSidebarOpen.value) {
+      inspectSidebarOpen.value = false
+      return
+    }
     if (advancedParamsOpen.value) {
       advancedParamsOpen.value = false
       return
@@ -1325,7 +1513,17 @@ watch(
 )
 
 watch(
-  () => [props.open, centerCoords.value?.[0], centerCoords.value?.[1], props.radiusM],
+  () => props.open,
+  (isOpen) => {
+    if (isOpen) {
+      resetAllOverlayPanels()
+    }
+  },
+  { immediate: true },
+)
+
+watch(
+  () => [props.open, centerCoords.value?.[0], centerCoords.value?.[1], props.radiusM, props.regionId],
   ([isOpen]) => {
     if (isOpen) {
       window.addEventListener('keydown', handleKeydown)
@@ -1339,13 +1537,26 @@ watch(
 )
 
 watch(
-  () => [props.stationConfig?.tier, props.stationConfig?.gunCount, props.stationConfig?.gunPowerKw, stationHeadingDeg.value],
+  localLiveStations3D,
   () => {
-    updateProposedStationSource()
+    syncLocalStations3D()
   },
 )
 
+watch(
+  [() => props.darkTheme, merged3DConfig],
+  () => {
+    syncLocalVisualConfig()
+    syncLocalCityDetails()
+  },
+  { deep: true },
+)
+
 onBeforeUnmount(() => {
+  if (dispatchToastTimer !== null) {
+    window.clearTimeout(dispatchToastTimer)
+    dispatchToastTimer = null
+  }
   window.removeEventListener('keydown', handleKeydown)
   disposeMap()
 })
@@ -1389,36 +1600,20 @@ onBeforeUnmount(() => {
               </button>
             </div>
 
-            <div class="seg-group" role="group" aria-label="卫星实景与上帝视角环绕">
-              <button
-                type="button"
-                class="seg-btn has-ico"
-                :class="{ 'is-active': satelliteEnabled }"
-                :aria-pressed="satelliteEnabled"
-                title="叠加 Esri 真实航拍卫星影像底图（免 Key）"
-                @click="toggleSatelliteBasemap"
-              >
-                <svg class="seg-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                  <circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.35" />
-                  <path d="M2.6 8h10.8M8 2.4c1.6 1.6 2.4 3.5 2.4 5.6S9.6 12 8 13.6C6.4 12 5.6 10.1 5.6 8S6.4 4 8 2.4Z" stroke="currentColor" stroke-width="1.2" />
-                </svg>
-                <span>卫星实景</span>
-              </button>
-              <button
-                type="button"
-                class="seg-btn has-ico"
-                :class="{ 'is-active': orbitActive }"
-                :aria-pressed="orbitActive"
-                title="围绕拟建充电站开启 / 暂停 360° 上帝视角环绕巡航"
-                @click="toggleOrbit"
-              >
-                <svg class="seg-ico" :class="{ 'is-spinning': orbitActive }" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                  <path d="M13.2 8a5.2 5.2 0 1 1-1.5-3.7" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
-                  <path d="M11.8 2.3v2.4H9.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
-                </svg>
-                <span>{{ orbitActive ? '暂停环绕' : '360° 环绕' }}</span>
-              </button>
-            </div>
+            <button
+              type="button"
+              class="head-pill-btn"
+              :class="{ 'is-active': satelliteEnabled }"
+              :aria-pressed="satelliteEnabled"
+              title="叠加 Esri 真实航拍卫星影像底图（免 Key）"
+              @click="toggleSatelliteBasemap"
+            >
+              <svg class="seg-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.35" />
+                <path d="M2.6 8h10.8M8 2.4c1.6 1.6 2.4 3.5 2.4 5.6S9.6 12 8 13.6C6.4 12 5.6 10.1 5.6 8S6.4 4 8 2.4Z" stroke="currentColor" stroke-width="1.2" />
+              </svg>
+              <span>卫星实景</span>
+            </button>
 
             <!-- 建模软件风格 3D 视角切换符号（等轴近景 / 广角轴测 / 正交顶视） -->
             <div class="seg-group is-icon-views" role="tablist" aria-label="3D 踏勘视角预设">
@@ -1453,6 +1648,27 @@ onBeforeUnmount(() => {
                 </svg>
               </button>
             </div>
+
+            <!-- 独立派人实地核验电话按钮 -->
+            <button
+              type="button"
+              class="phone-dispatch-btn"
+              :class="{ 'is-active': dispatchModalOpen }"
+              :aria-expanded="dispatchModalOpen"
+              title="派人前往当前区域实地核验 / 复制勘探信息"
+              aria-label="派人实地核验"
+              @click="toggleDispatchModal"
+            >
+              <svg viewBox="0 0 18 18" fill="none" aria-hidden="true">
+                <path
+                  d="M5.2 3.2h2.3l1.1 2.8-1.4 1.1a8.2 8.2 0 0 0 3.7 3.7l1.1-1.4 2.8 1.1v2.3a1.3 1.3 0 0 1-1.4 1.3C7.9 13.8 4.2 10.1 3.9 4.6a1.3 1.3 0 0 1 1.3-1.4Z"
+                  stroke="currentColor"
+                  stroke-width="1.45"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </button>
 
             <button
               type="button"
@@ -1489,8 +1705,9 @@ onBeforeUnmount(() => {
               :class="[
                 `is-vision-${visionMode}`,
                 {
-                  'is-shifted-adv': leftParamsOpen && advancedParamsOpen && !inspectSidebarOpen,
-                  'is-hidden-crowded': leftParamsOpen && advancedParamsOpen && inspectSidebarOpen,
+                  'is-shifted-adv': leftParamsOpen && advancedParamsOpen && !inspectSidebarOpen && !dispatchModalOpen,
+                  'is-shifted-left': dispatchModalOpen && !leftParamsOpen,
+                  'is-hidden-crowded': (leftParamsOpen && advancedParamsOpen && inspectSidebarOpen) || (leftParamsOpen && dispatchModalOpen),
                 },
               ]"
               aria-label="3D 镜头实时遥测数据"
@@ -1558,7 +1775,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <!-- 右下悬浮：2D 参考小地图（观察拟建站点位置、周边既有站与 3D 镜头视野，点击小地图可联动飞跃） -->
+          <!-- 右下悬浮：2D 参考小地图（默认收起为胶囊，点击展开并可与 3D 镜头联动飞跃） -->
           <Mini2DReferenceMap
             v-if="props.open && miniCameraState"
             class="local3d-minimap"
@@ -1569,9 +1786,14 @@ onBeforeUnmount(() => {
             :focus-point="miniFocusPoint"
             :dark-theme="props.darkTheme"
             :show-switch-to-2d="false"
+            :default-collapsed="true"
             @jump-to="handleMiniMapJump"
             @select-station="handleMiniMapSelectStation"
           />
+
+          <div v-if="dispatchToast && !dispatchModalOpen" class="dispatch-toast" role="status">
+            {{ dispatchToast }}
+          </div>
 
           <!-- 加载态与错误态 -->
           <div v-if="loading" class="stage-overlay">
@@ -1583,6 +1805,23 @@ onBeforeUnmount(() => {
               <button type="button" class="retry-btn" @click="initLocal3DScene">重试</button>
             </div>
           </div>
+
+          <!-- 复制勘探信息与选择派人核验浮层（默认关闭，点击顶栏「复制勘探」展开） -->
+          <Site3dSurveyDispatchPopover
+            :open="dispatchModalOpen"
+            :candidate="props.candidate"
+            :local-impact="props.localImpact"
+            :station-config="props.stationConfig"
+            :camera-state="miniCameraState"
+            :radius-m="props.radiusM"
+            :heading-deg="stationHeadingDeg"
+            :symbology-mode="symbologyMode"
+            :draw-summaries="drawSummaryTexts"
+            :region-id="props.regionId"
+            :dark-theme="props.darkTheme"
+            @close="dispatchModalOpen = false"
+            @dispatched="handleSurveyDispatched"
+          />
 
           <!-- 右侧单功能悬浮勘验卡（点击侧边栏哪一项，仅展示对应那一个功能） -->
           <aside
@@ -1819,58 +2058,10 @@ onBeforeUnmount(() => {
               <span class="ir-tip" role="tooltip">电网负荷</span>
             </button>
 
-            <!-- 中间留白间隙：划分「勘验功能区」与「缩放/正北/滤镜区」 -->
+            <!-- 中间留白间隙：划分「勘验功能区」与「滤镜与绘图工具区」 -->
             <div class="ir-spacer" aria-hidden="true">
               <span class="ir-divider"></span>
             </div>
-
-            <!-- 下半区：放大 / 缩小 / 正北指北针 / 光学滤镜 -->
-            <button
-              type="button"
-              class="inspect-rail-btn"
-              title="放大视图"
-              aria-label="放大视图"
-              @click="zoomIn3D"
-            >
-              <svg viewBox="0 0 18 18" fill="none" aria-hidden="true">
-                <path d="M9 4v10M4 9h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
-              </svg>
-              <span class="ir-tip" role="tooltip">放大</span>
-            </button>
-
-            <button
-              type="button"
-              class="inspect-rail-btn"
-              title="缩小视图"
-              aria-label="缩小视图"
-              @click="zoomOut3D"
-            >
-              <svg viewBox="0 0 18 18" fill="none" aria-hidden="true">
-                <path d="M4 9h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
-              </svg>
-              <span class="ir-tip" role="tooltip">缩小</span>
-            </button>
-
-            <button
-              type="button"
-              class="inspect-rail-btn"
-              title="重置正北方向"
-              aria-label="重置正北方向"
-              @click="resetNorth3D"
-            >
-              <svg
-                class="compass-ico"
-                :style="{ transform: `rotate(${compassRotationDeg}deg)` }"
-                viewBox="0 0 18 18"
-                fill="none"
-                aria-hidden="true"
-              >
-                <path d="M9 2.6 11.4 9H6.6L9 2.6Z" fill="#ef4444" />
-                <path d="M9 15.4 6.6 9h4.8L9 15.4Z" fill="#94a3b8" />
-                <circle cx="9" cy="9" r="1.2" fill="#ffffff" />
-              </svg>
-              <span class="ir-tip" role="tooltip">重置正北</span>
-            </button>
 
             <div class="ir-vision-wrap">
               <button
@@ -2028,10 +2219,63 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </nav>
+
+          <!-- 右下角独立缩放与指北针控制坞（放大 / 缩小 / 重置正北） -->
+          <div class="viewport-nav-dock" role="group" aria-label="3D 视口缩放与指北针">
+            <button
+              type="button"
+              class="inspect-rail-btn"
+              title="放大视图"
+              aria-label="放大视图"
+              @click="zoomIn3D"
+            >
+              <svg viewBox="0 0 18 18" fill="none" aria-hidden="true">
+                <path d="M9 4v10M4 9h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+              </svg>
+              <span class="ir-tip" role="tooltip">放大</span>
+            </button>
+
+            <button
+              type="button"
+              class="inspect-rail-btn"
+              title="缩小视图"
+              aria-label="缩小视图"
+              @click="zoomOut3D"
+            >
+              <svg viewBox="0 0 18 18" fill="none" aria-hidden="true">
+                <path d="M4 9h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+              </svg>
+              <span class="ir-tip" role="tooltip">缩小</span>
+            </button>
+
+            <button
+              type="button"
+              class="inspect-rail-btn"
+              title="重置正北方向"
+              aria-label="重置正北方向"
+              @click="resetNorth3D"
+            >
+              <svg
+                class="compass-ico"
+                :style="{ transform: `rotate(${compassRotationDeg}deg)` }"
+                viewBox="0 0 18 18"
+                fill="none"
+                aria-hidden="true"
+              >
+                <path d="M9 2.6 11.4 9H6.6L9 2.6Z" fill="#ef4444" />
+                <path d="M9 15.4 6.6 9h4.8L9 15.4Z" fill="#94a3b8" />
+                <circle cx="9" cy="9" r="1.2" fill="#ffffff" />
+              </svg>
+              <span class="ir-tip" role="tooltip">重置正北</span>
+            </button>
+          </div>
         </div>
 
         <footer class="modal-foot">
-          <span>数据源：08_魏都区3D城市建模（37,071 栋 WGS84 实测建筑 + 14 处分层精模）· 右键拖动旋转/倾斜视角，左键拖动站棚调整朝向，点击建筑查楼名与楼高</span>
+          <span>
+            {{ footDataSourceText }} · 右键拖动旋转/倾斜视角，左键拖动站点调整朝向，点击建筑查楼名与楼高
+            <em v-if="isBayDisplayCapped" class="foot-bay-cap-tip">（3D 单页展示前 16 个车位，当前共 {{ proposedGunCount }} 枪）</em>
+          </span>
           <span>按 Esc 退出</span>
         </footer>
       </section>
@@ -2263,9 +2507,9 @@ onBeforeUnmount(() => {
   background: transparent;
 }
 
-.inspect-rail {
+.inspect-rail,
+.viewport-nav-dock {
   position: absolute;
-  top: 12px;
   right: 12px;
   z-index: 14;
   width: 42px;
@@ -2280,6 +2524,14 @@ onBeforeUnmount(() => {
   flex-direction: column;
   align-items: center;
   gap: 4px;
+}
+
+.inspect-rail {
+  top: 12px;
+}
+
+.viewport-nav-dock {
+  bottom: 14px;
 }
 
 .inspect-rail-btn {
@@ -2941,8 +3193,30 @@ onBeforeUnmount(() => {
   transition: right 0.18s ease, width 0.22s cubic-bezier(0.22, 1, 0.36, 1), height 0.22s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+.local3d-minimap.is-collapsed {
+  width: auto;
+  height: auto;
+}
+
 .modal-body-grid.is-sidebar-open .local3d-minimap {
   right: 404px;
+}
+
+.dispatch-toast {
+  position: absolute;
+  top: 48px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 24;
+  padding: 6px 13px;
+  border-radius: 999px;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  background: rgba(236, 253, 245, 0.96);
+  color: #047857;
+  font-size: 11.5px;
+  font-weight: 600;
+  box-shadow: 0 8px 22px rgba(15, 23, 42, 0.14);
+  white-space: nowrap;
 }
 
 .stage-overlay {
@@ -3000,6 +3274,16 @@ onBeforeUnmount(() => {
   color: #64748b;
   flex-shrink: 0;
 }
+
+.foot-bay-cap-tip {
+  font-style: normal;
+  font-weight: 600;
+  color: #b45309;
+}
+
+.local-3d-backdrop.is-dark .foot-bay-cap-tip {
+  color: #fbbf24;
+}
 .isp-carrier-list li.is-clickable {
   cursor: pointer;
   transition: background-color 0.14s ease, color 0.14s ease;
@@ -3013,25 +3297,71 @@ onBeforeUnmount(() => {
   color: #2563eb;
 }
 
-.seg-btn.has-ico {
+.head-pill-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  background: rgba(255, 255, 255, 0.78);
+  color: #475569;
+  font-size: 11px;
+  font-weight: 500;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.head-pill-btn:hover {
+  background: #ffffff;
+  color: #0f172a;
+}
+
+.head-pill-btn.is-active {
+  background: #ffffff;
+  border-color: rgba(37, 99, 235, 0.34);
+  color: #2563eb;
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(37, 99, 235, 0.12);
+}
+
+.phone-dispatch-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid rgba(37, 99, 235, 0.24);
+  background: rgba(37, 99, 235, 0.08);
+  color: #2563eb;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.phone-dispatch-btn svg {
+  width: 15px;
+  height: 15px;
+}
+
+.phone-dispatch-btn:hover {
+  background: rgba(37, 99, 235, 0.15);
+  border-color: rgba(37, 99, 235, 0.42);
+}
+
+.phone-dispatch-btn.is-active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
 }
 
 .seg-ico {
   width: 12px;
   height: 12px;
   flex-shrink: 0;
-}
-
-.seg-ico.is-spinning {
-  animation: orbitIconSpin 3.6s linear infinite;
-}
-
-@keyframes orbitIconSpin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
 }
 
 /* ===== 光学与传感器视觉滤镜（仅作用于 3D 画布，不影响周边 UI 文字清晰度） ===== */
@@ -3104,6 +3434,18 @@ onBeforeUnmount(() => {
 .hud-telemetry-bar.is-shifted-adv {
   left: 644px;
   transform: none;
+}
+
+.hud-telemetry-bar.is-shifted-left {
+  left: 224px;
+  transform: none;
+}
+
+@media (max-width: 1200px) {
+  .hud-telemetry-bar.is-shifted-left {
+    left: 14px;
+    top: 54px;
+  }
 }
 
 .hud-telemetry-bar.is-hidden-crowded {
@@ -3200,6 +3542,7 @@ onBeforeUnmount(() => {
 .local-3d-backdrop.is-dark .close-btn,
 .local-3d-backdrop.is-dark .inspect-side-panel,
 .local-3d-backdrop.is-dark .inspect-rail,
+.local-3d-backdrop.is-dark .viewport-nav-dock,
 .local-3d-backdrop.is-dark .building-inspect-card,
 .local-3d-backdrop.is-dark .hud-telemetry-bar,
 .local-3d-backdrop.is-dark .ir-vision-popover,
@@ -3207,6 +3550,36 @@ onBeforeUnmount(() => {
   background: rgba(22, 22, 25, 0.9);
   border-color: rgba(255, 255, 255, 0.11);
   color: #e4e4e7;
+}
+
+.local-3d-backdrop.is-dark .head-pill-btn {
+  background: rgba(255, 255, 255, 0.07);
+  border-color: rgba(255, 255, 255, 0.11);
+  color: #a1a1aa;
+}
+
+.local-3d-backdrop.is-dark .head-pill-btn.is-active {
+  background: #2a2a31;
+  border-color: rgba(16, 232, 160, 0.45);
+  color: #10e8a0;
+}
+
+.local-3d-backdrop.is-dark .phone-dispatch-btn {
+  background: rgba(16, 232, 160, 0.12);
+  border-color: rgba(16, 232, 160, 0.35);
+  color: #10e8a0;
+}
+
+.local-3d-backdrop.is-dark .phone-dispatch-btn.is-active {
+  background: #10e8a0;
+  border-color: #10e8a0;
+  color: #09090b;
+}
+
+.local-3d-backdrop.is-dark .dispatch-toast {
+  background: rgba(6, 78, 59, 0.94);
+  border-color: rgba(16, 232, 160, 0.45);
+  color: #a7f3d0;
 }
 
 .local-3d-backdrop.is-dark .isp-card,
@@ -3225,12 +3598,6 @@ onBeforeUnmount(() => {
 .local-3d-backdrop.is-dark .inspect-rail-btn.is-active {
   background: rgba(16, 232, 160, 0.16);
   color: #10e8a0;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .seg-ico.is-spinning {
-    animation: none;
-  }
 }
 
 </style>

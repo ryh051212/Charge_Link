@@ -2,13 +2,14 @@
 
 职责说明：
 - 当 backend/.env.local 配置了高德「Web 服务 Key」（AMAP_WEB_SERVICE_KEY）时，
-  按当前研究区中心矩形（<= 8 km 对角线，满足高德矩形态势 API 限制）拉取真实实时畅通/缓行/拥堵占比，
+  优先查询研究区中心矩形态势，不可用时按四条骨干走廊的已知 TMC 里程汇总路况，
   并按研究区做 180 秒内存缓存，控制配额消耗；
 - 若尚未配置 AMAP_WEB_SERVICE_KEY，如实返回 configured=False / source='amap_tile_only'，
   前端仍可独立使用高德 JS API 2.0 官方 AMap.TileLayer.Traffic 实时路况瓦片，绝不编造假实时指标。
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import math
 import os
@@ -26,7 +27,15 @@ _BACKEND_DIR = Path(__file__).resolve().parent
 load_dotenv(_BACKEND_DIR / ".env.local", override=False)
 
 AMAP_TRAFFIC_RECTANGLE_URL = "https://restapi.amap.com/v3/traffic/status/rectangle"
+AMAP_DRIVING_URL = "https://restapi.amap.com/v5/direction/driving"
 CACHE_TTL_SECONDS = 180.0
+# 魏都主城区 GCJ-02 采样端点：建安大道、八一路、文峰路、解放路方向。
+_WEIDU_CORRIDORS = (
+    ("113.794660,34.035840", "113.888650,34.036360"),
+    ("113.798250,34.046300", "113.884780,34.047230"),
+    ("113.836620,34.007650", "113.836370,34.067650"),
+    ("113.811030,34.011580", "113.812290,34.063870"),
+)
 # 高德矩形态势接口要求对角线 <= 10 km，取中心 ±0.025°（约 5.5 km × 4.6 km，对角线 ~7.2 km）
 _RECT_HALF_LNG = 0.025
 _RECT_HALF_LAT = 0.022
@@ -40,6 +49,7 @@ _STATUS_LABELS: dict[str, str] = {
 }
 
 _cache_lock = threading.Lock()
+_skip_rectangle: set[str] = set()
 _traffic_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
 
@@ -86,7 +96,7 @@ def _parse_percent(raw: Any) -> float | None:
         val = float(text)
     except ValueError:
         return None
-    return round(val, 1) if math.isfinite(val) else None
+    return round(val, 1) if 0 <= val <= 100 else None
 
 
 def _resolve_region_center(region: str | None) -> tuple[str, str, tuple[float, float]]:
@@ -108,10 +118,149 @@ def _resolve_region_center(region: str | None) -> tuple[str, str, tuple[float, f
     return effective_id, name, center
 
 
+def _corridors(region_id: str, lng: float, lat: float) -> tuple[tuple[str, str], ...]:
+    if region_id == "weidu":
+        return _WEIDU_CORRIDORS
+    return tuple(
+        (f"{lng - dx:.6f},{lat - dy:.6f}", f"{lng + dx:.6f},{lat + dy:.6f}")
+        for dx, dy in ((0.025, 0), (0, 0.020), (0.025, 0.020), (0.025, -0.020))
+    )
+
+
+def _request_amap(client: httpx.Client, url: str, **params: str) -> dict[str, Any]:
+    try:
+        response = client.get(url, params=params)
+        response.raise_for_status()
+        data = response.json()
+    except (httpx.HTTPError, ValueError):
+        # 请求异常可能包含带 Key 的 URL，不向前端透传。
+        return {}
+    if not isinstance(data, dict) or str(data.get("status")) != "1":
+        return {}
+    return data
+
+
+def _rectangle_summary(data: dict[str, Any]) -> dict[str, Any] | None:
+    traffic_info = data.get("trafficinfo")
+    if not isinstance(traffic_info, dict):
+        return None
+    evaluation = traffic_info.get("evaluation")
+    if not isinstance(evaluation, dict):
+        return None
+    percentages = {
+        f"{key}_pct": _parse_percent(evaluation.get(key))
+        for key in ("expedite", "congested", "blocked")
+    }
+    if not any(value is not None and value > 0 for value in percentages.values()):
+        return None
+    status_code = str(evaluation.get("status") or "").strip() or None
+    return {
+        **percentages,
+        "status_code": status_code,
+        "status_label": _STATUS_LABELS.get(status_code, "未知") if status_code else None,
+        "description": str(traffic_info.get("description") or evaluation.get("description") or "").strip(),
+    }
+
+
+def _positive_int(raw: Any) -> int:
+    """高德距离和耗时为整米、整秒；缺失或无效值不计入样本。"""
+    try:
+        return max(0, int(str(raw)))
+    except ValueError:
+        return 0
+
+
+def _distance_percentages(distances: tuple[int, int, int]) -> list[float]:
+    # 以千分之一为单位按最大余数分配，避免独立四舍五入后合计偏离 100.0%。
+    total = sum(distances)
+    units = [distance * 1000 // total for distance in distances]
+    order = sorted(range(3), key=lambda i: distances[i] * 1000 % total, reverse=True)
+    for index in order[:1000 - sum(units)]:
+        units[index] += 1
+    return [value / 10 for value in units]
+
+
+def _driving_summary(
+    client: httpx.Client, web_key: str, corridors: tuple[tuple[str, str], ...],
+) -> dict[str, Any]:
+    def fetch_path(endpoints: tuple[str, str]) -> dict[str, Any]:
+        data = _request_amap(
+            client, AMAP_DRIVING_URL, key=web_key, origin=endpoints[0], destination=endpoints[1],
+            strategy="32", show_fields="cost,tmcs",
+        )
+        route = data.get("route")
+        paths = route.get("paths") if isinstance(route, dict) else None
+        if isinstance(paths, list) and paths and isinstance(paths[0], dict):
+            return paths[0]
+        return {}
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        paths = list(pool.map(fetch_path, corridors))
+
+    meters = {"畅通": 0, "缓行": 0, "拥堵": 0, "严重拥堵": 0}
+    path_m = duration_s = corridor_count = 0
+    for path in paths:
+        steps = path.get("steps")
+        if not isinstance(steps, list):
+            continue
+        known_m = 0
+        for step in steps:
+            tmcs = step.get("tmcs") if isinstance(step, dict) else None
+            if not isinstance(tmcs, list):
+                continue
+            for tmc in tmcs:
+                if not isinstance(tmc, dict):
+                    continue
+                status = str(tmc.get("tmc_status") or tmc.get("status"))
+                if status in meters:
+                    distance = _positive_int(tmc.get("tmc_distance"))
+                    meters[status] += distance
+                    known_m += distance
+        if not known_m:
+            continue
+        corridor_count += 1
+        # 仅使用距离与耗时成对有效的路径，均速分母不混入缺失样本。
+        distance = _positive_int(path.get("distance"))
+        cost = path.get("cost")
+        duration = _positive_int(cost.get("duration")) if isinstance(cost, dict) else 0
+        if distance and duration:
+            path_m += distance
+            duration_s += duration
+
+    if not corridor_count:
+        return {"ok": False, "error": "高德矩形态势不可用，所有走廊均未获取到有效实时路况里程。"}
+
+    distances = (meters["畅通"], meters["缓行"], meters["拥堵"] + meters["严重拥堵"])
+    expedite, congested, blocked = _distance_percentages(distances)
+    # 以占里程最多的类别为综合态势；拥堵类中严重拥堵过半时进一步细分。
+    status_code = str(distances.index(max(distances)) + 1)
+    if status_code == "3" and meters["严重拥堵"] > meters["拥堵"]:
+        status_code = "4"
+    sample_km = round(sum(distances) / 1000, 3)
+    speed = round(path_m / duration_s * 3.6, 1) if duration_s else None
+    speed_text = f"，实时均速 {speed} km/h" if speed is not None else ""
+    return {
+        "probe_mode": "amap_v5_driving_tmcs",
+        "corridor_count": corridor_count,
+        "sample_km": sample_km,
+        "avg_speed_kmh": speed,
+        "status_code": status_code,
+        "status_label": _STATUS_LABELS[status_code],
+        "expedite_pct": expedite,
+        "congested_pct": congested,
+        "blocked_pct": blocked,
+        "description": (
+            f"监测 {corridor_count} 条骨干走廊，采样 {sample_km} km{speed_text}，"
+            f"畅通 {expedite}%，缓行 {congested}%，拥堵 {blocked}%。"
+        ),
+    }
+
+
 def clear_live_traffic_cache() -> None:
-    """清空实时路况内存缓存（供单元测试使用）。"""
+    """同步清空实时路况缓存和矩形接口跳过标记。"""
     with _cache_lock:
         _traffic_cache.clear()
+        _skip_rectangle.clear()
 
 
 def get_live_traffic_status(
@@ -122,104 +271,55 @@ def get_live_traffic_status(
     """获取指定研究区的高德实时交通态势摘要（180 秒缓存；未配 Web 服务 Key 时如实返回 tile_only）。"""
     region_id, region_name, (wgs_lng, wgs_lat) = _resolve_region_center(region)
     web_key = os.environ.get("AMAP_WEB_SERVICE_KEY", "").strip()
-    now_iso = datetime.now(timezone.utc).isoformat()
-
-    if not web_key:
-        return {
-            "ok": True,
-            "configured": False,
-            "source": "amap_tile_only",
-            "region": region_id,
-            "region_name": region_name,
-            "refresh_interval_sec": int(CACHE_TTL_SECONDS),
-            "status_code": None,
-            "status_label": None,
-            "expedite_pct": None,
-            "congested_pct": None,
-            "blocked_pct": None,
-            "description": "高德实时路况瓦片已启用（每 3 分钟自动刷新）；配置 AMAP_WEB_SERVICE_KEY 后可同步展示全区畅通/拥堵率数值。",
-            "fetched_at": now_iso,
-            "cached": False,
-        }
-
-    now_mono = time.monotonic()
-    if not force_refresh:
-        with _cache_lock:
-            hit = _traffic_cache.get(region_id)
-            if hit is not None and hit[0] > now_mono:
-                return {**hit[1], "cached": True}
-
-    gcj_lng, gcj_lat = _wgs84_to_gcj02(wgs_lng, wgs_lat)
-    rectangle = (
-        f"{gcj_lng - _RECT_HALF_LNG:.6f},{gcj_lat - _RECT_HALF_LAT:.6f};"
-        f"{gcj_lng + _RECT_HALF_LNG:.6f},{gcj_lat + _RECT_HALF_LAT:.6f}"
-    )
-
-    try:
-        with httpx.Client(timeout=5.0) as client:
-            resp = client.get(
-                AMAP_TRAFFIC_RECTANGLE_URL,
-                params={"key": web_key, "rectangle": rectangle, "extensions": "base"},
-            )
-            resp.raise_for_status()
-            data = resp.json()
-    except Exception as exc:
-        return {
-            "ok": False,
-            "configured": True,
-            "source": "amap_web_api",
-            "region": region_id,
-            "region_name": region_name,
-            "refresh_interval_sec": int(CACHE_TTL_SECONDS),
-            "status_code": None,
-            "status_label": None,
-            "expedite_pct": None,
-            "congested_pct": None,
-            "blocked_pct": None,
-            "description": "",
-            "error": f"高德实时路况接口请求失败：{exc}",
-            "fetched_at": now_iso,
-            "cached": False,
-        }
-
-    if str(data.get("status")) != "1":
-        return {
-            "ok": False,
-            "configured": True,
-            "source": "amap_web_api",
-            "region": region_id,
-            "region_name": region_name,
-            "refresh_interval_sec": int(CACHE_TTL_SECONDS),
-            "status_code": None,
-            "status_label": None,
-            "expedite_pct": None,
-            "congested_pct": None,
-            "blocked_pct": None,
-            "description": "",
-            "error": f"高德实时路况接口返回异常：{data.get('info') or 'unknown'}",
-            "fetched_at": now_iso,
-            "cached": False,
-        }
-
-    traffic_info = data.get("trafficinfo") or {}
-    evaluation = traffic_info.get("evaluation") or {}
-    status_code = str(evaluation.get("status") or "").strip() or None
-    result = {
+    result: dict[str, Any] = {
         "ok": True,
-        "configured": True,
-        "source": "amap_web_api",
+        "configured": bool(web_key),
+        "source": "amap_web_api" if web_key else "amap_tile_only",
         "region": region_id,
         "region_name": region_name,
         "refresh_interval_sec": int(CACHE_TTL_SECONDS),
-        "status_code": status_code,
-        "status_label": _STATUS_LABELS.get(status_code or "", "未知") if status_code else None,
-        "expedite_pct": _parse_percent(evaluation.get("expedite")),
-        "congested_pct": _parse_percent(evaluation.get("congested")),
-        "blocked_pct": _parse_percent(evaluation.get("blocked")),
-        "description": str(traffic_info.get("description") or evaluation.get("description") or "").strip(),
-        "fetched_at": now_iso,
+        "status_code": None,
+        "status_label": None,
+        "expedite_pct": None,
+        "congested_pct": None,
+        "blocked_pct": None,
+        "description": "",
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
         "cached": False,
     }
+    if not web_key:
+        result["description"] = (
+            "高德实时路况瓦片已启用（每 3 分钟自动刷新）；配置 AMAP_WEB_SERVICE_KEY 后可同步展示全区畅通/拥堵率数值。"
+        )
+        return result
+
+    now_mono = time.monotonic()
     with _cache_lock:
-        _traffic_cache[region_id] = (now_mono + CACHE_TTL_SECONDS, result)
+        hit = _traffic_cache.get(region_id)
+        if not force_refresh and hit is not None and hit[0] > now_mono:
+            return {**hit[1], "cached": True}
+        skip_rectangle = region_id in _skip_rectangle
+
+    lng, lat = _wgs84_to_gcj02(wgs_lng, wgs_lat)
+    summary = None
+    with httpx.Client(timeout=5.0) as client:
+        if not skip_rectangle:
+            rectangle = (
+                f"{lng - _RECT_HALF_LNG:.6f},{lat - _RECT_HALF_LAT:.6f};"
+                f"{lng + _RECT_HALF_LNG:.6f},{lat + _RECT_HALF_LAT:.6f}"
+            )
+            data = _request_amap(
+                client, AMAP_TRAFFIC_RECTANGLE_URL, key=web_key, rectangle=rectangle, extensions="base",
+            )
+            summary = _rectangle_summary(data)
+            if summary is None:
+                with _cache_lock:
+                    _skip_rectangle.add(region_id)
+        if summary is None:
+            summary = _driving_summary(client, web_key, _corridors(region_id, lng, lat))
+
+    result.update(summary)
+    if result["ok"]:
+        with _cache_lock:
+            _traffic_cache[region_id] = (now_mono + CACHE_TTL_SECONDS, result)
     return result

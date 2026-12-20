@@ -66,7 +66,6 @@ export function useDemandMapLayers({
   analysisGridSideM = () => HEX_SIDE_DEFAULT_M,
   getActiveGridOrigin,
   getSiteShowDemandHex,
-  getOperationalImpact = null,
   getLocating,
   userLocationWgs84,
   fitDistrictBounds,
@@ -94,7 +93,6 @@ export function useDemandMapLayers({
   const rawPoisWgs84 = externalRawPoisWgs84 || shallowRef(null)
   const rawBoundaryGeojson = shallowRef(null)
 
-  let rawBoundaryWgs84 = null
   let boundaryBoundsGcj02 = null
   let boundaryPolygons = []
   let hexPolygonsById = new Map()
@@ -196,12 +194,7 @@ export function useDemandMapLayers({
 
     const isDark = Boolean(darkTheme())
     const isDarkBasemap = getIsDarkBasemapActive()
-    const demandOps = getOperationalImpact?.()?.demandImpactByGridId?.get(gridId) || null
-    // 受常障站需求受抑影响时，直接按有效释放指数重新计算地图六边形热力色阶
-    const effectiveDemandIndex = (demandIndex !== null && demandOps)
-      ? demandIndex * demandOps.effectiveScaleFactor
-      : demandIndex
-    const baseFill = getHexDemandFillStyle(effectiveDemandIndex, { darkTheme: isDark })
+    const baseFill = getHexDemandFillStyle(demandIndex, { darkTheme: isDark })
     const isSelected = selectedGrid()?.gridId === gridId
     const isHovered = hoverGridId === gridId
 
@@ -209,10 +202,10 @@ export function useDemandMapLayers({
       return {
         fillColor: baseFill.fillColor,
         fillOpacity: is3DMode.value ? 0.26 : Math.max(baseFill.fillOpacity, 0.46),
-        strokeColor: demandOps ? '#c026d3' : (isDark ? '#10e8a0' : '#4f46e5'),
+        strokeColor: (isDark ? '#10e8a0' : '#4f46e5'),
         strokeWeight: 2.8,
         strokeOpacity: 0.98,
-        strokeStyle: demandOps ? 'dashed' : 'solid',
+        strokeStyle: 'solid',
         zIndex: 35,
       }
     }
@@ -221,23 +214,11 @@ export function useDemandMapLayers({
       return {
         fillColor: baseFill.fillColor,
         fillOpacity: Math.max(baseFill.fillOpacity, 0.36),
-        strokeColor: demandOps ? '#c026d3' : (isDark ? '#34f5b5' : (isDarkBasemap ? '#a5b4fc' : '#4f46e5')),
+        strokeColor: (isDark ? '#34f5b5' : (isDarkBasemap ? '#a5b4fc' : '#4f46e5')),
         strokeWeight: 1.8,
         strokeOpacity: 0.92,
-        strokeStyle: demandOps ? 'dashed' : 'solid',
+        strokeStyle: 'solid',
         zIndex: 30,
-      }
-    }
-
-    if (demandOps) {
-      return {
-        fillColor: baseFill.fillColor,
-        fillOpacity: Math.max(0.24, baseFill.fillOpacity * 0.85),
-        strokeColor: isDark ? '#e879f9' : '#a21caf',
-        strokeWeight: 2.2,
-        strokeOpacity: 0.95,
-        strokeStyle: 'dashed',
-        zIndex: 27,
       }
     }
 
@@ -264,14 +245,6 @@ export function useDemandMapLayers({
     for (const [gridId, polygon] of hexPolygonsById.entries()) {
       polygon.setOptions(computeHexPolygonOptions(gridId))
     }
-  }
-
-  if (typeof getOperationalImpact === 'function') {
-    watch(
-      () => getOperationalImpact(),
-      () => syncHexDemandColors(),
-      { deep: false },
-    )
   }
 
   function syncBoundaryStrokeColor(strokeColor) {
@@ -330,7 +303,19 @@ export function useDemandMapLayers({
     const map = getMap()
     const AMapRef = getAMap()
     const hexGridWgs84 = rawHexGridWgs84.value
-    if (!map || !AMapRef || !hexGridWgs84) return
+    if (!hexGridWgs84) return
+    hexGridStats.value = {
+      sideLengthM: hexGridWgs84.metadata.sideLengthM,
+      cellCount: hexGridWgs84.metadata.cellCount,
+      areaKm2PerCell: hexGridWgs84.metadata.areaKm2PerCell,
+    }
+
+    const currentSel = selectedGrid()
+    if (currentSel && currentSel.sideLengthM !== hexGridStats.value.sideLengthM) {
+      emitSelectGrid(null)
+    }
+
+    if (!map || !AMapRef) return
 
     clearHexGridOverlays()
 
@@ -384,17 +369,6 @@ export function useDemandMapLayers({
       }
     }
 
-    hexGridStats.value = {
-      sideLengthM: hexGridWgs84.metadata.sideLengthM,
-      cellCount: hexGridWgs84.metadata.cellCount,
-      areaKm2PerCell: hexGridWgs84.metadata.areaKm2PerCell,
-    }
-
-    const currentSel = selectedGrid()
-    if (currentSel && currentSel.sideLengthM !== hexGridStats.value.sideLengthM) {
-      emitSelectGrid(null)
-    }
-
     if (!autoSelectionMode && !userHasManuallyChangedGrid && !selectedGrid() && userLocationWgs84.value) {
       const locatedGrid = findHexGridSummaryAtLngLat(hexGridWgs84, userLocationWgs84.value)
       if (locatedGrid) {
@@ -419,10 +393,6 @@ export function useDemandMapLayers({
   }
 
   async function loadWeiduBoundary({ forceFit = false } = {}) {
-    const map = getMap()
-    const AMapRef = getAMap()
-    if (!map || !AMapRef) return
-
     boundaryAbortController?.abort()
     const controller = new AbortController()
     boundaryAbortController = controller
@@ -436,10 +406,17 @@ export function useDemandMapLayers({
         region: requestedRegion,
         signal: controller.signal,
       })
-      if (controller.signal.aborted || requestedRegion !== regionId() || !getMap() || !getAMap()) return
+      if (controller.signal.aborted || requestedRegion !== regionId() || isUnmounted()) return
 
-      rawBoundaryWgs84 = rawWgs84GeoJSON
+      // 本地网格与需求权重独立于底图，SDK 离线时仍能按相同口径选址。
       rawBoundaryGeojson.value = rawWgs84GeoJSON
+      boundaryLoaded.value = true
+      const map = getMap()
+      const AMapRef = getAMap()
+      if (!map || !AMapRef) {
+        rebuildHexGrid()
+        return
+      }
       const displayGcj02GeoJSON = toMapGeoJSON(rawWgs84GeoJSON, 'street')
 
       if (boundaryPolygons.length > 0) {
@@ -486,7 +463,6 @@ export function useDemandMapLayers({
         fitDistrictBounds({ immediate: false })
       }
 
-      boundaryLoaded.value = true
       rebuildHexGrid()
       const currentSel = selectedGrid()
       if (currentSel?.gridId) {
@@ -619,10 +595,6 @@ export function useDemandMapLayers({
   }
 
   async function loadWeiduPois() {
-    const map = getMap()
-    const AMapRef = getAMap()
-    if (!map || !AMapRef) return
-
     poiAbortController?.abort()
     const controller = new AbortController()
     poiAbortController = controller
@@ -636,12 +608,14 @@ export function useDemandMapLayers({
         region: requestedRegion,
         signal: controller.signal,
       })
-      if (controller.signal.aborted || requestedRegion !== regionId() || !getMap() || !getAMap() || isUnmounted()) return
+      if (controller.signal.aborted || requestedRegion !== regionId() || isUnmounted()) return
 
       rawPoisWgs84.value = rawWgs84Pois
       const stats = countPoiCategories(rawWgs84Pois)
       poiCounts.value = stats.counts
       poiTotalCount.value = stats.total
+      poiLoaded.value = true
+      if (!getMap() || !getAMap()) return
 
       clearPoiOverlays()
       const displayGcj02Pois = toMapGeoJSON(rawWgs84Pois, 'street')
@@ -654,7 +628,6 @@ export function useDemandMapLayers({
         poiGcj02FeaturesByCategory.get(cat).push(feature)
       }
 
-      poiLoaded.value = true
       syncPoiLayerVisibility()
     } catch (error) {
       if (error?.name === 'AbortError') return
@@ -701,7 +674,6 @@ export function useDemandMapLayers({
     poiCounts.value = {}
     poiTotalCount.value = 0
     hexGridStats.value = null
-    rawBoundaryWgs84 = null
     rawBoundaryGeojson.value = null
     rawPoisWgs84.value = null
     boundaryBoundsGcj02 = null
@@ -728,7 +700,6 @@ export function useDemandMapLayers({
         boundaryPolygons = []
       }
     }
-    rawBoundaryWgs84 = null
     rawBoundaryGeojson.value = null
     rawPoisWgs84.value = null
   }
@@ -765,7 +736,7 @@ export function useDemandMapLayers({
     hexZoneSectorsFor3D,
     poiCategoryItems,
     activePoiLegendCategories,
-    getRawBoundaryWgs84: () => rawBoundaryWgs84,
+    getRawBoundaryWgs84: () => rawBoundaryGeojson.value,
     getBoundaryPolygons: () => boundaryPolygons,
     getAutoSelectionMode: () => autoSelectionMode,
     setAutoSelectionMode: mode => { autoSelectionMode = mode },

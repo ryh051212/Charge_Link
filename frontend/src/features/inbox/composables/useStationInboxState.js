@@ -1,10 +1,11 @@
 import { computed, ref, watch } from 'vue'
+import { choiceLabels } from '../models/arrivalDecision.js'
+import { dispatchTarget } from '../models/dispatchTarget.js'
 import entrancePhotoUrl from '../../../assets/station-entrance-guide.jpg'
 import topdownPhotoUrl from '../../../assets/login-charging-topdown.jpg'
 import {
   createBayLock,
   deleteErrorReport,
-  dispatchProspectSurvey,
   fetchErrorReportPairInfo,
   patchErrorReport,
   pushCollabDispatch,
@@ -13,7 +14,6 @@ import {
   updateBayLock,
 } from '../../auth/api/errorReportsApi.js'
 import {
-  buildBayConditionMeta,
   buildBayOverridesFor3D,
   buildCuratedInboxBaseline,
   buildDonutSegments,
@@ -22,13 +22,13 @@ import {
   buildInboxStations,
   buildInboxTasks,
   buildShiftSummaryText,
+  classifyInboxTriageBucket,
   collectInboxRecordsForCleanup,
   computeFiveHourArrivals,
   computeInboxStationSnapshot,
   DEFAULT_FENCE_MAX_OFFSET,
   DEMO_PLATES,
   filterAndSortInboxSnapshots,
-  findNearestIdleReliefStation,
   formatClockNow,
   formatPlusMinutes,
   getOwnerFeedbacksForBay,
@@ -44,7 +44,6 @@ import {
 } from '../models/stationInboxModel.js'
 import {
   buildOperationalImpactSnapshot,
-  CHRONIC_SEAL_THRESHOLD,
 } from '../models/operationalImpactStandard.js'
 
 const GALLERY_PAGE_STEP = 24
@@ -70,17 +69,18 @@ function formatTodayMmDd(date = new Date()) {
  * - 完整承接 5 类二次确认选人弹窗、逐枪处置回执日志、2D / 3D 沉浸式全屏与可折叠右侧信息流。
  */
 export function useStationInboxState({
+  roster = null,
   stations,
   dayType,
   timePeriod,
   activeHour,
   openFaultReports,
+  resolvedFaultReports = ref([]),
   dispatchHistory,
   fieldSurveys,
   bayLocks,
   voronoiPayload = null,
-  hexGridGeojson = null,
-  siteCandidates = null,
+  reliability,
   onCollabRefresh,
   onFocusStation,
   onSelect3DBay,
@@ -111,7 +111,7 @@ export function useStationInboxState({
   const triageRole = mobileRailRole
   const taskRoleFilter = mobileRailRole
   const mobileRailOnlyCurStation = ref(false)
-  const triageKind = ref('all') // 'all' | 'wrong_bay' | 'bad_cover' | 'gps_drift'
+  const triageKind = ref('all') // 'all' | 'repair' | 'survey' | 'aftersales' | 'resolved'
   const taskStatusScope = ref('all') // 'all' | 'open' | '待接单' | '待验收' | '已完成'
   const plotFilter = ref('all') // 'all' | 'drift_out' | 'in_fence' | 'adopted'
   const reviewRange = ref('shift') // 'shift' | '24h' | 'week'
@@ -131,7 +131,6 @@ export function useStationInboxState({
   const bayPlanTab = ref('actions') // 'actions' | 'logs'
   const donutFilterState = ref('')
   const selectedRecId = ref('')
-  const pushBanner = ref('')
   const hourOffset = ref(0)
   const clockHour = ref(new Date().getHours())
   const bayActionLogs = ref({})
@@ -147,6 +146,7 @@ export function useStationInboxState({
 
   // 6. 后端拉取与本地纠错/演练覆写态
   const dismissedRecordIds = ref({})
+  const deletedRecordIds = ref({})
   const localRecords = ref([])
   const recordPatches = ref({})
   const bayOverridesByStation = ref({})
@@ -155,7 +155,6 @@ export function useStationInboxState({
   const taskPatches = ref({})
   const localPlots = ref([])
   const plotPatches = ref({})
-  const sealHistoryByStation = ref({})
 
   // 7. 灵动 Toast、单步撤销快照、单调计数器与句柄
   const toastState = ref({ visible: false, message: '', canUndo: false, duration: 2600, seq: 0 })
@@ -167,6 +166,7 @@ export function useStationInboxState({
   let toastTimer = null
   let toastRemaining = 0
   let toastStartedAt = 0
+  let dispatchAbortController = null
   let flashTimer = null
   let pairInfoAbortController = null
 
@@ -184,21 +184,32 @@ export function useStationInboxState({
   // ==================== 核心派生数据集 ====================
   const inboxStations = computed(() => buildInboxStations(stations.value || []))
 
-  const recentBackendReports = computed(() => (openFaultReports.value || []).slice(0, 20))
+  const recentBackendReports = computed(() => (openFaultReports.value || []).filter(
+    (report, index) => index < 20 || report.bay_sealed === true || ['occupied', 'device_fault', 'offline'].includes(report.category),
+  ))
 
-  // 精简多类型运营基线（每类错误仅保留 2–3 处代表站点，避免假数据过多；冷启动演示时自动置空）
+  // 默认仅展示真实后端回传与手动触发的演练，不自动填充前端演示报错基线；
+  // 手动开启演练时传入 existingCount: 0，确保无论当前后端已有多少工单都能立即生成完整的演练事件包。
+  const curatedBaselineEnabled = ref(false)
   const curatedBaseline = computed(() => {
-    if (coldStartDemo.value) {
-      return { records: [], coverOverrides: {}, plots: [], baselineSealCounts: {} }
+    if (coldStartDemo.value || !curatedBaselineEnabled.value) {
+      return { records: [], coverOverrides: {}, plots: [] }
     }
-    const existingCount = recentBackendReports.value.length + (bayLocks.value || []).length + (fieldSurveys.value || []).length
     return buildCuratedInboxBaseline(inboxStations.value, {
       entrancePhoto: entrancePhotoUrl,
       topdownPhoto: topdownPhotoUrl,
       maxTotal: 12,
-      existingCount,
+      existingCount: 0,
     })
   })
+
+  const demoSimulationActive = computed(() => (
+    curatedBaselineEnabled.value
+    || localRecords.value.length > 0
+    || localPlots.value.length > 0
+    || Object.keys(bayOverridesByStation.value).length > 0
+    || Object.keys(coverOverrides.value).length > 0
+  ))
 
   const effectiveCoverOverrides = computed(() => ({
     ...curatedBaseline.value.coverOverrides,
@@ -206,7 +217,12 @@ export function useStationInboxState({
   }))
 
   const allRecords = computed(() => {
-    if (coldStartDemo.value) return []
+    if (coldStartDemo.value) {
+      return buildInboxRecords({
+        stations: inboxStations.value,
+        errorReports: recentBackendReports.value.filter(report => report.bay_sealed),
+      })
+    }
     const baseRecords = buildInboxRecords({
       stations: inboxStations.value,
       errorReports: recentBackendReports.value,
@@ -288,34 +304,64 @@ export function useStationInboxState({
   const pagedSnapshots = computed(() => visibleSnapshots.value.slice(0, visibleListLimit.value))
 
   // 左侧悬浮子栏「重点站点 / 全部站点」直达列表（同步跟随右侧移动端信息角色筛选）
-  const watchStationSnapshots = computed(() => {
-    const base = showHealthyInRail.value
-      ? allSnapshots.value
-      : allSnapshots.value.filter(s => s.fault > 0 || s.uploadIssues > 0 || s.blocked > 0)
-    return filterAndSortInboxSnapshots(base, {
-      role: mobileRailRole.value,
-      sort: 'fault',
-    }).slice(0, QUICK_LIST_LIMIT)
+  const watchStationSnapshots = computed(() => filterAndSortInboxSnapshots(allSnapshots.value, {
+    channel: showHealthyInRail.value ? 'all' : 'abnormal',
+    role: mobileRailRole.value,
+    sort: 'fault',
+  }).slice(0, QUICK_LIST_LIMIT))
+
+  // 模块二：回传处理单（仅接收情况修复、勘察回传、其他售后/纠错，以及已解决归档；未解决的实时故障/占位/锁桩统一放右侧栏）
+  const resolvedInboxRecords = computed(() => {
+    if (coldStartDemo.value) return []
+    const closedBackend = buildInboxRecords({
+      stations: inboxStations.value,
+      errorReports: (resolvedFaultReports.value || []).slice(0, 50),
+      recordPatches: recordPatches.value,
+    }).map(rec => ({ ...rec, status: 'closed', unread: false }))
+    return closedBackend.filter(rec => !deletedRecordIds.value[rec.id])
   })
 
-  // 模块二：回传与纠错列表
+  const triagePoolRecords = computed(() => {
+    const merged = new Map()
+    for (const r of allRecords.value) {
+      if (deletedRecordIds.value[r.id]) continue
+      if (classifyInboxTriageBucket(r) !== null) {
+        merged.set(r.id, r)
+      }
+    }
+    for (const r of resolvedInboxRecords.value) {
+      if (!merged.has(r.id)) {
+        merged.set(r.id, r)
+      }
+    }
+    return Array.from(merged.values())
+  })
+
   const triageRecords = computed(() => (
-    allRecords.value
+    triagePoolRecords.value
       .filter(r => triageRole.value === 'all' || r.role === triageRole.value)
-      .filter(r => triageKind.value === 'all' || r.uploadIssue?.code === triageKind.value)
+      .filter(r => triageKind.value === 'all' || classifyInboxTriageBucket(r) === triageKind.value)
       .slice()
       .sort((a, b) => (
         (a.status === 'closed' ? 1 : 0) - (b.status === 'closed' ? 1 : 0)
+        || (classifyInboxTriageBucket(a) === 'repair' ? 0 : 1) - (classifyInboxTriageBucket(b) === 'repair' ? 0 : 1)
         || (b.uploadIssue ? 1 : 0) - (a.uploadIssue ? 1 : 0)
         || String(b.recvAt || '').localeCompare(String(a.recvAt || ''))
       ))
   ))
 
-  const triageKindCounts = computed(() => ({
-    all: allRecords.value.filter(r => r.status !== 'closed').length,
-    wrong_bay: allRecords.value.filter(r => r.uploadIssue?.code === 'wrong_bay' && r.status !== 'closed').length,
-    gps_drift: allRecords.value.filter(r => r.uploadIssue?.code === 'gps_drift' && r.status !== 'closed').length,
-  }))
+  const triageKindCounts = computed(() => {
+    const list = triagePoolRecords.value
+    const counts = { all: list.length, open: 0, repair: 0, survey: 0, aftersales: 0, resolved: 0 }
+    for (const r of list) {
+      const bucket = classifyInboxTriageBucket(r)
+      if (bucket && Object.prototype.hasOwnProperty.call(counts, bucket)) {
+        counts[bucket] += 1
+        if (bucket !== 'resolved') counts.open += 1
+      }
+    }
+    return counts
+  })
 
   // 模块三：协同工单
   const allTasks = computed(() => {
@@ -325,7 +371,10 @@ export function useStationInboxState({
       fieldSurveys: fieldSurveys.value || [],
       localTasks: localTasks.value,
     })
-    return raw.map(t => (taskPatches.value[t.id] ? { ...t, ...taskPatches.value[t.id] } : t))
+    return raw.map(task => {
+      const patch = taskPatches.value[task.key ?? task.id]
+      return patch ? { ...task, ...patch } : task
+    })
   })
 
   const visibleTasks = computed(() => (
@@ -366,16 +415,19 @@ export function useStationInboxState({
     })
   })
 
-  // 全区跨模块运营封锁联动快照（CL-OPS-STD v1.0：服务 10 分钟覆盖 + 频繁封锁需求折损 + 选址双因子补盲）
-  const operationalImpact = computed(() => buildOperationalImpactSnapshot({
-    allSnapshots: allSnapshots.value,
-    records: allRecords.value,
-    sealHistoryByStation: sealHistoryByStation.value,
-    baselineSealCounts: curatedBaseline.value.baselineSealCounts,
-    voronoiPayload: voronoiPayload?.value || null,
-    hexGridGeojson: hexGridGeojson?.value || null,
-    candidates: siteCandidates?.value || [],
-  }))
+  // 站网评分使用完整清单，展示层的空间去重不应删掉参与路网计算的站点。
+  const operationalImpact = computed(() => {
+    const scores = reliability.scores.value
+    const snapshots = stations.value.map(st => snapshotsById.value[st.id] || computeInboxStationSnapshot(st, {
+      dayType: dayType.value, activeHour: activeHour.value, records: allRecords.value,
+    }))
+    return buildOperationalImpactSnapshot({
+      allSnapshots: snapshots,
+      scores,
+      historyStatus: reliability.status.value,
+      voronoiPayload: voronoiPayload?.value,
+    })
+  })
 
   const visiblePlots = computed(() => (
     allPlots.value.filter(p => plotFilter.value === 'all' || p.fenceStatus === plotFilter.value)
@@ -390,15 +442,13 @@ export function useStationInboxState({
 
   // 总览与值班结论条汇总指标
   const overviewSummary = computed(() => {
-    let faultStations = 0
-    let alertStations = 0
+    let unverifiedStations = 0
     let issueStations = 0
     let issueTotal = 0
     let totalIdle = 0
     let totalBays = 0
     for (const snap of allSnapshots.value) {
-      if (snap.fault > 0) faultStations += 1
-      if (snap.fault > 0 || snap.uploadIssues > 0) alertStations += 1
+      if (snap.unverifiedFaults > 0) unverifiedStations += 1
       if (snap.uploadIssues > 0) issueStations += 1
       issueTotal += snap.uploadIssues
       totalIdle += snap.idle
@@ -406,8 +456,9 @@ export function useStationInboxState({
     }
     return {
       totalStations: allSnapshots.value.length,
-      faultStations,
-      alertStations,
+      faultStations: channelCounts.value.fault,
+      alertStations: channelCounts.value.abnormal,
+      unverifiedStations,
       issueStations,
       issueTotal: Math.max(issueTotal, activeIssueRecords.value.length),
       activeIssueCount: activeIssueRecords.value.length,
@@ -539,10 +590,6 @@ export function useStationInboxState({
     return getOwnerFeedbacksForBay(allRecords.value, currentStation.value.id, currentBay.value.no).length
   })
 
-  const currentBayCondition = computed(() => (
-    buildBayConditionMeta(currentBay.value, currentBayOwnerFbCount.value, ownerGate.value)
-  ))
-
   const currentBayActions = computed(() => {
     const b = currentBay.value
     if (!b) return []
@@ -560,7 +607,17 @@ export function useStationInboxState({
     const snap = currentSnapshot.value
     const b = currentBay.value
     if (!snap || !b) return null
-    const bayReps = snap.reps.filter(r => r.bayNo === b.no)
+    const bayReps = snap.reps.filter(r => r.bayNo === b.no && r.status !== 'closed')
+    if (b.st === 'fault') {
+      const seals = bayReps.filter(r => r.raw?.backend?.bay_sealed)
+      if (seals.length) {
+        return seals.find(r => r.id === selectedRecId.value)
+          || seals.find(r => r.actions.some(a => a.key === 'unseal'))
+          || seals[0]
+      }
+      const repaired = bayReps.find(r => r.raw?.event === 'fault.repaired')
+      if (repaired) return repaired
+    }
     if (selectedRecId.value) {
       const picked = snap.reps.find(r => r.id === selectedRecId.value)
       if (picked && (picked.bayNo === b.no || !picked.bayNo)) {
@@ -629,6 +686,15 @@ export function useStationInboxState({
 
   // 实时同步至 3D 沙盘的逐枪状态覆写表
   const bayOverridesFor3D = computed(() => buildBayOverridesFor3D(snapshotsById.value))
+
+  // 后端封枪一旦同步，撤掉临时覆盖，其他工作台完成验收后本页也能更新。
+  watch(allRecords, records => {
+    for (const record of records) {
+      if (!record.raw?.backend?.bay_sealed) continue
+      const patch = bayOverridesByStation.value[record.stationId]?.[record.bayNo]
+      if (patch && !patch.stationHold) clearBayOverride(record.stationId, record.bayNo)
+    }
+  })
 
   watch(isInMapView, (inMap) => {
     if (!inMap && mapFullscreen.value) {
@@ -738,7 +804,6 @@ export function useStationInboxState({
         localTasks: JSON.parse(JSON.stringify(localTasks.value)),
         taskPatches: JSON.parse(JSON.stringify(taskPatches.value)),
         plotPatches: JSON.parse(JSON.stringify(plotPatches.value)),
-        sealHistoryByStation: JSON.parse(JSON.stringify(sealHistoryByStation.value)),
         dismissedRecordIds: { ...dismissedRecordIds.value },
         selectedStationId: selectedStationId.value,
         selectedBayNo: selectedBayNo.value,
@@ -758,13 +823,11 @@ export function useStationInboxState({
     localTasks.value = snap.localTasks
     taskPatches.value = snap.taskPatches || {}
     plotPatches.value = snap.plotPatches || {}
-    sealHistoryByStation.value = snap.sealHistoryByStation || {}
     dismissedRecordIds.value = snap.dismissedRecordIds || {}
     selectedStationId.value = snap.selectedStationId
     selectedBayNo.value = snap.selectedBayNo
     bayFocused.value = snap.bayFocused
     selectedRecId.value = snap.selectedRecId
-    pushBanner.value = ''
     lastUndo.value = null
     showToast(`已撤销：${label}`, false)
   }
@@ -807,7 +870,7 @@ export function useStationInboxState({
 
     if (name === 'dispatch.acked' && payload?.dispatch) {
       const d = payload.dispatch
-      const verb = d.driver_ack?.action === 'accepted' ? '已接受改道领券' : '已忽略改道推送'
+      const verb = choiceLabels[d.chosen_option] || (d.driver_ack?.action === 'accepted' ? '已接受通知' : '已忽略通知')
       showToast(`手机车主回执：${verb}（→ ${d.to_station || ''}）`)
     }
   }
@@ -877,7 +940,6 @@ export function useStationInboxState({
     bayFocused.value = false
     bayPlanTab.value = 'actions'
     donutFilterState.value = ''
-    pushBanner.value = ''
     if (channel !== undefined) activeChannel.value = channel
     if (stage !== undefined) stageFilter.value = stage
     if (mode !== undefined) gridMode.value = mode
@@ -902,7 +964,6 @@ export function useStationInboxState({
     bayPlanTab.value = 'actions'
     donutFilterState.value = ''
     selectedRecId.value = recId || (focusBay && matchedBay?.rec) || ''
-    pushBanner.value = ''
     activeView.value = 'main'
     if (mode) detailMode.value = mode
     if (mode === '3d') scene3dScope.value = 'station'
@@ -949,7 +1010,6 @@ export function useStationInboxState({
     if (focus) bayFocused.value = true
     const picked = currentSnapshot.value?.bays.find(b => b.no === bayNo)
     if (!sameRecord) selectedRecId.value = picked?.rec || ''
-    pushBanner.value = ''
     if (sync3D && currentStation.value) {
       const bayNumber = Number.parseInt(bayNo, 10)
       if (Number.isFinite(bayNumber) && bayNumber > 0) {
@@ -962,7 +1022,6 @@ export function useStationInboxState({
     bayFocused.value = false
     bayPlanTab.value = 'actions'
     donutFilterState.value = ''
-    pushBanner.value = ''
   }
 
   function handle3DBaySelected(payload, { openPlan = false } = {}) {
@@ -992,6 +1051,7 @@ export function useStationInboxState({
 
   function openRecordContext(recId) {
     const r = allRecords.value.find(item => item.id === recId)
+      || triagePoolRecords.value.find(item => item.id === recId)
     if (!r) return
     if (r.unread) {
       patchRecordLocal(r.id, { unread: false })
@@ -1031,7 +1091,6 @@ export function useStationInboxState({
     bayPlanTab.value = 'actions'
     donutFilterState.value = stateKey
     selectedRecId.value = found.rec || ''
-    pushBanner.value = ''
   }
 
   function focusFirstErrorBay() {
@@ -1044,7 +1103,6 @@ export function useStationInboxState({
     donutFilterState.value = errBay.st
     detailMode.value = 'bays'
     selectedRecId.value = errBay.rec || ''
-    pushBanner.value = ''
     showToast(`已展开异常枪位方案处理 · ${errBay.no} 枪`)
   }
 
@@ -1059,9 +1117,7 @@ export function useStationInboxState({
   function advanceChartHour() {
     hourOffset.value += 1
     const curSlot = currentFiveHourArrivals.value?.currentSlot
-    if (curSlot) {
-      showToast(`已切换至下一小时窗口（${curSlot.label}）`)
-    }
+    showToast(curSlot ? `已切换至下一小时窗口（${curSlot.label}）` : '已切换至下一小时窗口')
   }
 
   function resetChartHour() {
@@ -1069,6 +1125,8 @@ export function useStationInboxState({
   }
 
   function closeAllModals() {
+    dispatchAbortController?.abort()
+    dispatchAbortController = null
     quickFixRecId.value = ''
     lightboxData.value = null
     confirmModal.value = null
@@ -1114,7 +1172,7 @@ export function useStationInboxState({
   function quickSetBayState(stationId, bayNo, newState, reason = '') {
     const snap = snapshotsById.value[stationId]
     const bay = snap?.bays.find(b => b.no === bayNo)
-    if (!snap || !bay || !INBOX_BAY_LABEL[newState]) return
+    if (!bay || bay.st === 'fault' || !INBOX_BAY_LABEL[newState]) return
     const prevLabel = INBOX_BAY_LABEL[bay.st]?.label || bay.st
     const label = INBOX_BAY_LABEL[newState].label
     saveUndoSnapshot(`${snap.station.name} ${bayNo} 枪改为${label}`)
@@ -1154,96 +1212,62 @@ export function useStationInboxState({
     }
 
     setBayOverride(stationId, bayNo, nextPatch)
-    if (newState === 'fault' && bay.st !== 'fault') {
-      sealHistoryByStation.value = {
-        ...sealHistoryByStation.value,
-        [stationId]: (sealHistoryByStation.value[stationId] || 0) + 1,
-      }
-    }
     recordBayReceipt(stationId, bayNo, {
       tone: newState === 'fault' ? 'danger' : newState === 'idle' ? 'ok' : 'accent',
       title: `状态变更 · ${prevLabel} → ${label}`,
       detail: reason || '已确认变更并同步移动端、环形图与 2D/3D 沙盘',
     })
-    const stImpact = operationalImpact.value.stationImpactsById[stationId]
-    const impactHint = newState === 'fault' && stImpact
-      ? (stImpact.demandAffected
-        ? `（累计封锁 ${stImpact.sealCount} 次，已联动服务覆盖与需求折损）`
-        : `（已联动服务 10 分钟覆盖，偶发 ${stImpact.sealCount}/${CHRONIC_SEAL_THRESHOLD} 次暂不影响需求）`)
-      : ''
-    pushBanner.value = `${bayNo} 枪已更新为「${label}」并同步服务/需求/选址与 2D/3D${impactHint}`
-    showToast(`${bayNo} 枪已更新为「${label}」${impactHint}`, true)
+    showToast(`${bayNo} 枪 · ${label}`, newState !== 'fault')
   }
 
-  // 一键全站封锁或恢复运营（便于验证单站停服对服务 10 分钟覆盖、频繁故障需求折损与选址补盲的实时联动）
+  // 一键全站封锁或恢复运营（便于验证单站停服对服务 10 分钟覆盖、供给能力的即时影响）
   function toggleStationFullSeal(stationId, { seal = true, reason = '' } = {}) {
     const snap = snapshotsById.value[stationId]
     if (!snap || !snap.bays.length) return
     saveUndoSnapshot(seal ? `全站封锁 · ${snap.station.name}` : `恢复运营 · ${snap.station.name}`)
 
     const nextStationOverrides = { ...(bayOverridesByStation.value[stationId] || {}) }
-    const nowClock = formatClockNow()
+    // 临时停站只覆盖非故障枪，恢复时还原停站前的状态，保留故障工单。
+    let changed = 0
     for (const bay of snap.bays) {
+      const previous = nextStationOverrides[bay.no]
       if (seal) {
+        if (bay.st === 'fault') continue
         nextStationOverrides[bay.no] = {
-          st: 'fault',
-          plate: '',
-          soc: null,
-          kw: 0,
-          conflict: '',
-          err: reason || '全站临时封锁停服',
-          note: '',
-          at: nowClock,
+          st: 'fault', plate: '', soc: null, kw: 0, conflict: '',
+          err: reason || '全站临时停服', note: '', at: formatClockNow(),
+          stationHold: true, previous,
         }
       } else {
-        nextStationOverrides[bay.no] = {
-          st: 'idle',
-          plate: '',
-          soc: null,
-          kw: 0,
-          conflict: '',
-          err: '',
-          note: reason || '全站解封恢复运营',
-          at: nowClock,
-        }
+        if (!previous?.stationHold) continue
+        if (previous.previous) nextStationOverrides[bay.no] = previous.previous
+        else delete nextStationOverrides[bay.no]
       }
+      changed++
     }
+    if (!changed) return
     bayOverridesByStation.value = {
       ...bayOverridesByStation.value,
       [stationId]: nextStationOverrides,
     }
 
     if (seal) {
-      sealHistoryByStation.value = {
-        ...sealHistoryByStation.value,
-        [stationId]: (sealHistoryByStation.value[stationId] || 0) + 1,
-      }
       // 同步记录到当前聚焦枪回执
       const firstBayNo = selectedBayNo.value || snap.bays[0].no
       recordBayReceipt(stationId, firstBayNo, {
         tone: 'danger',
         title: `全站封锁停服 · ${snap.bays.length} 枪全封`,
-        detail: reason || '已同步折减服务 10 分钟覆盖范围，并依据累计次数评估需求与选址联动',
+        detail: reason || '已同步折减服务 10 分钟覆盖范围，潜在需求保持不变',
       })
-      const stImpact = operationalImpact.value.stationImpactsById[stationId]
-      const extra = stImpact?.demandAffected
-        ? ` · 累计 ${stImpact.sealCount} 次已触发需求受抑与选址双因子补盲`
-        : ` · 10分覆盖归零（偶发 ${stImpact?.sealCount || 1}/${CHRONIC_SEAL_THRESHOLD} 次暂不影响需求）`
-      showToast(`已封锁「${snap.station.name}」全站 ${snap.bays.length} 枪${extra}`, true)
+      showToast(`已封锁「${snap.station.name}」全站 ${snap.bays.length} 枪 · 服务覆盖归零，潜在需求不变`, true)
     } else {
       const firstBayNo = selectedBayNo.value || snap.bays[0].no
-      const openStationRecords = allRecords.value.filter(r => (
-        r.stationId === stationId && r.status !== 'closed' && r.sourceKind !== 'backend_survey'
-      ))
-      if (openStationRecords.length > 0) {
-        void removeResolvedRecords({ records: openStationRecords, releaseLocks: false })
-      }
       recordBayReceipt(stationId, firstBayNo, {
         tone: 'ok',
-        title: `全站恢复运营 · ${snap.bays.length} 枪解封`,
-        detail: reason || '已恢复 10 分钟服务覆盖能力并同步 2D/3D',
+        title: `解除临时停服 · ${changed} 枪`,
+        detail: reason || '恢复停站前状态',
       })
-      showToast(`已恢复「${snap.station.name}」全站正常运营`, true)
+      showToast(`已解除「${snap.station.name}」临时停服`, true)
     }
   }
 
@@ -1258,7 +1282,7 @@ export function useStationInboxState({
     resolveFaultViaPatch = false,
     faultHandleNote = '',
   } = {}) {
-    const cleanup = collectInboxRecordsForCleanup({
+    let cleanup = collectInboxRecordsForCleanup({
       records: allRecords.value,
       explicitRecords: records,
       stationId,
@@ -1266,6 +1290,39 @@ export function useStationInboxState({
       stations: inboxStations.value,
       backendReports: openFaultReports.value || [],
     })
+
+    // 单据核销由后端联动同类重复单，不能顺带释放预约或核销其他类型。
+    const explicit = records[0]
+    const singleReport = explicit?.sourceKind === 'backend_fault'
+    if (singleReport) {
+      cleanup = collectInboxRecordsForCleanup({ explicitRecords: [explicit] })
+      releaseLocks = false
+      if (sseSimOffline.value) {
+        showToast('离线时无法同步工单')
+        return { ok: false }
+      }
+    }
+    if (isFaultBay(stationId, bayNo) && (!singleReport || explicit.raw?.backend?.bay_sealed)) {
+      const current = allRecords.value.find(r => r.id === records[0]?.id && r.stationId === stationId
+        && r.bayNo === bayNo && r.status !== 'closed')
+      const accepted = current?.actions?.some(action => action.key === 'unseal')
+      const hasBackend = cleanup.backendFaultIds.length > 0
+      if (hasBackend && sseSimOffline.value) {
+        showToast('离线时无法验收')
+        return { ok: false }
+      }
+      if (!resolveFaultViaPatch || !accepted || (hasBackend && !current.backendId)) {
+        showToast('封枪尚未验收')
+        return { ok: false }
+      }
+      // 同枪多张封枪单逐单验收，不能借一张照片替其他工单结单。
+      const otherSeals = cleanup.matchedRecords.some(r => r.id !== current.id && r.raw?.backend?.bay_sealed)
+      if (otherSeals) {
+        cleanup = collectInboxRecordsForCleanup({ explicitRecords: [current] })
+        resolveTasks = false
+      }
+      if (hasBackend) cleanup.backendFaultIds = [String(current.backendId)]
+    }
 
     // 先落后端再清本地：工单结单/删除与释放锁桩全部成功后才清理界面，
     // 否则会出现“界面已清空、后端工单仍在”的假成功，刷新后工单又冒出来。
@@ -1337,8 +1394,10 @@ export function useStationInboxState({
     }
 
     if (resolveTasks && stationId && bayNo) {
+      const matchesTask = t => t.stationId === stationId && t.bay === bayNo
+        && t.to !== 'survey' && t.status !== '已完成' && (!singleReport || t.source === explicit.id)
       const nextLocalTasks = localTasks.value.map(t => (
-        t.stationId === stationId && t.bay === bayNo && t.to !== 'survey' && t.status !== '已完成'
+        matchesTask(t)
           ? { ...t, status: '已完成' }
           : t
       ))
@@ -1346,8 +1405,9 @@ export function useStationInboxState({
       const nextTaskPatches = { ...taskPatches.value }
       let patchedAnyTask = false
       for (const t of allTasks.value) {
-        if (t.stationId === stationId && t.bay === bayNo && t.to !== 'survey' && t.status !== '已完成') {
-          nextTaskPatches[t.id] = { ...(nextTaskPatches[t.id] || {}), status: '已完成' }
+        if (matchesTask(t)) {
+          const key = t.key ?? t.id
+          nextTaskPatches[key] = { ...nextTaskPatches[key], status: '已完成' }
           patchedAnyTask = true
         }
       }
@@ -1359,14 +1419,21 @@ export function useStationInboxState({
     return { ...cleanup, ok: true, errors: [] }
   }
 
-  // 左侧 6 态快捷点击：封锁故障或中断在充车辆时触发二次校验弹窗（与 v13 保持一致）
-  function requestQuickBayState(stationId, bayNo, targetState) {
+  function isFaultBay(stationId, bayNo) {
+    return snapshotsById.value[stationId]?.bays.some(b => b.no === bayNo && b.st === 'fault')
+  }
+
+  async function requestQuickBayState(stationId, bayNo, targetState) {
     const snap = snapshotsById.value[stationId]
     const bay = snap?.bays.find(b => b.no === bayNo)
-    if (!snap || !bay) return
+    if (!bay || bay.st === 'fault') return
     if (bay.st === targetState) {
       showToast(`${bay.no} 枪当前已是「${INBOX_BAY_LABEL[targetState]?.label || targetState}」状态`)
       return
+    }
+    if (bay.st === 'blocked' && targetState === 'idle') {
+      const report = snap.reps.find(r => r.bayNo === bayNo && r.status !== 'closed' && r.raw?.backend?.category === 'occupied')
+      if (report) return handleTriageStatusUpdate({ record: report, stage: 'RESOLVED', note: 'PC 核实已驶离' })
     }
     if (targetState === 'fault' || bay.st === 'charging') {
       openStateControlModal(snap.station, bay, {
@@ -1375,15 +1442,17 @@ export function useStationInboxState({
       })
       return
     }
-    quickSetBayState(stationId, bayNo, targetState, '左侧快捷矩阵修正状态')
     if (targetState === 'idle') {
-      void removeResolvedRecords({ stationId, bayNo })
+      const removed = await removeResolvedRecords({ stationId, bayNo })
+      if (!removed.ok) return
     }
+    quickSetBayState(stationId, bayNo, targetState, '快捷修正')
   }
 
   async function quickMarkFalseAlarm(recId) {
     const r = allRecords.value.find(item => item.id === recId)
     if (!r) return
+    if (isFaultBay(r.stationId, r.bayNo)) return showToast('封枪尚未验收')
     saveUndoSnapshot(`标为误报 · ${r.id}`)
     triggerFlashConfirm(r.id)
 
@@ -1401,7 +1470,6 @@ export function useStationInboxState({
     }
     selectedRecId.value = ''
     quickFixRecId.value = ''
-    pushBanner.value = `${r.id} 已标为误报，枪位恢复基线并移除对应回传信息`
     showToast('已标为误报并删除对应回传信息', true)
   }
 
@@ -1413,6 +1481,7 @@ export function useStationInboxState({
       showToast('目标枪号超出本站枪位范围')
       return
     }
+    if (isFaultBay(r.stationId, r.bayNo) || isFaultBay(r.stationId, newBayNo)) return showToast('封枪尚未验收')
     const oldBayNo = r.bayNo
     if (oldBayNo === newBayNo) {
       showToast('请选择与当前不同的正确枪号')
@@ -1459,13 +1528,13 @@ export function useStationInboxState({
     bayFocused.value = true
     selectedRecId.value = r.id
     quickFixRecId.value = ''
-    pushBanner.value = `已将 ${r.id} 从 ${oldBayNo || '原枪'} 改绑至 ${newBayNo} 枪，原枪位已复原`
     showToast(`已一键改绑至 ${newBayNo} 枪，原 ${oldBayNo || '原'} 枪已复原`, true)
   }
 
   function applyQuickFixModal({ recordId, stationId, bayNo, targetState, faultType, note }) {
     const r = allRecords.value.find(item => item.id === recordId)
     if (!r) return
+    if (isFaultBay(r.stationId, r.bayNo) || isFaultBay(stationId, bayNo)) return showToast('封枪尚未验收')
     if (faultType === '误报（现场正常）') {
       void quickMarkFalseAlarm(r.id)
       return
@@ -1523,7 +1592,6 @@ export function useStationInboxState({
     }
 
     quickFixRecId.value = ''
-    pushBanner.value = `${r.id} 已一键修改并同步至移动端与图表`
     showToast('已一键修改上报内容并同步站点状态', true)
   }
 
@@ -1610,6 +1678,7 @@ export function useStationInboxState({
       bay: bayNo || '全站',
       title,
       source: source || '-',
+      reportId: opts.reportId,
       who,
       due: formatPlusMinutes(dueMin),
       status: opts.status || (who !== '待指派' ? '已接单' : '待接单'),
@@ -1618,14 +1687,30 @@ export function useStationInboxState({
     return task
   }
 
-  async function executeRecordActionDirect(r, actionKey) {
+  async function executeRecordActionDirect(r, actionKey, reason = '') {
     if (!r) return false
     if (actionKey === 'revertCover') {
       revertStationCover(r.stationId)
       return true
     }
+    if (actionKey === 'unseal' && (!reason || !isFaultBay(r.stationId, r.bayNo))) {
+      showToast('枪位状态已变更')
+      return false
+    }
+    if (actionKey === 'seal' && r.sourceKind === 'backend_fault') {
+      try {
+        await patchErrorReport(r.backendId, {
+          bay_sealed: true, is_read: true, handle_note: reason || 'PC 回传台确认封枪',
+          ...(r.raw.backend.dispatch_stage === 'OPEN' ? { dispatch_stage: 'ACKED' } : {}),
+        })
+        onCollabRefresh?.()
+      } catch (err) {
+        showToast(err?.message || '封枪失败')
+        return false
+      }
+    }
     const meta = (r.actions || []).find(a => a.key === actionKey) || { label: actionKey }
-    saveUndoSnapshot(`${meta.label} · ${r.id}`)
+    if (actionKey !== 'unseal' && actionKey !== 'seal') saveUndoSnapshot(`${meta.label} · ${r.id}`)
     triggerFlashConfirm(r.id)
 
     // 解封 / 释放 / 核销要先让后端处理成功，失败时界面保持原样，避免“界面已清、后端仍在”
@@ -1637,7 +1722,7 @@ export function useStationInboxState({
         bayNo: r.bayNo,
         releaseLocks: actionKey === 'release',
         resolveFaultViaPatch: actionKey === 'unseal',
-        faultHandleNote: actionKey === 'unseal' ? 'PC 回传台确认修复并解封' : '',
+        faultHandleNote: actionKey === 'unseal' ? reason : '',
       })
       if (!removed.ok) return false
     }
@@ -1652,9 +1737,14 @@ export function useStationInboxState({
 
     if (r.stationId && r.bayNo) {
       if (actionKey === 'seal') {
-        setBayOverride(r.stationId, r.bayNo, { st: 'fault', conflict: '', err: '已封枪 · 分流券已下发', plate: '', soc: null, kw: 0, at: formatClockNow() })
+        const synced = allRecords.value.some(item => item.id === r.id && item.raw?.backend?.bay_sealed)
+        if (!synced) setBayOverride(r.stationId, r.bayNo, { st: 'fault', conflict: '', err: reason || '已封枪', plate: '', soc: null, kw: 0, at: formatClockNow() })
+      } else if (actionKey === 'unseal' && allRecords.value.some(item => item.stationId === r.stationId
+        && item.bayNo === r.bayNo && item.raw?.backend?.bay_sealed)) {
+        showToast('验收通过 · 仍有封枪工单')
+        return true
       } else if (actionKey === 'unseal' || actionKey === 'release') {
-        setBayOverride(r.stationId, r.bayNo, { st: 'idle', conflict: '', err: '', rec: '', note: actionKey === 'unseal' ? '已解封 · 分流令已撤销' : '已释放锁桩', plate: '', soc: null, kw: 0, at: formatClockNow() })
+        setBayOverride(r.stationId, r.bayNo, { st: 'idle', conflict: '', err: '', rec: '', note: actionKey === 'unseal' ? '已解封 · 到站建议已撤销' : '已释放锁桩', plate: '', soc: null, kw: 0, at: formatClockNow() })
       } else if (actionKey === 'redeem') {
         setBayOverride(r.stationId, r.bayNo, { st: 'charging', conflict: '', rec: '', plate: r.origin?.who || '豫K·D81203', soc: 22, kw: 84, note: '已核销入充', at: formatClockNow() })
       }
@@ -1678,13 +1768,11 @@ export function useStationInboxState({
           syncNote = `已在本地执行，但到站核销未同步后端：${err?.message || '请求失败'}`
         }
       }
+    } else if (actionKey === 'seal') {
+      if (r.sourceKind !== 'backend_fault') syncNote = '本地演练'
     } else if (r.sourceKind === 'backend_fault' && r.backendId != null) {
       try {
-        if (actionKey === 'seal') {
-          await patchErrorReport(r.backendId, { dispatch_stage: 'DISPATCHED', bay_sealed: true, is_read: true, handle_note: 'PC 回传台确认封枪并派修' })
-        } else {
-          await patchErrorReport(r.backendId, { dispatch_stage: 'ACKED', is_read: true, handle_note: meta.label })
-        }
+        await patchErrorReport(r.backendId, { dispatch_stage: 'ACKED', is_read: true, handle_note: meta.label })
         onCollabRefresh?.()
       } catch (err) {
         syncNote = `已在本地执行，但未同步后端：${err?.message || '请求失败'}`
@@ -1706,71 +1794,32 @@ export function useStationInboxState({
       syncNote = '已执行（本地记录，无需同步）'
     }
 
-    pushBanner.value = `${meta.label} ${syncNote}`
-    showToast(syncNote.startsWith('已执行并同步') ? `${meta.label} 已生效` : `${meta.label} · ${syncNote}`, true)
+    showToast(syncNote.startsWith('已执行并同步') ? `${meta.label} 已生效` : `${meta.label} · ${syncNote}`, actionKey !== 'unseal' && actionKey !== 'seal')
     return true
   }
 
-  // 1) 现场复核选人弹窗
-  function openSurveyAssignModal(station, bay) {
-    if (!station || !bay) return
-    confirmModal.value = { kind: 'surveyAssign', station, bay }
+  function findActiveStaff(staffId) {
+    const cleanId = String(staffId || '').trim()
+    if (!cleanId || !roster) return null
+    const pool = roster.activeOpsStaff
+    if (!Array.isArray(pool)) return null
+    return pool.find(item => item.staff_id === cleanId) || null
   }
 
-  async function submitSurveyAssign({ station, bay, staffName, checks, dueMin, note }) {
-    const cleanWho = String(staffName || '周工').replace(/（.*?）/, '')
-    const t = dispatchLocalTask('survey', station.id, bay.no, `现场复核 · ${checks[0] || '核验实况'}`, bay.rec, {
-      who: cleanWho,
-      dueMin,
-      status: '已接单',
-    })
-    let syncedRemote = false
-    let syncError = ''
-    try {
-      await dispatchProspectSurvey({
-        station_id: String(station.id || ''),
-        station_name: station.name,
-        lng: Number.isFinite(station.lng) ? station.lng : null,
-        lat: Number.isFinite(station.lat) ? station.lat : null,
-        planned_dc: Number(station.dcGuns || 0),
-        planned_ac: Number(station.acGuns || 0),
-        checklist: Array.isArray(checks) && checks.length ? checks : ['核验车位实况'],
-        pc_note: `${bay.no} 枪复核 · 时限 ${dueMin}m${note ? ` · ${note}` : ''}`,
-        surveyor_id: cleanWho,
-        linked_task_id: t.id,
-      })
-      syncedRemote = true
-      onCollabRefresh?.()
-    } catch (err) {
-      syncError = err?.message || '请求失败'
-    }
-    recordBayReceipt(station.id, bay.no, {
-      tone: syncedRemote ? 'ok' : 'warn',
-      title: `已指派现场复核 · ${cleanWho}${syncedRemote ? '（已推手机勘察端）' : '（仅本地工单，未推手机勘察端）'}`,
-      taskId: t.id,
-      detail: `核验项：${checks.join('、')} · 时限 ${t.due}${note ? ` · ${note}` : ''}${syncError ? ` · 未同步原因：${syncError}` : ''}`,
-    })
-    pushBanner.value = syncedRemote
-      ? `已指派 ${cleanWho} 前往现场复核（${t.id} · 时限 ${t.due}）`
-      : `复核工单 ${t.id} 仅在本地指派，未推送手机勘察端：${syncError}`
-    confirmModal.value = null
-    showToast(syncedRemote
-      ? `已指派 ${cleanWho} 现场复核并同步至手机勘察端 · 工单 ${t.id}`
-      : `已指派本地复核工单 ${t.id}，但未推送手机勘察端：${syncError}`)
+  function formatStaffDisplayName(staff) {
+    return String(staff?.display_name || staff?.username || '').trim()
   }
 
-  // 2) 派单二次确认弹窗
   function openDispatchConfirmModal(station, bay, opts = {}) {
     if (!station || !bay) return
     confirmModal.value = {
       kind: 'dispatchConfirm',
       station,
       bay,
-      role: opts.role === 'survey' ? 'survey' : 'ops',
+      role: 'ops',
       actionLabel: opts.actionLabel || '派发工单',
       taskTitle: opts.taskTitle || '现场处置',
       sourceId: opts.sourceId || bay.rec || '值班台直派',
-      issueDetail: opts.issueDetail || bay.err || bay.note || (bay.plate ? `涉事车辆 ${bay.plate}` : INBOX_BAY_LABEL[bay.st]?.label || bay.st),
       defaultSla: opts.defaultSla || 60,
       defaultPrio: opts.defaultPrio || '高',
       defaultNote: opts.defaultNote || '',
@@ -1778,69 +1827,92 @@ export function useStationInboxState({
     }
   }
 
-  async function submitDispatchConfirm({ station, bay, role, taskTitle, sourceId, staffId, staffName, slaMin, prio, note, linkedRec }) {
-    const isPool = staffId === 'ops-pool'
-    const whoName = isPool ? '待指派' : String(staffName || '李工').replace(/（.*?）/, '')
-    const t = dispatchLocalTask(role, station.id, bay.no, taskTitle, sourceId === '值班台直派' ? '-' : sourceId, {
-      who: whoName,
-      dueMin: slaMin,
-      status: isPool ? '待接单' : '已接单',
-    })
-    if (linkedRec) {
-      patchRecordLocal(linkedRec.id, { status: 'pending', unread: false })
+  async function submitDispatchConfirm({ station, bay, role, taskTitle, sourceId, staffId, slaMin, prio, note, linkedRec }) {
+    const modal = confirmModal.value
+    if (!modal || modal.kind !== 'dispatchConfirm' || modal.sending) return
+    if (role === 'survey') return showToast('请在 3D 新增选址中派发勘探')
+    const staff = findActiveStaff(staffId)
+    if (!staff) {
+      confirmModal.value = { ...modal, error: '请选择已启用的运维人员，若列表已变更请刷新' }
+      return
     }
-    let syncedRemote = false
-    let syncError = ''
-    const targetBackendReportId = linkedRec?.sourceKind === 'backend_fault' && linkedRec?.backendId
+    const whoName = formatStaffDisplayName(staff)
+    const reports = allRecords.value.filter(r => r.sourceKind === 'backend_fault'
+      && r.stationId === station.id && r.bayNo === bay.no && r.status !== 'closed'
+      && ['device_fault', 'offline', 'occupied'].includes(r.raw?.backend?.category))
+    const clear = /清场|占位/.test(taskTitle)
+    const selectedReport = reports.find(r => r.id === sourceId)
+      || reports.find(r => clear ? r.raw.backend.category === 'occupied' : r.raw.backend.bay_sealed)
+      || reports.find(r => (r.raw.backend.category === 'occupied') === clear)
+    const targetBackendReportId = linkedRec?.sourceKind === 'backend_fault'
       ? linkedRec.backendId
-      : (allRecords.value.find(r => (
-        r.sourceKind === 'backend_fault'
-        && r.backendId
-        && r.stationId === station.id
-        && r.bayNo === bay.no
-        && r.status !== 'closed'
-      ))?.backendId || null)
+      : selectedReport?.backendId
+    const controller = new AbortController()
+    dispatchAbortController?.abort()
+    dispatchAbortController = controller
+    confirmModal.value = { ...modal, sending: true, error: '' }
     try {
+      let remoteTaskId = ''
+      let assignedWho = whoName
       if (targetBackendReportId) {
-        await patchErrorReport(targetBackendReportId, {
+        const updated = await patchErrorReport(targetBackendReportId, {
           dispatch_stage: 'DISPATCHED',
+          assignee_staff_id: staff.staff_id,
           is_read: true,
-          handle_note: `PC 回传台派发「${taskTitle}」给 ${isPool ? '抢单池' : whoName}（${slaMin}m）${note ? ` · ${note}` : ''}`,
-        })
-        syncedRemote = true
+          handle_note: `PC 回传台派发「${taskTitle}」给 ${whoName}（${slaMin}m）${note ? ` · ${note}` : ''}`,
+        }, { signal: controller.signal })
+        remoteTaskId = updated?.ticket_code || ''
+        assignedWho = updated?.operator_id || whoName
       } else {
-        await submitMobileErrorReport({
+        const created = await submitMobileErrorReport({
           station_id: String(station.id || ''),
           station_name: station.name,
-          category: /占位/.test(taskTitle) ? 'occupied' : 'device_fault',
+          category: /占位|清场/.test(taskTitle) ? 'occupied' : 'device_fault',
           severity: prio === '高' ? 'high' : 'medium',
-          description: `PC 派单「${taskTitle}」· 指派 ${isPool ? '抢单池' : whoName}${note ? ` · ${note}` : ''}`,
+          description: `PC 派单「${taskTitle}」· 指派 ${whoName}${note ? ` · ${note}` : ''}`,
           reporter_name: `PC 值班台 → ${whoName}`,
           source: 'pc_dispatch',
+          assignee_staff_id: staff.staff_id,
           lng: Number.isFinite(station.lng) ? station.lng : null,
           lat: Number.isFinite(station.lat) ? station.lat : null,
           bay_id: bay.bayCode || bay.no,
           fault_labels: [taskTitle],
-        })
-        syncedRemote = true
+        }, { signal: controller.signal })
+        remoteTaskId = created?.ticket_code || ''
+        assignedWho = created?.operator_id || whoName
+      }
+      if (controller.signal.aborted) return
+      const t = dispatchLocalTask('ops', station.id, bay.no, taskTitle, sourceId === '值班台直派' ? '-' : sourceId, {
+        who: assignedWho,
+        reportId: remoteTaskId,
+        dueMin: slaMin,
+        status: '已接单',
+      })
+      if (linkedRec) {
+        patchRecordLocal(linkedRec.id, { status: 'pending', unread: false })
       }
       onCollabRefresh?.()
+      const receiptId = remoteTaskId || t.id
+      recordBayReceipt(station.id, bay.no, {
+        tone: 'accent',
+        title: `已派发「${taskTitle}」· ${assignedWho}（已同步手机端）`,
+        taskId: t.id,
+        detail: `${remoteTaskId ? remoteTaskId + ' · ' : ''}优先级 ${prio} · 时限 ${t.due}（${slaMin}m）${note ? ` · ${note}` : ''}`,
+      })
+      confirmModal.value = null
+      showToast(`已派发 ${receiptId} 并同步至手机端（${assignedWho} · 时限 ${t.due}）`)
     } catch (err) {
-      syncError = err?.message || '请求失败'
+      if (controller.signal.aborted) return
+      if (err?.status === 422) void roster?.refresh?.()
+      const msg = err?.message || '派发失败，请确认人员状态后重试'
+      if (confirmModal.value?.kind === 'dispatchConfirm') {
+        confirmModal.value = { ...confirmModal.value, sending: false, error: msg }
+      }
+    } finally {
+      if (dispatchAbortController === controller) {
+        dispatchAbortController = null
+      }
     }
-    recordBayReceipt(station.id, bay.no, {
-      tone: syncedRemote ? 'accent' : 'warn',
-      title: `已派发「${taskTitle}」· ${isPool ? '抢单池' : whoName}${syncedRemote ? '（已同步手机端）' : '（仅本地工单，未同步手机端）'}`,
-      taskId: t.id,
-      detail: `优先级 ${prio} · 时限 ${t.due}（${slaMin}m）${note ? ` · ${note}` : ''}${syncError ? ` · 未同步原因：${syncError}` : ''}`,
-    })
-    pushBanner.value = syncedRemote
-      ? `已派发工单 ${t.id} 给 ${isPool ? '运维抢单池' : whoName} · 时限 ${t.due}`
-      : `工单 ${t.id} 仅在本地派发，未同步手机端：${syncError}`
-    confirmModal.value = null
-    showToast(syncedRemote
-      ? `已派发 ${t.id} 并同步至手机端（${isPool ? '抢单池' : whoName} · 时限 ${t.due}）`
-      : `已派发本地工单 ${t.id}，但未同步手机端：${syncError}`)
   }
 
   // 3) 车主通知 / 回复 / 锁桩保障二次确认弹窗
@@ -1854,7 +1926,9 @@ export function useStationInboxState({
       bay,
       actionKey: opts.key || 'reply',
       actionLabel: opts.actionLabel || '通知车主',
-      targetWho: opts.targetWho || (bay.plate ? `车牌 ${bay.plate}` : (opts.linkedRec?.origin?.who || `${station.name} ${bay.no} 枪关联车主`)),
+      targetWho: opts.key === 'pushMoveOwner'
+        ? '配对设备公共提醒（未识别占位车主）'
+        : opts.targetWho || bay.plate || opts.linkedRec?.origin?.who || '关联车主',
       idleAlternatives,
       linkedRec: opts.linkedRec || null,
     }
@@ -1867,12 +1941,15 @@ export function useStationInboxState({
       title: `未执行「${actionLabel}」`,
       detail: reason,
     })
-    pushBanner.value = `「${actionLabel}」未执行 · ${reason}`
     confirmModal.value = null
     showToast(`未执行「${actionLabel}」：${reason}`)
   }
 
   async function submitNotifyConfirm({ station, bay, actionKey, actionLabel, targetWho, channels, extraChoice, holdPlate, holdDur, guaranteeBayNo, message, linkedRec }) {
+    if (['holdForOwner', 'extendLock', 'guarantee'].includes(actionKey)
+      && (isFaultBay(station.id, bay.no) || isFaultBay(station.id, guaranteeBayNo))) {
+      return showToast('该枪已封锁')
+    }
     let suffix = channels.join(' + ')
     if (extraChoice) suffix += ` · ${extraChoice}`
 
@@ -1949,20 +2026,20 @@ export function useStationInboxState({
       suffix += ` · 转锁至 ${guaranteeBayNo} 枪`
     } else {
       // 其余车主触达（发安抚券 / 提醒取车 / 提醒挪车 / 推送进度 / 回复）走实时调度推送接口直达手机端
-      const relief = findNearestIdleReliefStation(station, allSnapshots.value)
-      const voucherYuan = actionKey === 'pushCoupon' ? (Number.parseInt(extraChoice || '8', 10) || 8) : 5
+      const voucherYuan = actionKey === 'pushCoupon' ? (Number.parseInt(extraChoice || '8', 10) || 8) : 0
       try {
         await pushCollabDispatch({
           from_station: station.name,
-          to_station: relief?.station?.name || station.name,
+          to_station: station.name,
           bay_id: bay.bayCode || bay.no,
           load_pct: Math.max(10, Math.min(100, Math.round(snapshotsById.value[station.id]?.loadPct || 76))),
-          wait_min: 12,
-          save_min: 10,
+          wait_min: 0,
+          save_min: 0,
           voucher_yuan: Math.max(0, Math.min(50, voucherYuan)),
           reason: message || `PC 值班台「${actionLabel}」· ${station.name} ${bay.no} 枪`,
           operator: 'PC 站点回传台',
           dispatch_kind: actionKey === 'pushCoupon' ? 'OFFPEAK' : 'RECOMMEND',
+          spatial_snapshot: dispatchTarget(station),
         })
       } catch (err) {
         reportNotifyFailure(station, bay, actionLabel, `未推送至手机端：${err?.message || '请求失败'}`)
@@ -1980,7 +2057,6 @@ export function useStationInboxState({
       title: `已执行「${actionLabel}」（已直推手机端）`,
       detail: `对象：${targetWho} · 通道：${suffix}${preview}`,
     })
-    pushBanner.value = `已向 ${targetWho} 发送「${actionLabel}」（${channels.join('+')}）`
     confirmModal.value = null
     showToast(`已发送「${actionLabel}」至手机端 · ${channels.join(' + ')}`, actionKey === 'holdForOwner' || actionKey === 'guarantee')
   }
@@ -2000,36 +2076,51 @@ export function useStationInboxState({
   }
 
   async function submitStateControl({ station, bay, targetState, actionLabel, reason, extraNote, linkedFlags, linkedRec, linkedActKey }) {
+    const modal = confirmModal.value
+    if (modal?.kind !== 'stateControl' || modal.sending) return
+    if (isFaultBay(station.id, bay.no) && linkedActKey !== 'unseal') {
+      confirmModal.value = null
+      return showToast('该枪已封锁')
+    }
+    if (linkedActKey === 'unseal' && (linkedRec?.stationId !== station.id || linkedRec?.bayNo !== bay.no)) return
     const fullReason = extraNote ? `${reason} · ${extraNote}` : reason
-    confirmModal.value = null
-
+    modal.sending = true
     if (linkedRec && linkedActKey) {
-      const applied = await executeRecordActionDirect(linkedRec, linkedActKey)
-      if (!applied) return
+      const applied = await executeRecordActionDirect(linkedRec, linkedActKey, fullReason)
+      if (!applied) {
+        modal.sending = false
+        return
+      }
       recordBayReceipt(station.id, bay.no, {
         tone: targetState === 'fault' ? 'danger' : 'ok',
         title: `${actionLabel} · ${linkedRec.id}`,
         detail: fullReason,
       })
     } else {
-      quickSetBayState(station.id, bay.no, targetState, fullReason)
-      // 当人工验收通过 / 恢复空闲时，直接删除对应的移动端报错单与回传信息；封枪时补写或保留工单
       if (targetState === 'idle') {
         const removed = await removeResolvedRecords({ stationId: station.id, bayNo: bay.no })
         if (!removed.ok) {
-          pushBanner.value = `${bay.no} 枪仅在本地恢复空闲，后端工单尚未清理`
+          modal.sending = false
           return
         }
-      } else if (targetState === 'fault') {
+      }
+      if (targetState === 'fault') {
         const openBayReports = allRecords.value.filter(r => (
           r.sourceKind === 'backend_fault'
           && r.backendId
+          && ['device_fault', 'offline'].includes(r.raw?.backend?.category)
           && r.stationId === station.id
           && r.bayNo === bay.no
           && r.status !== 'closed'
         ))
-        if (openBayReports.length === 0) {
-          try {
+        try {
+          if (!openBayReports.length && bay.st === 'blocked') {
+            modal.sending = false
+            return showToast('占位请派清场，不能封锁设备')
+          }
+          if (openBayReports.length) {
+            await patchErrorReport(openBayReports[0].backendId, { bay_sealed: true, is_read: true, handle_note: fullReason })
+          } else {
             await submitMobileErrorReport({
               station_id: String(station.id || ''),
               station_name: station.name,
@@ -2043,50 +2134,30 @@ export function useStationInboxState({
               bay_id: bay.bayCode || bay.no,
               fault_labels: [reason || '封枪管控'],
             })
-            onCollabRefresh?.()
-          } catch (err) {
-            showToast(`${bay.no} 枪已本地封锁，但封枪工单未写入后端：${err?.message || '请求失败'}`)
-            pushBanner.value = `${bay.no} 枪已本地封锁，后端未生成封枪工单`
-            return
           }
+        } catch (err) {
+          modal.sending = false
+          showToast(err?.message || '封枪失败')
+          return
         }
       }
+      quickSetBayState(station.id, bay.no, targetState, fullReason)
+      if (targetState === 'fault') onCollabRefresh?.()
     }
+    if (confirmModal.value !== modal) return
+    confirmModal.value = null
 
-    if (Array.isArray(linkedFlags) && linkedFlags.includes('autoTask')) {
-      const t = dispatchLocalTask('ops', station.id, bay.no, `封枪现场检修 · ${reason}`, bay.rec, {
-        who: '李工',
-        dueMin: 60,
-        status: '已接单',
+    const shouldPickOps = Array.isArray(linkedFlags) && linkedFlags.includes('autoTask')
+    if (shouldPickOps && !confirmModal.value && currentStation.value?.id === station.id && currentBay.value?.no === bay.no) {
+      openDispatchConfirmModal(station, bay, {
+        role: 'ops',
+        actionLabel: '选择运维派修',
+        taskTitle: `封枪现场检修 · ${reason}`,
+        sourceId: bay.rec || '封枪联动',
+        defaultSla: 60,
+        defaultPrio: '高',
+        defaultNote: `封枪联动检修：${fullReason}`,
       })
-      recordBayReceipt(station.id, bay.no, {
-        tone: 'accent',
-        title: '联动派发检修单 · 李工',
-        taskId: t.id,
-        detail: `封锁联动自动派发 · 时限 ${t.due}`,
-      })
-    }
-    if (Array.isArray(linkedFlags) && linkedFlags.includes('divert')) {
-      const relief = findNearestIdleReliefStation(station, allSnapshots.value)
-      try {
-        await pushCollabDispatch({
-          from_station: station.name,
-          to_station: relief?.station?.name || station.name,
-          bay_id: bay.bayCode || bay.no,
-          load_pct: 92,
-          wait_min: 18,
-          save_min: 14,
-          voucher_yuan: 8,
-          reason: `${station.name} ${bay.no} 枪临时封锁（${reason}），已引导至周边空闲站`,
-          operator: 'PC 站点回传台',
-          dispatch_kind: 'REROUTE',
-        })
-        onCollabRefresh?.()
-        pushBanner.value = `${bay.no} 枪已封锁并向排队车主下发分流引导`
-      } catch (err) {
-        pushBanner.value = `${bay.no} 枪已封锁，但分流引导未下发至手机端：${err?.message || '请求失败'}`
-        showToast(`分流引导未同步手机端：${err?.message || '请求失败'}`)
-      }
     }
   }
 
@@ -2122,6 +2193,7 @@ export function useStationInboxState({
     const station = currentStation.value || inboxStations.value.find(s => s.id === r.stationId)
     const bay = currentBay.value || snapshotsById.value[r.stationId]?.bays?.[0]
     const meta = (r.actions || []).find(a => a.key === actionKey)
+    if (['unseal', 'seal'].includes(actionKey) && (!meta || station?.id !== r.stationId || bay?.no !== r.bayNo)) return
     if (!meta || !station || !bay) {
       void executeRecordActionDirect(r, actionKey)
       return
@@ -2133,7 +2205,6 @@ export function useStationInboxState({
         actionLabel: meta.label,
         taskTitle: `${meta.label} · ${bay.no} 枪`,
         sourceId: r.id,
-        issueDetail: r.title,
         linkedRec: r,
       })
       return
@@ -2176,18 +2247,15 @@ export function useStationInboxState({
     const st = currentStation.value
     const b = currentBay.value
     if (!st || !b) return
+    if (b.stationHold) return
     const action = (INBOX_BAY_ACTIONS[b.st] || []).find(a => a.key === actionKey)
     if (!action) return
-    if (actionKey === 'toSurvey') {
-      openSurveyAssignModal(st, b)
-      return
-    }
     if (action.task) {
       openDispatchConfirmModal(st, b, {
         role: action.role,
         actionLabel: action.label,
         taskTitle: action.task,
-        sourceId: b.rec || '值班台直派',
+        sourceId: currentBayActiveRecord.value?.id || b.rec || '值班台直派',
       })
       return
     }
@@ -2195,7 +2263,7 @@ export function useStationInboxState({
       openNotifyConfirmModal(st, b, { key: action.key, actionLabel: action.label })
       return
     }
-    const mapKey = { stopCharge: 'idle', markFault: 'fault', releaseLock: 'idle', unseal: 'idle', wake: 'idle' }
+    const mapKey = { stopCharge: 'idle', markFault: 'fault', releaseLock: 'idle', wake: 'idle' }
     openStateControlModal(st, b, {
       targetState: mapKey[actionKey] || 'idle',
       actionLabel: action.label,
@@ -2207,14 +2275,14 @@ export function useStationInboxState({
     const b = currentBay.value
     if (!st || !b) return
     const list = getOwnerFeedbacksForBay(allRecords.value, st.id, b.no)
-    if (list.length < ownerGate.value) {
+    if (!list.some(r => r.raw?.backend?.photo_urls?.length) && list.length < ownerGate.value) {
       showToast(`车主上报不足 ${ownerGate.value} 条，暂不可派发`)
       return
     }
     openDispatchConfirmModal(st, b, {
       role: 'ops',
-      actionLabel: '派发修复单',
-      taskTitle: `车主上报 ${list.length} 条 · 现场核查修复`,
+      actionLabel: '派清场单',
+      taskTitle: `车主上报 ${list.length} 条 · 占位清场`,
       sourceId: list[0]?.id || '值班台直派',
       defaultSla: 30,
       defaultPrio: '高',
@@ -2232,7 +2300,7 @@ export function useStationInboxState({
   }
 
   function handleTaskAction(task, actionType) {
-    if (!task) return
+    if (!task || task.readonlyBackend) return
     triggerFlashConfirm(task.id)
     if (actionType === 'urge') {
       showToast(`已催办 ${task.id} · 移动端 30 秒内收到`)
@@ -2240,17 +2308,24 @@ export function useStationInboxState({
     }
 
     let nextPatch = null
-    if (actionType === 'assign') {
-      const who = task.to === 'ops' ? '李工' : '周工'
-      nextPatch = { who, status: '已接单' }
-      showToast(`已指派 ${task.id} 给 ${who}`)
+    if (actionType === 'assign' || actionType === 'reassign') {
+      if (task.to === 'survey') return showToast('请从 3D 新增选址发起勘探')
+      const snap = task.stationId ? snapshotsById.value[task.stationId] : null
+      const bay = snap?.bays.find(b => b.no === task.bay)
+      if (snap?.station && bay) {
+        openDispatchConfirmModal(snap.station, bay, {
+          role: 'ops',
+          actionLabel: actionType === 'reassign' ? '转派工单' : '指派工单',
+          taskTitle: task.title || '现场处置',
+          sourceId: task.reportId || (task.source && task.source !== '-' ? task.source : task.id),
+        })
+      } else {
+        showToast('请在站点详情中选择已启用的外业人员进行指派')
+      }
+      return
     } else if (actionType === 'accept') {
       nextPatch = { status: '已完成' }
       showToast(`${task.id} 已验收闭环`)
-    } else if (actionType === 'reassign') {
-      const who = task.to === 'ops' ? '王工' : '陈工'
-      nextPatch = { who, status: '待接单' }
-      showToast(`${task.id} 已转派给 ${who}`)
     }
     if (!nextPatch) return
 
@@ -2279,7 +2354,6 @@ export function useStationInboxState({
         await reviewCollabSurvey(plot.backendId, { status: 'APPROVED' })
       } catch (err) {
         showToast(`${plot.id} 采纳未同步勘察端：${err?.message || '请求失败'}`)
-        pushBanner.value = `${plot.id} 采纳失败，勘察端仍为待审`
         return
       }
       onCollabRefresh?.()
@@ -2313,7 +2387,6 @@ export function useStationInboxState({
         await reviewCollabSurvey(plot.backendId, { status: 'REJECTED' })
       } catch (err) {
         showToast(`${plot.id} 退回未同步勘察端：${err?.message || '请求失败'}`)
-        pushBanner.value = `${plot.id} 退回失败，勘察端仍显示待审`
         return
       }
       onCollabRefresh?.()
@@ -2459,7 +2532,7 @@ export function useStationInboxState({
     showToast(`移动端合规封面已上传 · ${st.name} 封面已更新`)
   }
 
-  function simulateWrongUpload(stationId) {
+  function simulateWrongUpload(stationId, { stayInOverview = false } = {}) {
     const snap = snapshotsById.value[stationId]
     if (!snap || snap.bays.length === 0) {
       showToast('目标站点暂无枪位档案，请切换其他多枪站点演练')
@@ -2504,12 +2577,18 @@ export function useStationInboxState({
       raw: { event: 'owner.feedback', data: { feedback_id: id, station_id: st.id, bay_id: chargingBay.no } },
     }, ...localRecords.value]
 
+    lastSyncAt.value = t
     showRecordArrival(id, 'medium')
-    openStation(st.id, { mode: 'bays', focusBay: true, bayNo: chargingBay.no, recId: id })
-    showToast('已收到疑似错误上传 · 方案区可直接一键改绑或标为误报')
+    if (stayInOverview) {
+      selectedRecId.value = id
+      mapOverviewStationId.value = st.id
+    } else {
+      openStation(st.id, { mode: 'bays', focusBay: true, bayNo: chargingBay.no, recId: id })
+    }
+    showToast('已生成演练事件：疑似填错枪号，已同步至右侧处置面板')
   }
 
-  function simulatePlotDrift() {
+  function simulatePlotDrift({ stayInOverview = false } = {}) {
     const t = formatClockNow()
     const plotNo = `P-${String(10 + localPlots.value.length + 1).padStart(2, '0')}`
     const recId = nextSimCode('SV')
@@ -2564,14 +2643,19 @@ export function useStationInboxState({
       raw: { event: 'survey.replied', data: { survey_id: recId, plot_id: plotNo, gps_offset_m: 38 } },
     }, ...localRecords.value]
 
+    lastSyncAt.value = t
     showRecordArrival(recId, 'medium')
-    navModule.value = 'plots'
-    activeView.value = 'plots'
-    selectedStationId.value = ''
+    if (stayInOverview) {
+      selectedRecId.value = recId
+    } else {
+      navModule.value = 'plots'
+      activeView.value = 'plots'
+      selectedStationId.value = ''
+    }
     showToast(`已模拟勘察地块 ${plotNo} 围栏漂移回传`)
   }
 
-  function simulateBayEvent(stationId, bayNo, kind) {
+  function simulateBayEvent(stationId, bayNo, kind, { stayInOverview = false } = {}) {
     const snap = snapshotsById.value[stationId]
     if (!snap || snap.bays.length === 0) {
       showToast('目标站点暂无枪位档案，请切换其他站点演练')
@@ -2588,6 +2672,10 @@ export function useStationInboxState({
     const kinds = ['fault', 'lock', 'repair', 'block']
     const resolvedKind = kind === 'here' ? kinds[simSeq % kinds.length] : kind
 
+    if (picked.st === 'fault' && (resolvedKind !== 'repair' || picked.stationHold
+      || snap.reps.some(r => r.bayNo === picked.no && r.sourceKind === 'backend_fault' && r.status !== 'closed'))) {
+      return showToast('该枪已封锁')
+    }
     let recObj
     if (resolvedKind === 'fault') {
       recObj = {
@@ -2665,7 +2753,7 @@ export function useStationInboxState({
         compare: [{ k: '修复动作', old: '待修复', neu: '更换枪头线缆', changed: true }],
         shots: [{ label: '修后验收', time: t, src: entrancePhotoUrl }],
         events: [{ t, name: 'fault.repaired', note: '模拟到达' }],
-        actions: [{ key: 'unseal', label: '确认完成并解封', note: '解封并撤分流' }],
+        actions: [{ key: 'unseal', label: '验收解封', note: '解封并撤分流' }],
         raw: { event: 'fault.repaired', data: { report_id: id, station_id: st.id, bay_id: targetBayNo } },
       }
     } else {
@@ -2698,22 +2786,81 @@ export function useStationInboxState({
     }
 
     localRecords.value = [recObj, ...localRecords.value]
+    lastSyncAt.value = t
     showRecordArrival(id, 'medium')
     clearBayOverride(st.id, targetBayNo)
-    openStation(st.id, { mode: 'bays', focusBay: true, bayNo: targetBayNo, recId: id })
+    if (stayInOverview) {
+      selectedRecId.value = id
+      mapOverviewStationId.value = st.id
+    } else {
+      openStation(st.id, { mode: 'bays', focusBay: true, bayNo: targetBayNo, recId: id })
+    }
 
     if (resolvedKind === 'block') {
       const cnt = getOwnerFeedbacksForBay(allRecords.value, st.id, targetBayNo).length
       showToast(`已收到车主占位上报 · ${cnt}/${ownerGate.value}`)
     } else {
-      showToast(`已收到移动端回传 · ${recObj.raw.event}`)
+      showToast(`已收到移动端演练回传 · ${st.name} ${targetBayNo} 枪`)
     }
   }
 
-  function runSimulation(actKey, { stationId = '', bayNo = '' } = {}) {
+  function activateDemoSimulation() {
     coldStartDemo.value = false
+    curatedBaselineEnabled.value = true
+    lastSyncAt.value = formatClockNow()
+    if (inboxStations.value.length === 0) {
+      showToast('正在同步真实站点数据，就绪后自动填充演练态势')
+      return
+    }
+    const firstRec = curatedBaseline.value.records[0] || mobileRailRecords.value[0] || null
+    if (firstRec) {
+      selectedRecId.value = firstRec.id
+      if (firstRec.stationId) mapOverviewStationId.value = firstRec.stationId
+      showRecordArrival(firstRec.id, 'medium')
+    }
+    showToast(`已生成 ${curatedBaseline.value.records.length} 条演练事件，KPI、问题站、处置面板与回传表已联动`)
+  }
+
+  function clearDemoSimulation() {
+    curatedBaselineEnabled.value = false
+    localRecords.value = []
+    localTasks.value = []
+    localPlots.value = []
+    bayOverridesByStation.value = {}
+    coverOverrides.value = {}
+    recordPatches.value = {}
+    taskPatches.value = {}
+    plotPatches.value = {}
+    dismissedRecordIds.value = {}
+    deletedRecordIds.value = {}
+    lastSyncAt.value = formatClockNow()
+    selectedRecId.value = mobileRailRecords.value[0]?.id || ''
+    showToast('已清空演练模拟数据，恢复全网真实态势')
+  }
+
+  watch(inboxStations, (list) => {
+    if (!curatedBaselineEnabled.value || list.length === 0) return
+    const curValid = selectedRecId.value && allRecords.value.some(r => r.id === selectedRecId.value && r.status !== 'closed')
+    if (curValid) return
+    const firstRec = curatedBaseline.value.records[0] || mobileRailRecords.value[0] || null
+    if (firstRec) {
+      selectedRecId.value = firstRec.id
+      if (firstRec.stationId) mapOverviewStationId.value = firstRec.stationId
+    }
+  })
+
+  function runSimulation(actKey, { stationId = '', bayNo = '', stayInOverview = false } = {}) {
+    coldStartDemo.value = false
+    if (actKey === 'pack') {
+      activateDemoSimulation()
+      return
+    }
+    if (actKey === 'clear') {
+      clearDemoSimulation()
+      return
+    }
     if (actKey === 'plot-drift') {
-      simulatePlotDrift()
+      simulatePlotDrift({ stayInOverview })
       return
     }
     const stId = resolveSimTargetStationId(stationId)
@@ -2722,12 +2869,12 @@ export function useStationInboxState({
       return
     }
     const pickBay = bayNo || (selectedStationId.value === stId ? selectedBayNo.value : '')
-    if (actKey === 'wrong-bay') simulateWrongUpload(stId)
-    else if (actKey === 'fault') simulateBayEvent(stId, pickBay, 'fault')
-    else if (actKey === 'owner-block') simulateBayEvent(stId, pickBay, 'block')
-    else if (actKey === 'repair') simulateBayEvent(stId, pickBay, 'repair')
-    else if (actKey === 'lock') simulateBayEvent(stId, pickBay, 'lock')
-    else if (actKey === 'here') simulateBayEvent(stId, pickBay, 'here')
+    if (actKey === 'wrong-bay') simulateWrongUpload(stId, { stayInOverview })
+    else if (actKey === 'fault') simulateBayEvent(stId, pickBay, 'fault', { stayInOverview })
+    else if (actKey === 'owner-block') simulateBayEvent(stId, pickBay, 'block', { stayInOverview })
+    else if (actKey === 'repair') simulateBayEvent(stId, pickBay, 'repair', { stayInOverview })
+    else if (actKey === 'lock') simulateBayEvent(stId, pickBay, 'lock', { stayInOverview })
+    else if (actKey === 'here') simulateBayEvent(stId, pickBay, 'here', { stayInOverview })
   }
 
   function exportSnapshotJson() {
@@ -2763,6 +2910,37 @@ export function useStationInboxState({
       RESOLVED: { status: 'closed', backendStatus: 'resolved', label: '已标记解决' },
     }[stage] || { status: 'pending', backendStatus: 'processing', label: '已更新处理进度' }
 
+    if (stage === 'DISPATCHED') {
+      const snap = record.stationId ? snapshotsById.value[record.stationId] : null
+      const bay = snap?.bays?.find(b => b.no === record.bayNo) || snap?.bays?.[0] || { no: record.bayNo || 'D01', bayCode: record.bayNo || 'D01' }
+      const station = snap?.station || { id: record.stationId || '', name: record.stationName || '充电站' }
+      openDispatchConfirmModal(station, bay, {
+        role: 'ops',
+        actionLabel: record.raw?.backend?.category === 'occupied' ? '派清场单' : '派单维修',
+        taskTitle: record.title || '现场检修',
+        sourceId: record.id,
+        defaultNote: cleanNote,
+        linkedRec: record,
+      })
+      return
+    }
+
+    if (stage === 'RESOLVED' && record.raw?.backend?.category === 'price_issue' && !cleanNote) {
+      return showToast('请填写核账处理说明')
+    }
+    if (stage === 'RESOLVED' && record.raw?.backend?.bay_sealed && !isFaultBay(record.stationId, record.bayNo)) {
+      return showToast('请核对枪位')
+    }
+    if (stage === 'RESOLVED' && record.raw?.backend?.bay_sealed) {
+      if (!record.actions?.some(a => a.key === 'unseal')) return showToast('请等待运维提交完整修复报告单')
+      const snap = snapshotsById.value[record.stationId]
+      const bay = snap?.bays.find(b => b.no === record.bayNo)
+      if (!bay) return showToast('请核对枪位')
+      openStateControlModal(snap.station, bay, {
+        targetState: 'idle', actionLabel: '验收解封', linkedRec: record, linkedActKey: 'unseal',
+      })
+      return
+    }
     if (stage === 'RESOLVED') {
       // 先让后端标记已解决并触发同枪兄弟单联动，再清本地队列与恢复枪位；失败时界面保持原样
       const removed = await removeResolvedRecords({
@@ -2770,10 +2948,10 @@ export function useStationInboxState({
         stationId: record.stationId,
         bayNo: record.bayNo,
         resolveFaultViaPatch: true,
-        faultHandleNote: cleanNote || 'PC 回传台确认已解决并恢复空闲',
+        faultHandleNote: cleanNote || 'PC 回传台已核实解决',
       })
       if (!removed.ok) return
-      if (record.stationId && record.bayNo) {
+      if (record.stationId && record.bayNo && record.raw?.backend?.category === 'occupied') {
         setBayOverride(record.stationId, record.bayNo, { st: 'idle', err: '', rec: '', conflict: '', note: cleanNote || '已解决恢复空闲' })
       }
       triggerFlashConfirm(record.id)
@@ -2801,7 +2979,6 @@ export function useStationInboxState({
         })
       } catch (err) {
         showToast(`${stageMeta.label}未同步后端：${err?.message || '请求失败'}`)
-        pushBanner.value = `${record.stationName || record.id} ${stageMeta.label}未同步后端，界面状态保持不变`
         return
       }
       onCollabRefresh?.()
@@ -2814,40 +2991,9 @@ export function useStationInboxState({
     showToast(`${stageMeta.label} · ${record.stationName || record.id}（未同步后端）`)
   }
 
-  async function handleTriagePushReroute({ record, note = '' }) {
-    if (!record) return
-    const snap = record.stationId ? snapshotsById.value[record.stationId] : null
-    const fromStationName = String(record.stationName || snap?.station?.name || '').trim()
-    if (!fromStationName) {
-      showToast('该记录未关联既有充电站，暂不支持向车主端推送改道')
-      return
-    }
-    const relief = snap ? findNearestIdleReliefStation(snap.station, allSnapshots.value) : null
-    const toStationName = relief?.station?.name || '就近空闲充电站'
-    const cleanNote = String(note || '').trim()
-
-    if (!sseSimOffline.value) {
-      try {
-        await pushCollabDispatch({
-          from_station: fromStationName,
-          to_station: toStationName,
-          save_min: 10,
-          voucher_yuan: 10,
-          reason: cleanNote || `现场异常已推送改道至 ${toStationName}`,
-        })
-        onCollabRefresh?.()
-        showToast(`已向手机端推送改道 → ${toStationName}`)
-        return
-      } catch (err) {
-        showToast(`改道未推送至手机端：${err?.message || '请求失败'}`)
-        return
-      }
-    }
-    showToast(`已生成改道引导 → ${toStationName}（离线快照，未推送手机端）`)
-  }
-
   async function handleTriageDelete(record) {
     if (!record) return
+    if (record.status !== 'closed' && isFaultBay(record.stationId, record.bayNo)) return showToast('封枪尚未验收')
     if (record.sourceKind === 'backend_fault' && record.backendId && !sseSimOffline.value) {
       try {
         await deleteErrorReport(record.backendId)
@@ -2857,6 +3003,7 @@ export function useStationInboxState({
         return
       }
       dismissedRecordIds.value = { ...dismissedRecordIds.value, [record.id]: true }
+      deletedRecordIds.value = { ...deletedRecordIds.value, [record.id]: true }
       onCollabRefresh?.()
       showToast(`已删除报错单 ${record.id}`)
       return
@@ -2869,11 +3016,13 @@ export function useStationInboxState({
         return
       }
       dismissedRecordIds.value = { ...dismissedRecordIds.value, [record.id]: true }
+      deletedRecordIds.value = { ...deletedRecordIds.value, [record.id]: true }
       onCollabRefresh?.()
       showToast(`已释放并移除锁桩记录 ${record.id}`)
       return
     }
     dismissedRecordIds.value = { ...dismissedRecordIds.value, [record.id]: true }
+    deletedRecordIds.value = { ...deletedRecordIds.value, [record.id]: true }
     showToast(
       record.sourceKind === 'backend_survey'
         ? `已从待办列表隐藏勘察记录 ${record.id}（后端档案保留）`
@@ -2882,6 +3031,13 @@ export function useStationInboxState({
   }
 
   function openRecordInTriage(recId) {
+    if (recId) {
+      const inTriage = triagePoolRecords.value.some(item => item.id === recId)
+      if (!inTriage) {
+        openRecordContext(recId)
+        return
+      }
+    }
     navModule.value = 'triage'
     activeView.value = 'triage'
     selectedStationId.value = ''
@@ -2906,6 +3062,8 @@ export function useStationInboxState({
   }
 
   function dispose() {
+    dispatchAbortController?.abort()
+    dispatchAbortController = null
     pairInfoAbortController?.abort()
     pairInfoAbortController = null
     for (const timer of recordArrivalTimers.values()) window.clearTimeout(timer)
@@ -2961,6 +3119,8 @@ export function useStationInboxState({
     // 通道与规则态
     sseSimOffline,
     coldStartDemo,
+    curatedBaselineEnabled,
+    demoSimulationActive,
     lastSyncAt,
     pairInfo,
     ownerGate,
@@ -2973,7 +3133,7 @@ export function useStationInboxState({
     bayPlanTab,
     donutFilterState,
     selectedRecId,
-    pushBanner,
+    clockHour,
     hourOffset,
     bayActionLogs,
     freshReceiptId,
@@ -3009,7 +3169,6 @@ export function useStationInboxState({
     visiblePlots,
     plotStats,
     operationalImpact,
-    sealHistoryByStation,
     overviewSummary,
     reviewMetrics,
     currentSnapshot,
@@ -3018,7 +3177,6 @@ export function useStationInboxState({
     currentBay,
     currentConflictRecord,
     currentBayOwnerFbCount,
-    currentBayCondition,
     currentBayActions,
     currentBayLogs,
     currentBayActiveRecord,
@@ -3051,7 +3209,6 @@ export function useStationInboxState({
     advanceChartHour,
     resetChartHour,
     closeAllModals,
-    quickSetBayState,
     toggleStationFullSeal,
     requestQuickBayState,
     quickMarkFalseAlarm,
@@ -3061,8 +3218,6 @@ export function useStationInboxState({
     revertStationCover,
     restoreStationHistoryCover,
     approveStationCover,
-    openSurveyAssignModal,
-    submitSurveyAssign,
     openDispatchConfirmModal,
     submitDispatchConfirm,
     openNotifyConfirmModal,
@@ -3073,7 +3228,6 @@ export function useStationInboxState({
     submitNeedmoreConfirm,
     handleRecordAction,
     handleTriageStatusUpdate,
-    handleTriagePushReroute,
     handleTriageDelete,
     openRecordInTriage,
     handleBayAction,
@@ -3088,6 +3242,8 @@ export function useStationInboxState({
     setFenceMaxOffset,
     toggleSseOfflineSim,
     toggleColdStartDemo,
+    activateDemoSimulation,
+    clearDemoSimulation,
     runSimulation,
     exportSnapshotJson,
     loadMoreList,

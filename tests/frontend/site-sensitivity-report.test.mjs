@@ -147,6 +147,14 @@ test('方案库多方案横向对比高亮各维度最优并严格保留缺失�
     },
   ]
 
+  for (const plan of plans.slice(0, 2)) {
+    plan.snapshot.coverage = {
+      region: plan.region, scenario: plan.scenario, thresholdMinutes: 10,
+      assetVersion: 'v1', trafficSource: 'static', trafficFactor: 1, basis: 'estimated_demand',
+      grid: { before: 8, after: 8 + plan.snapshot.metrics.blindClearedCount, total: 20 },
+      demand: { before: 60, after: plan.snapshot.metrics.afterCoveragePct, total: 100 },
+    }
+  }
   const matrix = buildSavedPlansComparison(plans, { weidu: '魏都区', zhengzhou_longzihu: '龙子湖大学城' })
   const covRow = matrix.rows.find(r => r.key === 'afterCoveragePct')
   const capexRow = matrix.rows.find(r => r.key === 'totalCapexWan')

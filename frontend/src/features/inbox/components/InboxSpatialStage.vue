@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { loadAMapSDK } from '../../map/config/amapLoader.js'
 import {
   resolveAmapDisplayConfig,
@@ -7,7 +7,6 @@ import {
   toMapGeoJSON,
   WEIDU_CENTER_WGS84,
 } from '../../map/config/basemaps.js'
-import Weidu3DCityCanvas from '../../map/components/Weidu3DCityCanvas.vue'
 import {
   extractStationCoord,
   findStationInList,
@@ -15,6 +14,7 @@ import {
 import {
   findNearestIdleReliefStation,
   INBOX_BAY_LABEL,
+  isAbnormalStation,
   shortStationName,
 } from '../models/stationInboxModel.js'
 
@@ -120,9 +120,10 @@ const emit = defineEmits([
   'switch-to-3d',
   'toggle-layer',
   'toggle-fullscreen',
+  'toggle-full-seal',
+  'open-state-control',
   'update:mapCalloutHidden',
   'select-3d-bay',
-  'set-bay-idle',
   'update:scene3dScope',
   'notify',
 ])
@@ -131,6 +132,8 @@ const map2dEl = ref(null)
 const map2dReady = ref(false)
 const map2dError = ref('')
 const map2dZoom = ref(13.3)
+// 站点列表和 2D 地图不加载三维引擎，进入 3D 后等画布挂载再定位。
+const Weidu3DCityCanvas = defineAsyncComponent(() => import('../../map/components/Weidu3DCityCanvas.vue'))
 const city3dRef = ref(null)
 const overviewBayNo = ref('')
 const cameraToolsOpen = ref(false)
@@ -169,22 +172,32 @@ function pickPriorityErrorSnapshot() {
     return props.focusSnapshot
   }
   const ranked = (props.allSnapshots || [])
-    .filter(s => s && (s.fault > 0 || s.uploadIssues > 0 || s.blocked > 0))
+    .filter(s => s && isAbnormalStation(s))
     .slice()
     .sort((a, b) => (
       (b.fault * 4 + b.uploadIssues * 2 + b.blocked) - (a.fault * 4 + a.uploadIssues * 2 + a.blocked)
+      || b.unverifiedFaults - a.unverifiedFaults
       || b.reps.length - a.reps.length
     ))
   return ranked[0] || props.focusSnapshot || props.allSnapshots?.[0] || null
 }
 
-const focusDotTone = computed(() => {
-  const snap = props.focusSnapshot
+function stationTone(snap) {
   if (!snap) return 'ok'
   if (snap.fault > 0 || snap.uploadIssues > 0) return 'danger'
-  if (snap.blocked > 0) return 'warn'
-  return 'ok'
-})
+  return isAbnormalStation(snap) ? 'warn' : 'ok'
+}
+
+function stationBadgeText(snap) {
+  if (snap.fault > 0) return `${snap.fault}故障`
+  if (snap.uploadIssues > 0) return `${snap.uploadIssues}待纠错`
+  if (snap.unverifiedFaults > 0) return `${snap.unverifiedFaults}待核实`
+  if (snap.blocked > 0) return `${snap.blocked}占位`
+  if (snap.queue > 0) return `${snap.queue}排队`
+  return `闲${snap.idle}`
+}
+
+const focusDotTone = computed(() => stationTone(props.focusSnapshot))
 
 // 全屏态左上快捷切站列表：包含当前焦点站 + 异常优先的前 10 座真实站点
 const fullscreenQuickStations = computed(() => {
@@ -192,6 +205,7 @@ const fullscreenQuickStations = computed(() => {
     .slice()
     .sort((a, b) => (
       (b.fault * 3 + b.uploadIssues * 2 + b.blocked) - (a.fault * 3 + a.uploadIssues * 2 + a.blocked)
+      || b.unverifiedFaults - a.unverifiedFaults
       || b.reps.length - a.reps.length
       || b.station.totalGuns - a.station.totalGuns
     ))
@@ -214,11 +228,6 @@ const selectedBayObj = computed(() => {
     || props.focusSnapshot?.errorBays?.[0]
     || bays[0]
     || null
-})
-
-const focusHasErrorBay = computed(() => {
-  const b = selectedBayObj.value
-  return Boolean(b && (b.conflict || b.st === 'fault' || b.st === 'blocked'))
 })
 
 const initial3DCamera = computed(() => {
@@ -464,23 +473,6 @@ function render2DImpactRings() {
     }))
   }
 
-  // 频繁不可用需求受抑 800m 圈（洋红虚线，仅累计封锁 >= 3 次站点绘制）
-  for (const st of (impact.chronicDemandStations || []).slice(0, 8)) {
-    if (!Number.isFinite(st.lng) || !Number.isFinite(st.lat)) continue
-    added.push(new AMapRef.Circle({
-      center: toMapCoordinate([st.lng, st.lat], 'street'),
-      radius: st.demandRadiusM || 800,
-      fillColor: '#c026d3',
-      fillOpacity: props.darkTheme ? 0.08 : 0.055,
-      strokeColor: '#a21caf',
-      strokeOpacity: 0.78,
-      strokeWeight: 1.6,
-      strokeStyle: 'dashed',
-      zIndex: 15,
-      bubble: true,
-    }))
-  }
-
   if (added.length) {
     amap.add(added)
     impactOverlays.push(...added)
@@ -500,8 +492,9 @@ function render2DStations() {
     const st = snap.station
     if (!Number.isFinite(st.lng) || !Number.isFinite(st.lat)) continue
     const isCur = st.id === curId
-    const hasDanger = snap.fault > 0 || snap.uploadIssues > 0
-    const hasWarn = !hasDanger && (snap.blocked > 0 || snap.queue > 0)
+    const tone = stationTone(snap)
+    const hasDanger = tone === 'danger'
+    const hasWarn = tone === 'warn'
     const fillColor = hasDanger
       ? '#c96f7e'
       : (hasWarn ? '#c99748' : (isCur ? '#181d27' : (props.darkTheme ? '#7cc5ad' : '#387562')))
@@ -533,7 +526,7 @@ function render2DStations() {
   }
   if (showErrors) {
     const issueList = snaps
-      .filter(s => !seen.has(s.station.id) && (s.fault > 0 || s.uploadIssues > 0 || s.blocked > 0))
+      .filter(s => !seen.has(s.station.id) && isAbnormalStation(s))
       .slice(0, 18)
     for (const item of issueList) {
       pinTargets.push(item)
@@ -545,16 +538,9 @@ function render2DStations() {
     const st = snap.station
     if (!Number.isFinite(st.lng) || !Number.isFinite(st.lat)) continue
     const isCur = st.id === curId
-    const hasDanger = snap.fault > 0 || snap.uploadIssues > 0
-    const hasWarn = !hasDanger && snap.blocked > 0
-    const toneCls = hasDanger ? 'is-danger' : (hasWarn ? 'is-warn' : 'is-ok')
-    const badgeText = snap.fault > 0
-      ? `${snap.fault}故障`
-      : snap.uploadIssues > 0
-        ? `${snap.uploadIssues}待纠错`
-        : snap.blocked > 0
-          ? `${snap.blocked}占位`
-          : `闲${snap.idle}`
+    const tone = stationTone(snap)
+    const toneCls = `is-${tone}`
+    const badgeText = stationBadgeText(snap)
     const shortName = st.name.length > 12 ? `${st.name.slice(0, 12)}…` : st.name
 
     const marker = new AMapRef.Marker({
@@ -566,7 +552,7 @@ function render2DStations() {
       bubble: false,
       content: `
         <div class="ib-amap-pin ${toneCls} ${isCur ? 'is-cur' : ''}" title="${escapeHtml(st.name)} · ${escapeHtml(badgeText)}">
-          ${(isCur || (showErrors && (hasDanger || hasWarn))) ? `<span class="ib-amap-pulse ${toneCls}"></span>` : ''}
+          ${(isCur || (showErrors && tone !== 'ok')) ? `<span class="ib-amap-pulse ${toneCls}"></span>` : ''}
           <span class="ib-amap-badge ${toneCls}">${escapeHtml(badgeText)}</span>
           ${isCur ? `<span class="ib-amap-name">${escapeHtml(shortName)}</span>` : ''}
         </div>
@@ -634,7 +620,7 @@ function render2DArcs() {
 
   let drawnRealDispatch = false
   const disp = props.activeDispatch
-  if (disp?.active && disp.from_station && disp.to_station) {
+  if (disp?.active && disp.dispatch_kind === 'ARRIVAL_DECISION' && disp.decision_payload?.transfer && disp.from_station && disp.to_station) {
     const fromSt = findStationInList(props.stations, { station_name: disp.from_station })
     const toSt = findStationInList(props.stations, { station_name: disp.to_station })
     const fromCoord = extractStationCoord(fromSt)
@@ -678,7 +664,7 @@ function render2DArcs() {
           anchor: 'top-center',
           offset: new AMapRef.Pixel(0, 18),
           zIndex: 132,
-          content: `<div class="ib-amap-arc-tip">分流 → ${escapeHtml(shortStationName(relief.station.name).slice(0, 7))} · 闲${relief.idle} · ${(relief.distanceM / 1000).toFixed(1)}km</div>`,
+          content: `<div class="ib-amap-arc-tip">邻站承接 → ${escapeHtml(shortStationName(relief.station.name).slice(0, 7))} · 闲${relief.idle} · ${(relief.distanceM / 1000).toFixed(1)}km</div>`,
         }),
       )
     }
@@ -725,7 +711,7 @@ function focusTargetStation() {
 }
 
 function focusFirstErrorStation() {
-  const errSnap = props.allSnapshots.find(s => s.fault > 0 || s.uploadIssues > 0 || s.blocked > 0) || props.allSnapshots[0]
+  const errSnap = props.allSnapshots.find(isAbnormalStation) || props.allSnapshots[0]
   if (!errSnap) return
   emit('select-station', errSnap.station.id)
   if (props.mode === 'map' && amap) {
@@ -905,11 +891,9 @@ watch(
   async (nextMode) => {
     if (nextMode === 'map') {
       await nextTick()
-      void init2DMap()
+      if (!isUnmounted && props.mode === 'map') void init2DMap()
     } else {
       destroy2DMap()
-      await nextTick()
-      sync3DScopeView({ autoFlyError: true })
     }
   },
 )
@@ -1001,12 +985,12 @@ watch(
   },
 )
 
+watch(city3dRef, canvas => {
+  if (canvas) sync3DScopeView({ autoFlyError: true })
+}, { flush: 'post' })
+
 onMounted(() => {
-  if (props.mode === 'map') {
-    void init2DMap()
-  } else {
-    nextTick(() => sync3DScopeView({ autoFlyError: true }))
-  }
+  if (props.mode === 'map') void init2DMap()
 })
 
 onBeforeUnmount(() => {
@@ -1079,7 +1063,7 @@ defineExpose({
             >
               <span
                 class="ib-dot"
-                :class="(item.fault || item.uploadIssues) ? 'danger' : (item.blocked ? 'warn' : 'ok')"
+                :class="stationTone(item)"
               ></span>
               <span>{{ shortStationName(item.station.name) }}</span>
             </button>
@@ -1215,6 +1199,7 @@ defineExpose({
           <span class="ib-tag ok">闲 {{ props.focusSnapshot.idle }}</span>
           <span class="ib-tag">充 {{ props.focusSnapshot.charging }}</span>
           <span v-if="props.focusSnapshot.fault" class="ib-tag danger">故障 {{ props.focusSnapshot.fault }}</span>
+          <span v-if="props.focusSnapshot.unverifiedFaults" class="ib-tag warn">待核实 {{ props.focusSnapshot.unverifiedFaults }}</span>
           <span v-if="props.focusSnapshot.blocked" class="ib-tag warn">占位 {{ props.focusSnapshot.blocked }}</span>
         </div>
 
@@ -1263,7 +1248,7 @@ defineExpose({
             class="ib-pill xs primary"
             @click="emit('enter-station', { stationId: focusStation.id, mode: 'bays' })"
           >
-            查看站点
+            查看枪位
           </button>
           <button
             v-else
@@ -1275,10 +1260,18 @@ defineExpose({
           </button>
           <button
             type="button"
+            class="ib-pill xs"
+            :class="props.focusSnapshot.fullStationSealed ? 'ib-seal-ok-btn' : 'ib-seal-danger-btn'"
+            @click="emit('toggle-full-seal', { stationId: focusStation.id, seal: !props.focusSnapshot.fullStationSealed })"
+          >
+            {{ props.focusSnapshot.fullStationSealed ? '解封开放' : '全站封停' }}
+          </button>
+          <button
+            type="button"
             class="ib-pill xs card-bg"
             @click="emit('switch-to-3d')"
           >
-            3D 近景
+            3D
           </button>
           <button
             type="button"
@@ -1313,9 +1306,45 @@ defineExpose({
         @select-bay="handle3DSelectBay"
       />
 
-      <div class="ib-map-hud-top">
+      <div class="ib-map-hud-top" :class="{ 'is-fs': props.mapFullscreen }">
         <div class="ib-map-hud-left">
-          <span class="ib-hud-pill">
+          <div
+            v-if="props.mapFullscreen"
+            class="ib-map-fs-switcher"
+            role="tablist"
+            aria-label="3D 全屏站点切换"
+          >
+            <button
+              type="button"
+              class="ib-map-fs-back-btn"
+              title="退出全屏返回工作台 (Esc)"
+              @click="emit('toggle-fullscreen')"
+            >
+              <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8.8 3.2 5 7l3.8 3.8" />
+              </svg>
+              <span>返回</span>
+            </button>
+            <span class="ib-map-sep" aria-hidden="true"></span>
+            <div class="ib-map-fs-strip">
+              <button
+                v-for="item in fullscreenQuickStations"
+                :key="item.station.id"
+                type="button"
+                class="ib-map-fs-st-btn"
+                :class="{ on: item.station.id === focusStation?.id }"
+                role="tab"
+                :aria-selected="item.station.id === focusStation?.id"
+                :title="item.station.name"
+                @click="emit('select-station', item.station.id)"
+              >
+                <span class="ib-dot" :class="stationTone(item)"></span>
+                <span>{{ shortStationName(item.station.name) }}</span>
+              </button>
+            </div>
+          </div>
+
+          <span v-else class="ib-hud-pill">
             <span class="ib-hud-pill-tx" :title="focusStation?.name">
               {{ props.scene3dScope === 'city' ? '魏都站网' : focusStation?.name || '充电站' }}
             </span>
@@ -1350,37 +1379,67 @@ defineExpose({
       </div>
 
       <section
-        v-if="props.scene3dScope === 'station' && focusStation && selectedBayObj && chargeCardOpen"
+        v-if="props.focusSnapshot && focusStation && (chargeCardOpen || props.mapFullscreen)"
         class="ib-map-callout ib-charge-card"
-        aria-label="枪位充电情况"
+        aria-label="选中站点与枪位实时调控"
       >
         <div class="ib-callout-hd" role="status">
-          <strong>{{ selectedBayObj.no }} 枪</strong>
-          <i class="ib-dot" :class="INBOX_BAY_LABEL[selectedBayObj.st]?.dot"></i>
-          <span>{{ INBOX_BAY_LABEL[selectedBayObj.st]?.label || selectedBayObj.st }}</span>
-          <span class="ib-charge-time">情景 {{ String(props.activeHour).padStart(2, '0') }}:00</span>
-          <button type="button" aria-label="收起充电情况" title="收起充电情况" @click="chargeCardOpen = false">×</button>
+          <span class="ib-callout-title" :title="focusStation.name">
+            <span class="ib-dot" :class="focusDotTone"></span>
+            <span class="ib-callout-name">{{ focusStation.name }}</span>
+          </span>
+          <button
+            v-if="!props.mapFullscreen"
+            type="button"
+            aria-label="收起浮层"
+            title="收起浮层"
+            @click="chargeCardOpen = false"
+          >
+            ×
+          </button>
         </div>
-        <div class="ib-charge-values">
-          <span>电量 <b>{{ selectedBayObj.soc == null ? '—' : selectedBayObj.soc + '%' }}</b></span>
-          <span>当前 <b>{{ selectedBayObj.kw == null ? '—' : selectedBayObj.kw + ' kW' }}</b></span>
-          <span>额定 <b>{{ selectedBayObj.ratedKw == null ? '—' : selectedBayObj.ratedKw + ' kW' }}</b></span>
+        <div class="ib-callout-metrics">
+          <span class="ib-tag ok">闲 {{ props.focusSnapshot.idle }}</span>
+          <span class="ib-tag">充 {{ props.focusSnapshot.charging }}</span>
+          <span v-if="props.focusSnapshot.fault" class="ib-tag danger">故障 {{ props.focusSnapshot.fault }}</span>
+          <span v-if="props.focusSnapshot.blocked" class="ib-tag warn">占位 {{ props.focusSnapshot.blocked }}</span>
         </div>
-        <progress v-if="selectedBayObj.soc != null" :value="selectedBayObj.soc" max="100" aria-label="情景电量"></progress>
-        <span v-if="selectedBayObj.conflict || selectedBayObj.err || selectedBayObj.note">
-          {{ selectedBayObj.conflict ? '上报与心跳冲突' : selectedBayObj.err || selectedBayObj.note }}
-        </span>
-        <div class="ib-callout-hd">
-          <button type="button" class="ib-pill sm primary" @click="emit('fix-bay', { stationId: focusStation.id, bayNo: selectedBayObj.no })">
-            处置与实拍
+        <template v-if="selectedBayObj">
+          <div class="ib-charge-values">
+            <span><strong>{{ selectedBayObj.no }} 枪</strong> · {{ INBOX_BAY_LABEL[selectedBayObj.st]?.label || selectedBayObj.st }}</span>
+            <span>电量 <b>{{ selectedBayObj.soc == null ? '—' : `${selectedBayObj.soc}%` }}</b></span>
+            <span>功率 <b>{{ selectedBayObj.kw == null ? '—' : `${selectedBayObj.kw}kW` }}</b></span>
+          </div>
+          <progress v-if="selectedBayObj.soc != null" :value="selectedBayObj.soc" max="100" aria-label="情景电量"></progress>
+        </template>
+        <div class="ib-callout-acts">
+          <button
+            type="button"
+            class="ib-pill xs primary"
+            @click="emit('enter-station', { stationId: focusStation.id, mode: 'bays' })"
+          >
+            查看枪位
           </button>
           <button
-            v-if="!props.isOverview && focusHasErrorBay"
             type="button"
-            class="ib-pill sm card-bg"
-            @click="emit('set-bay-idle', { stationId: focusStation.id, bayNo: selectedBayObj.no })"
+            class="ib-pill xs"
+            :class="props.focusSnapshot.fullStationSealed ? 'ib-seal-ok-btn' : 'ib-seal-danger-btn'"
+            @click="emit('toggle-full-seal', { stationId: focusStation.id, seal: !props.focusSnapshot.fullStationSealed })"
           >
-            恢复空闲
+            {{ props.focusSnapshot.fullStationSealed ? '解封开放' : '全站封停' }}
+          </button>
+          <button
+            v-if="selectedBayObj"
+            type="button"
+            class="ib-pill xs card-bg"
+            @click="emit('open-state-control', {
+              station: focusStation,
+              bay: selectedBayObj,
+              targetState: selectedBayObj.st === 'fault' ? 'idle' : 'fault',
+              actionLabel: selectedBayObj.st === 'fault' ? '解封该枪' : '封停该枪',
+            })"
+          >
+            {{ selectedBayObj.st === 'fault' ? '解封该枪' : '封停该枪' }}
           </button>
         </div>
       </section>
@@ -2153,6 +2212,28 @@ defineExpose({
   font-weight: 660;
   white-space: nowrap;
   box-shadow: 0 4px 12px rgba(15, 23, 42, 0.28);
+}
+
+.ib-seal-danger-btn {
+  border-color: color-mix(in srgb, var(--ds-danger, #dc2626) 36%, transparent);
+  background: var(--ds-danger-soft, rgba(220, 38, 38, 0.1));
+  color: var(--ds-danger, #dc2626);
+}
+
+.ib-seal-danger-btn:hover {
+  background: var(--ds-danger, #dc2626);
+  color: #ffffff;
+}
+
+.ib-seal-ok-btn {
+  border-color: color-mix(in srgb, var(--ds-ok, #16a34a) 36%, transparent);
+  background: var(--ds-ok-soft, rgba(22, 163, 74, 0.1));
+  color: var(--ds-ok, #16a34a);
+}
+
+.ib-seal-ok-btn:hover {
+  background: var(--ds-ok, #16a34a);
+  color: #ffffff;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -1,0 +1,1592 @@
+<script setup>
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import RubberSegment from '../../../shared/components/RubberSegment.vue'
+import DsIcon from './DsIcon.vue'
+
+// 顶部区：标题操作栏（全局唯一 面板调优/导出/演练 入口）+ 全区/选中站滑动切换 + 4 格实心亮色图标 KPI 卡。
+// 所有缺失值均显示 —，只有真实数值（含 0）才展示，严守 null !== 0。
+const props = defineProps({
+  overviewSummary: {
+    type: Object,
+    default: () => ({}),
+  },
+  taskStats: {
+    type: Object,
+    default: () => ({}),
+  },
+  mobileCounts: {
+    type: Object,
+    default: () => ({}),
+  },
+  impactCount: {
+    type: Number,
+    default: 0,
+  },
+  syncLabel: {
+    type: String,
+    default: '',
+  },
+  activeRoleLabel: {
+    type: String,
+    default: '',
+  },
+  hiddenCards: {
+    type: Array,
+    default: () => [],
+  },
+  showCards: {
+    type: Boolean,
+    default: true,
+  },
+  kpiScope: {
+    type: String,
+    default: 'network', // 'network' | 'station'
+  },
+  selectedStationSnapshot: {
+    type: Object,
+    default: null,
+  },
+  selectedStationExplicit: {
+    type: Boolean,
+    default: false,
+  },
+  selectedStationStats: {
+    type: Object,
+    default: () => ({}),
+  },
+  demoActive: {
+    type: Boolean,
+    default: false,
+  },
+  // 合并顶栏模式：把品牌/面包屑/状态徽标/范围滑块/搜索框/右侧操作整合为唯一单行。
+  mergedHeader: {
+    type: Boolean,
+    default: false,
+  },
+  searchQuery: {
+    type: String,
+    default: '',
+  },
+  crumbLabel: {
+    type: String,
+    default: '',
+  },
+})
+
+const emit = defineEmits([
+  'open-customizer',
+  'export-snapshot',
+  'run-sim',
+  'clear-sim',
+  'kpi-click',
+  'toggle-card',
+  'restore-cards',
+  'update:kpiScope',
+  'update:searchQuery',
+  'go-home',
+  'select-app-tab',
+])
+
+const SIM_EVENT_BTNS = [
+  { key: 'pack', dot: 'accent', name: '综合演练包（全场景）', side: '推荐' },
+  { key: 'fault', dot: 'danger', name: '故障封枪', side: '运维' },
+  { key: 'owner-block', dot: 'warn', name: '油车占位', side: '车主' },
+  { key: 'wrong-bay', dot: 'danger', name: '填错枪号', side: '改绑' },
+  { key: 'repair', dot: 'ok', name: '修后回传', side: '运维' },
+  { key: 'lock', dot: 'accent', name: '预约锁桩', side: '车主' },
+  { key: 'plot-drift', dot: 'warn', name: '地块围栏漂移', side: '勘察' },
+]
+
+// 4 张 KPI 卡片元信息：采用亮色实心圆角底 + 白色线性图标（蓝/绿/橙/紫）。
+const CARD_META = [
+  {
+    key: 'stations',
+    label: '站点运行态势',
+    icon: 'station',
+    tone: 'accent',
+    slots: [
+      { id: 'online', label: '在线站 / 总站' },
+      { id: 'abnormal', label: '异常站 / 总站' },
+    ],
+  },
+  {
+    key: 'charging',
+    label: '实时充电与空闲枪',
+    icon: 'bolt',
+    tone: 'ok',
+    slots: [
+      { id: 'guns', label: '空闲枪 / 总枪' },
+      { id: 'load', label: '实时负载' },
+    ],
+  },
+  {
+    key: 'mobile',
+    label: '移动端待处置回传',
+    icon: 'send',
+    tone: 'warn',
+    slots: [
+      { id: 'open', label: '未闭环回传数' },
+      { id: 'unread', label: '未读回传数' },
+    ],
+  },
+  {
+    key: 'dispatch',
+    label: '协同派单与联动影响',
+    icon: 'wrench',
+    tone: 'violet',
+    slots: [
+      { id: 'assign', label: '待委派数' },
+      { id: 'impact', label: '影响覆盖' },
+    ],
+  },
+]
+
+const DEFAULT_SLOTS = {
+  stations: 'online',
+  charging: 'guns',
+  mobile: 'open',
+  dispatch: 'assign',
+}
+
+const slotByCard = ref({ ...DEFAULT_SLOTS })
+const openMenuKey = ref('')
+const simMenuOpen = ref(false)
+const simMenuRef = ref(null)
+const searchInputRef = ref(null)
+
+function focusSearch() {
+  searchInputRef.value?.focus()
+}
+
+function handleSearchInput(event) {
+  emit('update:searchQuery', event?.target?.value ?? '')
+}
+
+function clearSearch() {
+  emit('update:searchQuery', '')
+  focusSearch()
+}
+
+function closeAllPopovers() {
+  openMenuKey.value = ''
+  simMenuOpen.value = false
+}
+
+function toggleMenu(key) {
+  simMenuOpen.value = false
+  openMenuKey.value = openMenuKey.value === key ? '' : key
+}
+
+function toggleSimMenu() {
+  openMenuKey.value = ''
+  simMenuOpen.value = !simMenuOpen.value
+}
+
+function triggerSim(actKey) {
+  simMenuOpen.value = false
+  emit('run-sim', actKey)
+}
+
+function triggerClearSim() {
+  simMenuOpen.value = false
+  emit('clear-sim')
+}
+
+function setSlot(key, slotId) {
+  slotByCard.value = { ...slotByCard.value, [key]: slotId }
+  openMenuKey.value = ''
+}
+
+function hideCard(key) {
+  openMenuKey.value = ''
+  emit('toggle-card', key)
+}
+
+function handleKpiClick(key) {
+  closeAllPopovers()
+  emit('kpi-click', key)
+}
+
+const scopeItems = [
+  { value: 'network', label: '全区' },
+  { value: 'station', label: '当前选中站' },
+]
+
+function handleScopeChange(nextScope) {
+  if (nextScope === props.kpiScope) return
+  emit('update:kpiScope', nextScope)
+}
+
+function handleDocClick(event) {
+  if (simMenuOpen.value && simMenuRef.value && !simMenuRef.value.contains(event.target)) {
+    simMenuOpen.value = false
+  }
+  openMenuKey.value = ''
+}
+
+function handleDocKeydown(event) {
+  if (
+    props.mergedHeader
+    && event.key === '/'
+    && !event.metaKey
+    && !event.ctrlKey
+    && !event.altKey
+    && !event.defaultPrevented
+  ) {
+    const target = event.target
+    const tag = target?.tagName
+    const editable = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(target?.isContentEditable)
+    if (!editable) {
+      event.preventDefault()
+      focusSearch()
+      return
+    }
+  }
+  if (event.key === 'Escape' && (openMenuKey.value || simMenuOpen.value)) {
+    closeAllPopovers()
+  }
+}
+
+defineExpose({ focusSearch })
+
+onMounted(() => {
+  document.addEventListener('click', handleDocClick)
+  document.addEventListener('keydown', handleDocKeydown)
+})
+onBeforeUnmount(() => {
+  document.removeEventListener('click', handleDocClick)
+  document.removeEventListener('keydown', handleDocKeydown)
+})
+
+// null / undefined / 空串一律返回 null，不把缺失值悄悄折算成 0。
+function known(value) {
+  if (value === null || value === undefined || value === '') return null
+  const num = Number(value)
+  return Number.isFinite(num) ? num : null
+}
+
+function pick(source, keys) {
+  if (!source || typeof source !== 'object') return null
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(source, key)) continue
+    const value = known(source[key])
+    if (value !== null) return value
+  }
+  return null
+}
+
+function text(value) {
+  return value === null ? '—' : String(value)
+}
+
+function fraction(a, b) {
+  if (a === null || b === null) return '—'
+  return `${a}/${b}`
+}
+
+function sumKnown(a, b) {
+  if (a === null && b === null) return null
+  return (a ?? 0) + (b ?? 0)
+}
+
+const isStationScope = computed(() => props.kpiScope === 'station')
+const summary = computed(() => props.overviewSummary || {})
+const tasks = computed(() => props.taskStats || {})
+const mobile = computed(() => props.mobileCounts || {})
+
+const totalStations = computed(() => pick(summary.value, ['totalStations']))
+const abnormalStations = computed(() => pick(summary.value, ['alertStations', 'abnormalStations']))
+const onlineStations = computed(() => {
+  const direct = pick(summary.value, ['onlineStations'])
+  if (direct !== null) return direct
+  const total = totalStations.value
+  const abnormal = abnormalStations.value
+  if (total === null || abnormal === null) return null
+  return Math.max(0, total - abnormal)
+})
+const faultStations = computed(() => pick(summary.value, ['faultStations']))
+const unverifiedStations = computed(() => pick(summary.value, ['unverifiedStations']))
+
+const totalIdle = computed(() => pick(summary.value, ['totalIdle']))
+const totalBays = computed(() => pick(summary.value, ['totalBays']))
+const chargingCount = computed(() => pick(summary.value, ['totalCharging', 'chargingTotal', 'charging']))
+const fullCount = computed(() => pick(summary.value, ['totalFull', 'fullTotal', 'full']))
+const blockedCount = computed(() => pick(summary.value, ['totalBlocked', 'blockedTotal', 'blocked', 'occupiedTotal']))
+const loadPct = computed(() => pick(summary.value, ['loadPct', 'avgLoadPct', 'averageLoadPct']))
+
+const mobileOpen = computed(() => pick(mobile.value, ['open', 'total', 'unclosed', 'pending', 'active', 'openCount']))
+const mobileUnread = computed(() => pick(mobile.value, ['unread', 'unreadCount', 'unreadTotal']))
+const mobileIssue = computed(() => pick(mobile.value, ['issue', 'issues', 'issueCount', 'uploadIssue', 'uploadIssueCount']))
+const mobileHigh = computed(() => pick(mobile.value, ['highPrio', 'highPriority', 'high', 'urgent', 'urgentCount']))
+const mobileAlert = computed(() => sumKnown(mobileIssue.value, mobileHigh.value))
+
+const waitAssign = computed(() => {
+  const direct = pick(tasks.value, ['waitAssign'])
+  if (direct !== null) return direct
+  return pick(summary.value, ['unassignedTasks'])
+})
+const taskOpen = computed(() => pick(tasks.value, ['open', 'openCount']))
+const processingTasks = computed(() => {
+  const direct = pick(tasks.value, ['processing', 'inProgress'])
+  if (direct !== null) return direct
+  const open = taskOpen.value
+  if (open === null) return null
+  const wait = waitAssign.value
+  if (wait === null) return open
+  return Math.max(0, open - wait)
+})
+const impactTotal = computed(() => known(props.impactCount))
+
+const stationScopeChipText = computed(() => {
+  const snap = props.selectedStationSnapshot
+  if (!snap?.station?.name) return '暂无可选站点'
+  const prefix = props.selectedStationExplicit ? '当前站' : '首座问题站'
+  return `${prefix}：${snap.station.name}`
+})
+
+const headerMeta = computed(() => {
+  const parts = [`全网 ${text(totalStations.value)} 站`]
+  const sync = String(props.syncLabel || '').trim()
+  const role = String(props.activeRoleLabel || '').trim()
+  if (sync) parts.push(sync)
+  if (role) parts.push(`当前筛选：${role}`)
+  return parts.join(' · ')
+})
+
+// 合并顶栏的紧凑状态徽标：只保留「全网 N 站 · 同步时间」，完整口径放 title。
+const mergedMeta = computed(() => {
+  const parts = [`全网 ${text(totalStations.value)} 站`]
+  const sync = String(props.syncLabel || '').trim()
+  if (sync) parts.push(sync)
+  return parts.join(' · ')
+})
+
+const models = computed(() => {
+  const slot = slotByCard.value
+
+  // 选中站模式：全部 4 张卡同步展示当前选中站（或首座问题站）的实时态势
+  if (isStationScope.value) {
+    const snap = props.selectedStationSnapshot
+    if (!snap) {
+      return {
+        stations: { main: '—', caption: '本站可用枪 / 总枪', sub: '请先在中左列表点击任意站点或等待站网同步' },
+        charging: { main: '—', caption: '本站空闲枪 / 总枪', sub: '充电中 — · 满电 — · 占位 — · 负载 —' },
+        mobile: { main: '—', caption: '本站未闭环回传', sub: '未读 — · 含待纠偏/高优 —' },
+        dispatch: { main: '—', caption: '本站待委派工单', sub: '处理中 — · 服务覆盖收缩 —' },
+      }
+    }
+
+    const totalGuns = Array.isArray(snap.bays) ? snap.bays.length : known(snap.station?.totalGuns)
+    const stIdle = known(snap.idle)
+    const stCharging = known(snap.charging)
+    const stFull = known(snap.full)
+    const stBlocked = known(snap.blocked)
+    const stFault = known(snap.fault)
+    const stOffline = known(snap.offline)
+    const stUnverified = known(snap.unverifiedFaults)
+    const stLoad = known(snap.loadPct)
+    const stLoadText = stLoad === null ? '—' : `${Math.round(stLoad)}%`
+    const badGuns = (stFault ?? 0) + (stOffline ?? 0)
+    const usableGuns = totalGuns !== null && stFault !== null && stOffline !== null
+      ? Math.max(0, totalGuns - badGuns)
+      : null
+
+    const stStats = props.selectedStationStats || {}
+    const stOpenRecs = pick(stStats, ['openRecords'])
+    const stUnreadRecs = pick(stStats, ['unreadRecords'])
+    const stAlertRecs = pick(stStats, ['alertRecords'])
+    const stWaitTasks = pick(stStats, ['waitAssignTasks'])
+    const stProcTasks = pick(stStats, ['processingTasks'])
+    const stCovLoss = pick(stStats, ['coverageLossPct'])
+    const stStateTag = snap.fullStationSealed
+      ? '全站封停'
+      : (stFault !== null && stFault > 0 ? `${stFault} 枪故障` : (snap.stationClosed ? '暂停开放' : '正常运行'))
+
+    return {
+      stations: slot.stations === 'abnormal'
+        ? {
+            main: fraction(stFault !== null && stBlocked !== null ? stFault + stBlocked : stFault, totalGuns),
+            caption: `本站异常枪 / 总枪（${stStateTag}）`,
+            sub: `故障 ${text(stFault)} · 占位 ${text(stBlocked)} · 待核实 ${text(stUnverified)}`,
+          }
+        : {
+            main: fraction(usableGuns, totalGuns),
+            caption: `本站可用枪 / 总枪（${stStateTag}）`,
+            sub: `故障 ${text(stFault)} · 离线 ${text(stOffline)} · 待核实 ${text(stUnverified)}`,
+          },
+      charging: slot.charging === 'load'
+        ? {
+            main: stLoadText,
+            caption: '本站实时负载',
+            sub: `空闲 ${fraction(stIdle, totalGuns)} · 充电中 ${text(stCharging)} · 占位 ${text(stBlocked)}`,
+          }
+        : {
+            main: fraction(stIdle, totalGuns),
+            caption: '本站空闲枪 / 总枪',
+            sub: `充电中 ${text(stCharging)} · 满电 ${text(stFull)} · 占位 ${text(stBlocked)} · 负载 ${stLoadText}`,
+          },
+      mobile: slot.mobile === 'unread'
+        ? {
+            main: text(stUnreadRecs),
+            caption: '本站未读回传',
+            sub: `未闭环 ${text(stOpenRecs)} · 含待纠偏/高优 ${text(stAlertRecs)}`,
+          }
+        : {
+            main: text(stOpenRecs),
+            caption: '本站未闭环回传',
+            sub: `未读 ${text(stUnreadRecs)} · 含待纠偏/高优 ${text(stAlertRecs)}`,
+          },
+      dispatch: slot.dispatch === 'impact'
+        ? {
+            main: stCovLoss === null ? '—' : `-${Math.round(stCovLoss)}%`,
+            caption: '本站服务覆盖变化',
+            sub: `待委派 ${text(stWaitTasks)} · 处理中 ${text(stProcTasks)}`,
+          }
+        : {
+            main: text(stWaitTasks),
+            caption: '本站待委派工单',
+            sub: `处理中 ${text(stProcTasks)} · 覆盖收缩 ${stCovLoss === null ? '—' : `${Math.round(stCovLoss)}%`}`,
+          },
+    }
+  }
+
+  // 全区聚合模式
+  const loadText = loadPct.value === null ? '—' : `${Math.round(loadPct.value)}%`
+  const stationSub = `${text(faultStations.value)} 站故障 · ${text(unverifiedStations.value)} 站待核实`
+  const chargingSub = `充电中 ${text(chargingCount.value)} · 满电 ${text(fullCount.value)} · 占位 ${text(blockedCount.value)} · 负载 ${loadText}`
+  const mobileSub = `未读 ${text(mobileUnread.value)} · 含待纠偏/高优 ${text(mobileAlert.value)}`
+  const dispatchSub = `处理中 ${text(processingTasks.value)} · 影响覆盖 ${text(impactTotal.value)} 站`
+
+  return {
+    stations: slot.stations === 'abnormal'
+      ? { main: fraction(abnormalStations.value, totalStations.value), caption: '异常站 / 总站', sub: stationSub }
+      : { main: fraction(onlineStations.value, totalStations.value), caption: '在线站 / 总站', sub: stationSub },
+    charging: slot.charging === 'load'
+      ? {
+          main: loadText,
+          caption: '全网实时负载',
+          sub: `空闲 ${fraction(totalIdle.value, totalBays.value)} · 充电中 ${text(chargingCount.value)} · 占位 ${text(blockedCount.value)}`,
+        }
+      : {
+          main: fraction(totalIdle.value, totalBays.value),
+          caption: '空闲枪 / 总枪',
+          sub: chargingSub,
+        },
+    mobile: slot.mobile === 'unread'
+      ? {
+          main: text(mobileUnread.value),
+          caption: '未读回传',
+          sub: `未闭环 ${text(mobileOpen.value)} · 含待纠偏/高优 ${text(mobileAlert.value)}`,
+        }
+      : {
+          main: text(mobileOpen.value),
+          caption: '未闭环回传',
+          sub: mobileSub,
+        },
+    dispatch: slot.dispatch === 'impact'
+      ? {
+          main: text(impactTotal.value),
+          caption: '影响覆盖站数',
+          sub: `待委派 ${text(waitAssign.value)} · 处理中 ${text(processingTasks.value)}`,
+        }
+      : {
+          main: text(waitAssign.value),
+          caption: '待委派工单',
+          sub: dispatchSub,
+        },
+  }
+})
+
+const hiddenSet = computed(() => new Set(Array.isArray(props.hiddenCards) ? props.hiddenCards : []))
+const visibleMeta = computed(() => CARD_META.filter(meta => !hiddenSet.value.has(meta.key)))
+</script>
+
+<template>
+  <section class="ds-kpi-strip" aria-label="运维协同台顶部概览">
+    <header class="ds-kpi-header" :class="{ 'is-merged': props.mergedHeader }">
+      <!-- 合并顶栏模式：Charge⚡Link + 面包屑/状态徽标 + 范围滑块 -->
+      <div v-if="props.mergedHeader" class="ds-mh-left">
+        <button
+          type="button"
+          class="ds-mh-brand"
+          title="回到站点实况"
+          @click="emit('go-home')"
+        >
+          <span class="ds-mh-brand-charge">Charge</span>
+          <span class="ds-mh-brand-bolt" aria-hidden="true"><DsIcon name="bolt" :size="13" /></span>
+          <span class="ds-mh-brand-link">Link</span>
+        </button>
+
+        <template v-if="props.crumbLabel">
+          <span class="ds-mh-sep" aria-hidden="true">/</span>
+          <button
+            type="button"
+            class="ds-mh-crumb"
+            :title="props.crumbLabel"
+            @click="emit('go-home')"
+          >
+            {{ props.crumbLabel }}
+          </button>
+        </template>
+
+        <span class="ds-mh-sep" aria-hidden="true">·</span>
+        <span class="ds-mh-status ds-num" :title="headerMeta">{{ mergedMeta }}</span>
+
+        <RubberSegment
+          class="ds-scope-slider ds-mh-scope" role="tablist" aria-label="KPI 统计范围切换"
+          :items="scopeItems" :model-value="props.kpiScope" equal-slots
+          @update:model-value="handleScopeChange"
+        />
+
+        <span
+          v-if="isStationScope"
+          class="ds-scope-station-pill ds-mh-station-pill"
+          :title="stationScopeChipText"
+        >
+          <DsIcon name="station" :size="12" />
+          <span>{{ stationScopeChipText }}</span>
+        </span>
+      </div>
+
+      <div v-else class="ds-kpi-brand">
+        <span class="ds-kpi-logo" aria-hidden="true">
+          <DsIcon name="bolt" :size="18" />
+        </span>
+        <div class="ds-kpi-heading">
+          <div class="ds-kpi-title-row">
+            <h1 class="ds-kpi-title">站点运维协同台</h1>
+            <!-- 全区 / 当前选中站 精致滑动切换滑块 -->
+            <RubberSegment
+              class="ds-scope-slider" role="tablist" aria-label="KPI 统计范围切换"
+              :items="scopeItems" :model-value="props.kpiScope" equal-slots
+              @update:model-value="handleScopeChange"
+            />
+            <span
+              v-if="isStationScope"
+              class="ds-scope-station-pill"
+              :title="stationScopeChipText"
+            >
+              <DsIcon name="station" :size="12" />
+              <span>{{ stationScopeChipText }}</span>
+            </span>
+          </div>
+          <p class="ds-kpi-meta ds-num">{{ headerMeta }}</p>
+        </div>
+      </div>
+
+      <!-- 合并顶栏模式：中部全局搜索框（`/` 快捷键聚焦 + 清空按钮） -->
+      <div v-if="props.mergedHeader" class="ds-mh-search" role="search">
+        <DsIcon name="search" :size="14" />
+        <input
+          ref="searchInputRef"
+          class="ds-mh-search-input"
+          type="text"
+          :value="props.searchQuery"
+          aria-label="搜索站点或枪号"
+          placeholder="搜索站点或枪号"
+          @input="handleSearchInput"
+        >
+        <button
+          v-if="props.searchQuery"
+          type="button"
+          class="ds-mh-search-clear"
+          aria-label="清空搜索"
+          @click="clearSearch"
+        >
+          ✕
+        </button>
+        <span class="ds-mh-kbd" aria-hidden="true">/</span>
+      </div>
+
+      <!-- 顶部全局唯一的一套功能按钮（面板调优 / 导出快照 / 演练与清空演练） -->
+      <div class="ds-kpi-actions" :class="{ 'ds-mh-actions': props.mergedHeader }">
+        <button
+          v-if="props.showCards && hiddenSet.size > 0 && visibleMeta.length > 0"
+          type="button"
+          class="ds-kpi-btn"
+          @click="emit('restore-cards')"
+        >
+          <DsIcon name="grid" :size="15" />
+          <span>恢复 {{ hiddenSet.size }} 张隐藏卡</span>
+        </button>
+
+        <button
+          v-if="props.mergedHeader"
+          type="button"
+          class="ds-kpi-btn ds-mh-home"
+          title="返回主地图（需求 / 服务 / 选址）"
+          aria-label="返回主地图"
+          @click="emit('select-app-tab', 'monitoring')"
+        >
+          <DsIcon name="map" :size="15" />
+          <span>返回主地图</span>
+        </button>
+
+        <button type="button" class="ds-kpi-btn" @click="emit('open-customizer')">
+          <DsIcon name="sliders" :size="15" />
+          <span>面板调优</span>
+        </button>
+
+        <button type="button" class="ds-kpi-btn" @click="emit('export-snapshot')">
+          <DsIcon name="export" :size="15" />
+          <span>导出快照</span>
+        </button>
+
+        <button
+          v-if="props.demoActive"
+          type="button"
+          class="ds-kpi-btn ds-kpi-btn-warn"
+          title="清空所有模拟演练记录与状态覆写，恢复真实站网数据"
+          @click="triggerClearSim"
+        >
+          <span>清空演练</span>
+        </button>
+
+        <div ref="simMenuRef" class="ds-sim-split">
+          <button
+            type="button"
+            class="ds-kpi-btn ds-kpi-btn-primary ds-sim-main"
+            title="一键生成模拟异常数据，实时联动 KPI、问题站、处置面板与底部回传表"
+            @click.stop="triggerSim('pack')"
+          >
+            <DsIcon name="bolt" :size="15" />
+            <span>{{ props.demoActive ? '再加演练' : '演练' }}</span>
+          </button>
+          <button
+            type="button"
+            class="ds-kpi-btn ds-kpi-btn-primary ds-sim-caret"
+            :aria-expanded="simMenuOpen"
+            aria-haspopup="menu"
+            aria-label="选择单项演练场景"
+            title="选择单项演练场景"
+            @click.stop="toggleSimMenu"
+          >
+            <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 4.5 6 7.5l3-3" />
+            </svg>
+          </button>
+
+          <div v-if="simMenuOpen" class="ds-sim-pop" role="menu" @click.stop>
+            <div class="ds-sim-cap">模拟异常演练（即时生效）</div>
+            <button
+              v-for="item in SIM_EVENT_BTNS"
+              :key="item.key"
+              type="button"
+              role="menuitem"
+              class="ds-sim-item"
+              @click="triggerSim(item.key)"
+            >
+              <span class="ds-sim-dot" :class="`tone-${item.dot}`"></span>
+              <span class="ds-sim-name">{{ item.name }}</span>
+              <small class="ds-sim-side">{{ item.side }}</small>
+            </button>
+            <template v-if="props.demoActive">
+              <div class="ds-sim-sep"></div>
+              <button
+                type="button"
+                role="menuitem"
+                class="ds-sim-item is-danger"
+                @click="triggerClearSim"
+              >
+                <span class="ds-sim-name">一键清空演练数据</span>
+                <small class="ds-sim-side">复原</small>
+              </button>
+            </template>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <template v-if="props.showCards">
+      <div v-if="visibleMeta.length > 0" class="ds-kpi-cards">
+        <article
+          v-for="meta in visibleMeta"
+          :key="meta.key"
+          class="ds-kpi-card"
+          :class="[`tone-${meta.tone}`, { 'has-open-menu': openMenuKey === meta.key }]"
+        >
+          <button
+            type="button"
+            class="ds-kpi-card-main"
+            :aria-label="`${meta.label}：${models[meta.key].main}，${models[meta.key].caption}`"
+            @click="handleKpiClick(meta.key)"
+          >
+            <span class="ds-kpi-card-top">
+              <span class="ds-kpi-card-icon" aria-hidden="true">
+                <DsIcon :name="meta.icon" :size="18" />
+              </span>
+              <span class="ds-kpi-card-label">{{ meta.label }}</span>
+            </span>
+            <span class="ds-kpi-card-value ds-num">{{ models[meta.key].main }}</span>
+            <span class="ds-kpi-card-caption">{{ models[meta.key].caption }}</span>
+            <span class="ds-kpi-card-sub ds-num">{{ models[meta.key].sub }}</span>
+          </button>
+
+          <div class="ds-kpi-menu" @keydown.esc.stop="openMenuKey = ''">
+            <button
+              type="button"
+              class="ds-kpi-menu-btn"
+              :aria-expanded="openMenuKey === meta.key"
+              aria-haspopup="menu"
+              :aria-label="`配置「${meta.label}」卡片`"
+              @click.stop="toggleMenu(meta.key)"
+            >
+              <DsIcon name="more" :size="16" />
+            </button>
+
+            <div
+              v-if="openMenuKey === meta.key"
+              class="ds-kpi-menu-pop"
+              role="menu"
+              @click.stop
+            >
+              <span class="ds-kpi-menu-extra">指标槽位</span>
+              <button
+                v-for="slot in meta.slots"
+                :key="slot.id"
+                type="button"
+                role="menuitemradio"
+                class="ds-kpi-menu-item"
+                :class="{ 'is-active': slotByCard[meta.key] === slot.id }"
+                :aria-checked="slotByCard[meta.key] === slot.id"
+                @click="setSlot(meta.key, slot.id)"
+              >
+                <span>{{ slot.label }}</span>
+                <span v-if="slotByCard[meta.key] === slot.id" class="ds-kpi-menu-check" aria-hidden="true">✓</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="ds-kpi-menu-item is-danger"
+                @click="hideCard(meta.key)"
+              >
+                <span>隐藏此卡</span>
+              </button>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <div v-else class="ds-kpi-all-hidden">
+        <span>全部 KPI 卡片已隐藏，可一键恢复或在面板调优中调整</span>
+        <div class="ds-kpi-actions">
+          <button type="button" class="ds-kpi-btn" @click="emit('restore-cards')">
+            <DsIcon name="grid" :size="15" />
+            <span>恢复全部卡片</span>
+          </button>
+        </div>
+      </div>
+    </template>
+  </section>
+</template>
+
+<style scoped>
+.ds-kpi-strip {
+  --kpi-surface: var(--ds-surface, var(--ib-surface-card, #ffffff));
+  --kpi-surface-subtle: var(--ds-surface-subtle, var(--ib-surface-subtle, #f4f5f7));
+  --kpi-surface-hover: var(--ds-surface-hover, var(--ib-scard-hover-bg, #fafbfd));
+  --kpi-border: var(--ds-border, var(--ib-border-hairline, rgba(24, 24, 27, 0.09)));
+  --kpi-border-strong: var(--ds-border-strong, var(--ib-border-strong, rgba(24, 24, 27, 0.18)));
+  --kpi-text-1: var(--ds-text-1, var(--ib-text-primary, #18181b));
+  --kpi-text-2: var(--ds-text-2, var(--ib-text-secondary, #52525b));
+  --kpi-text-3: var(--ds-text-3, var(--ib-text-muted, #71717a));
+  --kpi-accent: var(--ds-accent, var(--ib-accent, #2563eb));
+  --kpi-danger: var(--ds-danger, var(--ib-status-danger, #dc2626));
+  --kpi-warn: var(--ds-warn, var(--ib-status-warn, #d97706));
+  --kpi-ok: var(--ds-ok, var(--ib-status-ok, #16a34a));
+  --kpi-radius-card: var(--ds-radius-card, var(--ib-radius-card, 14px));
+  --kpi-radius-control: var(--ds-radius-control, var(--ib-radius-control, 8px));
+  --kpi-radius-pill: var(--ds-radius-pill, var(--ib-radius-pill, 999px));
+  --kpi-shadow-card: var(--ds-shadow-card, var(--ib-shadow-card, 0 1px 2px rgba(15, 23, 42, 0.05)));
+  --kpi-shadow-float: var(--ds-shadow-float, var(--ib-shadow-float, 0 12px 28px -4px rgba(20, 32, 56, 0.16)));
+  --kpi-density: var(--ds-density, 1);
+  --kpi-font-scale: var(--ds-font-scale, 1);
+
+  display: flex;
+  flex-direction: column;
+  gap: calc(14px * var(--kpi-density));
+  color: var(--kpi-text-1);
+  font-family: var(--ds-font-sans, var(--ib-font-sans, 'Segoe UI', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', sans-serif));
+}
+
+.ds-num {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ==================== 标题操作栏 + 滑块 ==================== */
+.ds-kpi-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ds-kpi-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.ds-kpi-logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  flex: none;
+  border-radius: 11px;
+  color: #ffffff;
+  background: #2563eb;
+  box-shadow: 0 4px 12px -2px rgba(37, 99, 235, 0.42);
+}
+
+.ds-kpi-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ds-kpi-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ds-kpi-title {
+  margin: 0;
+  font-size: calc(20px * var(--kpi-font-scale));
+  font-weight: 650;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+  color: var(--kpi-text-1);
+  white-space: nowrap;
+}
+
+/* 全区 / 当前选中站 滑动切换滑块 */
+.ds-scope-slider {
+  width: 176px;
+  flex: none;
+  border: 1px solid var(--kpi-border);
+  --rs-h: 30px;
+  --rs-gap: 0px;
+  --rs-radius: var(--kpi-radius-pill);
+  --rs-thumb-radius: var(--kpi-radius-pill);
+  --rs-track: var(--kpi-surface-subtle);
+  --rs-thumb: var(--kpi-surface);
+  --rs-thumb-shadow: 0 1px 4px rgba(15, 23, 42, 0.14);
+  --rs-ink: var(--kpi-text-3);
+  --rs-ink-active: var(--kpi-text-1);
+  --rs-focus: var(--kpi-accent);
+  --rs-font: calc(12px * var(--kpi-font-scale));
+  --rs-weight: 550;
+  --rs-weight-active: 650;
+}
+
+.ds-scope-station-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 240px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--kpi-radius-pill);
+  border: 1px solid color-mix(in srgb, var(--kpi-accent) 26%, transparent);
+  background: var(--ds-accent-soft, rgba(37, 99, 235, 0.09));
+  color: var(--kpi-accent);
+  font-size: calc(11.5px * var(--kpi-font-scale));
+  font-weight: 600;
+}
+
+.ds-scope-station-pill span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ds-kpi-meta {
+  margin: 0;
+  font-size: calc(12px * var(--kpi-font-scale));
+  color: var(--kpi-text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ds-kpi-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ds-kpi-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: var(--kpi-radius-control);
+  border: 1px solid var(--kpi-border);
+  background: var(--kpi-surface);
+  color: var(--kpi-text-2);
+  font: inherit;
+  font-size: calc(13px * var(--kpi-font-scale));
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 160ms ease-out,
+    border-color 160ms ease-out,
+    color 160ms ease-out,
+    transform 160ms ease-out;
+}
+
+.ds-kpi-btn:hover {
+  border-color: var(--kpi-border-strong);
+  background: var(--kpi-surface-hover);
+  color: var(--kpi-text-1);
+}
+
+.ds-kpi-btn:active {
+  transform: scale(0.985);
+}
+
+.ds-kpi-btn:focus-visible {
+  outline: 2px solid var(--kpi-accent);
+  outline-offset: 2px;
+}
+
+.ds-kpi-btn-warn {
+  border-color: color-mix(in srgb, var(--kpi-warn) 36%, transparent);
+  background: var(--ds-warn-soft, rgba(245, 158, 11, 0.1));
+  color: var(--kpi-warn);
+}
+
+.ds-kpi-btn-warn:hover {
+  border-color: var(--kpi-warn);
+  background: color-mix(in srgb, var(--kpi-warn) 18%, var(--kpi-surface));
+  color: var(--kpi-warn);
+}
+
+.ds-kpi-btn-primary {
+  border-color: var(--kpi-text-1);
+  background: var(--kpi-text-1);
+  color: var(--kpi-surface);
+  box-shadow: var(--kpi-shadow-card);
+}
+
+.ds-kpi-btn-primary:hover {
+  border-color: var(--kpi-text-1);
+  background: color-mix(in srgb, var(--kpi-text-1) 86%, var(--kpi-surface));
+  color: var(--kpi-surface);
+}
+
+/* 演练分体按钮与菜单 */
+.ds-sim-split {
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+}
+
+.ds-sim-main {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  padding-right: 10px;
+}
+
+.ds-sim-caret {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  border-left: 1px solid color-mix(in srgb, var(--kpi-surface) 22%, transparent);
+  padding: 0 8px;
+}
+
+.ds-sim-pop {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 220px;
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid var(--kpi-border);
+  background: var(--kpi-surface);
+  box-shadow: var(--kpi-shadow-float);
+}
+
+.ds-sim-cap {
+  padding: 4px 8px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--kpi-text-3);
+}
+
+.ds-sim-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--kpi-text-1);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ds-sim-item:hover {
+  background: var(--kpi-surface-subtle);
+}
+
+.ds-sim-item.is-danger {
+  color: var(--kpi-danger);
+}
+
+.ds-sim-name {
+  flex: 1;
+  min-width: 0;
+}
+
+.ds-sim-side {
+  font-size: 11px;
+  color: var(--kpi-text-3);
+}
+
+.ds-sim-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.ds-sim-dot.tone-accent { background: #2563eb; }
+.ds-sim-dot.tone-danger { background: #ef4444; }
+.ds-sim-dot.tone-warn { background: #f59e0b; }
+.ds-sim-dot.tone-ok { background: #10b981; }
+
+.ds-sim-sep {
+  height: 1px;
+  margin: 4px 4px;
+  background: var(--kpi-border);
+}
+
+/* ==================== 4 格动态 KPI 卡片（亮色实心圆角底 + 白色图标） ==================== */
+.ds-kpi-cards {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: calc(12px * var(--kpi-density));
+}
+
+@media (max-width: 1280px) {
+  .ds-kpi-cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.ds-kpi-card {
+  position: relative;
+  min-width: 0;
+  border-radius: var(--kpi-radius-card);
+  border: 1px solid var(--kpi-border);
+  background: var(--kpi-surface);
+  box-shadow: var(--kpi-shadow-card);
+  transition:
+    border-color 160ms ease-out,
+    box-shadow 160ms ease-out,
+    transform 160ms ease-out;
+}
+
+.ds-kpi-card:hover {
+  border-color: var(--kpi-border-strong);
+  box-shadow: var(--kpi-shadow-float);
+  transform: translateY(-1px);
+}
+
+.ds-kpi-card.has-open-menu {
+  z-index: 8;
+}
+
+.ds-kpi-card.tone-accent {
+  --kpi-tone: #2563eb;
+  --kpi-icon-bg: #2563eb;
+  --kpi-icon-shadow: 0 4px 10px -2px rgba(37, 99, 235, 0.36);
+}
+
+.ds-kpi-card.tone-ok {
+  --kpi-tone: #10b981;
+  --kpi-icon-bg: #10b981;
+  --kpi-icon-shadow: 0 4px 10px -2px rgba(16, 185, 129, 0.36);
+}
+
+.ds-kpi-card.tone-warn {
+  --kpi-tone: #f59e0b;
+  --kpi-icon-bg: #f59e0b;
+  --kpi-icon-shadow: 0 4px 10px -2px rgba(245, 158, 11, 0.36);
+}
+
+.ds-kpi-card.tone-violet {
+  --kpi-tone: #7c3aed;
+  --kpi-icon-bg: #7c3aed;
+  --kpi-icon-shadow: 0 4px 10px -2px rgba(124, 58, 237, 0.36);
+}
+
+.ds-kpi-card-main {
+  display: flex;
+  flex-direction: column;
+  gap: calc(4px * var(--kpi-density));
+  width: 100%;
+  padding: calc(14px * var(--kpi-density)) calc(16px * var(--kpi-density));
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ds-kpi-card-main:focus-visible {
+  outline: 2px solid var(--kpi-accent);
+  outline-offset: 2px;
+}
+
+.ds-kpi-card-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding-right: 24px;
+}
+
+.ds-kpi-card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  flex: none;
+  border-radius: 10px;
+  background: var(--kpi-icon-bg);
+  color: #ffffff;
+  box-shadow: var(--kpi-icon-shadow);
+}
+
+.ds-kpi-card-label {
+  font-size: calc(13px * var(--kpi-font-scale));
+  font-weight: 600;
+  color: var(--kpi-text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ds-kpi-card-value {
+  font-size: calc(26px * var(--kpi-font-scale));
+  font-weight: 650;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  color: var(--kpi-text-1);
+  margin-top: 2px;
+}
+
+.ds-kpi-card-caption {
+  font-size: calc(11px * var(--kpi-font-scale));
+  color: var(--kpi-text-3);
+}
+
+.ds-kpi-card-sub {
+  font-size: calc(12px * var(--kpi-font-scale));
+  line-height: 1.45;
+  color: var(--kpi-text-2);
+  overflow-wrap: anywhere;
+}
+
+/* ==================== 卡片右上角配置菜单 ==================== */
+.ds-kpi-menu {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 5;
+}
+
+.ds-kpi-menu-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--kpi-text-3);
+  cursor: pointer;
+  transition: background-color 140ms ease-out, color 140ms ease-out;
+}
+
+.ds-kpi-menu-btn:hover,
+.ds-kpi-menu-btn[aria-expanded='true'] {
+  background: var(--kpi-surface-subtle);
+  color: var(--kpi-text-1);
+}
+
+.ds-kpi-menu-btn:focus-visible {
+  outline: 2px solid var(--kpi-accent);
+  outline-offset: 1px;
+}
+
+.ds-kpi-menu-pop {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 172px;
+  padding: 5px;
+  border-radius: 10px;
+  border: 1px solid var(--kpi-border);
+  background: var(--kpi-surface);
+  box-shadow: var(--kpi-shadow-float);
+}
+
+.ds-kpi-menu-extra {
+  padding: 4px 8px 2px;
+  font-size: 11px;
+  color: var(--kpi-text-3);
+}
+
+.ds-kpi-menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--kpi-text-2);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ds-kpi-menu-item:hover {
+  background: var(--kpi-surface-subtle);
+  color: var(--kpi-text-1);
+}
+
+.ds-kpi-menu-item.is-active {
+  color: var(--kpi-tone);
+  font-weight: 600;
+}
+
+.ds-kpi-menu-item.is-danger {
+  color: var(--kpi-danger);
+}
+
+.ds-kpi-menu-check {
+  font-size: 11px;
+}
+
+/* ==================== 全部卡片隐藏态 ==================== */
+.ds-kpi-all-hidden {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: calc(12px * var(--kpi-density)) calc(16px * var(--kpi-density));
+  border-radius: var(--kpi-radius-card);
+  border: 1px dashed var(--kpi-border-strong);
+  background: var(--kpi-surface-subtle);
+  color: var(--kpi-text-2);
+  font-size: calc(13px * var(--kpi-font-scale));
+}
+
+/* ==================== 合并顶栏模式（唯一清爽单行） ==================== */
+.ds-kpi-header.is-merged {
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--kpi-border);
+  border-radius: var(--kpi-radius-card);
+  background: var(--kpi-surface);
+  box-shadow: var(--kpi-shadow-card);
+}
+
+.ds-mh-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.ds-mh-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex: none;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 150ms ease-out;
+}
+
+.ds-mh-brand:hover {
+  background: var(--kpi-surface-subtle);
+}
+
+.ds-mh-brand:focus-visible,
+.ds-mh-crumb:focus-visible,
+.ds-mh-search-clear:focus-visible {
+  outline: 2px solid var(--kpi-accent);
+  outline-offset: 2px;
+}
+
+.ds-mh-brand-charge {
+  font-size: calc(15px * var(--kpi-font-scale));
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--kpi-text-1);
+}
+
+.ds-mh-brand-bolt {
+  display: inline-flex;
+  color: var(--kpi-accent);
+}
+
+.ds-mh-brand-link {
+  font-size: calc(15px * var(--kpi-font-scale));
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--kpi-text-3);
+}
+
+.ds-mh-sep {
+  flex: none;
+  color: var(--kpi-text-3);
+  opacity: 0.55;
+  font-size: calc(12px * var(--kpi-font-scale));
+}
+
+.ds-mh-crumb {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 188px;
+  padding: 2px 5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--kpi-text-2);
+  font: inherit;
+  font-size: calc(12px * var(--kpi-font-scale));
+  cursor: pointer;
+  transition: background-color 150ms ease-out, color 150ms ease-out;
+}
+
+.ds-mh-crumb:hover {
+  background: var(--kpi-surface-subtle);
+  color: var(--kpi-text-1);
+}
+
+.ds-mh-status {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 220px;
+  padding: 3px 9px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 1px solid var(--kpi-border);
+  border-radius: var(--kpi-radius-pill);
+  background: var(--kpi-surface-subtle);
+  color: var(--kpi-text-3);
+  font-size: calc(11.5px * var(--kpi-font-scale));
+  font-weight: 500;
+}
+
+.ds-mh-scope {
+  width: 158px;
+  --rs-h: 28px;
+  --rs-font: calc(11.5px * var(--kpi-font-scale));
+}
+
+.ds-mh-station-pill {
+  height: 24px;
+  max-width: 150px;
+  padding: 0 8px;
+  font-size: calc(11px * var(--kpi-font-scale));
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.ds-mh-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 220px;
+  min-width: 130px;
+  max-width: 440px;
+  height: 32px;
+  padding: 0 8px 0 10px;
+  border: 1px solid var(--kpi-border);
+  border-radius: var(--kpi-radius-control);
+  background: var(--kpi-surface-subtle);
+  color: var(--kpi-text-3);
+  transition:
+    border-color 160ms ease-out,
+    background-color 160ms ease-out,
+    box-shadow 160ms ease-out,
+    color 160ms ease-out;
+}
+
+.ds-mh-search:focus-within {
+  border-color: #60a5fa;
+  background: var(--kpi-surface);
+  color: var(--kpi-accent);
+  box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.18);
+}
+
+.ds-mh-search-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--kpi-text-1);
+  font: inherit;
+  font-size: calc(12.5px * var(--kpi-font-scale));
+}
+
+.ds-mh-search-input::placeholder {
+  color: var(--kpi-text-3);
+}
+
+.ds-mh-search-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--kpi-border);
+  color: var(--kpi-text-2);
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 140ms ease-out, color 140ms ease-out;
+}
+
+.ds-mh-search-clear:hover {
+  background: var(--kpi-accent);
+  color: #ffffff;
+}
+
+.ds-mh-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border: 1px solid var(--kpi-border-strong);
+  border-radius: 5px;
+  background: var(--kpi-surface);
+  color: var(--kpi-text-3);
+  font-size: 10.5px;
+  line-height: 1;
+  font-family: var(--ds-font-mono, ui-monospace, 'SFMono-Regular', Menlo, monospace);
+}
+
+.is-merged .ds-kpi-actions {
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  gap: 6px;
+}
+
+.is-merged .ds-kpi-actions .ds-kpi-btn {
+  height: 30px;
+  padding: 0 9px;
+  gap: 5px;
+  font-size: calc(12px * var(--kpi-font-scale));
+}
+
+.is-merged .ds-kpi-actions .ds-sim-main {
+  padding-right: 9px;
+}
+
+.is-merged .ds-kpi-actions .ds-sim-caret {
+  padding: 0 7px;
+}
+
+.is-merged .ds-mh-home {
+  border-color: color-mix(in srgb, var(--kpi-accent) 30%, transparent);
+  background: var(--ds-accent-soft, rgba(37, 99, 235, 0.08));
+  color: var(--kpi-accent);
+}
+
+.is-merged .ds-mh-home:hover {
+  border-color: var(--kpi-accent);
+  background: color-mix(in srgb, var(--kpi-accent) 16%, var(--kpi-surface));
+  color: var(--kpi-accent);
+}
+
+@media (max-width: 1400px) {
+  .ds-mh-crumb {
+    max-width: 120px;
+  }
+
+  .ds-mh-status {
+    max-width: 168px;
+  }
+
+  .ds-mh-station-pill {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ds-kpi-card,
+  .ds-kpi-btn,
+  .ds-kpi-menu-btn,
+  .ds-mh-brand,
+  .ds-mh-crumb,
+  .ds-mh-search,
+  .ds-mh-search-clear {
+    transition: none;
+  }
+
+  .ds-kpi-card:hover {
+    transform: none;
+  }
+}
+</style>

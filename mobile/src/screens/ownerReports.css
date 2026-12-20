@@ -1,0 +1,145 @@
+.report-tabs, .report-types, .wish-tools {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.report-tabs {
+  margin: 9px 14px 0;
+  border-radius: 16px;
+  padding: 4px;
+  background: var(--p-pill);
+}
+.report-tabs button, .report-types button, .wish-tools button, .wish-draw, .wish-sync button {
+  display: inline-flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-weight: 600;
+  font-size: 13px;
+  min-height: 40px;
+  color: var(--p-sub);
+  border-radius: 12px;
+}
+.report-tabs button[aria-pressed=true] {
+  background: var(--p-card);
+  color: var(--p-brand);
+  box-shadow: 0 2px 6px rgb(9 40 80 / 7%);
+}
+.report-body {
+  min-height: 0;
+  flex: 1;
+  padding: 10px 14px 18px;
+  color: var(--p-ink);
+}
+.report-form, .report-form fieldset, .report-card, .wish-panel, .wish-editor {
+  display: grid;
+  align-content: start;
+  grid-template-columns: minmax(0,1fr);
+  gap: 10px;
+  min-width: 0;
+  font-size: 14px;
+}
+.report-body .cl-sheet { border-radius: 19px; box-shadow: none; }
+.report-card, .wish-editor { padding: 14px; }
+.report-card label, .report-card label span, .report-card h2, .wish-search, .wish-sync {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.report-card label { justify-content: space-between; min-height: 36px; }
+.report-card label + label { border-top: 1px solid var(--p-line); padding-top: 9px; }
+.report-card label span { flex: none; color: var(--p-sub); font-size: 13px; }
+.report-card select {
+  max-width: 70%;
+  padding: 6px 0;
+  text-overflow: ellipsis;
+  font-weight: 600;
+  background: var(--p-card);
+  color: var(--p-ink);
+  text-align: right;
+}
+.report-card h2 { font-size: 14px; font-weight: 650; }
+.report-card h2 small { margin-left: auto; }
+.report-types button {
+  flex-direction: column;
+  min-height: 70px;
+  border: 1px solid var(--p-line);
+  border-radius: 15px;
+  font-size: 13px;
+}
+.report-types button[aria-pressed=true], .wish-tools button[aria-pressed=true] {
+  color: var(--p-brand);
+  background: var(--p-brand-soft);
+  border-color: var(--p-brand);
+}
+.report-card textarea {
+  resize: vertical;
+  min-height: 66px;
+  max-height: 135px;
+  border-radius: 13px;
+  padding: 11px;
+  background: var(--p-bg);
+  font-size: 13px;
+}
+.report-drafts { font-weight: 600; font-size: 13px; color: var(--p-brand); min-height: 40px; }
+.report-body button:disabled { opacity: .55; }
+.report-body small, .wish-sync { display: block; color: var(--p-muted); font-size: 12px; line-height: 1.55; }
+.wish-search {
+  min-height: 46px;
+  border: 1px solid var(--p-line);
+  border-radius: 16px;
+  padding: 0 12px;
+  color: var(--p-muted);
+  background: var(--p-card);
+}
+.wish-search:focus-within { border-color: var(--p-brand); }
+.wish-search input, .wish-editor input:not([type=range]) {
+  height: 40px;
+  flex: 1;
+  min-width: 0;
+  color: var(--p-ink);
+}
+.wish-map {
+  position: relative;
+  height: clamp(218px, 32dvh, 330px);
+  background: var(--p-map-bg);
+  border-radius: 19px;
+  border: 1px solid var(--p-line);
+  overflow: hidden;
+  isolation: isolate;
+}
+.wish-draw, .wish-hint {
+  position: absolute;
+  z-index: 20;
+  background: var(--p-card);
+  box-shadow: var(--p-shadow);
+  border-radius: 14px;
+  padding: 6px 12px;
+}
+.wish-draw { top: 10px; right: 10px; color: var(--p-brand); }
+.wish-draw[aria-pressed=true] { background: var(--p-action); color: var(--p-action-ink); }
+.wish-hint { bottom: 26px; left: 10px; font-size: 12px; pointer-events: none; }
+.wish-sync { display: flex; justify-content: space-between; margin-block: -6px; }
+.wish-sync button { flex: none; min-height: 32px; color: var(--p-brand); }
+.wish-tools button { background: var(--p-card); border: 1px solid var(--p-line); font-size: 12px; white-space: nowrap; }
+.wish-editor .wish-tools button { flex: none; padding-inline: 12px; }
+.wish-tools input { flex: 1; min-width: 0; accent-color: var(--p-brand); }
+.wish-editor input:not([type=range]) { font-weight: 650; border-bottom: 1px solid var(--p-line); }
+.wish-results button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  min-height: 58px;
+  padding: 12px;
+}
+.wish-results button + button { border-top: 1px solid var(--p-line); }
+.wish-results strong { display: block; font-weight: 600; overflow-wrap: anywhere; }
+.wish-results b, .wish-message { background: var(--p-ok-soft); color: var(--p-ok); border-radius: 10px; font-size: 12px; }
+.wish-message { padding: 10px; color: var(--p-sub); background: var(--p-pill); }
+.wish-results b { padding: 5px 7px; flex: none; }
+.wish-search + .wish-results { max-height: 210px; overflow: auto; }
+.wish-pois button { font-size: 12px; padding: 6px 10px; margin: 4px 4px 0 0; background: var(--p-pill); border-radius: 10px; }

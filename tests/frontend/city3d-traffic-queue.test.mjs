@@ -70,7 +70,7 @@ test('闭站和跨午夜营业按分钟截断，重新开站时不保留上一�
 
 test('封枪、缺失枪数、暂停开放均不会产生虚假的零等待', () => {
   const single = { ...station, dcGuns: 1, acGuns: 0, availabilityRate: 1 }
-  const report = { station_id: single.id, bay_id: 'D01', status: 'pending', ticket_code: 'test-lock' }
+  const report = { bay_sealed: true, station_id: single.id, bay_id: 'D01', status: 'pending', ticket_code: 'test-lock' }
   const queueDay = buildQueueDay([single], 'weekday', [report])
   const scene = buildLiveChargingStations3D({ stations: [single], queueDay })
   assert.equal(scene.details[0].bayState, 'locked')

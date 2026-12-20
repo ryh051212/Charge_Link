@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import RubberSegment from '../../../shared/components/RubberSegment.vue'
 import {
   buildSearchSuggestions,
   DAY_TYPE_LABELS,
@@ -74,13 +75,17 @@ const EDITORIAL_RING_PALETTE = {
   leisure: 'var(--chart-c5, #94a3b8)',
 }
 
-const activeTab = ref('overview') // 'overview' | 'layers'
+const panelTabs = [
+  { value: 'overview', label: '需求概览' },
+  { value: 'layers', label: '图层参数' },
+]
+const activeTab = ref('overview')
 const collapsed = ref(false)
 const searchQuery = ref('')
 const dropdownOpen = ref(false)
 const activeSuggestionIndex = ref(-1)
 const searchRootRef = ref(null)
-// 需求联动详情默认折叠收起，点击才展开常障站列表与受抑说明
+// 需求联动详情默认折叠收起，点击才展开固定需求口径
 const opsPanelOpen = ref(false)
 
 // 左侧悬浮岛右边缘调宽
@@ -145,35 +150,7 @@ const gridDetail = computed(() => ctx.value.gridDetail || null)
 const demandSnapshot = computed(() => ctx.value.demandSnapshot || null)
 const hexGridStats = computed(() => ctx.value.hexGridStats || null)
 
-const selectedGridOpsImpact = computed(() => {
-  const gid = props.selectedGrid?.gridId
-  const map = props.operationalImpact?.demandImpactByGridId
-  if (!gid || !(map instanceof Map)) return null
-  return map.get(gid) || null
-})
-
-// 高需求网格自身数据同步叠加 CL-OPS-STD v1.0 常障需求受抑系数后重排展示
-const topDemandGrids = computed(() => {
-  const rawList = Array.isArray(ctx.value.topDemandGrids) ? ctx.value.topDemandGrids : []
-  const byGrid = props.operationalImpact?.demandImpactByGridId
-  const hasMap = byGrid instanceof Map && byGrid.size > 0
-  if (!hasMap) return rawList.slice(0, 3)
-
-  return rawList
-    .map((item) => {
-      const ops = byGrid.get(item.gridId) || null
-      if (!ops) return { ...item, rawDemandIndex: item.demandIndex, suppressionPct: 0 }
-      const effectiveIndex = Number((item.demandIndex * ops.effectiveScaleFactor).toFixed(1))
-      return {
-        ...item,
-        rawDemandIndex: item.demandIndex,
-        demandIndex: effectiveIndex,
-        suppressionPct: ops.suppressionPct,
-      }
-    })
-    .sort((a, b) => b.demandIndex - a.demandIndex)
-    .slice(0, 3)
-})
+const topDemandGrids = computed(() => (ctx.value.topDemandGrids || []).slice(0, 3))
 
 const dayTypeLabel = computed(() => DAY_TYPE_LABELS[props.dayType] || '工作日')
 const timePeriodLabel = computed(() => TIME_PERIOD_LABELS[props.timePeriod] || '上午')
@@ -272,12 +249,11 @@ const ringDataReady = computed(() => {
 const ringItems = computed(() => {
   if (isGridRingMode.value) {
     const raw = gridDetail.value?.ownerScaleBreakdown || []
-    const scale = selectedGridOpsImpact.value?.effectiveScaleFactor ?? 1
     return raw.map(item => ({
       id: item.id,
       label: item.label,
       color: EDITORIAL_RING_PALETTE[item.id] || item.color || '#2563eb',
-      value: Number(((item.gridScaleVehicles ?? 0) * scale).toFixed(1)),
+      value: item.gridScaleVehicles ?? 0,
       sharePercent: item.sharePercent ?? 0,
       poiCount: item.poiCount ?? 0,
     }))
@@ -298,8 +274,7 @@ const ringTotalVehicles = computed(() => {
   if (isGridRingMode.value) {
     const base = gridDetail.value?.estimatedOwnerScale ?? null
     if (base == null) return null
-    const scale = selectedGridOpsImpact.value?.effectiveScaleFactor ?? 1
-    return Number((base * scale).toFixed(1))
+    return base
   }
   return demandSnapshot.value?.districtOwnerScale?.totalVehicles ?? null
 })
@@ -566,73 +541,53 @@ function handleHexRangeInput(event) {
         </button>
       </div>
 
-      <div class="segmented-control" role="tablist" aria-label="需求分析面板页签">
-        <button
-          type="button"
-          role="tab"
-          class="seg-btn"
-          :class="{ 'is-active': activeTab === 'overview' }"
-          :aria-selected="activeTab === 'overview'"
-          @click="activeTab = 'overview'"
-        >
-          <svg class="tab-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+      <RubberSegment
+        v-model="activeTab" :items="panelTabs" equal-slots
+        class="segmented-control" role="tablist" aria-label="需求分析面板页签"
+      >
+        <template #item="{ item }">
+          <svg v-if="item.value === 'overview'" class="tab-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
             <circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.35" />
             <circle cx="7" cy="7" r="1.8" stroke="currentColor" stroke-width="1.2" />
           </svg>
-          <span>需求概览</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="seg-btn"
-          :class="{ 'is-active': activeTab === 'layers' }"
-          :aria-selected="activeTab === 'layers'"
-          @click="activeTab = 'layers'"
-        >
-          <svg class="tab-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+          <svg v-else class="tab-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
             <path d="M7 2.2 12 4.9 7 7.6 2 4.9 7 2.2Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
             <path d="M2.2 7.8 7 10.4l4.8-2.6" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
-          <span>图层参数</span>
-        </button>
-      </div>
+          <span>{{ item.label }}</span>
+        </template>
+      </RubberSegment>
     </header>
 
     <!-- Tab 1: 需求概览（无框 Felt 流体结构：检索 + 196px 圆头大圆环 + 24h 柱线融合走势） -->
     <div v-if="activeTab === 'overview'" class="overview-flow">
-      <!-- CL-OPS-STD v1.0 需求联动（融入需求面板中性灰发丝线风格：默认折叠单行，点击才展开具体受抑站与规则明细） -->
       <section
         v-if="props.operationalImpact?.hasAnyImpact"
         class="demand-ops-fold"
         :class="{
           'is-open': opsPanelOpen,
-          'is-active': props.operationalImpact.chronicDemandStations.length > 0,
+          'is-active': props.operationalImpact.longTermStations.length > 0,
         }"
-        aria-label="充电站频繁故障对区域需求的影响"
+        aria-label="潜在需求与可靠供给"
       >
         <button
           type="button"
           class="dob-toggle"
           :aria-expanded="opsPanelOpen"
-          :title="opsPanelOpen ? '收起需求联动明细' : '点击查看常障站点对区域需求的具体影响'"
+          :title="opsPanelOpen ? '收起需求联动明细' : '点击查看潜在需求与可靠供给的区别'"
           @click="opsPanelOpen = !opsPanelOpen"
         >
           <span class="dob-toggle-left">
             <span
               class="dob-dot"
-              :class="props.operationalImpact.chronicDemandStations.length ? 'is-chronic' : 'is-safe'"
+              :class="props.operationalImpact.longTermStations.length ? 'is-chronic' : 'is-safe'"
               aria-hidden="true"
             ></span>
             <span class="dob-title">需求联动</span>
           </span>
           <span class="dob-toggle-right">
             <span class="dob-summary">
-              <template v-if="props.operationalImpact.chronicDemandStations.length">
-                {{ props.operationalImpact.chronicDemandStations.length }} 座常障 · {{ props.operationalImpact.affectedDemandGridCount }} 格受抑
-              </template>
-              <template v-else>
-                偶发封锁 · 不影响需求
-              </template>
+              潜在需求保持不变
             </span>
             <svg class="dob-chevron" :class="{ 'is-open': opsPanelOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
               <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
@@ -641,28 +596,9 @@ function handleHexRangeInput(event) {
         </button>
 
         <div v-if="opsPanelOpen" class="dob-body">
-          <p v-if="props.operationalImpact.chronicDemandStations.length" class="dob-desc">
-            累计封锁 ≥3 次触发 800m 需求受抑，下方热力、高需求网格与选中网格读数已同步折减。
+          <p class="dob-desc">
+            站点故障只影响供给。网格热力、排名和车主估算保持原值，选址按可达站中最高的长期可靠系数计算缺口。
           </p>
-          <p v-else class="dob-desc">
-            当前 {{ props.operationalImpact.occasionalSealedStations.length }} 座站属偶发封锁（&lt;3 次），片区需求<strong>不受影响</strong>。
-          </p>
-          <div v-if="props.operationalImpact.chronicDemandStations.length" class="dob-list">
-            <button
-              v-for="st in props.operationalImpact.chronicDemandStations.slice(0, 3)"
-              :key="st.stationId"
-              type="button"
-              class="dob-chip"
-              :title="st.demandReason"
-              @click="emit('focus-coords', { lng: st.lng, lat: st.lat, zoom: 15.6 })"
-            >
-              <span class="dob-chip-name">{{ st.shortName }}（{{ st.sealCount }}次）</span>
-              <strong>-{{ st.demandSuppressionPct }}%</strong>
-            </button>
-            <span v-if="props.operationalImpact.occasionalSealedStations.length" class="dob-sub-note">
-              另 {{ props.operationalImpact.occasionalSealedStations.length }} 站偶发封锁（&lt;3次）不影响需求
-            </span>
-          </div>
         </div>
       </section>
 
@@ -728,13 +664,11 @@ function handleHexRangeInput(event) {
               class="hot-grid-btn"
               :aria-current="item.gridId === props.selectedGrid?.gridId ? 'true' : undefined"
               :aria-label="`定位 ${item.gridId}，相对需求指数 ${item.demandIndex.toFixed(1)}`"
-              :title="item.suppressionPct ? `常障需求受抑 -${item.suppressionPct}%（原 ${item.rawDemandIndex.toFixed(1)} → ${item.demandIndex.toFixed(1)}）` : undefined"
               @click="emit('focus-grid', item.gridSummary)"
             >
               <span>{{ item.gridId }}</span>
               <strong>
                 {{ item.demandIndex.toFixed(1) }}
-                <em v-if="item.suppressionPct" class="hot-grid-sup">-{{ item.suppressionPct }}%</em>
               </strong>
             </button>
           </li>
@@ -1198,30 +1132,18 @@ function handleHexRangeInput(event) {
 }
 
 .segmented-control {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 2px;
-  padding: 2.5px;
-  border-radius: 9px;
-  background: rgba(15, 23, 42, 0.05);
-}
-
-.seg-btn {
-  height: 27px;
-  padding: 0 4px;
-  border: none;
-  border-radius: 7px;
-  background: transparent;
-  font-size: 11.5px;
-  font-weight: 500;
-  color: #64748b;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 0.14s ease, color 0.14s ease;
+  width: 100%;
+  --rs-h: 32px;
+  --rs-inset: 2.5px;
+  --rs-radius: 9px;
+  --rs-thumb-radius: 7px;
+  --rs-pad: 4px;
+  --rs-font: 11.5px;
+  --rs-track: rgba(15, 23, 42, 0.05);
+  --rs-thumb: rgba(255, 255, 255, 0.88);
+  --rs-thumb-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+  --rs-ink: #64748b;
+  --rs-ink-active: #2563eb;
 }
 
 .tab-sym {
@@ -1229,13 +1151,6 @@ function handleHexRangeInput(event) {
   height: 12px;
   flex-shrink: 0;
   opacity: 0.82;
-}
-
-.seg-btn.is-active {
-  background: rgba(255, 255, 255, 0.88);
-  color: #2563eb;
-  font-weight: 600;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
 }
 
 /* Tab 1: Felt 无套娃流体主内容区 */
@@ -2021,64 +1936,12 @@ function handleHexRangeInput(event) {
   color: var(--text-secondary, #334155);
 }
 
-.dob-list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.dob-chip {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 4px 7px;
-  border-radius: 7px;
-  border: 1px solid rgba(15, 23, 42, 0.07);
-  background: rgba(255, 255, 255, 0.72);
-  color: #701a75;
-  font-size: 11px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.dob-chip:hover {
-  border-color: rgba(162, 28, 175, 0.45);
-}
-
-.dob-chip-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.dob-sub-note {
-  font-size: 10px;
-  color: var(--text-muted, #64748b);
-}
-
-.hot-grid-sup {
-  margin-left: 3px;
-  font-style: normal;
-  font-size: 9.5px;
-  font-weight: 700;
-  color: #a21caf;
-}
-
 :global(:root[data-theme='dark']) .demand-ops-fold {
   border-color: rgba(255, 255, 255, 0.08);
   background: rgba(255, 255, 255, 0.03);
 }
 
-:global(:root[data-theme='dark']) .demand-ops-fold.is-active .dob-summary,
-:global(:root[data-theme='dark']) .hot-grid-sup {
+:global(:root[data-theme='dark']) .demand-ops-fold.is-active .dob-summary {
   color: #f0abfc;
-}
-
-:global(:root[data-theme='dark']) .dob-chip {
-  background: rgba(255, 255, 255, 0.05);
-  border-color: rgba(255, 255, 255, 0.08);
-  color: #f5d0fe;
 }
 </style>

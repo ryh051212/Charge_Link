@@ -1,5 +1,243 @@
 # Charge_Link
 
+**2026-12-20 · 桌面端分段按钮统一使用 Vue 3 RubberSegment**
+
+```text
+① 点击、拖动滑块或按方向键 / Home / End → frontend/src/shared/components/RubberSegment.vue
+   ├─ 点击 → rubberSegmentPhysics.js 的 computeDilateTargets() 让前沿先走、后沿留在原槽，再按曲线瞬时速度交给弹簧收紧
+   ├─ 拖动 → 抓持光标提示、边界阻尼与松手测速；轻弹 → project() 预测落点 → 后沿压缩再回弹
+   └─ nearestSlot() 跳过禁用项；无活动方案时「覆盖收益」降暗且不可选
+② update:modelValue → 原有业务状态与回调，不新增依赖、数据请求或接口
+   ├─ DemandMapCard.vue → 服务监控与选址视图；「道路情况」仍是独立开关
+   ├─ TopNavBar.vue → 日型；DemandLeftIsland.vue / ServiceLeftIsland.vue → 分析面板页签
+   └─ InboxKpiStrip.vue → KPI 范围；InboxOverviewGallery.vue → 站点范围和视图；InboxStationMatrix.vue → 在充枪指标
+③ stepSpring() → 每帧更新双层文字裁切边界；各入口通过 --rs-* 沿用原配色、图标和计数
+   ├─ 外部状态改变或启用减少动态效果 → 直接对齐；字体就绪、容器重新显示或尺寸变化 → 重测槽位
+   └─ 卸载 → 取消动画帧、释放指针捕获、断开 ResizeObserver 并移除动态偏好监听
+```
+
+验证：`npm run quality` 四项通过（结构、生产构建、前端 254 项通过，含 `tests/frontend/rubber-segment.test.mjs` 8 项；后端 173 项通过、10 项跳过）。Vue 模拟挂载验证了捕获失败保护、抓持复位、点击拉伸、轻弹回弹和卸载清理。亮暗色已按源码核对，未在真实浏览器比对渲染及动效。
+
+**2026-12-18 · 站点回传协同台二轮精修（真实站网同步、演练即时生效、三段式工作台与按钮去重）**
+
+```text
+① 真实站网同步 + 演练即时生效 → App.vue / useStationInboxState.js / StationInboxWorkspace.vue
+   ├─ 直达 #/collab/inbox 时若主地图尚未拉取站点，ensureSharedStationsSynced() 经 mapData.js 拉 /api/stations 与边界，
+   │  用 summarizeServiceStations() 回写共享 serviceMapContext；handleServiceMapContext() 保留已同步站点，避免被空上下文清成 0 站
+   └─ 主标题行「演练」一键 activateDemoSimulation() 立即生成演练事件包，联动 KPI、问题站、中右处置台与底部回传表，
+      自动选中首条演练事件；「清空演练」clearDemoSimulation() 清空覆写并复原真实站网（同时退出演练驱动的进站矩阵）
+② 顶部 KPI（InboxKpiStrip.vue）→ 4 张卡改用蓝/绿/橙/紫亮色实心圆角底 + 白色线性图标；
+   标题行加入「全区 | 当前选中站」滑块，未选站时自动落到首座问题站并给出胶囊提示
+③ 中左（InboxOverviewGallery.vue / InboxStationMatrix.vue / InboxSpatialStage.vue）→ 默认「问题站」总览，可切「全部站」；
+   卡片/列表/2D/3D 统一顶栏并支持「放大全图」，全图内叠加选中站状态浮层实时查看/封停/解封/查看枪位；
+   点击站点进入 7 列紧凑枪位矩阵（枪号 + 7 态图标 + 功率/SOC 或空闲/已满/占位/故障/离线），顶栏带「返回问题站总览」
+④ 中右（InboxRightSummaryCard.vue）→ 移动端事件处置台：工单号·站名 + 枪位胶囊 + OPEN/ACKED/DISPATCHED/RESOLVED 阶段徽章、
+   元信息卡、异常描述、现场实拍灯箱、同步手机端的处理备注，以及定位现场/预览到站双方案/确认收到/派单维修/验收解锁；
+   与底部回传表强联动，默认选中第一条未闭环事件，封枪验收严守 hasValidRepairReport 门禁
+⑤ 按钮去重 → .ib-topbar 仅留品牌面包屑、全局搜索 `/` 与「返回主地图」；导出快照/演练与清空演练/面板调优统一收口至主标题行右侧
+⑥ 底部表（InboxMobileFeedTable.vue）→ 第 4 列表头只留纯文字「处置进度」，指标切换移入 DsTokenDrawer「回传表指标列」
+```
+
+本轮改动涉及 `App.vue`、`useStationInboxState.js`、`StationInboxWorkspace.vue`、`InboxKpiStrip.vue`、`InboxOverviewGallery.vue`、`InboxStationMatrix.vue`、`InboxRightSummaryCard.vue`、`InboxSpatialStage.vue`、`InboxMobileFeedTable.vue`、`DsTokenDrawer.vue`、`useServiceMapLayers.js`、`DemandMapCard.vue` 与 `README.md`，不改动后端接口，严守 `null !== 0`、无 Tailwind preflight、无新增 `<Teleport to="body">`，保留 `TopNavBar` 的 `v-show` 与 SSE 链路。`npm run check:structure` 与 `npm run quality`（项目结构、生产构建、前端测试、后端测试）全部 PASS。
+
+**2026-12-18 · 单枪实况与工单处置双栏合并、回传处理单口径拆分与左侧常驻 2 级导航栏**
+
+```text
+① 站点回传协同台左侧 → StationInboxWorkspace.vue 恢复 v13 常驻双层 2 级导航栏
+   ├─ 外框采用 20px 圆角雾化玻璃浮板（60px 一级图标轨 + 232px 常驻二级菜单栏，支持 `[` 快捷键与左下/顶头折叠按钮平滑收起）
+   ├─ 点击一级图标切模块并展开对应二级菜单；二级栏底脚常驻全网空闲枪数与 SSE 状态入口，收起时顶部值班状态条自动兜底补出
+   └─ 右侧侧边栏更名为「待处理回传」（288px），集中展示全部未解决（status !== 'closed'）的实时回传，点击直达对应站点单枪处置页
+② 回传处理单与未解决栏拆分 → useMobileCollabState.js / App.vue / stationInboxModel.js / useStationInboxState.js / InboxTriageView.vue
+   ├─ useMobileCollabState.js 复用单次 /api/error-reports 响应同时维护 openFaultReports 与 resolvedFaultReports（含 SSE 增量同步）
+   ├─ classifyInboxTriageBucket(record) 严格界定「回传处理单」只接收：情况修复（修后待验）、勘察回传、其他售后/纠错，以及已解决归档
+   └─ 未解决的实时故障、占位与预约锁桩留在右侧「待处理回传」侧边栏与站点单枪实况右侧处置面板，避免两端重复堆叠
+③ 单枪实况 + 工单处置左右合并 → InboxStationDetail.vue（左右边界分明）
+   ├─ 左侧「单枪实况与现场实拍」白底描边卡：4:3 放大实拍舞台（点击灯箱 + 多图缩略图）、状态圆环/徽章、移动端「现场备注 / 修后说明」直接标注、全宽 4 项遥测卡与枪位操作
+   ├─ 右侧「工单处置」浅灰强描边卡：工单编号/枪位/阶段标签、流转进度/来源/坐标 3 行卡、同步手机端的处理备注输入框，以及定位现场 / 预览到站双方案 / 提醒挪车 / 确认收到 / 派单维修 / 验收解锁两排标准按钮
+   └─ 当右侧面板已承接同一工单时自动隐去工具坞重复的「现场运维」条；按容器宽度自适应（ibbaylive ≤ 560px 图上文下，ibstage ≤ 720px 上下堆叠）
+```
+
+本轮改动涉及 `useMobileCollabState.js`、`App.vue`、`stationInboxModel.js`、`useStationInboxState.js`、`StationInboxWorkspace.vue`、`InboxStationDetail.vue`、`InboxTriageView.vue`、`InboxOverviewGallery.vue`、`station-inbox-model.test.mjs` 与 `README.md`，不改动后端接口，遵守 `12px` 中文标签下限与 `prefers-reduced-motion` 降级。`npm run quality` 校验结果见最新验证报告。
+
+**2026-12-18 · 车主端 APK 直连 PC `:8000` 全链路打通（保留云端邮箱注册登录）**
+
+```text
+① 手机端邮箱注册/登录 → ChargeLink_AI/mobile-liquid-glass 走云端 Supabase（chargelink.cloud.session）
+   └─ App.tsx 的 updateBridgeConfig 扫码/切换 PC 地址时保留 is_cloud 会话，不再踢回登录页。
+② 扫码直连 PC :8000 → App.tsx 建立 SSE 连接 /api/v1/events/stream?token=<配对码>&device_id=<设备ID>
+   └─ 兼容 :8000 嵌套载荷（data.ticket / data.dispatch）与 :8090 平铺载荷，并按 target_device_id 过滤定向调度。
+③ 车主上传报错 → clProto.ts 附带云端展示名 reporter_name（超时放宽至 15s）→ backend/routers/error_reports.py 入库并广播 SSE；
+   └─ ExtendedScreens.tsx 透出真实失败原因（如配对码错误/超时），不再静默吞错。
+④ PC 推送到站决策（ARRIVAL_DECISION）→ 手机端带 device_id + X-Pair-Token 拉取 /api/v1/dispatch/active
+   └─ Screen08Dispatch 展示真实留站/转站对比并按 spatial_snapshot.gcj02 唤起导航；
+      点击「留在本站 / 前往推荐站 / 暂不处理」后携带 device_id / task_id / chosen_option / X-Pair-Token 回执 /api/v1/dispatch/ack。
+```
+
+PC 端仅改动 `backend/routers/error_reports.py`（接收可选 `reporter_name`）与 `backend/main.py`（`_MOBILE_CORS_HEADERS` 放行 `X-Member-Token`）；移动端打包源码同步更新于 `ChargeLink_AI/mobile-liquid-glass`，并同步输出 `ChargeLink-Weidu-邮箱注册登录版-debug.apk` 与 `ChargeLink-Weidu-debug.apk` 修复下载 404。PC 端 `npm run quality` 通过 4/4（结构引用 470 项、Vite 生产构建、前端测试 244/244、后端测试 169 通过 / 10 跳过），直连 `:8000` 自动化端到端实测（CORS、报错含 `reporter_name`、设备隔离拉取、4 字段回执、SSE `fault.created` + `dispatch.acked`）全部通过并已清理测试数据；Supabase 真实邮箱 OTP 收发与真机扫码需真机核验。
+
+**2026-12-18 · 到站决策弹窗重构、详情工具坞合并与运营图表迁移**
+
+```text
+① 打开到站决策弹窗 → ArrivalDecisionDialog.vue 按全站 style.css 变量（浅/暗联动与钴蓝主色）重绘并精简辅助文案
+   └─ 邻站栏内嵌基于真实经纬度的交互式 SVG 示意小地图（同心距圈、连线距签、悬停提示与点击/键盘切换选中站），
+      预计余位公式明细收进悬停提示，推送接口与 decision_payload 语义不变。
+② 站点详情页 → InboxStationDetail.vue 将「站点可靠度联动」「视图切换与定位」「现场运维」三行合并为统一工具坞（ib-cmd-dock）
+   └─ 单枪实况区放宽高度与留白（96px 圆环 / 88px 状态徽章、172×128 实拍缩略图、4 列紧凑指标卡），
+      操作按钮移至底部独立分栏（左常规操作、右管控与封枪），避免多按钮右侧拥挤。
+③ 运营图表迁移 → 从 InboxStationDetail.vue 移除底部双图表及未使用样式/props
+   └─ 迁入 InboxOpsViews.vue 的「值班复盘（review）」统计页，由 StationInboxWorkspace.vue 传入 allSnapshots 与 clockHour；
+      支持按站点下拉切换并点击环形图扇区直达对应站点与枪位状态。
+```
+
+沿用现有数据模型、后端接口与 `12px` 中文标签下限，涉及 `ArrivalDecisionDialog.vue`、`InboxStationDetail.vue`、`InboxOpsViews.vue`、`StationInboxWorkspace.vue` 与 `useStationInboxState.js`（仅补充导出 `clockHour`）。`npm run quality` 通过 4/4（结构引用 470 项、Vite 生产构建 7.05s、前端测试 244/244、后端测试 169 通过 / 10 跳过，跳过项为原有环境行为，本轮未改动后端）。本次未执行桌面浏览器实机截图核验，待在页面中复核浅/暗双主题观感与小地图点选交互。
+
+**2026-12-18 · 协同工单展开详情与单枪实况卡片视觉重构**
+
+```text
+① 协同工单展开 → InboxTasksView.vue 的 toggleTask 切换 expandedKey
+   └─ 渲染浅底圆角详情区（移除顶部横线与链接下划线）→ 按「站点流向 / 关联记录 / 纯展示元信息」分组；
+      可点击站点与关联单据使用带边框标签块并配尾部箭头，目标站额外配绿色靶心符号与「目标站」标记。
+② 枪位实况单枪详情 → InboxStationDetail.vue 读取 currentBay 既有字段（保留 null 与 0 区分）
+   ├─ 充电中/已充满且 soc 非空 → 左侧绘制确定型圆环进度（无明确 soc 时不画假进度）
+   ├─ 空闲/预约锁桩/油车占位/故障封枪/离线 → 改为对应语义符号徽章
+   ├─ 中部 → 枪号、交直流标签、状态下拉、真实充电补充行（预计时长/目标电量/功率负载）与紧凑指标卡
+   └─ 右侧 → 常规操作与管控/封枪操作分排右对齐，并配语义图标；宽屏靠右、桌面窄容器（≤860px）自动折行。
+```
+
+沿用现有数据模型、接口与 `12px` 中文标签下限，仅调整 `InboxTasksView.vue` 与 `InboxStationDetail.vue` 两个前端组件。`npm run quality` 通过 4/4（结构引用 470 项、Vite 生产构建 1.58s、前端测试 244/244、后端测试 169 通过 / 10 跳过，跳过项为原有环境行为，本轮未改动后端）。本次未执行桌面浏览器实机截图核验，待启动服务后复核浅/暗双主题观感。
+
+**2026-12-18 · [故障待核实与枪位操作分组](docs/learning/2026-12-18-设备上报与枪位操作分组.md)**
+
+```text
+① 车主报 D03 桩体故障 → useMobileCollabState.js 接收列表或实时事件 → stationInboxModel.js 关联站点。
+   ├─ 未封枪 → 异常站点显示「故障待核实」，枪位状态与容量不变。
+   ├─ 确认封枪 → 转为故障枪，计入故障封枪筛选。
+   └─ 已解决 → 移除对应异常，其他异常仍可保留该站点。
+② 点击右栏记录 → openRecordContext 定位 03 枪 → InboxStationDetail.vue 分排显示枪位操作和上报处理。
+③ 候选地块或回传处理单无结果 → 工具栏下方居中显示短提示和可用操作。
+```
+
+沿用报错接口和事件。桌面 Chrome 隔离样例验证 1280、1440、1920 像素宽度下的操作分组和模拟实时更新。质量检查通过（结构 470 项、构建、前端 244 项、后端 179 项）。
+
+**2026-12-18 · [桌面回传台空状态与工单追踪](docs/learning/2026-12-18-回传台空状态与工单追踪.md)**
+
+```text
+① 打开站点实况 → InboxOverviewGallery.vue 与 StationInboxWorkspace.vue 右栏按各自筛选结果居中显示空提示。
+② 点击协同工单 → useStationInboxState.js 合并派单、通知与勘察 → InboxTasksView.vue 显示摘要。
+   ├─ 点击行或键盘展开 → 查看完整消息、编号、回执与时间，可打开已关联的回传和目标站。
+   └─ 点击站点 · 枪位 → openTaskStation 核验本站枪号 → 精确匹配才聚焦，未匹配时只打开站点。
+③ 在枪位回执点击查看工单 → jumpToTaskFromReceipt 清除筛选 → 定位并展开对应的本地工单。
+```
+
+沿用现有接口。桌面 Chrome 使用隔离工单验证，完整质量检查通过（结构 470 项、生产构建、前端 243 项、后端 179 项）。
+
+**2026-12-18 · [CL-RFC-14 站点可靠度与固定需求](docs/learning/2026-12-18-站点可靠度与固定需求.md)**
+
+```text
+① 登录桌面端 → App.vue 的 useStationReliability 请求 GET /api/error-reports/reliability-history
+   ├─ 返回脱敏工单 → stationReliability.js 按站、枪和两小时窗口归并 → 设备、秩序、分时评分
+   └─ 历史不可用 → 提示用户并按中性先验估算，不产生长期替代收益
+② 车主报告故障 → SSE 更新工单并刷新历史 → useStationInboxState.js 汇总运营影响
+   ├─ 服务监控 → 物理可用枪位占比 × 设备可靠系数，网格潜在需求保持固定
+   └─ 点「预览到站双方案」→ arrivalDecision.js 计算车程、排队和风险分钟 → 显示广义耗时
+③ 打开新增选址 → 仅当有站点达到长期门槛时，请求 GET /api/site-selection/station-travel
+   ├─ 返回多站有向车程 → siteSelection.js 按阈值取最高长期系数 → 纯盲区与长期替代分别计收益
+   │  └─ POST /api/siting/optimize → backend/siting.py 贪心与精确求解 → 方案、抽屉与报告展示
+   ├─ 路网矩阵缺失 → 保留几何盲区并提示，地图 SDK 失败仍可通过本地边界和 POI 计算需求
+   └─ 方案「详情 → L5 可靠度」→ 比较全站设备排名，使用去重前的站表
+④ 切区或退出 → 清空历史并取消旧请求，卸载时销毁刷新定时器
+```
+
+本轮 `npm run quality` 通过 470 处结构引用检查、生产构建、241 项前端和 179 项后端测试。桌面 Chrome 验证了风险分钟、底图失败时的固定需求、长期替代收益抽屉和 L5 排名。故障历史使用隔离样例。验收口径和情景对照见[学习记录](docs/learning/2026-12-18-站点可靠度与固定需求.md)。新版本替代 v1.0 的 800 米需求折减与候选加分。历史变更记录保留当时口径。未提供长期系数的独立调用仍按几何覆盖计算。
+
+**2026-12-17 · [CL-RFC-5 工作台到站决策与修复验收](docs/learning/2026-12-17-到站决策与修复验收.md)**　[设计依据](docs/design/2026-12-17-工作台闭环与到站双方案决策改造方案.md)。停用面向车主的改道指令，保留地图邻站承接分析和 AI 备用站排查。到站建议基于模型估算，不保证到站有位。
+
+```text
+① 车主上报 → backend/routers/error_reports.py 存来源、设备、类别和枪号 → stationInboxModel.js 分流
+   ├─ 设备故障或离线 → 异常站点待核实 → PC 确认封枪或派修 → 运维回传修复报告 → 进入③
+   ├─ 占位 → 单人附图即可提醒挪车或派清场 → 核实驶离后结单，禁止封枪
+   └─ 价格、位置等普通反馈 → 回复或核实处理，勘探仍从新增选址发起
+② 车主到站遇故障或占位 → PC 在工单点「预览到站双方案」→ App.vue 挂载 ArrivalDecisionDialog.vue
+   ├─ arrivalDecision.js 用枪位快照、排队、路速和分时风险估算留站与最多三个邻站 → 值班员选择后确认
+   ├─ pushCollabDispatch → POST /api/v1/dispatch/push 校验工单和设备 → 手机 readDispatch 核对设备
+   │   └─ 留站、转站或稍后再看 → POST /api/v1/dispatch/ack → PC 查看回执
+   └─ 请求失败 → 原窗显示原因；关闭弹窗 → onBeforeUnmount 取消未完成请求
+③ 运维 PATCH /api/v1/fault-reports/{ref} → 修后实拍至少一张，另填维修动作或非空处理说明
+   ├─ PC 逐单验收通过 → 解除本单封锁，同枪其他封枪单继续生效
+   └─ 资料不足、无有效提交时间或退回返工 → 保持封锁，运维重新提交
+```
+
+结构引用 447 条、Vite 生产构建、前端 226 项、后端 174 项（含隔离 PostgreSQL 17）通过。移动端补丁重建、类型检查、生产构建、17 项单测及模拟操作通过。未做真机联调。
+
+**2026-12-17 · [CL-RFC-4 收口：移动端真实人员注册与委派闭环](docs/learning/2026-12-17-移动端真实人员与委派闭环.md)**　全链路 A/B/C/D 四批已接入后端、PC 桌面端与移动端叠加补丁（[方案](docs/design/2026-12-17-移动端真实人员注册与委派闭环方案.md)）。移除 `INBOX_STAFF_POOL` 与静默假人名兜底（`ops-pool` / `周工` / `李工`），所有运维/勘探派单均需选择 PC 管理员已确认（`active`）且角色匹配的真实注册人员，无效或跨角色指派返回 `422`。`npm run quality` 4/4 通过（结构 432 项、前端构建 1.82s、前端单测 219 项、后端 `pytest` 163 通过 / 3 跳过）；设 `CHARGELINK_TEST_PG_BIN` 跑临时 PostgreSQL 17 定向测试 24/24 通过；移动端 `tsc --noEmit`、Vite 构建（7.33s）与 17 项单测通过，`.tmp/` 已清理。
+```text
+① 移动端 ops / survey（ScreenRoleLogin → mobile/src/lib/staffAuth.ts）
+   ├─ 未配对 bridge.baseUrl / pairToken → 引导展开 PC 配对（不静默降级 localStorage）
+   └─ POST /api/v1/staff/register（X-Pair-Token）→ backend/staff.py 写 pending 与独立会话 → 提交后广播 staff.registered
+      ↓ [仅桌面 SSE /api/error-reports/events/stream；非桌面流过滤 staff.*]
+② PC 工作台（TopNavBar.vue → App.vue liveMobileAlert → useStaffRoster.js → StaffReviewPanel.vue）
+   ├─ 顶栏「外业待确认」徽标 + 跨页签实时提醒条，点击直达个人工作台「外业人员」页签
+   └─ PATCH /api/collab/staff/{staff_id} → 确认接纳（active）/ 驳回 / 停用 → 广播 staff.updated；退出登录与卸载时清空并取消在途请求
+      ↓ [移动端通过 GET /api/v1/staff/me 轮询（待确认 10s / 已启用 30s）与切前台刷新解锁，不监听 staff.updated]
+③ PC 派单（ErrorReportsPanel.vue / StationInboxModals.vue / Site3dSurveyDispatchPopover.vue → StaffPicker.vue）
+   ├─ 无已启用人员时展示空态与待确认人数直达入口，禁用提交；历史无 assignee_staff_id 记录标注「历史记录」
+   └─ useStationInboxState.js / site3dDispatch.js 先 await 后端成功再写本地回执；422 时刷新名单并保留弹窗报错，不写入误导性「已接单」
+      ↓ [移动端 App.tsx / OpsScreens.tsx / SurveyScreens.tsx 携带 X-Staff-Token，支持 ?mine=1 过滤本人任务]
+④ 移动端处置回传 → 非桌面端仅发送 ACKED 上报材料（后端拦截非桌面设 DISPATCHED/RESOLVED），免登录体验清晰标注「演示态」
+```
+
+**2026-12-17 · CL-RFC-3 收口**　`npm run quality`：结构与生产构建通过，前端 218 项、后端 153 项通过（Starlette TestClient 弃用警告 1 条）。桌面 Chrome 使用生产包与隔离模拟接口，验证切区、保存、缺站拦截、重算另存、比较与 Markdown 下载；未连接真实 PostgreSQL 或在线模型。详见[回归记录](docs/learning/2026-12-17-方案口径与切区回归.md)。
+
+```text
+① D 批：切区或同区替换 → App.handleSelectRegion 递增 regionEpoch
+   ├─ AiAssistantPanel 取消请求、清空对话 → 返回与地图执行前分别核对来源
+   └─ 路况更新中 → liveClock 暂用静态 ×1 → 新区响应到达后再计算
+② 关闭或卸载 → 取消助手请求；停用路况或卸载 → 中止请求、清除定时器
+```
+
+**C 批 · 地区导入**　网页引文按字段核验，`evidence_id` 对应当前草稿的原文、单位与换算值，人工改写另记。允许零服务费，总量、占比为零则拒绝。
+```text
+① RegionImportWizard 采纳 → save_region_meta 分开写 evidence / manual_values
+② build_draft_region 临时 ETL → 整体成功后切换 regions.json 的 asset_version
+③ App 加载注册表 → 同区版本变化重载地图与选址；发布失败继续使用原清单和需求缓存
+```
+
+**B 批 · 方案库**　`backend/ai.py` 与工作台在 `snapshot.coverage` 保存网格、需求两套分子分母和计算条件。旧记录不回写；缺口径不标优。
+```text
+① SitePlansModal 查看原阈值与约束 → 非 10 分钟手动选择重算
+② restorePlan.prepareSavedPlan → 校验目标情景、逐站评估 → App.handleApplySavedPlan 一次提交
+   ├─ 缺站、失败或取消 → 保留工作台
+   └─ 独立草稿 → 另存 → 对比与 Markdown / 打印 / CSV 按原口径导出
+```
+
+**2026-12-17 · [CL-RFC-3 回归记录](docs/learning/2026-12-17-方案口径与切区回归.md)**　A 批：新增两区只读样例与隔离反例。修复前专项测试 2 通过、12 失败，覆盖错误标优、报告口径、导入核验、缓存与助手迟到动作。
+
+**开发协作 · DeepSeek（2026-12-16）**　在 ChargeLink 中说「和 DeepSeek 一起审查这段代码」，也可以请它一起讨论方案或定位报错。[命令示例、数据范围与验证](docs/learning/2026-12-16-DeepSeek协作审查.md)。该工具独立于网页和手机端助手，沿用当前 Codex 主模型。
+
+```text
+① 小可儿独立检查 → 将必要的脱敏片段交给 scripts/cli/deepseek.py 的 main
+② consult 校验标准输入和 CHARGELINK_DEEPSEEK_API_KEY → POST https://api.deepseek.com/chat/completions
+   ├─ deepseek-flash 返回完整意见 → 小可儿核对代码和用例，说明结论与分歧
+   └─ 校验失败时不发请求，网络异常或回复不完整时以非零状态退出 → 继续本地检查
+```
+
+**Android AI 输入修复版（2026-12-16）**　中文组词时可点发送，左下角方块可结束录音、停止生成或停止朗读。按本机账号和身份分别保留最近 50 轮问答。保留[故障上报与建站建议](mobile/owner-reports.md)及调度追踪。详见[对话流程和验证](docs/learning/2026-12-16-移动AI对话.md)。
+
+PowerShell 7 运行 `./mobile/build-owner-apk.ps1` 生成 `.tmp/cl-apk/ChargeLink-Weidu-AI输入修复版-debug.apk`，重名时新包名附加时间。需要同步独立预览时加 `-PublishPreview`，签名验证成功后由 `mobile/publish_owner_preview.py` 写入现有桥接的 `deploy-mobile/owner/`。手机访问桥接地址下的 `/owner/start.html`，可进入网页版或下载同一份 APK。网页刷新可查看已同步的改动，HTTP 预览不支持语音录入，网页和 APK 分开保存记录。原主页和原下载地址不变。
+
+```text
+① 点击底部声波 → PhoneChrome.tsx 挂载的 AiChatEntry.openChat 读取当前账号和身份的本机记录
+   ↓ 点击发送 → 直接读取输入框；键盘回车 → 组词时留给输入法，完成后交给 send
+② 左下角麦克风 → 录音时点方块结束并发送，等待或朗读时点方块调用 stopTurn
+   ↓ 朗读时也可直接发送下一条文字，自动中断播放
+   ├─ 离线或未配对 → offlineAnswer 生成本机答复
+   └─ 在线已配对 → mobileAi.ts 的 streamAnswer 请求 /api/v1/ai/chat-start 并轮询 chat-progress
+③ 完成 → completeTurn 保存一问一答 → 切页或重启后按相同身份读取
+   └─ 关闭或中止 → release 取消请求和录音播放，未完成字幕不写入历史
+```
+
+**移动端协同（2026-12-17）**　用 `mobile/prepare.ps1` 在临时目录叠加 `mobile/workbench.patch`，保留车主登录及外业人员会话。新到站决策按上报设备过滤，转站可打开地图。旧改道仅留历史记录。普通挪车提醒沿用配对设备公共通道，无法凭照片识别占位车主。此前版本见[移动调度追踪记录](docs/learning/2026-12-16-移动调度追踪.md)。
+
 本次以学习为主，围绕“需求分析、充电站服务分析、新增选址分析”逐步实现完整分析链。在旧项目和已整理数据的基础上，每次只完成一个能理解、能运行、能验证的小功能；保留已有内容，不全盘覆盖，也不先整套搬入旧系统。
 
 ## 当前状态与目录分工
@@ -76,18 +314,18 @@
 
 | 功能 | 现行实际入口 / 参考入口 | ChargeLink 当前状态 |
 | --- | --- | --- |
-| 前端工程与顶部导航栏 | `package.json`、`frontend/package.json`、`frontend/vite.config.js`、`frontend/index.html`、`frontend/src/main.js`、`frontend/src/App.vue`、`frontend/src/style.css`、`frontend/src/shared/layout/TopNavBar.vue`、`frontend/src/features/service/models/serviceNav.js` | 已升级为 **Felt × Atlas 风格一体化悬浮磨砂顶部导航栏（`top: 5px; left/right: 14px; height: 48px; border-radius: 14px`）+ 底部横向地图控制条与统一动态比例尺**：左区集成 `Charge⚡Link` 字标；中区左置直接平铺的「工作日 / 周末」与 4 节点拖拉时间滑轨，右置纯图标 `[✎ ⌄]`（`Pin / Line / Polygon / Circle` 空间测量菜单）；右区集成 3D/复位、AI 助手开关、浅色中性灰 ⇄ Atlas 炭灰暗黑一键配色切换、需求页纯图标旋转刷新重置按钮（`↻`）、**「报错单」直达快捷按钮**（带未读数角标，点击直接打开 `UserProfileCarrowModal` 的报错单列表视图）与仿 Google 圆形登录头像（点击弹出账号信息卡，收拢「查看更多」与「退出账号」），全按钮配备悬停功能说明浮标 |
+| 前端工程与顶部导航栏 | `package.json`、`frontend/package.json`、`frontend/vite.config.js`、`frontend/index.html`、`frontend/src/main.js`、`frontend/src/App.vue`、`frontend/src/style.css`、`frontend/src/shared/layout/TopNavBar.vue`、`frontend/src/features/service/models/serviceNav.js` | 已升级为 **Felt × Atlas 风格一体化悬浮磨砂顶部导航栏（`top: 5px; left/right: 14px; height: 48px; border-radius: 14px`）+ 底部横向地图控制条与统一动态比例尺 + Vite Rolldown 分包与 `defineAsyncComponent` 按需懒加载**：左区集成 `Charge⚡Link` 字标；中区左置直接平铺的「工作日 / 周末」与 4 节点拖拉时间滑轨，右置纯图标 `[✎ ⌄]`（`Pin / Line / Polygon / Circle` 空间测量菜单）；右区集成 3D/复位、AI 助手开关、浅色中性灰 ⇄ Atlas 炭灰暗黑一键配色切换、需求页纯图标旋转刷新重置按钮（`↻`）、**「报错单」直达快捷按钮**（带未读数角标，点击直接打开 `UserProfileCarrowModal` 的报错单列表视图）与仿 Google 圆形登录头像（点击弹出账号信息卡，收拢「查看更多」与「退出账号」），全按钮配备悬停功能说明浮标；`frontend/vite.config.js` 按 `vendor-maplibre` / `vendor-three` / `vendor-geo` / `vendor-vue` 独立拆包，配合 `App.vue`、`TopNavBar.vue`、`DemandMapCard.vue` 的 `defineAsyncComponent` 懒加载，首屏入口 JS 由 `2,551 kB` 降至 `737 kB`（gzip `762 kB → 240 kB`），2D 首屏零预载 MapLibre 与 Three.js |
 | 应用登录与会话（B10） | `backend/auth.py`、`backend/dev_server.py`、`frontend/src/features/auth/api/authApi.js`、[`LoginView.vue`](frontend/src/features/auth/components/LoginView.vue)、`frontend/src/App.vue`、`frontend/src/shared/layout/TopNavBar.vue`、`tests/backend/test_auth.py`、`tests/frontend/auth-api.test.mjs` | 已接入 Cookie Session + `#/login` 路由守卫：`POST /api/login`（PBKDF2 校验 + 签发 `HttpOnly` Cookie，前端 `10s` 超时防卡在「正在校验身份…」）、`GET /api/check-auth`（校验会话，前端 `8s` 超时 + 遇 `502` 重载瞬断自动重试 1 次）、`POST /api/logout`（撤销会话并清 Cookie，`5s` 超时）；`backend/auth.py` 按真实库 DSN 单次初始化 `user_sessions` 表避免鉴权期 DDL 锁表；`backend/dev_server.py` 启动前做 Windows `SO_EXCLUSIVEADDRUSE` 端口独占检测并配置 `3s` 优雅退出；未登录访问主页面跳转 `#/login` 且不挂载地图，`POST/PATCH/DELETE /api/plans` 受 `Depends(require_auth)` 保护（未登录返 `401`，未配密码返 `503`） |
-| 地图、图层与地点详情 | `frontend/src/features/map/config/amapLoader.js`、`frontend/src/features/map/config/basemaps.js`、`frontend/src/features/map/models/hexGrid.js`、`frontend/src/features/map/models/poiLayers.js`、`frontend/src/features/map/models/gridDemand.js`、`frontend/src/features/map/models/city3dStations.js`、`frontend/src/features/map/models/city3dPlacement.js`、`frontend/src/features/map/api/mapData.js`、`frontend/src/features/map/composables/useMapLocation.js`、`frontend/src/features/map/composables/useDemandMapLayers.js`、`frontend/src/features/map/composables/useMapMeasureLayers.js`、`frontend/src/features/map/components/Weidu3DCityCanvas.vue`、`frontend/src/features/map/components/DemandLeftIsland.vue`、`frontend/src/features/map/components/DemandGridDrawer.vue`、`frontend/src/features/map/components/OwnerScalePieChart.vue`、`frontend/src/features/map/components/DistrictDemandRadarCard.vue`、`frontend/src/features/map/components/HourlyDemandCurveCard.vue`、`frontend/src/features/map/components/MapBasemapSwitcher.vue`、`frontend/src/features/map/components/DemandMapCard.vue` | 已升级为 **Atlas × Felt 雾化悬浮岛架构 + 高德地图 JS API 2.0（2D）⇄ 全画布浅灰 3D 魏都城市空间沙盘（MapLibre GL v6.19）无缝双引擎**：2D 模式为 100% 全屏高德底图 + 魏都区石墨灰行政边界 + `500–800 m` 可调六边形网格 + `247` 处充电站点与 `1,993` 条五类 POI；点击右缘 **`3D`** 按钮即承接当前精确坐标与缩放平滑仰起切入 `Weidu3DCityCanvas.vue`（全城 `37,071` 栋实测建筑与 `14` 处分层地标统一优化为浅灰建筑白模色阶、白底双层路网与原生离线中文路名、水系与绿地），；站点使用去重数据，远景显示轮廓和时段状态，近景逐车位排布并支持点击查询。室内站按所属建筑打开悬停剖视。同时在 3D 模型上立体呈现**新增选址暖橙 3D 缓冲光幕与矢车菊蓝 3D 待建设台地**（支持在 3D 内直接点击蓝区落点建站或点击站点联动详情抽屉），点击 **`2D`** 即回平并同步坐标无缝切回高德平面地图 |
+| 地图、图层与地点详情 | `frontend/src/features/map/config/amapLoader.js`、`frontend/src/features/map/config/basemaps.js`、`frontend/src/features/map/models/hexGrid.js`、`frontend/src/features/map/models/poiLayers.js`、`frontend/src/features/map/models/gridDemand.js`、`frontend/src/features/map/models/city3dStations.js`、`frontend/src/features/map/models/city3dPlacement.js`、`frontend/src/features/map/models/city3dDetails.js`、`frontend/src/features/map/models/city3dSharedLayers.js`、`frontend/src/features/map/composables/useCity3dCloseupLayer.js`、`frontend/src/features/map/api/mapData.js`、`frontend/src/features/map/composables/useMapLocation.js`、`frontend/src/features/map/composables/useDemandMapLayers.js`、`frontend/src/features/map/composables/useMapMeasureLayers.js`、`frontend/src/features/map/components/Weidu3DCityCanvas.vue`、`frontend/src/features/map/components/DemandLeftIsland.vue`、`frontend/src/features/map/components/DemandGridDrawer.vue`、`frontend/src/features/map/components/OwnerScalePieChart.vue`、`frontend/src/features/map/components/DistrictDemandRadarCard.vue`、`frontend/src/features/map/components/HourlyDemandCurveCard.vue`、`frontend/src/features/map/components/MapBasemapSwitcher.vue`、`frontend/src/features/map/components/DemandMapCard.vue` | 已升级为 **Atlas × Felt 雾化悬浮岛架构 + 高德地图 JS API 2.0（2D）⇄ 全画布浅灰 3D 魏都城市空间沙盘（MapLibre GL v6.19）无缝双引擎**：2D 模式为 100% 全屏高德底图 + 魏都区石墨灰行政边界 + `500–800 m` 可调六边形网格 + `247` 处充电站点与 `1,993` 条五类 POI；点击右缘 **`3D`** 按钮即承接当前精确坐标与缩放平滑仰起切入 `Weidu3DCityCanvas.vue`（全城 `37,071` 栋实测建筑与 `14` 处分层地标统一优化为浅灰建筑白模色阶、白底双层路网与原生离线中文路名、水系与绿地），；站点使用去重数据，远景显示轮廓和时段状态，近景逐车位排布并支持点击查询。室内站按所属建筑打开悬停剖视。同时在 3D 模型上立体呈现**新增选址暖橙 3D 缓冲光幕与矢车菊蓝 3D 待建设台地**（支持在 3D 内直接点击蓝区落点建站或点击站点联动详情抽屉），点击 **`2D`** 即回平并同步坐标无缝切回高德平面地图 |
 | 服务监控（模块二） | `frontend/src/features/service/models/serviceNav.js`、`frontend/src/features/service/models/serviceHourlyCurve.js`、`frontend/src/features/service/models/serviceMap.js`、`frontend/src/features/service/models/serviceLiveStatus.js`、`frontend/src/features/service/models/serviceMonitoringSummary.js`、`frontend/src/features/service/models/serviceRoadNetwork.js`、`frontend/src/features/service/models/stationTwinSim.js`、`frontend/src/features/service/composables/useResizableCard.js`、`frontend/src/features/service/composables/useServiceMapLayers.js`、`frontend/src/features/service/components/ServiceLeftIsland.vue`、`frontend/src/features/service/components/ServiceStationDrawer.vue`、`frontend/src/features/service/components/StationGunTwinPanel.vue`、`frontend/src/features/service/components/ServiceHourlyCurveCard.vue`（与需求分析共享 `frontend/src/features/map/components/DemandMapCard.vue`） | 已完成 **Atlas × Felt 雾化悬浮岛架构**重构、**S06 多源融合路网速度及服务能力标注**、**S07 纯道路耗时（不计排队）单站/全区 10 分钟泰森分区**与 **2D 单站逐枪 5 态（在充/空闲/占位/故障/失联）+ 车辆 SOC 轻量数字孪生仿真状态机**接入：保留双模式顶栏（`上午 06:00–12:00`、分时路网情景、刷新与「情景估算」标签；固定 `10 分钟` 车程基线），主工作区为 **100% 全屏高德地图画布** + 顶部居中 Atlas 快捷模式胶囊（`单站服务区 / 全区服务分区 / 道路耗时`）+ 右下角 Atlas 可折叠雾化 `图例` 浮卡；左侧悬浮岛 `ServiceLeftIsland.vue`（`316px` Felt 雾化玻璃单容器，支持一键收起与右边缘拖宽，**「全区总览 / 图层视图」随内容自适应高度、「站点清单」定高顺畅滚动**）按「`全区总览`（默认激活：顶部发丝线 3 指标态势条 + 210° 敞口圆头分段供给仪表弧与 2×2 无框明细 + 无框发丝线三段式告警列表［左柔色图标徽标 / 中对象名与状态副标 / 右对齐核心读数］ + 6px 胶囊分段条与 3 列发丝线比例/路段量级 S06 路网态势）/ `站点清单`（顶部紧凑单行态势条 + 雾面检索与四态分段筛选 + 带微负荷进度条的轻盈站点清单）/ `图层视图`（服务区范围、路网瓶颈、站点显隐、底图与 3D 建筑）」三分段组织；右侧按需滑出单站详情抽屉 `ServiceStationDrawer.vue`（`336px`，支持左边缘拖宽，集中展示预估排队 Hero、2×2 符号化基础参数与入口导视、交直流估算枪位占用、内嵌 `StationGunTwinPanel.vue` 2D 逐枪 5 态/SOC 与 S04 轻量孪生推演［支持播放/暂停/+1分/倍速 `1×/5×/15×`/重置、5 态过滤、站级容量限流与单枪故障/失联/复归演练］、本站分区面积与可达面积指标、2×2 涵盖地标芯片）；底部双形态 `ServiceHourlyCurveCard.vue` 默认收起为 `52px` 居中悬浮时间轴播放条（24h 微柱滑轨 + `3px` 路网 TTI 拥堵色带），展开后为居中原地舒展的无白框轻雾层，顶栏采用精简双区防重叠布局（左侧 `24h 情景` + 可截断站名微标 + `单站/全区`；右侧 `负荷/排队/电价` + `周末/工作日对比` + 纯图标播放/收起）并提供真正联动的**「单站 vs 全区」双曲线对照（含闭站灰带）、`负荷率 / 排队时长 / 分时电价` 三态切换、`工作日 vs 周末` 紫色对比虚线及可一键跳转的「错峰 / 高峰」决策标签**；需求与服务能力差异的综合缺口分析留至模块三「新增选址」统一承接 |
-| 新增选址（模块三） | `scripts/lib/source-paths.mjs`、`scripts/data/build-site-selection-scenarios.mjs`、`scripts/lib/site-selection-router.mjs`、`scripts/lib/city3d-local-clip.mjs`、`frontend/src/features/sites/api/plansApi.js`、`frontend/src/features/sites/api/sitingApi.js`、`frontend/src/features/sites/models/siteSelection.js`、`frontend/src/features/sites/models/sitePostImpact.js`、`frontend/src/features/sites/models/site3dPreview.js`、`frontend/src/features/sites/models/site3dParams.js`、`frontend/src/features/sites/composables/useSiteMapLayers.js`、`frontend/src/features/sites/components/SiteLeftIsland.vue`、`frontend/src/features/sites/components/SiteCandidateDrawer.vue`、`frontend/src/features/sites/components/SiteBottomDock.vue`、`frontend/src/features/sites/components/SiteStationConfigModal.vue`、`frontend/src/features/sites/components/SiteLocal3DModal.vue`、`frontend/src/features/sites/components/Site3dParamsPanel.vue`、`frontend/src/features/sites/components/SiteParamsPanel.vue`、`frontend/src/features/sites/components/SitePlansModal.vue`（共享 `frontend/src/features/map/components/DemandMapCard.vue`） | 已升级为 **左岛导览与 24h 负荷测算 + 右抽屉「地区情况 / 可建与参数」双页 + 底栏局域六边形减压对比 + 局部 1km 3D 实景踏勘沙盘（极简 5 项主参数面板 + 右侧滑出 8 项高级参数抽屉） + 顶栏「方案库」PostgreSQL 持久化弹窗** 的一体化选址闭环：后端 `site-selection-router.mjs` 联合 S05 建筑（`1,194` 栋）、水体（`55` 处）与 OSM 真实用地/安全红线 `weidu-siting-context.geojson`（`91` 处居住区、`11` 处铁路/军事/墓园禁建区、加油站 `50m` 安全退距）及 `224` 处高德居住小区核心，对中大型站自动避让居住区内部（微型站允许社区边缘补盲）；同时 `city3d-local-clip.mjs` 接入归档资产 `08_魏都区3D城市建模`（`37,071` 栋实测建筑、`14` 处分层地标、`2,253` 条道路、`86` 条水系、`408` 块绿地），通过 `/api/city3d/local-scene` 提供 1km 半径毫秒级裁切；顶栏新增「方案库」按钮弹出 `SitePlansModal.vue`（经 `plansApi.js` 与 Vite 代理直连 FastAPI `/api/plans`），支持一键保存当前地图方案到 PostgreSQL、按情景筛选、关键词模糊搜索、分页翻页、行内 `PATCH` 改备注与 `DELETE` 删除，并针对 `502`/`503`/`422` 给出清晰中文反馈；前端在右抽屉头部与底部看板收起/展开态均提供 `3D 踏勘` 入口，点击弹出 `SiteLocal3DModal.vue`（独立离线 MapLibre GL JS WebGL 引擎，零外部瓦片依赖），在 1km 真实 3D 建筑群中按当前 `stationConfig` 参数化渲染拟建充电站多层 3D 体块（硬化地坪 / 桩岛 / 逐个充电桩柱 / 钢立柱 / 光伏雨棚 / 箱变）并叠加所在六边形与主减压方向虚线，支持场景内直接左键拖动拟建站棚旋转朝向、切换 3 套建筑设色（`功能分区 / 建筑高度 / 规划白模`）与 3 套踏勘视角（`近景站棚 / 街区环览 / 总平俯视`），以及点击任意 3D 建筑/地标查看实名与高度；3D 左侧由 `Site3dParamsPanel.vue` 承接极简参数面板（主面板仅保留「场景预设 / 充电枪数 / 单枪功率 / 缓冲区半径 / 总预算上限」5 项核心控制及底部实时估投/回本/减压状态条，其余「站型规模 / 用地合作模式 / 参考地价上限 / 既有站避让半径 / 配变负荷上限 / 高峰排队上限 / 国标剔除 / 恢复默认」8 项收进右侧滑出高级参数抽屉，完整适配浅色 Felt 与 Atlas 炭黑暗夜双主题）；底部 `SiteBottomDock.vue` 保留 48px 居中胶囊 ↔ 展开磨砂双形态外壳及 `3D 踏勘` / `自动寻优` 按钮，将空间前后对比升级为主地图内置可拖拽的 `SiteCurtainOverlay.vue`（「建前现状 ← 卷帘 → 建后实景」）；右侧 `SiteCandidateDrawer.vue` 完整保留「地区情况 / 可建与参数（`SiteParamsPanel.vue`）」双页与老站详情分支 |
+| 新增选址（模块三） | `scripts/lib/source-paths.mjs`、`scripts/data/build-site-selection-scenarios.mjs`、`scripts/lib/site-selection-router.mjs`、`scripts/lib/city3d-local-clip.mjs`、`frontend/src/features/sites/api/plansApi.js`、`frontend/src/features/sites/api/sitingApi.js`、`frontend/src/features/sites/models/siteSelection.js`、`frontend/src/features/sites/models/sitePostImpact.js`、`frontend/src/features/sites/models/site3dPreview.js`、`frontend/src/features/sites/models/site3dParams.js`、`frontend/src/features/sites/models/site3dDispatch.js`、`frontend/src/features/sites/composables/useSiteMapLayers.js`、`frontend/src/features/sites/components/SiteLeftIsland.vue`、`frontend/src/features/sites/components/SiteCandidateDrawer.vue`、`frontend/src/features/sites/components/SiteBottomDock.vue`、`frontend/src/features/sites/components/SiteStationConfigModal.vue`、`frontend/src/features/sites/components/SiteLocal3DModal.vue`、`frontend/src/features/sites/components/Site3dParamsPanel.vue`、`frontend/src/features/sites/components/Site3dSurveyDispatchPopover.vue`、`frontend/src/features/sites/components/SiteParamsPanel.vue`、`frontend/src/features/sites/components/SitePlansModal.vue`（共享 `frontend/src/features/map/components/DemandMapCard.vue`） | 已升级为 **左岛导览与 24h 负荷测算 + 右抽屉「地区情况 / 可建与参数」双页 + 底栏局域六边形减压对比 + 局部 1km 3D 实景踏勘沙盘（同步主界面最新城市/充电站 3D 建模、顶栏独立电话按钮派人核验闭环、进入默认收起全部面板、缩放与指北针右下角独立停靠） + 顶栏「方案库」PostgreSQL 持久化弹窗** 的一体化选址闭环：后端 `site-selection-router.mjs` 联合 S05 建筑、水体与 OSM 真实用地/安全红线完成可建轮廓评估；`city3d-local-clip.mjs` 与 `backend/city3d_clip.py` 提供 `/api/city3d/local-scene` 1km 毫秒级裁切；`SiteLocal3DModal.vue` 已同步主界面 `Weidu3DCityCanvas.vue` 最新建模能力（`city3dDetails.js` 建筑窗带/屋檐/屋顶设备间/行道树/指数路宽与精细用地水系、`xuduDistrict.js` 许都大剧院、`city3dPlacement.js` + `city3dStations.js` 开放式 3D 充电站地坪/逐枪充电桩/在充车辆/编号胶囊与 `districtDetailLayer.js` Three.js 曲面车辆与枪线，单页上限 16 个车位并在超过 16 枪时显示明确提示，同时联动主界面 `map3dConfig` 光照、楼高倍率、透明度、图层开关与暗夜主题）；顶栏移除 360° 环绕，将「卫星实景」与外业派验拆分为独立底图开关和独立电话图标按钮 `.phone-dispatch-btn`，点击打开精简版 `Site3dSurveyDispatchPopover.vue`（仅展示派驻人员、核验重点、到场时限与选填备注，支持一键复制勘探信息及经 `POST /api/collab/surveys/dispatch` 发送派单与 3D 机位快照）；缩放 `+`/`−` 与指北针移至右下角 `.viewport-nav-dock`，进入 3D 踏勘时左参数面板、右侧勘验抽屉、2D 参考小地图与所有浮层默认收起，保证首屏视野通透 |
 | 供需、时段、布局与道路规划 | `scripts/lib/road-speed-model.mjs`、`scripts/data/build-road-speed-scenarios.mjs`、`scripts/lib/voronoi-grid.mjs`、`scripts/data/build-service-voronoi-10min.mjs`、`scripts/data/build-site-selection-scenarios.mjs`、`scripts/lib/site-selection-router.mjs`（参考：`frontend/src/features/planning/`、`backend/core/`、`backend/api/`） | 已基于 `02_研究区基础数据/roads/`（2,987 条 OSM 道路、16,804 节点、28,705 有向边）融合 CJJ37-2012/道交法实施条例、许昌绿波带与商圈老城堵点资料及高德 1,993 POI/225 交通政府设施（GCJ-02→WGS84 纠偏），完成 8 情景路网速度、182 网格 10 分钟有向 OD 覆盖与 247 站服务能力标注生成（`S06_20261124`），在 `60 m` 精细采样场（`25,022` 点）上生成零锯齿 8 情景路网泰森多边形与光滑等时圈（`S07_20261124`），并基于同一纯道路有向图构建 8 情景新增选址 L01 数据（`L01_20261124`）及实时 1km 圈选 Marching Squares 可建轮廓与参考地价估算服务 |
 | 充电设施目录与双碳扩展 | 参考：`frontend/src/features/stations/`、`frontend/src/features/carbon/`、`backend/catalog/` | 后续扩展，保留旧版参考 |
-| 数据路径入口 | `backend/paths.py`、`scripts/lib/source-paths.mjs`、`scripts/lib/region-validator.mjs`、`scripts/data/validate-region.mjs`、`scripts/data/import-region.mjs`、`scripts/lib/region-etl.mjs`、`frontend/vite.config.js`、`docs/多城市数据导入规范.md` | 全部只读业务数据接口、3D 城市图层（`/api/city3d/*`）与选址实时评估（`/api/site-selection/evaluate-point`、`buildable-overview`）均已统一迁入 FastAPI 并启用 GZip 压缩与可选 `?bbox=` 视口裁剪；`backend/paths.py` 与 `source-paths.mjs` 支持 `regions.json` 多研究区注册表、大城市自适应尺度字段（`scale_tier`、`is_large_city`、`analysis_grid_side_m`）及 `?region=` 受控白名单路由；新增 `validate-region.mjs` 导入前体检、流式 `shapefile-reader.mjs`、多源反向 Dijkstra ETL 与 `region_summary.json` 极速跨区对比，PostGIS `charging_stations` 支持按 `region_id` 分区入库（`python -m backend.import_stations --region/--all`）；规范文档与模板见 [多城市数据导入规范](docs/多城市数据导入规范.md) |
+| 数据路径入口 | `backend/paths.py`、`backend/region_intake.py`、`backend/region_collectors.py`、`backend/region_ai_intake.py`、`backend/routers/region_intake.py`、`scripts/lib/source-paths.mjs`、`scripts/lib/region-validator.mjs`、`scripts/data/validate-region.mjs`、`scripts/data/import-region.mjs`、`scripts/data/clip-local-osm.mjs`、`scripts/lib/region-etl.mjs`、`frontend/vite.config.js`、`frontend/src/features/sites/api/regionIntakeApi.js`、`frontend/src/features/sites/components/RegionImportWizard.vue`、`frontend/src/features/sites/components/RegionBoundaryDrawModal.vue`、`docs/多城市数据导入规范.md` | 全部只读业务数据接口、3D 城市图层（`/api/city3d/*`）与选址实时评估（`/api/site-selection/evaluate-point`、`buildable-overview`）均已统一迁入 FastAPI 并启用 GZip 压缩与可选 `?bbox=` 视口裁剪；`backend/paths.py` 与 `source-paths.mjs` 支持 `regions.json` 多研究区注册表、大城市自适应尺度字段（`scale_tier`、`is_large_city`、`analysis_grid_side_m`）及 `?region=` 受控白名单路由；新增 `validate-region.mjs` 导入前体检、流式 `shapefile-reader.mjs`、多源反向 Dijkstra ETL 与 `region_summary.json` 极速跨区对比，PostGIS `charging_stations` 支持按 `region_id` 分区入库（`python -m backend.import_stations --region/--all`）；**已完整上线「方案与导入」双标签新地区资料导入工作台（闭环 A + B + C 全部完成）**（`/api/region-intake/*` + `RegionImportWizard.vue` + `RegionBoundaryDrawModal.vue`：支持输入地区创建草稿、官方域名白名单与自定义网站配置、一键从 DataV/高德 Web API/本地省域 SHP/OSM Overpass 拉取空间资料、地图手绘/框选边界并自动 GCJ-02→WGS84 纠偏、官方白名单合规抓取 + AI 带原文摘录与 URL 核验抽取指标、自然语言模拟需求解析与透明模拟补齐、已有地区单文件渐进替换重算 ETL，以及全链 `provenance.json` 溯源）；规范文档与模板见 [多城市数据导入规范](docs/多城市数据导入规范.md) |
 | Python 后端与开发代理（B1–B17） | `backend/main.py`、`backend/routers/*`（`auth.py`、`data.py`、`siting.py`、`plans.py`、`spatial.py`、`ai.py`、`error_reports.py`）、`backend/auth.py`、`backend/paths.py`、`backend/demand.py`、`backend/coverage.py`、`backend/siting.py`、`backend/site_eval.py`、`backend/city3d_clip.py`、`backend/db.py`、`backend/plans.py`、`backend/spatial.py`、`backend/import_stations.py`、`backend/ai.py`、`backend/error_reports.py`、`backend/.env.example`、`backend/requirements.txt`、`frontend/vite.config.js`、`pytest.ini`、`tests/backend/`（参考：`weidu-ev-webgis/backend/`） | 已在独立虚拟环境 `backend/.venv` 中建成 FastAPI + uvicorn + PostgreSQL/PostGIS 后端（`npm run dev:backend` 监听 `0.0.0.0:8000`，`npm run start:prod` 单进程托管 `frontend/dist`）：1）`backend/routers/data.py` 承接 `GET /api/health`（数据库/PostGIS/资产真探活）、全部只读业务数据接口、3D 图层 `/api/city3d/layer` 与 1km 局部裁剪 `/api/city3d/local-scene`；2）`backend/routers/siting.py` 承接 `POST /api/coverage`、`POST /api/siting/greedy`、`POST /api/siting/optimize`（带预算/配变/排队硬约束与零依赖分支定界全局精确求解对照）与实时评估 `/api/site-selection/evaluate-point`、`buildable-overview`；3）`backend/db.py` 使用 `ThreadedConnectionPool` 连接池，支撑 `backend/plans.py`（`/api/plans` CRUD + `snapshot JSONB`）、`backend/auth.py`（`user_sessions` 会话表 + Cookie Session 鉴权）与 `backend/error_reports.py`（移动端报错单）；4）`backend/spatial.py` 接入 PostGIS `GIST` 空间索引与 `GET /api/stations/nearby`；5）`frontend/vite.config.js` 统一通过 `'/api': 'http://127.0.0.1:8000'` 代理转发；已并入 `npm run test:backend` 与 `npm run quality` |
 | 质量检查与 AI 产物外置 | `scripts/checks/check-structure.mjs`、`scripts/checks/code-quality.mjs`、`.gitignore` | `npm run quality` 已接入项目结构、生产构建、前端单测与后端 `pytest` 四项检查并验证通过；检查报告与 AI 辅助记录外置到 `../ChargeLink_AI/`；`.codex/hooks.json` 参考配置外置保存，仓库内自动 Stop hook 尚未启用 |
 | 移动端报错单（CL-PROTO/1.0） | `backend/qr_svg.py`、`backend/error_reports_bridge.py`、`backend/error_reports.py`、`backend/routers/error_reports.py`、`backend/main.py`、`frontend/src/features/auth/api/errorReportsApi.js`、`frontend/src/features/auth/components/ErrorReportsPanel.vue`、`frontend/src/features/auth/components/UserProfileCarrowModal.vue`、`frontend/src/shared/layout/TopNavBar.vue`、`tests/backend/test_error_reports.py`、`tests/frontend/error-reports-api.test.mjs` | 已将手机端 `CL-PROTO/1.0` 实时报错通道完整合并至主项目「报错单」系统：`npm run dev:backend` 绑定 `0.0.0.0:8000` 并为 `/api/v1/*` 与 `/api/mobile/*` 放行局域网/Capacitor 跨域；支持 6 位 `Pair Token` 配对码、纯 Python 矢量配对二维码（`/api/error-reports/pair-qr.svg`）、`X-Idempotency-Key` 幂等去重、现场拍照落盘预览、SSE 毫秒推送（`/api/error-reports/events/stream`）与提示音、三步状态机流转（`OPEN → ACKED → DISPATCHED → RESOLVED`）并同步回手机端「近期上报进度」，同时兼容一键导入 `ChargeLink_AI/shared-fault-reports.json` 历史工单及 `8090` 桥接透传；桌面端通过顶部导航栏「报错单」直达快捷按钮（含未读数徽标）一键打开查看 |
-| 站点回传协同台（v13 六模块雾化工作台 · 真实实景与 Z17 卫星双模封面 · 真实 2D/3D 联动 · CL-OPS-STD v1.0 跨模块标准 · 手机端全双工实时互联） | `frontend/src/features/inbox/models/stationInboxModel.js`、`stationCoverMatcher.js`、`stationCoverAssets.js`、`operationalImpactStandard.js`、`frontend/src/assets/station-covers/*`、`frontend/src/features/inbox/composables/useStationInboxState.js`、`frontend/src/features/inbox/components/StationInboxWorkspace.vue`、`InboxOverviewGallery.vue`、`InboxStationDetail.vue`、`InboxSpatialStage.vue`、`InboxTriageView.vue`、`InboxTasksView.vue`、`InboxOpsViews.vue`、`StationInboxModals.vue`、`InboxPageScopeSelect.vue`、`InboxRoleIcon.vue`、`frontend/src/features/map/composables/useOperationalImpactOverlay.js`、`DemandMapCard.vue`、`useServiceMapLayers.js`、`useDemandMapLayers.js`、`ServiceLeftIsland.vue`、`ServiceStationDrawer.vue`、`DemandLeftIsland.vue`、`DemandGridDrawer.vue`、`SiteLeftIsland.vue`、`SiteCandidateDrawer.vue`、`frontend/src/App.vue`、`tests/frontend/station-inbox-model.test.mjs`、`operational-impact-standard.test.mjs` | 已按 v13 方案升级为独立六模块站点回传协同台（`activeTab === 'inbox'`，`#/collab/inbox`）、接入真实影像/卫星双模封面、建立全站统一运营封锁联动标准（**CL-OPS-STD v1.0**）并打通 **PC ↔ 手机端全双工实时互联**：1）**真实影像与 Z17 卫星双模封面**：移除卡片墙与站点详情顶栏的 SVG 几何蓝图占位，内置 5 类写实建筑纪实摄影封面并支持卡片墙/详情页一键切换高德 Z17 卫星航拍；2）**精选约 20 条多类型运营基线与单枪符号化处置台**；3）**2D 固定单行 HUD 与 3D 异常站直飞**；4）**CL-OPS-STD v1.0 四模块实时联动**（服务 10 分钟覆盖收缩、≥ 3 次常障 800m 需求受抑、选址双因子动态加权）；5）**PC ↔ 手机端全双工 `CL-PROTO/1.0` + 双端 SSE 闭环**：`App.vue` 在 `#/collab/inbox` 保活全局 `EventSource` 并将手机端实时事件（`fault.created/updated/deleted`、`bay_lock.created/updated`、`survey.created/dispatched/returned/updated`、`dispatch.pushed/acked`）实时注入工作台；PC 侧外业勘察派发、运维派单、车主锁桩/领券改道推送、枪位封锁/解封均落盘后端 PostgreSQL 并经 SSE 同步至手机 PWA（`0.0.0.0:8090` 桥接透传）与 Android APK；「通道与规则」内置后端真矢量配对二维码（`/api/error-reports/pair-qr.svg`）、局域网直连地址一键复制与 APK 下载；6）**无障碍与低风险细节加固（第一批 T1–T7）**：补齐全模块 `2px` `:focus-visible` 焦点环、`prefers-reduced-motion` 降级、弹窗半透暗遮罩与实色表面、Hover 子栏实色避让顶栏与状态条、2D 弹卡实色底+标题省略+独立坐标行、多视图分场景空态及 4 处滚动容器 24px 底部渐隐；7）**设计系统收口（第二批步骤 1–5）**：暗夜选择器切换为 `:global(:root[data-theme="dark"] .inbox-v13-shell)` 与全站根属性统一联动；表面/文字/边框/状态色/圆角（卡片 `12px`、控件 `8px`）均映射至全站 `style.css` token（保留克制强调色、侧栏 `20px` 与蓝/杏黄柔和背景光晕）；保持 `13px` 根字号并将 10/11px 中文标签统一提至 `12px`；清理 30 个零引用历史 `--ib-*` 变量（总声明由约 328 条收敛至 236 条、`UNUSED = 0`）；8）**横向列表排列与纯图标空间切换**：总览顶栏切换组升级为 4 枚纯图标按钮（`卡片视图 / 列表视图 / 2D 地图 / 3D 站网`，图标配 `data-ib-tip` 和 `aria-label`）；新增横向 `列表视图`（外边圆角、内部浅灰、外部阴影；首字圆形头像按 6 类真实站型分色；站名限 6 字内超长省略并悬停即时浮现完整站名，后续站型功率、营业时段、微缩枪位条、空闲统计与异常状态逐列严齐） |
+| 站点回传协同台（v13 六模块雾化工作台 · 真实实景与 Z17 卫星双模封面 · 真实 2D/3D 联动 · CL-OPS-STD v2.0 跨模块标准 · 手机端全双工实时互联） | `frontend/src/features/inbox/models/stationInboxModel.js`、`stationCoverMatcher.js`、`stationCoverAssets.js`、`operationalImpactStandard.js`、`stationReliability.js`、`useStationReliability.js`、`frontend/src/assets/station-covers/*`、`frontend/src/features/inbox/composables/useStationInboxState.js`、`frontend/src/features/inbox/components/StationInboxWorkspace.vue`、`InboxOverviewGallery.vue`、`InboxStationDetail.vue`、`InboxSpatialStage.vue`、`InboxTriageView.vue`、`InboxTasksView.vue`、`InboxOpsViews.vue`、`StationInboxModals.vue`、`InboxPageScopeSelect.vue`、`InboxRoleIcon.vue`、`frontend/src/features/map/composables/useOperationalImpactOverlay.js`、`DemandMapCard.vue`、`useServiceMapLayers.js`、`useDemandMapLayers.js`、`ServiceLeftIsland.vue`、`ServiceStationDrawer.vue`、`DemandLeftIsland.vue`、`DemandGridDrawer.vue`、`SiteLeftIsland.vue`、`SiteCandidateDrawer.vue`、`frontend/src/App.vue`、`tests/frontend/station-inbox-model.test.mjs`、`operational-impact-standard.test.mjs` | 已按 v13 方案升级为独立六模块站点回传协同台（`activeTab === 'inbox'`，`#/collab/inbox`）、接入真实影像/卫星双模封面、建立全站统一运营封锁联动标准（**CL-OPS-STD v2.0**）并打通 **PC ↔ 手机端全双工实时互联**：1）**真实影像与 Z17 卫星双模封面**：移除卡片墙与站点详情顶栏的 SVG 几何蓝图占位，内置 5 类写实建筑纪实摄影封面并支持卡片墙/详情页一键切换高德 Z17 卫星航拍；2）**精选约 20 条多类型运营基线与单枪符号化处置台**；3）**2D 固定单行 HUD 与 3D 异常站直飞**；4）**CL-OPS-STD v2.0 四模块实时联动**（设备与秩序分开评估、需求固定、通勤计入风险分钟、选址仅补长期可靠缺口）；5）**PC ↔ 手机端全双工 `CL-PROTO/1.0` + 双端 SSE 闭环**：`App.vue` 在 `#/collab/inbox` 保活全局 `EventSource` 并将手机端实时事件（`fault.created/updated/deleted`、`bay_lock.created/updated`、`survey.created/dispatched/returned/updated`、`dispatch.pushed/acked`）实时注入工作台；PC 侧外业勘察派发、运维派单、车主锁桩、领券及到站决策推送、枪位封锁/解封均落盘后端 PostgreSQL 并经 SSE 同步至手机 PWA（`0.0.0.0:8090` 桥接透传）与 Android APK；「通道与规则」内置后端真矢量配对二维码（`/api/error-reports/pair-qr.svg`）、局域网直连地址一键复制与 APK 下载；6）**无障碍与低风险细节加固（第一批 T1–T7）**：补齐全模块 `2px` `:focus-visible` 焦点环、`prefers-reduced-motion` 降级、弹窗半透暗遮罩与实色表面、Hover 子栏实色避让顶栏与状态条、2D 弹卡实色底+标题省略+独立坐标行、多视图分场景空态及 4 处滚动容器 24px 底部渐隐；7）**设计系统收口（第二批步骤 1–5）**：暗夜选择器切换为 `:global(:root[data-theme="dark"] .inbox-v13-shell)` 与全站根属性统一联动；表面/文字/边框/状态色/圆角（卡片 `12px`、控件 `8px`）均映射至全站 `style.css` token（保留克制强调色、侧栏 `20px` 与蓝/杏黄柔和背景光晕）；保持 `13px` 根字号并将 10/11px 中文标签统一提至 `12px`；清理 30 个零引用历史 `--ib-*` 变量（总声明由约 328 条收敛至 236 条、`UNUSED = 0`）；8）**横向列表排列与纯图标空间切换**：总览顶栏切换组升级为 4 枚纯图标按钮（`卡片视图 / 列表视图 / 2D 地图 / 3D 站网`，图标配 `data-ib-tip` 和 `aria-label`）；新增横向 `列表视图`（外边圆角、内部浅灰、外部阴影；首字圆形头像按 6 类真实站型分色；站名限 6 字内超长省略并悬停即时浮现完整站名，后续站型功率、营业时段、微缩枪位条、空闲统计与异常状态逐列严齐） |
 | AI 地图助手（5 工具闭环 + S04 口径对齐） | `backend/demand.py`、`backend/ai.py`、`backend/routers/ai.py`、`backend/main.py`、`backend/.env.example`、`frontend/src/features/ai/api/aiApi.js`、`frontend/src/features/ai/components/AiAssistantPanel.vue`、`frontend/src/shared/layout/TopNavBar.vue`、`frontend/src/features/map/components/DemandMapCard.vue`、`frontend/src/App.vue`、`tests/backend/test_ai.py`、`tests/frontend/ai-api.test.mjs` | 已完成 AI 地点定位、周边查站、网格需求/盲区诊断、S04 同口径选址推荐与方案直接入库闭环：1）新增 `backend/demand.py` 严格复刻前端 500m 六边形网格与 S04 相对需求指数算法；2）`backend/ai.py` 修复 `run_siting_plan_for_ai` 对齐 S04 需求权重，并提供 `locate_place`（地名检索）、`query_nearby_stations`（PostGIS 优先 + GeoJSON 降级查站）、`inspect_grid_demand`（分情景网格需求/盲区排查）、`generate_siting_plan`（贪心选址）与 `save_siting_plan`（保存至 PostgreSQL 方案库）5 个工具（支持最多 3 轮工具链调用，未配置密钥返 `503`，上游异常返 `502`）；3）`backend/routers/ai.py` 开放受 `require_auth` 保护的 `POST /api/ai/chat`；4）前端 `AiAssistantPanel.vue` 与 `App.vue` 联动渲染 `fly_to`、`nearby_stations`、`demand_grids`、`siting_plan`（含一键「存入方案库」）与 `plan_saved`（含「查看」跳转方案库）动作卡片 |
 
 ## 每轮如何学习与记录
@@ -327,9 +565,13 @@ L01 v3 的八组资产位于 `Cl资产整理/99_新数据待整理/魏都区新�
 ### 站点回传协同台（v13 六模块极简工作台 · Hover 悬浮子栏 · 真实 2D / 3D 联动）执行流程
 
 ```text
-① 用户点击全局左侧工具栏「站点回传」或直达 `#/collab/inbox`（SiteLeftToolRail.vue → App.vue selectTab('inbox')）
-   → App.vue 切换 activeTab = 'inbox'，隐藏 TopNavBar / SiteLeftToolRail 并挂载 StationInboxWorkspace.vue
-   → watch([activeTab, isAuthed]) 并行触发 refreshCollabState() 与 inboxState.loadPairInfo()
+① 登录后 App.vue 在浏览器空闲时预取工作台、服务分析和需求分析的入口模块，节流量模式下跳过预取
+   ├─ 点击「站点回传工作台」→ SiteLeftToolRail.vue 发出 select-tab → App.vue 的 selectTab('inbox') 更新页签和地址
+   └─ 直达或前进后退 → syncHashFromUrl 校验登录状态并匹配 #/collab/inbox
+   ↓ activeTab = 'inbox'
+   ├─ 共享 DemandMapCard 保留地图实例，清理选址图层。useServiceMapLayers 在页签和选站状态就绪后统一更新标记
+   ├─ 隐藏 TopNavBar 和 SiteLeftToolRail，挂载 StationInboxWorkspace.vue。进入 3D 视图才加载三维画布
+   └─ App.vue 监听页签和登录状态，并行触发 refreshCollabState() 与 inboxState.loadPairInfo()
       ├─ useMobileCollabState.js 拉取 GET /api/error-reports、/api/collab/bay-locks、/api/collab/surveys 与 /api/collab/dispatch
       ├─ App.vue 收到 SSE → applyLiveCollabEvent() 写入共享状态，快照返回时合并请求期间到达的更新与删除
       └─ handleLiveMobileEvent() 记录新回传的到达提示，App.vue 继续展示全局来信提醒
@@ -348,16 +590,17 @@ L01 v3 的八组资产位于 `Cl资产整理/99_新数据待整理/魏都区新�
    │   └─ 左上角闪电图标直达主地图（`#/monitoring/stations`）；顶栏右侧「主图」与「导出」采用 32×32px 线性 SVG 符号按钮；原黑色背景的顶部值班条、站点详情头带与底部「运营图表」双卡统一改用「雾化浅底 + 1.5px 黑色边框（暗夜半透亮边）」替代，右侧「移动端信息」保留原版白底黑边角色胶囊与极轻角色晕染卡片
    ├─ 模块一「站点实况」（InboxOverviewGallery.vue → InboxStationDetail.vue）：
    │   ├─ 宽幅 3 列异常站卡片墙（实景影像 / 高德 Z17 卫星航拍双模封面，原版雾化瓷白角标、8px 黑白单色微缩枪位条与报错胶囊；已全面取消无关紧要的「封面异常 / 误传封面」纠错项）、列表、2D 高德地图、3D 魏都城市站网四种视图切换；右栏选定角色时在标题旁呈现可一键清除的「按右侧「XX」筛选 ×」提示
-   │   ├─ 进站（L2）显示黑框雾化站头（支持切卫星/实景与灯箱放大）+ 自适应逐枪矩阵（`<=12` 枪 4 列舒展卡、`13~36` 枪 6 列紧凑小卡、`>36` 枪 8 列微缩卡，窄屏容器自动降列防拥挤）+ 默认收起的「运营图表」按需展开双黑框卡；点击单枪后左侧显示状态和充电参数，右侧合并处置与实拍，回执单独保留
+   │   ├─ 进站（L2）→ 站头可切换卫星图和实景，运营图表默认收起。枪位总览按全站枪数调整卡片密度，默认最多显示 16 枪
+   │   ├─ 点击单枪 → 顶部枪号条可展开或收起，选中枪号保持可见。下方同行排列实拍、状态、读数和处置按钮，有回执时可展开查看
    │   ├─ ① 站网或单站切入 3D → InboxSpatialStage.vue 发出 toggle-fullscreen → StationInboxWorkspace.vue 切换工作区全屏，布局更新后 resize，Esc 退出
    │   ├─ ② 点选三维车位 → 按 stationId 和 bayNumber 匹配快照 → 显示枪号、情景电量、当前功率和额定功率。视角和状态图标支持悬停及键盘焦点提示
-   │   ├─ ③ 点击「处置与实拍」→ fix-bay → openStation 或 selectBay → 离开全屏并聚焦同一枪位及关联工单，stationInboxModel.js 将 photo_urls 与 after_photo_urls 分别标记为现场和修后实拍，无照片时显示空态
-   │   └─ 纠偏与高危二次确认经 StationInboxModals.vue 无模糊、无灰暗遮罩清晰悬浮弹窗完成 → 同步后端接口与 SSE 回推手机端、更新 bayOverridesFor3D 与单步撤销 Toast
+   │   ├─ ③ 点击「处置与实拍」→ fix-bay → openStation 或 selectBay → 离开全屏并聚焦同一枪位及关联工单，stationInboxModel.js 将 photo_urls 与 after_photo_urls 分别标记为现场和修后实拍，无照片时省略图片区
+   │   └─ StationInboxModals.vue 负责派单、通知及封枪确认 → 封枪单收到有效修复报告后开放验收 → 电脑端确认修复、后端结单成功后解除该单封锁
    ├─ 模块二「回传处理单」（InboxTriageView.vue）：简洁左右主从布局（左列精炼清单 + 右列单页核验与处置卡，聚焦枪号冲突与围栏漂移等真实运营异常，同步处理备注回手机端），角色筛选跟随右栏不重复渲染
    │   └─ 点击「定位现场」→ openRecordContext(recordId) → InboxStationDetail.vue 显示同一工单的「现场运维」
    │       ├─ 枪号匹配时聚焦对应枪位，站点级工单保留站点操作
    │       └─ 点击确认、派修或结单 → handleTriageStatusUpdate() 通过 PATCH /api/error-reports/{id} 写回，后端成功后更新状态并经 SSE 回传
-   ├─ 模块三「协同工单」（InboxTasksView.vue）：自适应工单网格，支持指派/验收/催办/转派与跳枪定位，角色筛选跟随右栏
+   ├─ 模块三「协同工单」（InboxTasksView.vue）：按右栏角色筛选，点击行展开详情并追踪原始回传、站点、枪位和目标站，保留指派、验收、催办与转派
    ├─ 模块四「候选地块核验」（InboxOpsViews.vue plots）：GPS 围栏偏移量尺判定（fenceMaxOffset），支持采纳/退回并飞移 2D 地图
    ├─ 模块五「值班复盘」（InboxOpsViews.vue review）：4 项 KPI、异常站点排行条、交接摘要纯文本复制与 JSON 快照导出
    └─ 模块六「通道与规则」（InboxOpsViews.vue bridge）：后端真矢量配对二维码（`/api/error-reports/pair-qr.svg`）、SSE 断连/冷启动演示开关、可调同枪门槛（ownerGate）与围栏阈值及 6 项核心演练触发器
@@ -408,6 +651,10 @@ L01 v3 的八组资产位于 `Cl资产整理/99_新数据待整理/魏都区新�
 
 | 日期 | 功能或任务 | 结构与说明同步 | 验证结果 | 状态 |
 | --- | --- | --- | --- | --- |
+| 2026-12-17 | CL-RFC-5 | 来源分流、到站决策及设备回执、封枪逐单验收、占位直接派清场 | 结构引用 447 条、Vite 生产构建、前端 226 项、后端 174 项（含隔离 PostgreSQL 17）通过。移动端补丁重建、类型检查、生产构建、17 项单测及模拟操作通过。未做真机联调。 | 本地验证 |
+| 2026-12-16 | DeepSeek 协作审查 | 新增按需审查、讨论和排错脚本，触发方式写入 AGENTS.md | 虚构代码真实审查及 Node 复验通过。结构 411 条、生产构建、前端 209 项、后端 134 项（含 19 项协作脚本测试）通过 | 讨论和排错使用模拟测试 |
+| 2026-12-16 | Android AI 对话与独立预览 | 文字发送与输入法选词分开处理，左下角统一停止，新增独立网页和下载入口 | 结构 411 条、前端 209 项、后端 115 项、几何 13 项、移动类型、生产构建、触摸与输入法模拟、APK 签名和桥接下载校验通过 | 安卓真机输入法、真实语音和模型联调待验 |
+| 2026-12-16 | Android 调度追踪与工作台 | PC 调度补充坐标，手机新增分类弹窗、追踪、按压反馈和本机账号。详见 [执行与复现](docs/learning/2026-12-16-移动调度追踪.md) | 结构 400 条、前端 207 项、后端 96 项、双端构建、手机类型与模拟交互、APK 签名通过 | 统一检查受 Git EPERM 限制，真机和 PC 联调待验 |
 | 2026-12-12 | 3D 全屏、枪位点选与处置 | 站网与单站支持工作区全屏。点选后可直接查看充电情景并进入同枪位的处置与实拍页，视角和状态按钮支持悬停与键盘提示。[交互记录](docs/learning/2026-12-12-现场运维与移动端来信.md) | 前端 175 项、后端 85 项、结构检查、生产构建通过。Vite 页面及组件请求成功。模拟组件事件验证跨站点选、全屏切换、照片预览及失败提示 | 统一检查受 Git 子进程 EPERM 阻断，桌面浏览器实景待验 |
 | 2026-12-12 | 现场运维与移动端来信 | 定位后的站点详情直接处理当前工单。右栏实时展示真实回传并按严重度提示，合并快照时保留在途 SSE 更新。详见 [现场运维与移动端来信](docs/learning/2026-12-12-现场运维与移动端来信.md) | 前端 174 项、后端 85 项、结构和生产构建分项通过，另用模拟 SSE 核对目标枪位、分级与独立计时。统一检查因 Git 子进程 EPERM 中断 | 桌面浏览器及手机实测待验证 |
 | 2026-12-12 | 全区行驶车流与分时排队 | 新增道路实例绘制、站内先到先服务排程、15 分钟推演、峰值与最长队列定位 | 前端 173 项、后端 85 项、结构与构建分项通过，统一检查受限 | 离线验证完成，浏览器待验 |
@@ -668,17 +915,20 @@ L01 v3 的八组资产位于 `Cl资产整理/99_新数据待整理/魏都区新�
    ├─ 成功 → onCollabRefresh() → saveUndoSnapshot → setBayOverride 改枪位 → 写 tone='ok' 回执「已执行「X」（已直推手机端）」
    └─ 失败 → reportNotifyFailure 写 tone='danger' 回执「未执行「X」」+ 原因，枪位状态保持原样（延锁找不到 ACTIVE 锁桩时直接拒绝）
 ↓
-② 用户点「标记已解决 / 标为误报 / 恢复空闲 / 解封 / 释放 / 核销」
-   → removeResolvedRecords 先 collectInboxRecordsForCleanup 算出要清的记录
-   → 并行 DELETE /api/error-reports/{id} 与 PATCH /api/collab/bay-locks/{ref}（action='release'）
-   ├─ 全部成功 → 清理 dismissedRecordIds / localRecords / allBackendReports / 枪位 conflict·rec / 本地任务，返回 { ok: true, errors: [] }
-   └─ 任一失败 → showToast「后端未同步，本地记录保持不变 · <原因>」并返回 { ok: false, errors }，调用方不再写成功回执与成功横幅
+② 用户在 InboxStationDetail.vue 选中枪位 → 读取同站同枪工单
+   ├─ 占位 → 派清场单或提醒挪车，回执在独立页签
+   ├─ 封枪 → submitStateControl 写入 bay_sealed，失败保留原状态
+   │   ├─ 无有效修复报告 → 不提供解封、快捷切换或 3D 复位
+   │   └─ 有修后实拍及维修动作或说明，提交有效 → 打开验收弹窗 → 照片加载成功后值班员确认修复
+   │       → PATCH /api/error-reports/{id} → _check_bay_release 锁定并检查原工单
+   │       ├─ 失败 → 保持封枪，可重试
+   │       └─ 成功 → 仅解除已验收工单的封锁，其他封枪单仍须分别验收
+   └─ 非故障预约 → 保留释放、延锁、转锁与核销
 ↓
-③ 用户在回传处理单点「已确认收到 / 已派单维修」
-   → handleTriageStatusUpdate 发送 PATCH /api/error-reports/{id}
-   │   { status: 'processing', dispatch_stage: stage, is_read: true, handle_note?: 备注 }
-   ├─ 成功 → onCollabRefresh() → patchRecordLocal 改本地状态 → toast「已同步回手机端「近期上报进度」」
-   └─ 失败 → toast「<阶段>未同步后端：<原因>」，本地状态保持不变（不再出现「已同步」但备注丢失）
+③ 回传处理单 → handleTriageStatusUpdate
+   ├─ 确认收到 → PATCH 工单为 ACKED
+   ├─ 派单维修 → 选择已启用运维人员 → submitDispatchConfirm 提交派单
+   └─ 已封枪工单 → 进入同一验收流程，禁用删除与直接复位
 ↓
 ④ 手机/运维端经配对码 PATCH /api/v1/fault-reports/{ref}
    → backend/routers/error_reports.py 的 cl_proto_patch_fault_report 用 read_session_from_request 判定是否桌面会话
@@ -713,7 +963,7 @@ L01 v3 的八组资产位于 `Cl资产整理/99_新数据待整理/魏都区新�
 ↓
 ③ 方案对比、导出与收件箱结单语义
    ├─ UserProfileCarrowModal.vue::toFiniteNumber 拦截 null/undefined/空串，切筛选或重开弹窗重置 compareSeeded；planExport.js CSV 末列补「所属研究区」
-   ├─ useStationInboxState.js：「标记已解决 / 确认完成并解封」先 PATCH status='resolved' / dispatch_stage='RESOLVED'（同步手机端进度并触发同枪兄弟单联动），再释放锁桩；「派单维修」同步 bay_sealed=true
+   ├─ useStationInboxState.js：普通结单仅联动同枪同类未封锁工单，已封枪单按完整修复报告逐单验收
    └─ handleTriageDelete 按 sourceKind 分流（报错单 DELETE / 锁桩 release / 勘察仅隐藏），stationInboxModel.js 将 awaiting 计入 pending
 ```
 
@@ -778,7 +1028,7 @@ L01 v3 的八组资产位于 `Cl资产整理/99_新数据待整理/魏都区新�
 ③ AI 助手扩展至 8 工具（backend/ai.py + AiAssistantPanel.vue + App.vue）
    ├─ optimize_siting_plan → compare_greedy_and_exact_siting() 响应自然语言预算/配变/排队硬约束并回报精确最优 Gap（卡片支持一键存入方案库）
    ├─ compare_regions → 优先直读 region_summary.json 横向对比各研究区覆盖率与推荐 2 站增益（卡片支持一键 switch_region 切区）
-   └─ inspect_station_ops → 聚合 PostgreSQL 未解决工单与封枪站点，并结合空间邻近检索推荐周边未异常可用改道替代站（库离线时优雅降级）
+   └─ inspect_station_ops → 聚合 PostgreSQL 未解决工单与封枪站点，并结合空间邻近检索推荐周边未异常的备用站（库离线时优雅降级）
 ```
 
 学习记录与手算样例见 [L5 敏感性、评估报告与 AI 扩展学习记录](docs/learning/2026-12-14-L5敏感性报告与AI优化工具.md)。
@@ -838,7 +1088,7 @@ L01 v3 的八组资产位于 `Cl资产整理/99_新数据待整理/魏都区新�
    └─ frontend/src/features/service/models/stationTwinSim.js + serviceLiveStatus.js + serviceMonitoringSummary.js + serviceRoadNetwork.js + operationalImpactStandard.js：
       ├─ 慢充 SOC 步进保留 3 位小数，消除 7kW 慢充 >=95% 时 1 位舍入死锁；全区均价允许 0 元免费站计入
       ├─ 监控摘要文案对齐底层固定 10 分钟覆盖阈值；泰森面积占比移除魏都 90.08 km² 硬编码回退
-      └─ 运维联动在 sealedGuns === 0 恢复正常后自动解除需求受抑，并显式输出 adjustedScore
+      └─ 旧版需求折减和 adjustedScore 已由 2026-12-18 的固定需求与可靠缺口计算替代
 ```
 
 - **本轮验证**（`D:\jstrae\项目学习\ChargeLink` 执行 `npm run quality`）：项目结构（373 条引用）、生产构建（Vite 1.80s）、前端测试（185 passed / 0 failed）、后端测试（89 passed / 0 failed）全部通过。
@@ -977,7 +1227,7 @@ L01 v3 的八组资产位于 `Cl资产整理/99_新数据待整理/魏都区新�
 ↓
 ③ P2 快捷键隔离、灯箱闭环与 1440×900 视口细节（5 项）
    ├─ TopNavBar.vue：在回传台或任意模态弹窗开启时屏蔽 P/L/G/C 主图测量快捷键，并在 AI 面板展开时自动隐藏按钮悬停 tooltip
-   ├─ DemandMapCard.vue + App.vue：通过 service-map-context 同步 siteLayerState，使选址顶部「道路情况」与左轨开关双向同步
+   ├─ DemandMapCard.vue + App.vue：选址顶部「道路情况」与左轨开关共用 liveTrafficVisible，其余图层通过 service-map-context 同步
    ├─ StationInboxModals.vue + StationInboxWorkspace.vue：灯箱优先显示照片标题与元信息，拆分 close-lightbox 事件防止关灯箱连带关闭纠偏弹窗丢失表单
    └─ DemandGridDrawer.vue + DemandMapCard.vue + Weidu3DCityCanvas.vue：修正服务 3D 抽屉 aria-label、限制视野站数胶囊与 3D 顶条最大宽度、防止高缩放比例尺折行
 ```
@@ -986,22 +1236,205 @@ L01 v3 的八组资产位于 `Cl资产整理/99_新数据待整理/魏都区新�
   - 自动化质量检查：项目结构、Vite 生产构建、前端测试（194 passed / 0 failed）、后端测试（94 passed / 0 failed）全部通过。
   - 真机浏览器回归验证：15 项真机复测点 **15/15 全部 FIXED/PASS**（`console.error: 0`、`pageerror: 0`、`HTTP >= 400: 0`）。
 
-### 实时北京时间动态模式、高德官方实时路况与阿里云生产部署（2026-12-15）
+### 高德实时路况与阿里云生产部署（2026-12-15，交互更新于 2026-12-20）
 
-在保留原有全部手动情景分析与离线口径的前提下，新增「实时北京时间动态模式」与「高德官方实时交通路况」，并完成阿里云 ECS（Ubuntu 22.04）生产上线：
+项目已部署至阿里云 ECS（Ubuntu 22.04）。桌面端移除顶栏「实时」「实时路况」开关，日型和时段仍由用户选择。新增选址悬浮栏只保留「供需缺口｜可建空间｜覆盖收益」和「道路情况」，不再显示可建面积、加载或错误提示。
 
 ```text
-① 实时北京时间动态推演模式（默认关闭，顶部「● 实时」一键开关）
-   ├─ frontend/src/features/service/models/liveClock.js :: resolveBeijingTimeSnapshot()：严格按 Asia/Shanghai（UTC+8）解析真实日型、四时段与精确时分秒
-   ├─ frontend/src/shared/layout/TopNavBar.vue + frontend/src/App.vue：开启后自动对齐北京时间并每 1s 刷新时钟、每 6s 推进 liveSimTick；手动操作日型/时段/小时或重置时自动退出实时模式并在 onBeforeUnmount 完整清理定时器
-   ├─ frontend/src/features/service/models/serviceLiveStatus.js :: buildServiceLiveStatusSnapshot()：实时模式下按真实分钟（0..59）平滑插值负荷与在充车数（保持 1:1 车枪守恒）
-   └─ frontend/src/features/service/components/ServiceStationDrawer.vue + StationGunTwinPanel.vue：实时模式下每 6s 调用 stepStationTwinState 推进单站逐枪 SOC/功率/忙闲状态，并实时叠加手机端 SSE 真实封枪
+① 点击新增选址「道路情况」或左侧「道路情况（实时）」
+   └─ DemandMapCard.vue / SiteLeftToolRail.vue → App.vue 的 toggleLiveTraffic() 切换 liveTrafficVisible（默认关闭），两处同步高亮
 ↓
-② 高德官方实时交通路况与全链参数联动（默认关闭，顶部「实时路况」一键开关）
-   ├─ frontend/src/features/map/components/DemandMapCard.vue：实例化 AMap.TileLayer.Traffic（每 180s 自动刷新官方红黄绿实时拥堵瓦片）、展示顶部路况 HUD，并按 liveTrafficFactor 联动 3D 交通车流均速
+② 开启时立即请求态势，每 3 分钟刷新并通过 liveClock.js 更新北京时间快照；切区中止旧请求，关闭或卸载时停止轮询并取消请求
+   ├─ frontend/src/features/map/components/DemandMapCard.vue：选址只显示 AMap.TileLayer.Traffic 和路况状态条，不叠加静态路网和 TTI 图例。3D 和服务监控「道路耗时」模式隐藏实时瓦片及状态条，保留 3D 车速联动和服务监控情景路网
    ├─ backend/traffic_live.py + backend/routers/data.py :: GET /api/traffic/live + frontend/src/features/map/api/mapData.js：按研究区中心矩形调用高德矩形态势 API（180s 内存缓存）；未配置 AMAP_WEB_SERVICE_KEY 时如实返回 amap_tile_only
    └─ frontend/src/features/service/models/liveClock.js + frontend/src/App.vue：
       ├─ computeLiveTrafficFactor 结合高德实时态势占比（或瓦片+北京时段动态路阻）生成不可变系数（关闭时恒为 1.0）
       ├─ applyLiveTrafficToRoadAnnotations 联动服务分析全区与单站均速、TTI、拥堵占比、10 分钟可达里程与顶栏路况徽标
       └─ applyLiveTrafficToSitingData 不可变联动新增选址 gridBaselines 与 candidateTravelMinutes，自动重算 10 分钟覆盖率、盲区、贪心/精确最优解、建后车程/公平性、回本与 L5 敏感性曲线（关闭后零残留复原）
 ```
+
+2026-12-20 验证：`npm run quality` 的结构检查、生产构建、前端单测和后端 pytest 均通过。用模拟瓦片验证了开关同步、3D 与道路耗时切换、轮询和切区取消；未实测高德在线瓦片。
+
+### 3D 踏勘交互重构、复制勘探派人核验与主界面最新建模同步（2026-12-16）
+
+针对新增选址 3D 局部实景踏勘弹窗（`SiteLocal3DModal.vue`）完成交互精简、外业派验闭环与主界面最新 3D 建模同步：
+
+```text
+① 点击「3D 踏勘」进入 SiteLocal3DModal.vue
+   ├─ watch(() => props.open) → resetAllOverlayPanels()：左参数面板（Site3dParamsPanel）、右侧勘验抽屉、光学滤镜/绘图浮层、复制勘探浮层与右下角 2D 参考小地图（Mini2DReferenceMap :default-collapsed="true"）进入时全部默认收起
+   ├─ 顶栏移除「360° 环绕」按钮及相关 rAF 巡航状态；「卫星实景」改为独立开关，外业派验拆为独立电话按钮 `.phone-dispatch-btn`；缩放 + / − 与指北针迁至右下角独立停靠栏 .viewport-nav-dock（位于 2D 参考图胶囊右侧，零遮挡）
+   └─ App.vue 透传 map3dConfig / dayType / activeHour / openFaultReports 给 SiteLocal3DModal.vue
+↓
+② 局部 3D 场景初始化与主界面最新建模同步（initLocal3DScene）
+   ├─ 调用 /api/city3d/local-scene 裁剪周边实测建筑、地标、道路、水系与用地
+   ├─ indexCityGeometry + buildXuduDistrict + buildStationModelPlacements（防穿模退让）+ buildLiveChargingStations3D（周边既有站 + 拟建站开放式 3D 站坪、逐枪充电桩、在充车辆与编号胶囊 bay-pill）
+   ├─ map load / moveend → syncLocalVisualConfig() + syncLocalStations3D() + syncLocalCityDetails()（city3dDetails.js 建筑窗带/玻璃幕墙/屋檐/屋顶设备间/行道树/指数路宽/多边形水体）
+   └─ 近景缩放（zoom ≥ 18.2）或命中许都大剧院 → 懒加载 districtDetailLayer.js（Three.js 曲面车辆、充电枪线与剧院精模），离开或失败自动回退并释放 WebGL 资源
+↓
+③ 点击顶栏独立电话按钮（`派人实地核验`）→ 打开精简版 Site3dSurveyDispatchPopover.vue（隐去冗余坐标/配置栏，仅保留派驻人员、核验重点、到场时限与选填备注）
+   ├─ 「复制信息」→ site3dDispatch.js :: buildSite3dExplorationCopyText() 生成含目标区域、坐标、3D 机位、拟建方案与核验要点的完整文案写入剪贴板（含非 HTTPS 降级回退）
+   └─ 选择派驻人员（复用 stationInboxModel.js :: INBOX_STAFF_POOL.survey）、核验重点与时限 → 点击「立即派人核验」
+      → errorReportsApi.js :: dispatchProspectSurvey() → POST /api/collab/surveys/dispatch（201 入库 + SSE survey.dispatched + 保存 3D spatial_snapshot）
+      → 展示派单号回执并 emit('survey-dispatched') 通知 App.vue 刷新协同台外业勘察列表
+```
+
+- **3D 共享渲染模块抽离（2026-12-16 减负重构）**：新增 `frontend/src/features/map/models/city3dSharedLayers.js`（统一 MapLibre 用地/水系/路网/建筑细节/充电站图层构造、车位胶囊 `bay-pill` Canvas 绘制、浅暗环境色板/日光同步与近景车辆过滤）与 `frontend/src/features/map/composables/useCity3dCloseupLayer.js`（统一 Three.js `districtDetailLayer` 近景挂载、灯光同步与失败回退），由 `Weidu3DCityCanvas.vue` 与 `SiteLocal3DModal.vue` 共同复用（合计净削减约 760 行重复 3D 渲染代码），并新增 `tests/frontend/city3d-shared-layers.test.mjs`。
+- **前端按需懒加载与 Vite 分包瘦身（2026-12-16 工程提速）**：
+  - `frontend/vite.config.js` 通过 `build.rolldownOptions.output.manualChunks` 拆分 `vendor-maplibre`（`1,068 kB`）、`vendor-three`（`505 kB`）、`vendor-vue`（`80 kB`）与 `vendor-geo`（`6.6 kB`）。
+  - `frontend/src/App.vue`、`frontend/src/shared/layout/TopNavBar.vue` 与 `frontend/src/features/map/components/DemandMapCard.vue` 将 13 个重型弹窗、非默认页签与 3D 渲染器改为 `defineAsyncComponent` 按需加载：`DemandMapCard.vue` 以 `hasEntered3D` + `pending3DEnterCamera` + `watch(weidu3dRef)` 在首次点击 `3D` 时加载 `Weidu3DCityCanvas` 与 MapLibre 并平滑衔接 2D 机位；`App.vue` 用单向门栓 `hasOpenedAiPanel` 延迟加载 `AiAssistantPanel` 同时保留会话历史；`SitePlansModal.vue`、`SiteStationConfigModal.vue` 与 `AiAssistantPanel.vue` 的 `props.open` 监听补齐 `{ immediate: true }` 保证首次挂载立即初始化。
+  - **构建与实测结果**（`D:\jstrae\项目学习\ChargeLink`）：首屏入口 JS 由 `2,551.01 kB`（gzip `762.21 kB`）降至 `736.93 kB`（gzip `239.87 kB`，**-71.1%**），首屏 CSS 由 `616.55 kB`（gzip `96.66 kB`）降至 `220.65 kB`（gzip `36.77 kB`，**-64.2%**）；`npm run quality` 4/4 通过（结构 395 条引用、Vite 1.63s、前端单测 205/205、后端单测 96/96）；`1440×900` 桌面实机验收确认 2D 首屏不预载 `vendor-maplibre` / `vendor-three`，点击 `3D`、3D 踏勘、方案库、AI 助手、报错单及各业务页签均按需加载正常，全程 `console.error: 0`、`pageerror: 0`、`HTTP >= 400: 0`。
+- **本轮验证**（`D:\jstrae\项目学习\ChargeLink` 执行 `npm run quality` + 1440×900 桌面浏览器全项实测）：
+  - 质量检查：项目结构、Vite 生产构建、前端测试（含新增 `tests/frontend/site3d-dispatch.test.mjs`、`tests/frontend/city3d-shared-layers.test.mjs`）、后端测试全部通过。
+  - 浏览器交付验收（`http://127.0.0.1:8000`）：实测进入 3D 踏勘默认全部面板收起、`360° 环绕` 已移除、缩放与指北针位于右下角且与 2D 参考图胶囊零重叠、卫星实景切换与最新 3D 建模正常渲染、「复制勘探信息」与「发送信息并派人验证」（`POST /api/collab/surveys/dispatch` 返回 `201`）全链路通过，`console.error: 0`、`pageerror: 0`。
+
+### 「方案与导入」双标签升级与新地区资料导入工作台 · 闭环 A（2026-12-16）
+
+围绕多城市快速导入需求，按「闭环 A → B → C」分期路线优先落地 **闭环 A（架构骨架 + 双标签入口 + 渠道白名单配置 + 9 项体检/手动上传/规则模拟补齐 + 一键多城市 ETL 构建）**：
+
+```text
+① 用户从左栏「方案与导入 → 导入新地区资料」或顶栏地区菜单「+ 导入新地区资料…」进入
+   → App.vue :: openPlansOrImportModal('region-import') 打开双标签 SitePlansModal.vue（按需懒加载 RegionImportWizard.vue）
+↓
+② 输入目标地区（如「洛阳市洛龙区」）→ regionIntakeApi.js :: createIntakeDraft() → POST /api/region-intake/drafts
+   ├─ backend/region_intake.py :: parse_region_query_text() + suggest_region_id() 生成草稿目录（Cl资产整理/99_新数据待整理/_intake_drafts/<draft_id>/）
+   ├─ 可展开「渠道与官网设置」读写 region_source_profiles.json（官方域名白名单、渠道开关、用户自定义网址与 .env.local 密钥布尔状态，不回显明文）
+   └─ 生成 4+1 必填（元信息/边界/路网/POI/充电站）+ 4 可选（建筑/水系/红线/变电站）9 项状态清单
+↓
+③ 逐项处理缺失资料（手动优先 + 缺口提醒 + 透明规则模拟）
+   ├─ 手动导入：下载标准模板（GET /api/region-intake/templates/{key}）→ 填写 region_meta 或上传 CSV/GeoJSON（保留 null ≠ 0）
+   ├─ 按要求模拟：对 region_meta / pois / stations（支持从零生成或仅补全已有站点缺失字段）/ substations 按用户参数与固定种子生成，强制写入 is_simulated=true 与 provenance.json；boundary / roads 拒绝盲目随机模拟
+   └─ 可选层跳过：对建筑/水系/红线/变电站可一键 skip 优雅降级
+↓
+④ 深度体检与一键构建
+   ├─ POST /api/region-intake/drafts/{id}/validate → 调用 scripts/data/validate-region.mjs --json 返回推荐尺度与告警
+   └─ POST /api/region-intake/drafts/{id}/build → 调用 scripts/data/import-region.mjs 生成 8 情景 S04/S06/S07/L01、落盘 provenance.json、写入 regions.json（含 provenance_summary）并可选同步 PostGIS
+       → 前端 emit('region-imported') → App.vue :: handleRegionImported() 刷新 GET /api/regions 并一键切换进入新地区
+```
+
+- **本轮验证**（`D:\jstrae\项目学习\ChargeLink` 执行 `npm run quality`）：
+  - 项目结构：`PASS 403 relative imports and file URL references`
+  - 生产构建：Vite v8.3.8 `1.40s`（`RegionImportWizard` 独立懒加载 chunk `31.21 kB` / gzip `9.81 kB`，入口 JS `717.06 kB`）
+  - 前端测试：`209 passed / 0 failed`（含新增 `tests/frontend/region-intake-api.test.mjs`）
+  - 后端测试：`110 passed / 0 failed`（含新增 `tests/backend/test_region_intake.py`，在隔离临时资产目录跑通创建草稿 → 校验拦截 → 上传边界/路网 → 模拟补齐 → `validate-region.mjs` → `import-region.mjs` → `GET /api/regions` 全闭环）
+  - 说明：按用户要求本轮未启动本地服务，桌面页面交互可在需要时或闭环 B 联调时一并实机验收。
+
+### 新地区官方 GIS 通道直连与地图手绘边界 · 闭环 B（2026-12-16）
+
+在闭环 A 基础上打通公开/官方空间通道自动采集与非标准片区地图手绘边界：
+
+```text
+① 用户在 RegionImportWizard.vue 点击「一键官方通道采集」或单项「自动采集」
+   → regionIntakeApi.js :: collectDraftOfficialGis() → POST /api/region-intake/drafts/{id}/collect
+   → backend/region_collectors.py :: collect_draft_official_gis() 按 region_source_profiles.json 渠道开关编排：
+   ├─ 行政边界（boundary）：高德行政区划（获 adcode + GCJ-02 轮廓）→ 优先拉阿里云 DataV GeoAtlas WGS84 → 回退高德轮廓（迭代反解 GCJ-02→WGS84 误差 <0.1m）→ 回退 OSM Nominatim
+   ├─ 路网/建筑/水系/红线：优先调用 scripts/data/clip-local-osm.mjs 流式裁剪本机 Cl资产整理/ARC数据/osm 省域 SHP；未命中时回退 OSM Overpass 多镜像 API
+   ├─ 五类 POI（pois）：优先高德多边形检索 API（五类编码 + GCJ-02→WGS84 + 边界裁剪）→ 回退本地 OSM SHP
+   └─ 既有充电站（stations）：高德充电站 API（剔除换电站与越界站，未知枪数/电价严格留空 null 并标 status='partial'，支持直接构建或按档位补全）
+↓
+② 非标准片区（开发区/大学城）点击边界项「地图手绘」→ 懒加载 RegionBoundaryDrawModal.vue
+   ├─ GET /api/region-intake/geocode 定位中心 → 高德 2D 底图支持多边形逐点绘制、两点矩形框选及离线 WGS84 坐标框兜底
+   └─ 确认后经 coordtransform.gcj02towgs84 转为标准 boundary.geojson 上传至草稿，随即可一键采集该手绘范围内的路网/POI/充电站
+```
+
+- **本轮验证**（`D:\jstrae\项目学习\ChargeLink` 执行 `npm run quality`）：
+  - 项目结构：`PASS 411 relative imports and file URL references`
+  - 生产构建：Vite v8.3.8 `2.12s`（`RegionBoundaryDrawModal` 独立懒加载 chunk `7.46 kB` / gzip `3.33 kB`，`RegionImportWizard` `34.97 kB`）
+  - 前端测试：`209 passed / 0 failed`（含 `collectDraftOfficialGis` / `geocodeRegionQuery` 单测）
+  - 后端测试：`112 passed / 0 failed`（含 GCJ-02⇄WGS84 亚米级精度单测、模拟 DataV/高德/Overpass 全编排采集与 `stations` 留空 `null` 校验）
+  - 说明：按用户要求未启动本地服务。
+
+### 官方白名单 AI 指标抽取、自然语言模拟解析与已有地区渐进替换 · 闭环 C（2026-12-16）
+
+完成新地区导入全方案收官闭环（防幻觉出处核验 + 合规抓取拦截 + 自然语言转参数 + 单文件替换重算）：
+
+```text
+① 「AI 官网抽取」（region_meta）→ regionIntakeApi.js :: aiExtractRegionMeta() → POST /api/region-intake/drafts/{id}/ai-extract-meta
+   → backend/region_ai_intake.py :: extract_region_meta_from_web()：
+   ├─ 先执行 SSRF 内网拦截与 official_domains / custom_sources 白名单校验；遇 401/403/登录墙/验证码直接标记 blocked_sources 提示人工访问
+   ├─ HTMLParser 提取干净正文 → 调用 OpenAI 兼容大模型（无 Key 回退强证据正则）抽取 EV 保有量/基准地价/电价/服务费
+   └─ 强制校验每项非空指标的 source_url 必须属于本次真实抓取 URL 且具备原文摘录（evidence_quote），幻觉出处自动剔除；用户核对后一键采纳写入 region.json
+↓
+② 「自然语言模拟解析」（region_meta / pois / stations / substations）
+   → regionIntakeApi.js :: aiParseSimulationRequirement() → POST /api/region-intake/drafts/{id}/items/{key}/ai-parse-sim
+   → 大模型优先 + 零依赖中文规则解析器兜底，收敛至白名单参数范围后回填模拟表单，经用户确认才执行生成
+↓
+③ 「已有地区渐进替换」→ GET /api/region-intake/managed-regions + POST /api/region-intake/managed-regions/{region_id}/prepare-replace
+   ├─ 展示各已注册研究区的实测/模拟构成，基准区 weidu 受保护禁止覆写（422）
+   └─ 从非基准研究区克隆全部现存文件与 provenance.json 生成替换草稿，用户只需上传 1 份真实文件覆盖原模拟项并点击一键构建即可原地重算 ETL
+```
+
+- **本轮验证**（`D:\jstrae\项目学习\ChargeLink` 执行 `npm run quality`）：
+  - 项目结构：`PASS 411 relative imports and file URL references`
+  - 生产构建：Vite v8.3.8 `1.65s`（`RegionImportWizard` `42.05 kB` / gzip `13.04 kB`，`RegionBoundaryDrawModal` `7.46 kB` / gzip `3.33 kB`）
+  - 前端测试：`209 passed / 0 failed`（含全部 15 个 `regionIntakeApi` 接口契约断言）
+  - 后端测试：`115 passed / 0 failed`（新增白名单/SSRF/验证码拦截与防幻觉 URL 过滤测试、自然语言模拟规则解析测试、已有地区派生替换草稿与 `weidu` 基线保护测试）
+  - 说明：按用户要求全程未启动本地服务。
+
+### 「方案与地区工作台」商用级信息架构与三步引导重构（2026-12-16）
+
+针对「一眼看懂怎么操作、逻辑清晰、达到入手即商用」目标，全面重构 `SitePlansModal.vue` 与 `RegionImportWizard.vue` 的信息架构、操作流与排版（保持既有 API 契约与数据口径零破坏）：
+
+```text
+① 打开「方案与地区工作台」（SitePlansModal.vue · 固定 1180×806 双层玻璃拟态大圆角外框 `.plans-glass-bezel`［26px 外圆角 + 17px 同心内圆角 + 毛玻璃折射高光与多层冷色弥散投影］，建立 L0 冷雾点阵画布 / L1 柔雾侧栏与顶底栏 / L2 悬浮卡片三级明度景深，由 App.vue 透传 `:dark-theme="isDarkTheme"` 至 SitePlansModal → RegionImportWizard → RegionBoundaryDrawModal［含高德暗夜底图同步］，双工作区无缝切换零跳变）
+   ├─ 顶栏 58px：品牌徽标 + 分段切换器（选址方案库 [N] | 导入新地区）+ 当前地图研究区绿点徽章 + 关闭按钮
+   └─ Esc 嵌套优先级严格分层：手绘边界子弹窗 > 渠道设置视图 > 方案行内导出/删除确认 > 主工作台弹窗
+↓
+② 工作区 A「选址方案库」（左 336px 当前地图归档卡 + 右自适应方案资产表）
+   ├─ 左栏：2×2 核心 KPI 网格（覆盖率/拟新增站/车程阈值/预算上限）+ 竖排归档表单 + 当前草稿 MD/PDF 导出；无结果时显示清晰引导空态
+   └─ 右栏：地区/情景/关键词筛选（支持搜索清空即时查询与一键重置）+ 导入 JSON + 卡片流（主按钮「加载到地图」+ 自适应上下弹出的「导出 ▾」菜单［PDF/MD/JSON/CSV］+ 行内改备注 + 两步行内确认删除，不再弹出原生 confirm）
+↓
+③ 工作区 B「导入新地区」（RegionImportWizard.vue · 三步引导向导 + 右侧 272px 常驻检查清单 + 底部粘性动作条）
+   ├─ 第 1 步「选择地区」：快速起步新建卡（含示例地区芯片，创建后自动直达第 2 步）+ 左下「继续未完成草稿」（带完成度进度条与行内删除确认）+ 右下「已有地区单文件替换升级」；右上角独立「渠道与官网设置」视图不挤占主线
+   ├─ 第 2 步「准备资料」：顶部智能下一步引导横幅（缺边界→推自动采集/手绘；缺必填→推补采剩余；5/5 就绪→推进入第 3 步）+ 按真实 GIS 依赖重排的 5 项必填编号卡片（01 行政边界 → 02 有向路网 → 03 五类 POI → 04 既有充电站 → 05 研究区元信息）+ 默认折叠的 4 项可选增强图层手风琴
+   ├─ 第 3 步「体检与上线」：数据来源透明度统计（实测 / 模拟 / 跳过，缺项一键跳回第 2 步定位）+ ① 深度体检（validate-region.mjs）+ ② 一键构建并注册（import-region.mjs + 可选同步 PostGIS）+ 绿色上线里程碑一键切图
+   └─ 右侧常驻检查清单：点击 9 项资料中任意项，自动切回第 2 步（可选层自动展开手风琴）并平滑滚动脉冲高亮目标卡片；卸载时完整清理 AbortController、highlightTimer 与捕获阶段键盘监听
+```
+
+- **本轮验证**（`D:\jstrae\项目学习\ChargeLink` 执行 `npm run quality`，13s，4/4 全通过）：
+  - 项目结构：`PASS 411 relative imports and file URL references`
+  - 生产构建：Vite v8.3.8 `1.40s`（`SitePlansModal` `21.28 kB` / gzip `7.79 kB`、`RegionImportWizard` `55.75 kB` / gzip `16.87 kB`、`RegionBoundaryDrawModal` `7.65 kB` / gzip `3.42 kB`）
+  - 前端测试：`209 passed / 0 failed`
+  - 后端测试：`115 passed / 0 failed`
+  - 说明：按用户要求全程未启动或遗留任何本地服务器进程。
+
+### 工作台切换自动收起 AI 助手与回传台默认空基线（2026-12-16）
+
+```text
+① 用户在地图页打开 AI 地图助手（aiPanelOpen = true）后切入「工作台」（activeTab → 'inbox'）
+   → App.vue 的 watch([activeTab, ...]) 立即置 aiPanelOpen = false
+   → 模板层 <AiAssistantPanel :open="aiPanelOpen && activeTab !== 'inbox'" /> 双重约束，避免浮层遮挡工作台右侧移动端信息流
+↓
+② 进入工作台加载回传列表（useStationInboxState.js）
+   → curatedBaselineEnabled 默认 false，不再向空白后端自动注入前端演练报错基线，仅呈现真实数据库回传与手动触发的演练条目
+```
+
+- **本轮验证**（`D:\jstrae\项目学习\ChargeLink` 执行 `npm run quality`，21s，项目结构 / 生产构建 / 前端测试 / 后端测试 4/4 全部通过；PostgreSQL 移动端 4 张协同表已清空并确认剩余 0 条；本地前后端开发服务已恢复运行）。
+
+
+### 枪位处置与维修验收（2026-12-17）
+
+- 枪位实况采用紧凑枪号、四项读数和同行操作。提醒挪车、派单和状态变更弹窗保留必要字段及错误反馈。选址勘察独立保留。
+- 临时停站只覆盖非故障枪。解除停站还原原状态，不清理工单。封枪与验收流程见[学习记录](docs/learning/2026-12-17-枪位处置与维修验收.md)。
+- 在主仓库指定 PostgreSQL 17 测试工具运行 `npm run quality`，结构、生产构建、前端 221 项与后端 168 项全部通过，无跳过。桌面 Chrome 用模拟数据检查 82 枪、弹窗、验收失败重试及同枪多单，未向真实车主发送通知。
+
+### 回传台枪位折叠（2026-12-18）
+
+```text
+① 打开站点 → useStationInboxState.js 的 openStation 选定站点及枪号
+   ↓ StationInboxWorkspace.vue 把完整快照和当前枪位传给 InboxStationDetail.vue
+② visibleBays 计算总览和详情要显示的枪位
+   ├─ 不超过 16 枪 → 全部显示，隐藏展开按钮
+   └─ 超过 16 枪 → 显示含当前枪号的 16 枪，点「展开」可查看全站
+③ 选择 82 号 → selectBay 更新当前枪位 → 收起后显示 67 至 82 号
+   ↓ 换站、切换总览与详情或切换地图时，恢复折叠
+④ 状态修正使用下拉框，封枪等操作保留独立确认入口。回执按需展开
+```
+
+折叠只影响显示范围，全站统计、工单和接口沿用完整数据。桌面 Chrome 用模拟站点验证 8、16、17、82、100 枪。`npm run quality` 通过结构检查、生产构建、226 项前端测试和 174 项后端测试，零跳过。详见[枪位折叠与处置布局](docs/learning/2026-12-18-枪位折叠与处置布局.md)。
+
+### 选址与工作台切换（2026-12-18）
+
+- 登录后空闲预取三个页面入口，工作台三维画布按需加载。切换时复用地图，合并站点更新。协作接口每次照常刷新，无增量的空列表保留引用。
+- 返回选址时，同一登录状态下已成功加载的当前地区及时段情景可复用。自选点、换区、时段变化和失败重试保留请求流程。需求分析先显示面板，再绘制网格，切走即取消待执行的绘制。
+- 本机 Chrome 使用 247 站和模拟协作数据，默认筛选下从选址进入工作台的首次计时为 321 → 107 毫秒，随后三次中位数为 80 → 25 毫秒。需求分析首次绘制仍有波动。详见[流程、文件与测试口径](docs/learning/2026-12-18-选址与工作台切换.md)。
+- `npm run quality` 通过 448 处引用检查、生产构建、前端 228 项及后端 174 项，零跳过。

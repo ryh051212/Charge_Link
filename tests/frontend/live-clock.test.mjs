@@ -146,6 +146,18 @@ test('buildServiceLiveStatusSnapshot 在实时模式下按分钟插值并受实�
   assert.notEqual(liveSnap.currentLoadPct, staticSnap.currentLoadPct)
 })
 
+test('切区期间明确退回静态基线，不借用旧区或早晚高峰系数', () => {
+  const pending = computeLiveTrafficFactor({ enabled: true, trafficPayload: null })
+  assert.match(formatLiveTrafficSummary(null, pending), /更新中.*静态基线/)
+  const minutes = payload => {
+    const info = computeLiveTrafficFactor({ enabled: true, trafficPayload: payload })
+    return scaleTravelMinutesMap({ G: 8 }, info.factor).G
+  }
+  assert.equal(minutes({ ok: true, configured: true, expedite_pct: 0, congested_pct: 100 }), 11.8)
+  assert.equal(minutes(null), 8)
+  assert.equal(minutes({ ok: true, configured: true, expedite_pct: 100 }), 7.4)
+})
+
 test('formatLiveTrafficSummary 区分瓦片兜底与高德 Web API 数值态势', () => {
   assert.match(formatLiveTrafficSummary({ ok: true, configured: false }, { factor: 1.14 }), /路阻 ×1\.14/)
   const text = formatLiveTrafficSummary({

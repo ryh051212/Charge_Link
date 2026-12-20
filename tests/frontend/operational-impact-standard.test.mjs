@@ -8,11 +8,8 @@ import {
   computeInboxStationSnapshot,
 } from '../../frontend/src/features/inbox/models/stationInboxModel.js'
 import {
-  applyOperationalImpactToCandidates,
   buildOperationalImpactSnapshot,
-  CHRONIC_SEAL_THRESHOLD,
   computeStationOperationalImpact,
-  resolveStationSealCount,
 } from '../../frontend/src/features/inbox/models/operationalImpactStandard.js'
 
 const SAMPLE_STATIONS = Array.from({ length: 14 }, (_, idx) => ({
@@ -47,11 +44,9 @@ test('精简运营基线每类错误仅留 2–3 处代表站且覆盖多类型�
     r.uploadIssue?.code || (r.status === 'needmore' ? 'needmore' : r.raw?.faultType || r.raw?.event)
   )))
   assert.ok(distinctKinds.size >= 6, `应覆盖至少 6 种代表类型，实际 ${distinctKinds.size}`)
-  assert.ok(Object.values(curated.baselineSealCounts).some(cnt => cnt >= CHRONIC_SEAL_THRESHOLD))
-  assert.ok(Object.values(curated.baselineSealCounts).some(cnt => cnt > 0 && cnt < CHRONIC_SEAL_THRESHOLD))
 })
 
-test('CL-OPS-STD v1.0 严格区分「偶发封锁不影响需求」与「频繁不可用(>=3次)触发需求受抑与选址双因子」', () => {
+test('短期封锁只改变即时服务能力，旧版累计次数不再折损潜在需求或加权候选', () => {
   const stations = buildInboxStations(SAMPLE_STATIONS.slice(0, 3))
   const stChronic = stations[0] // 113.810, 34.020
   const stOccasional = stations[1] // 113.818, 34.025
@@ -96,62 +91,18 @@ test('CL-OPS-STD v1.0 严格区分「偶发封锁不影响需求」与「频繁�
   assert.equal(impactFullOnce.serviceLevel, 'outage')
   assert.equal(impactFullOnce.coverageRetention, 0)
   assert.equal(impactFullOnce.lostAreaKm2, 2.0)
-  assert.equal(impactFullOnce.demandAffected, false)
-  assert.equal(impactFullOnce.demandSuppressionPct, 0)
-
-  // 3. 全区联动快照核对（含 3 个网格与 3 个选址候选点）
-  const hexGridGeojson = {
-    type: 'FeatureCollection',
-    features: [
-      { type: 'Feature', properties: { gridId: 'H-NEAR-CHRONIC', centerLng: stChronic.lng + 0.001, centerLat: stChronic.lat }, geometry: { type: 'Polygon', coordinates: [[]] } },
-      { type: 'Feature', properties: { gridId: 'H-NEAR-OCCASIONAL', centerLng: stOccasional.lng + 0.0005, centerLat: stOccasional.lat }, geometry: { type: 'Polygon', coordinates: [[]] } },
-      { type: 'Feature', properties: { gridId: 'H-FAR', centerLng: 113.95, centerLat: 34.12 }, geometry: { type: 'Polygon', coordinates: [[]] } },
-    ],
-  }
-  const candidates = [
-    { id: 'C-DUAL', name: '常障站旁候选', coordinates: [stChronic.lng + 0.002, stChronic.lat], score: 70 },
-    { id: 'C-SVC', name: '偶发站旁候选', coordinates: [stOccasional.lng + 0.002, stOccasional.lat], score: 70 },
-    { id: 'C-FAR', name: '远郊无关候选', coordinates: [113.95, 34.12], score: 70 },
-  ]
-
+  assert.equal(impactFullOnce.serviceCapacityFactor, 0)
   const snapshot = buildOperationalImpactSnapshot({
     allSnapshots: [snapChronic, snapOccasional, snapHealthy],
     baselineSealCounts: { [stChronic.id]: 4, [stOccasional.id]: 1 },
-    hexGridGeojson,
-    candidates,
   })
-
   // 服务分析：2 站受影响（1 重度 + 1 轻度）
   assert.equal(snapshot.serviceAffectedStations.length, 2)
   assert.equal(snapshot.outageStations.length, 1)
   assert.equal(snapshot.degradedStations.length, 1)
 
-  // 需求分析：仅常障站附近网格 H-NEAR-CHRONIC 受抑，偶发站附近网格 H-NEAR-OCCASIONAL 绝对不受影响！
-  assert.equal(snapshot.chronicDemandStations.length, 1)
-  assert.equal(snapshot.occasionalSealedStations.length, 1)
-  assert.ok(snapshot.demandImpactByGridId.has('H-NEAR-CHRONIC'))
-  assert.equal(snapshot.demandImpactByGridId.has('H-NEAR-OCCASIONAL'), false)
-  assert.equal(snapshot.demandImpactByGridId.has('H-FAR'), false)
-
-  // 新增选址：C-DUAL 获得服务+常障双因子加权，C-SVC 仅获服务补盲加权，C-FAR 不加权
-  const boosted = applyOperationalImpactToCandidates(candidates, snapshot)
-  const cDual = boosted.find(c => c.id === 'C-DUAL')
-  const cSvc = boosted.find(c => c.id === 'C-SVC')
-  const cFar = boosted.find(c => c.id === 'C-FAR')
-
-  assert.equal(cDual.opsImpact.mode, 'dual')
-  assert.ok(cDual.opsImpact.serviceReliefBonus > 0 && cDual.opsImpact.chronicReplacementBonus > 0)
-  assert.ok(cDual.score > cSvc.score && cSvc.score > cFar.score)
-  assert.equal(cSvc.opsImpact.mode, 'service')
-  assert.equal(cSvc.opsImpact.chronicReplacementBonus, 0)
-  assert.equal(cFar.opsImpact, undefined)
-
-  // 4. 回归边界：82 枪大站单次全站封锁仅计 1 次封锁事件，不因枪数多而误触发 ≥3 次频繁故障需求折损
-  const bigStationCount = resolveStationSealCount('st_big', {
-    snapshot: { fault: 82 },
-    records: [],
-    sealHistoryByStation: { st_big: 1 },
-    baselineSealCounts: {},
-  })
-  assert.equal(bigStationCount, 1)
+  assert.deepEqual(snapshot.longReliabilityById, {})
+  assert.equal(snapshot.demandImpactByGridId, undefined)
+  assert.equal(snapshot.siteImpactByCandidateId, undefined)
+  assert.equal(snapshot.stationImpactsById[stChronic.id].serviceCapacityFactor, 0.5)
 })
