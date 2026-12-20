@@ -87,6 +87,7 @@ import {
   computePlanInvestment,
   computePlanStationRelief,
   computeSpatialCoverageAndEquity,
+  DEFAULT_FINANCE_ASSUMPTIONS,
   PLAN_FINANCE_SCENARIOS,
 } from './features/sites/models/sitePostImpact.js'
 import {
@@ -639,6 +640,17 @@ const siteMaxTransformerKva = ref(null)
 const siteMaxQueueMinutes = ref(null)
 // 新增选址用地商业模式（coop: 合作分成 | lease: 年租金 | buy: 自建购地）与主地图建前/建后卷帘对比开关
 const siteLandMode = ref('coop')
+// D3-A 可调财务投决假设（净服务费、折现率、利用率情景、增容附加、运维留存等）
+const siteFinanceAssumptions = ref({ ...DEFAULT_FINANCE_ASSUMPTIONS })
+function handleUpdateSiteFinanceAssumptions(nextAssumptions) {
+  siteFinanceAssumptions.value = {
+    ...DEFAULT_FINANCE_ASSUMPTIONS,
+    ...(nextAssumptions && typeof nextAssumptions === 'object' ? nextAssumptions : {}),
+  }
+}
+function handleResetSiteFinanceAssumptions() {
+  siteFinanceAssumptions.value = { ...DEFAULT_FINANCE_ASSUMPTIONS }
+}
 const siteCurtainOpen = ref(false)
 let sitePanelsBeforeCurtain = { left: true, right: true }
 const siteActiveGapTierFilter = ref('all')
@@ -664,8 +676,21 @@ const siteReliabilityNotice = computed(() => {
 })
 const longReliabilityById = computed((previous) => {
   const factors = {}
-  for (const [id, score] of Object.entries(reliability.scores.value)) {
-    if (Number.isFinite(score.longFactor) && score.longFactor < 1) factors[id] = score.longFactor
+  // 兼容 Lane B 双轨可靠性：若 useStationReliability 暴露了 longReliabilityFactors（含人工/CSV 标定），优先消费；
+  // 未提供时回退到原有实时工单 scores 计算，保持两路解耦。
+  const laneB = reliability.longReliabilityFactors
+  const laneBValue = laneB && typeof laneB === 'object' && 'value' in laneB ? laneB.value : laneB
+  const laneBFactors = laneBValue?.factorsById && typeof laneBValue.factorsById === 'object'
+    ? laneBValue.factorsById
+    : (laneBValue && typeof laneBValue === 'object' && !('factorsById' in laneBValue) ? laneBValue : null)
+  if (laneBFactors) {
+    for (const [id, factor] of Object.entries(laneBFactors)) {
+      if (Number.isFinite(factor) && factor < 1) factors[id] = factor
+    }
+  } else {
+    for (const [id, score] of Object.entries(reliability.scores.value)) {
+      if (Number.isFinite(score.longFactor) && score.longFactor < 1) factors[id] = score.longFactor
+    }
   }
   // 短期封锁不会改变规划系数，避免为此反复取消并重发求解请求。
   return JSON.stringify(factors) === JSON.stringify(previous) ? previous : factors
@@ -1499,6 +1524,17 @@ const siteCurrentPlanDraft = computed(() => {
         annualNetRevenueWan,
         paybackYears,
         paybackMode,
+        irrPct: Number.isFinite(decision?.finance?.irrPct) ? decision.finance.irrPct : null,
+        breakEvenDailyKwhPerGun: Number.isFinite(decision?.finance?.breakEvenDailyKwhPerGun)
+          ? decision.finance.breakEvenDailyKwhPerGun
+          : null,
+        npv10Wan: Number.isFinite(decision?.finance?.npv10Wan) ? decision.finance.npv10Wan : null,
+        paybackRangeYears: decision?.finance?.paybackRangeYears
+          ? { ...decision.finance.paybackRangeYears }
+          : null,
+        financeAssumptions: decision?.finance?.assumptions
+          ? { ...decision.finance.assumptions }
+          : null,
         relievedStationCount: allRelievedRows.length,
         overloadRelievedCount: allRelievedRows.filter(st => st.beforeLoadPct >= 80 && st.afterLoadPct < 80).length,
         relievedStations: relievedRows,
@@ -1592,6 +1628,7 @@ const siteDecisionImpact = computed(() => {
     stationRelief: sitePlanStationRelief.value,
     investment: sitePlanInvestment.value,
     substations: serviceMapContext.value?.substationsGeojson || [],
+    financeAssumptions: siteFinanceAssumptions.value,
   })
 })
 
@@ -2563,6 +2600,7 @@ function handleExportSitePlan(format = 'json') {
     const reportOpts = {
       regionName: activeRegionMeta.value?.name || activeRegionId.value,
       planTitle: `${draft.scenarioLabel || ''} · ${sitePlanStatus.value.label || '选址规划方案'}`,
+      financeDecision: siteDecisionImpact.value,
     }
     if (format === 'pdf') {
       const res = openPrintablePdfAssessmentReport(draft, reportOpts)
@@ -3552,6 +3590,7 @@ onBeforeUnmount(() => {
           :rejected-candidates="siteRejectedCandidates"
           :sensitivity-input="siteSensitivityInput"
           :selected-candidate="siteSelectedCandidate"
+          :finance-assumptions="siteFinanceAssumptions"
           @select-plan="key => { siteInspectedImpact = null; handleSelectSitePlan(key) }"
           @generate-plan="handleGenerateSitePlan"
           @retry-finance="planFinanceRetry++"
@@ -3560,6 +3599,8 @@ onBeforeUnmount(() => {
           @open-3d-preview="handleOpenSite3DPreview"
           @inspect-impact="payload => { siteInspectedImpact = payload }"
           @toggle-curtain="handleToggleSiteCurtain"
+          @update-finance-assumptions="handleUpdateSiteFinanceAssumptions"
+          @reset-finance-assumptions="handleResetSiteFinanceAssumptions"
         />
 
         <p

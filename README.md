@@ -1,5 +1,33 @@
 # Charge_Link
 
+**2026-12-20 · CL-RFC-15 阶段 D3-A 可调 ROI/IRR 投决面板与老旧站静态标定双轨（Lane A 财务模型与报告 / Lane B 静态标定、单测与 README）**
+
+```text
+① 可调财务投决模型 → frontend/src/features/sites/models/sitePostImpact.js
+   ├─ DEFAULT_FINANCE_ASSUMPTIONS：净服务费 0.38 元/度、运维留存 1、折现率 8%、利用率 base、增容附加 null、单枪年租/分成 null 回落用地模式
+   ├─ computeIrrPct([-capex, cf1…cf10])：[-0.95, 5.0] 二分求解 NPV=0 保留 1 位小数；capex≤0、总流入≤0 或端点同号返回 null
+   ├─ computeBreakEvenDailyKwhPerGun：覆盖运维、租金与 10 年直线折旧摊销的最低单枪日充电量；分母≤0 返回 null
+   └─ buildSiteDecisionImpact(..., financeAssumptions)：未传或全默认保持既有 CAPEX、NPV、静态/动态回本；gridUpgradeExtraWan 严格区分 null 与 0；finance 新增 irrPct、breakEvenDailyKwhPerGun、paybackRangeYears（保守/基准/乐观）与 assumptions.isCustom
+② 底栏「成本回本」页 → frontend/src/features/sites/components/SiteBottomDock.vue
+   ├─ KPI 栏新增 10 年 IRR（无解显示「无解」）与盈亏平衡（度/枪·天）
+   └─ 右上角「财务调参」默认折叠（自定义态带圆点）：利用率保守/基准/乐观、净服务费、折现率、增容附加（留空为 null）、运维留存、恢复默认与回收期敏感性区间速览
+③ 可研报告与状态联动 → frontend/src/features/sites/models/siteReportBuilder.js + App.vue
+   ├─ App.vue 维护 siteFinanceAssumptions 并传入 buildSiteDecisionImpact、SiteBottomDock 与报告导出
+   └─ Markdown 与打印 HTML「投资与收益」表展示 IRR、盈亏平衡日均单枪充电量、10 年 NPV、回收期区间与生效财务假设（缺失显示「—」）
+④ 老旧站静态标定双轨 → frontend/src/features/sites/models/staticStationReliability.js
+   ├─ STATIC_RELIABILITY_PRESETS（严重老化 45 / 频繁故障 58 / 轻度衰减 64）与 STATIC_RELIABILITY_CSV_TEMPLATE
+   ├─ parseStaticReliabilityCsv：兼容 UTF-8 BOM、逗号/制表符、中英文表头（station_id/站点ID、station_name/站名、score/健康度、note/备注）；站点 ID 优先、站名回退；score∈[0,100] 且 0 分为有效值；返回 matched（含 factor、source='csv'）与逐行 unmatched
+   └─ mergeLongReliabilityFactors：实时 longFactor<1 与人工/CSV 标定合并，静态标定显式覆盖同站实时值，返回 factorsById 与 counts{history, manual, total}
+⑤ 可靠性状态与折叠面板 → frontend/src/features/inbox/composables/useStationReliability.js + frontend/src/features/sites/components/ReliabilitySensitivity.vue
+   ├─ manualById 持久化到 localStorage 键 chargelink:static-reliability:v1（无 localStorage 时安全内存降级）；导出 longReliabilityFactors、setManualStation、removeManualStation、importManualCsv、clearManualStations
+   ├─ 故障历史读取失败或离线时 manualById 与 longReliabilityFactors 照常生效，App.vue 优先消费 longReliabilityFactors 生成 longReliabilityById
+   └─ ReliabilitySensitivity 保留敏感性对照表并在历史不可用时提示「仅用静态标定」；新增默认折叠栏「老旧站静态标定（已标 N 站）」：选站 + 预设/分数 0–100 + 备注添加、导入 CSV / 下载模板与命中/未匹配反馈、已标列表（站名、分数、系数、来源人工/CSV、单条移除、一键清空）
+⑥ D3-A 单测
+   └─ tests/frontend/rfc15-d3a-roi-reliability.test.mjs：IRR 手算精度/无解、盈亏平衡手算/非法分母、默认假设兼容与增容 null/0/50、净服务费/折现率/利用率单调性与回收期区间顺序、可研报告 IRR/盈亏平衡/NPV 输出、CSV 解析与双轨覆盖、离线静态标定增删导入
+```
+
+验证：`npm run check:structure` PASS（526 处相对导入与文件引用）；`node --test tests/frontend/station-reliability.test.mjs` 9/9 PASS；`node --test tests/frontend/rfc15-d3a-roi-reliability.test.mjs` 8/8 PASS（Lane A 财务模型与报告落盘时点）；完整 `npm run quality`、后端回归与桌面亮暗双主题实景待三路合拢后由 Sun 统一执行。
+
 **2026-12-20 · CL-RFC-15 阶段 D2 公开 H5 回流闭环与 PC 规划承接（Lane C：左轨民意开关、民意详情回音壁卡片、D2 单测与 README）**
 
 ```text

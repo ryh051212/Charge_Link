@@ -45,6 +45,33 @@ const LAND_COOP_AMORTIZATION_FACTOR = 0.35
 const UNREACHABLE_PENALTY_MINUTES = 30
 const METERS_PER_DEG_LAT = (Math.PI * 6371008.8) / 180
 
+// D3-A 可调财务假设默认值：未传或全默认时保持既有建后决策现金流口径不变。
+export const DEFAULT_FINANCE_ASSUMPTIONS = Object.freeze({
+  netServiceMarginYuanPerKwh: 0.38,
+  opexRetentionRatio: 1, // 1 = 保持原默认现金流公式，0.5~1.2 可调净收益留存系数
+  discountRatePct: 8,
+  utilizationScenario: 'base', // 'conservative' (0.8) | 'base' (1.0) | 'optimistic' (1.2)
+  gridUpgradeExtraWan: null, // 万元；null 表示未附加，0 表示显式 0 万（null !== 0）
+  annualRentPerGunWan: null, // null = 沿用用地模式默认单枪年租
+  revSharePct: null, // null = 沿用用地模式默认分成比例（0..100 百分数或 0..1）
+  // 五项投资报价覆盖（万元）：null = 沿用算法估算，0 = 显式 0 万报价（null !== 0）
+  equipCostWan: null,
+  transformerCostWan: null,
+  gridLineCostWan: null,
+  civilCostWan: null,
+  landCapexWan: null,
+})
+
+const FINANCE_CAPEX_OVERRIDE_KEYS = Object.freeze([
+  'equipCostWan',
+  'transformerCostWan',
+  'gridLineCostWan',
+  'civilCostWan',
+  'landCapexWan',
+])
+
+const UTILIZATION_SCENARIO_FACTORS = Object.freeze({ conservative: 0.8, base: 1, optimistic: 1.2 })
+
 function roundTo(value, digits = 1) {
   if (!Number.isFinite(value)) return 0
   const factor = 10 ** digits
@@ -53,6 +80,143 @@ function roundTo(value, digits = 1) {
 
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value))
+}
+
+function computeNpvAtRate(cashFlows, rate) {
+  let npv = 0
+  for (let i = 0; i < cashFlows.length; i += 1) {
+    npv += cashFlows[i] / ((1 + rate) ** i)
+  }
+  return npv
+}
+
+// 10 年项目内部收益率（IRR）：在 [-95%, 500%] 区间二分求解 NPV(r)=0，无解时返回 null，绝不编造。
+export function computeIrrPct(cashFlows) {
+  if (!Array.isArray(cashFlows) || cashFlows.length < 2) return null
+  const clean = cashFlows.map(v => (typeof v === 'number' && Number.isFinite(v) ? v : null))
+  if (clean.some(v => v === null)) return null
+  const capexWan = -clean[0]
+  if (capexWan <= 0) return null
+  const totalInflows = clean.slice(1).reduce((sum, value) => sum + value, 0)
+  if (totalInflows <= 0) return null
+
+  let low = -0.95
+  let high = 5.0
+  let npvLow = computeNpvAtRate(clean, low)
+  let npvHigh = computeNpvAtRate(clean, high)
+  if (npvLow === 0) return roundTo(low * 100, 1)
+  if (npvHigh === 0) return roundTo(high * 100, 1)
+  if (npvLow * npvHigh > 0) return null
+
+  for (let i = 0; i < 200; i += 1) {
+    const mid = (low + high) / 2
+    const npvMid = computeNpvAtRate(clean, mid)
+    if (Math.abs(npvMid) < 1e-9 || high - low < 1e-5) break
+    if ((npvLow < 0 && npvMid < 0) || (npvLow > 0 && npvMid > 0)) {
+      low = mid
+      npvLow = npvMid
+    } else {
+      high = mid
+    }
+  }
+  const pct = roundTo(((low + high) / 2) * 100, 1)
+  return Object.is(pct, -0) ? 0 : pct
+}
+
+// 盈亏平衡日均单枪充电量（kWh/枪·天）：年净收益需覆盖年固定成本（维护 + 租金）与 10 年直线折旧摊销。
+export function computeBreakEvenDailyKwhPerGun({
+  totalCapexWan,
+  totalGuns,
+  annualMaintWan,
+  annualRentWan,
+  netServiceMarginYuanPerKwh,
+  revShareRatio,
+  opexRetentionRatio,
+  years = 10,
+} = {}) {
+  const inputs = [
+    totalCapexWan,
+    totalGuns,
+    annualMaintWan,
+    annualRentWan,
+    netServiceMarginYuanPerKwh,
+    revShareRatio,
+    opexRetentionRatio,
+    years,
+  ]
+  if (inputs.some(value => typeof value !== 'number' || !Number.isFinite(value))) return null
+  if (totalGuns <= 0 || years <= 0) return null
+  const marginPerKwh = netServiceMarginYuanPerKwh * (1 - revShareRatio) * opexRetentionRatio
+  if (marginPerKwh <= 0) return null
+  const annualRequiredWan = annualMaintWan + annualRentWan + Math.max(0, totalCapexWan) / years
+  if (!Number.isFinite(annualRequiredWan) || annualRequiredWan <= 0) return 0
+  return roundTo((annualRequiredWan * 10000) / (marginPerKwh * DAYS_PER_YEAR * totalGuns), 1)
+}
+
+function toFiniteNumberOrNull(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null
+  const num = Number(value)
+  return Number.isFinite(num) ? num : null
+}
+
+// 将外部传入的可调假设归一化为当前生效口径；null 与 0 严格区分，缺省时回落到默认值/用地模式默认值。
+function normalizeFinanceAssumptions(rawAssumptions, modeMeta) {
+  const raw = rawAssumptions && typeof rawAssumptions === 'object' ? rawAssumptions : {}
+  const marginRaw = toFiniteNumberOrNull(raw.netServiceMarginYuanPerKwh)
+  const netServiceMarginYuanPerKwh = marginRaw !== null && marginRaw >= 0
+    ? marginRaw
+    : DEFAULT_FINANCE_ASSUMPTIONS.netServiceMarginYuanPerKwh
+  const retentionRaw = toFiniteNumberOrNull(raw.opexRetentionRatio)
+  const opexRetentionRatio = retentionRaw !== null && retentionRaw > 0
+    ? retentionRaw
+    : DEFAULT_FINANCE_ASSUMPTIONS.opexRetentionRatio
+  const discountRaw = toFiniteNumberOrNull(raw.discountRatePct)
+  const discountRatePct = discountRaw !== null && discountRaw >= 0
+    ? discountRaw
+    : DEFAULT_FINANCE_ASSUMPTIONS.discountRatePct
+  const utilizationScenario = typeof raw.utilizationScenario === 'string'
+    && UTILIZATION_SCENARIO_FACTORS[raw.utilizationScenario] !== undefined
+    ? raw.utilizationScenario
+    : DEFAULT_FINANCE_ASSUMPTIONS.utilizationScenario
+  const extraRaw = toFiniteNumberOrNull(raw.gridUpgradeExtraWan)
+  const gridUpgradeExtraWan = extraRaw !== null && extraRaw >= 0 ? extraRaw : null
+  const rentRaw = toFiniteNumberOrNull(raw.annualRentPerGunWan)
+  const annualRentPerGunWan = rentRaw !== null && rentRaw >= 0 ? rentRaw : modeMeta.annualRentPerGunWan
+  const shareRaw = toFiniteNumberOrNull(raw.revSharePct)
+  const revSharePct = shareRaw === null
+    ? modeMeta.revSharePct
+    : clamp(shareRaw > 1 ? shareRaw / 100 : shareRaw, 0, 1)
+
+  // 五项投资报价：仅非 null 且 >= 0（含 0）时视为有效自定义报价，其余回落为 null（沿用算法估算）。
+  const capexQuotes = {}
+  let hasCapexQuote = false
+  for (const key of FINANCE_CAPEX_OVERRIDE_KEYS) {
+    const quoteRaw = toFiniteNumberOrNull(raw[key])
+    const quote = quoteRaw !== null && quoteRaw >= 0 ? quoteRaw : null
+    capexQuotes[key] = quote
+    if (quote !== null) hasCapexQuote = true
+  }
+
+  const isCustom = netServiceMarginYuanPerKwh !== DEFAULT_FINANCE_ASSUMPTIONS.netServiceMarginYuanPerKwh
+    || opexRetentionRatio !== DEFAULT_FINANCE_ASSUMPTIONS.opexRetentionRatio
+    || discountRatePct !== DEFAULT_FINANCE_ASSUMPTIONS.discountRatePct
+    || utilizationScenario !== DEFAULT_FINANCE_ASSUMPTIONS.utilizationScenario
+    || gridUpgradeExtraWan !== null
+    || rentRaw !== null
+    || shareRaw !== null
+    || hasCapexQuote
+
+  return {
+    netServiceMarginYuanPerKwh,
+    opexRetentionRatio,
+    discountRatePct,
+    utilizationScenario,
+    gridUpgradeExtraWan,
+    annualRentPerGunWan,
+    revSharePct,
+    ...capexQuotes,
+    isCustom,
+  }
 }
 
 function approxMetersBetween(a, b) {
@@ -1487,7 +1651,6 @@ export function buildSitePostConstructionImpact({
 export { LAND_ACQUISITION_MODES, findNearestSubstationInfo }
 
 const EVCIPA_SESSION_KWH = 25.9
-const DISCOUNT_RATE_WACC = 0.06
 const DEMAND_GROWTH_RATE = 0.06
 
 export function classifyNeighborStationOutcome({
@@ -1509,6 +1672,80 @@ export function classifyNeighborStationOutcome({
   return { key: 'mild', label: '轻微分流', tone: 'slate' }
 }
 
+// 10 年净现金流模拟：被主情景与保守/基准/乐观三档回收期区间共用，确保口径完全一致。
+function simulateDecisionCashFlows({
+  dailyEnergyKwh,
+  netMarginPerKwh,
+  discountRate,
+  revShareRatio,
+  annualRentWan,
+  annualMaintWan,
+  equipCostWan,
+  totalCapexWan,
+  maxPhysicalDailyKwh,
+}) {
+  const annualGrossRevY1Wan = roundTo((dailyEnergyKwh * DAYS_PER_YEAR * netMarginPerKwh) / 10000, 2)
+  const maxAnnualGrossRevWan = maxPhysicalDailyKwh > 0
+    ? roundTo((maxPhysicalDailyKwh * DAYS_PER_YEAR * netMarginPerKwh) / 10000, 2)
+    : null
+
+  const npvSeries = [{ year: 0, label: '建站', npvWan: -totalCapexWan, staticWan: -totalCapexWan }]
+  const cashFlows = [-totalCapexWan]
+  let cumStatic = -totalCapexWan
+  let cumNpv = -totalCapexWan
+  let staticPaybackYears = null
+  let dynamicPaybackYears = null
+  let capacityCappedIn10Yr = false
+
+  for (let yr = 1; yr <= 10; yr += 1) {
+    const rawRev = annualGrossRevY1Wan * ((1 + DEMAND_GROWTH_RATE) ** (yr - 1))
+    // 10 年增长受站点物理装机同时供电能力封顶，避免后期收入突破物理供电极限
+    let rev = rawRev
+    if (maxAnnualGrossRevWan !== null && rev > maxAnnualGrossRevWan) {
+      rev = maxAnnualGrossRevWan
+      capacityCappedIn10Yr = true
+    }
+    const shareCost = rev * revShareRatio
+    const overhaul = yr === 6 ? equipCostWan * 0.12 : 0
+    const cf = rev - shareCost - annualRentWan - annualMaintWan - overhaul
+    cashFlows.push(cf)
+    const prevS = cumStatic
+    cumStatic += cf
+    if (staticPaybackYears === null && cumStatic >= 0 && cf > 0) {
+      staticPaybackYears = roundTo(yr - 1 + (-prevS / cf), 1)
+    }
+    const discCf = cf / ((1 + discountRate) ** yr)
+    const prevN = cumNpv
+    cumNpv += discCf
+    if (dynamicPaybackYears === null && cumNpv >= 0 && discCf > 0) {
+      dynamicPaybackYears = roundTo(yr - 1 + (-prevN / discCf), 1)
+    }
+    npvSeries.push({
+      year: yr,
+      label: `Y${yr}`,
+      npvWan: roundTo(cumNpv, 1),
+      staticWan: roundTo(cumStatic, 1),
+    })
+  }
+
+  const annualNetY1Wan = roundTo(
+    Math.max(0, annualGrossRevY1Wan * (1 - revShareRatio) - annualRentWan - annualMaintWan),
+    1,
+  )
+
+  return {
+    annualGrossRevY1Wan,
+    annualNetY1Wan,
+    maxAnnualGrossRevWan,
+    npvSeries,
+    cashFlows,
+    staticPaybackYears,
+    dynamicPaybackYears,
+    npv10Wan: npvSeries[10].npvWan,
+    capacityCappedIn10Yr,
+  }
+}
+
 export function buildSiteDecisionImpact({
   candidates = [],
   stationConfig = null,
@@ -1518,6 +1755,7 @@ export function buildSiteDecisionImpact({
   stationRelief = null,
   investment = null,
   substations = [],
+  financeAssumptions = null,
 } = {}) {
   const validCandidates = (Array.isArray(candidates) ? candidates : [])
     .filter(c => c && c.feasible !== false)
@@ -1696,70 +1934,108 @@ export function buildSiteDecisionImpact({
   gridLineCostWan = roundTo(gridLineCostWan, 1)
   civilCostWan = roundTo(civilCostWan, 1)
   landCapexWan = roundTo(landCapexWan, 1)
-  const totalCapexWan = roundTo(equipCostWan + transformerCostWan + gridLineCostWan + civilCostWan + landCapexWan, 1)
+
+  // 保留算法原始估算值供输入框 placeholder 展示，再用自定义报价逐项覆盖并联动重算后续现金流。
+  const estimatedCapex = {
+    equip: equipCostWan,
+    transformer: transformerCostWan,
+    gridLine: gridLineCostWan,
+    civil: civilCostWan,
+    land: landCapexWan,
+  }
+
+  const effectiveAssumptions = normalizeFinanceAssumptions(financeAssumptions, modeMeta)
+  if (effectiveAssumptions.equipCostWan !== null) equipCostWan = effectiveAssumptions.equipCostWan
+  if (effectiveAssumptions.transformerCostWan !== null) transformerCostWan = effectiveAssumptions.transformerCostWan
+  if (effectiveAssumptions.gridLineCostWan !== null) gridLineCostWan = effectiveAssumptions.gridLineCostWan
+  if (effectiveAssumptions.civilCostWan !== null) civilCostWan = effectiveAssumptions.civilCostWan
+  if (effectiveAssumptions.landCapexWan !== null) landCapexWan = effectiveAssumptions.landCapexWan
+
+  const gridUpgradeExtraWan = effectiveAssumptions.gridUpgradeExtraWan
+  const totalCapexWan = roundTo(
+    equipCostWan + transformerCostWan + gridLineCostWan + civilCostWan + landCapexWan + (gridUpgradeExtraWan ?? 0),
+    1,
+  )
+  const capexItems = [
+    { key: 'equip', label: '充电设备', valueWan: equipCostWan },
+    { key: 'transformer', label: '箱变配电', valueWan: transformerCostWan },
+    { key: 'gridLine', label: '10kV外线', valueWan: gridLineCostWan },
+    { key: 'civil', label: '土建消防', valueWan: civilCostWan },
+    { key: 'land', label: `用地(${modeMeta.label})`, valueWan: landCapexWan },
+  ]
+  if (gridUpgradeExtraWan !== null && gridUpgradeExtraWan > 0) {
+    capexItems.push({ key: 'gridUpgrade', label: '增容附加', valueWan: roundTo(gridUpgradeExtraWan, 1) })
+  }
 
   // 统一日均电量估算：
   // - 若来自多站按 36 kWh/车次折算的方案电量，按 25.9/36 对齐 EVCIPA 单次充电量口径；
-  // - 若来自单站 24h 功率积分电量，直接保留物理积分 kWh，不再把物理总电量误打 7.2 折。
+  // - 若来自单站 24h 功率积分电量，直接保留物理积分 kWh，不再把物理总电量误打 7.2 折；
+  // - 再按利用率情景（保守 0.8 / 基准 1.0 / 乐观 1.2）缩放日均电量。
   const maxPhysicalDailyKwh = totalInstalledPowerKw * DC_SIMULTANEITY_FACTOR * 24 * 0.85
   const rawDailyKwh = Number.isFinite(investment?.dailyEnergyKwh) && investment.dailyEnergyKwh > 0
     ? (hasStartFlows
       ? investment.dailyEnergyKwh * (EVCIPA_SESSION_KWH / CHARGING_SESSION_ENERGY_KWH)
       : investment.dailyEnergyKwh)
     : Math.max(totalGuns * 5.2, infillStarts + divertedTotal) * EVCIPA_SESSION_KWH
-  const dailyEnergyKwh = Math.round(
+  const baseDailyEnergyKwh = Math.round(
     maxPhysicalDailyKwh > 0 ? Math.min(rawDailyKwh, maxPhysicalDailyKwh) : rawDailyKwh,
   )
+  const utilizationFactor = UTILIZATION_SCENARIO_FACTORS[effectiveAssumptions.utilizationScenario]
+  const dailyEnergyKwh = Math.round(baseDailyEnergyKwh * utilizationFactor)
   const dailySessions = Math.max(1, Math.round(dailyEnergyKwh / EVCIPA_SESSION_KWH))
-  const annualGrossRevY1Wan = roundTo((dailyEnergyKwh * DAYS_PER_YEAR * NET_SERVICE_MARGIN_YUAN_PER_KWH) / 10000, 2)
-  const maxAnnualGrossRevWan = maxPhysicalDailyKwh > 0
-    ? roundTo((maxPhysicalDailyKwh * DAYS_PER_YEAR * NET_SERVICE_MARGIN_YUAN_PER_KWH) / 10000, 2)
-    : null
+
   const annualMaintWan = roundTo(equipCostWan * 0.042 + validCandidates.length * 1.8, 2)
-  const annualRentWan = roundTo(totalGuns * modeMeta.annualRentPerGunWan, 2)
+  const annualRentWan = roundTo(totalGuns * effectiveAssumptions.annualRentPerGunWan, 2)
+  const effectiveNetMarginPerKwh = effectiveAssumptions.netServiceMarginYuanPerKwh
+    * effectiveAssumptions.opexRetentionRatio
 
-  const npvSeries = [{ year: 0, label: '建站', npvWan: -totalCapexWan, staticWan: -totalCapexWan }]
-  let cumStatic = -totalCapexWan
-  let cumNpv = -totalCapexWan
-  let staticPaybackYears = null
-  let dynamicPaybackYears = null
-  let capacityCappedIn10Yr = false
-
-  for (let yr = 1; yr <= 10; yr += 1) {
-    const rawRev = annualGrossRevY1Wan * ((1 + DEMAND_GROWTH_RATE) ** (yr - 1))
-    // 10 年增长受站点物理装机同时供电能力封顶，避免后期收入突破物理供电极限
-    let rev = rawRev
-    if (maxAnnualGrossRevWan !== null && rev > maxAnnualGrossRevWan) {
-      rev = maxAnnualGrossRevWan
-      capacityCappedIn10Yr = true
-    }
-    const shareCost = rev * modeMeta.revSharePct
-    const overhaul = yr === 6 ? equipCostWan * 0.12 : 0
-    const cf = rev - shareCost - annualRentWan - annualMaintWan - overhaul
-    const prevS = cumStatic
-    cumStatic += cf
-    if (staticPaybackYears === null && cumStatic >= 0 && cf > 0) {
-      staticPaybackYears = roundTo(yr - 1 + (-prevS / cf), 1)
-    }
-    const discCf = cf / ((1 + DISCOUNT_RATE_WACC) ** yr)
-    const prevN = cumNpv
-    cumNpv += discCf
-    if (dynamicPaybackYears === null && cumNpv >= 0 && discCf > 0) {
-      dynamicPaybackYears = roundTo(yr - 1 + (-prevN / discCf), 1)
-    }
-    npvSeries.push({
-      year: yr,
-      label: `Y${yr}`,
-      npvWan: roundTo(cumNpv, 1),
-      staticWan: roundTo(cumStatic, 1),
-    })
+  const simBase = {
+    netMarginPerKwh: effectiveNetMarginPerKwh,
+    discountRate: effectiveAssumptions.discountRatePct / 100,
+    revShareRatio: effectiveAssumptions.revSharePct,
+    annualRentWan,
+    annualMaintWan,
+    equipCostWan,
+    totalCapexWan,
+    maxPhysicalDailyKwh,
   }
+  const mainSim = simulateDecisionCashFlows({ ...simBase, dailyEnergyKwh })
+  const {
+    annualGrossRevY1Wan,
+    annualNetY1Wan,
+    maxAnnualGrossRevWan,
+    npvSeries,
+    staticPaybackYears,
+    dynamicPaybackYears,
+    npv10Wan,
+    capacityCappedIn10Yr,
+  } = mainSim
 
-  const npv10Wan = npvSeries[10].npvWan
-  const annualNetY1Wan = roundTo(
-    Math.max(0, annualGrossRevY1Wan * (1 - modeMeta.revSharePct) - annualRentWan - annualMaintWan),
-    1,
-  )
+  const irrPct = computeIrrPct(mainSim.cashFlows)
+  const breakEvenDailyKwhPerGun = computeBreakEvenDailyKwhPerGun({
+    totalCapexWan,
+    totalGuns,
+    annualMaintWan,
+    annualRentWan,
+    netServiceMarginYuanPerKwh: effectiveAssumptions.netServiceMarginYuanPerKwh,
+    revShareRatio: effectiveAssumptions.revSharePct,
+    opexRetentionRatio: effectiveAssumptions.opexRetentionRatio,
+    years: 10,
+  })
+  const paybackRangeYears = {
+    conservative: simulateDecisionCashFlows({
+      ...simBase,
+      dailyEnergyKwh: Math.round(baseDailyEnergyKwh * UTILIZATION_SCENARIO_FACTORS.conservative),
+    }).dynamicPaybackYears,
+    base: simulateDecisionCashFlows({
+      ...simBase,
+      dailyEnergyKwh: baseDailyEnergyKwh,
+    }).dynamicPaybackYears,
+    optimistic: simulateDecisionCashFlows({
+      ...simBase,
+      dailyEnergyKwh: Math.round(baseDailyEnergyKwh * UTILIZATION_SCENARIO_FACTORS.optimistic),
+    }).dynamicPaybackYears,
+  }
 
   // 5. 透明双碳分账（减绕行确定性减碳 + 补盲电动化潜力减碳）
   const detourSavedKmPerDay = Math.max(0, Math.round(dailySessions * Math.max(0, beforeDrive - afterDrive) * 0.56))
@@ -1829,14 +2105,10 @@ export function buildSiteDecisionImpact({
       totalShiftedOwners: roundTo(totalShiftedOwners, 1),
     },
     finance: {
-      capexItems: [
-        { key: 'equip', label: '充电设备', valueWan: equipCostWan },
-        { key: 'transformer', label: '箱变配电', valueWan: transformerCostWan },
-        { key: 'gridLine', label: '10kV外线', valueWan: gridLineCostWan },
-        { key: 'civil', label: '土建消防', valueWan: civilCostWan },
-        { key: 'land', label: `用地(${modeMeta.label})`, valueWan: landCapexWan },
-      ],
+      capexItems,
+      estimatedCapex,
       totalCapexWan,
+      gridUpgradeExtraWan,
       dailyEnergyKwh,
       annualGrossRevY1Wan,
       annualNetY1Wan,
@@ -1847,6 +2119,24 @@ export function buildSiteDecisionImpact({
       maxAnnualGrossRevWan,
       capacityCappedIn10Yr,
       sessionKwhBasis: EVCIPA_SESSION_KWH,
+      irrPct,
+      breakEvenDailyKwhPerGun,
+      paybackRangeYears,
+      assumptions: {
+        netServiceMarginYuanPerKwh: effectiveAssumptions.netServiceMarginYuanPerKwh,
+        opexRetentionRatio: effectiveAssumptions.opexRetentionRatio,
+        discountRatePct: effectiveAssumptions.discountRatePct,
+        utilizationScenario: effectiveAssumptions.utilizationScenario,
+        gridUpgradeExtraWan: effectiveAssumptions.gridUpgradeExtraWan,
+        annualRentPerGunWan: effectiveAssumptions.annualRentPerGunWan,
+        revSharePct: effectiveAssumptions.revSharePct,
+        equipCostWan: effectiveAssumptions.equipCostWan,
+        transformerCostWan: effectiveAssumptions.transformerCostWan,
+        gridLineCostWan: effectiveAssumptions.gridLineCostWan,
+        civilCostWan: effectiveAssumptions.civilCostWan,
+        landCapexWan: effectiveAssumptions.landCapexWan,
+        isCustom: effectiveAssumptions.isCustom,
+      },
     },
     carbon: {
       annualDetourCo2Tons,

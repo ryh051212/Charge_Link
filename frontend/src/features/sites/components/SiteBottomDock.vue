@@ -1,12 +1,33 @@
 <script setup>
 import ReliabilitySensitivity from './ReliabilitySensitivity.vue'
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { DAY_TYPE_LABELS } from '../../map/models/gridDemand.js'
 import {
   buildBudgetSensitivity,
   buildStationCountSensitivity,
   buildThresholdSensitivity,
 } from '../models/siteSensitivity.js'
+import { DEFAULT_FINANCE_ASSUMPTIONS } from '../models/sitePostImpact.js'
+
+const FINANCE_UTILIZATION_OPTIONS = [
+  { key: 'conservative', label: '保守' },
+  { key: 'base', label: '基准' },
+  { key: 'optimistic', label: '乐观' },
+]
+
+// 五项投资报价（万元）：输入留空恢复 null = 沿用算法估算，填 0 为显式零报价。
+const FINANCE_CAPEX_FIELDS = [
+  { key: 'equipCostWan', estimateKey: 'equip', label: '充电设备' },
+  { key: 'transformerCostWan', estimateKey: 'transformer', label: '箱变配电' },
+  { key: 'gridLineCostWan', estimateKey: 'gridLine', label: '10kV外线' },
+  { key: 'civilCostWan', estimateKey: 'civil', label: '土建消防' },
+  { key: 'landCapexWan', estimateKey: 'land', label: '用地' },
+]
+
+const FINANCE_TUNE_PANEL_WIDTH = 388
+const FINANCE_TUNE_GAP = 12
+const FINANCE_TUNE_MARGIN = 12
+const FINANCE_TUNE_FALLBACK_HEIGHT = 352
 
 // 极简浅灰蓝（Minimalism & Swiss Style）底部建后对比看板：
 // - 默认紧凑居中窄版，支持顶边、左右边及左上/右上对角自由调节整个面板宽高（双击恢复默认），内部微型图随之自适应放大；
@@ -37,6 +58,7 @@ const props = defineProps({
   rejectedCandidates: { type: Array, default: () => [] },
   sensitivityInput: { type: Object, default: null },
   selectedCandidate: { type: Object, default: null },
+  financeAssumptions: { type: Object, default: null },
 })
 
 const emit = defineEmits([
@@ -48,10 +70,16 @@ const emit = defineEmits([
   'open-3d-preview',
   'inspect-impact',
   'toggle-curtain',
+  'update-finance-assumptions',
+  'reset-finance-assumptions',
 ])
 
 const cardRef = ref(null)
 const expanded = ref(false)
+const financeTuneOpen = ref(false)
+const financeTuneBtnRef = ref(null)
+const financeTunePanelRef = ref(null)
+const financeTuneStyle = ref({})
 const activeViewTab = ref('area')
 const sensitivityDimension = ref('stations') // 'stations' | 'threshold' | 'budget'
 const hoveredSensitivityIdx = ref(null)
@@ -424,6 +452,7 @@ function resetPanelSize() {
 }
 
 watch(expanded, (isOpen) => {
+  if (!isOpen) financeTuneOpen.value = false
   if (!isOpen && props.inspectedImpact) {
     emit('inspect-impact', null)
   }
@@ -441,6 +470,7 @@ onBeforeUnmount(() => {
   if (typeof window !== 'undefined') {
     window.removeEventListener('resize', clampCustomSizeToViewport)
   }
+  detachFinanceTuneListeners()
   activeResizeCleanup?.()
   activeResizeCleanup = null
 })
@@ -459,6 +489,165 @@ const hasCombinationReturn = computed(() => props.investment?.financeStatus === 
 const stationRows = computed(() => {
   if (decision.value?.neighbors?.list?.length) return decision.value.neighbors.list
   return props.stationRelief?.relievedStations || []
+})
+
+// D3-A 财务调参：受控于父级 financeAssumptions，缺省时回落到默认假设。
+const financeModel = computed(() => {
+  const raw = props.financeAssumptions && typeof props.financeAssumptions === 'object'
+    ? props.financeAssumptions
+    : {}
+  const model = { ...DEFAULT_FINANCE_ASSUMPTIONS }
+  for (const key of Object.keys(DEFAULT_FINANCE_ASSUMPTIONS)) {
+    if (raw[key] !== undefined) model[key] = raw[key]
+  }
+  return model
+})
+
+const financeAssumptionsCustom = computed(() => {
+  const model = financeModel.value
+  return Number(model.netServiceMarginYuanPerKwh) !== DEFAULT_FINANCE_ASSUMPTIONS.netServiceMarginYuanPerKwh
+    || Number(model.opexRetentionRatio) !== DEFAULT_FINANCE_ASSUMPTIONS.opexRetentionRatio
+    || Number(model.discountRatePct) !== DEFAULT_FINANCE_ASSUMPTIONS.discountRatePct
+    || (model.utilizationScenario || 'base') !== DEFAULT_FINANCE_ASSUMPTIONS.utilizationScenario
+    || model.gridUpgradeExtraWan !== null
+    || model.annualRentPerGunWan !== null
+    || model.revSharePct !== null
+    || FINANCE_CAPEX_FIELDS.some(field => model[field.key] !== null && model[field.key] !== undefined)
+})
+
+// 算法原始五项投资估算值，仅用于调参输入框 placeholder 提示。
+const financeEstimatedCapex = computed(() => decision.value?.finance?.estimatedCapex || null)
+
+const econIrrLabel = computed(() => {
+  const irr = decision.value?.finance?.irrPct
+  if (typeof irr !== 'number' || !Number.isFinite(irr)) return '无解'
+  return `${irr.toFixed(1)}%`
+})
+
+const econBreakEvenLabel = computed(() => {
+  const value = decision.value?.finance?.breakEvenDailyKwhPerGun
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '—'
+  const text = Number.isInteger(value) ? String(value) : value.toFixed(1)
+  return `${text} 度/枪·天`
+})
+
+const financePaybackRangeText = computed(() => {
+  const range = decision.value?.finance?.paybackRangeYears
+  if (!range || typeof range !== 'object') return '—'
+  const fmt = value => (typeof value === 'number' && Number.isFinite(value) ? `${value} 年` : '>10年')
+  return `保守 ${fmt(range.conservative)} · 基准 ${fmt(range.base)} · 乐观 ${fmt(range.optimistic)}`
+})
+
+function patchFinanceAssumptions(patch) {
+  emit('update-finance-assumptions', { ...financeModel.value, ...patch })
+}
+
+function updateFinanceNumber(key, event, { scale = 1, allowNull = false } = {}) {
+  const raw = String(event?.target?.value ?? '').trim()
+  if (allowNull && raw === '') {
+    patchFinanceAssumptions({ [key]: null })
+    return
+  }
+  const num = Number(raw)
+  if (raw === '' || !Number.isFinite(num)) return
+  patchFinanceAssumptions({ [key]: num * scale })
+}
+
+function setUtilizationScenario(key) {
+  patchFinanceAssumptions({ utilizationScenario: key })
+}
+
+function handleResetFinanceAssumptions() {
+  emit('reset-finance-assumptions')
+}
+
+// 财务调参浮卡锚定在「财务调参」按钮右侧；右侧不足 400px 时贴视口右侧并移到底栏上方，避免遮挡底栏与 KPI 卡片。
+function updateFinanceTunePosition() {
+  if (typeof window === 'undefined') return
+  const btn = financeTuneBtnRef.value
+  if (!btn) return
+  const rect = btn.getBoundingClientRect()
+  const dockRect = cardRef.value?.getBoundingClientRect?.()
+  const hasDockRect = dockRect && dockRect.height > 0
+  const dockBottom = hasDockRect ? dockRect.bottom : rect.bottom
+  const dockTop = hasDockRect ? dockRect.top : rect.top
+  const dockRight = hasDockRect ? dockRect.right : rect.right
+  const panelHeight = financeTunePanelRef.value?.offsetHeight || FINANCE_TUNE_FALLBACK_HEIGHT
+  const vw = window.innerWidth
+  const vh = window.innerHeight
+  const maxBottom = Math.max(FINANCE_TUNE_MARGIN, vh - panelHeight - FINANCE_TUNE_MARGIN)
+  const hasRightSpace = vw - rect.right >= FINANCE_TUNE_PANEL_WIDTH + FINANCE_TUNE_GAP
+
+  if (hasRightSpace) {
+    financeTuneStyle.value = {
+      width: `${FINANCE_TUNE_PANEL_WIDTH}px`,
+      left: `${Math.round(Math.max(rect.right + FINANCE_TUNE_GAP, dockRight + FINANCE_TUNE_GAP))}px`,
+      bottom: `${Math.min(Math.max(Math.round(vh - dockBottom), FINANCE_TUNE_MARGIN), maxBottom)}px`,
+    }
+    return
+  }
+  financeTuneStyle.value = {
+    width: `${FINANCE_TUNE_PANEL_WIDTH}px`,
+    right: `${FINANCE_TUNE_MARGIN}px`,
+    bottom: `${Math.min(Math.max(Math.round(vh - dockTop + 10), FINANCE_TUNE_MARGIN), maxBottom)}px`,
+  }
+}
+
+function isFinanceTuneTrigger(target) {
+  return Boolean(target?.closest?.('[data-finance-tune-trigger]'))
+}
+
+function handleFinanceTunePointerDown(event) {
+  const target = event.target
+  if (!target || typeof target !== 'object') return
+  if (financeTunePanelRef.value?.contains(target)) return
+  if (isFinanceTuneTrigger(target)) return
+  financeTuneOpen.value = false
+}
+
+function handleFinanceTuneKeydown(event) {
+  if (event.key !== 'Escape') return
+  financeTuneOpen.value = false
+  financeTuneBtnRef.value?.focus?.()
+}
+
+let financeTuneListenersAttached = false
+function attachFinanceTuneListeners() {
+  if (typeof document === 'undefined' || financeTuneListenersAttached) return
+  document.addEventListener('pointerdown', handleFinanceTunePointerDown, true)
+  document.addEventListener('keydown', handleFinanceTuneKeydown)
+  window.addEventListener('resize', updateFinanceTunePosition)
+  financeTuneListenersAttached = true
+}
+
+function detachFinanceTuneListeners() {
+  if (typeof document === 'undefined' || !financeTuneListenersAttached) return
+  document.removeEventListener('pointerdown', handleFinanceTunePointerDown, true)
+  document.removeEventListener('keydown', handleFinanceTuneKeydown)
+  window.removeEventListener('resize', updateFinanceTunePosition)
+  financeTuneListenersAttached = false
+}
+
+function openFinanceTune() {
+  financeTuneOpen.value = true
+}
+
+function toggleFinanceTune() {
+  financeTuneOpen.value = !financeTuneOpen.value
+}
+
+watch(financeTuneOpen, async isOpen => {
+  if (!isOpen) {
+    detachFinanceTuneListeners()
+    return
+  }
+  await nextTick()
+  updateFinanceTunePosition()
+  attachFinanceTuneListeners()
+})
+
+watch(activeViewTab, () => {
+  financeTuneOpen.value = false
 })
 
 function expandDock(tab = 'area') {
@@ -698,6 +887,7 @@ const CAPEX_TONES = {
   gridLine: '#93c5fd',
   civil: '#cbd5e1',
   land: '#e2e8f0',
+  gridUpgrade: '#bfdbfe',
 }
 </script>
 
@@ -1090,10 +1280,11 @@ const CAPEX_TONES = {
     </div>
 
     <!-- Tab 2：成本回本（单蓝灰阶 CAPEX 条 + 自适应 10 年折现 NPV 线） -->
-    <div v-else-if="activeViewTab === 'econ'" class="dock-tab-body">
-      <div v-if="hasAddedStations && decision" class="two-col-grid">
+    <div v-else-if="activeViewTab === 'econ'" class="dock-tab-body econ-tab-body">
+      <template v-if="hasAddedStations && decision">
+      <div class="two-col-grid">
         <div class="col-main">
-          <div class="kpi-strip">
+          <div class="kpi-strip is-5">
             <div class="kpi-cell">
               <span class="kc-label">CAPEX 总投</span>
               <strong class="kc-val"><em>{{ decision.finance.totalCapexWan }}万</em></strong>
@@ -1108,12 +1299,32 @@ const CAPEX_TONES = {
                 {{ decision.finance.npv10Wan >= 0 ? '+' : '' }}{{ decision.finance.npv10Wan }}万
               </strong>
             </div>
+            <div class="kpi-cell is-half">
+              <span class="kc-label">10年 IRR</span>
+              <strong class="kc-val" :class="{ 'is-warn-txt': decision.finance.irrPct == null }">{{ econIrrLabel }}</strong>
+            </div>
+            <div class="kpi-cell is-half">
+              <span class="kc-label">盈亏平衡</span>
+              <strong class="kc-val">{{ econBreakEvenLabel }}</strong>
+            </div>
           </div>
 
           <div class="surface-box capex-box">
             <div class="box-head">
               <span>五项投资构成 ({{ decision.landModeLabel }})</span>
-              <span class="box-meta">{{ decision.nearestSubstation ? `外线 ${decision.nearestSubstation.distKm}km` : '参考外线' }}</span>
+              <span class="econ-head-tools">
+                <span class="box-meta">{{ decision.nearestSubstation ? `外线 ${decision.nearestSubstation.distKm}km` : '参考外线' }}</span>
+                <button
+                  type="button"
+                  class="finance-tune-btn"
+                  :class="{ 'is-open': financeTuneOpen, 'is-custom': financeAssumptionsCustom }"
+                  data-finance-tune-trigger
+                  :aria-expanded="financeTuneOpen"
+                  @click="openFinanceTune"
+                >
+                  调价
+                </button>
+              </span>
             </div>
             <div class="capex-bar" aria-hidden="true">
               <span
@@ -1148,7 +1359,21 @@ const CAPEX_TONES = {
         <div class="col-side surface-box">
           <div class="box-head">
             <span>10 年累计现金流</span>
-            <span class="box-meta">{{ decision.finance.sessionKwhBasis }}kWh/次</span>
+            <span class="econ-head-tools">
+              <span class="box-meta">{{ decision.finance.sessionKwhBasis }}kWh/次</span>
+              <button
+                ref="financeTuneBtnRef"
+                type="button"
+                class="finance-tune-btn"
+                :class="{ 'is-open': financeTuneOpen, 'is-custom': financeAssumptionsCustom }"
+                data-finance-tune-trigger
+                :aria-expanded="financeTuneOpen"
+                @click="toggleFinanceTune"
+              >
+                财务调参
+                <i v-if="financeAssumptionsCustom" class="tune-dot" aria-hidden="true"></i>
+              </button>
+            </span>
           </div>
           <svg
             v-if="npvChart"
@@ -1192,6 +1417,7 @@ const CAPEX_TONES = {
           <div class="box-foot">实线折现 NPV · 虚线静态 · 首年净收 {{ decision.finance.annualNetY1Wan }}万</div>
         </div>
       </div>
+      </template>
       <p v-else class="dock-empty-state" role="status">选择新增方案后查看投资构成与 10 年折现回本测算。</p>
     </div>
 
@@ -1338,6 +1564,127 @@ const CAPEX_TONES = {
       <p v-else class="dock-empty-state" role="status">等待 L01 路网与需求快照就绪后自动计算 L5 敏感性。</p>
     </div>
   </section>
+
+  <!-- 财务与投资调参：Teleport 到 body 的宽方形浮卡，锚定在「财务调参」按钮右侧不遮挡底栏 -->
+  <Teleport to="body">
+    <div
+      v-if="expanded && financeTuneOpen && hasAddedStations && decision"
+      ref="financeTunePanelRef"
+      class="finance-tune-panel"
+      :style="financeTuneStyle"
+      role="dialog"
+      aria-label="财务与投资调参"
+    >
+      <header class="ftp-head">
+        <span class="ftp-title">财务与投资调参</span>
+        <span class="ftp-head-actions">
+          <button
+            type="button"
+            class="ft-reset-btn"
+            :disabled="!financeAssumptionsCustom"
+            @click="handleResetFinanceAssumptions"
+          >
+            恢复默认
+          </button>
+          <button
+            type="button"
+            class="ftp-close-btn"
+            aria-label="关闭财务与投资调参"
+            @click="financeTuneOpen = false"
+          >
+            ×
+          </button>
+        </span>
+      </header>
+
+      <section class="ftp-section">
+        <div class="ftp-section-head">五项投资（万，留空用估算）</div>
+        <div class="ftp-grid ftp-capex-grid">
+          <label v-for="field in FINANCE_CAPEX_FIELDS" :key="field.key" class="ft-item">
+            <span class="ft-label">{{ field.label }}</span>
+            <input
+              type="number"
+              class="ft-input"
+              step="1"
+              min="0"
+              :placeholder="financeEstimatedCapex && financeEstimatedCapex[field.estimateKey] != null ? String(financeEstimatedCapex[field.estimateKey]) : '估算'"
+              :value="financeModel[field.key] ?? ''"
+              @change="updateFinanceNumber(field.key, $event, { allowNull: true })"
+            />
+          </label>
+        </div>
+      </section>
+
+      <section class="ftp-section">
+        <div class="ftp-section-head">收益与折现</div>
+        <div class="ftp-grid ftp-revenue-grid">
+          <div class="ft-item ft-seg">
+            <span class="ft-label">利用率</span>
+            <div class="ft-seg-group" role="group" aria-label="利用率情景">
+              <button
+                v-for="opt in FINANCE_UTILIZATION_OPTIONS"
+                :key="opt.key"
+                type="button"
+                class="ft-seg-btn"
+                :class="{ 'is-active': financeModel.utilizationScenario === opt.key }"
+                :aria-pressed="financeModel.utilizationScenario === opt.key"
+                @click="setUtilizationScenario(opt.key)"
+              >
+                {{ opt.label }}
+              </button>
+            </div>
+          </div>
+          <label class="ft-item">
+            <span class="ft-label">净服务费(元/度)</span>
+            <input
+              type="number"
+              class="ft-input"
+              step="0.01"
+              min="0"
+              :value="financeModel.netServiceMarginYuanPerKwh"
+              @change="updateFinanceNumber('netServiceMarginYuanPerKwh', $event)"
+            />
+          </label>
+          <label class="ft-item">
+            <span class="ft-label">折现率(%)</span>
+            <input
+              type="number"
+              class="ft-input"
+              step="0.5"
+              min="0"
+              :value="financeModel.discountRatePct"
+              @change="updateFinanceNumber('discountRatePct', $event)"
+            />
+          </label>
+          <label class="ft-item">
+            <span class="ft-label">运维留存(%)</span>
+            <input
+              type="number"
+              class="ft-input"
+              step="5"
+              min="10"
+              :value="Math.round(Number(financeModel.opexRetentionRatio) * 100)"
+              @change="updateFinanceNumber('opexRetentionRatio', $event, { scale: 0.01 })"
+            />
+          </label>
+          <label class="ft-item">
+            <span class="ft-label">增容附加(万)</span>
+            <input
+              type="number"
+              class="ft-input"
+              step="1"
+              min="0"
+              placeholder="未附加"
+              :value="financeModel.gridUpgradeExtraWan ?? ''"
+              @change="updateFinanceNumber('gridUpgradeExtraWan', $event, { allowNull: true })"
+            />
+          </label>
+        </div>
+      </section>
+
+      <div class="ft-range">{{ financePaybackRangeText }}</div>
+    </div>
+  </Teleport>
 </template>
 
 <style scoped>
@@ -1875,6 +2222,19 @@ const CAPEX_TONES = {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
+/* 成本回本页 5 项核心指标：首行 3 项主指标，次行 2 项财务投决指标（IRR / 盈亏平衡） */
+.kpi-strip.is-5 {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+
+.kpi-strip.is-5 .kpi-cell {
+  grid-column: span 2;
+}
+
+.kpi-strip.is-5 .kpi-cell.is-half {
+  grid-column: span 3;
+}
+
 .kpi-cell {
   border-radius: 9px;
   border: 1px solid #e2e8f0;
@@ -2278,6 +2638,307 @@ const CAPEX_TONES = {
   background: rgba(59, 130, 246, 0.18);
   border-color: rgba(96, 165, 250, 0.34);
   color: #93c5fd;
+}
+
+/* ===== D3-A 成本回本页财务调参（默认折叠，展开为紧凑浮层） ===== */
+.econ-tab-body {
+  position: relative;
+}
+
+.econ-head-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.finance-tune-btn {
+  position: relative;
+  height: 21px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid #e2e8f0;
+  background: #ffffff;
+  color: #475569;
+  font-size: 10.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.finance-tune-btn:hover {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+  color: #1d4ed8;
+}
+
+.finance-tune-btn.is-open,
+.finance-tune-btn.is-custom {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+}
+
+.tune-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: #2563eb;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.finance-tune-panel {
+  position: fixed;
+  z-index: 1200;
+  box-sizing: border-box;
+  border-radius: 12px;
+  border: 1px solid #dbeafe;
+  background: rgba(255, 255, 255, 0.98);
+  box-shadow: 0 14px 34px rgba(15, 23, 42, 0.16);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ftp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ftp-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: #0f172a;
+  white-space: nowrap;
+}
+
+.ftp-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ftp-close-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  color: #64748b;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.ftp-close-btn:hover {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+  color: #1d4ed8;
+}
+
+.ftp-section {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 6px;
+  border-top: 1px dashed #e2e8f0;
+}
+
+.ftp-section-head {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #475569;
+}
+
+.ftp-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 8px;
+  align-items: end;
+}
+
+.ftp-grid .ft-item {
+  min-width: 0;
+}
+
+.ftp-grid .ft-input {
+  width: 100%;
+  height: 25px;
+}
+
+.ftp-revenue-grid .ft-seg {
+  grid-column: 1 / -1;
+}
+
+.ftp-revenue-grid .ft-seg-group {
+  width: fit-content;
+}
+
+.ft-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.ft-item {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ft-label {
+  font-size: 9.5px;
+  color: #64748b;
+  white-space: nowrap;
+}
+
+.ft-input {
+  width: 68px;
+  height: 22px;
+  padding: 0 5px;
+  border-radius: 6px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  color: #0f172a;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  box-sizing: border-box;
+}
+
+.ft-input:focus-visible,
+.ft-seg-btn:focus-visible,
+.finance-tune-btn:focus-visible,
+.ft-reset-btn:focus-visible,
+.ftp-close-btn:focus-visible {
+  outline: 2px solid #3b82f6;
+  outline-offset: 1px;
+}
+
+.ft-seg-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: #f1f5f9;
+  height: 22px;
+  box-sizing: border-box;
+}
+
+.ft-seg-btn {
+  border: none;
+  background: transparent;
+  color: #64748b;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ft-seg-btn.is-active {
+  background: #ffffff;
+  color: #1d4ed8;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.ft-reset-btn {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  color: #475569;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ft-reset-btn:hover:not(:disabled) {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+  color: #1d4ed8;
+}
+
+.ft-reset-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ft-range {
+  font-size: 10.5px;
+  color: #475569;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+:global(:root[data-theme="dark"]) .finance-tune-panel {
+  background: rgba(15, 23, 42, 0.97);
+  border-color: rgba(96, 165, 250, 0.3);
+}
+
+:global(:root[data-theme="dark"]) .ftp-title {
+  color: #e2e8f0;
+}
+
+:global(:root[data-theme="dark"]) .ftp-section {
+  border-top-color: rgba(148, 163, 184, 0.2);
+}
+
+:global(:root[data-theme="dark"]) .ftp-section-head {
+  color: #cbd5e1;
+}
+
+:global(:root[data-theme="dark"]) .finance-tune-btn,
+:global(:root[data-theme="dark"]) .ft-input,
+:global(:root[data-theme="dark"]) .ft-reset-btn,
+:global(:root[data-theme="dark"]) .ftp-close-btn {
+  background: rgba(30, 41, 59, 0.72);
+  border-color: rgba(148, 163, 184, 0.18);
+  color: #e2e8f0;
+}
+
+:global(:root[data-theme="dark"]) .finance-tune-btn:hover,
+:global(:root[data-theme="dark"]) .finance-tune-btn.is-open,
+:global(:root[data-theme="dark"]) .finance-tune-btn.is-custom {
+  background: rgba(59, 130, 246, 0.18);
+  border-color: rgba(96, 165, 250, 0.34);
+  color: #93c5fd;
+}
+
+:global(:root[data-theme="dark"]) .ft-seg-group {
+  background: rgba(15, 23, 42, 0.56);
+}
+
+:global(:root[data-theme="dark"]) .ft-seg-btn {
+  color: #94a3b8;
+}
+
+:global(:root[data-theme="dark"]) .ft-seg-btn.is-active {
+  background: rgba(51, 65, 85, 0.95);
+  color: #93c5fd;
+}
+
+:global(:root[data-theme="dark"]) .ft-label,
+:global(:root[data-theme="dark"]) .ft-range {
+  color: #94a3b8;
 }
 
 @media (prefers-reduced-motion: reduce) {
