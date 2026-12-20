@@ -1,7 +1,11 @@
 import { arrivalRisk } from './stationReliability.js'
-import { AC_AVG_SERVICE_MINUTES, DC_AVG_SERVICE_MINUTES } from '../../service/models/serviceLiveStatus.js'
-import { hashStringToSeed } from '../../service/models/stationTwinSim.js'
-import { normalizeBayCode } from '../../service/composables/useMobileCollabState.js'
+import {
+  AC_AVG_SERVICE_MINUTES,
+  DC_AVG_SERVICE_MINUTES,
+  estimateStationQueueMetrics,
+} from '../../service/models/serviceLiveStatus.js'
+import { createStationTwinState, hashStringToSeed } from '../../service/models/stationTwinSim.js'
+import { normalizeBayCode } from '../../service/models/bayCode.js'
 
 export const choiceLabels = { stay: '留在本站', transfer: '前往邻站', dismissed: '稍后再看' }
 export const decisionNotice = '剩余时长、路况和背景来车为模型估算，封锁、占位和引导来自工单。风险分钟是情景估计，已纳入广义耗时。'
@@ -101,4 +105,87 @@ export function arrivalDecision(source, snapshots, report, {
   }
   candidates.sort((x, y) => x.total - y.total || y.net - x.net || x.distance - y.distance)
   return { stay, candidates: candidates.slice(0, 3) }
+}
+
+function inferOutageKind(station) {
+  const dc = Number(station?.dcGuns)
+  const ac = Number(station?.acGuns)
+  if (Number.isFinite(dc) && dc > 0) return 'dc'
+  if (Number.isFinite(ac) && ac > 0) return 'ac'
+  return 'dc'
+}
+
+// 将服务分析抽屉拿到的原始站点映射为 arrivalDecision 需要的邻站快照，复用同一套数字孪生情景状态。
+function buildOutageSnapshot(rawStation, { dayType, activeHour }) {
+  const twin = createStationTwinState({ station: rawStation, dayType, activeHour })
+  const bays = twin.guns.map((gun) => {
+    let st = 'full'
+    if (gun.state === 'charging') st = 'charging'
+    else if (gun.state === 'idle') st = 'idle'
+    return {
+      bayCode: gun.code,
+      kind: gun.kind,
+      st,
+      remainingMinutes: gun.remainingMinutes,
+    }
+  })
+  const queueMetrics = estimateStationQueueMetrics({
+    isOpen: twin.stationOpen,
+    statusKey: rawStation.statusKey,
+    accessPolicy: rawStation.accessPolicy,
+    currentLoadPct: twin.targetLoadPct,
+    dcGuns: rawStation.dcGuns,
+    acGuns: rawStation.acGuns,
+    effectiveGuns: rawStation.effectiveGuns,
+  })
+  return {
+    station: rawStation,
+    isOpen: twin.stationOpen,
+    fullStationSealed: false,
+    loadPct: twin.targetLoadPct ?? 0,
+    queue: Number.isFinite(queueMetrics.queueVehicles) ? queueMetrics.queueVehicles : 0,
+    bays,
+  }
+}
+
+/**
+ * 只读 N-1 单站失效应急承接推演：假设本站整体不可用，按邻站当前情景估算最多 3 座承接邻站。
+ * 复用 arrivalDecision 的距离、路况车速、背景来车、forecastTransfer 与 arrivalRisk 计算，不发起任何调度或推送。
+ */
+export function simulateStationOutageBackup(station, stations, {
+  dayType = 'weekday',
+  activeHour = 9,
+  kind = null,
+  now = Date.now(),
+  scores = {},
+  traffic = {},
+  speedFor = () => null,
+  history = [],
+  snapshotsById = null,
+} = {}) {
+  if (!station || !Array.isArray(stations)) return []
+  const sourceKind = kind || inferOutageKind(station)
+  const report = { bay_id: sourceKind === 'ac' ? 'A01' : 'D01', device_id: '' }
+  const snapshots = []
+  for (const item of stations) {
+    if (!item) continue
+    const raw = item.station || item
+    if (!raw?.id || raw.id === station.id) continue
+    if (snapshotsById?.[raw.id]) {
+      snapshots.push(snapshotsById[raw.id])
+      continue
+    }
+    if (Array.isArray(item.bays)) {
+      snapshots.push(item)
+      continue
+    }
+    snapshots.push(buildOutageSnapshot(raw, { dayType, activeHour }))
+  }
+  const source = {
+    station,
+    queue: 0,
+    bays: [{ bayCode: sourceKind === 'ac' ? 'AC-01' : 'DC-01', kind: sourceKind, st: 'idle', remainingMinutes: null }],
+  }
+  const result = arrivalDecision(source, snapshots, report, { history, scores, traffic, speedFor, now })
+  return result ? result.candidates : []
 }

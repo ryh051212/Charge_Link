@@ -1,5 +1,112 @@
 # Charge_Link
 
+**2026-12-20 · CL-RFC-15 阶段 D3-B 外业硬核踏勘（N6–N8）、轻量 RBAC 与 Docker Compose 部署底座**
+
+```text
+① 外业踏勘数据结构与接口 → backend/mobile_collab.py（Moon Lane A）
+   ├─ mobile_field_surveys 幂等补列 plot_survey_json / gps_offset_m / reject_reason
+   ├─ VALID_SURVEY_TASK_TYPES 覆盖 FIELD_SUBMIT / PROSPECT_DISPATCH / candidate_plot / existing_station / epc_quick（兼容大小写）
+   ├─ create_field_survey：写入 plot_survey_json 与 gps_offset_m（0.0 为有效值，None 保留 null），epc_quick 免前置派单直接进入 SUBMITTED 待审池
+   └─ _row_to_survey_dict / review_field_survey：返回 plot_survey、gps_offset_m、geofence_exceeded（>25.0m 为 true）与 reject_reason；驳回写入 reject_reason，审核通过时清空
+② 轻量 RBAC → backend/auth.py + backend/routers/auth.py + 规划写接口
+   ├─ VALID_ROLES = (admin, planner, field, viewer)；ADMIN_USERNAME / ADMIN_PASSWORD 恒为 admin，未设置 RBAC_USERS_JSON 时行为不变
+   ├─ RBAC_USERS_JSON 为 JSON 数组，PBKDF2-HMAC-SHA256 校验，明文密码不写日志与响应
+   ├─ 会话与 /api/login、/api/check-auth 附带 role 与 permissions（can_write_planning / can_write_ops / can_manage_users）
+   └─ require_roles(*allowed_roles) 未登录 401、角色不足 403「当前角色无权执行此操作」；规划写接口接入后 viewer 只读
+③ 前端踏勘回流与降噪（Moon Lane A）→ fieldSurveyReflow.js / SiteCandidateDrawer.vue / SiteLeftIsland.vue / StationInboxModals.vue / App.vue
+   ├─ evaluateGeofence：null→未上报定位偏移、0–25→围栏内、>25→超 25m 围栏；buildFinancePatchFromSurvey 严守 0 与缺失/null 的区别
+   ├─ SiteCandidateDrawer 仅在 plotSurvey 存在时显示默认折叠「外业踏勘」行，可一键回填财务/配置；SiteLeftIsland 仅在 EPC 速勘非空时显示折叠胶囊并可转候选点
+   ├─ StationInboxModals 维修验收与勘察/工单驳回增加快捷标签（REPAIR_REJECT_TAGS / SURVEY_REJECT_TAGS），点击一键填入并支持追加说明
+   └─ App.vue 进入 sites 且已登录时按需 fetchCollabSurveys({ limit: 100 })，404/关闭态静默降级空数组，不建立 SSE
+④ Docker 示范部署底座（Lane B）
+   ├─ .dockerignore 排除 .env*、.venv*、node_modules、frontend/node_modules、__pycache__、.git、.pytest_cache、docs/learning、mobile/
+   ├─ Dockerfile：Stage 1 node:20-alpine 构建 frontend/dist；Stage 2 python:3.12-slim 安装 backend/requirements.txt，拷贝 backend/ 与 frontend/dist/，非 root 账号 app 运行，EXPOSE 8000，HEALTHCHECK /api/health
+   ├─ docker-compose.yml：postgis/postgis:16-3.4-alpine + app；DB/ADMIN 密码使用 ${VAR:?} 必填注入，零硬编码；透传 ENABLE_OPS_COLLAB / ENABLE_PUBLIC_H5 / PUBLIC_H5_BASE_URL / RBAC_USERS_JSON 与 AI_*；外部资产只读挂载至 /app/assets（CHARGELINK_ASSET_ROOT）
+   └─ docker-compose.planning-only.yml：覆盖 ENABLE_OPS_COLLAB="false" 与 ENABLE_PUBLIC_H5="false"，用于纯规划院离线交付
+⑤ D3-B 单测与文档（Lane B）
+   ├─ tests/backend/test_rfc15_d3b_field_rbac.py：踏勘字段序列化、create/review 读写与 RBAC 角色/权限/403 拦截
+   ├─ tests/frontend/rfc15-d3b-field-reflow.test.mjs：纯模型断言、N6–N8 与 App.vue 静态守护、Docker 文件与零硬编码密钥守护
+   └─ README.md：补充外业踏勘、RBAC_USERS_JSON 与 Docker Compose（含纯规划院裁剪）部署说明
+```
+
+验证：Lane B 新建文件语法检查 PASS（Python `ast.parse`、`node --check`、两个 compose 文件 YAML 解析）；本机未安装 Docker CLI，未执行 `docker compose config` / 镜像构建；Lane A 代码改动与完整 `npm run quality`、`pytest tests/backend/test_rfc15_d3b_field_rbac.py`、`node --test tests/frontend/rfc15-d3b-field-reflow.test.mjs` 待 Moon 合拢后由 Sun 统一执行。
+
+**2026-12-20 · CL-RFC-15 阶段 D3-A 可调 ROI/IRR 投决面板与老旧站静态标定双轨（Lane A 财务模型与报告 / Lane B 静态标定、单测与 README）**
+
+```text
+① 可调财务投决模型 → frontend/src/features/sites/models/sitePostImpact.js
+   ├─ DEFAULT_FINANCE_ASSUMPTIONS：净服务费 0.38 元/度、运维留存 1、折现率 8%、利用率 base、增容附加 null、单枪年租/分成 null 回落用地模式
+   ├─ computeIrrPct([-capex, cf1…cf10])：[-0.95, 5.0] 二分求解 NPV=0 保留 1 位小数；capex≤0、总流入≤0 或端点同号返回 null
+   ├─ computeBreakEvenDailyKwhPerGun：覆盖运维、租金与 10 年直线折旧摊销的最低单枪日充电量；分母≤0 返回 null
+   └─ buildSiteDecisionImpact(..., financeAssumptions)：未传或全默认保持既有 CAPEX、NPV、静态/动态回本；gridUpgradeExtraWan 严格区分 null 与 0；finance 新增 irrPct、breakEvenDailyKwhPerGun、paybackRangeYears（保守/基准/乐观）与 assumptions.isCustom
+② 底栏「成本回本」页 → frontend/src/features/sites/components/SiteBottomDock.vue
+   ├─ KPI 栏新增 10 年 IRR（无解显示「无解」）与盈亏平衡（度/枪·天）
+   └─ 右上角「财务调参」默认折叠（自定义态带圆点）：利用率保守/基准/乐观、净服务费、折现率、增容附加（留空为 null）、运维留存、恢复默认与回收期敏感性区间速览
+③ 可研报告与状态联动 → frontend/src/features/sites/models/siteReportBuilder.js + App.vue
+   ├─ App.vue 维护 siteFinanceAssumptions 并传入 buildSiteDecisionImpact、SiteBottomDock 与报告导出
+   └─ Markdown 与打印 HTML「投资与收益」表展示 IRR、盈亏平衡日均单枪充电量、10 年 NPV、回收期区间与生效财务假设（缺失显示「—」）
+④ 老旧站静态标定双轨 → frontend/src/features/sites/models/staticStationReliability.js
+   ├─ STATIC_RELIABILITY_PRESETS（严重老化 45 / 频繁故障 58 / 轻度衰减 64）与 STATIC_RELIABILITY_CSV_TEMPLATE
+   ├─ parseStaticReliabilityCsv：兼容 UTF-8 BOM、逗号/制表符、中英文表头（station_id/站点ID、station_name/站名、score/健康度、note/备注）；站点 ID 优先、站名回退；score∈[0,100] 且 0 分为有效值；返回 matched（含 factor、source='csv'）与逐行 unmatched
+   └─ mergeLongReliabilityFactors：实时 longFactor<1 与人工/CSV 标定合并，静态标定显式覆盖同站实时值，返回 factorsById 与 counts{history, manual, total}
+⑤ 可靠性状态与折叠面板 → frontend/src/features/inbox/composables/useStationReliability.js + frontend/src/features/sites/components/ReliabilitySensitivity.vue
+   ├─ manualById 持久化到 localStorage 键 chargelink:static-reliability:v1（无 localStorage 时安全内存降级）；导出 longReliabilityFactors、setManualStation、removeManualStation、importManualCsv、clearManualStations
+   ├─ 故障历史读取失败或离线时 manualById 与 longReliabilityFactors 照常生效，App.vue 优先消费 longReliabilityFactors 生成 longReliabilityById
+   └─ ReliabilitySensitivity 保留敏感性对照表并在历史不可用时提示「仅用静态标定」；新增默认折叠栏「老旧站静态标定（已标 N 站）」：选站 + 预设/分数 0–100 + 备注添加、导入 CSV / 下载模板与命中/未匹配反馈、已标列表（站名、分数、系数、来源人工/CSV、单条移除、一键清空）
+⑥ D3-A 单测
+   └─ tests/frontend/rfc15-d3a-roi-reliability.test.mjs：IRR 手算精度/无解、盈亏平衡手算/非法分母、默认假设兼容与增容 null/0/50、净服务费/折现率/利用率单调性与回收期区间顺序、可研报告 IRR/盈亏平衡/NPV 输出、CSV 解析与双轨覆盖、离线静态标定增删导入
+```
+
+验证：`npm run check:structure` PASS（526 处相对导入与文件引用）；`node --test tests/frontend/station-reliability.test.mjs` 9/9 PASS；`node --test tests/frontend/rfc15-d3a-roi-reliability.test.mjs` 8/8 PASS（Lane A 财务模型与报告落盘时点）；完整 `npm run quality`、后端回归与桌面亮暗双主题实景待三路合拢后由 Sun 统一执行。
+
+**2026-12-20 · CL-RFC-15 阶段 D2 公开 H5 回流闭环与 PC 规划承接（Lane C：左轨民意开关、民意详情回音壁卡片、D2 单测与 README）**
+
+```text
+① 选址左轨图层弹窗 → frontend/src/features/sites/components/SiteLeftToolRail.vue
+   ├─ layerState 默认新增 showSiteSuggestions: false，图层按钮 hasLayerActive 纳入该值
+   ├─ 图层列表新增「市民建站建议（民意参考）」开关行：读取 layerState.showSiteSuggestions，点击 emit('toggle-site-suggestions')
+   └─ 行提示注明原始 GCJ-02、规划使用后端转换的 WGS84，仅作民意参考层，不参与选址模型评分
+② 民意详情与规划进度回音壁 → frontend/src/features/sites/components/SiteSuggestionDetailCard.vue（由 App.vue 以 defineAsyncComponent 懒加载挂载）
+   ├─ props { suggestion, summary, saving, error } → 展示地点名、共识人数（consensus_count/others）、场景与时段标签
+   ├─ summary.scene_breakdown / time_pref_breakdown → 归一化计数或占比并绘制占比条，无数据时显示空态
+   ├─ 坐标口径：GCJ-02（lng/lat）与 WGS84（wgs84_lng/wgs84_lat）并列，缺失 WGS84 显示「待后端转换」并注明仅民意参考层
+   ├─ progress_stage 下拉（collected / survey_dispatched / shortlisted / planned）+ public_reply 文本域（最多 200 字）
+   └─ 点击「保存进度与回复」emit('save-progress', { id, progress_stage, public_reply })；saving 期间禁用控件并显示保存中，error 以告警条展示
+③ 公开 H5 回流与 PC 规划承接接口（与 Moon/Air 并行改动合拢，契约见方案「一、统一契约」）
+   ├─ 公开限流路由组 /api/v1/public/* 默认开启（ENABLE_PUBLIC_H5=true）；取 0/false/no/off（忽略大小写与空白）时关闭，核心规划路由不受影响
+   ├─ PUBLIC_H5_BASE_URL 缺省 https://chargelink-weidu-app.netlify.app，用于 entrance-meta 未填 wechat_short_link 时的 default_guide_url 与导视二维码链接
+   ├─ 众包拥挤采样 source='wechat_scan_crowd' 固定标注「扫码众包采样（非真实订单）」；市民建议原表保留 GCJ-02，规划图层只用后端转换的 WGS84（wgs84_lng / wgs84_lat）并标「民意参考层」
+   └─ bay_sealed / progress_stage / public_reply / entrance_meta 写操作仅允许 PC 管理员会话（require_auth），公开入口只读或只上报
+④ D2 守护单测
+   ├─ tests/backend/test_public_h5.py：ENABLE_PUBLIC_H5 开关、GCJ-02→WGS84 精度、qr_svg 长 URL 出码、众包冷却 429、scan-context / entrance-meta / crowd-summary / site-suggestions / progress 与权限校验
+   └─ tests/frontend/rfc15-d2-reflow.test.mjs：左轨民意开关、详情卡 props/emits 与坐标口径、ServiceStationDrawer 众包口径标注、StationInboxWorkspace 懒加载 StationQrExportModal、App.vue 懒加载 SiteSuggestionDetailCard 且不静态引运维包
+```
+
+验证：Lane C 新建 SFC 与测试脚本语法检查通过（Vue SFC 编译校验、`node --check` 与 Python `ast.parse`）；`rfc15-d2-reflow.test.mjs` 中左轨开关、详情卡与 StationInboxWorkspace 懒加载断言已通过，涉及 App.vue 与 ServiceStationDrawer 的断言待 Moon/Air 并行改动合拢后通过；`pytest tests/backend/test_public_h5.py` 与完整 `npm run quality` 待三路合拢后由 Sun 统一执行，桌面双主题实景未验。
+
+**2026-12-20 · CL-RFC-15 阶段 D1 桌面端降噪解耦（左轨清理、OpsCollabShell 懒加载、N-1 推演与 ENABLE_OPS_COLLAB 开关）**
+
+```text
+① 规划工作区左侧工具轨 → frontend/src/features/sites/components/SiteLeftToolRail.vue
+   ├─ 移除常驻「站点回传」入口、红点徽标、stationInboxAlertCount prop 与死样式 .rail-count-badge.is-inbox-alert
+   └─ 下半区仅保留「需求分析 / 服务分析」两个视图入口，与顶栏只留规划三项一致
+② 运维协同台自治壳 → App.vue 用 defineAsyncComponent 懒加载 OpsCollabShell.vue（不进 pagePreloads）
+   └─ 仅在进入运维态/到站弹窗时挂载并启动 SSE 与未读轮询，离开即卸载并释放请求、定时器与浮条，规划首屏主包不含该 chunk
+③ 服务分析单站抽屉 → ServiceStationDrawer.vue
+   ├─ 「单站高峰容量推演（模拟）」默认折叠；「出入口实景与踏勘档案」升格并预留 D2 档案槽位（仅 null/undefined/'' 显示待补录）
+   └─ 新增只读「N-1 单站失效应急承接推演」：复用 arrivalDecision 纯函数，最多列 3 座邻站、按广义耗时排序，无调度推送副作用
+④ 后端运维路由开关 → backend/main.py 的 is_ops_collab_enabled() 与 create_app(enable_ops_collab=...)
+   ├─ ENABLE_OPS_COLLAB 默认 true；0/false/no/off（忽略大小写）视为关闭，关闭时跳过 error_reports、site_suggestions 路由及 SSE 生命周期
+   └─ 关闭态上述运维/建站路由与 /api/v1/health 返回 404，ai/auth/data/siting/plans/region_intake/spatial 等核心规划路由照常挂载
+⑤ 头像菜单去重与外业人员审核内置 → TopNavBar.vue / UserProfileCarrowModal.vue / StaffReviewPanel.vue
+   ├─ 头像菜单移除重复的「报错单与外业管理」按钮与独立审核弹窗，只留运维协同台、查看更多与退出账号
+   ├─ 「查看更多」保留选址分析、方案对比、外业人员三项，外业人员面板以 defineAsyncComponent 懒加载 StaffReviewPanel.vue，不重新引入双端协同/报错单页签
+   ├─ 外业人员审核区分「勘察人员」（survey）与「运维人员」（ops）角色筛选与分组，保留审核备注与驳回/接纳/停用/重启
+   └─ shouldConnectCollabSse 仅在进入 inbox 或「查看更多」切到外业人员页签时建连，看选址分析/方案对比零 SSE
+```
+
+验证：已通过 `pytest tests/backend/test_ops_collab_switch.py`（15 项）与 `npm run check:structure`；解耦守护单测 `tests/frontend/rfc15-d1-decouple.test.mjs` 已同步 shouldConnectCollabSse、TopNavBar、UserProfileCarrowModal 与 StaffReviewPanel 断言，完整运行与全量 `npm run quality` 待 Moon 合拢后统一验证，桌面双主题实景未验。
+
 **2026-12-20 · 桌面端分段按钮统一使用 Vue 3 RubberSegment**
 
 ```text
@@ -239,6 +346,27 @@ PowerShell 7 运行 `./mobile/build-owner-apk.ps1` 生成 `.tmp/cl-apk/ChargeLin
 **移动端协同（2026-12-17）**　用 `mobile/prepare.ps1` 在临时目录叠加 `mobile/workbench.patch`，保留车主登录及外业人员会话。新到站决策按上报设备过滤，转站可打开地图。旧改道仅留历史记录。普通挪车提醒沿用配对设备公共通道，无法凭照片识别占位车主。此前版本见[移动调度追踪记录](docs/learning/2026-12-16-移动调度追踪.md)。
 
 本次以学习为主，围绕“需求分析、充电站服务分析、新增选址分析”逐步实现完整分析链。在旧项目和已整理数据的基础上，每次只完成一个能理解、能运行、能验证的小功能；保留已有内容，不全盘覆盖，也不先整套搬入旧系统。
+
+## Docker Compose 示范部署（CL-RFC-15 D3-B）
+
+仓库根目录 `Dockerfile` 采用两阶段构建：`node:20-alpine` 生成 `frontend/dist`，`python:3.12-slim` 安装 `backend/requirements.txt` 并以非 root 账号 `app` 运行 `uvicorn backend.main:app`。镜像上下文由 `.dockerignore` 严格排除 `.env*`、`.venv*`、`node_modules` 与任何密钥文件；外部资产不打包进镜像，由 compose 只读挂载到 `/app/assets` 并通过 `CHARGELINK_ASSET_ROOT` 指向。
+
+```text
+① 准备环境变量 → 同目录 .env 或 Shell 环境（变量名与 backend/.env.example 对齐）
+   ├─ 必填：DB_PASSWORD、ADMIN_PASSWORD（compose 使用 ${VAR:?}，缺失直接报错退出，无默认弱口令）
+   └─ 可选：DB_NAME / DB_USER / APP_PORT / ENABLE_OPS_COLLAB / ENABLE_PUBLIC_H5 /
+            PUBLIC_H5_BASE_URL / RBAC_USERS_JSON / AI_API_KEY / AI_BASE_URL / AI_MODEL /
+            CHARGELINK_ASSET_DIR
+② 启动完整功能 → DB_PASSWORD=<数据库密码> ADMIN_PASSWORD=<管理员密码> docker compose up -d --build
+   ├─ db：postgis/postgis:16-3.4-alpine，数据持久化到命名卷 pgdata，pg_isready 健康检查通过后 app 才启动
+   ├─ app：http://localhost:8000（/api/health 探活；容器启动后自动托管 frontend/dist）
+   └─ RBAC_USERS_JSON 为 JSON 数组（示例占位密码，切勿提交真实值）：
+      [{"username":"planner","password":"<至少6位密码>","role":"planner"},
+       {"username":"field","password":"<至少6位密码>","role":"field"},
+       {"username":"viewer","password":"<至少6位密码>","role":"viewer"}]
+③ 纯规划院离线交付 → docker compose -f docker-compose.yml -f docker-compose.planning-only.yml up -d --build
+   └─ 覆盖 ENABLE_OPS_COLLAB=false、ENABLE_PUBLIC_H5=false：仅保留登录、核心规划、方案与数据接口，不挂载运维协同与公开 H5 路由
+```
 
 ## 当前状态与目录分工
 

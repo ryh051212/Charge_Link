@@ -8,6 +8,7 @@ import {
 } from '../models/stationInboxModel.js'
 import StaffPicker from '../../auth/components/StaffPicker.vue'
 import InboxRoleIcon from './InboxRoleIcon.vue'
+import { REPAIR_REJECT_TAGS, SURVEY_REJECT_TAGS } from '../../sites/models/fieldSurveyReflow.js'
 
 const props = defineProps({
   quickFixRecord: {
@@ -127,15 +128,31 @@ const notifyChannelOptions = computed(() => {
 
 const loadedPhotos = ref(new Set())
 const failedPhotos = ref(new Set())
+const repairRejectReason = ref('')
 const proof = computed(() => props.confirmModal?.linkedRec?.raw?.backend)
+
+// 快捷驳回标签：点击一键填入原因输入框，输入框保持可编辑以追加说明
+function fillRepairRejectTag(tag) {
+  repairRejectReason.value = tag
+}
+
+function fillSurveyRejectTag(tag) {
+  noteInputVal.value = tag
+}
+
 async function rejectRepair() {
-  const reason = window.prompt('请填写返工原因，枪位将保持封锁')?.trim()
+  const reason = repairRejectReason.value.trim()
   const modal = props.confirmModal
-  if (!reason || !proof.value || modal.sending) return
+  if (!proof.value || modal.sending) return
+  if (!reason) {
+    emit('notify', '请选择或填写返工原因')
+    return
+  }
   modal.sending = true
   try {
     await patchErrorReport(proof.value.id, { repair_reject_reason: reason })
     modal.sending = false
+    repairRejectReason.value = ''
     if (modal === props.confirmModal) emit('close')
     emit('notify', '已退回返工，保持封锁')
   } catch (err) {
@@ -207,6 +224,7 @@ watch(
     } else if (cm.kind === 'stateControl') {
       loadedPhotos.value = new Set()
       failedPhotos.value = new Set()
+      repairRejectReason.value = ''
       stateReasonVal.value = stateReasonsList.value[0] || '值班台人工核验修正'
       stateLinkedFlags.value = []
       noteInputVal.value = ''
@@ -646,6 +664,30 @@ function submitNeedmore() {
         {{ proof.repair_submitted_by }} · {{ proof.repair_submitted_at }} · {{ proof.repair_actions?.join('、') }} {{ proof.repair_note }}
         <button class="ib-pill sm soft-danger" :disabled="props.confirmModal.sending" @click="rejectRepair">退回返工</button>
       </p>
+      <div v-if="props.confirmModal.linkedActKey === 'unseal'" class="ib-confirm-section">
+        <div class="ib-confirm-sec-lbl"><span>快捷驳回</span></div>
+        <div class="ib-chk-pills">
+          <button
+            v-for="tag in REPAIR_REJECT_TAGS"
+            :key="tag"
+            type="button"
+            class="ib-chk-pill"
+            :class="{ on: repairRejectReason === tag }"
+            @click="fillRepairRejectTag(tag)"
+          >
+            {{ tag }}
+          </button>
+        </div>
+        <div class="ib-field-box">
+          <label for="ibRepairRejectReason">退回原因</label>
+          <input
+            id="ibRepairRejectReason"
+            v-model="repairRejectReason"
+            type="text"
+            placeholder="可点击上方标签并追加说明"
+          >
+        </div>
+      </div>
       <div v-if="props.confirmModal.linkedActKey === 'unseal'" class="ib-repair-proof">
         <img
           v-for="url in repairPhotos"
@@ -723,6 +765,22 @@ function submitNeedmore() {
         <div class="ib-confirm-kv">
           <span class="ck">关联位置</span>
           <span class="cv">{{ props.confirmModal.station.name }} · {{ props.confirmModal.bay.no }} 枪</span>
+        </div>
+      </div>
+
+      <div class="ib-confirm-section">
+        <div class="ib-confirm-sec-lbl"><span>快捷驳回</span></div>
+        <div class="ib-chk-pills">
+          <button
+            v-for="tag in SURVEY_REJECT_TAGS"
+            :key="tag"
+            type="button"
+            class="ib-chk-pill"
+            :class="{ on: noteInputVal === tag }"
+            @click="fillSurveyRejectTag(tag)"
+          >
+            {{ tag }}
+          </button>
         </div>
       </div>
 

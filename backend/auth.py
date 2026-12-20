@@ -11,6 +11,7 @@
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import json
 import os
 from pathlib import Path
 import secrets
@@ -30,6 +31,53 @@ COOKIE_NAME = "chargelink_session"
 COOKIE_PATH = "/api"
 SESSION_SECONDS = 8 * 60 * 60  # 登录有效期默认 8 小时
 PASSWORD_ITERATIONS = 120_000
+
+# 轻量 RBAC 角色与权限矩阵：未设置 RBAC_USERS_JSON 时仅默认管理员（恒为 admin）
+VALID_ROLES = ("admin", "planner", "field", "viewer")
+ROLE_PERMISSIONS = {
+    "admin": {"can_write_planning": True, "can_write_ops": True, "can_manage_users": True},
+    "planner": {"can_write_planning": True, "can_write_ops": False, "can_manage_users": False},
+    "field": {"can_write_planning": False, "can_write_ops": True, "can_manage_users": False},
+    "viewer": {"can_write_planning": False, "can_write_ops": False, "can_manage_users": False},
+}
+
+
+def permissions_for_role(role: str) -> dict[str, bool]:
+    """返回角色对应的权限副本，未知角色按最小权限 viewer 处理。"""
+    return dict(ROLE_PERMISSIONS.get(role, ROLE_PERMISSIONS["viewer"]))
+
+
+def _load_rbac_users() -> list[dict[str, str]]:
+    """解析可选环境变量 RBAC_USERS_JSON；格式非法或字段缺失的条目直接跳过。"""
+    raw = os.environ.get("RBAC_USERS_JSON", "").strip()
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    users: list[dict[str, str]] = []
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        username = str(item.get("username") or "").strip()
+        password = item.get("password")
+        role = str(item.get("role") or "").strip().lower()
+        if not username or not isinstance(password, str) or not password:
+            continue
+        if role not in VALID_ROLES:
+            continue
+        users.append({"username": username, "password": password, "role": role})
+    return users
+
+
+def _verify_password(password: str, salt: bytes, expected_digest: bytes) -> bool:
+    candidate_digest = hashlib.pbkdf2_hmac(
+        "sha256", str(password).encode("utf-8"), salt, PASSWORD_ITERATIONS
+    )
+    return hmac.compare_digest(candidate_digest, expected_digest)
 
 CREATE_SESSIONS_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS user_sessions (
@@ -197,23 +245,60 @@ def _revoke_session_db(token_hash: str) -> bool:
         return False
 
 
-def verify_and_create_session(username: str, password: str) -> tuple[str, dict]:
-    """核对账号密码并签发新的服务端会话，返回 (原始 token, 会话信息字典)。"""
-    expected_user, salt, expected_digest = _load_configured_credentials()
-    candidate_digest = hashlib.pbkdf2_hmac(
-        "sha256", password.encode("utf-8"), salt, PASSWORD_ITERATIONS
-    )     
+def _authenticate_admin(username: str, password: str, *, allow_missing_config: bool) -> dict | None:
+    """校验默认管理员账号；仅当配置了 RBAC 用户时允许管理员密码未配置。"""
+    try:
+        expected_user, salt, expected_digest = _load_configured_credentials()
+    except AuthConfigError:
+        if allow_missing_config:
+            return None
+        raise
+    user_ok = hmac.compare_digest(username, expected_user)
+    pass_ok = _verify_password(password, salt, expected_digest)
+    if user_ok and pass_ok:
+        return {"username": expected_user, "role": "admin"}
+    return None
 
-    user_ok = hmac.compare_digest(username.strip(), expected_user)
-    pass_ok = hmac.compare_digest(candidate_digest, expected_digest)
-    if not (user_ok and pass_ok):
-        raise AuthUnauthorizedError("用户名或密码错误")
 
+def authenticate_user(username: str, password: str) -> dict | None:
+    """核对账号密码并返回 {username, role}；默认管理员恒为 admin，其次匹配 RBAC_USERS_JSON。"""
+    clean_user = str(username or "").strip()
+    rbac_users = _load_rbac_users()
+    admin = _authenticate_admin(clean_user, password, allow_missing_config=bool(rbac_users))
+    if admin is not None:
+        return admin
+    for entry in rbac_users:
+        # 为每个 RBAC 用户派生固定盐，既不落明文比较也无需持久化盐值
+        salt = hashlib.sha256(f"chargelink-rbac:{entry['username']}".encode("utf-8")).digest()[:16]
+        expected_digest = hashlib.pbkdf2_hmac(
+            "sha256", entry["password"].encode("utf-8"), salt, PASSWORD_ITERATIONS
+        )
+        user_ok = hmac.compare_digest(clean_user, entry["username"])
+        pass_ok = _verify_password(password, salt, expected_digest)
+        if user_ok and pass_ok:
+            return {"username": entry["username"], "role": entry["role"]}
+    return None
+
+
+def _normalize_role(role: str, *, fallback: str = "viewer") -> str:
+    value = str(role or "").strip().lower()
+    return value if value in VALID_ROLES else fallback
+
+
+def create_session(username: str, role: str = "admin") -> tuple[str, dict]:
+    """签发新的服务端会话并返回 (原始 token, 含 role/permissions 的会话信息)。"""
+    if isinstance(username, dict):
+        role = username.get("role") or role
+        username = username.get("username") or ""
+    clean_user = str(username or "").strip()
+    clean_role = _normalize_role(role, fallback="viewer")
     token = secrets.token_urlsafe(32)
     now = time.time()
     expires_at = now + SESSION_SECONDS
     session_data = {
-        "username": expected_user,
+        "username": clean_user,
+        "role": clean_role,
+        "permissions": permissions_for_role(clean_role),
         "expires": expires_at,
         "expires_at": datetime.fromtimestamp(expires_at, timezone.utc).isoformat(),
     }
@@ -228,6 +313,40 @@ def verify_and_create_session(username: str, password: str) -> tuple[str, dict]:
     return token, session_data
 
 
+def verify_and_create_session(username: str, password: str) -> tuple[str, dict]:
+    """核对账号密码并签发新的服务端会话，返回 (原始 token, 会话信息字典)。"""
+    user = authenticate_user(username, password)
+    if user is None:
+        raise AuthUnauthorizedError("用户名或密码错误")
+    return create_session(user["username"], user["role"])
+
+
+def _resolve_role_for_username(username: str) -> str:
+    """为未携带 role 的历史会话补齐角色：默认管理员优先，其次查 RBAC_USERS_JSON。"""
+    clean_user = str(username or "").strip()
+    admin_user = os.environ.get("ADMIN_USERNAME", "admin").strip() or "admin"
+    if clean_user == admin_user:
+        return "admin"
+    for entry in _load_rbac_users():
+        if entry["username"] == clean_user:
+            return entry["role"]
+    # 最小权限 fail-closed：未知用户名（如被移出 RBAC_USERS_JSON 的旧会话）一律降级为只读
+    return "viewer"
+
+
+def _with_role_permissions(session: dict | None) -> dict | None:
+    if not isinstance(session, dict):
+        return None
+    role = session.get("role")
+    if role not in VALID_ROLES:
+        role = _resolve_role_for_username(session.get("username", ""))
+    return {
+        **session,
+        "role": role,
+        "permissions": permissions_for_role(role),
+    }
+
+
 def read_session_by_token(token: str) -> dict | None:
     """按原始 session token 读取并验证会话；不存在、格式非法或已过期返回 None。"""
     if not token or len(token) > 256:
@@ -237,13 +356,19 @@ def read_session_by_token(token: str) -> dict | None:
     token_hash = _hash_token(token)
     used_db, db_session = _read_session_db(token_hash, now)
     if used_db and db_session is not None:
+        enriched = _with_role_permissions(db_session)
         with _lock:
-            _sessions[token_hash] = db_session
-        return db_session
+            _sessions[token_hash] = enriched
+        return enriched
 
     with _lock:
         _cleanup_expired_locked(now)
-        return _sessions.get(token_hash)
+        return _with_role_permissions(_sessions.get(token_hash))
+
+
+def get_session(token: str) -> dict | None:
+    """别名：读取并校验会话（含 role 与 permissions）。"""
+    return read_session_by_token(token)
 
 
 def revoke_session_by_token(token: str) -> None:

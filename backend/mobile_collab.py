@@ -21,6 +21,25 @@ _collab_schema_dsns: set[str] = set()
 
 VALID_SURVEY_STATUSES = ("DISPATCHED", "SUBMITTED", "APPROVED", "REJECTED")
 VALID_BAY_LOCK_STATUSES = ("ACTIVE", "CHECKED_IN", "RELEASED", "TRANSFERRED")
+VALID_SURVEY_TASK_TYPES = (
+    "FIELD_SUBMIT",
+    "PROSPECT_DISPATCH",
+    "candidate_plot",
+    "existing_station",
+    "epc_quick",
+)
+# 与前端 fieldSurveyReflow.js 的 GEOFENCE_LIMIT_M 保持一致
+GEOFENCE_LIMIT_M = 25.0
+_SURVEY_TASK_TYPE_ALIASES = {
+    "field_submit": "FIELD_SUBMIT",
+    "prospect_dispatch": "PROSPECT_DISPATCH",
+    "prospect_verify": "PROSPECT_DISPATCH",
+    "candidate_plot": "candidate_plot",
+    "existing_station": "existing_station",
+    "epc_quick": "epc_quick",
+}
+# 用于区分「调用方未传字段」与「显式传 None 清空」
+SURVEY_FIELD_UNSET = object()
 
 CREATE_COLLAB_TABLES_SQL = """
 CREATE TABLE IF NOT EXISTS mobile_dispatch_tasks (
@@ -81,6 +100,9 @@ CREATE TABLE IF NOT EXISTS mobile_field_surveys (
     pc_note TEXT NOT NULL DEFAULT '',
     linked_task_id VARCHAR(40) NOT NULL DEFAULT '',
     spatial_snapshot_json TEXT NOT NULL DEFAULT '{}',
+    plot_survey_json TEXT NOT NULL DEFAULT '{}',
+    gps_offset_m DOUBLE PRECISION,
+    reject_reason TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -92,6 +114,9 @@ ALTER TABLE mobile_field_surveys ADD COLUMN IF NOT EXISTS checklist_json TEXT NO
 ALTER TABLE mobile_field_surveys ADD COLUMN IF NOT EXISTS pc_note TEXT NOT NULL DEFAULT '';
 ALTER TABLE mobile_field_surveys ADD COLUMN IF NOT EXISTS linked_task_id VARCHAR(40) NOT NULL DEFAULT '';
 ALTER TABLE mobile_field_surveys ADD COLUMN IF NOT EXISTS spatial_snapshot_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE mobile_field_surveys ADD COLUMN IF NOT EXISTS plot_survey_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE mobile_field_surveys ADD COLUMN IF NOT EXISTS gps_offset_m DOUBLE PRECISION;
+ALTER TABLE mobile_field_surveys ADD COLUMN IF NOT EXISTS reject_reason TEXT NOT NULL DEFAULT '';
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_mobile_field_surveys_survey_id
     ON mobile_field_surveys (survey_id)
@@ -177,6 +202,9 @@ _SURVEY_COLUMNS = (
     "pc_note",
     "linked_task_id",
     "spatial_snapshot_json",
+    "plot_survey_json",
+    "gps_offset_m",
+    "reject_reason",
     "created_at",
     "updated_at",
 )
@@ -230,6 +258,32 @@ def _iso_or_empty(val: Any) -> str:
     if val is None:
         return ""
     return val.isoformat() if hasattr(val, "isoformat") else str(val)
+
+
+def normalize_survey_task_type(value: Any) -> str:
+    """统一踏勘任务类型：兼容大小写与旧值 PROSPECT_VERIFY，未知值保留大写兜底。"""
+    raw = str(value or "").strip()
+    if not raw:
+        return "FIELD_SUBMIT"
+    mapped = _SURVEY_TASK_TYPE_ALIASES.get(raw.lower())
+    if mapped:
+        return mapped
+    return raw.upper()[:30]
+
+
+def _normalize_gps_offset_m(value: Any) -> float | None:
+    """定位偏移米数：None 保持缺失，0.0 是有效值不得被当作缺失丢弃。"""
+    if value is None:
+        return None
+    return float(value)
+
+
+def _normalize_plot_survey(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value.strip():
+        return _safe_json_dict(value)
+    return {}
 
 
 def ensure_mobile_collab_tables(conn) -> None:
@@ -542,6 +596,9 @@ def _row_to_survey_dict(row: tuple) -> dict[str, Any]:
         pc_note,
         linked_task_id,
         spatial_snapshot_json,
+        plot_survey_json,
+        gps_offset_m,
+        reject_reason,
         created_at,
         updated_at,
     ) = row
@@ -551,6 +608,7 @@ def _row_to_survey_dict(row: tuple) -> dict[str, Any]:
     elif norm_status not in VALID_SURVEY_STATUSES:
         norm_status = "SUBMITTED"
     clean_sid = (survey_id or "").strip() or _format_survey_id(int(row_id), created_at)
+    gps_value = _normalize_gps_offset_m(gps_offset_m)
     return {
         "protocol": PROTOCOL_VERSION,
         "id": int(row_id),
@@ -572,11 +630,15 @@ def _row_to_survey_dict(row: tuple) -> dict[str, Any]:
         "review_note": review_note or "",
         "reviewed_by": reviewed_by or "",
         "reviewed_at": _iso_or_empty(reviewed_at),
-        "task_type": (task_type or "FIELD_SUBMIT").upper(),
+        "task_type": normalize_survey_task_type(task_type),
         "checklist": _safe_json_list(checklist_json),
         "pc_note": pc_note or "",
         "linked_task_id": linked_task_id or "",
         "spatial_snapshot": _safe_json_dict(spatial_snapshot_json),
+        "plot_survey": _safe_json_dict(plot_survey_json),
+        "gps_offset_m": gps_value,
+        "geofence_exceeded": gps_value is not None and gps_value > GEOFENCE_LIMIT_M,
+        "reject_reason": reject_reason or "",
         "created_at": _iso_or_empty(created_at),
         "updated_at": _iso_or_empty(updated_at),
     }
@@ -679,6 +741,9 @@ def create_field_survey(
     pc_note: str = "",
     linked_task_id: str = "",
     spatial_snapshot: dict[str, Any] | None = None,
+    plot_survey: dict[str, Any] | None = None,
+    gps_offset_m: float | None = None,
+    reject_reason: str = "",
     created_at: str | None = None,
 ) -> dict[str, Any]:
     ensure_mobile_collab_tables(conn)
@@ -686,6 +751,10 @@ def create_field_survey(
     if norm_status == "VERIFIED":
         norm_status = "APPROVED"
     elif norm_status not in VALID_SURVEY_STATUSES:
+        norm_status = "SUBMITTED"
+    norm_task_type = normalize_survey_task_type(task_type)
+    # epc_quick 允许免前置派单直接进入待审池
+    if norm_task_type == "epc_quick" and norm_status == "DISPATCHED":
         norm_status = "SUBMITTED"
     cols_sql = ", ".join(_SURVEY_COLUMNS)
     ts_expr = "%s" if created_at else "NOW()"
@@ -705,11 +774,14 @@ def create_field_survey(
         assignee_staff_id,
         json.dumps(list(photo_urls or []), ensure_ascii=False),
         norm_status,
-        str(task_type or "FIELD_SUBMIT").strip().upper()[:30],
+        norm_task_type,
         json.dumps([str(c)[:60] for c in list(checklist or [])[:10]], ensure_ascii=False),
         pc_note.strip()[:500],
         str(linked_task_id or "").strip()[:40],
         json.dumps(spatial_snapshot or {}, ensure_ascii=False),
+        json.dumps(_normalize_plot_survey(plot_survey), ensure_ascii=False),
+        _normalize_gps_offset_m(gps_offset_m),
+        str(reject_reason or "").strip()[:400],
     ]
     if created_at:
         params.extend([created_at, created_at])
@@ -721,6 +793,7 @@ def create_field_survey(
                 dc_count, ac_count, s08_dc, s08_ac,
                 tags_json, note, surveyor_id, assignee_staff_id, photo_urls_json, status,
                 task_type, checklist_json, pc_note, linked_task_id, spatial_snapshot_json,
+                plot_survey_json, gps_offset_m, reject_reason,
                 created_at, updated_at
             )
             VALUES (
@@ -728,6 +801,7 @@ def create_field_survey(
                 %s, %s, %s, %s,
                 %s, %s, %s, %s, %s, %s,
                 %s, %s, %s, %s, %s,
+                %s, %s, %s,
                 {ts_expr}, {ts_expr}
             )
             RETURNING {cols_sql};
@@ -758,6 +832,9 @@ def submit_field_survey_reply(
     surveyor_id: str = "",
     assignee_staff_id: str = "",
     photo_urls: list[str] | None = None,
+    task_type: str | None = None,
+    plot_survey: Any = SURVEY_FIELD_UNSET,
+    gps_offset_m: Any = SURVEY_FIELD_UNSET,
 ) -> dict[str, Any] | None:
     """勘察员实地核验回传：回填实测数据与照片，状态流转为 SUBMITTED，保留原 3D spatial_snapshot。"""
     ensure_mobile_collab_tables(conn)
@@ -765,6 +842,11 @@ def submit_field_survey_reply(
     where_col = "id" if is_task_row_id(ref_str) else "survey_id"
     where_val = ref_str
     cols_sql = ", ".join(_SURVEY_COLUMNS)
+    norm_task_type = normalize_survey_task_type(task_type) if task_type is not None else ""
+    has_plot_survey = plot_survey is not SURVEY_FIELD_UNSET
+    has_gps_offset = gps_offset_m is not SURVEY_FIELD_UNSET
+    plot_survey_json = json.dumps(_normalize_plot_survey(plot_survey), ensure_ascii=False)
+    gps_value = _normalize_gps_offset_m(gps_offset_m) if has_gps_offset else None
     with conn.cursor() as cur:
         cur.execute(
             f"""
@@ -776,6 +858,10 @@ def submit_field_survey_reply(
                 assignee_staff_id = COALESCE(NULLIF(%s, ''), assignee_staff_id),
                 surveyor_id = CASE WHEN %s <> '' THEN %s ELSE surveyor_id END,
                 photo_urls_json = CASE WHEN %s <> '[]' THEN %s ELSE photo_urls_json END,
+                task_type = CASE WHEN %s <> '' THEN %s ELSE task_type END,
+                plot_survey_json = CASE WHEN %s THEN %s ELSE plot_survey_json END,
+                gps_offset_m = CASE WHEN %s THEN %s ELSE gps_offset_m END,
+                reject_reason = '',
                 status = 'SUBMITTED',
                 updated_at = NOW()
             WHERE {where_col} = %s
@@ -791,6 +877,12 @@ def submit_field_survey_reply(
                 surveyor_id.strip()[:60],
                 json.dumps(list(photo_urls or []), ensure_ascii=False),
                 json.dumps(list(photo_urls or []), ensure_ascii=False),
+                norm_task_type,
+                norm_task_type,
+                has_plot_survey,
+                plot_survey_json,
+                has_gps_offset,
+                gps_value,
                 where_val,
             ),
         )
@@ -1090,12 +1182,21 @@ def review_field_survey(
     status: str,
     review_note: str = "",
     reviewed_by: str = "admin",
+    reject_reason: str = "",
 ) -> dict[str, Any] | None:
     """PC 端审核外业勘察记录（APPROVED 审核入库 / REJECTED 退回重采）。"""
     ensure_mobile_collab_tables(conn)
     norm_status = str(status or "").strip().upper()
     if norm_status not in VALID_SURVEY_STATUSES:
         raise ValueError(f"非法审核状态：{status}")
+    clean_note = review_note.strip()[:400]
+    if norm_status == "REJECTED":
+        clean_reject = str(reject_reason or "").strip()[:400] or clean_note
+        if not clean_note:
+            clean_note = clean_reject
+    else:
+        # 审核通过（或非驳回状态）时清空旧驳回原因
+        clean_reject = ""
     ref_str = str(survey_ref).strip()
     where_col = "id" if is_task_row_id(ref_str) else "survey_id"
     where_val = ref_str
@@ -1106,13 +1207,14 @@ def review_field_survey(
             UPDATE mobile_field_surveys
             SET status = %s,
                 review_note = %s,
+                reject_reason = %s,
                 reviewed_by = %s,
                 reviewed_at = NOW(),
                 updated_at = NOW()
             WHERE {where_col} = %s
             RETURNING {cols_sql};
             """,
-            (norm_status, review_note.strip()[:400], reviewed_by.strip()[:60] or "admin", where_val),
+            (norm_status, clean_note, clean_reject, reviewed_by.strip()[:60] or "admin", where_val),
         )
         row = cur.fetchone()
     return _row_to_survey_dict(row) if row else None

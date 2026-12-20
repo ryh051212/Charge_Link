@@ -53,6 +53,123 @@ function fmtNum(value, digits = 1, suffix = '') {
   return `${num.toFixed(digits)}${suffix}`
 }
 
+function fmtCompactNumber(value, digits = 1) {
+  const num = toFiniteOrNull(value)
+  if (num === null) return '—'
+  return num.toFixed(digits).replace(/\.0+$/, '')
+}
+
+function fmtSignedWan(value, digits = 1) {
+  const num = toFiniteOrNull(value)
+  if (num === null) return '—'
+  return `${num >= 0 ? '+' : ''}${num.toFixed(digits)} 万元`
+}
+
+const UTILIZATION_SCENARIO_REPORT_LABELS = {
+  conservative: '保守 0.8×',
+  base: '基准 1.0×',
+  optimistic: '乐观 1.2×',
+}
+
+function fmtPaybackRange(range) {
+  if (!range || typeof range !== 'object') return '—'
+  const conservative = toFiniteOrNull(range.conservative)
+  const base = toFiniteOrNull(range.base)
+  const optimistic = toFiniteOrNull(range.optimistic)
+  if (conservative === null && base === null && optimistic === null) return '—'
+  const fmt = value => (value !== null ? `${value.toFixed(1)} 年` : '—')
+  return `保守 ${fmt(conservative)} · 基准 ${fmt(base)} · 乐观 ${fmt(optimistic)}`
+}
+
+function fmtFinanceAssumptions(assumptions) {
+  if (!assumptions || typeof assumptions !== 'object') return '—'
+  const parts = []
+  const margin = toFiniteOrNull(assumptions.netServiceMarginYuanPerKwh)
+  parts.push(`净服务费 ${margin !== null ? `${fmtCompactNumber(margin, 2)} 元/度` : '—'}`)
+  const discount = toFiniteOrNull(assumptions.discountRatePct)
+  parts.push(`折现率 ${discount !== null ? `${fmtCompactNumber(discount, 1)}%` : '—'}`)
+  parts.push(`利用率 ${UTILIZATION_SCENARIO_REPORT_LABELS[assumptions.utilizationScenario] || '—'}`)
+  const retention = toFiniteOrNull(assumptions.opexRetentionRatio)
+  parts.push(`运维留存 ${retention !== null ? `${fmtCompactNumber(retention * 100, 0)}%` : '—'}`)
+  const extra = toFiniteOrNull(assumptions.gridUpgradeExtraWan)
+  parts.push(`增容附加 ${extra !== null ? `${fmtCompactNumber(extra, 1)} 万元` : '未附加'}`)
+  const rent = toFiniteOrNull(assumptions.annualRentPerGunWan)
+  parts.push(`单枪年租 ${rent !== null ? `${fmtCompactNumber(rent, 2)} 万元` : '—'}`)
+  const shareRaw = toFiniteOrNull(assumptions.revSharePct)
+  const shareRatio = shareRaw === null ? null : (shareRaw > 1 ? shareRaw / 100 : shareRaw)
+  parts.push(`分成比例 ${shareRatio !== null ? `${fmtCompactNumber(shareRatio * 100, 1)}%` : '—'}`)
+  // 五项投资自定义报价：仅非 null 报价显示，0 万元是有效显式报价。
+  const capexQuoteParts = []
+  for (const [key, label] of [
+    ['equipCostWan', '设备'],
+    ['transformerCostWan', '箱变'],
+    ['gridLineCostWan', '外线'],
+    ['civilCostWan', '土建'],
+    ['landCapexWan', '用地'],
+  ]) {
+    const quote = toFiniteOrNull(assumptions[key])
+    if (quote !== null) capexQuoteParts.push(`${label} ${fmtCompactNumber(quote, 1)} 万元`)
+  }
+  if (capexQuoteParts.length > 0) {
+    parts.push(`自定义报价 ${capexQuoteParts.join(' / ')}`)
+  }
+  return parts.join(' · ')
+}
+
+function normalizePaybackRange(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const range = {
+    conservative: toFiniteOrNull(raw.conservative),
+    base: toFiniteOrNull(raw.base),
+    optimistic: toFiniteOrNull(raw.optimistic),
+  }
+  if (range.conservative === null && range.base === null && range.optimistic === null) return null
+  return range
+}
+
+// 财务假设快照归一化：保留 null 与 0 的区别，缺失字段不填零。
+function normalizeReportAssumptions(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const assumptions = {
+    netServiceMarginYuanPerKwh: toFiniteOrNull(raw.netServiceMarginYuanPerKwh),
+    opexRetentionRatio: toFiniteOrNull(raw.opexRetentionRatio),
+    discountRatePct: toFiniteOrNull(raw.discountRatePct),
+    utilizationScenario: typeof raw.utilizationScenario === 'string' ? raw.utilizationScenario : null,
+    gridUpgradeExtraWan: toFiniteOrNull(raw.gridUpgradeExtraWan),
+    annualRentPerGunWan: toFiniteOrNull(raw.annualRentPerGunWan),
+    revSharePct: toFiniteOrNull(raw.revSharePct),
+    equipCostWan: toFiniteOrNull(raw.equipCostWan),
+    transformerCostWan: toFiniteOrNull(raw.transformerCostWan),
+    gridLineCostWan: toFiniteOrNull(raw.gridLineCostWan),
+    civilCostWan: toFiniteOrNull(raw.civilCostWan),
+    landCapexWan: toFiniteOrNull(raw.landCapexWan),
+    isCustom: raw.isCustom === true,
+  }
+  const hasCapexQuote = assumptions.equipCostWan !== null
+    || assumptions.transformerCostWan !== null
+    || assumptions.gridLineCostWan !== null
+    || assumptions.civilCostWan !== null
+    || assumptions.landCapexWan !== null
+  if (hasCapexQuote) assumptions.isCustom = true
+  const hasAny = assumptions.netServiceMarginYuanPerKwh !== null
+    || assumptions.opexRetentionRatio !== null
+    || assumptions.discountRatePct !== null
+    || assumptions.utilizationScenario !== null
+    || assumptions.gridUpgradeExtraWan !== null
+    || assumptions.annualRentPerGunWan !== null
+    || assumptions.revSharePct !== null
+    || hasCapexQuote
+  return hasAny ? assumptions : null
+}
+
+function firstFiniteOrNull(...values) {
+  for (const value of values) {
+    const num = toFiniteOrNull(value)
+    if (num !== null) return num
+  }
+  return null
+}
+
 function escapeHtml(text) {
   return String(text ?? '')
     .replace(/&/g, '&amp;')
@@ -138,6 +255,27 @@ export function buildSitingAssessmentReportData(planOrDraft, options = {}) {
 
   const relievedStations = Array.isArray(metrics.relievedStations) ? metrics.relievedStations.slice(0, 6) : []
 
+  // D3-A 可调财务投决指标：优先取调用方传入的 financeDecision（完整决策对象或其 finance 子对象），
+  // 其次从方案快照 metrics 读取；缺失保持 null，导出时渲染为「—」。
+  const rawFinanceDecision = options.financeDecision && typeof options.financeDecision === 'object'
+    ? options.financeDecision
+    : null
+  const decisionFinance = rawFinanceDecision?.finance && typeof rawFinanceDecision.finance === 'object'
+    ? rawFinanceDecision.finance
+    : rawFinanceDecision
+  const irrPct = firstFiniteOrNull(decisionFinance?.irrPct, metrics.irrPct)
+  const breakEvenDailyKwhPerGun = firstFiniteOrNull(
+    decisionFinance?.breakEvenDailyKwhPerGun,
+    metrics.breakEvenDailyKwhPerGun,
+  )
+  const npv10Wan = firstFiniteOrNull(decisionFinance?.npv10Wan, metrics.npv10Wan)
+  const paybackRangeYears = normalizePaybackRange(decisionFinance?.paybackRangeYears)
+    || normalizePaybackRange(metrics.paybackRangeYears)
+  const financeAssumptions = normalizeReportAssumptions(decisionFinance?.assumptions)
+    || normalizeReportAssumptions(metrics.financeAssumptions)
+    || normalizeReportAssumptions(metrics.assumptions)
+    || normalizeReportAssumptions(options.financeAssumptions)
+
   return {
     generatedAt: options.generatedAt || new Date().toISOString(),
     planId: src.id ?? null,
@@ -175,13 +313,18 @@ export function buildSitingAssessmentReportData(planOrDraft, options = {}) {
       relievedStations,
     },
     finance: {
-      totalCapexWan: toFiniteOrNull(metrics.totalCapexWan),
+      totalCapexWan: firstFiniteOrNull(decisionFinance?.totalCapexWan, metrics.totalCapexWan),
       totalTransformerKva: toFiniteOrNull(metrics.totalTransformerKva),
       dailyAddedKwh: toFiniteOrNull(metrics.dailyAddedKwh),
       annualAddedKwh: toFiniteOrNull(annualAddedKwh),
       annualNetRevenueWan: toFiniteOrNull(metrics.annualNetRevenueWan),
       paybackYears: toFiniteOrNull(metrics.paybackYears),
       paybackMode: metrics.paybackMode === 'dynamic' ? 'dynamic' : 'static',
+      irrPct,
+      breakEvenDailyKwhPerGun,
+      npv10Wan,
+      paybackRangeYears,
+      assumptions: financeAssumptions,
     },
     carbon,
     optimality: {
@@ -268,12 +411,16 @@ export function renderReportToMarkdown(report) {
     }
   }
 
+  const discountRatePct = report.finance.assumptions?.discountRatePct
   const paybackTitle = report.finance.paybackMode === 'dynamic'
-    ? '动态折现回收期（6% 折现率）'
+    ? `动态折现回收期${discountRatePct !== null && discountRatePct !== undefined ? `（${fmtCompactNumber(discountRatePct, 1)}% 折现率）` : ''}`
     : '静态投资回收期'
   const paybackDesc = report.finance.paybackMode === 'dynamic'
     ? '10 年折现累计净现金流回正年限'
     : '总投资 / 年净收益'
+  const assumptionsSourceNote = report.finance.assumptions
+    ? (report.finance.assumptions.isCustom ? '自定义参数' : '默认参数')
+    : '—'
 
   lines.push(
     '',
@@ -286,6 +433,11 @@ export function renderReportToMarkdown(report) {
     `| 估算日均新增公共充电量 | ${report.finance.dailyAddedKwh !== null ? `${Math.round(report.finance.dailyAddedKwh).toLocaleString('zh-CN')} kWh/日` : '—'} | 补盲与分流需求去重折算（情景估算） |`,
     `| 估算年净收益 | ${fmtNum(report.finance.annualNetRevenueWan, 1, ' 万元/年')} | 按全口径年充电量与净服务费边际折算 |`,
     `| ${paybackTitle} | ${fmtNum(report.finance.paybackYears, 1, ' 年')} | ${paybackDesc} |`,
+    `| 内部收益率（IRR，10 年） | ${report.finance.irrPct !== null ? `${report.finance.irrPct.toFixed(1)}%` : '—'} | 10 年净现金流二分求解（无解显示 —） |`,
+    `| 盈亏平衡日均单枪充电量 | ${report.finance.breakEvenDailyKwhPerGun !== null ? `${fmtCompactNumber(report.finance.breakEvenDailyKwhPerGun, 1)} 度/枪·天` : '—'} | 覆盖年运维、租金与 10 年直线折旧摊销 |`,
+    `| 10 年折现 NPV | ${fmtSignedWan(report.finance.npv10Wan)} | 按生效折现率折现的 10 年累计净现值 |`,
+    `| 回收期敏感性区间 | ${fmtPaybackRange(report.finance.paybackRangeYears)} | 保守 0.8× · 基准 1.0× · 乐观 1.2× 利用率 |`,
+    `| 生效财务假设 | ${fmtFinanceAssumptions(report.finance.assumptions)} | ${assumptionsSourceNote} |`,
   )
 
   if (report.carbon) {
@@ -489,6 +641,9 @@ export function renderReportToPrintableHtml(report) {
       <tbody>
         <tr><th>估算总投资</th><td>${escapeHtml(fmtNum(report.finance.totalCapexWan, 1, ' 万元'))}</td><th>新增配变负荷</th><td>${report.finance.totalTransformerKva !== null ? `${Math.round(report.finance.totalTransformerKva)} kVA` : '—'}</td></tr>
         <tr><th>估算日增充电量</th><td>${report.finance.dailyAddedKwh !== null ? `${Math.round(report.finance.dailyAddedKwh).toLocaleString('zh-CN')} kWh/日` : '—'}</td><th>估算年净收益</th><td>${escapeHtml(fmtNum(report.finance.annualNetRevenueWan, 1, ' 万元/年'))}</td></tr>
+        <tr><th>内部收益率（IRR，10 年）</th><td>${report.finance.irrPct !== null ? `${report.finance.irrPct.toFixed(1)}%` : '—'}</td><th>盈亏平衡日均单枪充电量</th><td>${report.finance.breakEvenDailyKwhPerGun !== null ? escapeHtml(`${fmtCompactNumber(report.finance.breakEvenDailyKwhPerGun, 1)} 度/枪·天`) : '—'}</td></tr>
+        <tr><th>10 年折现 NPV</th><td>${escapeHtml(fmtSignedWan(report.finance.npv10Wan))}</td><th>回收期敏感性区间</th><td>${escapeHtml(fmtPaybackRange(report.finance.paybackRangeYears))}</td></tr>
+        <tr><th>生效财务假设</th><td colspan="3">${escapeHtml(fmtFinanceAssumptions(report.finance.assumptions))}</td></tr>
         <tr><th>年替代燃油里程</th><td>${report.carbon ? `${report.carbon.kmReplacedWan} 万公里/年` : '—'}</td><th>年净减碳量（情景）</th><td>${report.carbon ? `${report.carbon.netCo2TonsPerYear} tCO2/年（节油 ${report.carbon.gasolineLitersAvoided.toLocaleString('zh-CN')} L）` : '—'}</td></tr>
       </tbody>
     </table>

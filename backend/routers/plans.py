@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from backend.db import get_db_connection
 from backend.paths import DEFAULT_REGION_ID, is_valid_region_id
 from backend.plans import create_plan, delete_plan, get_plan, list_plans, update_plan
-from backend.routers.auth import require_auth
+from backend.routers.auth import require_auth, require_roles
 
 router = APIRouter(tags=["plans"])
 
@@ -118,7 +118,7 @@ class PlanDeleteResponse(BaseModel):
 @router.post("/api/plans", response_model=PlanResponse, status_code=201)
 def create_siting_plan(
     payload: PlanCreateRequest,
-    _session: dict = Depends(require_auth),
+    _session: dict = Depends(require_roles("admin", "planner")),
 ) -> PlanResponse:
     """保存一条新的选址方案到 PostgreSQL（受登录门禁保护），创建成功返回 HTTP 201 Created。"""
     with get_db_connection() as conn:
@@ -177,7 +177,7 @@ def read_siting_plan_detail(plan_id: int = Path(ge=1, le=2147483647)) -> Respons
 def patch_siting_plan(
     plan_id: int = Path(ge=1, le=2147483647),
     payload: PlanUpdateRequest = ...,
-    _session: dict = Depends(require_auth),
+    _session: dict = Depends(require_roles("admin", "planner")),
 ) -> Response | PlanResponse:
     """局部更新单条方案（PATCH，受登录门禁保护）：仅修改请求体中显式传入的字段。"""
     updates = payload.model_dump(exclude_unset=True)
@@ -201,7 +201,7 @@ def patch_siting_plan(
 @router.delete("/api/plans/{plan_id}", response_model=PlanDeleteResponse)
 def remove_siting_plan(
     plan_id: int = Path(ge=1, le=2147483647),
-    _session: dict = Depends(require_auth),
+    _session: dict = Depends(require_roles("admin", "planner")),
 ) -> Response | PlanDeleteResponse:
     """按路径参数 plan_id 删除单条方案（受登录门禁保护）；记录不存在时返回 HTTP 404。"""
     with get_db_connection() as conn:

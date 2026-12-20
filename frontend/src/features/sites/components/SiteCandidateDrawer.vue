@@ -8,6 +8,7 @@ import {
   SITE_CONTOUR_VIEW_MODES,
 } from '../models/siteSelection.js'
 import SiteParamsPanel from './SiteParamsPanel.vue'
+import { buildFinancePatchFromSurvey, evaluateGeofence } from '../models/fieldSurveyReflow.js'
 
 // Atlas × Felt 风格「新增选址」右侧极简双页抽屉（336px，top: 72px; right: 58px;）：
 // - Tab 1「地区情况」：聚焦当前选中区域实况（片区/地价/面积概览 + 整合式悬停显详情的空间核验条 + 450m 地上/地下可用载体 + 4 芯片踏勘核验）；
@@ -51,6 +52,7 @@ const props = defineProps({
   isBest: { type: Boolean, default: false },
   stagedCandidateIds: { type: Array, default: () => [] },
   inspectedImpact: { type: Object, default: null },
+  plotSurvey: { type: Object, default: null },
 })
 
 const emit = defineEmits([
@@ -75,6 +77,7 @@ const emit = defineEmits([
   'open-3d-preview',
   'focus-location',
   'focus-nearest-substation',
+  'apply-plot-survey',
 ])
 
 const drawerTab = ref('area') // 'area' | 'params'
@@ -148,6 +151,77 @@ const opsDetailOpen = ref(false)
 watch(() => candidate.value?.id || '', () => {
   opsDetailOpen.value = false
 })
+
+// N6 外业踏勘栏：默认折叠，仅当存在匹配踏勘记录时渲染，无匹配不占版面
+const plotSurveyOpen = ref(false)
+watch(() => candidate.value?.id || '', () => {
+  plotSurveyOpen.value = false
+})
+const plotSurveyData = computed(() => props.plotSurvey?.plot_survey || {})
+const plotGeofence = computed(() => evaluateGeofence(props.plotSurvey?.gps_offset_m))
+const plotGeofenceBadge = computed(() => {
+  const geo = plotGeofence.value
+  if (geo.exceeded) return '超 25m'
+  return geo.label === '围栏内' ? '围栏内' : geo.label
+})
+const plotDifficultyLabels = { low: '低', medium: '中', high: '高' }
+
+function formatPlotMeasure(value, unit = '') {
+  if (value === null || value === undefined || value === '') return '—'
+  return unit ? `${value}${unit}` : String(value)
+}
+
+const plotUpgradeText = computed(() => {
+  const plot = plotSurveyData.value || {}
+  const parts = []
+  const difficulty = plot.grid_upgrade_difficulty
+  if (difficulty !== null && difficulty !== undefined && String(difficulty).trim()) {
+    const raw = String(difficulty).trim()
+    parts.push(plotDifficultyLabels[raw.toLowerCase()] || raw)
+  }
+  const extraWan = plot.grid_upgrade_extra_wan
+  if (extraWan !== null && extraWan !== undefined && extraWan !== '') {
+    parts.push(`${extraWan} 万元`)
+  }
+  return parts.join(' · ') || '—'
+})
+
+const plotBaysText = computed(() => {
+  const plot = plotSurveyData.value || {}
+  const dc = formatPlotMeasure(plot.est_dc_bays)
+  const ac = formatPlotMeasure(plot.est_ac_bays)
+  if (dc === '—' && ac === '—') return '—'
+  return `快 ${dc} · 慢 ${ac}`
+})
+
+const plotPropertyText = computed(() => {
+  const plot = plotSurveyData.value || {}
+  const parts = []
+  for (const raw of [plot.property_type, plot.property_coop]) {
+    if (raw !== null && raw !== undefined && String(raw).trim()) {
+      parts.push(String(raw).trim())
+    }
+  }
+  return parts.join(' · ') || '—'
+})
+
+const plotRisksText = computed(() => {
+  const risks = plotSurveyData.value?.site_risks
+  if (Array.isArray(risks)) {
+    const list = risks.map(item => String(item ?? '').trim()).filter(Boolean)
+    return list.join('、') || '—'
+  }
+  if (typeof risks === 'string' && risks.trim()) return risks.trim()
+  return '—'
+})
+
+function applyPlotSurvey() {
+  if (!props.plotSurvey) return
+  emit('apply-plot-survey', {
+    survey: props.plotSurvey,
+    patch: buildFinancePatchFromSurvey(props.plotSurvey),
+  })
+}
 
 /** 将变电站原始名称拆分为主标题与位置副标，避免括号套括号在窄抽屉内挤压排版。 */
 function formatSubstationDisplay(nearestSub, gridId) {
@@ -862,6 +936,57 @@ const regionCoordText = computed(() => {
           </div>
         </section>
 
+        <!-- 外业硬核踏勘（N6）：默认折叠，无匹配踏勘记录时整栏不渲染 -->
+        <section
+          v-if="plotSurvey"
+          class="compact-card plot-survey-fold"
+          :class="{ 'is-open': plotSurveyOpen }"
+          aria-label="外业踏勘实测"
+        >
+          <button
+            type="button"
+            class="plot-survey-toggle"
+            :aria-expanded="plotSurveyOpen"
+            @click="plotSurveyOpen = !plotSurveyOpen"
+          >
+            <span class="plot-survey-title">外业踏勘</span>
+            <span class="plot-survey-meta">
+              <span class="plot-geo-badge" :class="{ 'is-exceeded': plotGeofence.exceeded }">
+                {{ plotGeofenceBadge }}
+              </span>
+              <svg class="plot-survey-chevron" :class="{ 'is-open': plotSurveyOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </span>
+          </button>
+
+          <div v-if="plotSurveyOpen" class="plot-survey-body">
+            <div class="detail-list">
+              <div class="detail-row">
+                <span class="detail-k">箱变距离</span>
+                <span class="detail-v">{{ formatPlotMeasure(plotSurveyData.transformer_dist_m, 'm') }}</span>
+              </div>
+              <div class="detail-row">
+                <span class="detail-k">增容难度 / 费用</span>
+                <span class="detail-v">{{ plotUpgradeText }}</span>
+              </div>
+              <div class="detail-row">
+                <span class="detail-k">可划快慢车位</span>
+                <span class="detail-v">{{ plotBaysText }}</span>
+              </div>
+              <div class="detail-row">
+                <span class="detail-k">物业配合度</span>
+                <span class="detail-v">{{ plotPropertyText }}</span>
+              </div>
+              <div class="detail-row">
+                <span class="detail-k">现场风险</span>
+                <span class="detail-v">{{ plotRisksText }}</span>
+              </div>
+            </div>
+            <button type="button" class="plot-apply-btn" @click="applyPlotSurvey">回填至财务/配置</button>
+          </div>
+        </section>
+
         <!-- 3. 底部简洁操作栏：3D 实地勘验 / 确定选入当前方案（可多选，高亮暂存不直接保存）/ 清除 -->
         <div class="action-row">
           <button
@@ -1154,6 +1279,108 @@ const regionCoordText = computed(() => {
   display: flex;
   flex-direction: column;
   gap: 7px;
+}
+
+/* 外业踏勘默认折叠栏 */
+.plot-survey-fold {
+  gap: 0;
+  padding: 0;
+}
+
+.plot-survey-toggle {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  color: var(--text-primary, #0f172a);
+}
+
+.plot-survey-title {
+  font-size: 11.4px;
+  font-weight: 700;
+}
+
+.plot-survey-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.plot-geo-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.12);
+  color: #047857;
+  font-size: 9.8px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.plot-geo-badge.is-exceeded {
+  background: rgba(239, 68, 68, 0.12);
+  color: #b91c1c;
+}
+
+.plot-survey-chevron {
+  width: 12px;
+  height: 12px;
+  color: #64748b;
+  transition: transform 160ms ease;
+}
+
+.plot-survey-chevron.is-open {
+  transform: rotate(180deg);
+}
+
+.plot-survey-body {
+  padding: 0 10px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  border-top: 1px solid rgba(15, 23, 42, 0.055);
+  padding-top: 7px;
+}
+
+.plot-apply-btn {
+  align-self: flex-end;
+  height: 25px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(37, 99, 235, 0.24);
+  background: rgba(37, 99, 235, 0.08);
+  color: #1d4ed8;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.plot-apply-btn:hover {
+  background: rgba(37, 99, 235, 0.16);
+}
+
+:global(:root[data-theme='dark']) .plot-survey-body {
+  border-top-color: rgba(255, 255, 255, 0.08);
+}
+
+:global(:root[data-theme='dark']) .plot-geo-badge {
+  background: rgba(16, 185, 129, 0.18);
+  color: #6ee7b7;
+}
+
+:global(:root[data-theme='dark']) .plot-geo-badge.is-exceeded {
+  background: rgba(239, 68, 68, 0.2);
+  color: #fca5a5;
+}
+
+:global(:root[data-theme='dark']) .plot-apply-btn {
+  background: rgba(59, 130, 246, 0.18);
+  border-color: rgba(96, 165, 250, 0.3);
+  color: #93c5fd;
 }
 
 .card-head-row {

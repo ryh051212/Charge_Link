@@ -435,6 +435,7 @@ class DispatchAckRequest(BaseModel):
 class SurveyReviewRequest(BaseModel):
     status: Literal["APPROVED", "REJECTED", "SUBMITTED", "DISPATCHED"]
     review_note: str = Field(default="", max_length=400)
+    reject_reason: str = Field(default="", max_length=400)
 
 
 class SurveyDispatchRequest(BaseModel):
@@ -458,6 +459,9 @@ class SurveyReplyRequest(BaseModel):
     note: str = Field(default="", max_length=500)
     surveyor_id: str = Field(default="", max_length=60)
     photos: list[Any] = Field(default_factory=list)
+    task_type: str | None = Field(default=None, max_length=30)
+    plot_survey: dict[str, Any] | None = None
+    gps_offset_m: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
 
 class BayLockCreateRequest(BaseModel):
@@ -1184,6 +1188,9 @@ def cl_proto_create_survey(request: Request, body: dict[str, Any]):
     raw_lat = body.get("lat")
     lng = float(raw_lng) if raw_lng is not None else None
     lat = float(raw_lat) if raw_lat is not None else None
+    raw_gps = body.get("gps_offset_m")
+    gps_offset_m = float(raw_gps) if raw_gps is not None else None
+    plot_survey = body.get("plot_survey") if isinstance(body.get("plot_survey"), dict) else {}
     with get_db_connection() as conn:
         actor = _mobile_actor(conn, request, "survey")
         created = create_field_survey(
@@ -1200,6 +1207,9 @@ def cl_proto_create_survey(request: Request, body: dict[str, Any]):
             note=str(body.get("note") or ""),
             surveyor_id=actor["display_name"] if actor else str(body.get("surveyor_id") or ""),
             assignee_staff_id=actor["staff_id"] if actor else "",
+            task_type=str(body.get("task_type") or "FIELD_SUBMIT"),
+            plot_survey=plot_survey,
+            gps_offset_m=gps_offset_m,
         )
         photos_in = list(body.get("photos") or [])
         if photos_in:
@@ -1250,6 +1260,7 @@ def desktop_review_collab_survey(
             status=payload.status,
             review_note=payload.review_note,
             reviewed_by=str(user.get("username") or "admin"),
+            reject_reason=payload.reject_reason,
         )
         pending_count = count_pending_field_surveys(conn) if updated else 0
     if not updated:
@@ -1311,7 +1322,7 @@ def desktop_dispatch_prospect_survey(
             note="",
             surveyor_id=name,
             status="DISPATCHED",
-            task_type="PROSPECT_VERIFY",
+            task_type="PROSPECT_DISPATCH",
             checklist=payload.checklist,
             pc_note=payload.pc_note or f"由 {user.get('username') or 'admin'} 从 3D 选址勘探派发实地核验",
             linked_task_id=payload.linked_task_id,
@@ -1338,6 +1349,13 @@ def cl_proto_reply_prospect_survey(
             return JSONResponse(status_code=404, content={"protocol": PROTOCOL_VERSION, "ok": False, "error": "SURVEY_NOT_FOUND"})
         _check_task_owner(task, actor)
         photo_urls = save_survey_photos(task["survey_id"], payload.photos) if payload.photos else []
+        extra_fields: dict[str, Any] = {}
+        if "task_type" in payload.model_fields_set:
+            extra_fields["task_type"] = payload.task_type
+        if "plot_survey" in payload.model_fields_set:
+            extra_fields["plot_survey"] = payload.plot_survey if isinstance(payload.plot_survey, dict) else {}
+        if "gps_offset_m" in payload.model_fields_set:
+            extra_fields["gps_offset_m"] = payload.gps_offset_m
         updated = submit_field_survey_reply(
             conn,
             survey_ref,
@@ -1348,6 +1366,7 @@ def cl_proto_reply_prospect_survey(
             surveyor_id=actor["display_name"] if actor else payload.surveyor_id,
             assignee_staff_id=actor["staff_id"] if actor else "",
             photo_urls=photo_urls,
+            **extra_fields,
         )
         pending_count = count_pending_field_surveys(conn) if updated else 0
     if not updated:

@@ -1,17 +1,13 @@
 <script setup>
 import { useStationReliability } from './features/inbox/composables/useStationReliability.js'
-import ArrivalDecisionDialog from './features/inbox/components/ArrivalDecisionDialog.vue'
-import { resolveStationRoadAnnotation } from './features/service/models/serviceRoadNetwork.js'
-import { choiceLabels } from './features/inbox/models/arrivalDecision.js'
 // 从 vue 导入组合式 API：
 // - computed：定义依赖其他状态自动重新计算的计算属性
 // - onBeforeUnmount：组件卸载前执行的清理钩子
 // - onMounted：组件首次挂载到真实 DOM 后执行的生命周期钩子
 // - ref：创建带 .value 的响应式状态容器
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowRef, watch } from 'vue'
-// 导入顶部导航栏子组件，负责渲染唯一的顶栏 div
-import TopNavBar from './shared/layout/TopNavBar.vue'
-import { useStationInboxState } from './features/inbox/composables/useStationInboxState.js'
+// 会话通过后才加载顶栏，账号菜单中的弹窗仍由顶栏按需加载。
+const TopNavBar = defineAsyncComponent(() => import('./shared/layout/TopNavBar.vue'))
 // 导入需求分析核心地图与带模板 ref 的抽屉/时间轴；非默认页签与重型弹窗统一按需懒加载以压缩首屏主包
 import DemandGridDrawer from './features/map/components/DemandGridDrawer.vue'
 import { prepareSavedPlan } from './features/sites/models/restorePlan.js'
@@ -29,7 +25,7 @@ function definePage(tab, load) {
   return page
 }
 
-const StationInboxWorkspace = definePage('inbox', () => import('./features/inbox/components/StationInboxWorkspace.vue'))
+const OpsCollabShell = defineAsyncComponent(() => import('./features/inbox/components/OpsCollabShell.vue'))
 const DemandLeftIsland = definePage('demand', () => import('./features/map/components/DemandLeftIsland.vue'))
 const RegionCompareModal = defineAsyncComponent(() => import('./features/map/components/RegionCompareModal.vue'))
 // 导入新增选址 L01 情景接口、纯算法模型与 Atlas 悬浮组件
@@ -81,12 +77,17 @@ import {
   solveOptimizeSitingRemote,
 } from './features/sites/api/sitingApi.js'
 import {
+  fetchCollabSiteSuggestions,
+  updateSiteSuggestionProgress,
+} from './features/sites/api/publicReflowApi.js'
+import {
   buildSiteDecisionImpact,
   buildSitePostConstructionImpact,
   computeLocalHexImpact,
   computePlanInvestment,
   computePlanStationRelief,
   computeSpatialCoverageAndEquity,
+  DEFAULT_FINANCE_ASSUMPTIONS,
   PLAN_FINANCE_SCENARIOS,
 } from './features/sites/models/sitePostImpact.js'
 import {
@@ -97,10 +98,17 @@ import SiteLeftIsland from './features/sites/components/SiteLeftIsland.vue'
 import SiteLeftToolRail from './features/sites/components/SiteLeftToolRail.vue'
 import SiteCandidateDrawer from './features/sites/components/SiteCandidateDrawer.vue'
 import SiteBottomDock from './features/sites/components/SiteBottomDock.vue'
+import {
+  buildFinancePatchFromSurvey,
+  extractPendingEpcSurveys,
+  matchCandidatePlotSurvey,
+} from './features/sites/models/fieldSurveyReflow.js'
 import LoginView from './features/auth/components/LoginView.vue'
+import { fetchCollabSurveys } from './features/auth/api/errorReportsApi.js'
 const SiteStationConfigModal = defineAsyncComponent(() => import('./features/sites/components/SiteStationConfigModal.vue'))
 const SiteLocal3DModal = defineAsyncComponent(() => import('./features/sites/components/SiteLocal3DModal.vue'))
 const SitePlansModal = defineAsyncComponent(() => import('./features/sites/components/SitePlansModal.vue'))
+const SiteSuggestionDetailCard = defineAsyncComponent(() => import('./features/sites/components/SiteSuggestionDetailCard.vue'))
 import {
   checkAuth,
   LOGIN_ROUTE_HASH,
@@ -117,12 +125,6 @@ import {
 import ServiceHourlyCurveCard from './features/service/components/ServiceHourlyCurveCard.vue'
 const ServiceLeftIsland = definePage('monitoring', () => import('./features/service/components/ServiceLeftIsland.vue'))
 const ServiceStationDrawer = defineAsyncComponent(() => import('./features/service/components/ServiceStationDrawer.vue'))
-import {
-  findStationInList,
-  getStationLatestSurvey,
-  getStationLockedBays,
-  useMobileCollabState,
-} from './features/service/composables/useMobileCollabState.js'
 // 导入服务监控小时与四时段双向映射工具
 import {
   getTimePeriodHourRange,
@@ -137,9 +139,8 @@ const NAV_TABS = [
   { key: 'demand', label: '需求分析', hash: '#/planning/overview', role: 'diagnostic' },
   // 独立参考视图 2：服务分析（完整 247 站监控与 TTI 路网）
   { key: 'monitoring', label: '服务分析', hash: '#/monitoring/stations', role: 'diagnostic' },
-  // 独立协同工作台：站点回传（以主地图 2D/3D 为背景的三区悬浮工作台）
-  { key: 'inbox', label: '站点回传', hash: '#/collab/inbox', role: 'collab' },
 ]
+const APP_ROUTES = [...NAV_TABS, { key: 'inbox', hash: '#/collab/inbox' }]
 
 const DEFAULT_ROUTE_HASH = '#/planning/sites'
 
@@ -424,6 +425,7 @@ const siteLayerState = ref({
 const siteRailLayerState = computed(() => ({
   ...siteLayerState.value,
   showRoads: liveTrafficVisible.value,
+  showSiteSuggestions: siteSuggestionsVisible.value,
 }))
 const rawSiteScenarioData = shallowRef(null)
 const siteTrafficData = computed(() => applyLiveTrafficToSitingData(
@@ -444,6 +446,22 @@ const siteDrawerOpen = ref(false)
 const siteInspectedImpact = ref(null)
 const site3dPreviewOpen = ref(false)
 const sitePlansModalOpen = ref(false)
+// 市民建站建议（民意参考层）：仅在用户打开图层开关时按需拉取，进度保存走 PC 管理员接口
+const siteSuggestionsVisible = ref(false)
+const siteSuggestionsPayload = shallowRef(null)
+const selectedSiteSuggestionId = ref(null)
+const siteSuggestionsLoading = ref(false)
+const siteSuggestionsError = ref('')
+const siteSuggestionSaving = ref(false)
+const siteSuggestionSaveError = ref('')
+let siteSuggestionsController = null
+let siteSuggestionSaveController = null
+const selectedSiteSuggestion = computed(() => {
+  const items = siteSuggestionsPayload.value?.items
+  const targetId = selectedSiteSuggestionId.value
+  if (!Array.isArray(items) || targetId == null) return null
+  return items.find(item => String(item?.id) === String(targetId)) || null
+})
 // 登录门禁与路由守卫状态：checking（校验中） | unauthenticated（拦截进 #/login） | authenticated（放行）
 const authState = ref('checking')
 // 登录后只预取模块。组件挂载、业务请求和监听仍由实际进入的页面负责。
@@ -467,91 +485,68 @@ const pendingTargetHash = ref('')
 const loggingOut = ref(false)
 let authCheckController = null
 
-// 移动端 × PC 端实时协同态（统一驱动服务监控地图脉冲/改道飞线、逐枪封锁与实景导视替换）
 const topNav = ref(null)
-const {
-  roster,
-  lastSyncedAt: collabSyncedAt,
-  openFaultReports: collabOpenFaultReports,
-  resolvedFaultReports: collabResolvedFaultReports,
-  activeDispatch: collabActiveDispatch,
-  dispatchHistory: collabDispatchHistory,
-  fieldSurveys: collabFieldSurveys,
-  bayLocks: collabBayLocks,
-  refreshCollabState,
-  clearCollabState,
-  applyLiveCollabEvent,
-} = useMobileCollabState(() => topNav.value?.handleOpenProfileMore('staff'))
+const opsShell = shallowRef(null)
+const collabSyncedAt = ref('')
+const pendingTicket = ref('')
+const arrivalReport = shallowRef(null)
+const opsActive = computed(() => activeTab.value === 'inbox' && Boolean(authUser.value))
+const emptyOverlay = { openFaultReports: [], activeDispatch: null, bayLocks: [], fieldSurveys: [] }
+const mapBridge = computed(() => opsActive.value ? opsShell.value : null)
+const collabMapOverlayPayload = computed(() => mapBridge.value?.collabMapOverlayPayload ?? emptyOverlay)
+const operationalImpact = computed(() => mapBridge.value?.operationalImpact ?? null)
+
+// 弹窗和协同壳共享同一名单。失效后不允许迟到的模块加载再发起请求。
+const profileRoster = shallowRef(null)
+const currentRoster = computed(() => mapBridge.value?.roster ?? profileRoster.value)
+let staffEpoch = 0
+async function loadRoster() {
+  if (opsActive.value) return mapBridge.value?.roster
+  const epoch = staffEpoch
+  const { useStaffRoster } = await import('./features/service/composables/useStaffRoster.js')
+  if (!authUser.value || epoch !== staffEpoch) return null
+  profileRoster.value ??= useStaffRoster(roster.openStaffReview)
+  return profileRoster.value
+}
+const roster = {
+  get staffList() { return currentRoster.value?.staffList ?? [] },
+  get pendingStaffCount() { return currentRoster.value?.pendingStaffCount ?? 0 },
+  get activeOpsStaff() { return currentRoster.value?.activeOpsStaff ?? [] },
+  get activeSurveyStaff() { return currentRoster.value?.activeSurveyStaff ?? [] },
+  get staffLoading() { return currentRoster.value?.staffLoading ?? false },
+  get staffError() { return currentRoster.value?.staffError ?? '' },
+  get reviewingId() { return currentRoster.value?.reviewingId ?? '' },
+  openStaffReview: () => topNav.value?.handleOpenProfileMore('staff'),
+  async refresh() { return (await loadRoster())?.refresh() },
+  async review(...args) { return (await loadRoster())?.review(...args) },
+  clear() {
+    staffEpoch++
+    profileRoster.value?.clear()
+    profileRoster.value = null
+  },
+}
 provide('collabStaff', roster)
-
-const collabMapOverlayPayload = computed(() => ({
-  openFaultReports: collabOpenFaultReports.value,
-  activeDispatch: collabActiveDispatch.value,
-  bayLocks: collabBayLocks.value,
-  fieldSurveys: collabFieldSurveys.value,
-}))
-
-const selectedStationLockedBays = computed(() => (
-  getStationLockedBays(serviceMapContext.value.selectedStation, collabOpenFaultReports.value)
-))
-
-const selectedStationSurvey = computed(() => (
-  getStationLatestSurvey(serviceMapContext.value.selectedStation, collabFieldSurveys.value)
-))
-
-const stationInboxAlertCount = computed(() => (
-  collabOpenFaultReports.value.length
-  + collabBayLocks.value.filter(lk => String(lk?.status || '').toUpperCase() === 'ACTIVE').length
-))
 
 const networkStations = computed(() => serviceMapContext.value.stations || [])
 const reliability = useStationReliability(networkStations, authUser, regionEpoch, collabSyncedAt)
 provide('stationReliability', reliability)
-const inboxState = useStationInboxState({
-  roster,
-  stations: networkStations,
-  reliability,
-  dayType,
-  timePeriod,
-  activeHour: analysisHour,
-  openFaultReports: collabOpenFaultReports,
-  resolvedFaultReports: collabResolvedFaultReports,
-  dispatchHistory: collabDispatchHistory,
-  fieldSurveys: collabFieldSurveys,
-  bayLocks: collabBayLocks,
-  voronoiPayload: computed(() => serviceMapContext.value.voronoiPayload || null),
-  onCollabRefresh: () => void refreshCollabState(),
-  onFocusStation: (station) => {
-    demandMapRef.value?.focus3DStation?.(station)
-  },
-  onSelect3DBay: ({ stationId, bayNumber }) => {
-    demandMapRef.value?.select3DBay?.(stationId, bayNumber)
-  },
-})
 
-const arrivalReport = shallowRef(null)
 provide('openArrivalDecision', report => { arrivalReport.value = report })
-watch([regionEpoch, authUser], () => { arrivalReport.value = null })
-const arrivalOptions = computed(() => {
-  const annotations = serviceMapContext.value.stationRoadAnnotations
-  const day = dayType.value
-  const period = timePeriod.value
-  return {
-    history: collabDispatchHistory.value,
-    scores: reliability.scores.value,
-    historyStatus: reliability.status.value,
-    traffic: liveTrafficFactorInfo.value,
-    speedFor: id => resolveStationRoadAnnotation(id, annotations, day, period)?.nearbyAvgSpeedKmh,
-  }
-})
-
-function arrivalSent() {
+watch([regionEpoch, authUser, activeTab], () => {
   arrivalReport.value = null
-  inboxState.showToast('到站方案已发送')
-  void refreshCollabState()
-}
+  if (!opsActive.value) pendingTicket.value = ''
+})
+watch([authUser, opsActive], roster.clear)
 
-const operationalImpact = computed(() => inboxState.operationalImpact.value)
+function handleLiveCollabEventFromTopBar(evt) {
+  if (!authUser.value || !evt?.name) return
+  if (evt.name.startsWith('fault.')) reliability.refresh()
+  if (!opsActive.value && evt.name.startsWith('staff.')) {
+    profileRoster.value?.applyStaff(evt.payload?.staff)
+    return
+  }
+  opsShell.value?.handleLiveEvent(evt)
+}
 
 let inboxStationsSyncController = null
 // 直达 #/collab/inbox 时，若主地图尚未回传真实站点，直接通过共用接口拉取 /api/stations 与边界并回写 serviceMapContext
@@ -602,229 +597,64 @@ async function ensureSharedStationsSynced() {
 }
 
 watch(
-  [activeTab, () => Boolean(authUser.value), activeRegionId],
-  ([nextTab, isAuthed], [prevTab] = []) => {
-    if (nextTab === 'inbox') {
-      // 工作台独立隐藏顶栏且自带右侧移动端信息流，切入时自动收起 AI 地图助手避免遮挡
-      aiPanelOpen.value = false
-    }
-    if (nextTab === 'inbox' && isAuthed) {
-      void refreshCollabState()
-      void inboxState.loadPairInfo()
-      void ensureSharedStationsSynced()
-    }
-    if (prevTab === 'inbox' && nextTab !== 'inbox') {
-      inboxState.closeAllModals()
-      inboxState.mapFullscreen.value = false
-    }
+  [opsActive, arrivalReport, regionEpoch],
+  ([active, report], _, onCleanup) => {
+    if (active) aiPanelOpen.value = false
+    if (!active && !report) return
+    void ensureSharedStationsSynced()
+    onCleanup(() => inboxStationsSyncController?.abort())
   },
   { immediate: true },
 )
-
-// 手机端实时数据到达提醒条（跨全部模块生效：弹出柔和提示卡 + 轻柔提示音 + 一键跳转处理单）
-const liveMobileAlert = ref(null)
-let liveMobileAlertTimer = null
-
-function clearLiveMobileAlertTimer() {
-  if (liveMobileAlertTimer !== null) {
-    window.clearTimeout(liveMobileAlertTimer)
-    liveMobileAlertTimer = null
-  }
-}
-
-function dismissLiveMobileAlert() {
-  clearLiveMobileAlertTimer()
-  liveMobileAlert.value = null
-}
-
-function scheduleLiveMobileAlertHide() {
-  clearLiveMobileAlertTimer()
-  liveMobileAlertTimer = window.setTimeout(() => {
-    liveMobileAlert.value = null
-    liveMobileAlertTimer = null
-  }, 8000)
-}
-
-function playMobileArrivalChime() {
-  try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext
-    if (!AudioCtx) return
-    const ctx = new AudioCtx()
-    const now = ctx.currentTime
-    ;[880, 1174.66].forEach((freq, idx) => {
-      const osc = ctx.createOscillator()
-      const gain = ctx.createGain()
-      osc.type = 'sine'
-      osc.frequency.setValueAtTime(freq, now + idx * 0.09)
-      gain.gain.setValueAtTime(0.0001, now + idx * 0.09)
-      gain.gain.exponentialRampToValueAtTime(0.06, now + idx * 0.09 + 0.02)
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.09 + 0.24)
-      osc.connect(gain)
-      gain.connect(ctx.destination)
-      osc.start(now + idx * 0.09)
-      osc.stop(now + idx * 0.09 + 0.26)
-    })
-    window.setTimeout(() => { ctx.close?.().catch?.(() => {}) }, 600)
-  } catch {
-    // 浏览器自动播放策略限制时静默降级，仅展示视觉提醒条
-  }
-}
-
-function buildLiveMobileAlertPayload(evt) {
-  if (!evt || !evt.name) return null
-  const { name, payload } = evt
-  const timeText = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
-
-  if (name === 'staff.registered' && payload?.staff) {
-    const person = payload.staff
-    const roleLabel = person.role === 'survey' ? '勘探' : '运维'
-    return {
-      id: `${Date.now()}-${person.staff_id ?? ''}`,
-      kind: 'staff',
-      recId: person.staff_id || '',
-      tone: 'warn',
-      badge: '新外业注册',
-      title: `${person.display_name || person.username} · ${roleLabel}`,
-      detail: `@${person.username}${person.team ? ` · ${person.team}` : ''} 等待 PC 端确认后可接单`,
-      time: timeText,
-    }
-  }
-  if (name === 'fault.created' && payload?.report) {
-    const rep = payload.report
-    const tags = Array.isArray(rep.fault_labels) && rep.fault_labels.length ? rep.fault_labels.join(' · ') : (rep.title || '现场异常上报')
-    return {
-      id: `${Date.now()}-${rep.id ?? ''}`,
-      recId: rep.ticket_code || (rep.id != null ? `ER-${rep.id}` : ''),
-      tone: 'danger',
-      badge: '手机新上报',
-      title: `${rep.station_name || '充电站'}${rep.bay_id ? ` · ${rep.bay_id}` : ''}`,
-      detail: `${tags}${rep.device_name ? ` · ${rep.device_name}` : ''}`,
-      time: timeText,
-    }
-  }
-  if (name === 'bay_lock.created' && payload?.bay_lock) {
-    const lk = payload.bay_lock
-    return {
-      id: `${Date.now()}-${lk.id ?? ''}`,
-      recId: lk.lock_code || (lk.id != null ? `LK-${lk.id}` : ''),
-      tone: 'warn',
-      badge: '手机锁桩',
-      title: `${lk.station_name || '充电站'}${lk.bay_id ? ` · ${lk.bay_id}` : ''}`,
-      detail: `${lk.plate || '车主'} 预约锁桩 ${lk.remain_min || 15} 分钟`,
-      time: timeText,
-    }
-  }
-  if ((name === 'survey.created' || name === 'survey.returned') && payload?.survey) {
-    const sv = payload.survey
-    return {
-      id: `${Date.now()}-${sv.id ?? ''}`,
-      recId: sv.survey_id || (sv.id != null ? `SV-${sv.id}` : ''),
-      tone: 'ok',
-      badge: '外业回传',
-      title: sv.station_name || sv.survey_id || '现场勘察核验',
-      detail: `外业实拍已上传（直流 ${sv.dc_count ?? '-'} / 交流 ${sv.ac_count ?? '-'}）`,
-      time: timeText,
-    }
-  }
-  if (name === 'dispatch.acked' && payload?.dispatch) {
-    const d = payload.dispatch
-    const verb = choiceLabels[d.chosen_option] || (d.driver_ack?.action === 'accepted' ? '已接受通知' : '已忽略通知')
-    return {
-      id: `${Date.now()}-${d.id ?? ''}`,
-      recId: '',
-      tone: 'ok',
-      badge: '车主回执',
-      title: d.chosen_option === 'transfer' ? `${verb} → ${d.to_station}` : verb,
-      detail: d.from_station ? `原站点：${d.from_station}` : '移动端已确认推送',
-      time: timeText,
-    }
-  }
-  return null
-}
-
-function handleOpenLiveMobileAlert() {
-  const alert = liveMobileAlert.value
-  dismissLiveMobileAlert()
-  if (alert?.kind === 'staff') {
-    topNav.value?.handleOpenProfileMore('staff')
-    return
-  }
-  openInboxReport(alert?.recId || '')
-}
 
 function openInboxReport(ticketCode) {
-  if (activeTab.value !== 'inbox') selectTab('inbox')
-  inboxState.openRecordInTriage(ticketCode)
+  pendingTicket.value = ticketCode
+  selectTab('inbox')
 }
 
-function handleLiveCollabEventFromTopBar(evt) {
-  if (!evt || !authUser.value) return
-  if (evt.name.startsWith('staff.')) {
-    applyLiveCollabEvent(evt)
-    if (evt.name === 'staff.registered') {
-      const alertPayload = buildLiveMobileAlertPayload(evt)
-      if (alertPayload) {
-        liveMobileAlert.value = alertPayload
-        scheduleLiveMobileAlertHide()
-        playMobileArrivalChime()
-      }
-    }
-    return
+// 仅用户在服务分析中选站后补读踏勘档案，不为此启动协同台或订阅事件。
+const selectedStationSurvey = shallowRef(null)
+watch([() => serviceMapContext.value.selectedStation?.id, activeTab, regionEpoch, authUser], async (
+  [id, tab, , user], _, onCleanup,
+) => {
+  selectedStationSurvey.value = null
+  if (!user || tab !== 'monitoring' || !id) return
+  const station = serviceMapContext.value.selectedStation
+  if (station.stationSurvey) return
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
+  try {
+    const { getStationLatestSurvey } = await import('./features/service/composables/useMobileCollabState.js')
+    if (controller.signal.aborted) return
+    const result = await fetchCollabSurveys({ limit: 100, offset: 0, signal: controller.signal })
+    if (!controller.signal.aborted) selectedStationSurvey.value = getStationLatestSurvey(station, result?.items)
+  } catch (err) {
+    if (!controller.signal.aborted && err?.status !== 404) console.warn('[ChargeLink] 踏勘档案读取失败', err)
   }
-  if (evt.name === 'collab.refresh') {
-    void refreshCollabState()
-    if (activeTab.value === 'inbox') {
-      void inboxState.loadPairInfo()
-    }
-    return
-  }
-  applyLiveCollabEvent(evt)
-  if (evt.name.startsWith('fault.')) reliability.refresh()
-  inboxState.handleLiveMobileEvent(evt)
-  const alertPayload = buildLiveMobileAlertPayload(evt)
-  if (alertPayload) {
-    liveMobileAlert.value = alertPayload
-    scheduleLiveMobileAlertHide()
-    playMobileArrivalChime()
-  }
-}
+})
 
-async function handleFocusCollabLocation(payload) {
-  if (!payload) return
-  if (activeTab.value !== 'monitoring') {
-    selectTab('monitoring')
-    await nextTick()
-  }
-  const matched = findStationInList(serviceMapContext.value.stations || [], {
-    station_id: payload.stationId || '',
-    station_name: payload.stationName || '',
-    lng: payload.coordinates?.[0],
-    lat: payload.coordinates?.[1],
-  })
-  if (matched) {
-    demandMapRef.value?.focusServiceStation?.(matched)
+// N6/N7 外业踏勘记录：仅在登录且进入「新增选址」时按需拉取一次，404/关闭态静默降级为空数组，不建立 SSE
+const siteCollabSurveys = ref([])
+const sitePromotedEpcSurveyIds = ref([])
+const siteNeedsCollabSurveys = computed(() => authState.value === 'authenticated' && activeTab.value === 'sites')
+watch([siteNeedsCollabSurveys, regionEpoch], async ([needed], _, onCleanup) => {
+  if (!needed) {
+    siteCollabSurveys.value = []
     return
   }
-  if (payload.coordinates) {
-    demandMapRef.value?.focusSiteLocation?.(payload.coordinates, {
-      zoom: payload.zoom ?? 16.5,
-    })
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
+  try {
+    const result = await fetchCollabSurveys({ limit: 100, offset: 0, signal: controller.signal })
+    if (controller.signal.aborted) return
+    siteCollabSurveys.value = Array.isArray(result?.items) ? result.items : []
+  } catch (err) {
+    if (controller.signal.aborted) return
+    if (err?.status !== 404) console.warn('[ChargeLink] 选址踏勘记录读取失败', err)
+    siteCollabSurveys.value = []
   }
-}
+}, { immediate: true })
 
-watch(
-  () => authUser.value?.username || '',
-  (username) => {
-    clearCollabState()
-    dismissLiveMobileAlert()
-    inboxState.closeAllModals()
-    if (username) {
-      void roster.refresh()
-      void refreshCollabState()
-    }
-  },
-  { immediate: true },
-)
 const siteDrawerRef = ref(null)
 const sitePickMode = ref(false)
 const siteSearchRadiusM = ref(1000)
@@ -837,6 +667,17 @@ const siteMaxTransformerKva = ref(null)
 const siteMaxQueueMinutes = ref(null)
 // 新增选址用地商业模式（coop: 合作分成 | lease: 年租金 | buy: 自建购地）与主地图建前/建后卷帘对比开关
 const siteLandMode = ref('coop')
+// D3-A 可调财务投决假设（净服务费、折现率、利用率情景、增容附加、运维留存等）
+const siteFinanceAssumptions = ref({ ...DEFAULT_FINANCE_ASSUMPTIONS })
+function handleUpdateSiteFinanceAssumptions(nextAssumptions) {
+  siteFinanceAssumptions.value = {
+    ...DEFAULT_FINANCE_ASSUMPTIONS,
+    ...(nextAssumptions && typeof nextAssumptions === 'object' ? nextAssumptions : {}),
+  }
+}
+function handleResetSiteFinanceAssumptions() {
+  siteFinanceAssumptions.value = { ...DEFAULT_FINANCE_ASSUMPTIONS }
+}
 const siteCurtainOpen = ref(false)
 let sitePanelsBeforeCurtain = { left: true, right: true }
 const siteActiveGapTierFilter = ref('all')
@@ -861,7 +702,23 @@ const siteReliabilityNotice = computed(() => {
   return siteTravelStatus.value
 })
 const longReliabilityById = computed((previous) => {
-  const factors = operationalImpact.value.longReliabilityById
+  const factors = {}
+  // 兼容 Lane B 双轨可靠性：若 useStationReliability 暴露了 longReliabilityFactors（含人工/CSV 标定），优先消费；
+  // 未提供时回退到原有实时工单 scores 计算，保持两路解耦。
+  const laneB = reliability.longReliabilityFactors
+  const laneBValue = laneB && typeof laneB === 'object' && 'value' in laneB ? laneB.value : laneB
+  const laneBFactors = laneBValue?.factorsById && typeof laneBValue.factorsById === 'object'
+    ? laneBValue.factorsById
+    : (laneBValue && typeof laneBValue === 'object' && !('factorsById' in laneBValue) ? laneBValue : null)
+  if (laneBFactors) {
+    for (const [id, factor] of Object.entries(laneBFactors)) {
+      if (Number.isFinite(factor) && factor < 1) factors[id] = factor
+    }
+  } else {
+    for (const [id, score] of Object.entries(reliability.scores.value)) {
+      if (Number.isFinite(score.longFactor) && score.longFactor < 1) factors[id] = score.longFactor
+    }
+  }
   // 短期封锁不会改变规划系数，避免为此反复取消并重发求解请求。
   return JSON.stringify(factors) === JSON.stringify(previous) ? previous : factors
 })
@@ -1193,6 +1050,112 @@ function handleToggleSitePoiCategory(categoryId) {
   syncSiteLayerStateFromMap()
 }
 
+function resetSiteSuggestionSelection() {
+  selectedSiteSuggestionId.value = null
+  siteSuggestionSaveError.value = ''
+}
+
+// 退出登录或会话失效时清空民意参考层，避免下一位登录者看到上一会话的缓存数据。
+function clearSiteSuggestions() {
+  siteSuggestionsController?.abort()
+  siteSuggestionsController = null
+  siteSuggestionSaveController?.abort()
+  siteSuggestionSaveController = null
+  siteSuggestionsVisible.value = false
+  siteSuggestionsPayload.value = null
+  siteSuggestionsLoading.value = false
+  siteSuggestionsError.value = ''
+  siteSuggestionSaving.value = false
+  resetSiteSuggestionSelection()
+}
+
+watch(authState, (state) => {
+  if (state === 'unauthenticated') clearSiteSuggestions()
+})
+
+// 按需拉取 PC 管理员民意快照；每次开启都刷新，便于看到其他管理员刚更新的规划进度。
+async function loadSiteSuggestions() {
+  siteSuggestionsController?.abort()
+  const controller = new AbortController()
+  siteSuggestionsController = controller
+  siteSuggestionsLoading.value = true
+  siteSuggestionsError.value = ''
+  try {
+    const data = await fetchCollabSiteSuggestions({ signal: controller.signal })
+    if (controller.signal.aborted) return
+    siteSuggestionsPayload.value = data
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      siteSuggestionsError.value = error?.message || '加载市民建站建议失败'
+    }
+  } finally {
+    if (siteSuggestionsController === controller) {
+      siteSuggestionsLoading.value = false
+      siteSuggestionsController = null
+    }
+  }
+}
+
+function handleToggleSiteSuggestions() {
+  if (siteSuggestionsVisible.value) {
+    siteSuggestionsVisible.value = false
+    resetSiteSuggestionSelection()
+    return
+  }
+  siteSuggestionsVisible.value = true
+  void loadSiteSuggestions()
+}
+
+function handleSelectSiteSuggestion(item) {
+  if (!item || item.id == null) return
+  selectedSiteSuggestionId.value = item.id
+  siteSuggestionSaveError.value = ''
+}
+
+function handleCloseSiteSuggestionDetail() {
+  resetSiteSuggestionSelection()
+}
+
+// 保存规划阶段与公开回复，并用后端返回记录就地更新快照与详情卡状态。
+async function handleSaveSiteSuggestionProgress(payload) {
+  if (!payload || payload.id == null || siteSuggestionSaving.value) return
+  siteSuggestionSaveController?.abort()
+  const controller = new AbortController()
+  siteSuggestionSaveController = controller
+  siteSuggestionSaving.value = true
+  siteSuggestionSaveError.value = ''
+  try {
+    const updated = await updateSiteSuggestionProgress(payload.id, {
+      progress_stage: payload.progress_stage,
+      public_reply: payload.public_reply,
+    }, { signal: controller.signal })
+    if (controller.signal.aborted) return
+    const current = siteSuggestionsPayload.value
+    if (current && Array.isArray(current.items)) {
+      const items = current.items.map(item => (
+        String(item?.id) === String(payload.id)
+          ? {
+              ...item,
+              ...updated,
+              wgs84_lng: updated.wgs84_lng ?? item.wgs84_lng,
+              wgs84_lat: updated.wgs84_lat ?? item.wgs84_lat,
+            }
+          : item
+      ))
+      siteSuggestionsPayload.value = { ...current, items }
+    }
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      siteSuggestionSaveError.value = error?.message || '保存规划进度失败'
+    }
+  } finally {
+    if (siteSuggestionSaveController === controller) {
+      siteSuggestionSaving.value = false
+      siteSuggestionSaveController = null
+    }
+  }
+}
+
 // 三处界面共用当前方案标识。圈选和落点评估期间保留底层对比选项，暂时收起结果和待保存草稿。
 const sitePlanStatus = computed(() => {
   if (sitePickOperation.value === 'scan') {
@@ -1240,6 +1203,16 @@ const siteSelectedCandidate = computed(() => {
   if (list.length === 0) return null
   return list.find(c => c.id === siteSelectedCandidateId.value) || list[0]
 })
+
+// N6：当前选中候选点匹配的 candidate_plot 踏勘记录（无匹配返回 null，抽屉整栏不渲染）
+const siteSelectedPlotSurvey = computed(() => (
+  matchCandidatePlotSurvey(siteSelectedCandidate.value, siteCollabSurveys.value)
+))
+
+// N7：待审 EPC 速勘列表（剔除已本地转候选的速勘点）
+const sitePendingEpcSurveys = computed(() => extractPendingEpcSurveys(siteCollabSurveys.value).filter(
+  survey => !sitePromotedEpcSurveyIds.value.includes(String(survey?.survey_id || survey?.id || '')),
+))
 
 const siteSelectedCandidateImpact = computed(() => {
   const data = siteScenarioData.value
@@ -1588,6 +1561,17 @@ const siteCurrentPlanDraft = computed(() => {
         annualNetRevenueWan,
         paybackYears,
         paybackMode,
+        irrPct: Number.isFinite(decision?.finance?.irrPct) ? decision.finance.irrPct : null,
+        breakEvenDailyKwhPerGun: Number.isFinite(decision?.finance?.breakEvenDailyKwhPerGun)
+          ? decision.finance.breakEvenDailyKwhPerGun
+          : null,
+        npv10Wan: Number.isFinite(decision?.finance?.npv10Wan) ? decision.finance.npv10Wan : null,
+        paybackRangeYears: decision?.finance?.paybackRangeYears
+          ? { ...decision.finance.paybackRangeYears }
+          : null,
+        financeAssumptions: decision?.finance?.assumptions
+          ? { ...decision.finance.assumptions }
+          : null,
         relievedStationCount: allRelievedRows.length,
         overloadRelievedCount: allRelievedRows.filter(st => st.beforeLoadPct >= 80 && st.afterLoadPct < 80).length,
         relievedStations: relievedRows,
@@ -1681,6 +1665,7 @@ const siteDecisionImpact = computed(() => {
     stationRelief: sitePlanStationRelief.value,
     investment: sitePlanInvestment.value,
     substations: serviceMapContext.value?.substationsGeojson || [],
+    financeAssumptions: siteFinanceAssumptions.value,
   })
 })
 
@@ -2172,6 +2157,47 @@ function handleChangeSiteStationConfig(partial) {
   rescanActiveBufferIfPresent({ refit: false })
 }
 
+// N6 外业踏勘回填：写入财务增容附加，并按实测可建快慢枪数回填站型枪数
+function handleApplyPlotSurvey(payload) {
+  const survey = payload?.survey || payload
+  const patch = payload?.patch && typeof payload.patch === 'object'
+    ? payload.patch
+    : buildFinancePatchFromSurvey(survey)
+  if (!patch || typeof patch !== 'object') return
+  if (Object.hasOwn(patch, 'gridUpgradeExtraWan')) {
+    siteFinanceAssumptions.value = {
+      ...DEFAULT_FINANCE_ASSUMPTIONS,
+      ...siteFinanceAssumptions.value,
+      gridUpgradeExtraWan: patch.gridUpgradeExtraWan,
+    }
+  }
+  const hasDc = Object.hasOwn(patch, 'dcGuns')
+  const hasAc = Object.hasOwn(patch, 'acGuns')
+  if (!hasDc && !hasAc) return
+  const totalGuns = (hasDc ? Number(patch.dcGuns) : 0) + (hasAc ? Number(patch.acGuns) : 0)
+  if (!Number.isFinite(totalGuns) || totalGuns <= 0) return
+  const nextConfig = computeStationConfigMetrics({
+    ...siteStationConfig.value,
+    gunCount: totalGuns,
+  })
+  siteStationConfig.value = nextConfig
+  syncCustomCandidatesStationConfig(nextConfig)
+  rescanActiveBufferIfPresent({ refit: false })
+}
+
+// N7 EPC 速勘转候选点：按踏勘坐标复用现有自选落点评估逻辑
+function handlePromoteEpcSurvey(survey) {
+  if (!survey) return
+  const key = String(survey.survey_id || survey.id || '')
+  if (key && !sitePromotedEpcSurveyIds.value.includes(key)) {
+    sitePromotedEpcSurveyIds.value = [...sitePromotedEpcSurveyIds.value, key]
+  }
+  const lng = Number(survey.lng)
+  const lat = Number(survey.lat)
+  if (!Number.isFinite(lng) || !Number.isFinite(lat)) return
+  void handlePlaceSiteInBuffer({ lng, lat, region: null })
+}
+
 function handleResetSpatialFilters() {
   siteSearchRadiusM.value = 1000
   siteStationClearanceM.value = DEFAULT_SITE_STATION_CLEARANCE_M
@@ -2558,10 +2584,6 @@ function handleOpenSite3DPreview() {
   site3dPreviewOpen.value = true
 }
 
-function handleSite3dSurveyDispatched() {
-  void refreshCollabState()
-}
-
 function syncActivePlanToCandidate(cand) {
   if (!cand || cand.feasible === false) return
   // 若当前方案中已暂存多站/已选站点，浏览其他站点详情时不覆盖当前方案，方便继续多选比较
@@ -2656,6 +2678,7 @@ function handleExportSitePlan(format = 'json') {
     const reportOpts = {
       regionName: activeRegionMeta.value?.name || activeRegionId.value,
       planTitle: `${draft.scenarioLabel || ''} · ${sitePlanStatus.value.label || '选址规划方案'}`,
+      financeDecision: siteDecisionImpact.value,
     }
     if (format === 'pdf') {
       const res = openPrintablePdfAssessmentReport(draft, reportOpts)
@@ -2722,7 +2745,7 @@ watch(
 // 计算属性：根据 activeTab 动态查找对应的 hash 字符串（如 '#/planning/overview'）
 const currentRouteHash = computed(() => {
   // 在模块字典中查找 key 与当前 activeTab 相等的那一项
-  const matched = NAV_TABS.find(tab => tab.key === activeTab.value)
+  const matched = APP_ROUTES.find(tab => tab.key === activeTab.value)
   // 若找到则取其 hash；若意外未命中则回退到第一项默认 hash，防止界面出现 undefined
   return matched ? matched.hash : NAV_TABS[0].hash
 })
@@ -2743,7 +2766,7 @@ const currentRoadScenario = computed(() => {
 // 从浏览器地址栏同步激活页签与登录路由守卫（用于初次打开带 hash 的链接，或用户手动修改 URL / 前进后退）
 function syncHashFromUrl() {
   const hash = window.location.hash
-  const validHashes = NAV_TABS.map(tab => tab.hash)
+  const validHashes = APP_ROUTES.map(tab => tab.hash)
 
   // 未登录前一律由路由守卫拦回 #/login，但先记住用户本来想访问的业务路由
   if (authState.value !== 'authenticated') {
@@ -2772,7 +2795,7 @@ function syncHashFromUrl() {
     })
     pendingTargetHash.value = ''
     const targetHash = decision.redirectHash || currentRouteHash.value
-    const matchedTarget = NAV_TABS.find(tab => tab.hash === targetHash)
+    const matchedTarget = APP_ROUTES.find(tab => tab.hash === targetHash)
     if (matchedTarget) activeTab.value = matchedTarget.key
     if (window.location.hash !== targetHash) {
       window.history.replaceState(null, '', targetHash)
@@ -2780,7 +2803,7 @@ function syncHashFromUrl() {
     return
   }
 
-  const matched = NAV_TABS.find(tab => tab.hash === hash)
+  const matched = APP_ROUTES.find(tab => tab.hash === hash)
   if (matched) activeTab.value = matched.key
 }
 
@@ -2868,9 +2891,6 @@ async function handleLogout() {
   } finally {
     loggingOut.value = false
     aiPanelOpen.value = false
-    inboxState.closeAllModals()
-    inboxState.mapFullscreen.value = false
-    inboxState.goOverview()
     siteCurtainOpen.value = false
     site3dPreviewOpen.value = false
     sitePendingPickCoords.value = null
@@ -2891,7 +2911,7 @@ async function handleLogout() {
 // 切换当前导航模块（响应子组件 TopNavBar 触发的 select-tab 事件）
 function selectTab(tabKey) {
   // 先在字典里校验传入的 tabKey 是否存在
-  const matched = NAV_TABS.find(tab => tab.key === tabKey)
+  const matched = APP_ROUTES.find(tab => tab.key === tabKey)
   // 无效 key 直接提前返回，避免写入非法状态
   if (!matched) return
   // 更新响应式状态 activeTab，会立刻触发 currentRouteHash 重算与界面重新渲染
@@ -3129,7 +3149,7 @@ function handleOpenFull24hStationView() {
 // 触发服务监控或站点回传刷新：按当前模块执行同步，并附带短暂视觉反馈与安全定时器清理
 function refreshServiceView() {
   if (activeTab.value === 'inbox') {
-    inboxState.syncNow()
+    opsShell.value?.syncNow()
   } else {
     serviceRefreshCount.value += 1
   }
@@ -3147,7 +3167,8 @@ function refreshServiceView() {
 function handleServiceMapContext(nextContext) {
   if (!nextContext) return
   const prev = serviceMapContext.value
-  const incomingEmpty = !nextContext.stationsLoaded && (!Array.isArray(nextContext.stations) || nextContext.stations.length === 0)
+  const incomingEmpty = (!nextContext.stationsLoaded || opsActive.value)
+    && (!Array.isArray(nextContext.stations) || nextContext.stations.length === 0)
   const hasSyncedStations = prev.stationsLoaded && Array.isArray(prev.stations) && prev.stations.length > 0
   if (incomingEmpty && hasSyncedStations) {
     // 主地图尚未拉完前保留已同步的真实站点和边界，避免回写把协同台清成 0 站
@@ -3268,8 +3289,7 @@ onMounted(() => {
 
 // 生命周期钩子：组件即将从页面卸载销毁前执行
 onBeforeUnmount(() => {
-  clearCollabState()
-  inboxState.closeAllModals()
+  roster.clear()
   cancelPlanRestore()
   // 移除挂载时注册的全局事件监听，防止内存泄漏或卸载后误触发回调
   window.removeEventListener('hashchange', syncHashFromUrl)
@@ -3279,8 +3299,6 @@ onBeforeUnmount(() => {
   authCheckController = null
   inboxStationsSyncController?.abort()
   inboxStationsSyncController = null
-  inboxState.dispose()
-  clearLiveMobileAlertTimer()
   greedySitingController?.abort()
   greedySitingController = null
   // 清理服务监控刷新按钮可能尚未触发的定时器，避免组件卸载后悬空回调
@@ -3299,6 +3317,14 @@ onBeforeUnmount(() => {
   if (siteDistrictBuildableController) {
     siteDistrictBuildableController.abort()
     siteDistrictBuildableController = null
+  }
+  if (siteSuggestionsController) {
+    siteSuggestionsController.abort()
+    siteSuggestionsController = null
+  }
+  if (siteSuggestionSaveController) {
+    siteSuggestionSaveController.abort()
+    siteSuggestionSaveController = null
   }
 })
 </script>
@@ -3367,7 +3393,6 @@ onBeforeUnmount(() => {
     @toggle-ai-panel="aiPanelOpen = !aiPanelOpen"
     @select-measure-tool="handleSelectMeasureTool"
     @clear-measurements="handleClearMeasurements"
-    @focus-report-location="handleFocusCollabLocation"
     @collab-live-event="handleLiveCollabEventFromTopBar"
     @sse-status-change="val => { sseConnected = val }"
     @session-expired="verifySessionOnBoot"
@@ -3394,19 +3419,22 @@ onBeforeUnmount(() => {
         :active-measure-tool="activeMeasureTool"
         :map3d-config="map3DConfig"
         :collab-overlay="collabMapOverlayPayload"
-        :bay-overrides-by-station="inboxState.bayOverridesFor3D.value"
-        :inbox-selected-station-id="inboxState.currentStation.value?.id || inboxState.mapOverviewStationId.value || ''"
+        :bay-overrides-by-station="mapBridge?.bayOverridesFor3D ?? null"
+        :inbox-selected-station-id="mapBridge?.inboxSelectedStationId ?? ''"
         :operational-impact="operationalImpact"
         :active-region-id="activeRegionId"
         :active-region-meta="activeRegionMeta"
         :live-traffic-visible="liveTrafficVisible"
         :live-traffic-summary="liveTrafficSummary"
         :live-traffic-factor="liveTrafficFactor"
+        :site-suggestions="siteSuggestionsPayload"
+        :show-site-suggestions="siteSuggestionsVisible"
+        @select-site-suggestion="handleSelectSiteSuggestion"
         @toggle-live-traffic="toggleLiveTraffic"
         @change-hour="changeAnalysisHour"
         @select-grid="selectGrid"
-        @select-inbox-station="inboxState.selectStationFromMap"
-        @select-3d-bay="inboxState.handle3DBaySelected"
+        @select-inbox-station="mapBridge?.selectStationFromMap($event)"
+        @select-3d-bay="mapBridge?.handle3DBaySelected($event)"
         @return-to-demand-grid="returnToDemandGrid"
         @clear-demand-grid-origin="demandGridOrigin = null"
         @scan-around-demand-grid="scanAroundDemandGrid"
@@ -3443,7 +3471,6 @@ onBeforeUnmount(() => {
         :staged-labels="siteStagedLabels"
         :curtain-open="siteCurtainOpen"
         :curtain-enabled="siteCurtainEnabled"
-        :station-inbox-alert-count="stationInboxAlertCount"
         :station-count="serviceMapContext.stations?.length ?? null"
         :substation-count="serviceMapContext.substationsGeojson?.features?.length ?? null"
         @select-tab="selectTab"
@@ -3457,6 +3484,7 @@ onBeforeUnmount(() => {
         @toggle-roads="toggleLiveTraffic"
         @toggle-substations="handleToggleSiteSubstations"
         @toggle-stations="handleToggleSiteStations"
+        @toggle-site-suggestions="handleToggleSiteSuggestions"
         @toggle-poi-visible="handleToggleSitePoiVisible"
         @toggle-poi-category="handleToggleSitePoiCategory"
         @reset-site-view="handleToggleSiteIndex"
@@ -3508,8 +3536,8 @@ onBeforeUnmount(() => {
           :service-map-mode="serviceMapContext.serviceMapMode"
           :voronoi-analysis="serviceMapContext.stationVoronoiAnalysis"
           :station-road-annotations="effectiveStationRoadAnnotations"
-          :locked-bays="selectedStationLockedBays"
-          :station-survey="selectedStationSurvey"
+          :station-survey="serviceMapContext.selectedStation.stationSurvey ?? selectedStationSurvey"
+          :locked-bays="serviceMapContext.selectedStation.lockedBays ?? []"
           :operational-impact="operationalImpact"
           :live-traffic-factor="liveTrafficFactor"
           @close="clearServiceStation"
@@ -3556,6 +3584,7 @@ onBeforeUnmount(() => {
           :spatial-impact="siteActivePlanSpatialImpact"
           :reliability-notice="siteReliabilityNotice"
           :has-long-discount="siteNeedsRoutes"
+          :epc-quick-surveys="sitePendingEpcSurveys"
           :loading="siteLoading"
           :region-label="activeRegionMeta ? `${String(activeRegionMeta.city || '').replace(/市$/, '')}${activeRegionMeta.city ? ' · ' : ''}${activeRegionMeta.name}` : '许昌 · 魏都区'"
           @scan-point="handlePickSitePoint"
@@ -3567,6 +3596,7 @@ onBeforeUnmount(() => {
           @clear-staged-plan="handleClearStagedPlan"
           @open-site-plans="openPlansOrImportModal('plans')"
           @open-params-tab="handleOpenSiteParamsTab"
+          @promote-epc-survey="handlePromoteEpcSurvey"
           @close="siteLeftIslandOpen = false"
         />
 
@@ -3593,6 +3623,7 @@ onBeforeUnmount(() => {
           :is-best="Boolean(siteOptimalRanking.bestCandidateId && siteSelectedCandidateImpact?.candidate?.id === siteOptimalRanking.bestCandidateId)"
           :staged-candidate-ids="siteStagedCandidateIds"
           :inspected-impact="siteInspectedImpact"
+          :plot-survey="siteSelectedPlotSurvey"
           @close="siteDrawerOpen = false; siteInspectedImpact = null"
           @clear-inspected-impact="siteInspectedImpact = null"
           @clear-contour-region="handleClearContourRegion"
@@ -3614,6 +3645,7 @@ onBeforeUnmount(() => {
           @open-3d-preview="handleOpenSite3DPreview"
           @focus-location="handleFocusSiteCompareLocation"
           @focus-nearest-substation="handleFocusNearestSubstation"
+          @apply-plot-survey="handleApplyPlotSurvey"
         />
 
         <SiteBottomDock
@@ -3640,6 +3672,7 @@ onBeforeUnmount(() => {
           :rejected-candidates="siteRejectedCandidates"
           :sensitivity-input="siteSensitivityInput"
           :selected-candidate="siteSelectedCandidate"
+          :finance-assumptions="siteFinanceAssumptions"
           @select-plan="key => { siteInspectedImpact = null; handleSelectSitePlan(key) }"
           @generate-plan="handleGenerateSitePlan"
           @retry-finance="planFinanceRetry++"
@@ -3648,7 +3681,29 @@ onBeforeUnmount(() => {
           @open-3d-preview="handleOpenSite3DPreview"
           @inspect-impact="payload => { siteInspectedImpact = payload }"
           @toggle-curtain="handleToggleSiteCurtain"
+          @update-finance-assumptions="handleUpdateSiteFinanceAssumptions"
+          @reset-finance-assumptions="handleResetSiteFinanceAssumptions"
         />
+
+        <p
+          v-if="siteSuggestionsVisible && (siteSuggestionsLoading || siteSuggestionsError)"
+          class="site-suggestions-notice"
+          :class="{ 'is-error': Boolean(siteSuggestionsError) && !siteSuggestionsLoading }"
+          role="status"
+        >
+          {{ siteSuggestionsLoading ? '正在加载市民建站建议（民意参考层）…' : siteSuggestionsError }}
+        </p>
+
+        <div v-if="selectedSiteSuggestion" class="site-suggestion-card-slot">
+          <SiteSuggestionDetailCard
+            :suggestion="selectedSiteSuggestion"
+            :summary="siteSuggestionsPayload || {}"
+            :saving="siteSuggestionSaving"
+            :error="siteSuggestionSaveError"
+            @close="handleCloseSiteSuggestionDetail"
+            @save-progress="handleSaveSiteSuggestionProgress"
+          />
+        </div>
 
         <SiteStationConfigModal
           v-if="Boolean(sitePendingPickCoords)"
@@ -3686,7 +3741,7 @@ onBeforeUnmount(() => {
           :map3d-config="map3DConfig"
           :day-type="dayType"
           :active-hour="analysisHour"
-          :open-fault-reports="collabOpenFaultReports"
+          :open-fault-reports="collabMapOverlayPayload.openFaultReports"
           @close="site3dPreviewOpen = false"
           @select-station-tier="handleSelectStationTier"
           @change-station-config="handleChangeSiteStationConfig"
@@ -3700,29 +3755,11 @@ onBeforeUnmount(() => {
           @change-max-queue-minutes="handleChangeSiteMaxQueueMinutes"
           @reset-solver-constraints="handleResetSolverConstraints"
           @update-checklist="handleUpdateSiteChecklist"
-          @survey-dispatched="handleSite3dSurveyDispatched"
         />
       </template>
 
-      <!-- 站点回传协同台（v13 雾化双层左栏六模块 + 居中通透顶栏 + 曜石黑值班结论条 + 2D/3D 真实地图与沉浸全屏 + 可折叠右侧窄栏） -->
-      <StationInboxWorkspace
-        v-else-if="activeTab === 'inbox'"
-        :inbox-state="inboxState"
-        :stations="serviceMapContext.stations"
-        :boundary-geojson="serviceMapContext.boundaryGeojson"
-        :field-surveys="collabFieldSurveys"
-        :active-dispatch="collabActiveDispatch"
-        :open-fault-reports="collabOpenFaultReports"
-        :day-type="dayType"
-        :active-hour="analysisHour"
-        :dark-theme="isDarkTheme"
-        :sse-connected="sseConnected"
-        @toggle-theme="toggleTheme"
-        @select-app-tab="selectTab"
-      />
-
       <!-- 需求分析全屏悬浮层：Atlas 左侧悬浮岛 + 按需滑出右侧六边形网格抽屉 + 底部可展开 24h 需求时间轴 -->
-      <template v-else>
+      <template v-else-if="activeTab === 'demand'">
         <DemandLeftIsland
           :day-type="dayType"
           :time-period="timePeriod"
@@ -3839,48 +3876,29 @@ onBeforeUnmount(() => {
     @select-region="id => { handleSelectRegion(id); regionCompareOpen = false }"
   />
 
-  <!-- 手机端实时数据到达全局提醒卡（跨工作台与主地图全部模块生效） -->
-  <Transition name="mobile-alert-slide">
-    <aside
-      v-if="liveMobileAlert"
-      class="live-mobile-alert"
-      :class="[`is-${liveMobileAlert.tone}`, { 'is-dark': isDarkTheme }]"
-      role="status"
-      aria-live="polite"
-      @mouseenter="clearLiveMobileAlertTimer"
-      @mouseleave="scheduleLiveMobileAlertHide"
-    >
-      <span class="lma-dot" aria-hidden="true"></span>
-      <div class="lma-body">
-        <div class="lma-top">
-          <span class="lma-badge">{{ liveMobileAlert.badge }}</span>
-          <strong class="lma-title">{{ liveMobileAlert.title }}</strong>
-          <span class="lma-time">{{ liveMobileAlert.time }}</span>
-        </div>
-        <div class="lma-detail">{{ liveMobileAlert.detail }}</div>
-      </div>
-      <button type="button" class="lma-act-btn" @click="handleOpenLiveMobileAlert">
-        立即处理
-      </button>
-      <button
-        type="button"
-        class="lma-close-btn"
-        aria-label="关闭手机到达提醒"
-        @click="dismissLiveMobileAlert"
-      >
-        ✕
-      </button>
-    </aside>
-  </Transition>
-  </template>
-  <ArrivalDecisionDialog
-    v-if="arrivalReport"
-    :report="arrivalReport"
-    :snapshots="inboxState.allSnapshots.value"
-    :options="arrivalOptions"
-    @close="arrivalReport = null"
-    @sent="arrivalSent"
+  <OpsCollabShell
+    v-if="opsActive || arrivalReport"
+    :key="`${regionEpoch}:${authUser?.username}:${opsActive}`"
+    ref="opsShell"
+    :workspace="opsActive"
+    :service-map-context="serviceMapContext"
+    :day-type="dayType"
+    :time-period="timePeriod"
+    :analysis-hour="analysisHour"
+    :live-traffic-factor-info="liveTrafficFactorInfo"
+    :is-dark-theme="isDarkTheme"
+    :sse-connected="sseConnected"
+    :arrival-report="arrivalReport"
+    :ticket="pendingTicket"
+    @ticket-opened="pendingTicket = ''"
+    @close-arrival="arrivalReport = null"
+    @synced="collabSyncedAt = $event"
+    @focus-station="demandMapRef?.focus3DStation?.($event)"
+    @select-bay="demandMapRef?.select3DBay?.($event.stationId, $event.bayNumber)"
+    @toggle-theme="toggleTheme"
+    @select-app-tab="selectTab"
   />
+  </template>
 </template>
 
 <style scoped>
@@ -3921,183 +3939,36 @@ onBeforeUnmount(() => {
   height: auto !important;
 }
 
-/* 手机端实时来信全局提醒条 */
-.live-mobile-alert {
-  position: fixed;
-  top: 64px;
+.site-suggestions-notice {
+  position: absolute;
+  top: var(--nav-float-offset, 70px);
   left: 50%;
   transform: translateX(-50%);
-  z-index: 120;
-  min-width: 340px;
-  max-width: min(560px, calc(100vw - 32px));
-  padding: 10px 12px 10px 14px;
-  border-radius: 12px;
-  background: #ffffff;
-  border: 1px solid rgba(15, 23, 42, 0.14);
-  box-shadow: 0 12px 32px -6px rgba(15, 23, 42, 0.18), 0 2px 6px rgba(15, 23, 42, 0.08);
-  color: #141923;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.live-mobile-alert.is-dark {
-  background: #1b2029;
-  border-color: rgba(255, 255, 255, 0.14);
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.52);
-  color: #eef1f6;
-}
-
-.lma-dot {
-  width: 8px;
-  height: 8px;
+  z-index: 26;
+  margin: 0;
+  padding: 5px 12px;
   border-radius: 999px;
-  background: #2f6b58;
-  flex: none;
-  box-shadow: 0 0 0 3px rgba(47, 107, 88, 0.18);
-}
-
-.live-mobile-alert.is-danger .lma-dot {
-  background: #b84a5b;
-  box-shadow: 0 0 0 3px rgba(184, 74, 91, 0.18);
-}
-
-.live-mobile-alert.is-warn .lma-dot {
-  background: #a37b3b;
-  box-shadow: 0 0 0 3px rgba(163, 123, 59, 0.18);
-}
-
-.lma-body {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.lma-top {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-}
-
-.lma-badge {
-  padding: 1px 6px;
-  border-radius: 5px;
-  font-size: 11px;
-  font-weight: 600;
-  background: rgba(15, 23, 42, 0.07);
-  color: #141923;
-  white-space: nowrap;
-  flex: none;
-}
-
-.live-mobile-alert.is-danger .lma-badge {
-  background: rgba(184, 74, 91, 0.12);
-  color: #963c4b;
-}
-
-.live-mobile-alert.is-warn .lma-badge {
-  background: rgba(163, 123, 59, 0.13);
-  color: #82612b;
-}
-
-.live-mobile-alert.is-dark .lma-badge {
-  background: rgba(255, 255, 255, 0.10);
-  color: #eef1f6;
-}
-
-.live-mobile-alert.is-dark.is-danger .lma-badge {
-  background: rgba(212, 134, 146, 0.18);
-  color: #ebb7c0;
-}
-
-.live-mobile-alert.is-dark.is-warn .lma-badge {
-  background: rgba(212, 180, 131, 0.18);
-  color: #e6cca0;
-}
-
-.lma-title {
-  font-size: 12.5px;
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  min-width: 0;
-}
-
-.lma-time {
-  margin-left: auto;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 11px;
-  color: #717d91;
-  flex: none;
-}
-
-.lma-detail {
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.09));
+  background: var(--felt-surface-elevated, rgba(255, 255, 255, 0.96));
+  box-shadow: var(--felt-shadow-sm, 0 4px 12px rgba(15, 23, 42, 0.1));
   font-size: 11.5px;
-  color: #5b6678;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  font-weight: 600;
+  color: var(--text-secondary, #475569);
   white-space: nowrap;
+  pointer-events: none;
 }
 
-.live-mobile-alert.is-dark .lma-detail,
-.live-mobile-alert.is-dark .lma-time {
-  color: #9aa5b6;
+.site-suggestions-notice.is-error {
+  border-color: rgba(220, 38, 38, 0.32);
+  color: var(--status-danger, #dc2626);
 }
 
-.lma-act-btn {
-  height: 28px;
-  padding: 0 10px;
-  border-radius: 7px;
-  border: 0;
-  background: #181c23;
-  color: #ffffff;
-  font-size: 12px;
-  font-weight: 560;
-  cursor: pointer;
-  white-space: nowrap;
-  flex: none;
-}
-
-.live-mobile-alert.is-dark .lma-act-btn {
-  background: #e5e9f0;
-  color: #111317;
-}
-
-.lma-close-btn {
-  width: 24px;
-  height: 24px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: #717d91;
-  cursor: pointer;
-  display: grid;
-  place-items: center;
-  flex: none;
-}
-
-.lma-close-btn:hover {
-  background: rgba(15, 23, 42, 0.06);
-  color: #141923;
-}
-
-.live-mobile-alert.is-dark .lma-close-btn:hover {
-  background: rgba(255, 255, 255, 0.08);
-  color: #eef1f6;
-}
-
-.mobile-alert-slide-enter-active,
-.mobile-alert-slide-leave-active {
-  transition: opacity 200ms cubic-bezier(0.23, 1, 0.32, 1), transform 200ms cubic-bezier(0.23, 1, 0.32, 1);
-}
-
-.mobile-alert-slide-enter-from,
-.mobile-alert-slide-leave-to {
-  opacity: 0;
-  transform: translate(-50%, -10px);
+/* 民意详情卡停靠右侧，避开左侧工具轨与底部看板；关闭后不占用布局 */
+.site-suggestion-card-slot {
+  position: absolute;
+  top: calc(var(--nav-float-offset, 60px) + 8px);
+  right: 16px;
+  z-index: 25;
+  width: min(340px, calc(100vw - 32px));
 }
 </style>

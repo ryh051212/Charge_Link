@@ -1,0 +1,52 @@
+# ChargeLink 示范部署编排：PostGIS 16-3.4 + FastAPI/前端单进程应用。
+# 所有凭据均通过环境变量或同目录 .env 注入，仓库内零硬编码密码。
+# 启动：DB_PASSWORD=<数据库密码> ADMIN_PASSWORD=<管理员密码> docker compose up -d --build
+services:
+  db:
+    image: postgis/postgis:16-3.4-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME:-chargelink}
+      POSTGRES_USER: ${DB_USER:-chargelink}
+      # 未提供数据库密码时 compose 直接报错退出，避免弱口令默认值
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?请在环境变量或 .env 中设置 DB_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-chargelink} -d ${DB_NAME:-chargelink}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_NAME: ${DB_NAME:-chargelink}
+      DB_USER: ${DB_USER:-chargelink}
+      DB_PASSWORD: ${DB_PASSWORD:?请在环境变量或 .env 中设置 DB_PASSWORD}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?请在环境变量或 .env 中设置 ADMIN_PASSWORD}
+      ENABLE_OPS_COLLAB: ${ENABLE_OPS_COLLAB:-true}
+      ENABLE_PUBLIC_H5: ${ENABLE_PUBLIC_H5:-true}
+      PUBLIC_H5_BASE_URL: ${PUBLIC_H5_BASE_URL:-https://chargelink-weidu-app.netlify.app}
+      RBAC_USERS_JSON: ${RBAC_USERS_JSON:-}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_BASE_URL: ${AI_BASE_URL:-https://api.deepseek.com/v1}
+      AI_MODEL: ${AI_MODEL:-deepseek-chat}
+      CHARGELINK_ASSET_ROOT: /app/assets
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    volumes:
+      # 外部资产目录只读挂载；未准备时保持空目录，核心规划与登录仍可启动
+      - ${CHARGELINK_ASSET_DIR:-./assets}:/app/assets:ro
+
+volumes:
+  pgdata:

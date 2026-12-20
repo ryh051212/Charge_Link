@@ -26,6 +26,7 @@ import { useMapLocation } from '../composables/useMapLocation.js'
 import { useMapMeasureLayers } from '../composables/useMapMeasureLayers.js'
 import { useCollabMapOverlay } from '../composables/useCollabMapOverlay.js'
 import { useOperationalImpactOverlay } from '../composables/useOperationalImpactOverlay.js'
+import { useSiteSuggestionsLayer } from '../composables/useSiteSuggestionsLayer.js'
 import { findStationInList } from '../../service/composables/useMobileCollabState.js'
 import { useDemandMapLayers } from '../composables/useDemandMapLayers.js'
 import { useServiceMapLayers } from '../../service/composables/useServiceMapLayers.js'
@@ -142,6 +143,16 @@ const props = defineProps({
     type: Number,
     default: 1,
   },
+  // 市民建站建议民意快照（含 WGS84 转换坐标与共识点），仅作民意参考层
+  siteSuggestions: {
+    type: [Object, Array],
+    default: null,
+  },
+  // 是否开启图层弹窗中的「市民建站建议（民意参考）」图层
+  showSiteSuggestions: {
+    type: Boolean,
+    default: false,
+  },
 })
 
 const emit = defineEmits([
@@ -168,6 +179,7 @@ const emit = defineEmits([
   '3d-pitch-change',
   'select-inbox-station',
   'select-3d-bay',
+  'select-site-suggestion',
 ])
 
 const isMonitoringTab = computed(() => props.activeTab === 'monitoring')
@@ -798,6 +810,22 @@ const {
     }
   },
   onFocusCoords: coords => flyToCoordinates(coords),
+})
+
+// 6.6 新增选址「市民建站建议（民意参考）」图层覆盖层（WGS84 圆圈 + 共识点）
+const {
+  renderSiteSuggestions,
+  dispose: disposeSiteSuggestions,
+} = useSiteSuggestionsLayer({
+  getMap: () => map,
+  getAMap: () => AMapRef,
+  isUnmounted: () => isUnmounted,
+  activeTab: () => props.activeTab,
+  is3DMode,
+  mapReady: () => mapLoaded.value,
+  visible: () => props.showSiteSuggestions,
+  suggestions: () => props.siteSuggestions,
+  onSelectSuggestion: item => emit('select-site-suggestion', item),
 })
 
 // ==================== 共享上下文输出、错误浮条、比例尺与 2D/3D 视图联动 ====================
@@ -1882,6 +1910,7 @@ onMounted(async () => {
     syncViewState()
     renderCollabOverlays()
     renderOpsImpactOverlays()
+    renderSiteSuggestions()
 
     map.on('mapmove', scheduleSelectedGridProjection)
     map.on('zoomchange', scheduleSelectedGridProjection)
@@ -1967,6 +1996,7 @@ onBeforeUnmount(() => {
   demandLayers.dispose()
   serviceLayers.dispose()
   siteLayers.dispose()
+  disposeSiteSuggestions()
   if (map) {
     map.destroy()
     map = null
