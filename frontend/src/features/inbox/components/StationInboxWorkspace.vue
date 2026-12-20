@@ -1,5 +1,5 @@
 <script setup>
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import '../styles/inboxDesignTokens.css'
 import {
   INBOX_BRIDGE_MODULE,
@@ -23,6 +23,8 @@ import InboxTriageView from './InboxTriageView.vue'
 import InboxTasksView from './InboxTasksView.vue'
 import InboxOpsViews from './InboxOpsViews.vue'
 import StationInboxModals from './StationInboxModals.vue'
+
+const StationQrExportModal = defineAsyncComponent(() => import('./StationQrExportModal.vue'))
 
 // ChargeLink 站点运维协同台主工作台（Design System 三段式主舞台 + 左侧双层导航）：
 // - 左侧 60px 一级模块图标轨 + 232px 常驻可折叠二级菜单栏（快捷键 `[`）
@@ -388,6 +390,15 @@ const activeRoleLabel = computed(() => {
 const drilledStationSnapshot = computed(() => (
   drilledStationId.value ? (st.value.snapshotsById.value[drilledStationId.value] || null) : null
 ))
+
+const qrExportOpen = ref(false)
+const qrSnapshot = computed(() => {
+  if (isMapFs.value || st.value.activeView.value !== 'main') return null
+  return st.value.currentSnapshot.value ?? drilledStationSnapshot.value
+})
+watch(() => qrSnapshot.value?.station.id, () => {
+  qrExportOpen.value = false
+})
 
 const drilledBayObject = computed(() => {
   const snap = drilledStationSnapshot.value
@@ -828,6 +839,10 @@ function handleHookAction(actKey) {
 }
 
 function handleKeydown(event) {
+  if (qrExportOpen.value) {
+    if (event.key === 'Escape') qrExportOpen.value = false
+    return
+  }
   if (event.key === 'Escape') {
     if (dsDrawerOpen.value) {
       dsDrawerOpen.value = false
@@ -1268,6 +1283,16 @@ onBeforeUnmount(() => {
                   </button>
                 </div>
 
+                <button
+                  v-if="isMergedHeader && qrSnapshot"
+                  type="button"
+                  class="ib-menu-btn"
+                  aria-haspopup="dialog"
+                  :title="qrSnapshot.station.name"
+                  @click="qrExportOpen = true"
+                >
+                  <span class="ib-m-text"><span class="ib-m-main">一桩一码贴纸 · {{ qrSnapshot.station.name }}</span></span>
+                </button>
                 <template v-if="!st.showHealthyInRail.value">
                   <div
                     v-for="grp in watchStationGroups"
@@ -1600,8 +1625,16 @@ onBeforeUnmount(() => {
           <span class="ib-kbd">/</span>
         </label>
 
-        <!-- 顶栏仅保留品牌面包屑、全局搜索 `/`、返回主地图；导出/演练/面板调优统一收口至主标题行右侧 -->
         <div class="ib-acts">
+          <button
+            v-if="qrSnapshot"
+            type="button"
+            class="ib-pill"
+            aria-haspopup="dialog"
+            @click="qrExportOpen = true"
+          >
+            一桩一码贴纸
+          </button>
           <button
             type="button"
             class="ib-pill ghost"
@@ -2085,6 +2118,13 @@ onBeforeUnmount(() => {
         </main>
       </div>
     </div>
+
+    <StationQrExportModal
+      v-if="qrExportOpen && qrSnapshot"
+      :station="qrSnapshot.station"
+      :bays="qrSnapshot.bays"
+      @close="qrExportOpen = false"
+    />
 
     <!-- 4. 全套 7 类弹窗 + 灵动岛 Toast -->
     <StationInboxModals

@@ -1,5 +1,30 @@
 # Charge_Link
 
+**2026-12-20 · CL-RFC-15 阶段 D2 公开 H5 回流闭环与 PC 规划承接（Lane C：左轨民意开关、民意详情回音壁卡片、D2 单测与 README）**
+
+```text
+① 选址左轨图层弹窗 → frontend/src/features/sites/components/SiteLeftToolRail.vue
+   ├─ layerState 默认新增 showSiteSuggestions: false，图层按钮 hasLayerActive 纳入该值
+   ├─ 图层列表新增「市民建站建议（民意参考）」开关行：读取 layerState.showSiteSuggestions，点击 emit('toggle-site-suggestions')
+   └─ 行提示注明原始 GCJ-02、规划使用后端转换的 WGS84，仅作民意参考层，不参与选址模型评分
+② 民意详情与规划进度回音壁 → frontend/src/features/sites/components/SiteSuggestionDetailCard.vue（由 App.vue 以 defineAsyncComponent 懒加载挂载）
+   ├─ props { suggestion, summary, saving, error } → 展示地点名、共识人数（consensus_count/others）、场景与时段标签
+   ├─ summary.scene_breakdown / time_pref_breakdown → 归一化计数或占比并绘制占比条，无数据时显示空态
+   ├─ 坐标口径：GCJ-02（lng/lat）与 WGS84（wgs84_lng/wgs84_lat）并列，缺失 WGS84 显示「待后端转换」并注明仅民意参考层
+   ├─ progress_stage 下拉（collected / survey_dispatched / shortlisted / planned）+ public_reply 文本域（最多 200 字）
+   └─ 点击「保存进度与回复」emit('save-progress', { id, progress_stage, public_reply })；saving 期间禁用控件并显示保存中，error 以告警条展示
+③ 公开 H5 回流与 PC 规划承接接口（与 Moon/Air 并行改动合拢，契约见方案「一、统一契约」）
+   ├─ 公开限流路由组 /api/v1/public/* 默认开启（ENABLE_PUBLIC_H5=true）；取 0/false/no/off（忽略大小写与空白）时关闭，核心规划路由不受影响
+   ├─ PUBLIC_H5_BASE_URL 缺省 https://chargelink-weidu-app.netlify.app，用于 entrance-meta 未填 wechat_short_link 时的 default_guide_url 与导视二维码链接
+   ├─ 众包拥挤采样 source='wechat_scan_crowd' 固定标注「扫码众包采样（非真实订单）」；市民建议原表保留 GCJ-02，规划图层只用后端转换的 WGS84（wgs84_lng / wgs84_lat）并标「民意参考层」
+   └─ bay_sealed / progress_stage / public_reply / entrance_meta 写操作仅允许 PC 管理员会话（require_auth），公开入口只读或只上报
+④ D2 守护单测
+   ├─ tests/backend/test_public_h5.py：ENABLE_PUBLIC_H5 开关、GCJ-02→WGS84 精度、qr_svg 长 URL 出码、众包冷却 429、scan-context / entrance-meta / crowd-summary / site-suggestions / progress 与权限校验
+   └─ tests/frontend/rfc15-d2-reflow.test.mjs：左轨民意开关、详情卡 props/emits 与坐标口径、ServiceStationDrawer 众包口径标注、StationInboxWorkspace 懒加载 StationQrExportModal、App.vue 懒加载 SiteSuggestionDetailCard 且不静态引运维包
+```
+
+验证：Lane C 新建 SFC 与测试脚本语法检查通过（Vue SFC 编译校验、`node --check` 与 Python `ast.parse`）；`rfc15-d2-reflow.test.mjs` 中左轨开关、详情卡与 StationInboxWorkspace 懒加载断言已通过，涉及 App.vue 与 ServiceStationDrawer 的断言待 Moon/Air 并行改动合拢后通过；`pytest tests/backend/test_public_h5.py` 与完整 `npm run quality` 待三路合拢后由 Sun 统一执行，桌面双主题实景未验。
+
 **2026-12-20 · CL-RFC-15 阶段 D1 桌面端降噪解耦（左轨清理、OpsCollabShell 懒加载、N-1 推演与 ENABLE_OPS_COLLAB 开关）**
 
 ```text

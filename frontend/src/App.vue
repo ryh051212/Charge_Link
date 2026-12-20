@@ -77,6 +77,10 @@ import {
   solveOptimizeSitingRemote,
 } from './features/sites/api/sitingApi.js'
 import {
+  fetchCollabSiteSuggestions,
+  updateSiteSuggestionProgress,
+} from './features/sites/api/publicReflowApi.js'
+import {
   buildSiteDecisionImpact,
   buildSitePostConstructionImpact,
   computeLocalHexImpact,
@@ -98,6 +102,7 @@ import { fetchCollabSurveys } from './features/auth/api/errorReportsApi.js'
 const SiteStationConfigModal = defineAsyncComponent(() => import('./features/sites/components/SiteStationConfigModal.vue'))
 const SiteLocal3DModal = defineAsyncComponent(() => import('./features/sites/components/SiteLocal3DModal.vue'))
 const SitePlansModal = defineAsyncComponent(() => import('./features/sites/components/SitePlansModal.vue'))
+const SiteSuggestionDetailCard = defineAsyncComponent(() => import('./features/sites/components/SiteSuggestionDetailCard.vue'))
 import {
   checkAuth,
   LOGIN_ROUTE_HASH,
@@ -414,6 +419,7 @@ const siteLayerState = ref({
 const siteRailLayerState = computed(() => ({
   ...siteLayerState.value,
   showRoads: liveTrafficVisible.value,
+  showSiteSuggestions: siteSuggestionsVisible.value,
 }))
 const rawSiteScenarioData = shallowRef(null)
 const siteTrafficData = computed(() => applyLiveTrafficToSitingData(
@@ -434,6 +440,22 @@ const siteDrawerOpen = ref(false)
 const siteInspectedImpact = ref(null)
 const site3dPreviewOpen = ref(false)
 const sitePlansModalOpen = ref(false)
+// 市民建站建议（民意参考层）：仅在用户打开图层开关时按需拉取，进度保存走 PC 管理员接口
+const siteSuggestionsVisible = ref(false)
+const siteSuggestionsPayload = shallowRef(null)
+const selectedSiteSuggestionId = ref(null)
+const siteSuggestionsLoading = ref(false)
+const siteSuggestionsError = ref('')
+const siteSuggestionSaving = ref(false)
+const siteSuggestionSaveError = ref('')
+let siteSuggestionsController = null
+let siteSuggestionSaveController = null
+const selectedSiteSuggestion = computed(() => {
+  const items = siteSuggestionsPayload.value?.items
+  const targetId = selectedSiteSuggestionId.value
+  if (!Array.isArray(items) || targetId == null) return null
+  return items.find(item => String(item?.id) === String(targetId)) || null
+})
 // 登录门禁与路由守卫状态：checking（校验中） | unauthenticated（拦截进 #/login） | authenticated（放行）
 const authState = ref('checking')
 // 登录后只预取模块。组件挂载、业务请求和监听仍由实际进入的页面负责。
@@ -974,6 +996,112 @@ function handleToggleSitePoiVisible() {
 function handleToggleSitePoiCategory(categoryId) {
   demandMapRef.value?.togglePoiCategory?.(categoryId)
   syncSiteLayerStateFromMap()
+}
+
+function resetSiteSuggestionSelection() {
+  selectedSiteSuggestionId.value = null
+  siteSuggestionSaveError.value = ''
+}
+
+// 退出登录或会话失效时清空民意参考层，避免下一位登录者看到上一会话的缓存数据。
+function clearSiteSuggestions() {
+  siteSuggestionsController?.abort()
+  siteSuggestionsController = null
+  siteSuggestionSaveController?.abort()
+  siteSuggestionSaveController = null
+  siteSuggestionsVisible.value = false
+  siteSuggestionsPayload.value = null
+  siteSuggestionsLoading.value = false
+  siteSuggestionsError.value = ''
+  siteSuggestionSaving.value = false
+  resetSiteSuggestionSelection()
+}
+
+watch(authState, (state) => {
+  if (state === 'unauthenticated') clearSiteSuggestions()
+})
+
+// 按需拉取 PC 管理员民意快照；每次开启都刷新，便于看到其他管理员刚更新的规划进度。
+async function loadSiteSuggestions() {
+  siteSuggestionsController?.abort()
+  const controller = new AbortController()
+  siteSuggestionsController = controller
+  siteSuggestionsLoading.value = true
+  siteSuggestionsError.value = ''
+  try {
+    const data = await fetchCollabSiteSuggestions({ signal: controller.signal })
+    if (controller.signal.aborted) return
+    siteSuggestionsPayload.value = data
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      siteSuggestionsError.value = error?.message || '加载市民建站建议失败'
+    }
+  } finally {
+    if (siteSuggestionsController === controller) {
+      siteSuggestionsLoading.value = false
+      siteSuggestionsController = null
+    }
+  }
+}
+
+function handleToggleSiteSuggestions() {
+  if (siteSuggestionsVisible.value) {
+    siteSuggestionsVisible.value = false
+    resetSiteSuggestionSelection()
+    return
+  }
+  siteSuggestionsVisible.value = true
+  void loadSiteSuggestions()
+}
+
+function handleSelectSiteSuggestion(item) {
+  if (!item || item.id == null) return
+  selectedSiteSuggestionId.value = item.id
+  siteSuggestionSaveError.value = ''
+}
+
+function handleCloseSiteSuggestionDetail() {
+  resetSiteSuggestionSelection()
+}
+
+// 保存规划阶段与公开回复，并用后端返回记录就地更新快照与详情卡状态。
+async function handleSaveSiteSuggestionProgress(payload) {
+  if (!payload || payload.id == null || siteSuggestionSaving.value) return
+  siteSuggestionSaveController?.abort()
+  const controller = new AbortController()
+  siteSuggestionSaveController = controller
+  siteSuggestionSaving.value = true
+  siteSuggestionSaveError.value = ''
+  try {
+    const updated = await updateSiteSuggestionProgress(payload.id, {
+      progress_stage: payload.progress_stage,
+      public_reply: payload.public_reply,
+    }, { signal: controller.signal })
+    if (controller.signal.aborted) return
+    const current = siteSuggestionsPayload.value
+    if (current && Array.isArray(current.items)) {
+      const items = current.items.map(item => (
+        String(item?.id) === String(payload.id)
+          ? {
+              ...item,
+              ...updated,
+              wgs84_lng: updated.wgs84_lng ?? item.wgs84_lng,
+              wgs84_lat: updated.wgs84_lat ?? item.wgs84_lat,
+            }
+          : item
+      ))
+      siteSuggestionsPayload.value = { ...current, items }
+    }
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      siteSuggestionSaveError.value = error?.message || '保存规划进度失败'
+    }
+  } finally {
+    if (siteSuggestionSaveController === controller) {
+      siteSuggestionSaving.value = false
+      siteSuggestionSaveController = null
+    }
+  }
 }
 
 // 三处界面共用当前方案标识。圈选和落点评估期间保留底层对比选项，暂时收起结果和待保存草稿。
@@ -3074,6 +3202,14 @@ onBeforeUnmount(() => {
     siteDistrictBuildableController.abort()
     siteDistrictBuildableController = null
   }
+  if (siteSuggestionsController) {
+    siteSuggestionsController.abort()
+    siteSuggestionsController = null
+  }
+  if (siteSuggestionSaveController) {
+    siteSuggestionSaveController.abort()
+    siteSuggestionSaveController = null
+  }
 })
 </script>
 
@@ -3175,6 +3311,9 @@ onBeforeUnmount(() => {
         :live-traffic-visible="liveTrafficVisible"
         :live-traffic-summary="liveTrafficSummary"
         :live-traffic-factor="liveTrafficFactor"
+        :site-suggestions="siteSuggestionsPayload"
+        :show-site-suggestions="siteSuggestionsVisible"
+        @select-site-suggestion="handleSelectSiteSuggestion"
         @toggle-live-traffic="toggleLiveTraffic"
         @change-hour="changeAnalysisHour"
         @select-grid="selectGrid"
@@ -3229,6 +3368,7 @@ onBeforeUnmount(() => {
         @toggle-roads="toggleLiveTraffic"
         @toggle-substations="handleToggleSiteSubstations"
         @toggle-stations="handleToggleSiteStations"
+        @toggle-site-suggestions="handleToggleSiteSuggestions"
         @toggle-poi-visible="handleToggleSitePoiVisible"
         @toggle-poi-category="handleToggleSitePoiCategory"
         @reset-site-view="handleToggleSiteIndex"
@@ -3421,6 +3561,26 @@ onBeforeUnmount(() => {
           @inspect-impact="payload => { siteInspectedImpact = payload }"
           @toggle-curtain="handleToggleSiteCurtain"
         />
+
+        <p
+          v-if="siteSuggestionsVisible && (siteSuggestionsLoading || siteSuggestionsError)"
+          class="site-suggestions-notice"
+          :class="{ 'is-error': Boolean(siteSuggestionsError) && !siteSuggestionsLoading }"
+          role="status"
+        >
+          {{ siteSuggestionsLoading ? '正在加载市民建站建议（民意参考层）…' : siteSuggestionsError }}
+        </p>
+
+        <div v-if="selectedSiteSuggestion" class="site-suggestion-card-slot">
+          <SiteSuggestionDetailCard
+            :suggestion="selectedSiteSuggestion"
+            :summary="siteSuggestionsPayload || {}"
+            :saving="siteSuggestionSaving"
+            :error="siteSuggestionSaveError"
+            @close="handleCloseSiteSuggestionDetail"
+            @save-progress="handleSaveSiteSuggestionProgress"
+          />
+        </div>
 
         <SiteStationConfigModal
           v-if="Boolean(sitePendingPickCoords)"
@@ -3654,5 +3814,38 @@ onBeforeUnmount(() => {
   flex: 1;
   min-height: 0;
   height: auto !important;
+}
+
+.site-suggestions-notice {
+  position: absolute;
+  top: var(--nav-float-offset, 70px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 26;
+  margin: 0;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.09));
+  background: var(--felt-surface-elevated, rgba(255, 255, 255, 0.96));
+  box-shadow: var(--felt-shadow-sm, 0 4px 12px rgba(15, 23, 42, 0.1));
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary, #475569);
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.site-suggestions-notice.is-error {
+  border-color: rgba(220, 38, 38, 0.32);
+  color: var(--status-danger, #dc2626);
+}
+
+/* 民意详情卡停靠右侧，避开左侧工具轨与底部看板；关闭后不占用布局 */
+.site-suggestion-card-slot {
+  position: absolute;
+  top: calc(var(--nav-float-offset, 60px) + 8px);
+  right: 16px;
+  z-index: 25;
+  width: min(340px, calc(100vw - 32px));
 }
 </style>

@@ -75,9 +75,11 @@ def device_key(device):
     return sha256(device.encode()).hexdigest()
 
 
-def snapshot(cur, device):
+def snapshot(cur, device, *, extended=False):
     # 同一份快照中的标识只用于区分来源，不向其他车主公开设备号或账号。
-    cur.execute("SELECT id,owner,name,lng,lat,radius,created FROM mobile_site_suggestions ORDER BY id DESC")
+    extra = ("scene_tag", "time_pref", "channel", "progress_stage", "public_reply") if extended else ()
+    fields = ",".join(("id", "owner", "name", "lng", "lat", "radius", "created", *extra))
+    cur.execute(f"SELECT {fields} FROM mobile_site_suggestions ORDER BY id DESC")
     rows = cur.fetchall()
     owners = {row[0]: row[1] for row in rows}
     contacts = defaultdict(set)
@@ -92,8 +94,9 @@ def snapshot(cur, device):
     me = device_key(device)
     aliases = {}
     items = []
-    for sid, owner, name, lng, lat, radius, created in rows:
+    for sid, owner, name, lng, lat, radius, created, *metadata in rows:
         items.append({
+            **dict(zip(extra, metadata)),
             "id": sid, "name": name, "lng": lng, "lat": lat, "radius": radius,
             "mine": me == owner, "source": aliases.setdefault(owner, len(aliases) + 1),
             "created": created.isoformat(), "others": len(contacts[sid]),
@@ -108,33 +111,45 @@ def list_suggestions(device: str = ""):
         return snapshot(cur, device)
 
 
-@router.post("")
-def create_suggestion(body: Suggestion):
+def insert_suggestion(cur, body: Suggestion, *, public=False):
     if not body.name.strip() or "\x00" in body.name or 0 < body.radius < 100:
         raise HTTPException(422, "请填写地点，圈选半径为 100 至 1000 米")
     owner = device_key(body.device)
     lng, lat = round(body.lng, 6), round(body.lat, 6)
     current = {"lng": lng, "lat": lat, "radius": body.radius}
+    # 串行处理新增，避免两台手机同时提交时都看不到对方。
+    cur.execute("SELECT pg_advisory_xact_lock(2930019)")
+    fields = 'owner,name,lng,lat,radius'
+    values = [owner, body.name.strip(), lng, lat, body.radius]
+    if public:
+        fields += ',scene_tag,time_pref,channel,progress_stage'
+        values.extend([body.scene_tag, body.time_pref, 'wechat_mp', 'collected'])
+    placeholders = ','.join(['%s'] * len(values))
+    cur.execute(f"""
+        INSERT INTO mobile_site_suggestions({fields}) VALUES ({placeholders})
+        ON CONFLICT(owner,lng,lat,radius) DO NOTHING RETURNING id
+    """, values)
+    added = cur.fetchone()
+    if not added:
+        return None
+    cur.execute("""
+        SELECT id,lng,lat,radius FROM mobile_site_suggestions
+        WHERE owner <> %s AND lat BETWEEN %s AND %s
+    """, (owner, lat - 0.019, lat + 0.019))
+    matches = []
+    for sid, x, y, radius in cur.fetchall():
+        point = common_point({"lng": x, "lat": y, "radius": radius}, current)
+        if point is not None:
+            matches.append((sid, added[0], *point))
+    if matches:
+        cur.executemany("INSERT INTO mobile_site_references(a,b,lng,lat) VALUES (%s,%s,%s,%s)", matches)
+    return added[0]
+
+
+@router.post("")
+def create_suggestion(body: Suggestion):
     with get_db_connection() as conn, conn.cursor() as cur:
         ensure_tables(cur)
-        # 串行处理新增，避免两台手机同时提交时都看不到对方。
-        cur.execute("SELECT pg_advisory_xact_lock(2930019)")
-        cur.execute("""
-            INSERT INTO mobile_site_suggestions(owner,name,lng,lat,radius)
-            VALUES (%s,%s,%s,%s,%s) ON CONFLICT(owner,lng,lat,radius) DO NOTHING RETURNING id
-        """, (owner, body.name.strip(), lng, lat, body.radius))
-        added = cur.fetchone()
-        if added:
-            cur.execute("""
-                SELECT id,lng,lat,radius FROM mobile_site_suggestions
-                WHERE owner <> %s AND lat BETWEEN %s AND %s
-            """, (owner, lat - 0.019, lat + 0.019))
-            matches = []
-            for sid, x, y, radius in cur.fetchall():
-                point = common_point({"lng": x, "lat": y, "radius": radius}, current)
-                if point is not None:
-                    matches.append((sid, added[0], *point))
-            if matches:
-                cur.executemany("INSERT INTO mobile_site_references(a,b,lng,lat) VALUES (%s,%s,%s,%s)", matches)
+        added = insert_suggestion(cur, body)
         return {**snapshot(cur, body.device), "duplicate": not added}
 

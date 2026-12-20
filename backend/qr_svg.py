@@ -1,4 +1,4 @@
-"""零外部依赖纯 Python ISO/IEC 18004 二维码 SVG 生成器（Byte 模式，ECC-M，版本 1-6）。"""
+"""零外部依赖纯 Python ISO/IEC 18004 二维码 SVG 生成器（Byte 模式，ECC-M，版本 1-10）。"""
 from __future__ import annotations
 
 import html
@@ -11,6 +11,10 @@ _QR_SPEC_M: list[tuple[int, int, int, int, int, int, int, tuple[int, ...]]] = [
     (4, 100, 18, 2, 32, 0, 0, (6, 26)),
     (5, 134, 24, 2, 43, 0, 0, (6, 30)),
     (6, 172, 16, 4, 27, 0, 0, (6, 34)),
+    (7, 196, 18, 4, 31, 0, 0, (6, 22, 38)),
+    (8, 242, 22, 2, 38, 2, 39, (6, 24, 42)),
+    (9, 292, 22, 3, 36, 2, 37, (6, 26, 46)),
+    (10, 346, 26, 4, 43, 1, 44, (6, 28, 50)),
 ]
 
 # GF(256) 本原多项式 0x11D 查找表
@@ -61,11 +65,12 @@ def _encode_data(payload: bytes) -> tuple[int, list[int]]:
     spec = None
     for row in _QR_SPEC_M:
         cap = row[3] * row[4] + row[5] * row[6]
-        if 4 + 8 + n * 8 <= cap * 8:
+        count_bits = 8 if row[0] < 10 else 16
+        if 4 + count_bits + n * 8 <= cap * 8:
             spec = row
             break
     if spec is None:
-        raise ValueError(f"二维码内容过长（{n} 字节），超出版本 1-6 容量")
+        raise ValueError(f"二维码内容过长（{n} 字节），超出版本 1-10 容量（最多 213 字节）")
 
     ver, _total_cw, ec_cw, nb1, dc1, nb2, dc2, _align = spec
     cap_cw = nb1 * dc1 + nb2 * dc2
@@ -76,7 +81,7 @@ def _encode_data(payload: bytes) -> tuple[int, list[int]]:
             bits.append((val >> shift) & 1)
 
     push(0b0100, 4)  # Byte 模式
-    push(n, 8)
+    push(n, count_bits)
     for byte_val in payload:
         push(byte_val, 8)
 
@@ -167,12 +172,26 @@ def _build_matrix(ver: int, codewords: list[int]) -> list[list[int]]:
     align_pos = _QR_SPEC_M[ver - 1][7]
     for r in align_pos:
         for c in align_pos:
-            if func[r][c]:
+            # 版本 7 起中间的校正图形应覆盖时序线，只跳过三个定位图形。
+            if (r, c) in ((6, 6), (6, size - 7), (size - 7, 6)):
                 continue
             for dr in range(-2, 3):
                 for dc in range(-2, 3):
                     val = 1 if (abs(dr) == 2 or abs(dc) == 2 or (dr == 0 and dc == 0)) else 0
                     set_fn(r + dr, c + dc, val)
+
+    if ver >= 7:
+        # 两份对称的 BCH 版本信息必须在填数据前占位。
+        remainder = ver << 12
+        for shift in range(5, -1, -1):
+            if remainder & (1 << (shift + 12)):
+                remainder ^= 0x1F25 << shift
+        version_bits = (ver << 12) | remainder
+        for i in range(18):
+            r, c = i // 3, size - 11 + i % 3
+            bit = (version_bits >> i) & 1
+            set_fn(r, c, bit)
+            set_fn(c, r, bit)
 
     set_fn(4 * ver + 9, 8, 1)
 
@@ -230,19 +249,18 @@ def _build_matrix(ver: int, codewords: list[int]) -> list[list[int]]:
                 if not func[r][c] and mask_cond(m, r, c):
                     grid[r][c] ^= 1
         fmt = _format_bits(m)
+        # 格式信息低位从左上竖列、右上横行起始，两份副本各写满 15 位。
         for i in range(6):
-            bit = (fmt >> i) & 1
-            grid[8][i] = bit
-            grid[size - 1 - i][8] = bit
-        bit6 = (fmt >> 6) & 1
-        grid[8][7] = bit6
-        grid[size - 7][8] = bit6
+            grid[i][8] = (fmt >> i) & 1
+        grid[7][8] = (fmt >> 6) & 1
         grid[8][8] = (fmt >> 7) & 1
-        grid[7][8] = (fmt >> 8) & 1
+        grid[8][7] = (fmt >> 8) & 1
         for i in range(9, 15):
-            bit = (fmt >> i) & 1
-            grid[14 - i][8] = bit
-            grid[8][size - 15 + i] = bit
+            grid[8][14 - i] = (fmt >> i) & 1
+        for i in range(8):
+            grid[8][size - 1 - i] = (fmt >> i) & 1
+        for i in range(8, 15):
+            grid[size - 15 + i][8] = (fmt >> i) & 1
         return grid
 
     def penalty(grid: list[list[int]]) -> int:
@@ -296,7 +314,7 @@ def make_qr_svg(text: str, size_px: int = 180, dark: str = "#0F172A", light: str
     ver, codewords = _encode_data(text.encode("utf-8"))
     grid = _build_matrix(ver, codewords)
     n = len(grid)
-    quiet = 2
+    quiet = 4
     vb = n + quiet * 2
     rects = [
         f'<rect x="{c + quiet}" y="{r + quiet}" width="1" height="1"/>'

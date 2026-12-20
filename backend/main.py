@@ -25,12 +25,14 @@ from backend.auth import AuthConfigError, AuthUnauthorizedError
 from backend.db import DatabaseUnavailableError, close_db_pool
 from backend.error_reports_bridge import reset_sse_shutdown, shutdown_sse_subscribers
 from backend.paths import PROJECT_ROOT
+from backend.public_h5 import anonymous_key, check_rate_limit
 from backend.region_intake import RegionIntakeError
 from backend.routers import ai as ai_router
 from backend.routers import auth as auth_router
 from backend.routers import data as data_router
 from backend.routers import error_reports as error_reports_router
 from backend.routers import plans as plans_router
+from backend.routers import public_h5 as public_h5_router
 from backend.routers import region_intake as region_intake_router
 from backend.routers import site_suggestions
 from backend.routers import siting as siting_router
@@ -56,6 +58,10 @@ def is_ops_collab_enabled() -> bool:
     return os.getenv("ENABLE_OPS_COLLAB", "true").strip().lower() not in {"0", "false", "no", "off"}
 
 
+def is_public_h5_enabled() -> bool:
+    return os.getenv("ENABLE_PUBLIC_H5", "true").strip().lower() not in {"0", "false", "no", "off"}
+
+
 _MOBILE_CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, PATCH, OPTIONS",
@@ -66,12 +72,28 @@ _MOBILE_CORS_HEADERS = {
 async def mobile_proto_cors_middleware(request: Request, call_next) -> Response:
     """仅为移动端直传协议（/api/v1/* 与 /api/mobile/*）放行跨域，兼容 Capacitor APK 与局域网访问。"""
     req_path = request.url.path
-    if not (req_path.startswith("/api/v1/") or req_path.startswith("/api/mobile/")):
+    public = req_path.startswith("/api/v1/public/")
+    if public:
+        if not request.app.state.public_h5_enabled:
+            return await call_next(request)
+    elif not request.app.state.ops_collab_enabled or not req_path.startswith(("/api/v1/", "/api/mobile/")):
         return await call_next(request)
     if request.method == "OPTIONS":
         return Response(status_code=204, headers=_MOBILE_CORS_HEADERS)
+    if public:
+        # 在解析 JSON 与解码图片之前按连接地址限频，不信任客户端提供的转发头。
+        ip = request.client.host if request.client else ""
+        try:
+            check_rate_limit("public:" + request.method, anonymous_key(ip, ""), 20 if request.method == "POST" else 90)
+        except StarletteHTTPException as exc:
+            return JSONResponse({"error": exc.detail}, status_code=exc.status_code, headers=_MOBILE_CORS_HEADERS)
+        if request.method == "POST":
+            limit = 23 * 1024 * 1024 if req_path.rstrip("/").endswith("/fault-reports") else 16384
+            length = request.headers.get("content-length", "")
+            if not length.isdecimal() or len(length) > 10 or int(length) > limit:
+                return JSONResponse({"error": "请提供有效的请求体长度且不超过上限"}, status_code=413, headers=_MOBILE_CORS_HEADERS)
     response = await call_next(request)
-    if req_path.startswith("/api/v1/staff/") or "X-Staff-Token" in request.headers:
+    if public or req_path.startswith("/api/v1/staff/") or "X-Staff-Token" in request.headers:
         response.headers["Cache-Control"] = "no-store"
     for k, v in _MOBILE_CORS_HEADERS.items():
         response.headers.setdefault(k, v)
@@ -80,11 +102,15 @@ async def mobile_proto_cors_middleware(request: Request, call_next) -> Response:
 
 def handle_database_unavailable(_request: Request, exc: DatabaseUnavailableError) -> JSONResponse:
     """统一异常处理：数据库未配置或无法连接时返回 HTTP 503，避免暴露 500 堆栈给前端。"""
+    if _request.url.path.startswith("/api/v1/public/"):
+        return JSONResponse(status_code=503, content={"error": "扫码服务暂时不可用"})
     return JSONResponse(status_code=503, content={"error": str(exc)})
 
 
 def handle_psycopg2_connection_error(_request: Request, exc: psycopg2.Error) -> JSONResponse:
     """兜底处理查询期数据库断链/驱动异常，返回 HTTP 503 而非裸 500。"""
+    if _request.url.path.startswith("/api/v1/public/"):
+        return JSONResponse(status_code=503, content={"error": "扫码服务暂时不可用"})
     return JSONResponse(status_code=503, content={"error": f"数据库连接暂时不可用：{exc}"})
 
 
@@ -101,6 +127,9 @@ def _sanitize_json_value(value):
 
 def handle_validation_error(_request: Request, exc: RequestValidationError) -> JSONResponse:
     """参数校验失败时同时返回可读中文 error 摘要与标准 detail 列表，兼容所有前后端调用方。"""
+    if _request.url.path.startswith("/api/v1/public/"):
+        # 防止原样回显照片、设备标识或整份请求体。
+        return JSONResponse(status_code=422, content={"error": "扫码提交内容不合法，请检查字段及照片格式、大小"})
     if _request.url.path.startswith("/api/v1/staff/"):
         # 校验错误的 input 可能含明文密码或整份请求体。
         return JSONResponse(status_code=422, content={"error": "请检查账号、角色及密码格式（密码至少 8 位）"})
@@ -189,9 +218,10 @@ async def handle_http_exception(request: Request, exc: StarletteHTTPException) -
     return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
 
 
-def create_app(enable_ops_collab: bool | None = None) -> FastAPI:
+def create_app(enable_ops_collab: bool | None = None, enable_public_h5: bool | None = None) -> FastAPI:
     app = FastAPI(title="ChargeLink Backend", version="0.1.0", lifespan=_app_lifespan)
     app.state.ops_collab_enabled = is_ops_collab_enabled() if enable_ops_collab is None else enable_ops_collab
+    app.state.public_h5_enabled = is_public_h5_enabled() if enable_public_h5 is None else enable_public_h5
     app.add_middleware(GZipMiddleware, minimum_size=1024)
     app.add_exception_handler(DatabaseUnavailableError, handle_database_unavailable)
     app.add_exception_handler(psycopg2.OperationalError, handle_psycopg2_connection_error)
@@ -206,8 +236,12 @@ def create_app(enable_ops_collab: bool | None = None) -> FastAPI:
 
     for module in (ai_router, auth_router, data_router, siting_router, plans_router, region_intake_router, spatial_router):
         app.include_router(module.router)
-    if app.state.ops_collab_enabled:
+    if app.state.ops_collab_enabled or app.state.public_h5_enabled:
         app.middleware("http")(mobile_proto_cors_middleware)
+    if app.state.public_h5_enabled:
+        app.include_router(public_h5_router.router)
+        app.include_router(public_h5_router.pc_router)
+    if app.state.ops_collab_enabled:
         app.include_router(error_reports_router.router)
         app.include_router(site_suggestions.router)
 

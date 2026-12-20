@@ -41,6 +41,7 @@ const props = defineProps({
       showRoads: false,
       showSubstations: true,
       stationsVisible: false,
+      showSiteSuggestions: false,
       poiVisible: false,
       enabledPoiCategories: [],
     }),
@@ -95,6 +96,7 @@ const emit = defineEmits([
   'toggle-roads',
   'toggle-substations',
   'toggle-stations',
+  'toggle-site-suggestions',
   'toggle-poi-visible',
   'toggle-poi-category',
   'reset-site-view',
@@ -124,6 +126,7 @@ const hasLayerActive = computed(() => (
     || props.layerState?.showDemandHex
     || props.layerState?.showServiceVoronoi
     || props.layerState?.showRoads
+    || props.layerState?.showSiteSuggestions
     || props.layerState?.poiVisible
   )
 ))
@@ -460,6 +463,33 @@ onBeforeUnmount(() => {
             <span v-if="props.stationCount != null" class="rp-layer-count">{{ props.stationCount }}</span>
             <span class="rp-eye" :class="{ 'is-on': props.layerState?.stationsVisible }" aria-hidden="true">
               <svg v-if="props.layerState?.stationsVisible" viewBox="0 0 16 16" width="14" height="14" fill="none">
+                <path d="M1.8 8s2.4-4 6.2-4 6.2 4 6.2 4-2.4 4-6.2 4-6.2-4-6.2-4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
+                <circle cx="8" cy="8" r="1.7" fill="currentColor" />
+              </svg>
+              <svg v-else viewBox="0 0 16 16" width="14" height="14" fill="none">
+                <path d="M2.2 8s2.2-3.4 5.8-3.4c1 0 2 .3 2.8.7M13.8 8s-2.2 3.4-5.8 3.4c-1 0-2-.3-2.8-.7M2.6 13.4 13.4 2.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+              </svg>
+            </span>
+          </button>
+
+          <!-- 市民建站建议：原始 GCJ-02 经后端转换 WGS84 后叠加，仅作民意参考，不参与选址模型评分 -->
+          <button
+            type="button"
+            class="rp-layer-row"
+            :class="{ 'is-on': props.layerState?.showSiteSuggestions }"
+            :aria-pressed="Boolean(props.layerState?.showSiteSuggestions)"
+            title="民意参考层：市民建站建议（GCJ-02 原始坐标，后端转换 WGS84 显示）"
+            @click="emit('toggle-site-suggestions')"
+          >
+            <span class="rp-sym-box" aria-hidden="true">
+              <svg viewBox="0 0 18 18" width="16" height="16" fill="none">
+                <path d="M2.8 3.4h12.4v8.2H8.6l-2.9 2.5v-2.5H2.8V3.4Z" fill="rgba(225, 29, 72, 0.14)" stroke="#e11d48" stroke-width="1.3" stroke-linejoin="round" />
+                <path d="M5.6 6.4h6.8M5.6 9.2h4.2" stroke="#e11d48" stroke-width="1.25" stroke-linecap="round" />
+              </svg>
+            </span>
+            <span class="rp-layer-name">市民建站建议（民意参考）</span>
+            <span class="rp-eye" :class="{ 'is-on': props.layerState?.showSiteSuggestions }" aria-hidden="true">
+              <svg v-if="props.layerState?.showSiteSuggestions" viewBox="0 0 16 16" width="14" height="14" fill="none">
                 <path d="M1.8 8s2.4-4 6.2-4 6.2 4 6.2 4-2.4 4-6.2 4-6.2-4-6.2-4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
                 <circle cx="8" cy="8" r="1.7" fill="currentColor" />
               </svg>
