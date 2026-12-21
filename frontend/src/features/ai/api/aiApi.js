@@ -9,13 +9,17 @@
  * @param {string} params.message 当前用户输入
  * @param {Array<{role: 'user'|'assistant', content: string}>} [params.history] 最近对话历史
  * @param {string} [params.region] 当前研究区 ID（如 weidu / zhengzhou_longzihu）
+ * @param {string} [params.contextTab] 提问时所在的工作台页签
  * @param {AbortSignal} [params.signal] 用于取消请求的信号
  * @returns {Promise<{reply: string, actions: Array<Object>, model?: string}>}
  */
-export async function sendAiChat({ message, history = [], region = '', signal } = {}) {
+export async function sendAiChat({ message, history = [], region = '', contextTab = '', signal } = {}) {
   const payloadBody = { message, history }
   if (typeof region === 'string' && region.trim()) {
     payloadBody.region = region.trim()
+  }
+  if (typeof contextTab === 'string' && contextTab.trim()) {
+    payloadBody.context_tab = contextTab.trim()
   }
   const response = await fetch('/api/ai/chat', {
     method: 'POST',

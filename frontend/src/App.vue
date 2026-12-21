@@ -604,6 +604,7 @@ onBeforeUnmount(() => {
 
     <AiAssistantPanel
       v-if="hasOpenedAiPanel"
+      :active-tab="activeTab"
       :open="aiPanelOpen && activeTab !== 'inbox'" :region-epoch="regionEpoch"
       :dark-theme="isDarkTheme" :active-region-id="activeRegionId"
       :active-region-meta="activeRegionMeta"
