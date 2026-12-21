@@ -237,12 +237,16 @@ test('StationInboxModals 接入快速驳回标签行并保留 repair_reject_reas
 })
 
 test('App.vue 接入 N6/N7 踏勘联动并按需拉取踏勘记录', () => {
-  expectMatch(appSource, /:plot-survey=/, 'SiteCandidateDrawer 应绑定 :plot-survey')
-  expectMatch(appSource, /@apply-plot-survey=/, 'SiteCandidateDrawer 应监听 @apply-plot-survey')
-  expectMatch(appSource, /:epc-quick-surveys=/, 'SiteLeftIsland 应绑定 :epc-quick-surveys')
-  expectMatch(appSource, /@promote-epc-survey=/, 'SiteLeftIsland 应监听 @promote-epc-survey')
-  expectMatch(appSource, /gridUpgradeExtraWan/, '回填处理应写入财务假设 gridUpgradeExtraWan')
-  expectCount(appSource, /fetchCollabSurveys/, 3, '应在进入 sites 时新增按需拉取 fetchCollabSurveys')
+  const overlays = readSource('frontend/src/features/sites/components/SiteWorkspaceOverlays.vue')
+  const workspace = readSource('frontend/src/features/sites/composables/useSiteWorkspace.js')
+  expectMatch(appSource, /<SiteWorkspaceOverlays\b/, 'App 应挂载选址浮层')
+  expectMatch(overlays, /:plot-survey="state\.siteSelectedPlotSurvey"/, '应绑定当前候选点踏勘')
+  expectMatch(overlays, /@apply-plot-survey="state\.handleApplyPlotSurvey"/, '应监听踏勘回填')
+  expectMatch(overlays, /:epc-quick-surveys="state\.sitePendingEpcSurveys"/, '应绑定待审 EPC 速勘')
+  expectMatch(overlays, /@promote-epc-survey="state\.handlePromoteEpcSurvey"/, '应监听速勘转候选点')
+  expectMatch(workspace, /gridUpgradeExtraWan/, '回填处理应写入财务假设 gridUpgradeExtraWan')
+  expectMatch(workspace, /siteNeedsCollabSurveys = computed\(\(\) => authState\.value === 'authenticated' && activeTab\.value === 'sites'/, '仅登录且进入选址时拉取')
+  expectMatch(workspace, /watch\(\[siteNeedsCollabSurveys, regionEpoch\][\s\S]{0,400}await fetchCollabSurveys\(/, '进入选址或切区时应按需拉取踏勘记录')
 })
 
 // ---------------------------------------------------------------------------
