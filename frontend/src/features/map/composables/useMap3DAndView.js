@@ -1,0 +1,362 @@
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { createDefault3DConfig } from '../models/map3dStyle.js'
+import { fetchCollabSurveys } from '../../auth/api/errorReportsApi.js'
+import { getTimePeriodHourRange } from '../../service/models/serviceHourlyCurve.js'
+
+// 地图和协同台都可能先写入快照；由根组件持有同一个 shallowRef。
+export function createServiceMapContext() {
+  return {
+    mapLoaded: false,
+    stationsLoaded: false,
+    loading: false,
+    error: '',
+    counts: { total: 0, available: 0, unavailable: 0, review: 0, insideBoundary: 0, outsideBoundary: 0 },
+    stations: [],
+    selectedStation: null,
+    stationVoronoiAnalysis: null,
+    stationRoadAnnotations: null,
+    serviceMapMode: 'partition',
+    voronoiMode: 'single',
+    voronoiMeta: null,
+    visibleServiceStatusKeys: ['available', 'unavailable', 'review'],
+    basemapStyle: 'whitesmoke',
+    is3DMode: false,
+  }
+}
+
+export function useMap3DAndView({
+  activeTab, selectTab, regionEpoch, authUser, opsActive, opsShell,
+  dayType, timePeriod, analysisHour, defaults, activeMeasureTool,
+  demandMapRef, serviceMapContext, gridPanelContext,
+  siteWorkspace: { siteDrawerOpen, siteInspectedImpact, siteShowRightDrawer, siteLayerState, runAtlasBufferScan },
+}) {
+  // 服务监控专用：点击「刷新」按钮递增的序号，供后续 S1–S4 面板监听重算或重载数据
+  const serviceRefreshCount = ref(0)
+  // 服务监控专用：「刷新」按钮的短暂视觉反馈状态与对应定时器句柄
+  const serviceRefreshing = ref(false)
+  let serviceRefreshTimer = null
+  // 右侧「分析设置」按钮的开关状态（true 表示已开启，false 表示关闭）
+  const settingsOpen = ref(false)
+
+  const selectedGrid = ref(null)
+  const demandGridOrigin = ref(null)
+
+  const demandGridDrawerRef = ref(null)
+  const demandCurveRef = ref(null)
+  const serviceCurveRef = ref(null)
+
+  // 仅用户在服务分析中选站后补读踏勘档案，不为此启动协同台或订阅事件。
+  const selectedStationSurvey = shallowRef(null)
+  watch([() => serviceMapContext.value.selectedStation?.id, activeTab, regionEpoch, authUser], async (
+    [id, tab, , user], _, onCleanup,
+  ) => {
+    selectedStationSurvey.value = null
+    if (!user || tab !== 'monitoring' || !id) return
+    const station = serviceMapContext.value.selectedStation
+    if (station.stationSurvey) return
+    const controller = new AbortController()
+    onCleanup(() => controller.abort())
+    try {
+      const { getStationLatestSurvey } = await import('../../service/composables/useMobileCollabState.js')
+      if (controller.signal.aborted) return
+      const result = await fetchCollabSurveys({ limit: 100, offset: 0, signal: controller.signal })
+      if (!controller.signal.aborted) selectedStationSurvey.value = getStationLatestSurvey(station, result?.items)
+    } catch (err) {
+      if (!controller.signal.aborted && err?.status !== 404) console.warn('[ChargeLink] 踏勘档案读取失败', err)
+    }
+  })
+
+  // 清除服务监控地图当前选中的站点（切回全区情景汇总）
+  function clearServiceStation() {
+    demandMapRef.value?.clearServiceStation?.()
+  }
+
+  // 点击非研究范围地图区域时，收起右侧详情抽屉（含左缘调宽手柄）
+  function handleClickOutsideStudyArea() {
+    if (activeTab.value === 'sites') {
+      siteDrawerOpen.value = false
+      siteInspectedImpact.value = null
+      return
+    }
+    if (activeTab.value === 'monitoring') {
+      clearServiceStation()
+      return
+    }
+    selectGrid(null)
+  }
+
+  // 点击「监控告警」中的站点项：在服务监控地图中选中高亮并飞至该站点，同时同步左上角「情景实况」
+  function handleFocusServiceStation(station) {
+    demandMapRef.value?.focusServiceStation?.(station)
+  }
+
+  // 点击「监控告警」中的拥堵路段项：切至「道路耗时」视图并飞往对应瓶颈路段
+  function handleFocusServiceRoad(roadSummary) {
+    demandMapRef.value?.setServiceMapMode?.('travel_time')
+    demandMapRef.value?.focusRoad?.(roadSummary)
+  }
+
+  // 左侧悬浮岛「图层视图」联动控制地图模式、泰森分区、站点显隐、底图与 3D 建筑
+  function handleChangeServiceMapMode(modeKey) {
+    demandMapRef.value?.setServiceMapMode?.(modeKey)
+  }
+
+  function handleChangeVoronoiMode(modeKey) {
+    demandMapRef.value?.setVoronoiMode?.(modeKey)
+  }
+
+  function handleToggleServiceStatusVisibility(statusKey) {
+    demandMapRef.value?.toggleServiceStatusVisibility?.(statusKey)
+  }
+
+  function handleSelectServiceBasemap(styleId) {
+    demandMapRef.value?.selectBasemapStyle?.(styleId)
+  }
+
+  function handleToggleService3D() {
+    demandMapRef.value?.toggle3DMode?.()
+  }
+
+  // 需求分析 Atlas 左侧悬浮岛与右侧网格抽屉事件回调
+  function handleSelectSearchSuggestion(item) {
+    demandMapRef.value?.handleSelectSearchSuggestion?.(item)
+  }
+
+  function handleChangeHexSide(nextSide) {
+    demandMapRef.value?.setHexSideLength?.(nextSide)
+  }
+
+  function handleToggleBoundary() {
+    demandMapRef.value?.toggleBoundaryVisibility?.()
+  }
+
+  function handleToggleHexGrid() {
+    demandMapRef.value?.toggleHexGridVisibility?.()
+  }
+
+  function handleToggleStations() {
+    demandMapRef.value?.toggleStationsVisibility?.()
+  }
+
+  function handleTogglePoiAll() {
+    demandMapRef.value?.togglePoiVisibility?.()
+  }
+
+  function handleTogglePoiCategory(categoryId) {
+    demandMapRef.value?.togglePoiCategory?.(categoryId)
+  }
+
+  function handleCloseDemandDrawer() {
+    demand3DDrawerOpen.value = false
+    selectGrid(null)
+  }
+
+  // 3D 模式设计与右侧抽屉联动：进入 3D 界面默认打开右侧 3D 设计侧边栏
+  const map3DConfig = ref(createDefault3DConfig())
+  const current3DPitch = ref(56)
+  const demand3DDrawerOpen = ref(false)
+
+  watch(
+    () => Boolean(serviceMapContext.value?.is3DMode),
+    (in3D) => {
+      demand3DDrawerOpen.value = in3D
+    },
+  )
+
+  const showDemandRightDrawer = computed(() => (
+    Boolean(selectedGrid.value) || (Boolean(serviceMapContext.value?.is3DMode) && demand3DDrawerOpen.value)
+  ))
+
+  const showStandalone3DDesignDrawer = computed(() => {
+    if (activeTab.value === 'demand' || activeTab.value === 'inbox') return false
+    if (!serviceMapContext.value?.is3DMode || !demand3DDrawerOpen.value) return false
+    if (activeTab.value === 'monitoring' && serviceMapContext.value?.selectedStation) return false
+    if (activeTab.value === 'sites' && siteShowRightDrawer.value) return false
+    return true
+  })
+
+  function handleUpdate3DConfig(patch) {
+    const prev = map3DConfig.value
+    map3DConfig.value = {
+      ...prev,
+      ...patch,
+      modelLayers: patch?.modelLayers
+        ? { ...(prev.modelLayers || {}), ...patch.modelLayers }
+        : prev.modelLayers,
+    }
+  }
+
+  function handleUpdate3DPitch(pitchVal) {
+    current3DPitch.value = Math.max(20, Math.min(72, Number(pitchVal) || 56))
+    demandMapRef.value?.set3DPitch?.(current3DPitch.value)
+  }
+
+  function handleApply3DCameraPreset(preset) {
+    demandMapRef.value?.apply3DCameraPreset?.(preset)
+  }
+
+  function handleReset3DConfig() {
+    map3DConfig.value = createDefault3DConfig()
+    current3DPitch.value = 56
+    demandMapRef.value?.set3DPitch?.(56)
+  }
+
+  function handleOpenFull24hGridView() {
+    demandCurveRef.value?.openExpandedGridView?.()
+  }
+
+  // 右侧单站详情抽屉点击「展开完整分析 ↗」：弹出底部 24h 单站对比面板
+  function handleOpenFull24hStationView() {
+    serviceCurveRef.value?.openExpandedStationView?.()
+  }
+
+  function stopServiceRefresh() {
+    if (serviceRefreshTimer !== null) window.clearTimeout(serviceRefreshTimer)
+    serviceRefreshTimer = null
+    serviceRefreshing.value = false
+  }
+  watch([regionEpoch, authUser], stopServiceRefresh, { flush: 'sync' })
+  onBeforeUnmount(stopServiceRefresh)
+
+  // 触发服务监控或站点回传刷新：按当前模块执行同步，并附带短暂视觉反馈与安全定时器清理
+  function refreshServiceView() {
+    if (activeTab.value === 'inbox') {
+      opsShell.value?.syncNow()
+    } else {
+      serviceRefreshCount.value += 1
+    }
+    stopServiceRefresh()
+    serviceRefreshing.value = true
+    serviceRefreshTimer = window.setTimeout(stopServiceRefresh, 450)
+  }
+
+  // 接收服务监控地图上报的站点供给统计与选中站点详情
+  function handleServiceMapContext(nextContext) {
+    if (!nextContext) return
+    const prev = serviceMapContext.value
+    const incomingEmpty = (!nextContext.stationsLoaded || opsActive.value)
+      && (!Array.isArray(nextContext.stations) || nextContext.stations.length === 0)
+    const hasSyncedStations = prev.stationsLoaded && Array.isArray(prev.stations) && prev.stations.length > 0
+    if (incomingEmpty && hasSyncedStations) {
+      // 主地图尚未拉完前保留已同步的真实站点和边界，避免回写把协同台清成 0 站
+      serviceMapContext.value = {
+        ...nextContext,
+        stationsLoaded: prev.stationsLoaded,
+        loading: false,
+        counts: prev.counts,
+        stations: prev.stations,
+        boundaryGeojson: nextContext.boundaryGeojson || prev.boundaryGeojson || null,
+      }
+    } else {
+      serviceMapContext.value = nextContext
+    }
+    if (nextContext.siteLayerState) {
+      siteLayerState.value = nextContext.siteLayerState
+    }
+  }
+
+  // 切换「分析设置」开关状态（响应子组件 toggle-settings 事件）
+  function toggleSettings() {
+    settingsOpen.value = !settingsOpen.value
+  }
+
+  // 【步骤 A：统一收口网格选中态】更新当前选中的六边形网格
+  // 1. 触发来源：地图点击、搜索联想选中、Top 5 定位、取消按钮或改网格边长清理
+  // 2. 执行效果：写入 selectedGrid 后，Vue 自动把新的 :selected-grid 同步给 DemandMapCard（高亮）与 DemandLeftIsland / DemandGridDrawer
+  function selectGrid(gridInfo) {
+    if (demandGridOrigin.value !== gridInfo) demandGridOrigin.value = null
+    selectedGrid.value = gridInfo || null
+  }
+
+  function openDemandGridAnalysis(nextTab) {
+    const grid = selectedGrid.value
+    if (!Number.isFinite(grid?.centerLng) || !Number.isFinite(grid?.centerLat)) return
+    if (nextTab !== 'monitoring' && nextTab !== 'sites') return
+
+    demandGridOrigin.value = grid
+    selectTab(nextTab)
+    if (nextTab === 'monitoring') demandMapRef.value?.setVoronoiMode('voronoi')
+  }
+
+  function returnToDemandGrid() {
+    const grid = demandGridOrigin.value
+    if (!grid) return
+    selectTab('demand')
+    demandMapRef.value?.focusGrid(grid)
+  }
+
+  function scanAroundDemandGrid() {
+    const grid = demandGridOrigin.value
+    if (activeTab.value !== 'sites' || !grid) return
+    void runAtlasBufferScan({ lng: grid.centerLng, lat: grid.centerLat })
+  }
+
+  // 【步骤 B：接收空间计算结果】响应 DemandMapCard 的 panel-context-change 事件，把打包好的上下文存入 gridPanelContext 供左侧 DemandLeftIsland 渲染
+  function handlePanelContextChange(nextContext) {
+    gridPanelContext.value = nextContext || {}
+  }
+
+  // 【步骤 C1：左侧电站「定位」→ 地图飞行】调用 DemandMapCard 暴露的 focusStation，把视角飞到指定充电站坐标
+  function handleFocusStation(station) {
+    demandMapRef.value?.focusStation(station)
+  }
+
+  // 热点定位恢复网格显示，选中后打开格内信息页。
+  async function handleFocusGrid(gridSummary) {
+    demandMapRef.value?.focusGrid(gridSummary, { showGrid: true })
+    await nextTick()
+    demandGridDrawerRef.value?.openGridDetails()
+  }
+
+  // 【步骤 C3：左侧错误「重试」→ 重拉 POI】调用 DemandMapCard 暴露的 retryPois 重新请求 /api/pois
+  function handleRetryPois() {
+    demandMapRef.value?.retryPois()
+  }
+
+  // 【步骤 C4：左侧错误「重试」→ 重拉充电站】调用 DemandMapCard 暴露的 retryStations 重新请求 /api/stations
+  function handleRetryStations() {
+    demandMapRef.value?.retryStations()
+  }
+
+  // 处理「导出分析」点击事件（当前阶段仅输出选中上下文到控制台用于调试验证）
+  function exportAnalysis() {
+    // 待后续接入真实网格需求计算结果后，再在这里替换成导出 JSON/CSV 文件逻辑
+    console.info('[ChargeLink] 导出分析占位触发', {
+      activeTab: activeTab.value,
+      dayType: dayType.value,
+      timePeriod: timePeriod.value,
+      selectedGridId: selectedGrid.value?.gridId || null,
+    })
+  }
+
+  // 处理需求页「重置」点击事件：留在当前页签恢复默认日型/时段、网格边长、POI 筛选、选中网格与测量结果
+  function resetFilters() {
+    // 恢复默认日型与时段（不强行切走当前需求页签）
+    dayType.value = defaults.dayType
+    timePeriod.value = defaults.timePeriod
+    analysisHour.value = getTimePeriodHourRange(defaults.timePeriod).defaultHour
+    // 关闭设置按钮的激活态
+    settingsOpen.value = false
+    // 同步清空地图选中的网格高亮、POI 勾选筛选、边长与测量标注
+    selectGrid(null)
+    activeMeasureTool.value = ''
+    demandMapRef.value?.clearMeasurements?.()
+    demandMapRef.value?.resetDemandFilters?.()
+  }
+
+  return {
+    serviceRefreshCount, serviceRefreshing, settingsOpen, selectedGrid, demandGridOrigin,
+    demandGridDrawerRef, demandCurveRef, serviceCurveRef, selectedStationSurvey, clearServiceStation,
+    handleClickOutsideStudyArea, handleFocusServiceStation, handleFocusServiceRoad,
+    handleChangeServiceMapMode, handleChangeVoronoiMode, handleToggleServiceStatusVisibility,
+    handleSelectServiceBasemap, handleToggleService3D, handleSelectSearchSuggestion,
+    handleChangeHexSide, handleToggleBoundary, handleToggleHexGrid, handleToggleStations,
+    handleTogglePoiAll, handleTogglePoiCategory, handleCloseDemandDrawer, map3DConfig, current3DPitch,
+    demand3DDrawerOpen, showDemandRightDrawer, showStandalone3DDesignDrawer, handleUpdate3DConfig,
+    handleUpdate3DPitch, handleApply3DCameraPreset, handleReset3DConfig, handleOpenFull24hGridView,
+    handleOpenFull24hStationView, refreshServiceView, handleServiceMapContext, toggleSettings,
+    selectGrid, openDemandGridAnalysis, returnToDemandGrid, scanAroundDemandGrid,
+    handlePanelContextChange, handleFocusStation, handleFocusGrid, handleRetryPois, handleRetryStations,
+    exportAnalysis, resetFilters,
+  }
+}
