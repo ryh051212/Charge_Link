@@ -10,6 +10,7 @@ const readSource = (relative) => fs.readFileSync(path.join(root, relative), 'utf
 const railSource = readSource('frontend/src/features/sites/components/SiteLeftToolRail.vue')
 const detailCardSource = readSource('frontend/src/features/sites/components/SiteSuggestionDetailCard.vue')
 const appSource = readSource('frontend/src/App.vue')
+const overlaysSource = readSource('frontend/src/features/sites/components/SiteWorkspaceOverlays.vue')
 const serviceDrawerSource = readSource('frontend/src/features/service/components/ServiceStationDrawer.vue')
 const inboxWorkspaceSource = readSource('frontend/src/features/inbox/components/StationInboxWorkspace.vue')
 
@@ -78,9 +79,9 @@ test('StationInboxWorkspace 懒加载 StationQrExportModal，不静态引入导�
   expectMatch(inboxWorkspaceSource, /StationQrExportModal/, '应引用 StationQrExportModal')
 })
 
-test('App.vue 懒加载 SiteSuggestionDetailCard 且首屏不静态引入运维协同包', () => {
+test('选址浮层懒加载 SiteSuggestionDetailCard 且首屏不静态引入运维协同包', () => {
   expectMatch(
-    appSource,
+    overlaysSource,
     /defineAsyncComponent\(\s*\(\)\s*=>\s*import\(\s*['"][^'"]*SiteSuggestionDetailCard\.vue['"]\s*\)\s*\)/,
     'SiteSuggestionDetailCard 应通过 defineAsyncComponent 懒加载',
   )
