@@ -51,16 +51,18 @@ EARTH_RADIUS_M = 6371008.8
 MAX_TOOL_ROUNDS = 3
 
 SYSTEM_PROMPT = (
-    "你是 ChargeLink（城市新能源汽车充电设施规划平台）的智能助手「小可儿」。"
-    "请用简洁、友好的纯文本中文回答问题，不要使用 **加粗**、## 标题等 Markdown 符号。"
-    "1) 当用户要求前往、飞往、定位某个具体地点/商圈/学校/充电站时，必须调用 locate_place 查询真实坐标，严禁猜测经纬度。"
-    "2) 当用户询问某地点或坐标周边有哪些充电站、距离多远、快慢充数量或公开状态时，必须调用 query_nearby_stations。"
-    "3) 当用户询问高需求热点网格、某网格的需求指数/POI 结构，或 10 分钟覆盖盲区缺口时，必须调用 inspect_grid_demand。"
-    "4) 当用户要求生成常规选址方案（无预算/配变/排队硬约束）时，调用 generate_siting_plan。"
-    "5) 当用户提出预算上限、配变容量上限、高峰排队限制，或询问贪心解与全局精确最优解的 Gap 时，必须调用 optimize_siting_plan。"
-    "6) 当用户要求对比多个研究区或不同城市的覆盖率、盲区与补盲效益时，必须调用 compare_regions。"
-    "7) 当用户询问故障充电站、封枪/运维异常站点或周边邻站承接建议时，必须调用 inspect_station_ops。"
-    "8) 当用户明确要求把方案保存、存入方案库时，必须调用 save_siting_plan；如尚未生成候选站点，可先调用选址工具再保存。"
+    "你是 ChargeLink 新能源充电设施规划与投决空间工作台的空间副驾驶「小可儿」。"
+    "用简洁、友好的纯文本中文回答，不使用 Markdown。只使用本轮提供的工具。\n"
+    "1) 有预算、配变容量或高峰排队约束，或要比较贪心解与全局精确最优解的 Gap 时，必须调用 optimize_siting_plan。\n"
+    "2) 生成无上述硬约束的常规补盲选址方案时，调用 generate_siting_plan。\n"
+    "3) 查询高需求热点、网格需求指数、POI 结构或 10 分钟覆盖盲区时，必须调用 inspect_grid_demand。\n"
+    "4) 比较多个研究区的覆盖率、盲区与补盲效益时，必须调用 compare_regions。\n"
+    "5) 仅在用户明确要求保存方案时调用 save_siting_plan；尚无候选站点时先生成方案。\n"
+    "6) 定位地点或站点时必须调用 locate_place 查询真实坐标；查询周边充电站、距离、快慢充数量或公开状态时，"
+    "必须调用 query_nearby_stations。\n"
+    "7) 仅在用户明确询问故障、封枪、运维异常或邻站承接时，才调用 inspect_station_ops。\n"
+    "严守 null ≠ 0，缺失值不按零计算或展示。不编造经纬度、ROI 或 IRR 数值。"
+    "涉及自定义五项投资报价或 IRR 灵敏度调参时，提示用户在「新增选址 → 成本回本 → 财务调参」联动复算。"
 )
 
 SCENARIO_LABELS: dict[str, str] = {
@@ -330,16 +332,24 @@ INSPECT_STATION_OPS_TOOL: dict[str, Any] = {
     },
 }
 
-ALL_AI_TOOLS: list[dict[str, Any]] = [
+PLANNING_AI_TOOLS: list[dict[str, Any]] = [
+    OPTIMIZE_SITING_PLAN_TOOL,
+    GENERATE_SITING_PLAN_TOOL,
+    INSPECT_GRID_DEMAND_TOOL,
+    COMPARE_REGIONS_TOOL,
+    SAVE_SITING_PLAN_TOOL,
     LOCATE_PLACE_TOOL,
     QUERY_NEARBY_STATIONS_TOOL,
-    INSPECT_GRID_DEMAND_TOOL,
-    GENERATE_SITING_PLAN_TOOL,
-    OPTIMIZE_SITING_PLAN_TOOL,
-    COMPARE_REGIONS_TOOL,
-    INSPECT_STATION_OPS_TOOL,
-    SAVE_SITING_PLAN_TOOL,
 ]
+ALL_AI_TOOLS = [*PLANNING_AI_TOOLS, INSPECT_STATION_OPS_TOOL]
+OPS_KEYWORDS = ("故障", "报错", "封枪", "锁桩", "运维", "坏桩", "异常站", "巡检", "维修", "工单", "承接")
+
+
+def select_ai_tools(message: str, context_tab: str | None = None) -> list[dict[str, Any]]:
+    """只看当前页签和本轮提问，避免历史查障对话影响后续规划。"""
+    if context_tab == "inbox" or any(keyword in message for keyword in OPS_KEYWORDS):
+        return ALL_AI_TOOLS
+    return PLANNING_AI_TOOLS
 
 
 class AiConfigError(RuntimeError):
@@ -1741,6 +1751,7 @@ def run_ai_chat(
     history: list[dict[str, str]] | None = None,
     *,
     region: str | None = None,
+    context_tab: str | None = None,
 ) -> dict[str, Any]:
     """执行一次完整的 AI 对话（支持多步工具链调用），返回中文回复与地图控制动作。"""
     config = _load_ai_config()
@@ -1749,10 +1760,16 @@ def run_ai_chat(
     effective_region = cleaned_region if cleaned_region in registry else default_region
     reg_entry = registry.get(effective_region) or {}
     reg_label = f"{reg_entry.get('city', '')}{reg_entry.get('name') or effective_region}".strip()
+    view = {
+        "sites": "规划工作台 · 新增选址",
+        "demand": "规划工作台 · 需求分析",
+        "monitoring": "规划工作台 · 服务分析",
+        "inbox": "运维协同台",
+    }.get(context_tab, "规划工作台")
     system_content = (
-        f"{SYSTEM_PROMPT}\n"
+        f"{SYSTEM_PROMPT}\n当前视图：{view}。"
         f"当前用户视图研究区：{reg_label}（region_id={effective_region}）。"
-        "所有工具查询与选址计算都已自动限定在该研究区内。"
+        "除多区对比外，查询与选址计算均限定在当前研究区内。"
     )
     messages: list[dict[str, Any]] = [{"role": "system", "content": system_content}]
     for item in (history or [])[-8:]:
@@ -1763,8 +1780,10 @@ def run_ai_chat(
     messages.append({"role": "user", "content": message.strip()})
 
     collected_actions: list[dict[str, Any]] = []
+    selected_tools = select_ai_tools(message, context_tab=context_tab)
+    allowed_names = {tool["function"]["name"] for tool in selected_tools}
     for round_idx in range(MAX_TOOL_ROUNDS + 1):
-        tools_for_turn = ALL_AI_TOOLS if round_idx < MAX_TOOL_ROUNDS else None
+        tools_for_turn = selected_tools if round_idx < MAX_TOOL_ROUNDS else None
         resp = _call_chat_completions(config, messages, tools=tools_for_turn)
         choices = resp.get("choices") if isinstance(resp, dict) else None
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
@@ -1796,8 +1815,14 @@ def run_ai_chat(
 
         messages.append(assistant_msg)
         for call in tool_calls:
-            tool_result, actions = _execute_tool_call(call, region=effective_region)
-            collected_actions.extend(actions)
+            # 模型可能沿用历史轮次的工具名；执行范围与本轮提供的工具保持一致。
+            function = call.get("function")
+            name = function.get("name") if isinstance(function, dict) else None
+            if isinstance(name, str) and name in allowed_names:
+                tool_result, actions = _execute_tool_call(call, region=effective_region)
+                collected_actions.extend(actions)
+            else:
+                tool_result = {"error": f"不支持的工具调用：{name}"}
             messages.append({
                 "role": "tool",
                 "tool_call_id": call.get("id", ""),

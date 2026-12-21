@@ -13,6 +13,7 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  activeTab: { type: String, default: 'sites' },
   regionEpoch: { type: Number, default: 0 },
   activeRegionId: {
     type: String,
@@ -29,27 +30,16 @@ const emit = defineEmits(['close', 'execute-actions'])
 const activeRegionName = computed(() => props.activeRegionMeta?.name || (props.activeRegionId === 'weidu' ? '魏都区' : props.activeRegionId))
 
 const quickPrompts = computed(() => {
+  const optimize = '预算250万内优化选址并看最优Gap'
+  const blindSpots = '工作日上午有哪些10分钟高需求盲区'
+  const compare = '对比已注册研究区的覆盖与补盲效益'
   if (props.activeRegionId === 'zhengzhou_longzihu') {
-    return [
-      '飞到龙子湖',
-      '查大学城附近充电站',
-      '工作日上午有哪些高需求盲区',
-      '帮我出个选址方案（选2个站）',
-    ]
+    return [optimize, blindSpots, compare, '查大学城附近充电站']
   }
   if (props.activeRegionId && props.activeRegionId !== 'weidu') {
-    return [
-      `查看${activeRegionName.value}高需求热点`,
-      '工作日上午有哪些高需求盲区',
-      '帮我出个选址方案（选2个站）',
-    ]
+    return [`查看${activeRegionName.value}高需求10分钟盲区`, optimize, compare]
   }
-  return [
-    '预算250万内优化选址并看最优Gap',
-    '对比已注册研究区的覆盖与补盲效益',
-    '排查当前故障封枪站点并给邻站承接建议',
-    '查许昌学院附近充电站',
-  ]
+  return [optimize, blindSpots, compare, '帮我出个工作日上午2站选址方案并看覆盖提升']
 })
 
 const inputText = ref('')
@@ -65,7 +55,7 @@ function nextMsgId(prefix) {
 const welcome = {
   id: 'welcome',
   role: 'assistant',
-  content: '你好呀，我是 ChargeLink AI 助手「小可儿」。我可以帮欧尼酱定位查站、分析盲区、按预算/配变/排队约束优化选址并汇报精确最优 Gap、横向对比多个研究区、排查故障封枪站点并给出邻站承接建议～',
+  content: '你好，我是 ChargeLink 空间副驾驶「小可儿」。我可以帮你找出高需求热点和 10 分钟覆盖盲区，按预算、配变容量和排队限制优化选址，并比较推荐方案与精确最优解的差距（Gap）。也可以对比多个研究区的覆盖与补盲效益、保存选址方案或查站定位。',
   actions: [],
 }
 const messages = ref([welcome])
@@ -228,6 +218,7 @@ async function submitPrompt(presetText) {
       message: text,
       history,
       region,
+      contextTab: props.activeTab,
       signal: controller.signal,
     })
     if (!isCurrent()) return
