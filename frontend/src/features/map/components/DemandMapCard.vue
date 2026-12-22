@@ -4281,17 +4281,17 @@ onBeforeUnmount(() => {
 .map-canvas :deep(.demand-grid-poi-pin) {
   position: relative;
   box-sizing: border-box;
-  width: 8px;
-  height: 8px;
+  width: 9px;
+  height: 9px;
   border: 1.5px solid #fff;
   border-radius: 50%;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.2);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.18);
   transition: transform 140ms ease;
   cursor: help;
 }
 
 .map-canvas :deep(.demand-grid-poi-pin:hover) {
-  transform: scale(1.3);
+  transform: scale(1.28);
 }
 
 .map-canvas :deep(.demand-grid-poi-pin span) {
@@ -4318,12 +4318,14 @@ onBeforeUnmount(() => {
   color: #f8fafc;
 }
 
-/* 选格站点固定 18px 透明锚点盒：常态 10px 纯圆点，悬停/联动展开至 18px 并显露闪电，避免锚点漂移与浮标文字被缩放。 */
+/* 选格站点固定 18px 透明锚点盒：常态 15px 白底细环空心微闪电，悬停/联动翻转实心蓝并展开至 18px。 */
 .map-canvas :deep(.demand-station-pin) {
-  --pin-fill: #10b981;
+  --pin-ring: #059669;
+  --pin-surface: rgba(255, 255, 255, 0.96);
   --pin-active: #2563eb;
   --pin-ink: #fff;
-  --pin-bolt: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 16'%3E%3Cpath fill='%23ffffff' d='M7.2 1L2 9h3.7L4.8 15 10 7H6.3L7.2 1z'/%3E%3C/svg%3E");
+  --pin-bolt-idle: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 16'%3E%3Cpath fill='%23059669' d='M7.2 1L2 9h3.7L4.8 15 10 7H6.3L7.2 1z'/%3E%3C/svg%3E");
+  --pin-bolt-active: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 16'%3E%3Cpath fill='%23ffffff' d='M7.2 1L2 9h3.7L4.8 15 10 7H6.3L7.2 1z'/%3E%3C/svg%3E");
   position: relative;
   display: grid;
   place-items: center;
@@ -4334,31 +4336,36 @@ onBeforeUnmount(() => {
 }
 
 [data-theme="dark"] .map-canvas :deep(.demand-station-pin) {
-  --pin-fill: #34d399;
+  --pin-ring: #34d399;
+  --pin-surface: rgba(15, 23, 42, 0.92);
   --pin-active: #60a5fa;
   --pin-ink: #0f172a;
-  --pin-bolt: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 16'%3E%3Cpath fill='%230f172a' d='M7.2 1L2 9h3.7L4.8 15 10 7H6.3L7.2 1z'/%3E%3C/svg%3E");
+  --pin-bolt-idle: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 16'%3E%3Cpath fill='%2334d399' d='M7.2 1L2 9h3.7L4.8 15 10 7H6.3L7.2 1z'/%3E%3C/svg%3E");
+  --pin-bolt-active: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 16'%3E%3Cpath fill='%230f172a' d='M7.2 1L2 9h3.7L4.8 15 10 7H6.3L7.2 1z'/%3E%3C/svg%3E");
 }
 
 .map-canvas :deep(.demand-station-pin::before) {
   content: '';
   box-sizing: border-box;
-  width: 10px;
-  height: 10px;
+  width: 15px;
+  height: 15px;
   border-radius: 50%;
-  border: 1.5px solid var(--pin-ink);
-  background-color: var(--pin-fill);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.16);
-  transition: width 160ms ease, height 160ms ease, background-color 160ms ease, box-shadow 160ms ease;
+  border: 1.5px solid var(--pin-ring);
+  background-color: var(--pin-surface);
+  background-image: var(--pin-bolt-idle);
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 7px 9px;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.14);
+  transition: width 160ms ease, height 160ms ease, background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
 }
 
 .map-canvas :deep(.demand-station-pin.is-highlighted::before) {
   width: 18px;
   height: 18px;
+  border-color: var(--pin-ink);
   background-color: var(--pin-active);
-  background-image: var(--pin-bolt);
-  background-repeat: no-repeat;
-  background-position: center;
+  background-image: var(--pin-bolt-active);
   background-size: 8px 11px;
   box-shadow: 0 2px 6px rgba(37, 99, 235, 0.28);
 }
