@@ -4281,17 +4281,17 @@ onBeforeUnmount(() => {
 .map-canvas :deep(.demand-grid-poi-pin) {
   position: relative;
   box-sizing: border-box;
-  width: 10px;
-  height: 10px;
+  width: 8px;
+  height: 8px;
   border: 1.5px solid #fff;
   border-radius: 50%;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.22);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.2);
   transition: transform 140ms ease;
   cursor: help;
 }
 
 .map-canvas :deep(.demand-grid-poi-pin:hover) {
-  transform: scale(1.25);
+  transform: scale(1.3);
 }
 
 .map-canvas :deep(.demand-grid-poi-pin span) {
@@ -4318,22 +4318,18 @@ onBeforeUnmount(() => {
   color: #f8fafc;
 }
 
-/* 选格站点由高德挂载到地图容器内；外盒尺寸固定，放大时保持中心锚点。 */
+/* 选格站点固定 18px 透明锚点盒：常态 10px 纯圆点，悬停/联动展开至 18px 并显露闪电，避免锚点漂移与浮标文字被缩放。 */
 .map-canvas :deep(.demand-station-pin) {
   --pin-fill: #10b981;
   --pin-active: #2563eb;
   --pin-ink: #fff;
+  --pin-bolt: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 16'%3E%3Cpath fill='%23ffffff' d='M7.2 1L2 9h3.7L4.8 15 10 7H6.3L7.2 1z'/%3E%3C/svg%3E");
   position: relative;
   display: grid;
   place-items: center;
   box-sizing: border-box;
-  width: 15px;
-  height: 15px;
-  border-radius: 50%;
-  border: 1.5px solid var(--pin-ink);
-  background: var(--pin-fill);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.18);
-  transition: transform 160ms ease, background-color 160ms ease, box-shadow 160ms ease;
+  width: 18px;
+  height: 18px;
   cursor: pointer;
 }
 
@@ -4341,27 +4337,36 @@ onBeforeUnmount(() => {
   --pin-fill: #34d399;
   --pin-active: #60a5fa;
   --pin-ink: #0f172a;
+  --pin-bolt: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 16'%3E%3Cpath fill='%230f172a' d='M7.2 1L2 9h3.7L4.8 15 10 7H6.3L7.2 1z'/%3E%3C/svg%3E");
 }
 
 .map-canvas :deep(.demand-station-pin::before) {
   content: '';
-  width: 7px;
-  height: 9px;
-  background: var(--pin-ink);
-  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 16'%3E%3Cpath fill='black' d='M7.2 1L2 9h3.7L4.8 15 10 7H6.3L7.2 1z'/%3E%3C/svg%3E") center / contain no-repeat;
-  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 16'%3E%3Cpath fill='black' d='M7.2 1L2 9h3.7L4.8 15 10 7H6.3L7.2 1z'/%3E%3C/svg%3E") center / contain no-repeat;
+  box-sizing: border-box;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1.5px solid var(--pin-ink);
+  background-color: var(--pin-fill);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.16);
+  transition: width 160ms ease, height 160ms ease, background-color 160ms ease, box-shadow 160ms ease;
 }
 
-.map-canvas :deep(.demand-station-pin.is-highlighted) {
-  transform: scale(1.3);
-  background: var(--pin-active);
+.map-canvas :deep(.demand-station-pin.is-highlighted::before) {
+  width: 18px;
+  height: 18px;
+  background-color: var(--pin-active);
+  background-image: var(--pin-bolt);
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 8px 11px;
   box-shadow: 0 2px 6px rgba(37, 99, 235, 0.28);
 }
 
 .map-canvas :deep(.demand-station-pin.is-highlighted::after) {
   content: '';
   position: absolute;
-  inset: -4px;
+  inset: -3px;
   border: 1.5px solid var(--pin-active);
   border-radius: 50%;
   pointer-events: none;
@@ -4371,7 +4376,7 @@ onBeforeUnmount(() => {
 .map-canvas :deep(.demand-station-pin span) {
   display: none;
   position: absolute;
-  bottom: calc(100% + 6px);
+  bottom: calc(100% + 5px);
   left: 50%;
   transform: translateX(-50%);
   padding: 2px 7px;
@@ -4390,7 +4395,7 @@ onBeforeUnmount(() => {
 
 @media (prefers-reduced-motion: reduce) {
   .map-canvas :deep(.demand-station-pin.is-highlighted::after) { animation: none; }
-  .map-canvas :deep(.demand-station-pin),
+  .map-canvas :deep(.demand-station-pin::before),
   .map-canvas :deep(.demand-grid-poi-pin) { transition: none; }
 }
 
