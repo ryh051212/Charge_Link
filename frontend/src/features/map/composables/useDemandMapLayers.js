@@ -1,9 +1,10 @@
-import { computed, ref, shallowRef, watch } from 'vue'
+import { computed, ref, shallowRef, toRaw, watch } from 'vue'
 import { fetchWeiduBoundary, fetchWeiduPois } from '../api/mapData.js'
 import {
   computeGeoJSONBounds,
   getDemandHeatLegendGradient,
   getHexDemandFillStyle,
+  toMapCoordinate,
   toMapGeoJSON,
 } from '../config/basemaps.js'
 import {
@@ -47,6 +48,8 @@ function extractPolygonPaths(geojson) {
 export function useDemandMapLayers({
   getMap,
   getAMap,
+  mapLoaded,
+  focusStation,
   isUnmounted,
   dayType,
   timePeriod,
@@ -141,6 +144,91 @@ export function useDemandMapLayers({
     if (sel.sideLengthM != null && sel.sideLengthM !== hexSideLengthM.value) return null
     return getGridDemandDetail(demandSnapshot.value, sel.gridId)
   })
+
+  // 格内站点独立叠放在全局站网之上。抽屉和地图共用详情对象，按原始对象定位，避免同名站串亮。
+  const gridStationPins = new Map()
+  const gridStationZ = 200
+  let highlightedPin = null
+
+  function highlightDemandStation(station) {
+    const pin = gridStationPins.get(toRaw(station)) ?? null
+    if (pin === highlightedPin) return
+    if (highlightedPin) {
+      highlightedPin.content.classList.remove('is-highlighted')
+      highlightedPin.marker.setzIndex(gridStationZ)
+    }
+    highlightedPin = pin
+    if (pin) {
+      pin.content.classList.add('is-highlighted')
+      pin.marker.setzIndex(gridStationZ + 100)
+    }
+  }
+
+  function clearGridStationPins() {
+    highlightDemandStation(null)
+    const markers = []
+    for (const { marker, enter, leave, click } of gridStationPins.values()) {
+      marker.off('mouseover', enter)
+      marker.off('mouseout', leave)
+      marker.off('click', click)
+      markers.push(marker)
+    }
+    if (markers.length) getMap()?.remove(markers)
+    gridStationPins.clear()
+  }
+
+  const visibleGridStations = computed(() => {
+    // 离线计算只需要网格数据，不依赖底图和页面状态。
+    if (!mapLoaded?.value || !isDemandTab.value || is3DMode.value) return null
+    const detail = selectedGridDetail.value
+    if (detail?.stationsLoaded === false || !Array.isArray(detail?.stations)) return null
+    return detail.stations
+  })
+
+  function syncGridStationPins(stations) {
+    clearGridStationPins()
+    if (!stations?.length || isUnmounted()) return
+    const map = getMap()
+    const AMapRef = getAMap()
+    if (!map || !AMapRef) return
+
+    const markers = []
+    for (const station of stations) {
+      const { lng, lat } = station ?? {}
+      if (!Number.isFinite(lng) || !Number.isFinite(lat) || Math.abs(lng) > 180 || Math.abs(lat) > 90) continue
+      const key = toRaw(station)
+      if (gridStationPins.has(key)) continue
+      const content = document.createElement('div')
+      content.className = 'demand-station-pin'
+      const label = document.createElement('span')
+      label.textContent = station.name || '充电站'
+      content.append(label)
+      const marker = new AMapRef.Marker({
+        position: toMapCoordinate([lng, lat], 'street'),
+        content,
+        anchor: 'center',
+        zIndex: gridStationZ,
+        bubble: false,
+      })
+      const enter = () => {
+        if (gridStationPins.get(key)?.marker === marker) highlightDemandStation(station)
+      }
+      const leave = () => {
+        if (highlightedPin?.marker === marker) highlightDemandStation(null)
+      }
+      const click = () => {
+        if (!activeMeasureTool() && gridStationPins.get(key)?.marker === marker) focusStation(station)
+      }
+      marker.on('mouseover', enter)
+      marker.on('mouseout', leave)
+      marker.on('click', click)
+      gridStationPins.set(key, { marker, content, enter, leave, click })
+      markers.push(marker)
+    }
+    if (markers.length) map.add(markers)
+  }
+
+  const stopGridStationPins = watch(visibleGridStations, syncGridStationPins, { immediate: true })
 
   const topDemandGrids = computed(() => (
     buildTopDemandGrids(rawHexGridWgs84.value, demandSnapshot.value, { limit: 20 })
@@ -660,6 +748,7 @@ export function useDemandMapLayers({
   )
 
   function resetDemandOverlaysForRegionChange() {
+    clearGridStationPins()
     boundaryAbortController?.abort()
     boundaryAbortController = null
     poiAbortController?.abort()
@@ -687,6 +776,8 @@ export function useDemandMapLayers({
   }
 
   function dispose() {
+    stopGridStationPins()
+    clearGridStationPins()
     boundaryAbortController?.abort()
     boundaryAbortController = null
     poiAbortController?.abort()
@@ -728,6 +819,7 @@ export function useDemandMapLayers({
     siteGrid,
     siteAnalysis,
     selectedGridDetail,
+    highlightDemandStation,
     topDemandGrids,
     showDemandScale,
     demandScaleGradient,

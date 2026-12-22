@@ -364,7 +364,8 @@ function fitDistrictBounds({ immediate = false } = {}) {
 }
 
 function focusStation(station) {
-  if (typeof station?.lng !== 'number' || typeof station?.lat !== 'number') return
+  if (!Number.isFinite(station?.lng) || !Number.isFinite(station?.lat)) return
+  if (Math.abs(station.lng) > 180 || Math.abs(station.lat) > 90) return
   if (is3DMode.value) {
     weidu3dRef.value?.focusStationFrom2D?.(station)
   }
@@ -395,6 +396,8 @@ function flyToCoordinates({ lng, lat, zoom = 16 } = {}) {
 demandLayers = useDemandMapLayers({
   getMap: () => map,
   getAMap: () => AMapRef,
+  mapLoaded,
+  focusStation,
   isUnmounted: () => isUnmounted,
   dayType: () => props.dayType,
   timePeriod: () => props.timePeriod,
@@ -1780,6 +1783,7 @@ function resetDemandFilters() {
 defineExpose({
   focusGrid,
   focusStation,
+  highlightDemandStation: demandLayers.highlightDemandStation,
   focus3DStation,
   flyToCoordinates,
   focusServiceStation,
@@ -4271,6 +4275,77 @@ onBeforeUnmount(() => {
 :global(:root[data-theme="dark"]) .pnc-meta,
 :global(:root[data-theme="dark"]) .pnc-hint {
   color: #94a3b8;
+}
+
+/* 选格站点由高德挂载到地图容器内；外盒尺寸固定，放大时保持中心锚点。 */
+.map-canvas :deep(.demand-station-pin) {
+  --pin-fill: #047857;
+  --pin-active: #1d4ed8;
+  --pin-ink: #fff;
+  position: relative;
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2px solid var(--pin-ink);
+  background: var(--pin-fill);
+  box-shadow: 0 2px 5px rgba(15, 23, 42, 0.38);
+  cursor: pointer;
+}
+
+[data-theme="dark"] .map-canvas :deep(.demand-station-pin) {
+  --pin-fill: #34d399;
+  --pin-active: #93c5fd;
+  --pin-ink: #0f172a;
+}
+
+.map-canvas :deep(.demand-station-pin::before) {
+  content: '';
+  width: 10px;
+  height: 14px;
+  background: var(--pin-ink);
+  clip-path: polygon(60% 0, 0 57%, 41% 57%, 30% 100%, 100% 39%, 57% 39%, 75% 0);
+}
+
+.map-canvas :deep(.demand-station-pin.is-highlighted) {
+  transform: scale(1.25);
+  background: var(--pin-active);
+}
+
+.map-canvas :deep(.demand-station-pin.is-highlighted::after) {
+  content: '';
+  position: absolute;
+  inset: -6px;
+  border: 2px solid var(--pin-active);
+  border-radius: 50%;
+  pointer-events: none;
+  animation: amap2dPulse 1.5s ease-out infinite;
+}
+
+.map-canvas :deep(.demand-station-pin span) {
+  display: none;
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--pin-active);
+  color: var(--pin-ink);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.22);
+  font-size: 10px;
+  line-height: 1.4;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.map-canvas :deep(.demand-station-pin.is-highlighted span) { display: block; }
+
+@media (prefers-reduced-motion: reduce) {
+  .map-canvas :deep(.demand-station-pin.is-highlighted::after) { animation: none; }
 }
 
 /* ==================== 2D 通用选中站脉冲高亮与视野内充电站胶囊 ==================== */

@@ -68,6 +68,7 @@ const props = defineProps({
 const emit = defineEmits([
   'close',
   'focus-station',
+  'hover-station',
   'open-grid-analysis',
   'update-3d-config',
   'update-3d-pitch',
@@ -208,6 +209,13 @@ const relativeMetrics = computed(() => evaluateGridDistrictRelativeMetrics(props
 const stationCount = computed(() => relativeMetrics.value.pressure.stationCount)
 const stationsReady = computed(() => stationCount.value != null)
 const stationList = computed(() => stationsReady.value ? props.gridDetail.stations : [])
+
+function clearStationHover() {
+  emit('hover-station', null)
+}
+
+watch([() => props.selectedGrid?.gridId, () => props.is3dMode, () => props.activeTab, activeSubTab], clearStationHover)
+onBeforeUnmount(clearStationHover)
 
 const metricNames = { owners: '估算车主', pressure: '站均服务压力' }
 const scaleRanges = ['<0.7×', '0.7–1.2×', '1.2–1.8×', '≥1.8×']
@@ -857,6 +865,10 @@ const periodLabel = computed(() => (
             v-for="st in stationList"
             :key="st.id || st.name"
             class="station-row"
+            @mouseenter="emit('hover-station', st)"
+            @mouseleave="clearStationHover"
+            @focusin="emit('hover-station', st)"
+            @focusout="clearStationHover"
           >
             <div class="st-info">
               <strong class="st-name" :title="st.name">{{ st.name }}</strong>
@@ -869,7 +881,7 @@ const periodLabel = computed(() => (
               type="button"
               class="locate-btn"
               title="在地图中定位该充电站"
-              aria-label="定位该充电站"
+              :aria-label="`定位${st.name || '该充电站'}`"
               @click="emit('focus-station', st)"
             >
               <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -1455,6 +1467,12 @@ button.metric-item:focus-visible,
   border-radius: 8px;
   border: 1px solid rgba(15, 23, 42, 0.07);
   background: var(--felt-card, rgba(255, 255, 255, 0.54));
+}
+
+.station-row:hover,
+.station-row:focus-within {
+  border-color: var(--accent, #2563eb);
+  background: var(--accent-soft, rgba(37, 99, 235, 0.10));
 }
 
 .st-info {
