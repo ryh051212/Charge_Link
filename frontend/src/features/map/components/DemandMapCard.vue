@@ -4281,27 +4281,32 @@ onBeforeUnmount(() => {
 .map-canvas :deep(.demand-grid-poi-pin) {
   position: relative;
   box-sizing: border-box;
-  width: 13px;
-  height: 13px;
-  border: 2px solid #fff;
+  width: 10px;
+  height: 10px;
+  border: 1.5px solid #fff;
   border-radius: 50%;
-  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.48);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.22);
+  transition: transform 140ms ease;
   cursor: help;
+}
+
+.map-canvas :deep(.demand-grid-poi-pin:hover) {
+  transform: scale(1.25);
 }
 
 .map-canvas :deep(.demand-grid-poi-pin span) {
   display: none;
   position: absolute;
-  bottom: calc(100% + 6px);
+  bottom: calc(100% + 5px);
   left: 50%;
   transform: translateX(-50%);
-  padding: 3px 8px;
-  border-radius: 999px;
+  padding: 2px 7px;
+  border-radius: 6px;
   background: #fff;
   color: #0f172a;
-  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.24);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.16);
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
   white-space: nowrap;
   pointer-events: none;
 }
@@ -4315,46 +4320,49 @@ onBeforeUnmount(() => {
 
 /* 选格站点由高德挂载到地图容器内；外盒尺寸固定，放大时保持中心锚点。 */
 .map-canvas :deep(.demand-station-pin) {
-  --pin-fill: #047857;
-  --pin-active: #1d4ed8;
+  --pin-fill: #10b981;
+  --pin-active: #2563eb;
   --pin-ink: #fff;
   position: relative;
   display: grid;
   place-items: center;
   box-sizing: border-box;
-  width: 22px;
-  height: 22px;
+  width: 15px;
+  height: 15px;
   border-radius: 50%;
-  border: 2px solid var(--pin-ink);
+  border: 1.5px solid var(--pin-ink);
   background: var(--pin-fill);
-  box-shadow: 0 2px 5px rgba(15, 23, 42, 0.38);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.18);
+  transition: transform 160ms ease, background-color 160ms ease, box-shadow 160ms ease;
   cursor: pointer;
 }
 
 [data-theme="dark"] .map-canvas :deep(.demand-station-pin) {
   --pin-fill: #34d399;
-  --pin-active: #93c5fd;
+  --pin-active: #60a5fa;
   --pin-ink: #0f172a;
 }
 
 .map-canvas :deep(.demand-station-pin::before) {
   content: '';
-  width: 10px;
-  height: 14px;
+  width: 7px;
+  height: 9px;
   background: var(--pin-ink);
-  clip-path: polygon(60% 0, 0 57%, 41% 57%, 30% 100%, 100% 39%, 57% 39%, 75% 0);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 16'%3E%3Cpath fill='black' d='M7.2 1L2 9h3.7L4.8 15 10 7H6.3L7.2 1z'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 16'%3E%3Cpath fill='black' d='M7.2 1L2 9h3.7L4.8 15 10 7H6.3L7.2 1z'/%3E%3C/svg%3E") center / contain no-repeat;
 }
 
 .map-canvas :deep(.demand-station-pin.is-highlighted) {
-  transform: scale(1.25);
+  transform: scale(1.3);
   background: var(--pin-active);
+  box-shadow: 0 2px 6px rgba(37, 99, 235, 0.28);
 }
 
 .map-canvas :deep(.demand-station-pin.is-highlighted::after) {
   content: '';
   position: absolute;
-  inset: -6px;
-  border: 2px solid var(--pin-active);
+  inset: -4px;
+  border: 1.5px solid var(--pin-active);
   border-radius: 50%;
   pointer-events: none;
   animation: amap2dPulse 1.5s ease-out infinite;
@@ -4363,17 +4371,17 @@ onBeforeUnmount(() => {
 .map-canvas :deep(.demand-station-pin span) {
   display: none;
   position: absolute;
-  bottom: calc(100% + 8px);
+  bottom: calc(100% + 6px);
   left: 50%;
   transform: translateX(-50%);
-  padding: 3px 8px;
-  border-radius: 999px;
+  padding: 2px 7px;
+  border-radius: 6px;
   background: var(--pin-active);
   color: var(--pin-ink);
-  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.22);
-  font-size: 10px;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.18);
+  font-size: 11px;
   line-height: 1.4;
-  font-weight: 600;
+  font-weight: 500;
   white-space: nowrap;
   pointer-events: none;
 }
@@ -4382,6 +4390,8 @@ onBeforeUnmount(() => {
 
 @media (prefers-reduced-motion: reduce) {
   .map-canvas :deep(.demand-station-pin.is-highlighted::after) { animation: none; }
+  .map-canvas :deep(.demand-station-pin),
+  .map-canvas :deep(.demand-grid-poi-pin) { transition: none; }
 }
 
 /* ==================== 2D 通用选中站脉冲高亮与视野内充电站胶囊 ==================== */
