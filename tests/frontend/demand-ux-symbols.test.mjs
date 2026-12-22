@@ -147,8 +147,40 @@ async function mountDrawer(t, current, data) {
     el.props[`on${type}`]({ currentTarget: el, type: type.toLowerCase() })
     await nextTick()
   }
-  return { app, listeners, trigger, tip, fire, flatten }
+  return { app, root, listeners, trigger, tip, fire, flatten }
 }
+
+test('单格需求拆解默认折叠，按功能展示时段车辆数与占比，缺失不冒充零', async t => {
+  const current = ref({
+    ...grid('A', 120), estimatedChargingVehicles: 10,
+    demandDecomposition: ['residential', 'work', 'commercial', 'leisure', 'public_service'].map((id, i) => ({
+      id, vehicles: i, sharePercent: i * 10,
+    })).reverse(),
+  })
+  const { app, root, flatten } = await mountDrawer(t, current, snapshot(current.value))
+  const summary = () => flatten(root).find(el => el.props.class?.includes('demand-summary'))
+  const cells = () => flatten(root).filter(el => el.tag === 'td').map(el => el.text)
+  const toggle = async () => {
+    summary().props.onClick()
+    await nextTick()
+  }
+  assert.equal(summary().props['aria-expanded'], false)
+  assert.ok(flatten(summary()).some(el => el.text === '10.00 辆/时段'))
+  assert.deepEqual(cells(), [])
+  await toggle()
+  assert.equal(summary().props['aria-expanded'], true)
+  assert.deepEqual(cells(), ['0.00 辆', '0.0%', '1.00 辆', '10.0%', '2.00 辆', '20.0%', '3.00 辆', '30.0%', '4.00 辆', '40.0%'])
+  await toggle()
+  assert.deepEqual(cells(), [])
+  await toggle()
+  current.value = { ...grid('B', 0), estimatedChargingVehicles: null, demandDecomposition: null }
+  await nextTick()
+  assert.equal(summary().props['aria-expanded'], false)
+  assert.ok(flatten(summary()).some(el => el.text === '—'))
+  await toggle()
+  assert.deepEqual(cells(), Array(10).fill('—'))
+  app.unmount()
+})
 
 test('浮层挂到 body，翻转限位，悬停、聚焦、固定、Esc、外点、切格和卸载均生效', async t => {
   const current = ref(grid('A', 120))

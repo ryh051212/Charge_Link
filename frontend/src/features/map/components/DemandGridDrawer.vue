@@ -71,6 +71,7 @@ const emit = defineEmits([
 
 // 进入 3D 时默认展示「3D 设计」Tab；若已有选中网格则优先展示「格内信息」
 const activeSubTab = ref(props.is3dMode && !props.selectedGrid ? 'design3d' : 'grid')
+const breakdownOpen = ref(false)
 
 function openGridDetails() {
   activeSubTab.value = 'grid'
@@ -88,6 +89,7 @@ watch(
 watch(
   () => props.selectedGrid?.gridId || '',
   (nextGridId) => {
+    breakdownOpen.value = false
     if (nextGridId && props.activeTab === 'demand') {
       activeSubTab.value = 'grid'
     }
@@ -355,6 +357,15 @@ const categoryBreakdown = computed(() => {
     const poiCount = Number.isFinite(row.count) ? row.count : null
     const poiSharePct = total > 0 && poiCount != null ? (poiCount / total) * 100 : null
     return { ...row, poiCount, poiSharePct }
+  })
+})
+
+// 充电需求占比与 POI 数量占比口径不同，按功能编号匹配，缺项保留为空。
+const demandRows = computed(() => {
+  const parts = props.gridDetail?.demandDecomposition
+  return POI_CATEGORIES.map(({ id, label, color }) => {
+    const part = Array.isArray(parts) ? parts.find(item => item?.id === id) : null
+    return { id, label, color, vehicles: part?.vehicles, sharePercent: part?.sharePercent }
   })
 })
 
@@ -969,6 +980,32 @@ const periodLabel = computed(() => (
             <span v-if="cat.poiCount > 0 && cat.poiSharePct != null" class="mix-chip-pct">{{ Math.round(cat.poiSharePct) }}%</span>
           </button>
         </div>
+      </section>
+
+      <section class="drawer-section">
+        <button
+          type="button" class="section-title demand-summary"
+          :aria-expanded="breakdownOpen"
+          @click="breakdownOpen = !breakdownOpen"
+        >
+          需求构成拆解
+          <span>{{ formatMetric(props.gridDetail?.estimatedChargingVehicles, ' 辆/时段', 2) }}</span>
+          <svg class="sec-sym" viewBox="0 0 14 14" aria-hidden="true">
+            <path d="m3 5 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          </svg>
+        </button>
+        <table v-if="breakdownOpen" class="demand-breakdown" aria-label="本时段估算充电需求">
+          <thead>
+            <tr><th scope="col">功能</th><th scope="col">充电需求</th><th scope="col">占比</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in demandRows" :key="row.id">
+              <th scope="row"><i :style="{ backgroundColor: row.color }"></i>{{ row.label }}</th>
+              <td>{{ formatMetric(row.vehicles, ' 辆', 2) }}</td>
+              <td>{{ formatMetric(row.sharePercent, '%') }}</td>
+            </tr>
+          </tbody>
+        </table>
       </section>
     </div>
   </aside>
@@ -1629,6 +1666,39 @@ button.metric-item:focus-visible,
   font-weight: 600;
   color: var(--text-muted, #64748b);
   font-variant-numeric: tabular-nums;
+}
+
+.demand-summary {
+  padding: 0;
+  min-height: 24px;
+  border: 0;
+  background: transparent;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.demand-summary span { margin-left: auto; font-variant-numeric: tabular-nums; }
+.demand-summary:hover, .demand-summary:focus-visible { color: var(--accent, #2563eb); }
+.demand-summary[aria-expanded="true"] svg { transform: rotate(180deg); }
+
+.demand-breakdown {
+  border-collapse: collapse;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--text-primary, #18181b);
+}
+
+.demand-breakdown th, .demand-breakdown td { padding: 4px 0; }
+.demand-breakdown th { font-weight: 500; text-align: inherit; }
+.demand-breakdown th:first-child { text-align: left; }
+.demand-breakdown thead { color: var(--text-secondary, #52525b); }
+.demand-breakdown i {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 5px;
+  border-radius: 2px;
 }
 
 /* 3D 设计与格内信息共用侧边栏 Tab 与极简控件样式 */
