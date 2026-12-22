@@ -1136,6 +1136,79 @@ export function getGridDemandDetail(snapshot, gridId) {
   return snapshot.detailsByGridId.get(gridId) || null
 }
 
+const OWNER_LEVELS = ['偏低', '全区均衡', '偏高', '全区高聚集']
+const PRESSURE_LEVELS = ['宽松', '全区均衡', '偏紧', '高负荷']
+
+function compareWithDistrict(value, mean, labels) {
+  // 全区均值为 0 时保留本格实值，但不能划入最低档。
+  if (value == null || !(mean > 0)) {
+    return { status: 'missing', value, ratio: null, level: null, label: value == null ? '数据未就绪' : '暂无可比基准' }
+  }
+  const ratio = value / mean
+  let level = 1
+  if (ratio >= 1.8) level = 4
+  else if (ratio >= 1.2) level = 3
+  else if (ratio >= 0.7) level = 2
+  return { status: 'ok', value, ratio, level, label: labels[level - 1] }
+}
+
+// 车主规模按有效格平均；站均压力先在格内除以站数，再对有站格等权平均。
+export function evaluateGridDistrictRelativeMetrics(gridDetail, demandSnapshot) {
+  function ownerValue(detail) {
+    const value = detail?.estimatedOwnerScale
+    if (demandSnapshot?.poisLoaded === false || detail?.poisLoaded === false) return null
+    return Number.isFinite(value) && value >= 0 ? value : null
+  }
+
+  function countStations(detail) {
+    if (demandSnapshot?.stationsLoaded === false || detail?.stationsLoaded === false) return null
+    return Array.isArray(detail?.stations) ? detail.stations.length : null
+  }
+
+  const owners = ownerValue(gridDetail)
+  const stationCount = countStations(gridDetail)
+  const details = demandSnapshot?.detailsByGridId
+  let districtTotalOwners = 0
+  let validGridCount = 0
+  let higherOwnerCount = 0
+  let pressureSum = 0
+  let stationedGridCount = 0
+  for (const detail of details instanceof Map ? details.values() : []) {
+    const value = ownerValue(detail)
+    if (value == null) continue
+    districtTotalOwners += value
+    validGridCount++
+    if (owners != null && value > owners) higherOwnerCount++
+    const count = countStations(detail)
+    if (count > 0) {
+      pressureSum += value / count
+      stationedGridCount++
+    }
+  }
+
+  const districtMeanOwners = validGridCount ? districtTotalOwners / validGridCount : null
+  const districtMeanPressure = stationedGridCount ? pressureSum / stationedGridCount : null
+  const zeroStation = owners != null && stationCount === 0
+  const pressure = owners != null && stationCount > 0 ? owners / stationCount : null
+  return {
+    owners: {
+      ...compareWithDistrict(owners, districtMeanOwners, OWNER_LEVELS),
+      districtMeanOwners,
+      districtTotalOwners: validGridCount ? districtTotalOwners : null,
+      validGridCount,
+      sharePct: owners != null && districtTotalOwners > 0 ? owners / districtTotalOwners * 100 : null,
+      rank: owners != null && details instanceof Map && details.has(gridDetail.gridId) ? higherOwnerCount + 1 : null,
+    },
+    pressure: {
+      ...compareWithDistrict(pressure, districtMeanPressure, PRESSURE_LEVELS),
+      ...(zeroStation ? { status: 'zero_station', label: '0 站空白格' } : {}),
+      districtMeanPressure,
+      stationedGridCount,
+      stationCount,
+    },
+  }
+}
+
 // 从六边形 GeoJSON 中提取以 gridId 为键的摘要映射，供搜索联想与高需求定位共用
 function extractGridSummaryMap(hexGridWgs84) {
   const features = Array.isArray(hexGridWgs84?.features) ? hexGridWgs84.features : []

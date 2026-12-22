@@ -1,7 +1,8 @@
 <script setup>
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
 import {
   DAY_TYPE_LABELS,
+  evaluateGridDistrictRelativeMetrics,
   TIME_PERIOD_LABELS,
 } from '../models/gridDemand.js'
 import { POI_CATEGORIES } from '../models/poiLayers.js'
@@ -203,31 +204,118 @@ const rankText = computed(() => {
   return '排位计算中'
 })
 
-const stationsReady = computed(() => Array.isArray(props.gridDetail?.stations))
+const relativeMetrics = computed(() => evaluateGridDistrictRelativeMetrics(props.gridDetail, props.demandSnapshot))
+const stationCount = computed(() => relativeMetrics.value.pressure.stationCount)
+const stationsReady = computed(() => stationCount.value != null)
+const stationList = computed(() => stationsReady.value ? props.gridDetail.stations : [])
 
-const stationList = computed(() => (
-  stationsReady.value ? props.gridDetail.stations : []
-))
+const metricNames = { owners: '估算车主', pressure: '站均服务压力' }
+const scaleRanges = ['<0.7×', '0.7–1.2×', '1.2–1.8×', '≥1.8×']
+const tipId = useId()
+const tipRef = ref(null)
+const activeTip = ref('')
+const pinned = ref(false)
+const tipMetric = computed(() => relativeMetrics.value[activeTip.value])
+let tipAnchor = null
+let leaveTimer = null
 
-const stationCount = computed(() => (
-  stationsReady.value ? props.gridDetail.stations.length : null
-))
+function formatMetric(value, unit, digits = 1) {
+  return Number.isFinite(value) ? `${value.toFixed(digits)}${unit}` : '—'
+}
 
-const estimatedOwners = computed(() => {
-  const val = props.gridDetail?.estimatedOwnerScale
-  if (typeof val !== 'number' || !Number.isFinite(val)) return null
-  return val
-})
+function keepTipOpen() {
+  clearTimeout(leaveTimer)
+}
 
-const ownersPerStationText = computed(() => {
-  const owners = estimatedOwners.value
-  const stations = stationCount.value
-  if (stations === 0 && typeof owners === 'number') return '0站空白格'
-  if (typeof owners === 'number' && typeof stations === 'number' && stations > 0) {
-    return `${(owners / stations).toFixed(1)} 辆/站`
+function closeTip() {
+  keepTipOpen()
+  activeTip.value = ''
+  pinned.value = false
+  tipAnchor = null
+}
+
+function showTip(event) {
+  if (pinned.value && event.type === 'mouseenter') return
+  if (event.currentTarget !== tipAnchor) pinned.value = false
+  keepTipOpen()
+  tipAnchor = event.currentTarget
+  activeTip.value = tipAnchor.dataset.tip
+}
+
+function toggleTip(event) {
+  if (pinned.value && tipAnchor === event.currentTarget) return closeTip()
+  showTip(event)
+  pinned.value = true
+}
+
+function scheduleTipClose() {
+  if (pinned.value) return
+  // 给指针留出跨越触发器与浮层间隙的时间；键盘焦点仍在时保持展开。
+  keepTipOpen()
+  leaveTimer = setTimeout(() => {
+    if (!tipAnchor?.matches(':focus, :hover') && !tipRef.value?.matches(':hover')) closeTip()
+  }, 140)
+}
+
+function closeOutsideTip(event) {
+  if (!tipAnchor?.contains(event.target) && !tipRef.value?.contains(event.target)) closeTip()
+}
+
+function onTipKeydown(event) {
+  if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return
+  if (document.querySelector('[role="dialog"][aria-modal="true"]')) return
+  event.preventDefault()
+  event.stopPropagation()
+  closeTip()
+}
+
+function positionTip() {
+  const tip = tipRef.value
+  if (!tip || !tipAnchor) return
+  const anchor = tipAnchor.getBoundingClientRect()
+  const scroll = tipAnchor.closest('.drawer-scroll')?.getBoundingClientRect()
+  if (!scroll || anchor.bottom <= scroll.top || anchor.top >= scroll.bottom) return closeTip()
+
+  const { width, height } = tip.getBoundingClientRect()
+  const gap = 8
+  const rightLimit = document.documentElement.clientWidth - width - gap
+  const bottomLimit = document.documentElement.clientHeight - height - gap
+  // 优先放在抽屉左边，避免遮住同组其它指标；空间不足再向下或向上翻转。
+  let left = scroll.left - width - gap
+  let top = (anchor.top + anchor.bottom - height) / 2
+  if (left < gap) {
+    left = anchor.left
+    top = anchor.bottom + gap <= bottomLimit ? anchor.bottom + gap : anchor.top - height - gap
   }
-  return '—'
-})
+  tip.style.left = `${Math.max(gap, Math.min(left, rightLimit))}px`
+  tip.style.top = `${Math.max(gap, Math.min(top, bottomLimit))}px`
+}
+
+watch([() => props.selectedGrid?.gridId, () => props.activeTab, isShowing3DTab], closeTip)
+watch(activeTip, (key, _, onCleanup) => {
+  if (!key || !tipRef.value) return
+  positionTip()
+  if (!tipAnchor) return
+  const observer = new ResizeObserver(positionTip)
+  observer.observe(tipRef.value)
+  observer.observe(tipAnchor)
+  window.addEventListener('resize', positionTip)
+  window.addEventListener('scroll', positionTip, true)
+  document.addEventListener('click', closeOutsideTip, true)
+  document.addEventListener('pointerdown', closeOutsideTip, true)
+  document.addEventListener('focusin', closeOutsideTip, true)
+  document.addEventListener('keydown', onTipKeydown, true)
+  onCleanup(() => {
+    observer.disconnect()
+    window.removeEventListener('resize', positionTip)
+    window.removeEventListener('scroll', positionTip, true)
+    document.removeEventListener('click', closeOutsideTip, true)
+    document.removeEventListener('pointerdown', closeOutsideTip, true)
+    document.removeEventListener('focusin', closeOutsideTip, true)
+    document.removeEventListener('keydown', onTipKeydown, true)
+  })
+}, { flush: 'post' })
+onBeforeUnmount(closeTip)
 
 const hoveredCatId = ref('')
 
@@ -642,58 +730,108 @@ const periodLabel = computed(() => (
 
       <!-- 2. 2×2 符号化核心指标 -->
       <section class="drawer-section">
-        <dl class="grid-metrics">
-          <div class="metric-item">
-            <span class="metric-sym" aria-hidden="true">
-              <svg viewBox="0 0 16 16" fill="none">
-                <circle cx="8" cy="5.5" r="2.6" stroke="currentColor" stroke-width="1.3" />
-                <path d="M3 13a5 5 0 0 1 10 0" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
-              </svg>
-            </span>
-            <div class="metric-content">
-              <dt>估算车主</dt>
-              <dd>{{ estimatedOwners != null ? `${estimatedOwners.toFixed(1)} 辆` : '—' }}</dd>
+        <button
+          type="button" class="scale-legend" data-tip="legend"
+          :aria-describedby="activeTip === 'legend' ? tipId : undefined"
+          :aria-pressed="pinned && activeTip === 'legend'"
+          @mouseenter="showTip" @mouseleave="scheduleTipClose"
+          @focus="showTip" @blur="scheduleTipClose" @click="toggleTip"
+        >
+          <strong>相对全区</strong>
+          <span>低</span>
+          <span class="energy-bars" aria-hidden="true">
+            <i v-for="n in 4" :key="n" :class="`s${n} lv-${n}`"></i>
+          </span>
+          <span>高</span> · <i class="legend-dash" aria-hidden="true"></i> 无站
+        </button>
+        <div class="grid-metrics">
+          <template v-for="(metric, key) in relativeMetrics" :key="key">
+            <button
+              type="button" class="metric-item" :data-tip="key"
+              :aria-label="`${metricNames[key]}，${metric.label}，点击固定明细`"
+              :aria-describedby="activeTip === key ? tipId : undefined"
+              :aria-pressed="pinned && activeTip === key"
+              @mouseenter="showTip" @mouseleave="scheduleTipClose"
+              @focus="showTip" @blur="scheduleTipClose" @click="toggleTip"
+            >
+              <span class="metric-sym" aria-hidden="true">
+                <svg v-if="key === 'owners'" viewBox="0 0 16 16" fill="none">
+                  <circle cx="8" cy="5.5" r="2.6" stroke="currentColor" stroke-width="1.3" />
+                  <path d="M3 13a5 5 0 0 1 10 0" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+                </svg>
+                <svg v-else viewBox="0 0 16 16" fill="none">
+                  <path d="M2.6 11a5.8 5.8 0 1 1 10.8 0M8 10.6 10.8 7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+                </svg>
+              </span>
+              <span class="metric-content">
+                <span>{{ metricNames[key] }}</span>
+                <span v-if="metric.level" class="energy-bars" :class="`lv-${metric.level}`" aria-hidden="true">
+                  <i v-for="n in 4" :key="n" :class="[`s${n}`, { 'is-on': n <= metric.level }]"></i>
+                  <i class="tier-dot"></i>
+                </span>
+                <span v-else-if="metric.status === 'zero_station'" class="zero-station-symbol">无站空白</span>
+                <strong v-else>—</strong>
+              </span>
+            </button>
+            <div class="metric-item">
+              <span class="metric-sym" aria-hidden="true">
+                <svg v-if="key === 'owners'" viewBox="0 0 16 16" fill="none">
+                  <path d="M9.1 2.2 4.2 9h3.5l-.8 4.8L11.8 7H8.3l.8-4.8Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+                </svg>
+                <svg v-else viewBox="0 0 16 16" fill="none">
+                  <path d="M8 2a4.3 4.3 0 0 0-4.3 4.3c0 3 4.3 7.5 4.3 7.5s4.3-4.5 4.3-7.5A4.3 4.3 0 0 0 8 2Z" stroke="currentColor" stroke-width="1.3" />
+                  <circle cx="8" cy="6.3" r="1.4" stroke="currentColor" stroke-width="1.2" />
+                </svg>
+              </span>
+              <div v-if="key === 'owners'" class="metric-content">
+                <span>格内充电站</span>
+                <strong>{{ stationCount != null ? `${stationCount} 处` : '—' }}</strong>
+              </div>
+              <div v-else class="metric-content">
+                <span>活跃 POI</span>
+                <strong>{{ props.gridDetail?.poiCount != null ? `${props.gridDetail.poiCount} 处` : '—' }}</strong>
+              </div>
             </div>
-          </div>
+          </template>
+        </div>
 
-          <div class="metric-item">
-            <span class="metric-sym" aria-hidden="true">
-              <svg viewBox="0 0 16 16" fill="none">
-                <path d="M9.1 2.2 4.2 9h3.5l-.8 4.8L11.8 7H8.3l.8-4.8Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
-              </svg>
-            </span>
-            <div class="metric-content">
-              <dt>格内充电站</dt>
-              <dd>{{ stationCount != null ? `${stationCount} 处` : '—' }}</dd>
-            </div>
+        <Teleport to="body">
+          <div
+            v-if="activeTip" :id="tipId" ref="tipRef" class="metric-tip" role="tooltip"
+            @mouseenter="keepTipOpen" @mouseleave="scheduleTipClose"
+          >
+            <template v-if="tipMetric">
+              <div class="tip-head">
+                <strong>{{ metricNames[activeTip] }} · 相对全区</strong>
+                <b :class="`lv-${tipMetric.level ?? tipMetric.status}`">{{ tipMetric.label }}</b>
+              </div>
+              <template v-if="activeTip === 'owners'">
+                <div>本格估算车主<strong>{{ formatMetric(tipMetric.value, ' 辆') }}</strong></div>
+                <div>全区网格均值<strong>{{ formatMetric(tipMetric.districtMeanOwners, ' 辆') }}</strong></div>
+                <div>占全区比重<strong>{{ formatMetric(tipMetric.sharePct, '%', 2) }}</strong></div>
+                <div v-if="tipMetric.rank">车主规模排名<strong>第 {{ tipMetric.rank }} / {{ tipMetric.validGridCount }} 格</strong></div>
+              </template>
+              <template v-else>
+                <div>本格站均压力<strong>{{ formatMetric(tipMetric.value, ' 辆/站') }}</strong></div>
+                <div>全区有站格均值<strong>{{ formatMetric(tipMetric.districtMeanPressure, ' 辆/站') }}</strong></div>
+                <p v-if="tipMetric.status === 'zero_station'">
+                  本格估算车主 {{ formatMetric(relativeMetrics.owners.value, ' 辆') }}，无登记站点，不按零压力计算。
+                </p>
+                <p v-else-if="tipMetric.value != null">格内 {{ stationCount }} 座充电站共同承接，基准取全区 {{ tipMetric.stationedGridCount }} 个有站有效格。</p>
+              </template>
+              <div v-if="tipMetric.ratio != null">相对均值<strong>{{ formatMetric(tipMetric.ratio, '×', 2) }}</strong></div>
+            </template>
+            <template v-else>
+              <strong>本格值 ÷ 全区均值</strong>
+              <p>估算车主对比全区有效格，站均压力只对比有站有效格。虚线表示无站，横线表示暂无可比数据。</p>
+            </template>
+            <footer>
+              <span v-for="(range, i) in scaleRanges" :key="range" :class="`lv-${i + 1}`">
+                <b>{{ i + 1 }}格</b> {{ range }}
+              </span>
+            </footer>
           </div>
-
-          <div class="metric-item">
-            <span class="metric-sym" aria-hidden="true">
-              <svg viewBox="0 0 16 16" fill="none">
-                <path d="M2.6 11a5.8 5.8 0 1 1 10.8 0" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
-                <path d="M8 10.6 10.8 7" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
-              </svg>
-            </span>
-            <div class="metric-content">
-              <dt>站均服务压力</dt>
-              <dd>{{ ownersPerStationText }}</dd>
-            </div>
-          </div>
-
-          <div class="metric-item">
-            <span class="metric-sym" aria-hidden="true">
-              <svg viewBox="0 0 16 16" fill="none">
-                <path d="M8 2a4.3 4.3 0 0 0-4.3 4.3c0 3 4.3 7.5 4.3 7.5s4.3-4.5 4.3-7.5A4.3 4.3 0 0 0 8 2Z" stroke="currentColor" stroke-width="1.3" />
-                <circle cx="8" cy="6.3" r="1.4" stroke="currentColor" stroke-width="1.2" />
-              </svg>
-            </span>
-            <div class="metric-content">
-              <dt>活跃 POI</dt>
-              <dd>{{ props.gridDetail?.poiCount != null ? `${props.gridDetail.poiCount} 处` : '—' }}</dd>
-            </div>
-          </div>
-        </dl>
+        </Teleport>
       </section>
 
       <!-- 3. 格内充电站清单（支持一键十字准星定位） -->
@@ -1098,18 +1236,82 @@ const periodLabel = computed(() => (
   font-variant-numeric: tabular-nums;
 }
 
+.grid-drawer,
+.metric-tip {
+  --tier-green: #059669;
+  --tier-blue: #2563eb;
+  --tier-amber: #d97706;
+  --tier-red: #dc2626;
+  --tier-track: color-mix(in srgb, var(--text-muted, #64748b) 25%, transparent);
+}
+
+[data-theme="dark"] .grid-drawer,
+[data-theme="dark"] .metric-tip {
+  --tier-green: #34d399;
+  --tier-blue: #60a5fa;
+  --tier-amber: #fbbf24;
+  --tier-red: #f87171;
+}
+
+.lv-1 { --tier: var(--tier-green); }
+.lv-2 { --tier: var(--tier-blue); }
+.lv-3, .lv-zero_station { --tier: var(--tier-amber); }
+.lv-4 { --tier: var(--tier-red); }
+
+.scale-legend {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 22px;
+  padding: 2px 4px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  font: inherit;
+  color: var(--text-secondary, #52525b);
+  font-size: 10.5px;
+  white-space: nowrap;
+  cursor: help;
+}
+
+.scale-legend strong { margin-right: auto; }
+.scale-legend:hover, .scale-legend:focus-within, .scale-legend[aria-pressed="true"] {
+  background: var(--felt-card, #f8fafc);
+}
+
+.legend-dash {
+  width: 12px;
+  height: 8px;
+  border: 1px dashed var(--tier-amber);
+  border-radius: 2px;
+}
+
 .grid-metrics {
-  margin: 0;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px 14px;
+  gap: 8px;
 }
 
 .metric-item {
   min-width: 0;
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 7px;
+  padding: 8px;
+  font: inherit;
+  text-align: left;
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.08));
+  border-radius: 10px;
+  background: var(--felt-card, rgba(255, 255, 255, 0.54));
+}
+
+button.metric-item { cursor: pointer; }
+button.metric-item:hover,
+button.metric-item[aria-pressed="true"] { border-color: var(--accent, #2563eb); }
+button.metric-item:focus-visible,
+.scale-legend:focus-visible {
+  outline: 2px solid var(--accent, #2563eb);
+  outline-offset: 1px;
 }
 
 .metric-sym {
@@ -1132,23 +1334,100 @@ const periodLabel = computed(() => (
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 1.5px;
-}
-
-.metric-content dt {
-  font-size: 10px;
-  line-height: 1.25;
-  color: var(--text-muted, #71717a);
-}
-
-.metric-content dd {
-  margin: 0;
-  font-size: 12px;
+  align-items: flex-start;
+  gap: 4px;
+  font-size: 11px;
   line-height: 1.3;
-  font-weight: 600;
+  color: var(--text-secondary, #52525b);
+}
+
+.metric-content strong {
+  font-size: 13px;
   color: var(--text-primary, #18181b);
   font-variant-numeric: tabular-nums;
 }
+
+.energy-bars {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 3px;
+  height: 15px;
+}
+
+.energy-bars i {
+  width: 5px;
+  border-radius: 2px;
+  background: var(--tier-track);
+}
+
+.energy-bars .s1 { height: 40%; }
+.energy-bars .s2 { height: 60%; }
+.energy-bars .s3 { height: 80%; }
+.energy-bars .s4 { height: 100%; }
+.energy-bars .is-on { background: var(--tier); }
+.energy-bars .tier-dot {
+  align-self: center;
+  width: 6px;
+  height: 6px;
+  margin-left: 3px;
+  border-radius: 50%;
+  background: var(--tier);
+}
+
+.scale-legend .energy-bars { height: 10px; gap: 2px; }
+.scale-legend .energy-bars i { background: var(--tier); width: 3.5px; }
+
+.zero-station-symbol {
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px dashed var(--tier-amber);
+  color: color-mix(in srgb, var(--tier-amber) 70%, var(--text-primary, #18181b));
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.metric-tip {
+  position: fixed;
+  z-index: 1000;
+  box-sizing: border-box;
+  width: min(304px, 100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow: auto;
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--felt-border, #e2e8f0);
+  background: var(--felt-surface, #fff);
+  backdrop-filter: var(--felt-blur, blur(22px));
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16);
+  font-size: 11.5px;
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary, #52525b);
+}
+
+.metric-tip > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 3px;
+}
+
+.metric-tip .tip-head { margin: 0 0 6px; font-size: 12px; }
+.metric-tip strong { color: var(--text-primary, #18181b); }
+.metric-tip b { color: color-mix(in srgb, var(--tier, currentColor) 70%, var(--text-primary, #18181b)); }
+.metric-tip p { margin: 4px 0 0; }
+.metric-tip footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 3px;
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--felt-border, #e2e8f0);
+  font-size: 10px;
+}
+.metric-tip footer span { white-space: nowrap; }
 
 .empty-note {
   font-size: 10.5px;
