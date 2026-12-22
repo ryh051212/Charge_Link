@@ -17,7 +17,7 @@ import {
 import { AMAP_BASEMAP_OPTIONS } from '../config/basemaps.js'
 
 // Felt × Atlas 风格「需求分析」左侧悬浮岛（316px，随内容自适应高度，全通透雾化玻璃画布）：
-// 1. Tab 1「需求概览」：去冗余 KPI 与长排行，直接呈现「精简检索 + 196px 圆头分段大圆环（Atlas 冷色调色板）+ Felt/Stripe 风 24h 柱线融合走势」；
+// 1. Tab 1「需求概览」：检索、高需求网格排行、地区数据背景与 24h 走势；
 // 2. Tab 2「图层参数」：六边形边长滑块、基础空间图层开关、五类 POI 与高德底图/3D 控制。
 
 const props = defineProps({
@@ -81,6 +81,9 @@ const panelTabs = [
 ]
 const activeTab = ref('overview')
 const collapsed = ref(false)
+const hotGridOpen = ref(false)
+const hotGridToggleRef = ref(null)
+const hotGridDrawerRef = ref(null)
 const searchQuery = ref('')
 const dropdownOpen = ref(false)
 const activeSuggestionIndex = ref(-1)
@@ -135,14 +138,35 @@ function handleDocumentClick(event) {
   }
 }
 
+// 只响应左岛内的点击，地图操作不打断逐项对照。保留事件传播给搜索框的外部点击监听。
+function handlePanelClick(event) {
+  if (!hotGridOpen.value) return
+  if (hotGridToggleRef.value?.contains(event.target) || hotGridDrawerRef.value?.contains(event.target)) return
+  hotGridOpen.value = false
+}
+
+function handleHotGridEscape(event) {
+  if (!hotGridOpen.value || event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return
+  if (document.querySelector('[role="dialog"][aria-modal="true"]')) return
+  if (hotGridDrawerRef.value?.contains(document.activeElement)) hotGridToggleRef.value?.focus()
+  hotGridOpen.value = false
+  event.preventDefault()
+}
+
+watch([activeTab, collapsed], () => {
+  hotGridOpen.value = false
+})
+
 onMounted(() => {
   document.addEventListener('click', handleDocumentClick)
+  document.addEventListener('keydown', handleHotGridEscape)
 })
 
 onBeforeUnmount(() => {
   activeResizeCleanup?.()
   activeResizeCleanup = null
   document.removeEventListener('click', handleDocumentClick)
+  document.removeEventListener('keydown', handleHotGridEscape)
 })
 
 const ctx = computed(() => props.panelContext || {})
@@ -150,7 +174,11 @@ const gridDetail = computed(() => ctx.value.gridDetail || null)
 const demandSnapshot = computed(() => ctx.value.demandSnapshot || null)
 const hexGridStats = computed(() => ctx.value.hexGridStats || null)
 
-const topDemandGrids = computed(() => (ctx.value.topDemandGrids || []).slice(0, 3))
+const topDemandGrids = computed(() => (ctx.value.topDemandGrids || []).slice(0, 10))
+
+function formatDemandIndex(value) {
+  return Number.isFinite(value) ? value.toFixed(1) : '—'
+}
 
 const dayTypeLabel = computed(() => DAY_TYPE_LABELS[props.dayType] || '工作日')
 const timePeriodLabel = computed(() => TIME_PERIOD_LABELS[props.timePeriod] || '上午')
@@ -520,6 +548,7 @@ function handleHexRangeInput(event) {
     :class="{ 'is-resizing': isResizing }"
     :style="islandStyle"
     aria-label="需求分析左侧悬浮面板"
+    @click.capture="handlePanelClick"
   >
     <header class="island-header">
       <div class="brand-row">
@@ -656,30 +685,61 @@ function handleHexRangeInput(event) {
       </div>
 
       <section class="hot-grid-section" aria-labelledby="hot-grid-heading">
-        <h3 id="hot-grid-heading" class="block-title">高需求网格</h3>
-        <ol v-if="topDemandGrids.length" class="hot-grid-list">
-          <li v-for="item in topDemandGrids" :key="item.gridId">
-            <button
-              type="button"
-              class="hot-grid-btn"
-              :aria-current="item.gridId === props.selectedGrid?.gridId ? 'true' : undefined"
-              :aria-label="`定位 ${item.gridId}，相对需求指数 ${item.demandIndex.toFixed(1)}`"
-              @click="emit('focus-grid', item.gridSummary)"
-            >
-              <span>{{ item.gridId }}</span>
-              <strong>
-                {{ item.demandIndex.toFixed(1) }}
-              </strong>
-            </button>
-          </li>
-        </ol>
-        <div v-else-if="ctx.poiError" class="hot-grid-status">
-          需求数据暂不可用
-          <button type="button" class="hot-grid-retry" @click="emit('retry-pois')">重试</button>
+        <div class="block-head">
+          <h3 id="hot-grid-heading" class="block-title">高需求网格</h3>
+          <button
+            ref="hotGridToggleRef"
+            type="button"
+            class="hot-grid-toggle"
+            aria-controls="hot-grid-drawer"
+            :aria-expanded="hotGridOpen"
+            :aria-label="hotGridOpen ? '收起高需求网格排行' : '展开高需求网格前十名'"
+            @click="hotGridOpen = !hotGridOpen"
+          >
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M3 8h10M8 3v10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            </svg>
+          </button>
         </div>
-        <p v-else class="hot-grid-status" role="status">
-          {{ demandSnapshot?.poisLoaded ? '当前情景暂无可排序网格' : '正在计算需求指数…' }}
-        </p>
+        <div
+          id="hot-grid-drawer"
+          ref="hotGridDrawerRef"
+          class="hot-grid-drawer"
+          :class="{ 'is-open': hotGridOpen }"
+          :inert="!hotGridOpen"
+          :aria-hidden="!hotGridOpen"
+        >
+          <div class="hot-grid-content">
+            <template v-if="topDemandGrids.length">
+              <div class="hot-grid-columns hot-grid-labels" aria-hidden="true">
+                <span>排名</span><span>网格</span><span>需求指数</span><span>主导功能</span>
+              </div>
+              <ol class="hot-grid-list">
+                <li v-for="(item, index) in topDemandGrids" :key="item.gridId">
+                  <button
+                    type="button"
+                    class="hot-grid-columns hot-grid-btn"
+                    :aria-current="item.gridId === props.selectedGrid?.gridId ? 'true' : undefined"
+                    :aria-label="`第 ${index + 1} 名，定位 ${item.gridId}，相对需求指数 ${formatDemandIndex(item.demandIndex)}，主导功能${item.dominantLabel || '未知'}`"
+                    @click="emit('focus-grid', item.gridSummary)"
+                  >
+                    <span class="hot-grid-rank">{{ index + 1 }}</span>
+                    <span>{{ item.gridId }}</span>
+                    <strong>{{ formatDemandIndex(item.demandIndex) }}</strong>
+                    <span class="hot-grid-zone" :title="item.dominantLabel">{{ item.dominantLabel || '—' }}</span>
+                  </button>
+                </li>
+              </ol>
+            </template>
+            <div v-else-if="ctx.poiError" class="hot-grid-status">
+              需求数据暂不可用
+              <button type="button" class="hot-grid-retry" @click="emit('retry-pois')">重试</button>
+            </div>
+            <p v-else class="hot-grid-status" role="status">
+              {{ demandSnapshot?.poisLoaded ? '当前情景暂无可排序网格' : '正在计算需求指数…' }}
+            </p>
+          </div>
+        </div>
       </section>
 
       <!-- 板块 1：地区数据背景（Atlas × Felt 196px 圆头大圆环） -->
@@ -1166,42 +1226,122 @@ function handleHexRangeInput(event) {
 }
 
 .hot-grid-section {
-  display: grid;
-  gap: 6px;
   flex-shrink: 0;
 }
 
-.hot-grid-list {
+.hot-grid-section .block-title {
+  color: var(--text-primary, #0f172a);
+}
+
+.hot-grid-toggle {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary, #475569);
+  cursor: pointer;
+}
+
+.hot-grid-toggle svg {
+  width: 16px;
+  height: 16px;
+  transition: transform 180ms ease;
+}
+
+.hot-grid-toggle[aria-expanded="true"] svg {
+  transform: rotate(45deg);
+}
+
+.hot-grid-drawer {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 200ms ease;
+}
+
+.hot-grid-drawer.is-open {
+  grid-template-rows: 1fr;
+}
+
+.hot-grid-content {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.hot-grid-list {
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
-.hot-grid-btn {
-  display: flex;
-  width: 100%;
-  min-height: 34px;
+.hot-grid-columns {
+  display: grid;
+  grid-template-columns: 26px minmax(48px, 1fr) 54px minmax(0, 1.4fr);
+  gap: 7px;
   align-items: center;
-  justify-content: space-between;
-  gap: 4px;
-  padding: 4px 6px;
-  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.10));
-  border-radius: 8px;
-  background: var(--felt-card, rgba(255, 255, 255, 0.6));
-  color: var(--text-primary, #0f172a);
+  padding: 0 6px;
+  text-align: right;
+}
+
+.hot-grid-columns > :first-child { text-align: center; }
+.hot-grid-columns > :nth-child(2) { text-align: left; }
+
+.hot-grid-labels {
+  height: 26px;
   font-size: 11px;
+  color: var(--text-muted, #64748b);
+  border-bottom: 1px solid var(--felt-border, rgba(15, 23, 42, 0.1));
+}
+
+.hot-grid-btn {
+  width: 100%;
+  min-height: 30px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary, #0f172a);
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
   cursor: pointer;
 }
 
-.hot-grid-btn strong { color: var(--accent, #2563eb); }
+.hot-grid-rank,
+.hot-grid-zone {
+  color: var(--text-secondary, #475569);
+  font-size: 11px;
+}
+
+.hot-grid-zone {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hot-grid-toggle:hover,
+.hot-grid-toggle[aria-expanded="true"],
 .hot-grid-btn:hover,
 .hot-grid-btn[aria-current="true"] {
-  border-color: var(--accent, #2563eb);
+  color: var(--accent, #2563eb);
   background: var(--accent-soft, rgba(37, 99, 235, 0.10));
+}
+
+.hot-grid-btn[aria-current="true"] {
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px var(--accent, #2563eb);
+}
+
+.hot-grid-toggle:focus-visible,
+.hot-grid-btn:focus-visible {
+  outline: 2px solid var(--accent, #2563eb);
+  outline-offset: -2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hot-grid-drawer,
+  .hot-grid-toggle svg { transition: none; }
 }
 
 .hot-grid-status {
