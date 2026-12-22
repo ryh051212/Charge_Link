@@ -61,6 +61,8 @@ test('spatialIndexPointsToHexGrid preserves null when POIs or stations are not l
   assert.equal(snapshot.poisLoaded, false)
   assert.equal(snapshot.stationsLoaded, false)
   assert.equal(detail.demandIndex, null)
+  assert.equal(detail.estimatedChargingVehicles, null)
+  assert.equal(detail.demandDecomposition, null)
   assert.equal(detail.poiCount, null)
   assert.equal(detail.stations, null)
 })
@@ -109,6 +111,11 @@ test('buildGridDemandSnapshot distinguishes known zero from missing and keeps fi
   assert.ok(homeNight.demandIndex > homeMorning.demandIndex, 'residential grid is higher at night than morning')
   assert.equal(emptyMorning.poiCount, 0)
   assert.equal(emptyMorning.demandIndex, 0)
+  assert.equal(emptyMorning.estimatedChargingVehicles, 0)
+  assert.equal(emptyMorning.demandDecomposition.length, 5)
+  assert.ok(emptyMorning.demandDecomposition.every(row => row.vehicles === 0 && row.sharePercent === 0))
+  assert.equal(workMorning.estimatedChargingVehicles, 226.59)
+  assert.equal(homeNight.estimatedChargingVehicles, 346.58)
   assert.equal(emptyMorning.stations.length, 0)
 })
 
@@ -327,12 +334,12 @@ test('getDistrictChargingDemandRadarData returns 4 periods across 5 functional a
   const workPt = weekdayAfternoon.points.find(p => p.categoryId === 'work')
   assert.equal(
     workPt.valueHundreds,
-    Number((PERIOD_CHARGING_DEMAND_VEHICLES.work.weekday.afternoon / 100).toFixed(2)),
+    PERIOD_CHARGING_DEMAND_VEHICLES.work.weekday.afternoon / 100,
   )
 
   const weekendAfternoon = weekend.series.find(s => s.id === 'afternoon')
   const resWeekendPt = weekendAfternoon.points.find(p => p.categoryId === 'residential')
-  assert.equal(resWeekendPt.valueHundreds, 4.51)
+  assert.equal(resWeekendPt.valueHundreds, 450.93 / 100)
   assert.ok(resWeekendPt.valueHundreds <= weekend.maxValueHundreds)
 })
 
@@ -373,7 +380,7 @@ test('getDistrictHourlyDemandCurve produces 24h S04-consistent curves and hour-t
         .reduce((sum, item) => sum + item.totalHundreds, 0)
       const radarPeriodTotal = radar.series.find(s => s.id === periodId).totalHundreds
       assert.ok(
-        Math.abs(hourPeriodSum - radarPeriodTotal) < 0.05,
+        Math.abs(hourPeriodSum - radarPeriodTotal) * curve.unitScale < 1e-8,
         `${dayType}/${periodId} hourly sum (${hourPeriodSum}) should match radar period total (${radarPeriodTotal})`,
       )
     }
@@ -383,6 +390,59 @@ test('getDistrictHourlyDemandCurve produces 24h S04-consistent curves and hour-t
   const weCurve = getDistrictHourlyDemandCurve('weekend')
   assert.equal(wdCurve.peakHour.hour, 18)
   assert.equal(weCurve.peakHour.hour, 15)
+})
+
+test('S04 八情景的车辆数、分解、线性指数、排名与六小时曲线、雷达图一致', () => {
+  const load = key => JSON.parse(fs.readFileSync(resolveAssetFile(key), 'utf8'))
+  const index = spatialIndexPointsToHexGrid(generateWeiduHexGrid(load('boundary'), 500), load('pois'), null)
+  for (const scale of [1, 2.35]) {
+    const options = { vehicleScaleFactor: scale }
+    let peak = 0
+    const peaks = new Set()
+    for (const day of ['weekday', 'weekend']) {
+      const curve = getDistrictHourlyDemandCurve(day, options)
+      const radar = getDistrictChargingDemandRadarData(day, options)
+      for (const period of radar.series) {
+        const snapshot = buildGridDemandSnapshot(index, day, period.id, options)
+        peaks.add(snapshot.globalPeak)
+        const details = [...snapshot.detailsByGridId.values()].sort((a, b) => b.demandIndex - a.demandIndex)
+        const hours = curve.hours.filter(h => h.periodId === period.id)
+        const sum = details.reduce((total, d) => total + d.estimatedChargingVehicles, 0)
+        assert.ok(Math.abs(sum - period.totalHundreds * radar.unitScale) < 1e-8)
+        assert.ok(Math.abs(sum - hours.reduce((total, h) => total + h.totalVehicles, 0)) < 1e-8)
+        for (const point of period.points) {
+          const vehicles = details.reduce((n, d) => n + d.demandDecomposition.find(c => c.id === point.categoryId).vehicles, 0)
+          const hourly = hours.reduce((n, h) => n + h.layers.find(c => c.categoryId === point.categoryId).vehicles, 0)
+          assert.ok(Math.abs(vehicles - point.vehicles) < 1e-8)
+          assert.ok(Math.abs(vehicles - hourly) < 1e-8)
+        }
+        for (const [i, detail] of details.entries()) {
+          const value = detail.estimatedChargingVehicles
+          peak = Math.max(peak, value)
+          assert.equal(detail.demandIndex, value / snapshot.globalPeak * 100)
+          assert.equal(detail.demandRank, 1 + details.filter(d => d.estimatedChargingVehicles > value).length)
+          if (i > 0) assert.ok(details[i - 1].estimatedChargingVehicles >= value)
+          assert.equal(detail.demandDecomposition.reduce((n, c) => n + c.vehicles, 0), value)
+          const percent = detail.demandDecomposition.reduce((n, c) => n + c.sharePercent, 0)
+          assert.ok(Math.abs(percent - (value > 0 ? 100 : 0)) < 1e-9)
+        }
+      }
+    }
+    assert.deepEqual([...peaks], [peak])
+  }
+})
+
+test('单类购物凌晨不再归零，密集网格按未截断计数分摊', () => {
+  const features = Array.from({ length: 30 }, (_, i) => ({
+    type: 'Feature', properties: { category: 'commercial' },
+    geometry: { type: 'Point', coordinates: [i < 20 ? 0.5 : 2.5, 0.5] },
+  }))
+  const index = spatialIndexPointsToHexGrid(SYNTHETIC_HEX_GRID, { type: 'FeatureCollection', features }, null)
+  const { detailsByGridId } = buildGridDemandSnapshot(index, 'weekday', 'early_morning')
+  const a = detailsByGridId.get('G_WORK')
+  const b = detailsByGridId.get('G_HOME')
+  assert.ok(Math.abs(a.estimatedChargingVehicles + b.estimatedChargingVehicles - 52.61) < 1e-10)
+  assert.equal(a.demandIndex, 2 * b.demandIndex)
 })
 
 test('getGridChargingDemandRadarData and getGridHourlyDemandCurve respond per hexagon and conserve district totals', () => {
@@ -418,6 +478,6 @@ test('getGridChargingDemandRadarData and getGridHourlyDemandCurve respond per he
   for (const [periodId, start, end] of sliceRanges) {
     const hourSum = curveA.hours.slice(start, end).reduce((s, h) => s + h.totalHundreds, 0)
     const radarTotal = radarA.series.find(s => s.id === periodId).totalHundreds
-    assert.ok(Math.abs(hourSum - radarTotal) < 0.08, `grid ${periodId} curve (${hourSum}) vs radar (${radarTotal})`)
+    assert.ok(Math.abs(hourSum - radarTotal) < 1e-8, `grid ${periodId} curve (${hourSum}) vs radar (${radarTotal})`)
   }
 })
