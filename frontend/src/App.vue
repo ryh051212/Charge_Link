@@ -371,7 +371,8 @@ const {
   handleUpdate3DPitch, handleApply3DCameraPreset, handleReset3DConfig, handleOpenFull24hGridView,
   handleOpenFull24hStationView, refreshServiceView, handleServiceMapContext, toggleSettings,
   selectGrid, openDemandGridAnalysis, returnToDemandGrid, scanAroundDemandGrid,
-  handlePanelContextChange, handleFocusStation, handleHoverStation, handleFocusGrid, handleRetryPois, handleRetryStations,
+  handlePanelContextChange, handleFocusStation, handleHoverStation, handleSelectGridPoiCategory,
+  handleFocusGrid, handleRetryPois, handleRetryStations,
   exportAnalysis, resetFilters,
 } = useMap3DAndView({
   activeTab, selectTab, regionEpoch, authUser, opsActive, opsShell,
@@ -577,6 +578,7 @@ onBeforeUnmount(() => {
             :pitch3d="current3DPitch"
             @close="handleCloseDemandDrawer" @focus-station="handleFocusStation"
             @hover-station="handleHoverStation"
+            @select-grid-poi-category="handleSelectGridPoiCategory"
             @open-grid-analysis="openDemandGridAnalysis" @update-3d-config="handleUpdate3DConfig"
             @update-3d-pitch="handleUpdate3DPitch" @apply-3d-preset="handleApply3DCameraPreset"
             @reset-3d-config="handleReset3DConfig"
