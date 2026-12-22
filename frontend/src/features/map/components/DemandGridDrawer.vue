@@ -18,14 +18,6 @@ import {
 // 1. 仅在选中六边形网格时于右侧滑出（不遮挡地图与右下角图例），集中呈现需求指数 Hero、核心 KPI、格内充电站清单与五类功能占比条；
 // 2. 与左侧 DemandLeftIsland 保持统一的 Atlas × Felt 冷色调色板与雾化玻璃层级，并支持左边缘调宽。
 
-const EDITORIAL_CATEGORY_COLORS = {
-  residential: 'var(--chart-c1, #2563eb)',
-  work: 'var(--chart-c2, #6366f1)',
-  commercial: 'var(--chart-c3, #0ea5e9)',
-  public_service: 'var(--chart-c4, #14b8a6)',
-  leisure: 'var(--chart-c5, #94a3b8)',
-}
-
 const props = defineProps({
   selectedGrid: {
     type: Object,
@@ -69,6 +61,7 @@ const emit = defineEmits([
   'close',
   'focus-station',
   'hover-station',
+  'select-grid-poi-category',
   'open-grid-analysis',
   'update-3d-config',
   'update-3d-pitch',
@@ -95,7 +88,6 @@ watch(
 watch(
   () => props.selectedGrid?.gridId || '',
   (nextGridId) => {
-    hoveredCatId.value = ''
     if (nextGridId && props.activeTab === 'demand') {
       activeSubTab.value = 'grid'
     }
@@ -326,24 +318,43 @@ watch(activeTip, (key, _, onCleanup) => {
 onBeforeUnmount(closeTip)
 
 const hoveredCatId = ref('')
+const activePoiCategoryId = ref('')
+const canSelectGridPoi = computed(() => (
+  props.activeTab === 'demand' && !props.is3dMode && activeSubTab.value === 'grid'
+  && Boolean(props.selectedGrid?.gridId) && props.selectedGrid.gridId === props.gridDetail?.gridId
+))
+
+function toggleGridPoiCategory(cat) {
+  if (!canSelectGridPoi.value || !(cat.poiCount > 0)) return
+  activePoiCategoryId.value = activePoiCategoryId.value === cat.id ? '' : cat.id
+  emit('select-grid-poi-category', activePoiCategoryId.value)
+}
+
+function resetGridPoiCategory() {
+  hoveredCatId.value = ''
+  activePoiCategoryId.value = ''
+  emit('select-grid-poi-category', '')
+}
+
+watch([
+  () => props.selectedGrid?.gridId, () => props.gridDetail?.pois,
+  () => props.activeTab, () => props.is3dMode, activeSubTab,
+], resetGridPoiCategory)
+onBeforeUnmount(resetGridPoiCategory)
 
 const totalPoiInBreakdown = computed(() => {
   const rows = props.gridDetail?.categoryBreakdown || []
-  return rows.reduce((sum, row) => sum + (row.count || 0), 0)
+  if (rows.some(row => !Number.isFinite(row.count))) return null
+  return rows.reduce((sum, row) => sum + row.count, 0)
 })
 
 const categoryBreakdown = computed(() => {
   const rows = props.gridDetail?.categoryBreakdown || []
   const total = totalPoiInBreakdown.value
   return rows.map(row => {
-    const poiCount = row.count ?? 0
-    const poiSharePct = total > 0 ? (poiCount / total) * 100 : 0
-    return {
-      ...row,
-      editorialColor: EDITORIAL_CATEGORY_COLORS[row.id] || row.color || '#2563eb',
-      poiCount,
-      poiSharePct,
-    }
+    const poiCount = Number.isFinite(row.count) ? row.count : null
+    const poiSharePct = total > 0 && poiCount != null ? (poiCount / total) * 100 : null
+    return { ...row, poiCount, poiSharePct }
   })
 })
 
@@ -351,10 +362,8 @@ const activeCategorySegments = computed(() => (
   categoryBreakdown.value.filter(cat => cat.poiCount > 0)
 ))
 
-const hoveredCategory = computed(() => (
-  hoveredCatId.value
-    ? categoryBreakdown.value.find(cat => cat.id === hoveredCatId.value) || null
-    : null
+const previewCategory = computed(() => (
+  categoryBreakdown.value.find(cat => cat.id === (hoveredCatId.value || activePoiCategoryId.value))
 ))
 
 const periodLabel = computed(() => (
@@ -895,7 +904,7 @@ const periodLabel = computed(() => (
       </section>
 
       <!-- 4. 五类功能构成：100% 胶囊分段占比条 + 交互式标签矩阵 -->
-      <section v-if="categoryBreakdown.length > 0" class="drawer-section">
+      <section v-if="categoryBreakdown.length > 0" class="drawer-section" :class="{ 'has-grid-pois': activePoiCategoryId }">
         <div class="section-head">
           <h3 class="section-title">
             <svg class="sec-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
@@ -905,9 +914,11 @@ const periodLabel = computed(() => (
             <span>五类功能构成</span>
           </h3>
           <span class="section-meta">
-            <template v-if="hoveredCategory">
-              {{ hoveredCategory.label }} · {{ hoveredCategory.poiCount }} 处（{{ hoveredCategory.poiSharePct.toFixed(0) }}%）
+            <template v-if="previewCategory">
+              {{ previewCategory.label }} · {{ previewCategory.poiCount }} 处
+              <template v-if="previewCategory.poiSharePct != null">（{{ previewCategory.poiSharePct.toFixed(0) }}%）</template>
             </template>
+            <template v-else-if="totalPoiInBreakdown == null">POI 数据未就绪</template>
             <template v-else>
               {{ totalPoiInBreakdown > 0 ? `共 ${totalPoiInBreakdown} 处 POI` : '暂无 POI' }}
             </template>
@@ -917,47 +928,46 @@ const periodLabel = computed(() => (
         <div
           v-if="activeCategorySegments.length > 0"
           class="mix-stack-bar"
-          role="img"
-          :aria-label="`格内五类功能占比条，共 ${totalPoiInBreakdown} 处 POI`"
+          role="group"
+          aria-label="按功能占比切换格内 POI"
         >
-          <span
+          <button
             v-for="seg in activeCategorySegments"
             :key="seg.id"
+            type="button"
             class="mix-stack-seg"
-            :class="{
-              'is-hovered': hoveredCatId === seg.id,
-              'is-dimmed': hoveredCatId && hoveredCatId !== seg.id,
-            }"
-            :style="{
-              flexGrow: seg.poiCount,
-              backgroundColor: seg.editorialColor,
-            }"
-            :title="`${seg.label}：${seg.poiCount} 处（${seg.poiSharePct.toFixed(1)}%）`"
+            :class="{ 'is-hovered': hoveredCatId === seg.id }"
+            :style="{ flexGrow: seg.poiCount, backgroundColor: seg.color }"
+            :disabled="!canSelectGridPoi"
+            :aria-pressed="activePoiCategoryId === seg.id"
+            :aria-label="`${seg.label}：${seg.poiCount} 处 POI`"
+            :title="`${seg.label}：${seg.poiCount} 处（${formatMetric(seg.poiSharePct, '%')}）`"
+            @click="toggleGridPoiCategory(seg)"
             @mouseenter="hoveredCatId = seg.id"
             @mouseleave="hoveredCatId = ''"
-          ></span>
+          ></button>
         </div>
         <div v-else class="mix-stack-empty" aria-hidden="true"></div>
 
-        <div class="mix-chip-grid" role="list" aria-label="五类功能构成明细">
-          <div
+        <div class="mix-chip-grid" role="group" aria-label="按功能类别切换格内 POI">
+          <button
             v-for="cat in categoryBreakdown"
             :key="cat.id"
-            role="listitem"
+            type="button"
             class="mix-chip"
-            :class="{
-              'is-hovered': hoveredCatId === cat.id,
-              'is-dimmed': hoveredCatId && hoveredCatId !== cat.id,
-              'is-zero': cat.poiCount === 0,
-            }"
-            @mouseenter="hoveredCatId = cat.id"
+            :class="{ 'is-hovered': hoveredCatId === cat.id }"
+            :style="{ '--poi-color': cat.color }"
+            :disabled="cat.poiCount === 0 || cat.poiCount == null || !canSelectGridPoi"
+            :aria-pressed="activePoiCategoryId === cat.id"
+            @click="toggleGridPoiCategory(cat)"
+            @mouseenter="hoveredCatId = cat.poiCount > 0 ? cat.id : ''"
             @mouseleave="hoveredCatId = ''"
           >
-            <span class="mix-chip-swatch" :style="{ backgroundColor: cat.editorialColor }"></span>
+            <span class="mix-chip-swatch"></span>
             <span class="mix-chip-name">{{ cat.label }}</span>
-            <strong class="mix-chip-val">{{ cat.poiCount }}</strong>
-            <span v-if="cat.poiCount > 0" class="mix-chip-pct">{{ Math.round(cat.poiSharePct) }}%</span>
-          </div>
+            <strong class="mix-chip-val">{{ cat.poiCount ?? '—' }}</strong>
+            <span v-if="cat.poiCount > 0 && cat.poiSharePct != null" class="mix-chip-pct">{{ Math.round(cat.poiSharePct) }}%</span>
+          </button>
         </div>
       </section>
     </div>
@@ -1524,28 +1534,36 @@ button.metric-item:focus-visible,
 .mix-stack-bar {
   display: flex;
   align-items: stretch;
-  gap: 2.5px;
-  height: 10px;
-  padding: 1.5px;
+  gap: 3px;
+  height: 16px;
+  padding: 2px;
   border-radius: 999px;
-  background: rgba(15, 23, 42, 0.055);
+  background: var(--felt-border-subtle, rgba(15, 23, 42, 0.055));
 }
 
 .mix-stack-seg {
   flex: 1 1 0;
   min-width: 7px;
+  padding: 0;
+  border: 0;
   border-radius: 999px;
   cursor: pointer;
   transition: transform 0.16s ease, opacity 0.16s ease, filter 0.16s ease;
 }
 
-.mix-stack-seg.is-hovered {
+.mix-stack-seg.is-hovered,
+.mix-stack-seg[aria-pressed="true"] {
   transform: scaleY(1.22);
   filter: saturate(1.12);
 }
 
-.mix-stack-seg.is-dimmed {
-  opacity: 0.3;
+.has-grid-pois .mix-stack-seg[aria-pressed="false"]:not(.is-hovered) { opacity: 0.45; }
+.has-grid-pois .mix-chip[aria-pressed="false"]:not(.is-hovered) { opacity: 0.7; }
+
+.mix-stack-seg:focus-visible,
+.mix-chip:focus-visible {
+  outline: 2px solid var(--accent, #2563eb);
+  outline-offset: 2px;
 }
 
 .mix-stack-empty {
@@ -1566,53 +1584,50 @@ button.metric-item:focus-visible,
   gap: 5px;
   padding: 3.5px 8px;
   border-radius: 999px;
-  border: 1px solid rgba(15, 23, 42, 0.075);
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.075));
   background: var(--felt-card, rgba(255, 255, 255, 0.56));
+  font: inherit;
   font-size: 10.5px;
   line-height: 1.2;
-  color: #334155;
+  color: var(--text-secondary, #334155);
   cursor: pointer;
   transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease, transform 0.14s ease;
 }
 
 .mix-chip.is-hovered,
-.mix-chip:hover {
-  background: rgba(255, 255, 255, 0.92);
-  border-color: rgba(37, 99, 235, 0.32);
-  transform: translateY(-0.5px);
+.mix-chip[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--poi-color) 14%, var(--felt-card, #fff));
+  border-color: var(--poi-color);
 }
 
-.mix-chip.is-dimmed {
-  opacity: 0.42;
-}
+.mix-chip[aria-pressed="true"] { box-shadow: inset 0 0 0 1px var(--poi-color); }
+.mix-chip:disabled, .mix-stack-seg:disabled { cursor: not-allowed; }
+.mix-chip:disabled { opacity: 0.52; }
 
-.mix-chip.is-zero {
-  opacity: 0.52;
-  background: rgba(255, 255, 255, 0.32);
+@media (prefers-reduced-motion: reduce) {
+  .mix-chip, .mix-stack-seg { transition: none; }
 }
 
 .mix-chip-swatch {
+  background: var(--poi-color);
   width: 7px;
   height: 7px;
   border-radius: 2.5px;
   flex-shrink: 0;
 }
 
-.mix-chip-name {
-  font-weight: 500;
-  color: #334155;
-}
+.mix-chip-name { font-weight: 500; }
 
 .mix-chip-val {
   font-weight: 700;
-  color: #0f172a;
+  color: var(--text-primary, #0f172a);
   font-variant-numeric: tabular-nums;
 }
 
 .mix-chip-pct {
   font-size: 9.8px;
   font-weight: 600;
-  color: #64748b;
+  color: var(--text-muted, #64748b);
   font-variant-numeric: tabular-nums;
 }
 

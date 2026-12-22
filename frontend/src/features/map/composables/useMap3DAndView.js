@@ -305,6 +305,10 @@ export function useMap3DAndView({
     demandMapRef.value?.highlightDemandStation(station)
   }
 
+  function handleSelectGridPoiCategory(categoryId) {
+    demandMapRef.value?.setDemandGridPoiCategory(categoryId)
+  }
+
   // 热点定位恢复网格显示，选中后打开格内信息页。
   async function handleFocusGrid(gridSummary) {
     demandMapRef.value?.focusGrid(gridSummary, { showGrid: true })
@@ -360,7 +364,8 @@ export function useMap3DAndView({
     handleUpdate3DPitch, handleApply3DCameraPreset, handleReset3DConfig, handleOpenFull24hGridView,
     handleOpenFull24hStationView, refreshServiceView, handleServiceMapContext, toggleSettings,
     selectGrid, openDemandGridAnalysis, returnToDemandGrid, scanAroundDemandGrid,
-    handlePanelContextChange, handleFocusStation, handleHoverStation, handleFocusGrid, handleRetryPois, handleRetryStations,
+    handlePanelContextChange, handleFocusStation, handleHoverStation, handleSelectGridPoiCategory,
+    handleFocusGrid, handleRetryPois, handleRetryStations,
     exportAnalysis, resetFilters,
   }
 }

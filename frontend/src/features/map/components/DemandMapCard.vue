@@ -1784,6 +1784,7 @@ defineExpose({
   focusGrid,
   focusStation,
   highlightDemandStation: demandLayers.highlightDemandStation,
+  setDemandGridPoiCategory: demandLayers.setDemandGridPoiCategory,
   focus3DStation,
   flyToCoordinates,
   focusServiceStation,
@@ -4275,6 +4276,41 @@ onBeforeUnmount(() => {
 :global(:root[data-theme="dark"]) .pnc-meta,
 :global(:root[data-theme="dark"]) .pnc-hint {
   color: #94a3b8;
+}
+
+.map-canvas :deep(.demand-grid-poi-pin) {
+  position: relative;
+  box-sizing: border-box;
+  width: 13px;
+  height: 13px;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.48);
+  cursor: help;
+}
+
+.map-canvas :deep(.demand-grid-poi-pin span) {
+  display: none;
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: #fff;
+  color: #0f172a;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.24);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.map-canvas :deep(.demand-grid-poi-pin:hover span) { display: block; }
+[data-theme="dark"] .map-canvas :deep(.demand-grid-poi-pin) { border-color: #0f172a; }
+[data-theme="dark"] .map-canvas :deep(.demand-grid-poi-pin span) {
+  background: #1e293b;
+  color: #f8fafc;
 }
 
 /* 选格站点由高德挂载到地图容器内；外盒尺寸固定，放大时保持中心锚点。 */

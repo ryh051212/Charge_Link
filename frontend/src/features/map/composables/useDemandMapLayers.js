@@ -230,6 +230,59 @@ export function useDemandMapLayers({
 
   const stopGridStationPins = watch(visibleGridStations, syncGridStationPins, { immediate: true })
 
+  // 格内详情只保留 id、名称和类别；坐标从同一空间索引按格取回，不能仅凭名称或 id 跨格匹配。
+  const gridPoiPoints = computed(() => {
+    const gridId = selectedGridDetail.value?.gridId
+    const points = spatialGridIndex.value?.searchablePoints
+    if (!gridId || !Array.isArray(points)) return []
+    return points.filter(point => point.kind === 'poi' && point.gridId === gridId)
+  })
+
+  let gridPoiPins = []
+  function clearGridPoiPins() {
+    if (!gridPoiPins.length) return
+    getMap()?.remove(gridPoiPins)
+    gridPoiPins = []
+  }
+
+  function setDemandGridPoiCategory(categoryId) {
+    clearGridPoiPins()
+    if (!Object.hasOwn(POI_COLOR_BY_CATEGORY, categoryId) || !mapLoaded?.value || isUnmounted()) return
+    if (!isDemandTab.value || is3DMode.value) return
+    const map = getMap()
+    const AMapRef = getAMap()
+    const detail = selectedGridDetail.value
+    if (!map || !AMapRef || !detail?.poisLoaded || !Array.isArray(detail.pois)) return
+
+    const ids = new Set(detail.pois.filter(poi => poi.category === categoryId).map(poi => poi.id))
+    if (!ids.size) return
+    for (const point of gridPoiPoints.value) {
+      if (point.category !== categoryId || !ids.has(point.id)) continue
+      const { lng, lat } = point
+      if (!Number.isFinite(lng) || !Number.isFinite(lat) || Math.abs(lng) > 180 || Math.abs(lat) > 90) continue
+      const content = document.createElement('div')
+      content.className = 'demand-grid-poi-pin'
+      content.style.backgroundColor = POI_COLOR_BY_CATEGORY[categoryId]
+      const label = document.createElement('span')
+      label.textContent = point.name || point.categoryLabel || '兴趣点'
+      content.append(label)
+      // 标签仅由 CSS 悬停控制，不在标点上注册额外的 SDK 事件。
+      gridPoiPins.push(new AMapRef.Marker({
+        position: toMapCoordinate([lng, lat], 'street'),
+        content,
+        anchor: 'center',
+        zIndex: 180,
+        bubble: false,
+      }))
+    }
+    if (gridPoiPins.length) map.add(gridPoiPins)
+  }
+
+  const stopGridPoiPins = watch([
+    () => selectedGrid()?.gridId, () => selectedGridDetail.value?.pois,
+    () => mapLoaded?.value, () => isDemandTab?.value, () => is3DMode?.value, regionId,
+  ], clearGridPoiPins)
+
   const topDemandGrids = computed(() => (
     buildTopDemandGrids(rawHexGridWgs84.value, demandSnapshot.value, { limit: 20 })
   ))
@@ -748,6 +801,7 @@ export function useDemandMapLayers({
   )
 
   function resetDemandOverlaysForRegionChange() {
+    clearGridPoiPins()
     clearGridStationPins()
     boundaryAbortController?.abort()
     boundaryAbortController = null
@@ -776,6 +830,8 @@ export function useDemandMapLayers({
   }
 
   function dispose() {
+    stopGridPoiPins()
+    clearGridPoiPins()
     stopGridStationPins()
     clearGridStationPins()
     boundaryAbortController?.abort()
@@ -820,6 +876,7 @@ export function useDemandMapLayers({
     siteAnalysis,
     selectedGridDetail,
     highlightDemandStation,
+    setDemandGridPoiCategory,
     topDemandGrids,
     showDemandScale,
     demandScaleGradient,
