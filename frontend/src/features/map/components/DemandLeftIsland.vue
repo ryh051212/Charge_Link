@@ -10,6 +10,7 @@ import {
   TIME_PERIOD_LABELS,
 } from '../models/gridDemand.js'
 import {
+  HEX_SIDE_LARGE_MAX_M,
   HEX_SIDE_MAX_M,
   HEX_SIDE_MIN_M,
   HEX_SIDE_STEP_M,
@@ -45,6 +46,10 @@ const props = defineProps({
   regionName: {
     type: String,
     default: '魏都区',
+  },
+  evTotalVehicles: {
+    type: Number,
+    default: null,
   },
 })
 
@@ -399,8 +404,8 @@ const isGridCurveMode = computed(() => curveScope.value === 'grid' && hasGridCur
 
 const curveData = computed(() => (
   isGridCurveMode.value
-    ? getGridHourlyDemandCurve(gridDetail.value, props.dayType)
-    : getDistrictHourlyDemandCurve(props.dayType)
+    ? getGridHourlyDemandCurve(gridDetail.value, props.dayType, { evTotalVehicles: props.evTotalVehicles })
+    : getDistrictHourlyDemandCurve(props.dayType, { evTotalVehicles: props.evTotalVehicles })
 ))
 
 const activeHour = computed(() => (
@@ -517,6 +522,10 @@ function handleCurveClick(event) {
   const h = resolveHourFromPointer(event)
   if (h != null) emit('change-hour', h)
 }
+
+const hexSideMaxM = computed(() => (
+  ctx.value.allowLargeScale ? HEX_SIDE_LARGE_MAX_M : HEX_SIDE_MAX_M
+))
 
 function handleHexRangeInput(event) {
   const nextVal = Number(event.target.value)
@@ -782,7 +791,7 @@ function handleHexRangeInput(event) {
             class="hero-ring-svg"
             viewBox="0 0 216 216"
             role="img"
-            :aria-label="isGridRingMode ? `${props.selectedGrid?.gridId} 五类功能区车主分布圆环` : '魏都全区五类功能区车主分布圆环'"
+            :aria-label="isGridRingMode ? `${props.selectedGrid?.gridId} 五类功能区车主分布圆环` : `${props.regionName}全区五类功能区车主分布圆环`"
           >
             <!-- 外圈精密刻度细环 -->
             <circle
@@ -928,15 +937,15 @@ function handleHexRangeInput(event) {
             class="hex-slider"
             aria-label="调整六边形网格边长"
             :min="HEX_SIDE_MIN_M"
-            :max="HEX_SIDE_MAX_M"
+            :max="hexSideMaxM"
             :step="HEX_SIDE_STEP_M"
             :value="ctx.hexSideLengthM ?? 500"
             @input="handleHexRangeInput"
           />
           <div class="slider-scale">
             <span>{{ HEX_SIDE_MIN_M }}m</span>
-            <span>{{ Math.round((HEX_SIDE_MIN_M + HEX_SIDE_MAX_M) / 2) }}m</span>
-            <span>{{ HEX_SIDE_MAX_M }}m</span>
+            <span>{{ Math.round((HEX_SIDE_MIN_M + hexSideMaxM) / 2) }}m</span>
+            <span>{{ hexSideMaxM }}m</span>
           </div>
         </div>
       </section>

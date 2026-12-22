@@ -6,7 +6,7 @@ import pytest
 from backend import ai, demand, region_ai_intake, region_intake
 
 
-@pytest.mark.parametrize("limit,before,after,blind", [(8, 96.4, 97.8, 24), (10, 97.9, 99.0, 22)])
+@pytest.mark.parametrize("limit,before,after,blind", [(8, 97.3, 98.4, 24), (10, 98.5, 99.3, 22)])
 def test_weidu_fixed_pair(limit, before, after, blind):
     scenario, raw, error = ai._load_l01_scenario_json("weekday_morning", region="weidu")
     assert not error

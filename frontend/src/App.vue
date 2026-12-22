@@ -556,7 +556,7 @@ onBeforeUnmount(() => {
           <DemandLeftIsland
             v-bind="{ dayType, timePeriod, activeHour: analysisHour }"
             :selected-grid="selectedGrid" :panel-context="gridPanelContext"
-            :region-name="activeRegionMeta?.name || '魏都区'" :operational-impact="operationalImpact"
+            :region-name="activeRegionMeta?.name || '魏都区'" :ev-total-vehicles="activeRegionEvTotal" :operational-impact="operationalImpact"
             @change-hour="changeAnalysisHour" @focus-grid="handleFocusGrid"
             @select-search-suggestion="handleSelectSearchSuggestion"
             @open-full-24h="handleOpenFull24hGridView" @change-hex-side="handleChangeHexSide"

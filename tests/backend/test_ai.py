@@ -114,13 +114,14 @@ def test_search_local_places_finds_xuchang_university():
 
 
 def test_demand_snapshot_matches_frontend_model():
-    """后端 500m 需求快照应与前端 gridDemand.js 严格同口径（182 格、均值 7.1、H114 最高 31.0）。"""
+    """魏都区 500m 网格按 S04 车辆数归一化，工作日上午 H149 最高。"""
     snap = get_scenario_demand_snapshot("weekday_morning")
     assert snap["ok"] is True
     assert snap["total_grid_count"] == 182
-    assert snap["district_mean_index"] == 7.1
-    assert snap["details_by_grid_id"]["H114"]["demand_index"] == 31.0
-    assert snap["details_by_grid_id"]["H149"]["demand_index"] == 30.4
+    assert snap["district_mean_index"] == 6.3
+    assert round(snap["details_by_grid_id"]["H114"]["demand_index"], 1) == 26.4
+    assert round(snap["details_by_grid_id"]["H149"]["demand_index"], 1) == 55.2
+    assert snap["details_by_grid_id"]["H149"]["demand_rank"] == 1
 
 
 def test_ai_chat_fly_to_tool_call_flow(monkeypatch):
@@ -177,19 +178,19 @@ def test_ai_chat_fly_to_tool_call_flow(monkeypatch):
 
 
 def test_run_siting_plan_for_ai_real_scenario_uses_demand_weights():
-    """真实 L01 数据加权选址：应与前端工作台口径完全对齐（97.8527% -> 99.0543%，优先选中 zone_center_B）。"""
+    """真实 L01 按 S04 相对需求加权，优先选中 zone_center_B。"""
     plan = ai_module.run_siting_plan_for_ai(max_stations=2, scenario="weekday_morning")
     assert plan["ok"] is True
     assert plan["scenario"] == "weekday_morning"
     assert plan["demand_weighted"] is True
     assert plan["demand_basis"] == "estimated_demand"
-    assert plan["baseline_coverage_rate"] == 0.978527
-    assert plan["final_coverage_rate"] == 0.990543
+    assert plan["baseline_coverage_rate"] == 0.984979
+    assert plan["final_coverage_rate"] == 0.994124
     assert len(plan["sites"]) == 2
     assert plan["sites"][0]["id"] == "zone_center_B"
-    assert plan["sites"][0]["marginal_gain"] == 14.8
+    assert plan["sites"][0]["marginal_gain"] == 9.4781
     assert plan["sites"][1]["id"] == "zone_north_A"
-    assert plan["sites"][1]["marginal_gain"] == 0.7
+    assert plan["sites"][1]["marginal_gain"] == 0.9663
 
 
 def test_query_nearby_stations_for_ai_geojson_fallback(monkeypatch):
@@ -213,7 +214,7 @@ def test_inspect_grid_demand_for_ai_ranking_and_place():
     assert blind["ok"] is True
     assert blind["mode"] == "ranking"
     assert blind["grids"][0]["grid_id"] == "H118"
-    assert blind["grids"][0]["demand_index"] == 14.8
+    assert round(blind["grids"][0]["demand_index"], 4) == 9.4781
     assert blind["grids"][0]["baseline_covered"] is False
 
     single = ai_module.inspect_grid_demand_for_ai(scenario="weekday_morning", keyword="许昌学院")
@@ -305,7 +306,7 @@ def test_ai_chat_siting_plan_and_save_plan_flow(monkeypatch):
     assert saved_act["id"] == 88
     assert saved_act["name"] == "早高峰双站补盲"
     assert captured_create["selected_candidate_ids"] == ["zone_center_B", "zone_north_A"]
-    assert captured_create["coverage_rate"] == 0.990543
+    assert captured_create["coverage_rate"] == 0.994124
 
 
 def test_ai_chat_siting_plan_empty_second_reply_does_not_crash(monkeypatch):

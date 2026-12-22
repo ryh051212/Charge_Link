@@ -1,6 +1,6 @@
 // 六边形网格需求指数与格内要素统计模型（纯 JS 模块，零 Vue/DOM 依赖）：
 // 1. 将五类高德 POI 与充电站点按 WGS84 坐标点落入正六边形网格；
-// 2. 基于五类 POI 活动强度、公共充电系数与「日型 × 时段」出行充电分布，计算固定 0~100 相对需求指数；
+// 2. 按五类 POI 区内份额分摊 S04 时段充电车辆数，以八个情景的共同峰值计算相对指数；
 // 3. 严格区分「未加载/缺失（null）」与「已知为零（0）」，不把未知状态静默填成 0。
 
 import { pointInPolygonRings } from './hexGrid.js'
@@ -25,6 +25,8 @@ const CATEGORY_IDS = POI_CATEGORIES.map(cat => cat.id)
 
 // 当前需求与供给情景版本号（对应 Cl资产整理/99_新数据待整理/魏都区缺失数据情景模拟_S04_20261122）
 export const SCENARIO_VERSION = 'S04_20261122'
+// 13311.1 是地区保有量缩放基准；约 12906.96 是 S04 私人纯电车主分配总量。
+// 相差约 404.14 辆，不把差额计入充电需求，也不推断差额的车辆构成。
 export const DEFAULT_EV_TOTAL_VEHICLES = 13311.1
 
 // 根据目标研究区电动车保有量计算相对于基准规模（13,311.1 辆）的缩放比例；未提供时保持 1
@@ -36,7 +38,7 @@ export function resolveRegionVehicleScaleFactor(evTotalVehicles = null) {
 }
 
 // S04 五类功能 × 工作日/周末 × 四时段活动强度权重 A(k, d, t)
-// 来源：01b_四时段活动强度权重表.csv（用于各六边形内部动态分配权重 w(i,k,d,t)，取代旧版等权 0.20）
+// 来源：01b_四时段活动强度权重表.csv（dynamicWeights 只描述格内活动结构，不参与热力评分）
 export const ACTIVITY_INTENSITY_WEIGHT = {
   residential: {
     weekday: { early_morning: 1.0000, morning: 0.4167, afternoon: 0.3000, night: 0.8833 },
@@ -57,31 +59,6 @@ export const ACTIVITY_INTENSITY_WEIGHT = {
   public_service: {
     weekday: { early_morning: 0.2500, morning: 0.6167, afternoon: 0.8000, night: 0.2500 },
     weekend: { early_morning: 0.2500, morning: 0.6167, afternoon: 0.8000, night: 0.2500 },
-  },
-}
-
-// 各时段平均充电开始占比（%，基于原 24 小时情景按 00–05 / 06–11 / 12–17 / 18–23 四段均值汇总）
-// 注：属于教学与规划情景参数，不代表本地实测充电订单。
-export const PERIOD_CHARGING_START_PERCENT = {
-  residential: {
-    weekday: { early_morning: 1.17, morning: 2.50, afternoon: 3.83, night: 9.17 },
-    weekend: { early_morning: 1.17, morning: 2.17, afternoon: 5.17, night: 8.17 },
-  },
-  work: {
-    weekday: { early_morning: 0.17, morning: 7.67, afternoon: 7.33, night: 1.50 },
-    weekend: { early_morning: 0.17, morning: 5.17, afternoon: 8.67, night: 2.67 },
-  },
-  commercial: {
-    weekday: { early_morning: 0.00, morning: 2.33, afternoon: 8.67, night: 5.67 },
-    weekend: { early_morning: 0.00, morning: 2.33, afternoon: 9.67, night: 4.67 },
-  },
-  leisure: {
-    weekday: { early_morning: 0.00, morning: 1.83, afternoon: 8.50, night: 6.33 },
-    weekend: { early_morning: 0.00, morning: 2.17, afternoon: 9.33, night: 5.17 },
-  },
-  public_service: {
-    weekday: { early_morning: 1.33, morning: 6.17, afternoon: 6.50, night: 2.67 },
-    weekend: { early_morning: 1.33, morning: 5.50, afternoon: 7.17, night: 2.67 },
   },
 }
 
@@ -121,9 +98,9 @@ export const PERIOD_EV_OWNER_SCALE = {
   },
 }
 
-// 不同功能区的 2026 四时段公共充电车辆需求参数（单位：辆/次）
+// 不同功能区的 2026 四时段公共充电车辆需求参数（单位：辆/时段）
 // 来源：魏都区缺失数据情景模拟_S04_20261122/02_功能地块缺失属性与2026四时段需求_1260地块.csv（bev2026_wd_pub_ev_* / bev2026_we_pub_ev_* 汇总）
-// 合计：工作日全天 3,740.18 次，周末全天 3,995.24 次（与 校验结果.json 一致）。
+// 时段需求合计：工作日 3,740.18 辆，周末 3,995.24 辆，并非去重车主数或实测订单。
 export const PERIOD_CHARGING_DEMAND_VEHICLES = {
   residential: {
     weekday: { early_morning: 42.42, morning: 159.18, afternoon: 320.25, night: 346.58 },
@@ -209,10 +186,7 @@ export function getGridChargingStartsByPeriod(
   const shares = extractGridCategoryShares(gridDetail)
   const startsByPeriod = {}
   for (const period of TIME_PERIODS) {
-    startsByPeriod[period] = CATEGORY_IDS.reduce(
-      (sum, id) => sum + PERIOD_CHARGING_DEMAND_VEHICLES[id][safeDay][period] * scaleFactor * shares[id],
-      0,
-    )
+    startsByPeriod[period] = gridPeriodVehicles(shares, safeDay, period, scaleFactor)
   }
   return startsByPeriod
 }
@@ -238,18 +212,16 @@ export function getGridChargingDemandRadarData(
   const series = TIME_PERIODS.map(periodId => {
     const points = axes.map(axis => {
       const districtVehicles = (PERIOD_CHARGING_DEMAND_VEHICLES[axis.id]?.[safeDay]?.[periodId] ?? 0) * scaleFactor
-      const vehicles = Number((districtVehicles * (shares[axis.id] ?? 0)).toFixed(2))
+      const vehicles = districtVehicles * shares[axis.id]
       if (vehicles > maxAxisVal) maxAxisVal = vehicles
       return {
         categoryId: axis.id,
         categoryLabel: axis.label,
-        vehicles: Number(vehicles.toFixed(1)),
+        vehicles,
         valueHundreds: vehicles,
       }
     })
-    const totalHundreds = Number(
-      points.reduce((sum, pt) => sum + pt.valueHundreds, 0).toFixed(2),
-    )
+    const totalHundreds = points.reduce((sum, pt) => sum + pt.valueHundreds, 0)
     return {
       id: periodId,
       label: TIME_PERIOD_LABELS[periodId] || periodId,
@@ -294,18 +266,16 @@ export function getDistrictChargingDemandRadarData(dayType = 'weekday', { evTota
   const series = TIME_PERIODS.map(periodId => {
     const points = axes.map(axis => {
       const vehicles = (PERIOD_CHARGING_DEMAND_VEHICLES[axis.id]?.[safeDay]?.[periodId] ?? 0) * scaleFactor
-      const valueHundreds = Number((vehicles / unitScale).toFixed(2))
+      const valueHundreds = vehicles / unitScale
       if (valueHundreds > rawMaxHundreds) rawMaxHundreds = valueHundreds
       return {
         categoryId: axis.id,
         categoryLabel: axis.label,
-        vehicles: Number(vehicles.toFixed(1)),
+        vehicles,
         valueHundreds,
       }
     })
-    const totalHundreds = Number(
-      points.reduce((sum, pt) => sum + pt.valueHundreds, 0).toFixed(2),
-    )
+    const totalHundreds = points.reduce((sum, pt) => sum + pt.valueHundreds, 0)
     return {
       id: periodId,
       label: TIME_PERIOD_LABELS[periodId] || periodId,
@@ -375,6 +345,36 @@ export function getTimePeriodHourRange(timePeriod = 'morning') {
   return PERIOD_HOUR_RANGES[timePeriod] || PERIOD_HOUR_RANGES.morning
 }
 
+// 各类小时权重仅定义时段内形状。按六小时归一，保留原始精度到展示层再舍入。
+function buildChargingHours(day, scale, unitScale, shares = null) {
+  return TIME_PERIODS.flatMap(periodId => {
+    const { startHour, endHour } = PERIOD_HOUR_RANGES[periodId]
+    const profiles = POI_CATEGORIES.map(({ id, label, color }) => {
+      const weights = HOURLY_CHARGING_SHARE[id][day].slice(startHour, endHour + 1)
+      const sum = weights.reduce((total, value) => total + value, 0)
+      const demand = PERIOD_CHARGING_DEMAND_VEHICLES[id][day][periodId] * scale * (shares ? shares[id] : 1)
+      return { id, label, color, weights, factor: demand / sum }
+    })
+    return Array.from({ length: endHour - startHour + 1 }, (_, offset) => {
+      const hour = startHour + offset
+      let totalVehicles = 0
+      const layers = profiles.map(({ id, label, color, weights, factor }) => {
+        const vehicles = factor * weights[offset]
+        const y0 = totalVehicles / unitScale
+        totalVehicles += vehicles
+        return {
+          categoryId: id, categoryLabel: label, color, vehicles,
+          valueHundreds: vehicles / unitScale, y0, y1: totalVehicles / unitScale,
+        }
+      })
+      return {
+        hour, label: `${String(hour).padStart(2, '0')}:00`, periodId,
+        periodLabel: TIME_PERIOD_LABELS[periodId], totalVehicles, totalHundreds: totalVehicles / unitScale, layers,
+      }
+    })
+  })
+}
+
 // 组装单网格「24 小时需求曲线」分小时堆叠面积与总需求折线数据（单位：辆/时，与单网格雷达图严格守恒）
 export function getGridHourlyDemandCurve(
   gridDetail,
@@ -387,50 +387,12 @@ export function getGridHourlyDemandCurve(
     : resolveRegionVehicleScaleFactor(evTotalVehicles)
   const shares = extractGridCategoryShares(gridDetail)
 
-  const dailyVehiclesByCat = {}
-  for (const cat of POI_CATEGORIES) {
-    const periodValues = PERIOD_CHARGING_DEMAND_VEHICLES[cat.id]?.[safeDay] || {}
-    const districtDaily = TIME_PERIODS.reduce((sum, p) => sum + (periodValues[p] ?? 0) * scaleFactor, 0)
-    dailyVehiclesByCat[cat.id] = districtDaily * (shares[cat.id] ?? 0)
-  }
-
-  let peakTotal = 0
-  const hours = Array.from({ length: 24 }, (_, hour) => {
-    let runningVal = 0
-    const layers = POI_CATEGORIES.map(cat => {
-      const share = HOURLY_CHARGING_SHARE[cat.id]?.[safeDay]?.[hour] ?? 0
-      const vehicles = (dailyVehiclesByCat[cat.id] ?? 0) * share
-      const y0 = runningVal
-      runningVal += vehicles
-      return {
-        categoryId: cat.id,
-        categoryLabel: cat.label,
-        color: cat.color,
-        vehicles: Number(vehicles.toFixed(2)),
-        valueHundreds: Number(vehicles.toFixed(3)),
-        y0: Number(y0.toFixed(4)),
-        y1: Number(runningVal.toFixed(4)),
-      }
-    })
-
-    const totalVal = Number(runningVal.toFixed(3))
-    if (totalVal > peakTotal) peakTotal = totalVal
-    const periodId = hourToTimePeriod(hour)
-    return {
-      hour,
-      label: `${String(hour).padStart(2, '0')}:00`,
-      periodId,
-      periodLabel: TIME_PERIOD_LABELS[periodId] || periodId,
-      totalVehicles: Number(totalVal.toFixed(2)),
-      totalHundreds: totalVal,
-      layers,
-    }
-  })
+  const hours = buildChargingHours(safeDay, scaleFactor, 1, shares)
 
   const sortedByTotal = [...hours].sort((a, b) => b.totalHundreds - a.totalHundreds || a.hour - b.hour)
   const peakHour = sortedByTotal[0] || hours[0]
   const offPeakHour = sortedByTotal[sortedByTotal.length - 1] || hours[0]
-  const yMaxHundreds = computeNiceFourStepMax(peakTotal, 2)
+  const yMaxHundreds = computeNiceFourStepMax(peakHour.totalHundreds, 2)
   const yTicks = buildFourStepTicks(yMaxHundreds, true)
 
   return {
@@ -459,44 +421,7 @@ export function getDistrictHourlyDemandCurve(dayType = 'weekday', { evTotalVehic
   const yMaxHundreds = scaleFactor === 1 ? 4 : computeNiceFourStepMax(4 * scaleFactor * 0.85, 0.4)
   const yTicks = scaleFactor === 1 ? [0, 1, 2, 3, 4] : buildFourStepTicks(yMaxHundreds, true)
 
-  const dailyVehiclesByCat = {}
-  for (const cat of POI_CATEGORIES) {
-    const periodValues = PERIOD_CHARGING_DEMAND_VEHICLES[cat.id]?.[safeDay] || {}
-    dailyVehiclesByCat[cat.id] = TIME_PERIODS.reduce((sum, p) => sum + (periodValues[p] ?? 0) * scaleFactor, 0)
-  }
-
-  const hours = Array.from({ length: 24 }, (_, hour) => {
-    let runningHundreds = 0
-    const layers = POI_CATEGORIES.map(cat => {
-      const share = HOURLY_CHARGING_SHARE[cat.id]?.[safeDay]?.[hour] ?? 0
-      const vehicles = (dailyVehiclesByCat[cat.id] ?? 0) * share
-      const valueHundreds = vehicles / unitScale
-      const y0 = runningHundreds
-      runningHundreds += valueHundreds
-      return {
-        categoryId: cat.id,
-        categoryLabel: cat.label,
-        color: cat.color,
-        vehicles: Number(vehicles.toFixed(1)),
-        valueHundreds: Number(valueHundreds.toFixed(3)),
-        y0: Number(y0.toFixed(4)),
-        y1: Number(runningHundreds.toFixed(4)),
-      }
-    })
-
-    const totalVehicles = layers.reduce((sum, item) => sum + item.vehicles, 0)
-    const totalHundreds = Number(runningHundreds.toFixed(3))
-    const periodId = hourToTimePeriod(hour)
-    return {
-      hour,
-      label: `${String(hour).padStart(2, '0')}:00`,
-      periodId,
-      periodLabel: TIME_PERIOD_LABELS[periodId] || periodId,
-      totalVehicles: Number(totalVehicles.toFixed(1)),
-      totalHundreds,
-      layers,
-    }
-  })
+  const hours = buildChargingHours(safeDay, scaleFactor, unitScale)
 
   const sortedByTotal = [...hours].sort((a, b) => b.totalHundreds - a.totalHundreds || a.hour - b.hour)
   const peakHour = sortedByTotal[0] || hours[0]
@@ -568,18 +493,6 @@ function computePolygonBBox(rings) {
     }
   }
   return [minLng, minLat, maxLng, maxLat]
-}
-
-// 线性插值 P95 百分位数（用于稳健标准化，避免单个极端商业中心压扁其余全部网格）
-export function percentile95(values) {
-  const valid = values
-    .filter(v => typeof v === 'number' && Number.isFinite(v) && v >= 0)
-    .sort((a, b) => a - b)
-  if (!valid.length) return null
-  const index = (valid.length - 1) * 0.95
-  const lower = Math.floor(index)
-  const upper = Math.ceil(index)
-  return valid[lower] + (valid[upper] - valid[lower]) * (index - lower)
 }
 
 // 构造每个六边形的轻量空间索引条目（仅保留外包框、环坐标与行列编号，方便快速做点落网格）
@@ -833,32 +746,15 @@ export function computeGridDynamicWeights(countsByCategory, dayType = 'weekday',
   return weights
 }
 
-// 计算单网格在指定日型与时段下的原始需求贡献与总分：
-// - 单类需求贡献采用单调可加的 S04 活动强度权重 A(k, d, t)/5 × 标准化 POI 强度 × 公共充电倾向 Q × 时段启动占比，
-//   保证增加任意类功能 POI 不会稀释格内总需求，同时保持核心高密度区在全区热力中正确凸显；
-// - 同步计算 S04 六边形内部动态分配权重 w(i, k, d, t) 供权重明细表与结构剖析展示。
-function computeGridRawPeriodScore(intensityByCategory, countsByCategory, dayType, timePeriod) {
-  const safeDay = DAY_TYPES.includes(dayType) ? dayType : 'weekday'
-  const safePeriod = TIME_PERIODS.includes(timePeriod) ? timePeriod : 'morning'
-  const dynamicWeights = computeGridDynamicWeights(countsByCategory, safeDay, safePeriod)
-  const contributions = {}
+// 同类 POI 在全区为零时没有分摊依据，不向其它功能转移该类需求。
+function gridPeriodVehicles(shares, day, period, scale, contributions = null) {
   let total = 0
-
-  for (const catId of CATEGORY_IDS) {
-    const intensity = intensityByCategory[catId]
-    const activityWeight = ACTIVITY_INTENSITY_WEIGHT[catId]?.[safeDay]?.[safePeriod]
-    const factor = PUBLIC_CHARGING_FACTOR[catId]
-    const startPercent = PERIOD_CHARGING_START_PERCENT[catId]?.[safeDay]?.[safePeriod]
-    if (intensity == null || activityWeight == null || factor == null || startPercent == null) {
-      contributions[catId] = null
-      continue
-    }
-    const contribution = (activityWeight / CATEGORY_IDS.length) * intensity * factor * (startPercent / 100)
-    contributions[catId] = contribution
-    total += contribution
+  for (const id of CATEGORY_IDS) {
+    const vehicles = PERIOD_CHARGING_DEMAND_VEHICLES[id][day][period] * scale * shares[id]
+    if (contributions) contributions[id] = vehicles
+    total += vehicles
   }
-
-  return { contributions, dynamicWeights, total }
+  return total
 }
 
 // 判定单个网格的功能区空间特征标签（基于格内五类 POI 计数占比，不把无 POI 格猜成某类功能区）
@@ -900,7 +796,7 @@ function summarizeGridFunctionalFeature(counts, totalPoiCount) {
 }
 
 // 【核心函数 2：计算全区需求与车主规模快照】
-// 执行顺序：① 取全区 S04 车主基准 → ② 若 POI 未加载则提前返回空指标占位 → ③ 算 5 类 P95 基准与强度(0~1) → ④ 取跨全时段共同峰值 globalPeak → ⑤ 用 S04 动态权重算各格 0~100 需求指数与格内车主守恒分配 → ⑥ 计算全区均值与需求排位
+// 按格分摊各类充电车辆及车主规模 → 求跨日型、时段共同峰值 → 线性归一化与排名。
 export function buildGridDemandSnapshot(
   spatialIndex,
   dayType = 'weekday',
@@ -928,7 +824,6 @@ export function buildGridDemandSnapshot(
       stationsLoaded: Boolean(spatialIndex?.stationsLoaded),
       globalPeak: null,
       districtMeanIndex: null,
-      benchmarks: null,
       totalGridCount,
       totalPoisInGrids: null,
       totalStationsInGrids: spatialIndex?.totalStationsInGrids ?? null,
@@ -942,6 +837,8 @@ export function buildGridDemandSnapshot(
             row: bucket?.row ?? null,
             poisLoaded: false,
             stationsLoaded: Boolean(spatialIndex?.stationsLoaded),
+            estimatedChargingVehicles: null,
+            demandDecomposition: null,
             demandIndex: null,
             demandRank: null,
             totalGridCount,
@@ -959,90 +856,46 @@ export function buildGridDemandSnapshot(
     }
   }
 
-  // 1. 计算五类活动在研究区网格中的 P95 标准化基准（稀疏类别回退非零 P95）
-  const benchmarks = {}
-  for (const catId of CATEGORY_IDS) {
-    const values = []
-    for (const gridId of spatialIndex.gridIds) {
-      const count = spatialIndex.gridMap.get(gridId)?.counts?.[catId]
-      if (typeof count === 'number' && Number.isFinite(count)) {
-        values.push(count)
-      }
-    }
-    const p95 = percentile95(values)
-    const nonZero = values.filter(v => v > 0)
-    benchmarks[catId] = p95 > 0 ? p95 : (nonZero.length ? percentile95(nonZero) : null)
-  }
-
-  // 2. 计算每个网格的标准化活动强度（0~1）
-  const intensityByGridId = new Map()
-  for (const gridId of spatialIndex.gridIds) {
-    const counts = spatialIndex.gridMap.get(gridId).counts
-    const intensity = {}
-    for (const catId of CATEGORY_IDS) {
-      const count = counts[catId]
-      const ref = benchmarks[catId]
-      if (count === 0) {
-        intensity[catId] = 0
-      } else if (ref > 0) {
-        intensity[catId] = Math.min(1, count / ref)
-      } else {
-        intensity[catId] = 0
-      }
-    }
-    intensityByGridId.set(gridId, intensity)
-  }
-
-  // 3. 在全部网格 × 全部日型 × 全部时段上取共同峰值，确保切换时段时 0~100 尺度不变形
+  const resolvedScaleFactor = Number.isFinite(vehicleScaleFactor) && vehicleScaleFactor > 0
+    ? vehicleScaleFactor
+    : resolveRegionVehicleScaleFactor(evTotalVehicles)
+  const sharesByGrid = new Map()
   let globalPeak = 0
   for (const gridId of spatialIndex.gridIds) {
-    const intensity = intensityByGridId.get(gridId)
     const counts = spatialIndex.gridMap.get(gridId).counts
-    for (const d of DAY_TYPES) {
-      for (const t of TIME_PERIODS) {
-        const { total } = computeGridRawPeriodScore(intensity, counts, d, t)
-        if (total > globalPeak) globalPeak = total
+    const shares = {}
+    for (const id of CATEGORY_IDS) {
+      const total = spatialIndex.totalCountsByCategory[id]
+      shares[id] = total > 0 ? counts[id] / total : 0
+    }
+    sharesByGrid.set(gridId, shares)
+    for (const day of DAY_TYPES) {
+      for (const period of TIME_PERIODS) {
+        globalPeak = Math.max(globalPeak, gridPeriodVehicles(shares, day, period, resolvedScaleFactor))
       }
     }
   }
 
-  // 4. 组装当前选中日型与时段下每个网格的相对需求指数、五类动态权重贡献分解与格内 2026 车主规模
   const detailsByGridId = new Map()
   for (const gridId of spatialIndex.gridIds) {
     const bucket = spatialIndex.gridMap.get(gridId)
-    const intensity = intensityByGridId.get(gridId)
-    const { contributions, dynamicWeights, total } = computeGridRawPeriodScore(
-      intensity,
-      bucket.counts,
-      safeDay,
-      safePeriod,
-    )
-    const demandIndex = globalPeak > 0
-      ? Number(((total / globalPeak) * 100).toFixed(1))
-      : 0
-
-    const categoryBreakdown = POI_CATEGORIES.map(category => {
-      const count = bucket.counts[category.id] ?? 0
-      const rawContribution = contributions[category.id] ?? 0
-      const sharePercent = total > 0 ? Number(((rawContribution / total) * 100).toFixed(1)) : 0
-      const indexContribution = globalPeak > 0
-        ? Number(((rawContribution / globalPeak) * 100).toFixed(1))
-        : 0
-      return {
-        id: category.id,
-        label: category.label,
-        color: category.color,
-        count,
-        intensity: Number((intensity[category.id] ?? 0).toFixed(3)),
-        activityWeight: ACTIVITY_INTENSITY_WEIGHT[category.id]?.[safeDay]?.[safePeriod] ?? null,
-        dynamicWeight: Number((dynamicWeights[category.id] ?? 0).toFixed(4)),
-        benchmarkP95: benchmarks[category.id] ?? null,
-        qFactor: PUBLIC_CHARGING_FACTOR[category.id] ?? null,
-        startPercent: PERIOD_CHARGING_START_PERCENT[category.id]?.[safeDay]?.[safePeriod] ?? null,
-        sharePercent,
-        indexContribution,
-      }
-    })
+    const shares = sharesByGrid.get(gridId)
+    const contributions = {}
+    const total = gridPeriodVehicles(shares, safeDay, safePeriod, resolvedScaleFactor, contributions)
+    const demandIndex = globalPeak > 0 ? total / globalPeak * 100 : 0
+    const demandDecomposition = POI_CATEGORIES.map(({ id, label, color }) => ({
+      id, label, color, vehicles: contributions[id],
+      sharePercent: total > 0 ? contributions[id] / total * 100 : 0,
+    }))
+    const dynamicWeights = computeGridDynamicWeights(bucket.counts, safeDay, safePeriod)
+    const categoryBreakdown = demandDecomposition.map(item => ({
+      ...item,
+      count: bucket.counts[item.id],
+      activityWeight: ACTIVITY_INTENSITY_WEIGHT[item.id][safeDay][safePeriod],
+      dynamicWeight: dynamicWeights[item.id],
+      qFactor: PUBLIC_CHARGING_FACTOR[item.id],
+      indexContribution: globalPeak > 0 ? item.vehicles / globalPeak * 100 : 0,
+    }))
 
     // 将全区各功能区时段充电车主规模参数按「格内该类 POI 数 / 全区格内该类 POI 总数」守恒分配到网格
     // 先用未舍入浮点求和再舍入总计，与 backend/demand.py 一致，避免大城市千级网格逐类舍入累计漂移
@@ -1051,8 +904,7 @@ export function buildGridDemandSnapshot(
       const poiCount = bucket.counts[category.id] ?? 0
       const totalCategoryPois = spatialIndex.totalCountsByCategory?.[category.id] ?? 0
       const districtScaleVehicles = districtScaleMap[category.id] ?? 0
-      const poiShareInDistrict = totalCategoryPois > 0 ? poiCount / totalCategoryPois : 0
-      const rawGridVehicles = districtScaleVehicles * poiShareInDistrict
+      const rawGridVehicles = districtScaleVehicles * shares[category.id]
       rawOwnerSum += rawGridVehicles
       const gridScaleVehicles = Number(rawGridVehicles.toFixed(2))
       return {
@@ -1081,6 +933,8 @@ export function buildGridDemandSnapshot(
       row: bucket.row ?? null,
       poisLoaded: true,
       stationsLoaded: spatialIndex.stationsLoaded,
+      estimatedChargingVehicles: total,
+      demandDecomposition,
       demandIndex,
       demandRank: null,
       totalGridCount: spatialIndex.gridIds.length,
@@ -1096,23 +950,18 @@ export function buildGridDemandSnapshot(
     })
   }
 
-  // 5. 计算全区需求均值与当前情景下各网格的全区需求排位（同分按并列排名处理）
+  // 按未舍入的车辆数排名，等量并列；不改变 detailsByGridId 的网格顺序。
   const detailList = Array.from(detailsByGridId.values())
   const districtMeanIndex = detailList.length > 0
     ? Number((detailList.reduce((sum, d) => sum + d.demandIndex, 0) / detailList.length).toFixed(1))
     : null
-  const sortedScores = detailList
-    .map(d => d.demandIndex)
-    .sort((a, b) => b - a)
-
-  for (const detail of detailList) {
+  detailList.sort((a, b) => b.estimatedChargingVehicles - a.estimatedChargingVehicles)
+  let rank = 0
+  for (const [i, detail] of detailList.entries()) {
+    if (detail.estimatedChargingVehicles !== detailList[i - 1]?.estimatedChargingVehicles) rank = i + 1
     detail.districtMeanIndex = districtMeanIndex
-    detail.demandRank = sortedScores.indexOf(detail.demandIndex) + 1
+    detail.demandRank = rank
   }
-
-  const resolvedScaleFactor = typeof vehicleScaleFactor === 'number' && Number.isFinite(vehicleScaleFactor) && vehicleScaleFactor > 0
-    ? vehicleScaleFactor
-    : resolveRegionVehicleScaleFactor(evTotalVehicles)
 
   return {
     dayType: safeDay,
@@ -1122,7 +971,6 @@ export function buildGridDemandSnapshot(
     vehicleScaleFactor: resolvedScaleFactor,
     globalPeak,
     districtMeanIndex,
-    benchmarks,
     totalGridCount: spatialIndex.gridIds.length,
     totalPoisInGrids: spatialIndex.totalPoisInGrids,
     totalStationsInGrids: spatialIndex.totalStationsInGrids,

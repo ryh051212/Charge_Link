@@ -126,6 +126,15 @@ export function useDemandMapLayers({
     evTotalVehicles,
   })
 
+  // 大城市模式（基准边长 > 500m）放宽滑块与程序设置上限至 HEX_SIDE_LARGE_MAX_M（2000m）
+  const allowLargeScale = computed(() => {
+    const raw = Number(analysisGridSideM?.())
+    const safeBase = Number.isFinite(raw) && raw >= HEX_SIDE_DEFAULT_M
+      ? clampHexSideLength(raw, { allowLargeScale: true })
+      : HEX_SIDE_DEFAULT_M
+    return safeBase > HEX_SIDE_DEFAULT_M
+  })
+
   // 切换研究区时，大城市默认对齐至 region.analysis_grid_side_m，小区域恢复 500m
   watch(
     () => Number(analysisGridSideM?.()) || HEX_SIDE_DEFAULT_M,
@@ -520,12 +529,12 @@ export function useDemandMapLayers({
   }
 
   function setHexSideLength(nextSide) {
-    hexSideLengthM.value = clampHexSideLength(nextSide)
+    hexSideLengthM.value = clampHexSideLength(nextSide, { allowLargeScale: allowLargeScale.value })
     rebuildHexGrid()
   }
 
   function handleHexSideInput(event) {
-    const clamped = clampHexSideLength(event.target.value)
+    const clamped = clampHexSideLength(event.target.value, { allowLargeScale: allowLargeScale.value })
     hexSideLengthM.value = clamped
     if (String(event.target.value) !== String(clamped)) {
       event.target.value = String(clamped)
@@ -857,6 +866,7 @@ export function useDemandMapLayers({
     boundaryError,
     boundaryVisible,
     hexSideLengthM,
+    allowLargeScale,
     hexGridVisible,
     hexGridStats,
     calloutOpen,
