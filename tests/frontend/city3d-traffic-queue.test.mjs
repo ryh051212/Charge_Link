@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { buildQueueDay, buildLiveChargingStations3D } from '../../frontend/src/features/map/models/city3dStations.js'
 import { stationSnapshot } from '../../frontend/src/features/map/models/city3dQueue.js'
+import { buildServiceHourlySeries } from '../../frontend/src/features/service/models/serviceHourlyCurve.js'
 import { buildTrafficPaths, carPose, MAX_CARS } from '../../frontend/src/features/map/models/city3dTraffic.js'
 import { createTrafficLayer } from '../../frontend/src/features/map/models/trafficLayer.js'
 
@@ -14,11 +15,13 @@ const station = {
 
 test('分时快照可复现，排队时没有空枪，站牌、逐枪和汇总使用同一排程', () => {
   const stations = [station]
-  const queueDay = buildQueueDay(stations, 'weekend')
+  // 排程只渲染一站，背景供给显式给出，避免把全区需求全部分配给这 12 把枪。
+  const hours = day => buildServiceHourlySeries(day, { totalCapacityVehicles: 1800 }).hours
+  const queueDay = buildQueueDay(stations, 'weekend', [], hours('weekend'))
   const day = queueDay.get(station.id)
   assert.equal(day.slots.length, 96)
-  assert.deepEqual(day, buildQueueDay(stations, 'weekend').get(station.id))
-  assert.notDeepEqual(day.slots, buildQueueDay(stations, 'weekday').get(station.id).slots)
+  assert.deepEqual(day, buildQueueDay(stations, 'weekend', [], hours('weekend')).get(station.id))
+  assert.notDeepEqual(day.slots, buildQueueDay(stations, 'weekday', [], hours('weekday')).get(station.id).slots)
   assert.ok(day.slots.some(slot => slot.waits.length >= 2))
   assert.ok(day.slots.some(slot => slot.waits.length === 0 && slot.waitMinutes > 0))
   assert.ok(day.slots[0].sessions.some(session => session.start < 0))
@@ -49,7 +52,8 @@ test('分时快照可复现，排队时没有空枪，站牌、逐枪和汇总�
 
 test('闭站和跨午夜营业按分钟截断，重新开站时不保留上一班的队列', () => {
   const night = { ...station, openingHours: '22:30-06:15' }
-  const day = buildQueueDay([night], 'weekday').get(night.id)
+  const { hours } = buildServiceHourlySeries('weekday', { totalCapacityVehicles: 1800 })
+  const day = buildQueueDay([night], 'weekday', [], hours).get(night.id)
   assert.ok(day.slots[0].open && day.slots[24].open && day.slots[90].open)
   assert.equal(day.slots[90].waits.length, 0)
   for (const slot of day.slots.slice(25, 90)) {

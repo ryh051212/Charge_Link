@@ -287,7 +287,7 @@ function compareStationsByScale(a, b) {
 // - 闭站项优先提示当前时刻非营业闭站的公开站，其次提示区内最大规模暂停开放站；
 // - 路网盲区在未传入 S06 有向路网标注时如实标注未接入，不计入已触发告警数，也不造假网格编号。
 export function buildMonitoringAlerts({
-  stations,
+  stations, evTotalVehicles, reliabilityById, hourlyCapacityVehicles,
   dayType = 'weekday',
   activeHour = 9,
   travelTimeMinutes = DEFAULT_TRAVEL_TIME_MIN,
@@ -295,7 +295,7 @@ export function buildMonitoringAlerts({
 } = {}) {
   const list = Array.isArray(stations) ? stations : []
   const safeHour = normalizeHourIndex(activeHour)
-  const series = buildServiceHourlySeries(dayType)
+  const series = buildServiceHourlySeries(dayType, { stations, evTotalVehicles, reliabilityById, hourlyCapacityVehicles })
   const baseLoadPct = series.hours[safeHour]?.loadPct ?? null
 
   const inServiceCandidates = []
@@ -334,9 +334,9 @@ export function buildMonitoringAlerts({
       tone: 'muted',
       isActiveAlert: false,
       pendingS2: false,
-      title: '负荷监测 · 暂无在服站',
+      title: topLoadCandidate ? `负荷监测 · ${series.hours[safeHour].loadStatusLabel}` : '负荷监测 · 暂无在服站',
       statusText: '暂无数据',
-      detail: '当前时刻没有可用于负荷评估的区内公开在服站点。',
+      detail: topLoadCandidate ? '当前时段缺少可用供给，无法评估负荷。' : '当前时刻没有可用于负荷评估的区内公开在服站点。',
       station: null,
       actionType: 'none',
     }

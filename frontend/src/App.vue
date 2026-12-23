@@ -500,6 +500,7 @@ onBeforeUnmount(() => {
 
         <template v-if="activeTab === 'monitoring'">
           <ServiceLeftIsland
+            :ev-total-vehicles="activeRegionEvTotal" :reliability-by-id="reliability.longReliabilityFactors.value.factorsById"
             :stations="serviceMapContext.stations"
             :selected-station-id="serviceMapContext.selectedStation?.id || ''"
             v-bind="{ dayType, timePeriod, activeHour: analysisHour }"
@@ -534,7 +535,8 @@ onBeforeUnmount(() => {
           />
 
           <ServiceHourlyCurveCard
-            ref="serviceCurveRef"
+            ref="serviceCurveRef" :operational-impact="operationalImpact"
+            :ev-total-vehicles="activeRegionEvTotal" :reliability-by-id="reliability.longReliabilityFactors.value.factorsById"
             v-bind="{ dayType, timePeriod, activeHour: analysisHour }"
             :selected-station="serviceMapContext.selectedStation" :stations="serviceMapContext.stations"
             :station-road-annotations="effectiveStationRoadAnnotations"

@@ -135,6 +135,7 @@ export function extractServiceStationDetail(feature, timePeriod = 'morning', opt
     dcGunRatedKw: toFiniteOrNull(props.dc_gun_rated_kw),
     acGunRatedKw: toFiniteOrNull(props.ac_gun_rated_kw),
     maxGunPowerKw: toFiniteOrNull(props.max_gun_power_kw),
+    simultaneousFactor: toFiniteOrNull(props.simultaneous_factor),
     installedPowerKw: toFiniteOrNull(props.installed_power_kw),
     siteCapacityLimitKw: toFiniteOrNull(props.site_capacity_limit_kw),
     openingHours: props.opening_hours || null,

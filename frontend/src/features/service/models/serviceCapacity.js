@@ -4,7 +4,7 @@ import {
   DC_AVG_SERVICE_MINUTES,
   openingMinuteRange,
   parseOpeningHoursMask,
-} from './serviceLiveStatus.js'
+} from './serviceStationProfile.js'
 
 export const DEFAULT_UTILIZATION_FACTOR = 0.65
 // 与 estimateStationLoadPct 的中性可用率一致，不是运维可靠度评分。
@@ -17,6 +17,28 @@ function nonNegative(value) {
 
 function fraction(value) {
   return nonNegative(value) !== null && value <= 1 ? value : null
+}
+
+// 监控总览和时间轴共用封枪状态。核算时优先有效枪数，缺失时才走可用率，不重复折减。
+export function applyServiceRestrictions(stations, operationalImpact) {
+  if (!Array.isArray(stations)) return []
+  const byId = operationalImpact?.stationImpactsById
+  if (!byId) return stations
+  return stations.map(station => {
+    const impact = byId[station.id]
+    if (!impact?.serviceAffected) return station
+    if (impact.fullStationSealed) {
+      return { ...station, publicAccess: false, accessPolicy: '暂停开放', openingHours: '暂停开放', availabilityRate: 0 }
+    }
+    const factor = fraction(impact.serviceCapacityFactor)
+    if (factor === null) return station
+    const rate = fraction(station.availabilityRate) ?? NEUTRAL_AVAILABILITY_RATE
+    return {
+      ...station,
+      effectiveGuns: Number.isFinite(station.effectiveGuns) ? station.effectiveGuns * factor : station.effectiveGuns,
+      availabilityRate: rate * factor,
+    }
+  })
 }
 
 // 同时接受服务监控的结构化站点和 S04 原始 properties / GeoJSON Feature。

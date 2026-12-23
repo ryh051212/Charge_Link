@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useResizableCard } from '../composables/useResizableCard.js'
+import { applyServiceRestrictions } from '../models/serviceCapacity.js'
 import {
   buildNextHourForecast,
   getTimePeriodHourRange,
@@ -17,6 +18,9 @@ import {
 // 3. 保留键盘操作、鼠标拖动游标、顶部调高与定时器/ResizeObserver 卸载清理。
 
 const props = defineProps({
+  evTotalVehicles: Number,
+  reliabilityById: Object,
+  operationalImpact: Object,
   dayType: {
     type: String,
     default: 'weekday',
@@ -103,7 +107,10 @@ const analytics = computed(() => buildService24hAnalytics({
   dayType: props.dayType,
   scope: scopeMode.value,
   selectedStation: props.selectedStation,
-  stations: props.stations,
+  stations: applyServiceRestrictions(props.stations, props.operationalImpact),
+  evTotalVehicles: props.evTotalVehicles,
+  reliabilityById: props.reliabilityById,
+  showCompareDay: showCompareDay.value,
   stationRoadAnnotations: props.stationRoadAnnotations,
 }))
 
@@ -142,7 +149,7 @@ const dockNextLabel = computed(() => {
     return nextHourItem.value?.isOpen === false ? '→ +1h 闭站' : ''
   }
   if (forecast.value && Number.isFinite(forecast.value.nextLoadPct)) {
-    return `→ +1h ${forecast.value.nextLoadPct}%`
+    return `→ +1h ${forecast.value.nextLoadPct.toFixed(1)}%`
   }
   return ''
 })
@@ -162,7 +169,7 @@ const shortStationLabel = computed(() => (
 ))
 
 // 绘图区几何
-const PAD_LEFT = 34
+const PAD_LEFT = 44
 const PAD_RIGHT = 14
 const PAD_TOP = 20
 const PAD_BOTTOM = 22
@@ -186,8 +193,7 @@ function yAtValue(value) {
     const clamped = Math.max(0, Math.min(maxV, value))
     return PAD_TOP + (1 - clamped / maxV) * plotHeight.value
   }
-  const clamped = Math.max(0, Math.min(100, value))
-  return PAD_TOP + (1 - clamped / 100) * plotHeight.value
+  return PAD_TOP + (1 - value / analytics.value.yMax) * plotHeight.value
 }
 
 const yAxisUnit = computed(() => {
@@ -197,7 +203,7 @@ const yAxisUnit = computed(() => {
 })
 
 const yGridLines = computed(() => {
-  let ticks = [0, 25, 50, 75, 100]
+  let ticks = analytics.value.yTicks
   if (metricMode.value === 'queue') {
     const maxV = analytics.value.maxQueueMinutes || 15
     ticks = [0, Math.round(maxV / 3), Math.round((maxV * 2) / 3), maxV]
@@ -292,21 +298,20 @@ const observedLoadPaths = computed(() => {
   return paths
 })
 
-// 单站模式下叠加全区均值对照虚线
-const districtRefPath = computed(() => {
-  if (metricMode.value !== 'load' || analytics.value.effectiveScope !== 'station') return ''
-  return analytics.value.hours
-    .map((h, idx) => `${idx === 0 ? 'M' : 'L'} ${xAtHour(h.hour).toFixed(1)},${yAtValue(h.districtLoadPct).toFixed(1)}`)
-    .join(' ')
-})
+// 缺少供给时断开虚线，不能画成 0% 或跨过缺口插值。
+function referencePath(field) {
+  const hours = analytics.value.hours
+  return hours.map((h, idx) => {
+    if (!Number.isFinite(h[field])) return ''
+    const command = Number.isFinite(hours[idx - 1]?.[field]) ? 'L' : 'M'
+    return `${command} ${xAtHour(h.hour).toFixed(1)},${yAtValue(h[field]).toFixed(1)}`
+  }).join(' ').trim()
+}
 
-// 工作日 vs 周末对比虚线
-const compareDayPath = computed(() => {
-  if (metricMode.value !== 'load' || !showCompareDay.value) return ''
-  return analytics.value.hours
-    .map((h, idx) => `${idx === 0 ? 'M' : 'L'} ${xAtHour(h.hour).toFixed(1)},${yAtValue(h.compareLoadPct).toFixed(1)}`)
-    .join(' ')
-})
+const districtRefPath = computed(() => metricMode.value === 'load' && analytics.value.effectiveScope === 'station'
+  ? referencePath('districtLoadPct') : '')
+const compareDayPath = computed(() => metricMode.value === 'load' && showCompareDay.value
+  ? referencePath('compareLoadPct') : '')
 
 // 路网 TTI 3px 细色带（沿横轴排布）
 const roadRibbonCells = computed(() => {
@@ -324,7 +329,7 @@ const roadRibbonCells = computed(() => {
 
 function formatScenarioLoad(item) {
   if (item?.isOpen === false) return '闭站'
-  if (item?.loadPct == null) return '负荷待补'
+  if (item?.loadPct == null) return item?.loadStatusLabel || '供给能力待补'
   return `估算负荷 ${item.loadPct.toFixed(1)}%`
 }
 
@@ -332,7 +337,7 @@ const activeReadoutText = computed(() => {
   const item = activeItem.value
   if (!item) return ''
   if (!item.isOpen) return `${item.label} · 非营业闭站`
-  const loadText = item.loadPct != null ? `负荷 ${item.loadPct.toFixed(1)}%` : '负荷待补'
+  const loadText = item.loadPct != null ? `负荷 ${item.loadPct.toFixed(1)}%` : item.loadStatusLabel
   const queueText = item.queueMinutes === 0
     ? '免排队'
     : (item.queueMinutes != null ? `排队 ${item.queueMinutes}分` : '')
@@ -504,7 +509,7 @@ onBeforeUnmount(() => {
         >
           <span
             class="dock-bar-fill"
-            :style="{ height: `${item.isOpen && item.loadPct != null ? Math.max(14, item.loadPct) : 16}%` }"
+            :style="{ height: `${item.loadPct != null ? Math.min(100, Math.max(0, item.loadPct / analytics.yMax * 100)) : 0}%` }"
           ></span>
         </button>
       </div>
@@ -870,7 +875,7 @@ onBeforeUnmount(() => {
             <circle cx="7" cy="9.8" r="0.6" fill="currentColor" />
           </svg>
           <span>{{ analytics.peakWarningWindow.isExceed ? '高峰' : '峰值' }} {{ analytics.peakWarningWindow.label.replace(/:00/g, '时') }}</span>
-          <strong>{{ analytics.peakWarningWindow.maxLoadPct }}%</strong>
+          <strong>{{ analytics.peakWarningWindow.maxLoadPct.toFixed(1) }}%</strong>
         </button>
       </div>
     </footer>

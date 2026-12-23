@@ -38,6 +38,7 @@ test('parseOpeningHoursMask parses 24h, partial range, approx hours, paused, and
 
 test('buildServiceLiveStatusSnapshot switches cleanly between district summary, open station, closed hour, and paused station', () => {
   const district = buildServiceLiveStatusSnapshot({
+    totalCapacityVehicles: 1920,
     dayType: 'weekday',
     activeHour: 9,
     selectedStation: null,
@@ -57,6 +58,7 @@ test('buildServiceLiveStatusSnapshot switches cleanly between district summary, 
   assert.match(district.chargingSummary.headlineText, /本时启动 \d+ 车次/)
 
   const openStation = buildServiceLiveStatusSnapshot({
+    totalCapacityVehicles: 1920,
     dayType: 'weekday',
     activeHour: 7,
     selectedStation: {
@@ -90,6 +92,7 @@ test('buildServiceLiveStatusSnapshot switches cleanly between district summary, 
 
   // 15:00 营业中：交直流枪位按负荷比例点亮 charging 与 idle
   const activeStation = buildServiceLiveStatusSnapshot({
+    totalCapacityVehicles: 1920,
     dayType: 'weekday',
     activeHour: 15,
     selectedStation: {
@@ -240,6 +243,7 @@ test('buildService24hAnalytics supports single-station vs district comparison, c
   }
 
   const stationView = buildService24hAnalytics({
+    hourlyCapacityVehicles: Array(24).fill(320),
     dayType: 'weekday',
     scope: 'station',
     selectedStation: sampleStation,
@@ -262,6 +266,7 @@ test('buildService24hAnalytics supports single-station vs district comparison, c
 
   // 未选站时请求 station 自动安全回退到 district
   const fallbackDistrict = buildService24hAnalytics({
+    hourlyCapacityVehicles: Array(24).fill(320),
     dayType: 'weekend',
     scope: 'station',
     selectedStation: null,

@@ -336,8 +336,8 @@ function buildMergedTwinGuns(station, { dayType, activeHour, lockedBays, bayOver
 }
 
 // 每个日型和工单版本只生成一次全天排程，地图平移、枪位翻页和切换时刻均复用。
-export function buildQueueDay(stations, dayType, openFaultReports = []) {
-  const { hours } = buildServiceHourlySeries(dayType)
+export function buildQueueDay(stations, dayType, openFaultReports = [], serviceHours = null) {
+  const hours = serviceHours ?? buildServiceHourlySeries(dayType, { stations }).hours
   const days = new Map()
   for (const station of stations) {
     const lockedBays = getStationLockedBays(station, openFaultReports)
@@ -522,6 +522,7 @@ export function buildLiveChargingStations3D({
   stations = [],
   physicalStations = null,
   queueDay = null,
+  serviceHours = null,
   minute = 0,
   dayType = 'weekday',
   activeHour = 9,
@@ -539,7 +540,8 @@ export function buildLiveChargingStations3D({
 } = {}) {
   const safeHour = normalizeHourIndex(activeHour)
   const safeMinute = Number.isFinite(minute) ? Math.floor(Math.max(0, Math.min(59, minute)) / QUEUE_STEP) * QUEUE_STEP : 0
-  const baseLoadPct = buildServiceHourlySeries(dayType).hours[safeHour]?.loadPct ?? 50
+  const hours = serviceHours ?? buildServiceHourlySeries(dayType, { stations }).hours
+  const baseLoadPct = hours[safeHour]?.loadPct ?? 50
   const physical = physicalStations ?? deduplicateNearbyStationsFor3D(stations, minSpacingM)
   const points = []
   const structures = []
@@ -659,7 +661,7 @@ export function buildLiveChargingStations3D({
   if (proposedStation && proposalCoords) {
     const stationId = String(proposedStation.id || 'proposed_p1')
     const totalGuns = Math.max(1, Math.round(Number(stationConfig?.gunCount) || 10))
-    const occupiedGuns = Math.round(totalGuns * baseLoadPct / 100)
+    const occupiedGuns = Math.min(totalGuns, Math.round(totalGuns * baseLoadPct / 100))
     addStation({
       id: stationId,
       name: (proposedStation.code || 'P1') + ' · ' + (proposedStation.shortName || proposedStation.name || '拟建充电站'),

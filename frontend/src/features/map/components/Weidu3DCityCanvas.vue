@@ -10,6 +10,7 @@ import {
   deduplicateNearbyStationsFor3D,
   STATION_3D_POWER_BANDS,
 } from '../models/city3dStations.js'
+import { buildServiceHourlySeries } from '../../service/models/serviceHourlyCurve.js'
 import { buildStationModelPlacements, indexCityGeometry, STATION_BAYS_PER_PAGE, STATION_DETAIL_ZOOM } from '../models/city3dPlacement.js'
 import {
   buildCityDetails, buildStreetTrees, CITY_DETAIL_ZOOM,
@@ -206,8 +207,10 @@ const minute = ref(0)
 const playing = ref(false)
 const trafficPaused = ref(false)
 const pageHidden = ref(false)
+// 仅场景绘制去重；供给仍使用完整站表，拖动地图时复用全天结果。
+const serviceHours = computed(() => buildServiceHourlySeries(props.dayType, { stations: props.stations }).hours)
 const queueDay = computed(() => simulationActive.value
-  ? buildQueueDay(physicalStations.value, props.dayType, props.openFaultReports)
+  ? buildQueueDay(physicalStations.value, props.dayType, props.openFaultReports, serviceHours.value)
   : null)
 let playbackTimer = null
 let expectedHour = null
@@ -272,6 +275,7 @@ const cutawayStationId = computed(() => {
 
 const liveStations3D = computed(() => buildLiveChargingStations3D({
   queueDay: queueDay.value,
+  serviceHours: serviceHours.value,
   minute: minute.value,
   stations: props.stations,
   physicalStations: physicalStations.value,

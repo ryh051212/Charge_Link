@@ -352,22 +352,20 @@ export function computeMarginalCoverageSeries({
   return series
 }
 
-function resolvePeriodPeakHour(dayType, timePeriod) {
-  const series = buildServiceHourlySeries(dayType)
+function resolvePeriodPeakHour(series, timePeriod) {
   const range = getTimePeriodHourRange(timePeriod)
   let bestHour = range.defaultHour
   let bestLoad = -1
   for (const h of series.hours || []) {
     if (h.hour < range.startHour || h.hour > range.endHour) continue
-    if (h.loadPct > bestLoad) {
+    if (Number.isFinite(h.loadPct) && h.loadPct > bestLoad) {
       bestLoad = h.loadPct
       bestHour = h.hour
     }
   }
   return {
-    series,
     hour: bestHour,
-    baseLoadPct: bestLoad >= 0 ? bestLoad : (series.hours?.[range.defaultHour]?.loadPct ?? 65),
+    baseLoadPct: bestLoad >= 0 ? bestLoad : null,
   }
 }
 
@@ -631,8 +629,9 @@ export function computePlanStationRelief({
   dayType = 'weekday',
   timePeriod = 'morning',
   travelLimitMinutes = FIXED_SITE_TRAVEL_LIMIT_MIN,
+  serviceSeries = buildServiceHourlySeries(dayType, { stations, vehicleScaleFactor: demandSnapshot?.vehicleScaleFactor }),
 } = {}) {
-  const { hour: evalHour, baseLoadPct } = resolvePeriodPeakHour(dayType, timePeriod)
+  const { hour: evalHour, baseLoadPct } = resolvePeriodPeakHour(serviceSeries, timePeriod)
   const evalClock = `${String(evalHour).padStart(2, '0')}:00`
   const report = {
     status: 'unavailable',
@@ -646,7 +645,7 @@ export function computePlanStationRelief({
     overloadedRelievedCount: 0,
   }
   if (candidates.length === 0) return { ...report, status: 'baseline' }
-  if (candidates.some(candidate => !candidateTravelMinutes[candidate.id])) return report
+  if (baseLoadPct === null || candidates.some(candidate => !candidateTravelMinutes[candidate.id])) return report
 
   const details = demandSnapshot?.detailsByGridId
   if (!(details instanceof Map)) return report
@@ -808,13 +807,16 @@ function computeLoadAndInvestment({
   candidate,
   stationConfig,
   demandSnapshot = null,
-  dayType = 'weekday',
+  series,
 }) {
-  const series = buildServiceHourlySeries(dayType)
   const detailsMap = demandSnapshot?.detailsByGridId instanceof Map
     ? demandSnapshot.detailsByGridId
     : null
   const gridDetail = candidate?.gridId && detailsMap ? detailsMap.get(candidate.gridId) : null
+  // 缺供给时仅返回可核算的建设成本，避免 null 被乘成 0 后套用最低利用率。
+  if (series.hours.some(h => h.loadPct === null)) {
+    return { ...computeInvestmentCosts(candidate, stationConfig, gridDetail), financeStatus: 'unavailable' }
+  }
   const districtMean = demandSnapshot?.districtMeanIndex ?? 12
   const gridDemand = gridDetail?.demandIndex ?? candidate?.demandIndex ?? districtMean
   const demandRatio = districtMean > 0 ? gridDemand / districtMean : 1
@@ -886,6 +888,7 @@ export function computePlanInvestment({
   zoneGridIds = [],
   financeScenarios = null,
   financeStatus = 'unavailable',
+  stations = [],
   evTotalVehicles = null,
   vehicleScaleFactor = null,
 } = {}) {
@@ -897,7 +900,7 @@ export function computePlanInvestment({
       candidate,
       stationConfig: computeStationConfigMetrics(candidate.stationConfig || stationConfig || {}),
       demandSnapshot,
-      dayType,
+      series: buildServiceHourlySeries(dayType, { stations, evTotalVehicles, vehicleScaleFactor }),
     })
     return { ...loadEcon, sites: [{ id: candidate.id, code: candidate.code, name: candidate.name, ...loadEcon }] }
   }
@@ -1105,6 +1108,13 @@ function computeTrafficAndCarbon({
     adviceTone = 'slow'
   }
 
+  if (loadEcon.dailyEnergyKwh == null) {
+    return {
+      accessRoad, bufferAdvice, adviceTone, dailyVehiclesServed: null, dailySavedDetourKm: null,
+      annualSavedDetourWanKm: null, annualCo2ReductionTons: null, equivalentTrees: null,
+      scenarioFootnote: '供给能力待补，暂不测算减排。',
+    }
+  }
   // 估算减少车主绕行里程：日充电量为 0 时保持 0 辆/天，不强行托底虚构车次
   const dailyVehiclesServed = loadEcon.dailyEnergyKwh > 0
     ? Math.max(1, Math.round(loadEcon.dailyEnergyKwh / CHARGING_SESSION_ENERGY_KWH))
@@ -1586,7 +1596,9 @@ export function buildSitePostConstructionImpact({
     travelLimitMinutes,
   })
 
+  const serviceSeries = buildServiceHourlySeries(dayType, { stations, vehicleScaleFactor: demandSnapshot?.vehicleScaleFactor })
   const relief = computePlanStationRelief({
+    serviceSeries,
     candidates: [candidate],
     stationConfig: effectiveConfig,
     zoneGridIds,
@@ -1603,7 +1615,7 @@ export function buildSitePostConstructionImpact({
     candidate,
     stationConfig: effectiveConfig,
     demandSnapshot,
-    dayType,
+    series: serviceSeries,
   })
 
   const trafficCarbon = computeTrafficAndCarbon({

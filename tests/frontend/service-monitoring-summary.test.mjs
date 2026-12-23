@@ -193,8 +193,13 @@ test('buildPeriodEfficiencySummary computes inside-boundary supply and never fab
 test('buildMonitoringAlerts reflects real load thresholds, prioritizes off-hours closure, and keeps blind spot pending S2', () => {
   const { stations } = summarizeServiceStations(SAMPLE_S04_GEOJSON, 'morning')
 
+  const hourlyCapacityVehicles = Array(24).fill(300)
+  const missing = buildMonitoringAlerts({ stations, activeHour: 9 })
+  assert.match(missing.items[0].title, /供给能力待补/)
+  assert.equal(missing.items[0].isActiveAlert, false)
+
   // 工作日 09:00：负荷未超 75%（不伪造高负荷告警），仅触发闭站退出 1 项；路网盲区标注待接 S2
-  const morningAlerts = buildMonitoringAlerts({ stations, dayType: 'weekday', activeHour: 9 })
+  const morningAlerts = buildMonitoringAlerts({ stations, hourlyCapacityVehicles, dayType: 'weekday', activeHour: 9 })
   assert.equal(morningAlerts.totalRows, 3)
   assert.equal(morningAlerts.activeAlertCount, 1)
   assert.equal(morningAlerts.items[0].kind, 'load')
@@ -211,7 +216,7 @@ test('buildMonitoringAlerts reflects real load thresholds, prioritizes off-hours
   assert.match(morningAlerts.items[2].statusText, /S2/)
 
   // 工作日 18:00 高峰：低可用率站估算负荷越过 85% 警戒线，触发高负荷 + 闭站退出 共 2 项
-  const peakAlerts = buildMonitoringAlerts({ stations, dayType: 'weekday', activeHour: 18 })
+  const peakAlerts = buildMonitoringAlerts({ stations, hourlyCapacityVehicles, dayType: 'weekday', activeHour: 18 })
   assert.equal(peakAlerts.activeAlertCount, 2)
   assert.equal(peakAlerts.items[0].isActiveAlert, true)
   assert.equal(peakAlerts.items[0].tone, 'warning')
@@ -219,7 +224,7 @@ test('buildMonitoringAlerts reflects real load thresholds, prioritizes off-hours
   assert.match(peakAlerts.items[0].statusText, /超警戒/)
 
   // 工作日 20:00：非营业闭站优先于全天暂停站出现在闭站冲突首位
-  const nightAlerts = buildMonitoringAlerts({ stations, dayType: 'weekday', activeHour: 20 })
+  const nightAlerts = buildMonitoringAlerts({ stations, hourlyCapacityVehicles, dayType: 'weekday', activeHour: 20 })
   assert.equal(nightAlerts.items[1].station.id, 'st-daytime')
   assert.match(nightAlerts.items[1].title, /闭站冲突/)
   assert.match(nightAlerts.items[1].statusText, /非营业/)
