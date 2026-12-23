@@ -19,7 +19,7 @@ import {
 
 const props = defineProps({
   evTotalVehicles: Number,
-  reliabilityById: Object,
+  stationLoads: Object,
   operationalImpact: Object,
   dayType: {
     type: String,
@@ -109,7 +109,8 @@ const analytics = computed(() => buildService24hAnalytics({
   selectedStation: props.selectedStation,
   stations: applyServiceRestrictions(props.stations, props.operationalImpact),
   evTotalVehicles: props.evTotalVehicles,
-  reliabilityById: props.reliabilityById,
+  stationLoads: props.stationLoads,
+  timePeriod: props.timePeriod,
   showCompareDay: showCompareDay.value,
   stationRoadAnnotations: props.stationRoadAnnotations,
 }))
@@ -342,7 +343,7 @@ const activeReadoutText = computed(() => {
     ? '免排队'
     : (item.queueMinutes != null ? `排队 ${item.queueMinutes}分` : '')
   const priceText = item.priceYuan != null ? `¥${item.priceYuan.toFixed(2)}` : ''
-  return [item.label, loadText, queueText, priceText].filter(Boolean).join(' · ')
+  return [item.label, loadText, item.loadSourceLabel, queueText, priceText].filter(Boolean).join(' · ')
 })
 
 function commitHour(nextHour) {
@@ -504,7 +505,7 @@ onBeforeUnmount(() => {
             'is-closed': !item.isOpen,
             'is-exceed': item.isOpen && item.loadPct != null && item.loadPct >= 85,
           }"
-          :title="`${item.label} · ${formatScenarioLoad(item)}`"
+          :title="[item.label, formatScenarioLoad(item), item.loadSourceLabel].filter(Boolean).join(' · ')"
           @click="commitHour(item.hour)"
         >
           <span
@@ -525,7 +526,7 @@ onBeforeUnmount(() => {
 
     <div class="dock-readout">
       <strong class="dock-clock">{{ activeItem?.label || '09:00' }}</strong>
-      <span class="dock-load">{{ formatScenarioLoad(activeItem) }}</span>
+      <span class="dock-load" :title="activeItem?.loadSourceLabel">{{ formatScenarioLoad(activeItem) }}</span>
       <span v-if="dockNextLabel" class="dock-next">{{ dockNextLabel }}</span>
     </div>
 

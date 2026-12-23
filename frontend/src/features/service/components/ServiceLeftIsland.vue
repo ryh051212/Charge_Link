@@ -7,7 +7,6 @@ import {
 } from '../models/serviceMonitoringSummary.js'
 import {
   buildServiceLiveStatusSnapshot,
-  estimateStationLoadPct,
   formatStationShortTitle,
   parseOpeningHoursMask,
 } from '../models/serviceLiveStatus.js'
@@ -18,6 +17,7 @@ import {
 } from '../models/serviceRoadNetwork.js'
 import { SERVICE_MAP_MODES, SERVICE_STATION_STATUS } from '../models/serviceMap.js'
 import { applyServiceRestrictions } from '../models/serviceCapacity.js'
+import { stationLoadAtHour } from '../models/serviceStationLoad.js'
 import { DEFAULT_TRAVEL_TIME_MIN, formatServiceAreaCoverage } from '../models/serviceNav.js'
 import { AMAP_BASEMAP_OPTIONS } from '../../map/config/basemaps.js'
 
@@ -29,7 +29,7 @@ import { AMAP_BASEMAP_OPTIONS } from '../../map/config/basemaps.js'
 
 const props = defineProps({
   evTotalVehicles: Number,
-  reliabilityById: Object,
+  stationLoads: Object,
   stations: {
     type: Array,
     default: () => [],
@@ -211,7 +211,7 @@ const districtSnapshot = computed(() => buildServiceLiveStatusSnapshot({
   selectedStation: null,
   stations: effectiveStationsForService.value,
   evTotalVehicles: props.evTotalVehicles,
-  reliabilityById: props.reliabilityById,
+  stationLoads: props.stationLoads,
   liveMode: props.liveMode,
   liveMinute: props.liveMinute,
   liveTrafficFactor: props.liveTrafficFactor,
@@ -222,7 +222,7 @@ const overview = computed(() => buildStationOverviewSummary(effectiveStationsFor
 const alertSummary = computed(() => buildMonitoringAlerts({
   stations: effectiveStationsForService.value,
   evTotalVehicles: props.evTotalVehicles,
-  reliabilityById: props.reliabilityById,
+  stationLoads: props.stationLoads,
   dayType: props.dayType,
   activeHour: props.activeHour,
   travelTimeMinutes: DEFAULT_TRAVEL_TIME_MIN,
@@ -438,13 +438,7 @@ const enrichedStations = computed(() => {
     const isFullSealed = Boolean(ops?.fullStationSealed)
     const isUnavailable = st.statusKey === 'unavailable' || isFullSealed
     const isOpen = !isUnavailable && mask.hours[hour] !== false
-    const effectiveAvail = (ops?.serviceAffected && !isFullSealed)
-      ? (st.availabilityRate ?? 0.92) * ops.serviceCapacityFactor
-      : st.availabilityRate
-    const rawLoadPct = isOpen ? estimateStationLoadPct(baseLoad, effectiveAvail) : null
-    const loadPct = rawLoadPct != null && ops?.serviceAffected && !isFullSealed
-      ? Number((rawLoadPct / Math.max(0.42, ops.serviceCapacityFactor)).toFixed(1))
-      : rawLoadPct
+    const { loadPct, sourceLabel } = stationLoadAtHour(props.stationLoads, st.id, hour, baseLoad)
     const isHighLoad = loadPct != null && loadPct >= 75
     const isCongestedRoad = st.roadAnnotation?.nearbyStatusKey === 'congested'
       || st.roadAnnotation?.nearbyStatusKey === 'severe'
@@ -480,6 +474,9 @@ const enrichedStations = computed(() => {
     } else if (st.statusKey === 'review') {
       tagLabel = st.insideBoundary === false ? '区外缓冲' : '待核'
       tagTone = 'muted'
+    } else if (loadPct == null) {
+      tagLabel = '待核'
+      tagTone = 'muted'
     }
 
     const hasKnownGuns = st.dcGuns != null || st.acGuns != null || st.gunCount != null
@@ -503,7 +500,8 @@ const enrichedStations = computed(() => {
       isHighLoad,
       isCongestedRoad,
       loadPct,
-      loadWidthPct: loadPct != null ? Math.max(4, Math.min(100, Math.round(loadPct))) : 0,
+      sourceLabel,
+      loadWidthPct: loadPct != null ? Math.max(0, Math.min(100, loadPct)) : 0,
       loadTone,
       tagLabel,
       tagTone,
@@ -1150,7 +1148,7 @@ function openFilteredSites(filterKey) {
             </span>
             <span class="site-metric" :class="`is-${item.loadTone}`" :title="item.isOpen ? '站点估算负荷' : '情景闭站'">
               <template v-if="!item.isOpen">闭站</template>
-              <template v-else>{{ item.loadPct != null ? `${item.loadPct.toFixed(0)}%` : '—' }}</template>
+              <span v-else :title="item.sourceLabel">{{ item.loadPct != null ? `${item.loadPct.toFixed(0)}%` : '—' }}</span>
             </span>
           </div>
 

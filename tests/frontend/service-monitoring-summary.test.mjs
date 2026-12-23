@@ -198,6 +198,8 @@ test('buildMonitoringAlerts reflects real load thresholds, prioritizes off-hours
   assert.match(missing.items[0].title, /供给能力待补/)
   assert.equal(missing.items[0].isActiveAlert, false)
 
+  Object.assign(stations[0], { dcGuns: 12, acGuns: 0, simultaneousFactor: 0.6, siteCapacityLimitKw: 864 })
+  Object.assign(stations[1], { dcGuns: 4, acGuns: 0, simultaneousFactor: 0.6, siteCapacityLimitKw: 288 })
   // 工作日 09:00：负荷未超 75%（不伪造高负荷告警），仅触发闭站退出 1 项；路网盲区标注待接 S2
   const morningAlerts = buildMonitoringAlerts({ stations, hourlyCapacityVehicles, dayType: 'weekday', activeHour: 9 })
   assert.equal(morningAlerts.totalRows, 3)
@@ -205,7 +207,8 @@ test('buildMonitoringAlerts reflects real load thresholds, prioritizes off-hours
   assert.equal(morningAlerts.items[0].kind, 'load')
   assert.equal(morningAlerts.items[0].isActiveAlert, false)
   assert.equal(morningAlerts.items[0].tone, 'calm')
-  assert.equal(morningAlerts.items[0].station.id, 'st-24h-low-avail')
+  assert.equal(morningAlerts.items[0].station, null)
+  assert.match(morningAlerts.items[0].detail, /全区均值估算（待加载路网矩阵）/)
   assert.equal(morningAlerts.items[1].kind, 'closed')
   assert.equal(morningAlerts.items[1].isActiveAlert, true)
   assert.equal(morningAlerts.items[1].station.id, 'st-paused')
@@ -215,7 +218,7 @@ test('buildMonitoringAlerts reflects real load thresholds, prioritizes off-hours
   assert.equal(morningAlerts.items[2].isActiveAlert, false)
   assert.match(morningAlerts.items[2].statusText, /S2/)
 
-  // 工作日 18:00 高峰：低可用率站估算负荷越过 85% 警戒线，触发高负荷 + 闭站退出 共 2 项
+  // 工作日 18:00 高峰：全区均值越过 85% 警戒线，触发高负荷 + 闭站退出共 2 项
   const peakAlerts = buildMonitoringAlerts({ stations, hourlyCapacityVehicles, dayType: 'weekday', activeHour: 18 })
   assert.equal(peakAlerts.activeAlertCount, 2)
   assert.equal(peakAlerts.items[0].isActiveAlert, true)

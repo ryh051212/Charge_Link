@@ -27,6 +27,8 @@ const PERIOD_LABELS = {
 }
 
 const props = defineProps({
+  stationLoads: Object,
+  evTotalVehicles: Number,
   station: {
     type: Object,
     required: true,
@@ -96,11 +98,13 @@ const stationOpsImpact = computed(() => (
 ))
 // 单站封锁联动详情默认收起，点击才展开完整联动明细；单站高峰容量推演、周边替补站与拥挤分布默认折叠
 const opsDetailOpen = ref(false)
+const capacityOpen = ref(false)
 const twinPanelOpen = ref(false)
 const backupPanelOpen = ref(false)
 const crowdPanelOpen = ref(false)
 watch(() => props.station?.id, () => {
   opsDetailOpen.value = false
+  capacityOpen.value = false
   twinPanelOpen.value = false
   backupPanelOpen.value = false
   crowdPanelOpen.value = false
@@ -367,6 +371,9 @@ const snapshot = computed(() => buildServiceLiveStatusSnapshot({
   activeHour: props.activeHour,
   selectedStation: props.station,
   stations: props.stations,
+  stationLoads: props.stationLoads,
+  timePeriod: props.timePeriod,
+  evTotalVehicles: props.evTotalVehicles,
   liveMode: props.liveMode,
   liveMinute: props.liveMinute,
   liveTrafficFactor: props.liveTrafficFactor,
@@ -380,15 +387,37 @@ const effectiveBadge = computed(() => {
   return snapshot.value.badge
 })
 
-const effectiveLoadPct = computed(() => {
-  const ops = stationOpsImpact.value
-  if (ops?.fullStationSealed) return 100
-  const base = snapshot.value.currentLoadPct
-  if (typeof base !== 'number' || !Number.isFinite(base)) return null
-  if (ops?.serviceAffected) {
-    return Math.min(99.5, Number((base / Math.max(0.38, ops.serviceCapacityFactor)).toFixed(1)))
-  }
-  return base
+// 共享供给已折算封枪和可靠度，展示层不能二次折减。
+const effectiveLoadPct = computed(() => snapshot.value.currentLoadPct)
+const capacity = computed(() => snapshot.value.capacity)
+const capacityFields = {
+  effectiveGuns: '有效枪数', gunCount: '总枪数', availabilityRate: '可用率',
+  publicAccess: '开放状态', openingHours: '营业时间', dcGuns: '直流枪数', acGuns: '交流枪数',
+  simultaneousFactor: '同时使用系数', installedPowerKw: '装机功率', siteCapacityLimitKw: '配变上限',
+  reliabilityFactor: '可靠度', utilizationFactor: '利用率', gunMix: '交直流构成', timePeriod: '时段',
+}
+function capacityValue(value, unit = '') {
+  return Number.isFinite(value) ? `${Number(value.toFixed(2))}${unit}` : '—'
+}
+const capacityRows = computed(() => {
+  const row = capacity.value
+  if (!row) return []
+  const b = row.capacityBreakdown
+  const percent = value => Number.isFinite(value) ? capacityValue(value * 100, '%') : '—'
+  const rows = [
+    ['有效枪数', capacityValue(b.effectiveGuns, ' 把')],
+    ['直流 / 交流占比', `${percent(b.dcShare)} / ${percent(b.acShare)}`],
+    ['单车时长（直 / 交）', `${b.dcServiceMinutes} / ${b.acServiceMinutes} 分钟`],
+    ['利用率 / 同时使用', `${percent(b.utilizationFactor)} / ${percent(b.simultaneousFactor)}`],
+    ['配变封顶后保留', percent(b.powerLimitFactor)],
+    ['单枪折算', capacityValue(b.vehiclesPerGun, ' 辆/时段')],
+    [b.isWindowInferred ? '营业时长（推断）' : '营业时长', capacityValue(b.openHours, ' 小时')],
+    ['可靠度折减后保留', percent(b.reliabilityFactor)],
+    ['估算可承接', capacityValue(row.capacityVehicles, ' 辆/时段')],
+  ]
+  if (snapshot.value.loadSource === 'network') rows.push(['分配需求', capacityValue(row.allocatedVehicles, ' 辆/时段')])
+  if (row.missingFields.length) rows.push(['缺失字段', row.missingFields.map(key => capacityFields[key]).join('、')])
+  return rows
 })
 
 const queueInfo = computed(() => {
@@ -664,12 +693,12 @@ const entryPreviewRoadLabel = computed(() => (
 
         <div class="queue-main-row">
           <strong class="queue-duration">{{ queueInfo.estimatedMinutes === 0 ? '预计无需排队' : queueInfo.displayValue }}</strong>
-          <span v-if="effectiveLoadPct !== null" class="queue-load-text">
+          <span class="queue-load-text">
             <svg class="mini-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
               <path d="M2.2 9.8a5.2 5.2 0 1 1 9.6 0" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
               <path d="M7 9.4 9.6 6.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
             </svg>
-            <span>{{ stationOpsImpact?.fullStationSealed ? '已封锁停服' : `估算负荷 ${effectiveLoadPct.toFixed(1)}%` }}</span>
+            <span>{{ effectiveLoadPct == null ? '估算负荷 —' : `估算负荷 ${effectiveLoadPct.toFixed(1)}%` }}</span>
           </span>
         </div>
 
@@ -679,6 +708,25 @@ const entryPreviewRoadLabel = computed(() => (
         </div>
 
         <p class="queue-subline">{{ queueInfo.detail }}</p>
+        <p v-if="snapshot.loadSourceLabel" class="queue-subline">{{ snapshot.loadSourceLabel }}</p>
+      </section>
+
+      <section class="drawer-section" :class="{ 'is-section-collapsed': !capacityOpen }">
+        <button type="button" class="section-head section-head-toggle capacity-summary"
+          :aria-expanded="capacityOpen" @click="capacityOpen = !capacityOpen">
+          <span class="section-title">有效服务能力明细</span>
+          <span class="section-head-right">
+            <span class="section-meta">{{ capacity?.estimated ? '估算 · ' : '' }}可承接 {{ capacityValue(capacity?.capacityVehicles, ' 辆/时段') }}</span>
+            <svg class="section-chevron" :class="{ 'is-open': capacityOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M2 4l4 4 4-4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+            </svg>
+          </span>
+        </button>
+        <dl v-if="capacityOpen" class="capacity-details">
+          <template v-for="[label, value] in capacityRows" :key="label">
+            <dt>{{ label }}</dt><dd>{{ value }}</dd>
+          </template>
+        </dl>
       </section>
 
       <!-- 1.5. 预估排队下方：分段圆环符号展示逐枪充电情况（叠加移动端实况封枪） -->
@@ -1455,6 +1503,25 @@ const entryPreviewRoadLabel = computed(() => (
   margin: 0;
   font-size: 10px;
   color: var(--text-muted, #6b7487);
+}
+
+.capacity-summary { white-space: nowrap; }
+.capacity-details {
+  margin: 0;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 5px 10px;
+  color: var(--text-muted, #6b7487);
+  font-size: 11px;
+}
+.capacity-details dd {
+  margin: 0;
+  color: var(--text-primary, #111827);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+@media (prefers-reduced-motion: reduce) {
+  .capacity-summary .section-chevron { transition: none; }
 }
 
 /* 通用分节 */

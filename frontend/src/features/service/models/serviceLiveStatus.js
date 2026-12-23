@@ -1,6 +1,7 @@
 import {
   buildServiceHourlySeries,
   serviceLoadAxis,
+  hourToTimePeriod,
   classifyServiceLoadLevel,
   normalizeHourIndex,
   SERVICE_LOAD_WARNING_PCT,
@@ -10,6 +11,7 @@ import {
   ROAD_CONGESTION_STATUS,
 } from './serviceRoadNetwork.js'
 
+import { computeStationServiceLoads, stationLoadAtHour } from './serviceStationLoad.js'
 import { DC_AVG_SERVICE_MINUTES, AC_AVG_SERVICE_MINUTES, parseOpeningHoursMask } from './serviceStationProfile.js'
 export { DC_AVG_SERVICE_MINUTES, AC_AVG_SERVICE_MINUTES, openingMinuteRange, parseOpeningHoursMask } from './serviceStationProfile.js'
 
@@ -132,9 +134,7 @@ export function estimateStationQueueMetrics({
   }
 }
 
-// 依据全区基线负荷与站点可用率估算单站当前负荷（%）：
-// 可用率偏低时等效可用枪更少，单站压力系数略高（限定在 0.85~1.15 倍内保持合理边界）；
-// 由「情景实况」与「监控告警」共用，确保单站读数与告警触发口径完全一致。
+// 仅保留给独立孪生演练和选址预测。服务监控使用路网分配，禁止重复折减可用率。
 export function estimateStationLoadPct(baseLoadPct, availabilityRate = null) {
   if (typeof baseLoadPct !== 'number' || !Number.isFinite(baseLoadPct)) return null
   const availabilityFactor = typeof availabilityRate === 'number' && Number.isFinite(availabilityRate) && availabilityRate > 0
@@ -315,10 +315,12 @@ export function buildServiceLiveStatusSnapshot({
   liveMinute = null,
   liveTrafficFactor = 1,
   evTotalVehicles, reliabilityById, hourlyCapacityVehicles, totalCapacityVehicles,
+  stationLoads, timePeriod, demandSnapshot, stationMinutesByGrid, utilizationFactor,
 } = {}) {
   const safeHour = normalizeHourIndex(activeHour)
   const { hours } = buildServiceHourlySeries(dayType, {
-    stations, evTotalVehicles, reliabilityById, hourlyCapacityVehicles, totalCapacityVehicles,
+    stations, evTotalVehicles, reliabilityById, totalCapacityVehicles, utilizationFactor,
+    hourlyCapacityVehicles: stationLoads?.hourlyCapacityVehicles ?? hourlyCapacityVehicles,
   })
   // 当前值不依赖下一小时是否有供给，跨闭站边界时禁止用 null 插值。
   const current = hours[safeHour]
@@ -445,12 +447,16 @@ export function buildServiceLiveStatusSnapshot({
   const isCurrentlyOpen = !isUnavailable && currentOpen !== false
   const isNextOpen = !isUnavailable && nextOpen !== false
 
-  const currentLoadPct = isCurrentlyOpen
-    ? estimateStationLoadPct(baseForecast.currentLoadPct, selectedStation.availabilityRate)
-    : null
+  const loads = stationLoads ?? computeStationServiceLoads({
+    stations: stations.length ? stations : [selectedStation], dayType,
+    timePeriod: timePeriod ?? hourToTimePeriod(safeHour), demandSnapshot,
+    stationMinutesByGrid, reliabilityById, utilizationFactor,
+  })
+  const capacity = loads.byId.get(String(selectedStation.id))
+  const currentLoad = stationLoadAtHour(loads, selectedStation.id, safeHour, baseForecast.currentLoadPct)
+  const currentLoadPct = isCurrentlyOpen ? currentLoad.loadPct : null
   const nextLoadPct = isNextOpen
-    ? estimateStationLoadPct(baseForecast.nextLoadPct, selectedStation.availabilityRate)
-    : null
+    ? stationLoadAtHour(loads, selectedStation.id, nextHourIndex, baseForecast.nextLoadPct).loadPct : null
 
   const badge = resolveLiveStatusBadge({
     station: selectedStation,
@@ -502,6 +508,9 @@ export function buildServiceLiveStatusSnapshot({
   return {
     scope: 'station',
     stationId: selectedStation.id,
+    capacity,
+    loadSource: loads.source,
+    loadSourceLabel: currentLoad.sourceLabel,
     title: `${formatStationShortTitle(selectedStation.name)} · 实时实况`,
     subtitle: selectedStation.name,
     badge,
@@ -532,7 +541,7 @@ export function buildServiceLiveStatusSnapshot({
     entryText: `${addressLabel} · ${priceLabel}`,
     note: isUnavailable
       ? `该站点当前标记为「${selectedStation.statusReason}」，不计入有效供给。`
-      : '基于 S04 全区曲线与站点可用率/营业时段估算，非实时遥测。',
+      : currentLoad.sourceLabel,
   }
 }
 
@@ -611,12 +620,13 @@ export function buildService24hAnalytics({
   stations = [],
   stationRoadAnnotations = null,
   evTotalVehicles, reliabilityById, hourlyCapacityVehicles, totalCapacityVehicles,
-  showCompareDay = false,
+  showCompareDay = false, stationLoads, demandSnapshot, stationMinutesByGrid, timePeriod = 'morning',
 } = {}) {
   const safeDayType = dayType === 'weekend' ? 'weekend' : 'weekday'
   const compareDayType = safeDayType === 'weekday' ? 'weekend' : 'weekday'
   const districtSeries = buildServiceHourlySeries(safeDayType, {
-    stations, evTotalVehicles, reliabilityById, hourlyCapacityVehicles, totalCapacityVehicles,
+    stations, evTotalVehicles, reliabilityById, totalCapacityVehicles,
+    hourlyCapacityVehicles: stationLoads?.hourlyCapacityVehicles ?? hourlyCapacityVehicles,
   })
   // 当前 S04 站表未区分日型营业窗口，两条需求曲线使用同一组小时供给。
   const compareSeries = buildServiceHourlySeries(compareDayType, {
@@ -650,6 +660,9 @@ export function buildService24hAnalytics({
     })
     : null
   const isStationUnavailable = effectiveScope === 'station' && selectedStation.statusKey === 'unavailable'
+  const loads = stationLoads ?? (effectiveScope === 'station' ? computeStationServiceLoads({
+    stations, dayType: safeDayType, timePeriod, demandSnapshot, stationMinutesByGrid, reliabilityById,
+  }) : null)
 
   const hours = districtSeries.hours.map((baseItem, idx) => {
     const compareItem = compareSeries.hours[idx] || baseItem
@@ -658,6 +671,7 @@ export function buildService24hAnalytics({
     let isOpen = true
     let loadPct = baseItem.loadPct
     let loadLevel = baseItem.loadLevel
+    let loadSourceLabel = ''
     let queueMinutes = null
     let queueLevel = 'unknown'
     let priceYuan = districtPrices[baseItem.periodId] ?? null
@@ -671,7 +685,9 @@ export function buildService24hAnalytics({
         queueMinutes = null
         queueLevel = 'closed'
       } else {
-        loadPct = estimateStationLoadPct(baseItem.loadPct, selectedStation.availabilityRate)
+        const load = stationLoadAtHour(loads, selectedStation.id, idx, baseItem.loadPct)
+        loadPct = load.loadPct
+        loadSourceLabel = load.sourceLabel
         loadLevel = classifyServiceLoadLevel(loadPct).level
         const q = estimateStationQueueMetrics({
           isOpen: true,
@@ -713,7 +729,8 @@ export function buildService24hAnalytics({
       loadPct,
       loadLevel,
       capacityVehicles: baseItem.capacityVehicles,
-      loadStatusLabel: baseItem.loadStatusLabel,
+      loadSourceLabel,
+      loadStatusLabel: effectiveScope === 'station' ? classifyServiceLoadLevel(loadPct).label : baseItem.loadStatusLabel,
       districtLoadPct: baseItem.loadPct,
       compareLoadPct: compareItem.loadPct,
       queueMinutes,

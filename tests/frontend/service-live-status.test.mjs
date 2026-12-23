@@ -71,6 +71,7 @@ test('buildServiceLiveStatusSnapshot switches cleanly between district summary, 
       publicAccess: true,
       dcGuns: 12,
       acGuns: 4,
+      effectiveGuns: 14.4, simultaneousFactor: 0.6, installedPowerKw: 1468, siteCapacityLimitKw: 880,
       dcGunRatedKw: 120,
       acGunRatedKw: 7,
       currentPeriodPrice: 1.01,
@@ -104,6 +105,7 @@ test('buildServiceLiveStatusSnapshot switches cleanly between district summary, 
       publicAccess: true,
       dcGuns: 12,
       acGuns: 0,
+      effectiveGuns: 10.8, simultaneousFactor: 0.6, installedPowerKw: 1440, siteCapacityLimitKw: 864,
       dcGunRatedKw: 120,
       openingHours: '08:30-18:30',
       dailyOpenHours: 10,
@@ -231,6 +233,7 @@ test('buildService24hAnalytics supports single-station vs district comparison, c
     dcGuns: 8,
     acGuns: 2,
     effectiveGuns: 9,
+    simultaneousFactor: 0.6, installedPowerKw: 974, siteCapacityLimitKw: 584,
     availabilityRate: 0.85,
     openingHours: '08:00-22:00',
     dailyOpenHours: 14,
@@ -258,7 +261,8 @@ test('buildService24hAnalytics supports single-station vs district comparison, c
   assert.equal(stationView.hours[2].queueMinutes, null)
   // 18:00 营业且有负荷、排队、电价与全区对照
   assert.equal(stationView.hours[18].isOpen, true)
-  assert.ok(stationView.hours[18].loadPct > stationView.hours[18].districtLoadPct)
+  assert.equal(stationView.hours[18].loadPct, stationView.hours[18].districtLoadPct)
+  assert.equal(stationView.hours[18].loadSourceLabel, '全区均值估算（待加载路网矩阵）')
   assert.equal(stationView.hours[18].priceYuan, 0.88)
   assert.ok(stationView.recommendedWindow)
   assert.ok(stationView.peakWarningWindow)

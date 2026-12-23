@@ -6,11 +6,11 @@ import {
   SERVICE_LOAD_WARNING_PCT,
 } from './serviceHourlyCurve.js'
 import {
-  estimateStationLoadPct,
   formatStationShortTitle,
   parseOpeningHoursMask,
 } from './serviceLiveStatus.js'
 import { DEFAULT_TRAVEL_TIME_MIN } from './serviceNav.js'
+import { computeStationServiceLoads, stationLoadAtHour } from './serviceStationLoad.js'
 import { buildDistrictRoadCapabilitySummary } from './serviceRoadNetwork.js'
 
 // 服务监控左侧三张卡（站点监控总览 / 时段服务效能 / 监控告警）共享纯数据模型：
@@ -283,11 +283,12 @@ function compareStationsByScale(a, b) {
 }
 
 // 构造卡片 4「监控告警」3 项监测列表（负荷监测 / 闭站冲突与退出 / 路网盲区）：
-// - 负荷项与「情景实况」共享同一 S04_20261122 可用率估算口径，仅在真实达到 75%/85% 阈值时计为高负荷告警；
+// - 负荷项与站点清单、单站抽屉共用同一份时段路网分配结果；
 // - 闭站项优先提示当前时刻非营业闭站的公开站，其次提示区内最大规模暂停开放站；
 // - 路网盲区在未传入 S06 有向路网标注时如实标注未接入，不计入已触发告警数，也不造假网格编号。
 export function buildMonitoringAlerts({
-  stations, evTotalVehicles, reliabilityById, hourlyCapacityVehicles,
+  stations, evTotalVehicles, reliabilityById, hourlyCapacityVehicles, stationLoads,
+  demandSnapshot, stationMinutesByGrid,
   dayType = 'weekday',
   activeHour = 9,
   travelTimeMinutes = DEFAULT_TRAVEL_TIME_MIN,
@@ -295,7 +296,12 @@ export function buildMonitoringAlerts({
 } = {}) {
   const list = Array.isArray(stations) ? stations : []
   const safeHour = normalizeHourIndex(activeHour)
-  const series = buildServiceHourlySeries(dayType, { stations, evTotalVehicles, reliabilityById, hourlyCapacityVehicles })
+  const loads = stationLoads ?? computeStationServiceLoads({
+    stations, dayType, timePeriod: hourToTimePeriod(safeHour), reliabilityById, demandSnapshot, stationMinutesByGrid,
+  })
+  const series = buildServiceHourlySeries(dayType, {
+    evTotalVehicles, hourlyCapacityVehicles: hourlyCapacityVehicles ?? loads.hourlyCapacityVehicles,
+  })
   const baseLoadPct = series.hours[safeHour]?.loadPct ?? null
 
   const inServiceCandidates = []
@@ -306,7 +312,7 @@ export function buildMonitoringAlerts({
     if (!station) continue
     const classified = classifyStationMonitoringBucket(station, safeHour)
     if (classified.bucket === 'in_service') {
-      const estimatedLoadPct = estimateStationLoadPct(baseLoadPct, station.availabilityRate)
+      const { loadPct: estimatedLoadPct } = stationLoadAtHour(loads, station.id, safeHour, baseLoadPct)
       inServiceCandidates.push({ station, estimatedLoadPct })
     } else if (classified.bucket === 'closed') {
       if (classified.subKind === 'off_hours') {
@@ -334,7 +340,7 @@ export function buildMonitoringAlerts({
       tone: 'muted',
       isActiveAlert: false,
       pendingS2: false,
-      title: topLoadCandidate ? `负荷监测 · ${series.hours[safeHour].loadStatusLabel}` : '负荷监测 · 暂无在服站',
+      title: topLoadCandidate ? '负荷监测 · 供给能力待补' : '负荷监测 · 暂无在服站',
       statusText: '暂无数据',
       detail: topLoadCandidate ? '当前时段缺少可用供给，无法评估负荷。' : '当前时刻没有可用于负荷评估的区内公开在服站点。',
       station: null,
@@ -387,6 +393,15 @@ export function buildMonitoringAlerts({
         actionType: 'focus_station',
       }
     }
+  }
+
+  if (loads.source === 'district' && topLoadCandidate?.estimatedLoadPct != null) {
+    // 未分配时只有一个全区读数，不能把任一站宣传为全区最高。
+    loadAlert.title = `${loadAlert.isActiveAlert ? '高负荷' : '负荷平稳'} · 全区均值`
+    loadAlert.statusText = loadAlert.statusText.replace('最高', '均值')
+    loadAlert.detail = `${loads.sourceLabel} · ${formatClockLabel(safeHour)} 负荷 ${baseLoadPct.toFixed(1)}%`
+    loadAlert.actionType = 'none'
+    loadAlert.station = null
   }
 
   // ② 闭站冲突/退出项：优先提示当前非营业闭站的公开站，否则提示区内规模最大的暂停开放站

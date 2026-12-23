@@ -7,6 +7,7 @@ import { useSiteWorkspace } from './features/sites/composables/useSiteWorkspace.
 import { useStationReliability } from './features/inbox/composables/useStationReliability.js'
 import { fetchRegions, fetchWeiduBoundary, fetchWeiduStations } from './features/map/api/mapData.js'
 import { summarizeServiceStations } from './features/service/models/serviceMap.js'
+import { useServiceStationLoads } from './features/service/composables/useServiceStationLoads.js'
 import { DEFAULT_TRAVEL_TIME_MIN, SERVICE_DATA_SCOPE } from './features/service/models/serviceNav.js'
 import { getTimePeriodHourRange, hourToTimePeriod } from './features/service/models/serviceHourlyCurve.js'
 import { DISTRICT_ALL_ZONE_ID } from './features/sites/models/siteSelection.js'
@@ -277,6 +278,10 @@ provide('collabStaff', roster)
 const networkStations = computed(() => serviceMapContext.value.stations || [])
 const reliability = useStationReliability(networkStations, authUser, regionEpoch, collabSyncedAt)
 provide('stationReliability', reliability)
+const stationLoads = useServiceStationLoads({
+  authState, activeTab, activeRegionId, regionEpoch, dayType, timePeriod,
+  networkStations, gridPanelContext, operationalImpact, reliability,
+})
 
 provide('openArrivalDecision', report => { arrivalReport.value = report })
 watch([regionEpoch, authUser, activeTab], () => {
@@ -500,7 +505,7 @@ onBeforeUnmount(() => {
 
         <template v-if="activeTab === 'monitoring'">
           <ServiceLeftIsland
-            :ev-total-vehicles="activeRegionEvTotal" :reliability-by-id="reliability.longReliabilityFactors.value.factorsById"
+            :ev-total-vehicles="activeRegionEvTotal" :station-loads="stationLoads"
             :stations="serviceMapContext.stations"
             :selected-station-id="serviceMapContext.selectedStation?.id || ''"
             v-bind="{ dayType, timePeriod, activeHour: analysisHour }"
@@ -523,6 +528,7 @@ onBeforeUnmount(() => {
           <ServiceStationDrawer
             v-if="serviceMapContext.selectedStation"
             :station="serviceMapContext.selectedStation" :stations="serviceMapContext.stations"
+            :ev-total-vehicles="activeRegionEvTotal" :station-loads="stationLoads"
             v-bind="{ dayType, timePeriod, activeHour: analysisHour }"
             :service-map-mode="serviceMapContext.serviceMapMode"
             :voronoi-analysis="serviceMapContext.stationVoronoiAnalysis"
@@ -536,7 +542,7 @@ onBeforeUnmount(() => {
 
           <ServiceHourlyCurveCard
             ref="serviceCurveRef" :operational-impact="operationalImpact"
-            :ev-total-vehicles="activeRegionEvTotal" :reliability-by-id="reliability.longReliabilityFactors.value.factorsById"
+            :ev-total-vehicles="activeRegionEvTotal" :station-loads="stationLoads"
             v-bind="{ dayType, timePeriod, activeHour: analysisHour }"
             :selected-station="serviceMapContext.selectedStation" :stations="serviceMapContext.stations"
             :station-road-annotations="effectiveStationRoadAnnotations"
