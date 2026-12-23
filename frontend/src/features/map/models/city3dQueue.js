@@ -70,8 +70,11 @@ export function simulateStationDay(station, guns, hours, capacityKw) {
       const open = remaining > 0
       const hour = Math.floor(minute / 60)
       const fraction = minute % 60 / 60
-      const load = hours[hour].loadPct * (1 - fraction) + hours[(hour + 1) % 24].loadPct * fraction
-      if (open && servers.length) {
+      const currentLoad = hours[hour].loadPct
+      const nextLoad = hours[(hour + 1) % 24].loadPct
+      if (open && servers.length && Number.isFinite(currentLoad)) {
+        // 供给断档时不跨缺口插值，也不将未知负荷当零。
+        const load = Number.isFinite(nextLoad) ? currentLoad * (1 - fraction) + nextLoad * fraction : currentLoad
         gap -= throughput * demandScale * load / 100
         while (gap <= 0) {
           const server = earliestGun(servers)

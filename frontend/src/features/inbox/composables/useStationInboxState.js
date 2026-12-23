@@ -42,6 +42,7 @@ import {
   isActiveBackendErrorReport,
   OWNER_REPORT_GATE,
 } from '../models/stationInboxModel.js'
+import { buildServiceHourlySeries } from '../../service/models/serviceHourlyCurve.js'
 import {
   buildOperationalImpactSnapshot,
 } from '../models/operationalImpactStandard.js'
@@ -247,7 +248,12 @@ export function useStationInboxState({
 
   const urgentNoChargeList = computed(() => getUrgentNoChargeRecords(allRecords.value))
 
+  // 一次核算全表，避免每座站独立发起无供给的曲线计算。
+  const serviceSeries = computed(() => buildServiceHourlySeries(dayType.value, {
+    stations: stations.value, reliabilityById: reliability.longReliabilityFactors?.value?.factorsById,
+  }))
   const allSnapshots = computed(() => inboxStations.value.map(st => computeInboxStationSnapshot(st, {
+    serviceSeries: serviceSeries.value,
     dayType: dayType.value,
     activeHour: activeHour.value,
     records: allRecords.value,
@@ -419,6 +425,7 @@ export function useStationInboxState({
   const operationalImpact = computed(() => {
     const scores = reliability.scores.value
     const snapshots = stations.value.map(st => snapshotsById.value[st.id] || computeInboxStationSnapshot(st, {
+      serviceSeries: serviceSeries.value,
       dayType: dayType.value, activeHour: activeHour.value, records: allRecords.value,
     }))
     return buildOperationalImpactSnapshot({

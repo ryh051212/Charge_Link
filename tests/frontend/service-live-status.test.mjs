@@ -38,6 +38,7 @@ test('parseOpeningHoursMask parses 24h, partial range, approx hours, paused, and
 
 test('buildServiceLiveStatusSnapshot switches cleanly between district summary, open station, closed hour, and paused station', () => {
   const district = buildServiceLiveStatusSnapshot({
+    totalCapacityVehicles: 1920,
     dayType: 'weekday',
     activeHour: 9,
     selectedStation: null,
@@ -57,6 +58,7 @@ test('buildServiceLiveStatusSnapshot switches cleanly between district summary, 
   assert.match(district.chargingSummary.headlineText, /本时启动 \d+ 车次/)
 
   const openStation = buildServiceLiveStatusSnapshot({
+    totalCapacityVehicles: 1920,
     dayType: 'weekday',
     activeHour: 7,
     selectedStation: {
@@ -69,6 +71,7 @@ test('buildServiceLiveStatusSnapshot switches cleanly between district summary, 
       publicAccess: true,
       dcGuns: 12,
       acGuns: 4,
+      effectiveGuns: 14.4, simultaneousFactor: 0.6, installedPowerKw: 1468, siteCapacityLimitKw: 880,
       dcGunRatedKw: 120,
       acGunRatedKw: 7,
       currentPeriodPrice: 1.01,
@@ -90,6 +93,7 @@ test('buildServiceLiveStatusSnapshot switches cleanly between district summary, 
 
   // 15:00 营业中：交直流枪位按负荷比例点亮 charging 与 idle
   const activeStation = buildServiceLiveStatusSnapshot({
+    totalCapacityVehicles: 1920,
     dayType: 'weekday',
     activeHour: 15,
     selectedStation: {
@@ -101,6 +105,7 @@ test('buildServiceLiveStatusSnapshot switches cleanly between district summary, 
       publicAccess: true,
       dcGuns: 12,
       acGuns: 0,
+      effectiveGuns: 10.8, simultaneousFactor: 0.6, installedPowerKw: 1440, siteCapacityLimitKw: 864,
       dcGunRatedKw: 120,
       openingHours: '08:30-18:30',
       dailyOpenHours: 10,
@@ -228,6 +233,7 @@ test('buildService24hAnalytics supports single-station vs district comparison, c
     dcGuns: 8,
     acGuns: 2,
     effectiveGuns: 9,
+    simultaneousFactor: 0.6, installedPowerKw: 974, siteCapacityLimitKw: 584,
     availabilityRate: 0.85,
     openingHours: '08:00-22:00',
     dailyOpenHours: 14,
@@ -240,6 +246,7 @@ test('buildService24hAnalytics supports single-station vs district comparison, c
   }
 
   const stationView = buildService24hAnalytics({
+    hourlyCapacityVehicles: Array(24).fill(320),
     dayType: 'weekday',
     scope: 'station',
     selectedStation: sampleStation,
@@ -254,7 +261,8 @@ test('buildService24hAnalytics supports single-station vs district comparison, c
   assert.equal(stationView.hours[2].queueMinutes, null)
   // 18:00 营业且有负荷、排队、电价与全区对照
   assert.equal(stationView.hours[18].isOpen, true)
-  assert.ok(stationView.hours[18].loadPct > stationView.hours[18].districtLoadPct)
+  assert.equal(stationView.hours[18].loadPct, stationView.hours[18].districtLoadPct)
+  assert.equal(stationView.hours[18].loadSourceLabel, '全区均值估算（待加载路网矩阵）')
   assert.equal(stationView.hours[18].priceYuan, 0.88)
   assert.ok(stationView.recommendedWindow)
   assert.ok(stationView.peakWarningWindow)
@@ -262,6 +270,7 @@ test('buildService24hAnalytics supports single-station vs district comparison, c
 
   // 未选站时请求 station 自动安全回退到 district
   const fallbackDistrict = buildService24hAnalytics({
+    hourlyCapacityVehicles: Array(24).fill(320),
     dayType: 'weekend',
     scope: 'station',
     selectedStation: null,
@@ -269,4 +278,13 @@ test('buildService24hAnalytics supports single-station vs district comparison, c
   })
   assert.equal(fallbackDistrict.effectiveScope, 'district')
   assert.equal(fallbackDistrict.hours.every(h => h.isOpen && h.loadPct != null), true)
+})
+
+test('S-4: parseOpeningHoursMask flags inferred opening windows explicitly', () => {
+  assert.equal(parseOpeningHoursMask({ openingHours: '00:00-24:00', dailyOpenHours: 24, publicAccess: true }).isWindowInferred, false)
+  assert.equal(parseOpeningHoursMask({ openingHours: '08:30-18:30', publicAccess: true }).isWindowInferred, false)
+  assert.equal(parseOpeningHoursMask({ openingHours: '暂停开放', dailyOpenHours: 0, publicAccess: false }).isWindowInferred, false)
+  assert.equal(parseOpeningHoursMask({ openingHours: null, dailyOpenHours: null, publicAccess: null }).isWindowInferred, false)
+  assert.equal(parseOpeningHoursMask({ openingHours: '约 12h/日', dailyOpenHours: 12, publicAccess: true }).isWindowInferred, true)
+  assert.equal(parseOpeningHoursMask({ openingHours: '', dailyOpenHours: null, publicAccess: true }).isWindowInferred, true)
 })

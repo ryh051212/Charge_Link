@@ -1,6 +1,7 @@
 import {
-  buildNextHourForecast,
   buildServiceHourlySeries,
+  serviceLoadAxis,
+  hourToTimePeriod,
   classifyServiceLoadLevel,
   normalizeHourIndex,
   SERVICE_LOAD_WARNING_PCT,
@@ -10,8 +11,12 @@ import {
   ROAD_CONGESTION_STATUS,
 } from './serviceRoadNetwork.js'
 
+import { computeStationServiceLoads, stationLoadAtHour } from './serviceStationLoad.js'
+import { DC_AVG_SERVICE_MINUTES, AC_AVG_SERVICE_MINUTES, parseOpeningHoursMask } from './serviceStationProfile.js'
+export { DC_AVG_SERVICE_MINUTES, AC_AVG_SERVICE_MINUTES, openingMinuteRange, parseOpeningHoursMask } from './serviceStationProfile.js'
+
 // 左上角「实时实况 / 情景实况」卡片纯数据模型（对齐参考图「枪位状态 + 车辆充电情况 + 阈值刻度负荷条 + 开闭条 + 入口电价」）：
-// 1. 复用 serviceHourlyCurve.js 的 S02 分时负荷基准与 +1h 推演，不另起平行随机曲线；
+// 1. 与时间轴共用 S04 分小时需求和有效供给；
 // 2. 结合真实 S04 交直流枪数（dcGuns / acGuns）、单枪功率与当前负荷率，折算在充车辆/枪位占用格（快充 6 格、慢充 4 格）与空闲枪数；
 // 3. 严格区分「暂停/闭站（不可用）」「负荷（%）」与「未知（null）」，并显式标注「待接实时流」。
 
@@ -19,8 +24,6 @@ const DC_VISUAL_SLOT_COUNT = 6
 const AC_VISUAL_SLOT_COUNT = 4
 // 单站排队估算常量：负荷率低于 65% 视为随到随充；快/慢充平均单车服务时长按 35 / 90 分钟加权
 const QUEUE_LOAD_THRESHOLD_PCT = 65
-export const DC_AVG_SERVICE_MINUTES = 35
-export const AC_AVG_SERVICE_MINUTES = 90
 const MAX_ESTIMATED_QUEUE_MINUTES = 45
 
 function clampNumber(value, min, max) {
@@ -131,117 +134,13 @@ export function estimateStationQueueMetrics({
   }
 }
 
-// 依据全区基线负荷与站点可用率估算单站当前负荷（%）：
-// 可用率偏低时等效可用枪更少，单站压力系数略高（限定在 0.85~1.15 倍内保持合理边界）；
-// 由「情景实况」与「监控告警」共用，确保单站读数与告警触发口径完全一致。
+// 仅保留给独立孪生演练和选址预测。服务监控使用路网分配，禁止重复折减可用率。
 export function estimateStationLoadPct(baseLoadPct, availabilityRate = null) {
   if (typeof baseLoadPct !== 'number' || !Number.isFinite(baseLoadPct)) return null
   const availabilityFactor = typeof availabilityRate === 'number' && Number.isFinite(availabilityRate) && availabilityRate > 0
     ? clampNumber(0.92 / Math.max(availabilityRate, 0.5), 0.85, 1.15)
     : 1
-  return Number(clampNumber(baseLoadPct * availabilityFactor, 0, 100).toFixed(1))
-}
-
-// 将 'HH:MM' 文本解析为当天 0..1440 分钟数；格式非法返回 null
-function parseClockMinutes(clockText) {
-  const match = String(clockText || '').trim().match(/^(\d{1,2}):(\d{2})$/)
-  if (!match) return null
-  const hour = Number(match[1])
-  const minute = Number(match[2])
-  if (!Number.isInteger(hour) || !Number.isInteger(minute)) return null
-  if (hour === 24 && minute === 0) return 1440
-  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null
-  return hour * 60 + minute
-}
-
-export function openingMinuteRange(openingHours) {
-  const match = String(openingHours ?? '').match(/(\d{1,2}:\d{2})\s*[-–~至]\s*(\d{1,2}:\d{2})/)
-  if (!match) return null
-  const startMin = parseClockMinutes(match[1])
-  const endMin = parseClockMinutes(match[2])
-  if (startMin === null || endMin === null) return null
-  return { startMin, endMin, label: `${match[1]}–${match[2]}` }
-}
-
-// 解析充电站 24 小时开闭时段（返回 24 项数组：true=营业，false=闭站，null=未知）
-export function parseOpeningHoursMask({
-  openingHours = null,
-  dailyOpenHours = null,
-  publicAccess = null,
-} = {}) {
-  const rawText = typeof openingHours === 'string' ? openingHours.trim() : ''
-
-  if (publicAccess === false || rawText === '暂停开放' || dailyOpenHours === 0) {
-    return {
-      known: true,
-      isClosedAllDay: true,
-      displayLabel: rawText || '暂停开放',
-      hours: Array(24).fill(false),
-    }
-  }
-
-  // 匹配 '00:00-24:00' 或 '08:30–18:30'
-  const range = openingMinuteRange(rawText)
-  if (range) {
-    const { startMin, endMin } = range
-    const hours = Array.from({ length: 24 }, (_, hour) => {
-      const slotStart = hour * 60
-      const slotEnd = (hour + 1) * 60
-      if (startMin === endMin) return true
-      if (endMin > startMin) return slotStart < endMin && slotEnd > startMin
-      return slotStart < endMin || slotEnd > startMin
-    })
-    return {
-      known: true,
-      isClosedAllDay: hours.every(open => !open),
-      displayLabel: range.label,
-      hours,
-    }
-  }
-
-  // 匹配 '约 24h/日' 或日开放时长 24h
-  if (rawText.includes('24h') || dailyOpenHours === 24) {
-    return {
-      known: true,
-      isClosedAllDay: false,
-      displayLabel: rawText || '00:00–24:00',
-      hours: Array(24).fill(true),
-    }
-  }
-
-  // 匹配 '约 12h/日' 等按日开放小时数（按白天 08:00 起算的估算窗口）
-  const approxHoursMatch = rawText.match(/(\d{1,2})\s*h/i)
-  const effectiveDailyHours = Number.isFinite(dailyOpenHours) && dailyOpenHours > 0
-    ? Math.round(dailyOpenHours)
-    : (approxHoursMatch ? Number(approxHoursMatch[1]) : null)
-
-  if (effectiveDailyHours && effectiveDailyHours > 0 && effectiveDailyHours < 24) {
-    const startHour = 8
-    const endHour = Math.min(24, startHour + effectiveDailyHours)
-    const hours = Array.from({ length: 24 }, (_, hour) => hour >= startHour && hour < endHour)
-    return {
-      known: true,
-      isClosedAllDay: false,
-      displayLabel: rawText || `约 ${effectiveDailyHours}h/日`,
-      hours,
-    }
-  }
-
-  if (publicAccess === true) {
-    return {
-      known: true,
-      isClosedAllDay: false,
-      displayLabel: '00:00–24:00',
-      hours: Array(24).fill(true),
-    }
-  }
-
-  return {
-    known: false,
-    isClosedAllDay: false,
-    displayLabel: '未知',
-    hours: Array(24).fill(null),
-  }
+  return Number(Math.max(0, baseLoadPct * availabilityFactor).toFixed(1))
 }
 
 // 简化站点显示标题（去掉过长括号前后缀仍保留辨识度，供紧凑左卡标题使用）
@@ -284,9 +183,9 @@ function resolveLiveStatusBadge({ station, currentOpen, currentLoadPct }) {
 }
 
 // 生成负荷卡片内部的紧凑状态胶囊（超预警 / 高负荷 / 平稳 / 闭站）
-function resolveLoadPill(loadPct) {
+function resolveLoadPill(loadPct, isOpen = true) {
   if (loadPct == null) {
-    return { label: '闭站', tone: 'closed' }
+    return { label: isOpen ? '供给能力待补' : '闭站', tone: 'closed' }
   }
   const level = classifyServiceLoadLevel(loadPct)
   if (level.level === 'exceed') {
@@ -415,10 +314,22 @@ export function buildServiceLiveStatusSnapshot({
   liveMode = false,
   liveMinute = null,
   liveTrafficFactor = 1,
+  evTotalVehicles, reliabilityById, hourlyCapacityVehicles, totalCapacityVehicles,
+  stationLoads, timePeriod, demandSnapshot, stationMinutesByGrid, utilizationFactor,
 } = {}) {
   const safeHour = normalizeHourIndex(activeHour)
-  const baseSeries = buildServiceHourlySeries(dayType)
-  const rawForecast = buildNextHourForecast(baseSeries.hours, safeHour)
+  const { hours } = buildServiceHourlySeries(dayType, {
+    stations, evTotalVehicles, reliabilityById, totalCapacityVehicles, utilizationFactor,
+    hourlyCapacityVehicles: stationLoads?.hourlyCapacityVehicles ?? hourlyCapacityVehicles,
+  })
+  // 当前值不依赖下一小时是否有供给，跨闭站边界时禁止用 null 插值。
+  const current = hours[safeHour]
+  const next = hours[(safeHour + 1) % 24]
+  const rawForecast = {
+    currentLabel: current.label, nextLabel: safeHour === 23 ? `次日 ${next.label}` : next.label,
+    currentLoadPct: current.loadPct, nextLoadPct: next.loadPct,
+    currentVehicles: current.totalVehicles, nextVehicles: next.totalVehicles,
+  }
   const hasLiveMinute = Boolean(liveMode) && typeof liveMinute === 'number' && Number.isFinite(liveMinute)
   const clampedMinute = hasLiveMinute ? Math.max(0, Math.min(59, Math.floor(liveMinute))) : null
   const trafficLoadScale = Number.isFinite(liveTrafficFactor) && Math.abs(liveTrafficFactor - 1) >= 0.005
@@ -426,13 +337,13 @@ export function buildServiceLiveStatusSnapshot({
     : 1
 
   let baseForecast = rawForecast
-  if (rawForecast && (hasLiveMinute || trafficLoadScale !== 1)) {
+  if (hasLiveMinute || (liveMode && trafficLoadScale !== 1)) {
     const frac = hasLiveMinute ? clampedMinute / 60 : 0
     const interpLoad = rawForecast.currentLoadPct != null && rawForecast.nextLoadPct != null
       ? rawForecast.currentLoadPct + (rawForecast.nextLoadPct - rawForecast.currentLoadPct) * frac
       : rawForecast.currentLoadPct
     const adjustedLoad = interpLoad != null
-      ? Number(Math.min(100, Math.max(0, interpLoad * trafficLoadScale)).toFixed(1))
+      ? Number(Math.max(0, interpLoad * trafficLoadScale).toFixed(1))
       : null
     const interpVehicles = rawForecast.currentVehicles != null && rawForecast.nextVehicles != null
       ? rawForecast.currentVehicles + (rawForecast.nextVehicles - rawForecast.currentVehicles) * frac
@@ -453,8 +364,7 @@ export function buildServiceLiveStatusSnapshot({
   // 未选中站点时：展示魏都区全区在服站点汇总实况
   if (!selectedStation) {
     const openingMask = parseOpeningHoursMask({ publicAccess: true })
-    const currentLoadPct = baseForecast?.currentLoadPct ?? null
-    const nextLoadPct = baseForecast?.nextLoadPct ?? null
+    const { currentLoadPct, nextLoadPct } = baseForecast
     const badge = resolveLiveStatusBadge({
       station: null,
       currentOpen: true,
@@ -480,13 +390,13 @@ export function buildServiceLiveStatusSnapshot({
     const totalGuns = dcRow.gunCount + acRow.gunCount
     const chargingGuns = dcRow.chargingGuns + acRow.chargingGuns
     const idleGuns = Math.max(0, totalGuns - chargingGuns)
-    // 物理上 1 把在充枪对应 1 辆瞬时在充车，S02 分时启动车次单独字段记录，避免出现「258 车占 1287 枪」矛盾
+    // 物理上 1 把在充枪对应 1 辆瞬时在充车，分时启动车次单独记录。
     const currentChargingVehicles = chargingGuns
     const nextChargingVehicles = nextLoadPct != null && totalGuns > 0
       ? Math.min(totalGuns, Math.max(0, Math.round((nextLoadPct / 100) * totalGuns)))
       : chargingGuns
-    const hourlyStartVehicles = Math.round(baseForecast?.currentVehicles ?? 0)
-    const nextHourlyStartVehicles = Math.round(baseForecast?.nextVehicles ?? 0)
+    const hourlyStartVehicles = Math.round(baseForecast.currentVehicles)
+    const nextHourlyStartVehicles = Math.round(baseForecast.nextVehicles)
 
     return {
       scope: 'district',
@@ -495,8 +405,8 @@ export function buildServiceLiveStatusSnapshot({
       badge,
       activeHour: safeHour,
       warningThresholdPct: SERVICE_LOAD_WARNING_PCT,
-      currentLabel: baseForecast?.currentLabel || '09:00',
-      nextLabel: baseForecast?.nextLabel || '10:00',
+      currentLabel: baseForecast.currentLabel,
+      nextLabel: baseForecast.nextLabel,
       currentLoadPct,
       nextLoadPct,
       currentLoadPill: resolveLoadPill(currentLoadPct),
@@ -511,15 +421,15 @@ export function buildServiceLiveStatusSnapshot({
         nextChargingVehicles,
         hourlyStartVehicles,
         nextHourlyStartVehicles,
-        headlineText: hourlyStartVehicles > 0
-          ? `约 ${currentChargingVehicles} 车在充 · 占 ${chargingGuns}/${totalGuns} 枪 · 本时启动 ${hourlyStartVehicles} 车次`
-          : `约 ${currentChargingVehicles} 车在充 · 占 ${chargingGuns}/${totalGuns} 枪`,
+        headlineText: currentLoadPct === null
+          ? current.loadStatusLabel
+          : `约 ${currentChargingVehicles} 车在充 · 占 ${chargingGuns}/${totalGuns} 枪 · 本时启动 ${hourlyStartVehicles} 车次`,
         streamTag: liveMode ? '实时时钟驱动' : '待接实时流',
       },
       openingHoursLabel: openingMask.displayLabel,
       openingMask,
       entryText: `全区在服 ${districtGuns.inServiceStations} 站 · 均价 ${districtGuns.avgPrice != null ? `${districtGuns.avgPrice.toFixed(2)} 元/度` : '未知'}`,
-      note: '按 S02 分时需求与 S04 枪位估算，非实时桩端遥测。',
+      note: currentLoadPct == null ? current.loadStatusLabel : '按 S04 分时需求与有效供给估算，非实时桩端遥测。',
     }
   }
 
@@ -537,12 +447,16 @@ export function buildServiceLiveStatusSnapshot({
   const isCurrentlyOpen = !isUnavailable && currentOpen !== false
   const isNextOpen = !isUnavailable && nextOpen !== false
 
-  const currentLoadPct = isCurrentlyOpen && baseForecast
-    ? estimateStationLoadPct(baseForecast.currentLoadPct, selectedStation.availabilityRate)
-    : null
-  const nextLoadPct = isNextOpen && baseForecast
-    ? estimateStationLoadPct(baseForecast.nextLoadPct, selectedStation.availabilityRate)
-    : null
+  const loads = stationLoads ?? computeStationServiceLoads({
+    stations: stations.length ? stations : [selectedStation], dayType,
+    timePeriod: timePeriod ?? hourToTimePeriod(safeHour), demandSnapshot,
+    stationMinutesByGrid, reliabilityById, utilizationFactor,
+  })
+  const capacity = loads.byId.get(String(selectedStation.id))
+  const currentLoad = stationLoadAtHour(loads, selectedStation.id, safeHour, baseForecast.currentLoadPct)
+  const currentLoadPct = isCurrentlyOpen ? currentLoad.loadPct : null
+  const nextLoadPct = isNextOpen
+    ? stationLoadAtHour(loads, selectedStation.id, nextHourIndex, baseForecast.nextLoadPct).loadPct : null
 
   const badge = resolveLiveStatusBadge({
     station: selectedStation,
@@ -594,17 +508,20 @@ export function buildServiceLiveStatusSnapshot({
   return {
     scope: 'station',
     stationId: selectedStation.id,
+    capacity,
+    loadSource: loads.source,
+    loadSourceLabel: currentLoad.sourceLabel,
     title: `${formatStationShortTitle(selectedStation.name)} · 实时实况`,
     subtitle: selectedStation.name,
     badge,
     queue,
     activeHour: safeHour,
     warningThresholdPct: SERVICE_LOAD_WARNING_PCT,
-    currentLabel: baseForecast?.currentLabel || '09:00',
-    nextLabel: baseForecast?.nextLabel || '10:00',
+    currentLabel: baseForecast.currentLabel,
+    nextLabel: baseForecast.nextLabel,
     currentLoadPct,
     nextLoadPct,
-    currentLoadPill: resolveLoadPill(currentLoadPct),
+    currentLoadPill: resolveLoadPill(currentLoadPct, isCurrentlyOpen),
     nextLoadPill: { label: '大数据', tone: 'forecast' },
     dcRow,
     acRow,
@@ -624,7 +541,7 @@ export function buildServiceLiveStatusSnapshot({
     entryText: `${addressLabel} · ${priceLabel}`,
     note: isUnavailable
       ? `该站点当前标记为「${selectedStation.statusReason}」，不计入有效供给。`
-      : '基于 S02 全区曲线与 S04 站点可用率/营业时段估算，非实时遥测。',
+      : currentLoad.sourceLabel,
   }
 }
 
@@ -694,7 +611,7 @@ function formatHourRangeLabel(startHour, endHour) {
 }
 
 // 构造 24 小时服务监控多维决策分析数据（支撑「单站/全区」对比、负荷/排队/电价三态切换、错峰窗口与路网 TTI 色带）：
-// - 全部复用 S02 分时负荷、S04 站点枪位/电价/开闭时段与 S06 路网 TTI 真实数据，不编造独立曲线；
+// - 复用 S04 供需、电价和营业时段与 S06 路网 TTI；
 // - 单站非营业/暂停时段保持 loadPct = null 与 queueMinutes = null，严格区分闭站与 0 值。
 export function buildService24hAnalytics({
   dayType = 'weekday',
@@ -702,11 +619,19 @@ export function buildService24hAnalytics({
   selectedStation = null,
   stations = [],
   stationRoadAnnotations = null,
+  evTotalVehicles, reliabilityById, hourlyCapacityVehicles, totalCapacityVehicles,
+  showCompareDay = false, stationLoads, demandSnapshot, stationMinutesByGrid, timePeriod = 'morning',
 } = {}) {
   const safeDayType = dayType === 'weekend' ? 'weekend' : 'weekday'
   const compareDayType = safeDayType === 'weekday' ? 'weekend' : 'weekday'
-  const districtSeries = buildServiceHourlySeries(safeDayType)
-  const compareSeries = buildServiceHourlySeries(compareDayType)
+  const districtSeries = buildServiceHourlySeries(safeDayType, {
+    stations, evTotalVehicles, reliabilityById, totalCapacityVehicles,
+    hourlyCapacityVehicles: stationLoads?.hourlyCapacityVehicles ?? hourlyCapacityVehicles,
+  })
+  // 当前 S04 站表未区分日型营业窗口，两条需求曲线使用同一组小时供给。
+  const compareSeries = buildServiceHourlySeries(compareDayType, {
+    evTotalVehicles, hourlyCapacityVehicles: districtSeries.hours.map(h => h.capacityVehicles),
+  })
   const effectiveScope = scope === 'station' && selectedStation ? 'station' : 'district'
 
   const districtPrices = computeDistrictAveragePriceByPeriod(stations)
@@ -735,6 +660,9 @@ export function buildService24hAnalytics({
     })
     : null
   const isStationUnavailable = effectiveScope === 'station' && selectedStation.statusKey === 'unavailable'
+  const loads = stationLoads ?? (effectiveScope === 'station' ? computeStationServiceLoads({
+    stations, dayType: safeDayType, timePeriod, demandSnapshot, stationMinutesByGrid, reliabilityById,
+  }) : null)
 
   const hours = districtSeries.hours.map((baseItem, idx) => {
     const compareItem = compareSeries.hours[idx] || baseItem
@@ -743,6 +671,7 @@ export function buildService24hAnalytics({
     let isOpen = true
     let loadPct = baseItem.loadPct
     let loadLevel = baseItem.loadLevel
+    let loadSourceLabel = ''
     let queueMinutes = null
     let queueLevel = 'unknown'
     let priceYuan = districtPrices[baseItem.periodId] ?? null
@@ -756,8 +685,10 @@ export function buildService24hAnalytics({
         queueMinutes = null
         queueLevel = 'closed'
       } else {
-        loadPct = estimateStationLoadPct(baseItem.loadPct, selectedStation.availabilityRate)
-        loadLevel = loadPct != null ? classifyServiceLoadLevel(loadPct).level : 'normal'
+        const load = stationLoadAtHour(loads, selectedStation.id, idx, baseItem.loadPct)
+        loadPct = load.loadPct
+        loadSourceLabel = load.sourceLabel
+        loadLevel = classifyServiceLoadLevel(loadPct).level
         const q = estimateStationQueueMetrics({
           isOpen: true,
           statusKey: selectedStation.statusKey,
@@ -797,6 +728,9 @@ export function buildService24hAnalytics({
       isOpen,
       loadPct,
       loadLevel,
+      capacityVehicles: baseItem.capacityVehicles,
+      loadSourceLabel,
+      loadStatusLabel: effectiveScope === 'station' ? classifyServiceLoadLevel(loadPct).label : baseItem.loadStatusLabel,
       districtLoadPct: baseItem.loadPct,
       compareLoadPct: compareItem.loadPct,
       queueMinutes,
@@ -910,6 +844,10 @@ export function buildService24hAnalytics({
 
   return {
     effectiveScope,
+    ...serviceLoadAxis(Math.max(
+      districtSeries.yMax, showCompareDay ? compareSeries.yMax : 0,
+      peakWarningWindow?.maxLoadPct ?? 0,
+    )),
     dayType: safeDayType,
     dayTypeLabel: districtSeries.dayTypeLabel,
     compareDayType,

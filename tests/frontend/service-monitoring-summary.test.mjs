@@ -193,14 +193,22 @@ test('buildPeriodEfficiencySummary computes inside-boundary supply and never fab
 test('buildMonitoringAlerts reflects real load thresholds, prioritizes off-hours closure, and keeps blind spot pending S2', () => {
   const { stations } = summarizeServiceStations(SAMPLE_S04_GEOJSON, 'morning')
 
+  const hourlyCapacityVehicles = Array(24).fill(300)
+  const missing = buildMonitoringAlerts({ stations, activeHour: 9 })
+  assert.match(missing.items[0].title, /供给能力待补/)
+  assert.equal(missing.items[0].isActiveAlert, false)
+
+  Object.assign(stations[0], { dcGuns: 12, acGuns: 0, simultaneousFactor: 0.6, siteCapacityLimitKw: 864 })
+  Object.assign(stations[1], { dcGuns: 4, acGuns: 0, simultaneousFactor: 0.6, siteCapacityLimitKw: 288 })
   // 工作日 09:00：负荷未超 75%（不伪造高负荷告警），仅触发闭站退出 1 项；路网盲区标注待接 S2
-  const morningAlerts = buildMonitoringAlerts({ stations, dayType: 'weekday', activeHour: 9 })
+  const morningAlerts = buildMonitoringAlerts({ stations, hourlyCapacityVehicles, dayType: 'weekday', activeHour: 9 })
   assert.equal(morningAlerts.totalRows, 3)
   assert.equal(morningAlerts.activeAlertCount, 1)
   assert.equal(morningAlerts.items[0].kind, 'load')
   assert.equal(morningAlerts.items[0].isActiveAlert, false)
   assert.equal(morningAlerts.items[0].tone, 'calm')
-  assert.equal(morningAlerts.items[0].station.id, 'st-24h-low-avail')
+  assert.equal(morningAlerts.items[0].station, null)
+  assert.match(morningAlerts.items[0].detail, /全区均值估算（待加载路网矩阵）/)
   assert.equal(morningAlerts.items[1].kind, 'closed')
   assert.equal(morningAlerts.items[1].isActiveAlert, true)
   assert.equal(morningAlerts.items[1].station.id, 'st-paused')
@@ -210,8 +218,8 @@ test('buildMonitoringAlerts reflects real load thresholds, prioritizes off-hours
   assert.equal(morningAlerts.items[2].isActiveAlert, false)
   assert.match(morningAlerts.items[2].statusText, /S2/)
 
-  // 工作日 18:00 高峰：低可用率站估算负荷越过 85% 警戒线，触发高负荷 + 闭站退出 共 2 项
-  const peakAlerts = buildMonitoringAlerts({ stations, dayType: 'weekday', activeHour: 18 })
+  // 工作日 18:00 高峰：全区均值越过 85% 警戒线，触发高负荷 + 闭站退出共 2 项
+  const peakAlerts = buildMonitoringAlerts({ stations, hourlyCapacityVehicles, dayType: 'weekday', activeHour: 18 })
   assert.equal(peakAlerts.activeAlertCount, 2)
   assert.equal(peakAlerts.items[0].isActiveAlert, true)
   assert.equal(peakAlerts.items[0].tone, 'warning')
@@ -219,7 +227,7 @@ test('buildMonitoringAlerts reflects real load thresholds, prioritizes off-hours
   assert.match(peakAlerts.items[0].statusText, /超警戒/)
 
   // 工作日 20:00：非营业闭站优先于全天暂停站出现在闭站冲突首位
-  const nightAlerts = buildMonitoringAlerts({ stations, dayType: 'weekday', activeHour: 20 })
+  const nightAlerts = buildMonitoringAlerts({ stations, hourlyCapacityVehicles, dayType: 'weekday', activeHour: 20 })
   assert.equal(nightAlerts.items[1].station.id, 'st-daytime')
   assert.match(nightAlerts.items[1].title, /闭站冲突/)
   assert.match(nightAlerts.items[1].statusText, /非营业/)
@@ -278,4 +286,48 @@ test('computeCardResponsiveScale responds to vertical, horizontal, and diagonal 
   // 双向缩小或拉大时严格钳制在 [minScale, maxScale] 安全范围内
   assert.equal(computeCardResponsiveScale({ width: 180, height: 90, baseWidth: 348, baseHeight: 200 }), 0.78)
   assert.equal(computeCardResponsiveScale({ width: 640, height: 420, baseWidth: 348, baseHeight: 200 }), 1.38)
+})
+
+test('S-3: buildPeriodEfficiencySummary keeps effectiveGuns null when missing even if gunCount is known', () => {
+  const onlyGunCount = buildPeriodEfficiencySummary([
+    {
+      id: 'st-no-eff',
+      name: '缺有效枪测试站',
+      insideBoundary: true,
+      publicAccess: true,
+      gunCount: 10,
+      effectiveGuns: null,
+      openingHours: '00:00-24:00',
+      dailyOpenHours: 24,
+    },
+  ], 9)
+  assert.equal(onlyGunCount.inServiceGuns, 10)
+  assert.equal(onlyGunCount.inServiceEffectiveGuns, null)
+  assert.equal(onlyGunCount.inServiceEffectiveGunKnownCount, 0)
+
+  const mixed = buildPeriodEfficiencySummary([
+    {
+      id: 'st-a',
+      name: '已知有效枪站',
+      insideBoundary: true,
+      publicAccess: true,
+      gunCount: 10,
+      effectiveGuns: 8.5,
+      openingHours: '00:00-24:00',
+      dailyOpenHours: 24,
+    },
+    {
+      id: 'st-b',
+      name: '缺失有效枪站',
+      insideBoundary: true,
+      publicAccess: true,
+      gunCount: 6,
+      effectiveGuns: null,
+      openingHours: '00:00-24:00',
+      dailyOpenHours: 24,
+    },
+  ], 9)
+  assert.equal(mixed.inServiceGuns, 16)
+  assert.equal(mixed.inServiceEffectiveGuns, 8.5)
+  assert.equal(mixed.inServiceEffectiveGunKnownCount, 1)
 })
