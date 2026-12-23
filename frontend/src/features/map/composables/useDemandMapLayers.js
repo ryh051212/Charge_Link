@@ -45,6 +45,23 @@ function extractPolygonPaths(geojson) {
 /**
  * 需求分析模块图层管理（魏都区行政边界、500–800m 六边形热力网格、五类 POI 懒加载图层与 3D 底面衍生数据）。
  */
+export function findSharedEdgeMidpoint(ringA, ringB) {
+  if (!Array.isArray(ringA) || !Array.isArray(ringB)) return null
+  const eps = 5e-5
+  const shared = []
+  for (const a of ringA) {
+    if (!Array.isArray(a) || a.length < 2) continue
+    const match = ringB.find(b => Array.isArray(b) && b.length >= 2 && Math.abs(a[0] - b[0]) < eps && Math.abs(a[1] - b[1]) < eps)
+    if (!match) continue
+    const exists = shared.some(s => Math.abs(s[0] - a[0]) < eps && Math.abs(s[1] - a[1]) < eps)
+    if (!exists) shared.push([a[0], a[1]])
+    if (shared.length >= 2) {
+      return [(shared[0][0] + shared[1][0]) / 2, (shared[0][1] + shared[1][1]) / 2]
+    }
+  }
+  return null
+}
+
 export function useDemandMapLayers({
   getMap,
   getAMap,
@@ -100,7 +117,13 @@ export function useDemandMapLayers({
   let boundaryPolygons = []
   let hexPolygonsById = new Map()
   let hexSummariesById = new Map()
+  let hexRingsById = new Map()
   let hoverGridId = ''
+  let hoveredFromSelected = false
+  let lastExitedSelectedAt = 0
+  let hexResetMarker = null
+  let hexResetHideTimer = null
+  let hexResetCleanup = null
   let poiOverlayGroupsByCategory = new Map()
   let poiGcj02FeaturesByCategory = new Map()
   let boundaryAbortController = null
@@ -412,6 +435,11 @@ export function useDemandMapLayers({
   }
 
   function setHexGridOverlayVisibility(visible) {
+    if (!visible) {
+      hoveredFromSelected = false
+      lastExitedSelectedAt = 0
+      clearHexResetMarker()
+    }
     for (const polygon of hexPolygonsById.values()) {
       if (visible) polygon.show()
       else polygon.hide()
@@ -423,14 +451,87 @@ export function useDemandMapLayers({
     setHexGridOverlayVisibility(hexGridVisible.value)
   }
 
+  function cancelHexResetHide() {
+    if (hexResetHideTimer != null) {
+      clearTimeout(hexResetHideTimer)
+      hexResetHideTimer = null
+    }
+  }
+
+  function clearHexResetMarker() {
+    cancelHexResetHide()
+    hexResetCleanup?.()
+    hexResetCleanup = null
+    if (hexResetMarker) {
+      getMap()?.remove(hexResetMarker)
+      hexResetMarker = null
+    }
+  }
+
+  function scheduleHexResetHide() {
+    cancelHexResetHide()
+    hexResetHideTimer = setTimeout(() => {
+      hexResetHideTimer = null
+      clearHexResetMarker()
+    }, 180)
+  }
+
+  function showHexResetMarker(position) {
+    const map = getMap()
+    const AMapRef = getAMap()
+    if (!map || !AMapRef || !Array.isArray(position) || isUnmounted()) return
+    cancelHexResetHide()
+    if (hexResetMarker) {
+      hexResetMarker.setPosition(position)
+      return
+    }
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'demand-hex-reset-btn'
+    btn.setAttribute('aria-label', '复位选中网格')
+    btn.title = '复位'
+    btn.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.2 8a4.8 4.8 0 1 1 1.4 3.4M3.2 4.4V8h3.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+    const onEnter = () => cancelHexResetHide()
+    const onLeave = () => scheduleHexResetHide()
+    const onClick = (event) => {
+      event.stopPropagation()
+      userHasManuallyChangedGrid = true
+      hoveredFromSelected = false
+      lastExitedSelectedAt = 0
+      calloutOpen.value = false
+      clearHexResetMarker()
+      emitSelectGrid(null)
+    }
+    btn.addEventListener('mouseenter', onEnter)
+    btn.addEventListener('mouseleave', onLeave)
+    btn.addEventListener('click', onClick)
+    hexResetCleanup = () => {
+      btn.removeEventListener('mouseenter', onEnter)
+      btn.removeEventListener('mouseleave', onLeave)
+      btn.removeEventListener('click', onClick)
+    }
+    hexResetMarker = new AMapRef.Marker({
+      position,
+      content: btn,
+      anchor: 'center',
+      zIndex: gridStationZ + 5,
+      bubble: false,
+    })
+    map.add(hexResetMarker)
+  }
+
   function clearHexGridOverlays() {
+    clearHexResetMarker()
     const map = getMap()
     if (map && hexPolygonsById.size > 0) {
       map.remove(Array.from(hexPolygonsById.values()))
     }
     hexPolygonsById.clear()
     hexSummariesById.clear()
+    hexRingsById.clear()
     hoverGridId = ''
+    hoveredFromSelected = false
+    lastExitedSelectedAt = 0
   }
 
   function handleHexPolygonClick(gridId) {
@@ -480,6 +581,7 @@ export function useDemandMapLayers({
       if (!Array.isArray(ring) || ring.length < 4) continue
 
       hexSummariesById.set(summary.gridId, summary)
+      hexRingsById.set(summary.gridId, ring)
       const polygon = new AMapRef.Polygon({
         path: ring,
         cursor: 'pointer',
@@ -494,12 +596,45 @@ export function useDemandMapLayers({
         hoverGridId = summary.gridId
         if (prevHover) updateSingleHexVisual(prevHover)
         updateSingleHexVisual(summary.gridId)
+
+        const selectedId = selectedGrid()?.gridId || ''
+        if (!selectedId || !isDemandTab.value || is3DMode.value || activeMeasureTool()) {
+          hoveredFromSelected = false
+          lastExitedSelectedAt = 0
+          clearHexResetMarker()
+          return
+        }
+        if (summary.gridId === selectedId) {
+          hoveredFromSelected = false
+          lastExitedSelectedAt = 0
+          clearHexResetMarker()
+          return
+        }
+        const crossedFromSelected = prevHover === selectedId
+          || (lastExitedSelectedAt > 0 && Date.now() - lastExitedSelectedAt <= 260)
+        if (crossedFromSelected) {
+          hoveredFromSelected = true
+          lastExitedSelectedAt = 0
+        }
+        if (hoveredFromSelected) {
+          const midpoint = findSharedEdgeMidpoint(hexRingsById.get(selectedId), hexRingsById.get(summary.gridId))
+          if (midpoint) {
+            showHexResetMarker(midpoint)
+            return
+          }
+          hoveredFromSelected = false
+        }
+        scheduleHexResetHide()
       })
 
       polygon.on('mouseout', () => {
         if (hoverGridId !== summary.gridId) return
+        if (summary.gridId === (selectedGrid()?.gridId || '')) {
+          lastExitedSelectedAt = Date.now()
+        }
         hoverGridId = ''
         updateSingleHexVisual(summary.gridId)
+        if (hexResetMarker) scheduleHexResetHide()
       })
 
       polygon.on('click', () => {
@@ -800,6 +935,9 @@ export function useDemandMapLayers({
   watch(
     () => selectedGrid()?.gridId || '',
     (nextId, prevId) => {
+      hoveredFromSelected = false
+      lastExitedSelectedAt = 0
+      clearHexResetMarker()
       if (!nextId) {
         calloutOpen.value = false
       }
@@ -808,6 +946,14 @@ export function useDemandMapLayers({
       updateSelectedGridProjection()
     },
   )
+
+  watch([isDemandTab, is3DMode], ([demand, is3d]) => {
+    if (!demand || is3d) {
+      hoveredFromSelected = false
+      lastExitedSelectedAt = 0
+      clearHexResetMarker()
+    }
+  })
 
   function resetDemandOverlaysForRegionChange() {
     clearGridPoiPins()
@@ -839,6 +985,9 @@ export function useDemandMapLayers({
   }
 
   function dispose() {
+    hoveredFromSelected = false
+    lastExitedSelectedAt = 0
+    clearHexResetMarker()
     stopGridPoiPins()
     clearGridPoiPins()
     stopGridStationPins()

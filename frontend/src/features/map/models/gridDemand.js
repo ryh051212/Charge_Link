@@ -5,6 +5,10 @@
 
 import { pointInPolygonRings } from './hexGrid.js'
 import { POI_CATEGORIES } from './poiLayers.js'
+import {
+  estimateAcServiceMinutes,
+  estimateDcServiceMinutes,
+} from '../../service/models/serviceStationProfile.js'
 
 // 研究区四个分析时段定义（与顶部导航栏选择器保持一致）
 export const TIME_PERIOD_LABELS = {
@@ -70,6 +74,52 @@ export const PUBLIC_CHARGING_FACTOR = {
   commercial: 0.88,
   leisure: 0.85,
   public_service: 0.78,
+}
+
+// 功能区 × 时段默认直流快充需求占比 α_DC(k, t)（情景假设参数，非实测车籍/订单）：
+// - 居住夜间/凌晨长时停放与无快充口微电偏多 → 慢充占 70%、快充占 30%；
+// - 工作白天停放 4–8h → 慢充占 55%、快充占 45%；
+// - 商服/休闲/公共服务以短时临停补电为主 → 快充占 75%–80%，同时保留 15%–25% 刚性慢充兜底无快充口车辆。
+export const DEFAULT_MIN_AC_FLOOR_RATIO = 0.15
+export const DEFAULT_DC_DEMAND_SHARE_BY_CATEGORY_PERIOD = {
+  residential: { early_morning: 0.3, morning: 0.5, afternoon: 0.5, night: 0.3 },
+  work: { early_morning: 0.45, morning: 0.45, afternoon: 0.45, night: 0.5 },
+  commercial: { early_morning: 0.8, morning: 0.8, afternoon: 0.8, night: 0.8 },
+  leisure: { early_morning: 0.75, morning: 0.75, afternoon: 0.75, night: 0.75 },
+  public_service: { early_morning: 0.75, morning: 0.75, afternoon: 0.75, night: 0.75 },
+}
+
+// 按五类功能区贡献把单格时段充电需求 D_i 守恒拆为快充需求 D_i^DC 与慢充需求 D_i^AC（D_DC + D_AC === D_i）
+export function computeGridChargeTypeDemand(
+  demandDecomposition,
+  timePeriod = 'morning',
+  { dcShareOverrides = null, minAcFloorRatio = DEFAULT_MIN_AC_FLOOR_RATIO } = {},
+) {
+  if (!Array.isArray(demandDecomposition) || demandDecomposition.length === 0) {
+    return { dcDemandVehicles: null, acDemandVehicles: null, dcDemandSharePct: null, acDemandSharePct: null }
+  }
+  const safePeriod = TIME_PERIODS.includes(timePeriod) ? timePeriod : 'morning'
+  const acFloor = Number.isFinite(minAcFloorRatio) ? Math.max(0, Math.min(0.6, minAcFloorRatio)) : DEFAULT_MIN_AC_FLOOR_RATIO
+  const maxDcShare = 1 - acFloor
+  let dcSum = 0
+  let acSum = 0
+  for (const item of demandDecomposition) {
+    const vehicles = Number.isFinite(item?.vehicles) && item.vehicles >= 0 ? item.vehicles : 0
+    const override = dcShareOverrides?.[item.id]?.[safePeriod] ?? dcShareOverrides?.[item.id]
+    const rawAlpha = Number.isFinite(override)
+      ? override
+      : (DEFAULT_DC_DEMAND_SHARE_BY_CATEGORY_PERIOD[item.id]?.[safePeriod] ?? 0.6)
+    const alphaDc = Math.max(0, Math.min(maxDcShare, rawAlpha))
+    dcSum += vehicles * alphaDc
+    acSum += vehicles * (1 - alphaDc)
+  }
+  const total = dcSum + acSum
+  return {
+    dcDemandVehicles: dcSum,
+    acDemandVehicles: acSum,
+    dcDemandSharePct: total > 0 ? Number(((dcSum / total) * 100).toFixed(1)) : null,
+    acDemandSharePct: total > 0 ? Number(((acSum / total) * 100).toFixed(1)) : null,
+  }
 }
 
 // 不同功能区的时段 2026 私人纯电动车规模参数（单位：辆）
@@ -587,6 +637,9 @@ function extractStationSummary(feature, coords = null) {
     effectiveGuns: typeof props.effective_guns === 'number' ? props.effective_guns : null,
     chargerUnitCount: typeof props.charger_unit_count === 'number' ? props.charger_unit_count : null,
     maxGunPowerKw: typeof props.max_gun_power_kw === 'number' ? props.max_gun_power_kw : null,
+    dcGunRatedKw: typeof props.dc_gun_rated_kw === 'number' ? props.dc_gun_rated_kw : null,
+    acGunRatedKw: typeof props.ac_gun_rated_kw === 'number' ? props.ac_gun_rated_kw : null,
+    simultaneousFactor: typeof props.simultaneous_factor === 'number' ? props.simultaneous_factor : null,
     installedPowerKw: typeof props.installed_power_kw === 'number' ? props.installed_power_kw : null,
     siteCapacityLimitKw: typeof props.site_capacity_limit_kw === 'number' ? props.site_capacity_limit_kw : null,
     transformerKva: typeof props.transformer_kva === 'number' ? props.transformer_kva : null,
@@ -838,6 +891,10 @@ export function buildGridDemandSnapshot(
             poisLoaded: false,
             stationsLoaded: Boolean(spatialIndex?.stationsLoaded),
             estimatedChargingVehicles: null,
+            dcDemandVehicles: null,
+            acDemandVehicles: null,
+            dcDemandSharePct: null,
+            acDemandSharePct: null,
             demandDecomposition: null,
             demandIndex: null,
             demandRank: null,
@@ -927,6 +984,7 @@ export function buildGridDemandSnapshot(
         : 0,
     }))
 
+    const chargeTypeDemand = computeGridChargeTypeDemand(demandDecomposition, safePeriod)
     detailsByGridId.set(gridId, {
       gridId,
       col: bucket.col ?? null,
@@ -934,6 +992,10 @@ export function buildGridDemandSnapshot(
       poisLoaded: true,
       stationsLoaded: spatialIndex.stationsLoaded,
       estimatedChargingVehicles: total,
+      dcDemandVehicles: chargeTypeDemand.dcDemandVehicles,
+      acDemandVehicles: chargeTypeDemand.acDemandVehicles,
+      dcDemandSharePct: chargeTypeDemand.dcDemandSharePct,
+      acDemandSharePct: chargeTypeDemand.acDemandSharePct,
       demandDecomposition,
       demandIndex,
       demandRank: null,
@@ -1054,6 +1116,409 @@ export function evaluateGridDistrictRelativeMetrics(gridDetail, demandSnapshot) 
       stationedGridCount,
       stationCount,
     },
+  }
+}
+
+// 解析单站可用枪数：优先 effectiveGuns，其次 gunCount，再其次 dcGuns + acGuns；缺失返回 null（严守 null ≠ 0）
+function resolveStationGuns(station) {
+  if (!station || typeof station !== 'object') return null
+  if (typeof station.effectiveGuns === 'number' && Number.isFinite(station.effectiveGuns) && station.effectiveGuns >= 0) {
+    return station.effectiveGuns
+  }
+  if (typeof station.gunCount === 'number' && Number.isFinite(station.gunCount) && station.gunCount >= 0) {
+    return station.gunCount
+  }
+  const hasDc = typeof station.dcGuns === 'number' && Number.isFinite(station.dcGuns) && station.dcGuns >= 0
+  const hasAc = typeof station.acGuns === 'number' && Number.isFinite(station.acGuns) && station.acGuns >= 0
+  if (hasDc || hasAc) {
+    return (hasDc ? station.dcGuns : 0) + (hasAc ? station.acGuns : 0)
+  }
+  return null
+}
+
+function summarizeGridGuns(detail, demandSnapshot) {
+  if (demandSnapshot?.stationsLoaded === false || detail?.stationsLoaded === false) {
+    return {
+      stationCount: null,
+      guns: null,
+      dcGuns: null,
+      acGuns: null,
+      dcPowerKw: null,
+      acPowerKw: null,
+      installedPowerKw: null,
+      dcCapacityVehicles: null,
+      acCapacityVehicles: null,
+      capacityVehicles: null,
+      stationMix: { dcOnly: 0, acOnly: 0, mixed: 0 },
+    }
+  }
+  if (!Array.isArray(detail?.stations)) {
+    return {
+      stationCount: null,
+      guns: null,
+      dcGuns: null,
+      acGuns: null,
+      dcPowerKw: null,
+      acPowerKw: null,
+      installedPowerKw: null,
+      dcCapacityVehicles: null,
+      acCapacityVehicles: null,
+      capacityVehicles: null,
+      stationMix: { dcOnly: 0, acOnly: 0, mixed: 0 },
+    }
+  }
+  const stationCount = detail.stations.length
+  if (stationCount === 0) {
+    return {
+      stationCount: 0,
+      guns: 0,
+      dcGuns: 0,
+      acGuns: 0,
+      dcPowerKw: 0,
+      acPowerKw: 0,
+      installedPowerKw: 0,
+      dcCapacityVehicles: 0,
+      acCapacityVehicles: 0,
+      capacityVehicles: 0,
+      stationMix: { dcOnly: 0, acOnly: 0, mixed: 0 },
+    }
+  }
+  let sum = 0
+  let dcGunsSum = 0
+  let acGunsSum = 0
+  let hasAllMix = true
+  let dcPowerSum = 0
+  let acPowerSum = 0
+  let installedPowerSum = 0
+  let hasAnyPower = false
+  let dcCapSum = 0
+  let acCapSum = 0
+  let hasAllCapacity = true
+  const stationMix = { dcOnly: 0, acOnly: 0, mixed: 0 }
+
+  for (const station of detail.stations) {
+    const count = resolveStationGuns(station)
+    if (count === null) {
+      return {
+        stationCount,
+        guns: null,
+        dcGuns: null,
+        acGuns: null,
+        dcPowerKw: null,
+        acPowerKw: null,
+        installedPowerKw: null,
+        dcCapacityVehicles: null,
+        acCapacityVehicles: null,
+        capacityVehicles: null,
+        stationMix,
+      }
+    }
+    sum += count
+
+    const dc = station?.dcGuns ?? station?.dc_guns
+    const ac = station?.acGuns ?? station?.ac_guns
+    const hasDc = typeof dc === 'number' && Number.isFinite(dc) && dc >= 0
+    const hasAc = typeof ac === 'number' && Number.isFinite(ac) && ac >= 0
+    if (hasDc && hasAc) {
+      dcGunsSum += dc
+      acGunsSum += ac
+      if (dc > 0 && ac > 0) stationMix.mixed += 1
+      else if (dc > 0) stationMix.dcOnly += 1
+      else if (ac > 0) stationMix.acOnly += 1
+    } else {
+      hasAllMix = false
+    }
+
+    const dcRatedKw = station?.dcGunRatedKw ?? station?.dc_gun_rated_kw
+    const acRatedKw = station?.acGunRatedKw ?? station?.ac_gun_rated_kw
+    const installedKw = station?.installedPowerKw ?? station?.installed_power_kw
+    const limitKw = station?.siteCapacityLimitKw ?? station?.site_capacity_limit_kw
+    const simFactor = station?.simultaneousFactor ?? station?.simultaneous_factor
+    const openHoursRaw = station?.dailyOpenHours ?? station?.daily_open_hours
+    const openRatio = Number.isFinite(openHoursRaw) && openHoursRaw >= 0
+      ? Math.min(1, openHoursRaw / 24)
+      : 1
+
+    if (typeof installedKw === 'number' && Number.isFinite(installedKw) && installedKw >= 0) {
+      installedPowerSum += installedKw
+      hasAnyPower = true
+    }
+    if (hasDc && typeof dcRatedKw === 'number' && Number.isFinite(dcRatedKw) && dcRatedKw >= 0) {
+      dcPowerSum += dc * dcRatedKw
+    }
+    if (hasAc && typeof acRatedKw === 'number' && Number.isFinite(acRatedKw) && acRatedKw >= 0) {
+      acPowerSum += ac * acRatedKw
+    }
+
+    const validCapInputs = (
+      hasDc && hasAc && (dc + ac > 0)
+      && typeof installedKw === 'number' && Number.isFinite(installedKw) && installedKw >= 0
+      && typeof limitKw === 'number' && Number.isFinite(limitKw) && limitKw >= 0
+      && typeof simFactor === 'number' && Number.isFinite(simFactor) && simFactor >= 0 && simFactor <= 1
+    )
+    if (station?.publicAccess === false || station?.accessPolicy === '暂停开放' || count === 0) {
+      // 闭站、非公开站或零枪站点贡献已知零能力
+    } else if (validCapInputs) {
+      const powerLimitFactor = installedKw === 0 ? 0 : Math.min(1, limitKw / installedKw)
+      const dcShare = dc / (dc + ac)
+      const acShare = ac / (dc + ac)
+      const common = 360 * 0.65 * simFactor * powerLimitFactor * openRatio
+      dcCapSum += count * dcShare * (common / estimateDcServiceMinutes(dcRatedKw))
+      acCapSum += count * acShare * (common / estimateAcServiceMinutes(acRatedKw))
+    } else {
+      hasAllCapacity = false
+    }
+  }
+
+  const roundedGuns = Number(sum.toFixed(1))
+  const dcCap = hasAllCapacity ? Number(dcCapSum.toFixed(1)) : null
+  const acCap = hasAllCapacity ? Number(acCapSum.toFixed(1)) : null
+  return {
+    stationCount,
+    guns: roundedGuns,
+    dcGuns: hasAllMix ? dcGunsSum : null,
+    acGuns: hasAllMix ? acGunsSum : null,
+    dcPowerKw: hasAllMix && hasAnyPower ? Math.round(dcPowerSum) : null,
+    acPowerKw: hasAllMix && hasAnyPower ? Math.round(acPowerSum) : null,
+    installedPowerKw: hasAnyPower ? Math.round(installedPowerSum) : null,
+    dcCapacityVehicles: dcCap,
+    acCapacityVehicles: acCap,
+    capacityVehicles: dcCap !== null && acCap !== null ? Number((dcCap + acCap).toFixed(1)) : null,
+    stationMix,
+  }
+}
+
+// 供需双向对照天平模型（方案 B + 快慢充能力增强）：
+// - 存在站点功率与配变参数时，同单位对比「需求(辆/6h) vs 格内有效服务能力(辆/6h)」，并拆示快充 DC / 慢充 AC；
+// - 缺功率参数时退回每枪负担，严守 null ≠ 0，并对枪数保留 1 位小数消除浮点尾巴。
+export function evaluateGridDemandServiceBalance(gridDetail, demandSnapshot, options = {}) {
+  const loadPerGunLimit = Number.isFinite(options.loadPerGunLimit) && options.loadPerGunLimit > 0
+    ? options.loadPerGunLimit
+    : 5
+  const rawDemand = gridDetail?.estimatedChargingVehicles
+  const demandVehicles = (
+    demandSnapshot?.poisLoaded !== false
+    && gridDetail?.poisLoaded !== false
+    && typeof rawDemand === 'number'
+    && Number.isFinite(rawDemand)
+    && rawDemand >= 0
+  )
+    ? rawDemand
+    : null
+  const gridSupply = summarizeGridGuns(gridDetail, demandSnapshot)
+  const {
+    stationCount,
+    guns,
+    dcGuns,
+    acGuns,
+    dcPowerKw,
+    acPowerKw,
+    installedPowerKw,
+    dcCapacityVehicles,
+    acCapacityVehicles,
+    capacityVehicles,
+    stationMix,
+  } = gridSupply
+  const details = demandSnapshot?.detailsByGridId
+
+  let maxDemand = demandVehicles ?? 0
+  let maxGuns = guns ?? 0
+  let maxCapacity = capacityVehicles ?? 0
+  let demandSum = 0
+  let demandCount = 0
+  for (const item of details instanceof Map ? details.values() : []) {
+    const dVal = item?.estimatedChargingVehicles
+    if (typeof dVal === 'number' && Number.isFinite(dVal) && dVal >= 0) {
+      if (dVal > maxDemand) maxDemand = dVal
+      demandSum += dVal
+      demandCount += 1
+    }
+    const itemSupply = summarizeGridGuns(item, demandSnapshot)
+    if (itemSupply.guns != null && itemSupply.guns > maxGuns) {
+      maxGuns = itemSupply.guns
+    }
+    if (itemSupply.capacityVehicles != null && itemSupply.capacityVehicles > maxCapacity) {
+      maxCapacity = itemSupply.capacityVehicles
+    }
+  }
+
+  const meanDemand = demandCount > 0 ? demandSum / demandCount : null
+  const demandPct = demandVehicles != null && maxDemand > 0
+    ? Math.min(100, Math.round((demandVehicles / maxDemand) * 100))
+    : (demandVehicles === 0 ? 0 : null)
+  const useCapacityBar = capacityVehicles !== null && maxCapacity > 0
+  const supplyPct = guns === null
+    ? null
+    : (useCapacityBar
+        ? Math.min(100, Math.round((capacityVehicles / maxCapacity) * 100))
+        : (maxGuns > 0 ? Math.min(100, Math.round((guns / maxGuns) * 100)) : 0))
+  // 将右侧供给条按快充 DC / 慢充 AC 占比拆分为相邻色块，严格满足 dcSupplyPct + acSupplyPct === supplyPct
+  let dcSupplyPct = null
+  let acSupplyPct = null
+  if (supplyPct !== null) {
+    const dcBarVal = useCapacityBar ? dcCapacityVehicles : dcGuns
+    const acBarVal = useCapacityBar ? acCapacityVehicles : acGuns
+    if (dcBarVal != null && acBarVal != null) {
+      const sumBarVal = dcBarVal + acBarVal
+      if (sumBarVal <= 0 || supplyPct === 0) {
+        dcSupplyPct = 0
+        acSupplyPct = 0
+      } else if (dcBarVal > 0 && acBarVal > 0 && supplyPct >= 4) {
+        dcSupplyPct = Math.max(2, Math.min(supplyPct - 2, Math.round(supplyPct * (dcBarVal / sumBarVal))))
+        acSupplyPct = supplyPct - dcSupplyPct
+      } else if (dcBarVal > 0) {
+        dcSupplyPct = supplyPct
+        acSupplyPct = 0
+      } else {
+        dcSupplyPct = 0
+        acSupplyPct = supplyPct
+      }
+    }
+  }
+  const loadPerGun = demandVehicles != null && guns != null && guns > 0
+    ? demandVehicles / guns
+    : null
+  const capacityLoadPct = demandVehicles != null && capacityVehicles != null && capacityVehicles > 0
+    ? Math.round((demandVehicles / capacityVehicles) * 100)
+    : null
+
+  const rawDcDemand = gridDetail?.dcDemandVehicles
+  const rawAcDemand = gridDetail?.acDemandVehicles
+  const dcDemandVehicles = demandVehicles != null
+    ? (typeof rawDcDemand === 'number' && Number.isFinite(rawDcDemand) ? Number(rawDcDemand.toFixed(1)) : Number((demandVehicles * 0.6).toFixed(1)))
+    : null
+  const acDemandVehicles = demandVehicles != null
+    ? (typeof rawAcDemand === 'number' && Number.isFinite(rawAcDemand) ? Number(rawAcDemand.toFixed(1)) : Number((demandVehicles * 0.4).toFixed(1)))
+    : null
+
+  function buildChannelRow(dVal, capVal, gunVal, powerVal) {
+    let channelStatus = 'missing'
+    let channelLabel = '待核'
+    if (dVal == null || gunVal === null) {
+      channelStatus = 'missing'
+      channelLabel = '待核'
+    } else if (gunVal === 0 || capVal === 0) {
+      channelStatus = dVal > 0 ? 'blind' : 'idle'
+      channelLabel = dVal > 0 ? '无对应枪' : '无需求'
+    } else if (capVal != null) {
+      const ratio = dVal / capVal
+      if (ratio > 1) {
+        channelStatus = 'shortage'
+        channelLabel = `超载 ${Math.round(ratio * 100)}%`
+      } else if (ratio >= 0.75) {
+        channelStatus = 'tight'
+        channelLabel = `偏紧 ${Math.round(ratio * 100)}%`
+      } else {
+        channelStatus = 'ok'
+        channelLabel = `充裕 ${Math.round(ratio * 100)}%`
+      }
+    } else {
+      channelStatus = 'guns_only'
+      channelLabel = `${gunVal} 枪`
+    }
+    return {
+      demandVehicles: dVal,
+      capacityVehicles: capVal,
+      guns: gunVal,
+      powerKw: powerVal,
+      status: channelStatus,
+      label: channelLabel,
+    }
+  }
+
+  const dc = buildChannelRow(dcDemandVehicles, dcCapacityVehicles, dcGuns, dcPowerKw)
+  const ac = buildChannelRow(acDemandVehicles, acCapacityVehicles, acGuns, acPowerKw)
+
+  const highDemandThreshold = meanDemand != null ? meanDemand : 5
+  let status = 'missing_demand'
+  let tagLabel = '数据未就绪'
+  let tone = 'neutral'
+  let verdict = '正在等待需求与站点数据就绪'
+  let suggestSiting = false
+
+  if (demandVehicles == null) {
+    status = 'missing_demand'
+  } else if (stationCount === null || guns === null) {
+    status = stationCount === null ? 'missing_stations' : 'missing_guns'
+    tagLabel = stationCount === null ? '站点未就绪' : '枪数缺失'
+    tone = 'amber'
+    verdict = stationCount === null
+      ? '格内站点数据尚未就绪'
+      : '格内站点枪数缺失（null ≠ 0），暂不核算本地能力'
+  } else if (demandVehicles < highDemandThreshold) {
+    status = 'low_demand'
+    tagLabel = '低需区'
+    tone = 'neutral'
+    verdict = stationCount === 0
+      ? '当前时段需求低于全区均值，暂不优先补站'
+      : (capacityVehicles != null
+          ? `格内有效能力 ${capacityVehicles.toFixed(1)} 辆/6h，当前需求低于全区均值`
+          : `当前需求低于全区均值，每枪约 ${loadPerGun != null ? loadPerGun.toFixed(1) : '—'} 辆`)
+  } else if (stationCount === 0 || guns === 0) {
+    status = 'blind'
+    tagLabel = '高需盲区'
+    tone = 'orange'
+    verdict = '高于全区均值且格内 0 可用枪，建议优先选址补盲'
+    suggestSiting = true
+  } else if (
+    (capacityVehicles !== null && (dc.status === 'blind' || ac.status === 'blind' || dc.status === 'shortage' || ac.status === 'shortage'))
+    || (capacityVehicles === null && loadPerGun != null && loadPerGun >= loadPerGunLimit)
+  ) {
+    status = 'underserved'
+    tagLabel = '高需低供'
+    tone = 'red'
+    if (dc.status === 'blind' || dc.status === 'shortage') {
+      verdict = dc.status === 'blind'
+        ? `格内缺少直流快充枪（快充需求 ${dc.demandVehicles} 辆/6h），需补建快充`
+        : `直流快充能力偏紧（需求 ${dc.demandVehicles} vs 能力 ${dc.capacityVehicles} 辆/6h）`
+    } else if (ac.status === 'blind' || ac.status === 'shortage') {
+      verdict = ac.status === 'blind'
+        ? `格内缺少交流慢充枪（无快充口车慢充需求 ${ac.demandVehicles} 辆/6h），建议补慢充`
+        : `交流慢充能力偏紧（需求 ${ac.demandVehicles} vs 能力 ${ac.capacityVehicles} 辆/6h）`
+    } else {
+      verdict = `每枪扛 ${loadPerGun.toFixed(1)} 辆，格内服务能力偏紧`
+    }
+    suggestSiting = true
+  } else {
+    status = 'balanced'
+    tagLabel = '高需高供'
+    tone = 'green'
+    verdict = capacityVehicles != null
+      ? `格内快慢充总能力 ${capacityVehicles.toFixed(1)} 辆/6h（负荷 ${capacityLoadPct ?? 0}%），本地承接充足`
+      : `每枪扛 ${loadPerGun != null ? loadPerGun.toFixed(1) : '—'} 辆，当前格内能力充足`
+  }
+
+  return {
+    scope: 'local_grid_snapshot',
+    scopeLabel: '单格本地能力快照（含功率与配变折算；跨格 10 分钟 E2SFCA 见新增选址）',
+    demandVehicles,
+    hourlyMeanVehicles: demandVehicles != null ? Number((demandVehicles / 6).toFixed(2)) : null,
+    meanDemand,
+    maxDemand: maxDemand > 0 ? maxDemand : null,
+    demandPct,
+    stationCount,
+    stationMix,
+    guns,
+    dcGuns,
+    acGuns,
+    installedPowerKw,
+    capacityVehicles,
+    dcCapacityVehicles,
+    acCapacityVehicles,
+    capacityLoadPct,
+    useCapacityBar,
+    dc,
+    ac,
+    maxGuns: maxGuns > 0 ? maxGuns : null,
+    supplyPct,
+    dcSupplyPct,
+    acSupplyPct,
+    loadPerGun,
+    status,
+    tagLabel,
+    tone,
+    verdict,
+    suggestSiting,
   }
 }
 

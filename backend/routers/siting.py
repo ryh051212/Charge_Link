@@ -1,6 +1,6 @@
 """需求覆盖率计算、最大覆盖贪心选址与实时选址评估路由。"""
 import math
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse, Response
@@ -83,13 +83,19 @@ class SitingGridItem(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
 
     grid_id: str = Field(min_length=1, description="网格编号，如 G1、H150")
-    demand: float | None = Field(default=None, ge=0, allow_inf_nan=False, description="需求指数；缺失传 null，不能为负")
+    demand: float | None = Field(default=None, ge=0, allow_inf_nan=False, description="网格估算充电需求（辆/时段）；缺失传 null，不能为负")
     baseline_travel_minutes: float | None = Field(
         default=None, ge=0, allow_inf_nan=False, description="既有充电站到该网格的最短耗时（分钟）；不可达传 null"
     )
     reachable_reliability_by_station: dict[
         Annotated[str, Field(min_length=1)], Annotated[float, Field(strict=True, ge=0.2, le=1)]
     ] = Field(default_factory=dict, description="阈值内全部既有站的长期可靠度，未达折减门槛取 1")
+    baseline_satisfaction: float | None = Field(
+        default=None, ge=0, le=1, allow_inf_nan=False, description="E2SFCA 既有供给保障率 Sat_i ∈ [0, 1]（capacity_gap 模式）"
+    )
+    is_blind: bool | None = Field(
+        default=None, description="10 分钟内是否无可达在服站（capacity_gap 模式用于拆分纯盲区与能力缺口）"
+    )
 
 
 class SitingCandidateItem(BaseModel):
@@ -106,6 +112,9 @@ class SitingCandidateItem(BaseModel):
     transformer_load_kva: float | None = Field(default=None, ge=0, allow_inf_nan=False, description="单站配变负荷（kVA）")
     transformer_capacity_kva: float | None = Field(default=None, ge=0, allow_inf_nan=False, description="可用配变容量上限（kVA）")
     estimated_queue_minutes: float | None = Field(default=None, ge=0, allow_inf_nan=False, description="单站估算高峰排队时长（分钟）")
+    service_capacity_vehicles: float | None = Field(
+        default=None, ge=0, allow_inf_nan=False, description="拟建单站有效服务能力 S_c（辆/时段，capacity_gap 模式可选）"
+    )
 
     @field_validator("travel_minutes_by_grid")
     @classmethod
@@ -123,6 +132,10 @@ class GreedySitingRequest(BaseModel):
 
     model_config = ConfigDict(allow_inf_nan=False)
 
+    mode: Literal["geometry_reliability", "capacity_gap"] = Field(
+        default="geometry_reliability",
+        description="选址缺口口径：geometry_reliability（仅车程与可靠度对照）或 capacity_gap（E2SFCA 供需能力缺口）",
+    )
     threshold_minutes: float = Field(default=10.0, gt=0, allow_inf_nan=False, description="覆盖判定车程阈值（分钟），默认 10")
     max_stations: int = Field(default=5, ge=1, le=20, description="最多新增站数（1..20），默认 5")
     grids: list[SitingGridItem] = Field(description="需求网格及既有覆盖基线")
@@ -150,9 +163,10 @@ class GreedySitingRequest(BaseModel):
 
 
 class CoverageGain(BaseModel):
-    """新增覆盖由纯盲区补足和长期低可靠站缺口补足组成。"""
+    """新增覆盖由纯盲区补足、能力缺口缓解和长期低可靠站替代组成。"""
 
     blind_gain: float
+    capacity_gap_gain: float = 0.0
     replacement_gain: float
 
 
@@ -180,6 +194,7 @@ class GreedyRoundDetail(CoverageGain):
 class GreedySitingResponse(CoverageGain):
     """POST /api/siting/greedy 响应体模型。"""
 
+    mode: str = "geometry_reliability"
     method: str
     threshold_minutes: float
     max_stations: int
@@ -208,6 +223,7 @@ def compute_greedy_siting(payload: GreedySitingRequest) -> GreedySitingResponse:
         SitingCandidateInput(
             candidate_id=item.candidate_id,
             travel_minutes_by_grid=item.travel_minutes_by_grid,
+            service_capacity_vehicles=item.service_capacity_vehicles,
         )
         for item in payload.candidates
     ]
@@ -216,6 +232,7 @@ def compute_greedy_siting(payload: GreedySitingRequest) -> GreedySitingResponse:
         candidates=candidate_inputs,
         max_stations=payload.max_stations,
         threshold_minutes=payload.threshold_minutes,
+        mode=payload.mode,
     )
     return GreedySitingResponse(**result)
 
@@ -258,6 +275,7 @@ class ConstrainedGreedyResponse(GreedySitingResponse):
 
 
 class ExactSitingResponse(CoverageGain):
+    mode: str = "geometry_reliability"
     method: str
     optimal: bool
     nodes_explored: int
@@ -316,6 +334,7 @@ def compute_constrained_optimize_siting(payload: OptimizeSitingRequest) -> Optim
         threshold_minutes=payload.threshold_minutes,
         constraints=constraints,
         include_exact_comparison=payload.include_exact_comparison,
+        mode=payload.mode,
     )
     return OptimizeSitingResponse(**result)
 

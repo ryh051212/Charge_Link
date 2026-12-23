@@ -15,7 +15,11 @@ test('需求概览沿用上游顺序取前十，显示排名、网格、相对�
   const { content } = compileScript(descriptor, { id: 'demand-top10', inlineTemplate: true })
   assert.deepEqual(content.match(/\b_ctx\.\w+/g) ?? [], [])
   assert.ok(/ctx\.value\.topDemandGrids\s*\|\|\s*\[\]\)\.slice\(0, 10\)/.test(script))
+  assert.ok(/topDemandGrids\.value\.slice\(0, 3\)/.test(script))
+  assert.ok(template.includes('v-if="topDemandSummary.length && !hotGridOpen" class="hot-grid-summary"'))
   assert.ok(template.includes('v-for="(item, index) in topDemandGrids"'))
+  assert.ok(template.includes(':style="getHotGridBarStyle(item, index)"'))
+  assert.ok(template.includes('class="hot-grid-bar"'))
   assert.ok(template.includes('{{ index + 1 }}'))
   assert.ok(template.includes('{{ item.gridId }}'))
   assert.ok(template.includes('formatDemandIndex(item.demandIndex)'))
@@ -42,14 +46,16 @@ test('默认收起且隐藏项不可聚焦；再次点击按钮、点击面板�
   }
 })
 
-test('纵向抽屉与加号支持减弱动效，选中态沿用主题变量与等宽数字', () => {
+test('默认横向三列摘要，展开后用内嵌比例条区分前十名差距，支持减弱动效与等宽数字', () => {
   const result = compileStyle({ source: css, filename, id: 'data-v-demand-top10', scoped: true })
   assert.deepEqual(result.errors, [])
+  assert.ok(/\.hot-grid-summary\s*\{[^}]*grid-template-columns: repeat\(3, minmax\(0, 1fr\)\)/.test(css))
+  assert.ok(/\.hot-grid-summary-id\s*\{[^}]*text-overflow: ellipsis/.test(css))
+  assert.ok(/\.hot-grid-bar\s*\{[^}]*width: var\(--bar-width/.test(css))
   assert.ok(/\.hot-grid-drawer\s*\{[^}]*grid-template-rows: 0fr;[^}]*transition: grid-template-rows/.test(css))
   assert.ok(/\.hot-grid-drawer\.is-open\s*\{[^}]*grid-template-rows: 1fr/.test(css))
   assert.ok(/\.hot-grid-toggle\[aria-expanded="true"\] svg\s*\{[^}]*rotate\(45deg\)/.test(css))
   assert.ok(/@media \(prefers-reduced-motion: reduce\)\s*\{\s*\.hot-grid-drawer,\s*\.hot-grid-toggle svg\s*\{\s*transition: none/.test(css))
   assert.ok(/\.hot-grid-btn\s*\{[^}]*font-variant-numeric: tabular-nums/.test(css))
-  assert.ok(/\.hot-grid-btn\[aria-current="true"\]\s*\{[^}]*var\(--accent/.test(css))
-  assert.ok(!/\.hot-grid-list\s*\{[^}]*repeat\(3,/.test(css))
+  assert.ok(/\.hot-grid-btn\[aria-current="true"\]\s*\{[^}]*box-shadow: inset 0 0 0 1px/.test(css))
 })

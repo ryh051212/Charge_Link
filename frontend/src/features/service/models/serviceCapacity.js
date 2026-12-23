@@ -2,6 +2,8 @@ import { getTimePeriodHourRange, TIME_PERIOD_LABELS } from '../../map/models/gri
 import {
   AC_AVG_SERVICE_MINUTES,
   DC_AVG_SERVICE_MINUTES,
+  estimateAcServiceMinutes,
+  estimateDcServiceMinutes,
   openingMinuteRange,
   parseOpeningHoursMask,
 } from './serviceStationProfile.js'
@@ -58,6 +60,8 @@ function stationFields(station) {
     availabilityRate: p.availabilityRate ?? p.availability_rate,
     dcGuns: p.dcGuns ?? p.dc_guns,
     acGuns: p.acGuns ?? p.ac_guns,
+    dcGunRatedKw: p.dcGunRatedKw ?? p.dc_gun_rated_kw,
+    acGunRatedKw: p.acGunRatedKw ?? p.ac_gun_rated_kw,
     simultaneousFactor: p.simultaneousFactor ?? p.simultaneous_factor,
     installedPowerKw: p.installedPowerKw ?? p.installed_power_kw,
     siteCapacityLimitKw: p.siteCapacityLimitKw ?? p.site_capacity_limit_kw,
@@ -141,17 +145,37 @@ export function computeStationServiceCapacity(station, {
   }
 
   // 分别折算 DC/AC 单枪周转量再按枪数加权，不能用加权平均时长的倒数。
+  // 有单枪额定功率时按功率与车端接收上限折算真实占桩时长；缺失时回退静态基准 35/90 分钟。
+  const dcGunRatedKw = nonNegative(s.dcGunRatedKw)
+  const acGunRatedKw = nonNegative(s.acGunRatedKw)
+  const dcServiceMinutes = estimateDcServiceMinutes(dcGunRatedKw)
+  const acServiceMinutes = estimateAcServiceMinutes(acGunRatedKw)
+  const powerAwareTurnover = (dcGunRatedKw !== null && dcGunRatedKw > 0) || (acGunRatedKw !== null && acGunRatedKw > 0)
+
   const totalGuns = sumKnown([dcGuns, acGuns])
   const dcShare = totalGuns > 0 ? dcGuns / totalGuns : null
   const acShare = totalGuns > 0 ? acGuns / totalGuns : null
+  const dcEffectiveGuns = effectiveGuns !== null && dcShare !== null ? effectiveGuns * dcShare : null
+  const acEffectiveGuns = effectiveGuns !== null && acShare !== null ? effectiveGuns * acShare : null
   if (totalGuns === 0 && effectiveGuns > 0) missingFields.push('gunMix')
+
+  let vehiclesPerDcGun = null
+  let vehiclesPerAcGun = null
   let vehiclesPerGun = null
   if (totalGuns > 0 && utilization !== null && simultaneousFactor !== null && powerLimitFactor !== null) {
-    const turnover = dcShare / DC_AVG_SERVICE_MINUTES + acShare / AC_AVG_SERVICE_MINUTES
-    vehiclesPerGun = PERIOD_HOURS * 60 * turnover * utilization * simultaneousFactor * powerLimitFactor
+    const commonFactor = PERIOD_HOURS * 60 * utilization * simultaneousFactor * powerLimitFactor
+    vehiclesPerDcGun = (1 / dcServiceMinutes) * commonFactor
+    vehiclesPerAcGun = (1 / acServiceMinutes) * commonFactor
+    vehiclesPerGun = dcShare * vehiclesPerDcGun + acShare * vehiclesPerAcGun
   }
 
   // S04 没有分日型的营业表；日型只标识情景，可靠度由调用方按情景传入。
+  function channelCapacityForHours(open, channelGuns, channelVehiclesPerGun) {
+    if (open === 0 || channelGuns === 0 || effectiveGuns === 0) return 0
+    if (s.publicAccess !== true || open === null || channelGuns === null
+      || channelVehiclesPerGun === null || reliability === null) return null
+    return channelGuns * (open / PERIOD_HOURS) * reliability * channelVehiclesPerGun
+  }
   function capacityForHours(open) {
     if (open === 0 || effectiveGuns === 0) return 0
     if (s.publicAccess !== true || open === null || effectiveGuns === null
@@ -164,15 +188,26 @@ export function computeStationServiceCapacity(station, {
   if (!validPeriod) missingFields.push('timePeriod')
   const openHours = validPeriod ? sumKnown(hours.slice(startHour, endHour + 1)) : null
   const capacityVehicles = validPeriod ? capacityForHours(openHours) : null
+  const dcCapacityVehicles = validPeriod ? channelCapacityForHours(openHours, dcEffectiveGuns, vehiclesPerDcGun) : null
+  const acCapacityVehicles = validPeriod ? channelCapacityForHours(openHours, acEffectiveGuns, vehiclesPerAcGun) : null
+  const dcInstalledPowerKw = dcGuns !== null && dcGunRatedKw !== null ? dcGuns * dcGunRatedKw : null
+  const acInstalledPowerKw = acGuns !== null && acGunRatedKw !== null ? acGuns * acGunRatedKw : null
+
   return {
-    stationId: s.id, dayType, timePeriod, capacityVehicles, hourlyCapacityVehicles,
+    stationId: s.id, dayType, timePeriod, capacityVehicles, dcCapacityVehicles, acCapacityVehicles,
+    hourlyCapacityVehicles,
     estimated: isWindowInferred || (estimateGuns && effectiveGuns !== null),
     missingFields,
     capacityBreakdown: {
       ...factors, gunCount, effectiveGuns, availabilityRate, dcShare, acShare,
+      dcEffectiveGuns, acEffectiveGuns, dcGunRatedKw, acGunRatedKw,
+      dcInstalledPowerKw, acInstalledPowerKw, powerAwareTurnover,
       effectiveGunsEstimated: estimateGuns && effectiveGuns !== null,
-      dcServiceMinutes: DC_AVG_SERVICE_MINUTES, acServiceMinutes: AC_AVG_SERVICE_MINUTES,
-      powerLimitFactor, vehiclesPerGun, openHours, isWindowInferred,
+      dcServiceMinutes, acServiceMinutes,
+      baselineDcServiceMinutes: DC_AVG_SERVICE_MINUTES,
+      baselineAcServiceMinutes: AC_AVG_SERVICE_MINUTES,
+      powerLimitFactor, vehiclesPerGun, vehiclesPerDcGun, vehiclesPerAcGun,
+      openHours, isWindowInferred,
       openFraction: openHours === null ? null : openHours / PERIOD_HOURS,
       exclusionReason: excluded ?? (openHours === 0 ? 'off_hours' : null),
     },
@@ -191,11 +226,17 @@ export function computeDistrictServiceCapacity(stations, options = {}) {
   const known = stationCapacities.filter(row => row.capacityVehicles !== null)
   const unknownStationCount = stationCapacities.length - known.length
   const knownCapacityVehicles = known.reduce((sum, row) => sum + row.capacityVehicles, 0)
+  const knownDcCapacityVehicles = known.reduce((sum, row) => sum + (row.dcCapacityVehicles ?? 0), 0)
+  const knownAcCapacityVehicles = known.reduce((sum, row) => sum + (row.acCapacityVehicles ?? 0), 0)
   return {
     stationCapacities, unknownStationCount,
     estimatedStationCount: stationCapacities.filter(row => row.estimated).length,
     knownCapacityVehicles: known.length ? knownCapacityVehicles : null,
+    knownDcCapacityVehicles: known.length ? knownDcCapacityVehicles : null,
+    knownAcCapacityVehicles: known.length ? knownAcCapacityVehicles : null,
     totalCapacityVehicles: loaded && !unknownStationCount ? knownCapacityVehicles : null,
+    totalDcCapacityVehicles: loaded && !unknownStationCount ? knownDcCapacityVehicles : null,
+    totalAcCapacityVehicles: loaded && !unknownStationCount ? knownAcCapacityVehicles : null,
     hourlyCapacityVehicles: Array.from({ length: 24 }, (_, hour) => loaded
       ? sumKnown(stationCapacities.map(row => row.hourlyCapacityVehicles[hour])) : null),
   }

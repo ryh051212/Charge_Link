@@ -28,26 +28,39 @@ export function buildGreedySitingPayload({
   demandByGridId = {},
   maxStations = 2,
   travelLimitMinutes = FIXED_SITE_TRAVEL_LIMIT_MIN,
+  sitingMode = 'geometry_reliability',
+  twoStepAccess = null,
 } = {}) {
   const budget = Math.max(1, Math.min(20, Math.floor(Number(maxStations) || 2)))
   const threshold = Number.isFinite(Number(travelLimitMinutes)) && Number(travelLimitMinutes) > 0
     ? Number(travelLimitMinutes)
     : FIXED_SITE_TRAVEL_LIMIT_MIN
+  const accessGridMap = sitingMode === 'capacity_gap' && twoStepAccess?.gridById instanceof Map
+    ? twoStepAccess.gridById
+    : null
+  const useCapacityGap = Boolean(accessGridMap && (zoneGridIds || []).some(gid => accessGridMap.has(gid)))
+  const resolvedMode = useCapacityGap ? 'capacity_gap' : 'geometry_reliability'
 
   const grids = (zoneGridIds || []).map((gid) => {
-    const rawDemand = demandByGridId?.[gid]
+    const acc = useCapacityGap ? accessGridMap.get(gid) : null
+    const rawDemand = acc?.gClass === 'G0' ? null : demandByGridId?.[gid]
     const baseline = gridBaselines?.[gid]
     const baselineMinutes = toNonNegativeOrNull(baseline?.baselineMinutes)
     // 10 分钟标准严格沿用 L01 baselineCovered（已含严格吸附判定）；其余阈值剔除 distant_snap 后保留真实车程
     const useBaselineMinutes = Math.abs(threshold - FIXED_SITE_TRAVEL_LIMIT_MIN) < 1e-6
       ? (baseline?.baselineCovered === true && baselineMinutes !== null)
       : (baseline?.routeStatus !== 'distant_snap' && baselineMinutes !== null)
-    return {
+    const item = {
       grid_id: String(gid),
       demand: toNonNegativeOrNull(rawDemand),
       baseline_travel_minutes: useBaselineMinutes ? baselineMinutes : null,
       reachable_reliability_by_station: reachableReliability(baseline, threshold),
     }
+    if (useCapacityGap && acc && acc.gClass !== 'G0' && typeof acc.satisfaction === 'number' && Number.isFinite(acc.satisfaction)) {
+      item.baseline_satisfaction = Math.max(0, Math.min(1, acc.satisfaction))
+      item.is_blind = Boolean(acc.isBlind)
+    }
+    return item
   })
 
   const eligibleCandidates = (candidates || []).filter(cand => (
@@ -68,6 +81,7 @@ export function buildGreedySitingPayload({
   })
 
   return {
+    mode: resolvedMode,
     threshold_minutes: threshold,
     max_stations: budget,
     grids,
@@ -113,10 +127,14 @@ export function mergeRemoteGreedyResult(localResult, remoteData) {
     stoppedReason: remoteData.stop_reason || localResult.stoppedReason,
     solverSource: 'backend',
     backendSummary: {
+      mode: remoteData.mode || localResult.sitingMode || 'geometry_reliability',
       method: remoteData.method || 'greedy_max_coverage',
       baselineCoverageRate: remoteData.baseline_coverage_rate ?? null,
       finalCoverageRate: remoteData.final_coverage_rate ?? null,
       addedCoveredDemand: remoteData.added_covered_demand ?? 0,
+      blindGain: remoteData.blind_gain ?? null,
+      capacityGapGain: remoteData.capacity_gap_gain ?? null,
+      replacementGain: remoteData.replacement_gain ?? null,
       roundsCount: Array.isArray(remoteData.rounds) ? remoteData.rounds.length : 0,
     },
   }
@@ -135,6 +153,8 @@ export function buildOptimizeSitingPayload({
   constraints = null,
   resourceByCandidateId = {},
   includeExactComparison = true,
+  sitingMode = 'geometry_reliability',
+  twoStepAccess = null,
 } = {}) {
   const base = buildGreedySitingPayload({
     zoneGridIds,
@@ -145,6 +165,8 @@ export function buildOptimizeSitingPayload({
     demandByGridId,
     maxStations,
     travelLimitMinutes,
+    sitingMode,
+    twoStepAccess,
   })
 
   const enrichedCandidates = base.candidates.map((item) => {

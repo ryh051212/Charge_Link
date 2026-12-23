@@ -180,6 +180,32 @@ const demandSnapshot = computed(() => ctx.value.demandSnapshot || null)
 const hexGridStats = computed(() => ctx.value.hexGridStats || null)
 
 const topDemandGrids = computed(() => (ctx.value.topDemandGrids || []).slice(0, 10))
+const topDemandSummary = computed(() => topDemandGrids.value.slice(0, 3))
+
+const maxDemandIndex = computed(() => {
+  let max = 0
+  for (const item of topDemandGrids.value) {
+    if (Number.isFinite(item?.demandIndex) && item.demandIndex > max) {
+      max = item.demandIndex
+    }
+  }
+  return max
+})
+
+// 以水平比例条长度区分前十名差距，辅以极浅雾蓝/灰阶，避免色块厚重与竖条抢眼
+function getHotGridBarStyle(item, index) {
+  const max = maxDemandIndex.value
+  const value = item?.demandIndex
+  const ratio = max > 0 && Number.isFinite(value) ? Math.max(0, Math.min(1, value / max)) : 0
+  const alpha = Math.max(0.055, 0.16 - index * 0.009)
+  const fill = index < 3
+    ? `rgba(104, 148, 196, ${alpha.toFixed(3)})`
+    : `rgba(140, 160, 184, ${(alpha * 0.85).toFixed(3)})`
+  return {
+    '--bar-width': `${(ratio * 100).toFixed(1)}%`,
+    '--bar-fill': fill,
+  }
+}
 
 function formatDemandIndex(value) {
   return Number.isFinite(value) ? value.toFixed(1) : '—'
@@ -710,7 +736,22 @@ function handleHexRangeInput(event) {
             </svg>
           </button>
         </div>
+        <ol v-if="topDemandSummary.length && !hotGridOpen" class="hot-grid-summary">
+          <li v-for="(item, index) in topDemandSummary" :key="item.gridId">
+            <button
+              type="button"
+              class="hot-grid-summary-btn"
+              :aria-current="item.gridId === props.selectedGrid?.gridId ? 'true' : undefined"
+              :aria-label="`第 ${index + 1} 名，定位 ${item.gridId}，相对需求指数 ${formatDemandIndex(item.demandIndex)}`"
+              @click="emit('focus-grid', item.gridSummary)"
+            >
+              <span class="hot-grid-summary-id" :title="item.gridId">{{ item.gridId }}</span>
+              <strong>{{ formatDemandIndex(item.demandIndex) }}</strong>
+            </button>
+          </li>
+        </ol>
         <div
+          v-if="topDemandGrids.length"
           id="hot-grid-drawer"
           ref="hotGridDrawerRef"
           class="hot-grid-drawer"
@@ -719,36 +760,37 @@ function handleHexRangeInput(event) {
           :aria-hidden="!hotGridOpen"
         >
           <div class="hot-grid-content">
-            <template v-if="topDemandGrids.length">
-              <div class="hot-grid-columns hot-grid-labels" aria-hidden="true">
-                <span>排名</span><span>网格</span><span>需求指数</span><span>主导功能</span>
-              </div>
-              <ol class="hot-grid-list">
-                <li v-for="(item, index) in topDemandGrids" :key="item.gridId">
-                  <button
-                    type="button"
-                    class="hot-grid-columns hot-grid-btn"
-                    :aria-current="item.gridId === props.selectedGrid?.gridId ? 'true' : undefined"
-                    :aria-label="`第 ${index + 1} 名，定位 ${item.gridId}，相对需求指数 ${formatDemandIndex(item.demandIndex)}，主导功能${item.dominantLabel || '未知'}`"
-                    @click="emit('focus-grid', item.gridSummary)"
-                  >
-                    <span class="hot-grid-rank">{{ index + 1 }}</span>
-                    <span>{{ item.gridId }}</span>
-                    <strong>{{ formatDemandIndex(item.demandIndex) }}</strong>
-                    <span class="hot-grid-zone" :title="item.dominantLabel">{{ item.dominantLabel || '—' }}</span>
-                  </button>
-                </li>
-              </ol>
-            </template>
-            <div v-else-if="ctx.poiError" class="hot-grid-status">
-              需求数据暂不可用
-              <button type="button" class="hot-grid-retry" @click="emit('retry-pois')">重试</button>
+            <div class="hot-grid-columns hot-grid-labels" aria-hidden="true">
+              <span>排名</span><span>网格</span><span>主导功能</span><span>指数</span>
             </div>
-            <p v-else class="hot-grid-status" role="status">
-              {{ demandSnapshot?.poisLoaded ? '当前情景暂无可排序网格' : '正在计算需求指数…' }}
-            </p>
+            <ol class="hot-grid-list">
+              <li v-for="(item, index) in topDemandGrids" :key="item.gridId">
+                <button
+                  type="button"
+                  class="hot-grid-columns hot-grid-btn"
+                  :class="{ 'is-top3': index < 3 }"
+                  :style="getHotGridBarStyle(item, index)"
+                  :aria-current="item.gridId === props.selectedGrid?.gridId ? 'true' : undefined"
+                  :aria-label="`第 ${index + 1} 名，定位 ${item.gridId}，相对需求指数 ${formatDemandIndex(item.demandIndex)}，主导功能${item.dominantLabel || '未知'}`"
+                  @click="emit('focus-grid', item.gridSummary)"
+                >
+                  <span class="hot-grid-bar" aria-hidden="true"></span>
+                  <span class="hot-grid-rank">{{ index + 1 }}</span>
+                  <span class="hot-grid-id" :title="item.gridId">{{ item.gridId }}</span>
+                  <span class="hot-grid-zone" :title="item.dominantLabel">{{ item.dominantLabel || '—' }}</span>
+                  <strong class="hot-grid-val">{{ formatDemandIndex(item.demandIndex) }}</strong>
+                </button>
+              </li>
+            </ol>
           </div>
         </div>
+        <div v-else-if="ctx.poiError" class="hot-grid-status">
+          需求数据暂不可用
+          <button type="button" class="hot-grid-retry" @click="emit('retry-pois')">重试</button>
+        </div>
+        <p v-else class="hot-grid-status" role="status">
+          {{ demandSnapshot?.poisLoaded ? '当前情景暂无可排序网格' : '正在计算需求指数…' }}
+        </p>
       </section>
 
       <!-- 板块 1：地区数据背景（Atlas × Felt 196px 圆头大圆环） -->
@@ -1235,7 +1277,63 @@ function handleHexRangeInput(event) {
 }
 
 .hot-grid-section {
+  display: grid;
+  gap: 6px;
   flex-shrink: 0;
+}
+
+.hot-grid-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.hot-grid-summary-btn {
+  display: flex;
+  width: 100%;
+  min-height: 34px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 4px 7px;
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
+  border-radius: 8px;
+  background: var(--felt-card, rgba(255, 255, 255, 0.65));
+  color: var(--text-primary, #0f172a);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.hot-grid-summary-id {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hot-grid-summary-btn strong {
+  flex-shrink: 0;
+  color: #3d638c;
+}
+
+.hot-grid-summary-btn:hover,
+.hot-grid-summary-btn[aria-current="true"] {
+  border-color: rgba(72, 111, 153, 0.48);
+  background: rgba(104, 148, 196, 0.10);
+}
+
+.hot-grid-summary-btn[aria-current="true"] {
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px rgba(72, 111, 153, 0.48);
+}
+
+.hot-grid-summary-btn:focus-visible {
+  outline: 2px solid var(--accent, #2563eb);
+  outline-offset: -2px;
 }
 
 .hot-grid-section .block-title {
@@ -1281,65 +1379,108 @@ function handleHexRangeInput(event) {
 }
 
 .hot-grid-list {
+  display: grid;
+  gap: 4px;
   margin: 0;
-  padding: 0;
+  padding: 4px 0 0;
   list-style: none;
 }
 
 .hot-grid-columns {
   display: grid;
-  grid-template-columns: 26px minmax(48px, 1fr) 54px minmax(0, 1.4fr);
-  gap: 7px;
+  grid-template-columns: 22px minmax(44px, auto) minmax(0, 1fr) 46px;
+  gap: 6px;
   align-items: center;
-  padding: 0 6px;
-  text-align: right;
+  padding: 0 8px;
+  text-align: left;
 }
 
-.hot-grid-columns > :first-child { text-align: center; }
-.hot-grid-columns > :nth-child(2) { text-align: left; }
+.hot-grid-columns > .hot-grid-rank,
+.hot-grid-labels > :first-child { text-align: center; }
+.hot-grid-columns > .hot-grid-val,
+.hot-grid-labels > :last-child { text-align: right; }
 
 .hot-grid-labels {
-  height: 26px;
+  height: 24px;
   font-size: 11px;
   color: var(--text-muted, #64748b);
-  border-bottom: 1px solid var(--felt-border, rgba(15, 23, 42, 0.1));
+  border-bottom: 1px solid var(--felt-border, rgba(15, 23, 42, 0.08));
 }
 
 .hot-grid-btn {
+  position: relative;
+  overflow: hidden;
   width: 100%;
-  min-height: 30px;
+  min-height: 28px;
   border: 0;
-  border-radius: 6px;
-  background: transparent;
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.025);
   color: var(--text-primary, #0f172a);
-  font-size: 12px;
+  font-size: 11.5px;
   font-variant-numeric: tabular-nums;
   cursor: pointer;
 }
 
-.hot-grid-rank,
-.hot-grid-zone {
-  color: var(--text-secondary, #475569);
-  font-size: 11px;
+.hot-grid-bar {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--bar-width, 0%);
+  border-radius: 7px;
+  background: var(--bar-fill, rgba(140, 160, 184, 0.08));
+  pointer-events: none;
+}
+
+.hot-grid-btn > :not(.hot-grid-bar) {
+  position: relative;
+  z-index: 1;
+}
+
+.hot-grid-rank {
+  color: var(--text-muted, #64748b);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.hot-grid-btn.is-top3 .hot-grid-rank {
+  color: #365d8a;
+  font-weight: 700;
+}
+
+.hot-grid-id {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 550;
 }
 
 .hot-grid-zone {
+  min-width: 0;
+  color: var(--text-secondary, #64748b);
+  font-size: 10.5px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.hot-grid-val {
+  font-weight: 650;
+  color: var(--text-primary, #0f172a);
+}
+
 .hot-grid-toggle:hover,
-.hot-grid-toggle[aria-expanded="true"],
-.hot-grid-btn:hover,
-.hot-grid-btn[aria-current="true"] {
+.hot-grid-toggle[aria-expanded="true"] {
   color: var(--accent, #2563eb);
   background: var(--accent-soft, rgba(37, 99, 235, 0.10));
 }
 
+.hot-grid-btn:hover {
+  filter: brightness(0.975);
+}
+
 .hot-grid-btn[aria-current="true"] {
   font-weight: 600;
-  box-shadow: inset 0 0 0 1px var(--accent, #2563eb);
+  box-shadow: inset 0 0 0 1px rgba(72, 111, 153, 0.48);
 }
 
 .hot-grid-toggle:focus-visible,

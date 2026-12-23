@@ -4402,10 +4402,54 @@ onBeforeUnmount(() => {
 
 .map-canvas :deep(.demand-station-pin.is-highlighted span) { display: block; }
 
+.map-canvas :deep(.demand-hex-reset-btn) {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid rgba(59, 110, 165, 0.28);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(10px);
+  color: #365d8a;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.14);
+  cursor: pointer;
+  transition: transform 140ms ease, background 140ms ease, border-color 140ms ease;
+}
+
+.map-canvas :deep(.demand-hex-reset-btn svg) {
+  width: 14px;
+  height: 14px;
+}
+
+.map-canvas :deep(.demand-hex-reset-btn:hover) {
+  background: #eff6ff;
+  border-color: rgba(59, 110, 165, 0.55);
+  transform: scale(1.06);
+}
+
+.map-canvas :deep(.demand-hex-reset-btn:focus-visible) {
+  outline: 2px solid var(--accent, #2563eb);
+  outline-offset: 1px;
+}
+
+[data-theme="dark"] .map-canvas :deep(.demand-hex-reset-btn) {
+  background: rgba(24, 30, 40, 0.92);
+  border-color: rgba(148, 186, 226, 0.35);
+  color: #b4cde6;
+}
+
+[data-theme="dark"] .map-canvas :deep(.demand-hex-reset-btn:hover) {
+  background: rgba(39, 52, 71, 0.95);
+  border-color: rgba(148, 186, 226, 0.6);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .map-canvas :deep(.demand-station-pin.is-highlighted::after) { animation: none; }
   .map-canvas :deep(.demand-station-pin::before),
-  .map-canvas :deep(.demand-grid-poi-pin) { transition: none; }
+  .map-canvas :deep(.demand-grid-poi-pin),
+  .map-canvas :deep(.demand-hex-reset-btn) { transition: none; }
 }
 
 /* ==================== 2D 通用选中站脉冲高亮与视野内充电站胶囊 ==================== */

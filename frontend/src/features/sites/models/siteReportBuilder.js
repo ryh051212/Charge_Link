@@ -276,6 +276,12 @@ export function buildSitingAssessmentReportData(planOrDraft, options = {}) {
     || normalizeReportAssumptions(metrics.assumptions)
     || normalizeReportAssumptions(options.financeAssumptions)
 
+  const coverageSnap = snap.coverage && typeof snap.coverage === 'object' ? snap.coverage : {}
+  const sitingMode = coverageSnap.mode === 'capacity_gap' ? 'capacity_gap' : 'geometry_reliability'
+  const substationRecommendations = Array.isArray(snap.substationRecommendations)
+    ? snap.substationRecommendations.filter(item => item && item.label)
+    : []
+
   return {
     generatedAt: options.generatedAt || new Date().toISOString(),
     planId: src.id ?? null,
@@ -284,6 +290,8 @@ export function buildSitingAssessmentReportData(planOrDraft, options = {}) {
     regionName,
     scenarioKey,
     scenarioLabel: SCENARIO_LABELS[scenarioKey] || src.scenarioLabel || scenarioKey,
+    sitingMode,
+    sitingModeLabel: sitingMode === 'capacity_gap' ? '供需能力缺口（E2SFCA 三档衰减）' : '车程与长期可靠度（对照口径）',
     thresholdMinutes: toFiniteOrNull(src.threshold_minutes ?? src.thresholdMinutes) ?? 10,
     maxStations: toFiniteOrNull(src.max_stations ?? src.maxStations) ?? sites.length,
     note: src.note || '',
@@ -296,10 +304,18 @@ export function buildSitingAssessmentReportData(planOrDraft, options = {}) {
     },
     sites,
     coverage: {
+      mode: sitingMode,
       rows: coverageReportRows(snap.coverage, { baselineCoveragePct, afterCoveragePct, addedCoveragePct }),
       baselineCoveragePct,
       afterCoveragePct,
       addedCoveragePct,
+      blindGain: toFiniteOrNull(coverageSnap.blindGain),
+      capacityGapGain: toFiniteOrNull(coverageSnap.capacityGapGain),
+      g1RelievedCount: toFiniteOrNull(coverageSnap.g1RelievedCount),
+      g2RelievedCount: toFiniteOrNull(coverageSnap.g2RelievedCount),
+      gClassCounts: coverageSnap.gClassCounts && typeof coverageSnap.gClassCounts === 'object'
+        ? { ...coverageSnap.gClassCounts }
+        : null,
       blindClearedCount: toFiniteOrNull(metrics.blindClearedCount),
       remainingBlindCount: toFiniteOrNull(metrics.remainingBlindCount),
       beforeGini: toFiniteOrNull(metrics.beforeGini),
@@ -307,6 +323,7 @@ export function buildSitingAssessmentReportData(planOrDraft, options = {}) {
       giniDelta: toFiniteOrNull(metrics.giniDelta),
       savedJourneyMin: toFiniteOrNull(metrics.savedJourneyMin),
     },
+    substationRecommendations,
     relief: {
       relievedStationCount: toFiniteOrNull(metrics.relievedStationCount),
       overloadRelievedCount: toFiniteOrNull(metrics.overloadRelievedCount),
@@ -353,6 +370,7 @@ export function renderReportToMarkdown(report) {
     '',
     '| 参数项 | 设定值 |',
     '| --- | --- |',
+    `| 选址缺口口径 | ${report.sitingModeLabel} |`,
     `| 车程覆盖阈值 | ${report.thresholdMinutes} 分钟（纯道路耗时，不计排队） |`,
     `| 拟新增站数 / 站数上限 | ${report.sites.length} 站 / 上限 ${report.maxStations} 站 |`,
     `| 总建设预算上限 | ${report.constraints.maxBudgetWan !== null ? `${report.constraints.maxBudgetWan} 万元` : '不限'} |`,
@@ -368,6 +386,9 @@ export function renderReportToMarkdown(report) {
       `| ${row.label} | ${fmtNum(row.before, 1, '%')} | ${fmtNum(row.after, 1, '%')} | ${formatGain(row.gain)}（建前 / 建后 / 总量：${row.detail}） |`),
     `| 空间公平性 Gini 系数（越低越均衡） | ${fmtNum(report.coverage.beforeGini, 3)} | ${fmtNum(report.coverage.afterGini, 3)} | ${fmtNum(report.coverage.giniDelta, 3)} |`,
     `| 盲区清零网格数 | — | ${report.coverage.blindClearedCount !== null ? `${Math.round(report.coverage.blindClearedCount)} 格` : '—'} | 剩余盲区 ${report.coverage.remainingBlindCount !== null ? `${Math.round(report.coverage.remainingBlindCount)} 格` : '—'} |`,
+    report.sitingMode === 'capacity_gap'
+      ? `| 五类 G 缓解（G1 补盲 / G2 扩容） | — | G1 ${report.coverage.g1RelievedCount ?? '—'} 格 · G2 ${report.coverage.g2RelievedCount ?? '—'} 格 | 纯盲区 +${fmtNum(report.coverage.blindGain, 1, ' 辆')} · 能力缺口 +${fmtNum(report.coverage.capacityGapGain, 1, ' 辆')} |`
+      : null,
     `| 寻桩与等待平均省时 | — | — | ${report.coverage.savedJourneyMin !== null ? `-${report.coverage.savedJourneyMin.toFixed(1)} 分钟` : '—'} |`,
     '',
     '## 3. 推荐新增站点明细表',
@@ -407,6 +428,21 @@ export function renderReportToMarkdown(report) {
     for (const st of report.relief.relievedStations) {
       lines.push(
         `| ${st.name || st.id} | ${fmtNum(st.beforeLoadPct, 1, '%')} | ${fmtNum(st.afterLoadPct, 1, '%')} | ${fmtNum(st.loadDropPct, 1, '%')} | ${fmtNum(st.queueDropMin, 1, ' 分')} |`,
+      )
+    }
+  }
+
+  if (report.substationRecommendations.length > 0) {
+    lines.push(
+      '',
+      '### 变电余量与工程落地建议（原地增容 vs 新建分流）',
+      '',
+      '| 候选点 | 五类 G 分型 | 推荐工程动作 | 依据说明 |',
+      '| --- | --- | --- | --- |',
+    )
+    for (const rec of report.substationRecommendations) {
+      lines.push(
+        `| ${rec.candidateName || rec.candidateId} | ${rec.gClass || '—'} | ${rec.label} | ${rec.detail || '—'} |`,
       )
     }
   }
@@ -595,6 +631,7 @@ export function renderReportToPrintableHtml(report) {
       <div class="meta-bar">
         <span>研究区：<strong>${escapeHtml(report.regionName)}</strong>（${escapeHtml(report.regionId)}）</span>
         <span>情景：<strong>${escapeHtml(report.scenarioLabel)}</strong></span>
+        <span>口径：<strong>${escapeHtml(report.sitingModeLabel)}</strong></span>
         <span>车程阈值：<strong>${report.thresholdMinutes} 分钟</strong></span>
         <span>生成时间：${escapeHtml(report.generatedAt.slice(0, 19).replace('T', ' '))}</span>
       </div>

@@ -23,13 +23,14 @@ const options = {
       ['H1', { estimatedChargingVehicles: 60 }], ['H2', { estimatedChargingVehicles: 12 }],
     ]),
   },
-  stationMinutesByGrid: { H1: { A: 10, B: 3, C: 2, D: 0 }, H2: { A: 10.01, B: null, C: -1 } },
+  stationMinutesByGrid: { H1: { A: 2, B: 3, C: 2, D: 0 }, H2: { A: 10.01, B: null, C: -1 } },
 }
 
-test('10 分钟内等分且不重算；4/20 枪各分 30 辆，负荷 125%/25%，盲格单列', () => {
+test('同档 0–3 分等权分配不重算（4/20 枪各分 30 辆，负荷 125%/25%），跨档按 E2SFCA 距离衰减并输出 Sat/Gap', () => {
   const stationLoads = computeStationServiceLoads(options)
   assert.equal(stationLoads.source, 'network')
   assert.equal(stationLoads.unassignedVehicles, 12)
+  assert.equal(stationLoads.twoStepAccess.summary.conserved, true)
   const [a, b, c, d] = stationLoads.byId.values()
   assert.deepEqual([a.allocatedVehicles, b.allocatedVehicles], [30, 30])
   assert.deepEqual([a.capacityVehicles, b.capacityVehicles], [24, 120])
@@ -45,6 +46,19 @@ test('10 分钟内等分且不重算；4/20 枪各分 30 辆，负荷 125%/25%�
   const alert = buildMonitoringAlerts({ ...options, stationLoads }).items[0]
   assert.equal(alert.station.id, 'A')
   assert.match(alert.statusText, /125%/)
+
+  // 跨档验证（E-4）：A 距 10 分（G=0.35）vs B 距 3 分（G=1.00），总权重 1.35，近站 B 分担更多且总量守恒 = 60
+  const decayed = computeStationServiceLoads({
+    ...options,
+    stationMinutesByGrid: { H1: { A: 10, B: 3, C: 2, D: 0 }, H2: { A: 10.01 } },
+  })
+  const dA = decayed.byId.get('A')
+  const dB = decayed.byId.get('B')
+  assert.ok(Math.abs(dA.allocatedVehicles - (60 * 0.35) / 1.35) < 1e-6)
+  assert.ok(Math.abs(dB.allocatedVehicles - (60 * 1.0) / 1.35) < 1e-6)
+  assert.ok(Math.abs(dA.allocatedVehicles + dB.allocatedVehicles - 60) < 1e-6)
+  assert.equal(decayed.twoStepAccess.gridById.get('H2').isBlind, true)
+  assert.equal(decayed.twoStepAccess.summary.conserved, true)
 })
 
 test('无矩阵回落全区真实均值，未知与闭站不分配；真零、缺失需求与过期情景严格区分', () => {

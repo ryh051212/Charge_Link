@@ -2,6 +2,30 @@
 export const DC_AVG_SERVICE_MINUTES = 35
 export const AC_AVG_SERVICE_MINUTES = 90
 
+// 按单枪额定功率折算单车平均占桩时长（情景假设：单次公共补电 DC 30 kWh / AC 18 kWh + 5 分钟换车；受车端最大接收功率封顶）。
+// 未提供额定功率时回退静态基准（DC 35 分 / AC 90 分），确保旧样例与缺功率站点可平稳核算。
+export const DC_SESSION_KWH = 30
+export const AC_SESSION_KWH = 18
+export const TURNOVER_HANDOVER_MINUTES = 5
+
+export function estimateDcServiceMinutes(dcGunRatedKw) {
+  if (typeof dcGunRatedKw !== 'number' || !Number.isFinite(dcGunRatedKw) || dcGunRatedKw <= 0) {
+    return DC_AVG_SERVICE_MINUTES
+  }
+  const effectiveKw = Math.min(140, dcGunRatedKw) * 0.75
+  const raw = (DC_SESSION_KWH / effectiveKw) * 60 + TURNOVER_HANDOVER_MINUTES
+  return Math.max(18, Math.min(60, raw))
+}
+
+export function estimateAcServiceMinutes(acGunRatedKw) {
+  if (typeof acGunRatedKw !== 'number' || !Number.isFinite(acGunRatedKw) || acGunRatedKw <= 0) {
+    return AC_AVG_SERVICE_MINUTES
+  }
+  const effectiveKw = Math.min(11, acGunRatedKw) * 0.92
+  const raw = (AC_SESSION_KWH / effectiveKw) * 60 + TURNOVER_HANDOVER_MINUTES
+  return Math.max(60, Math.min(240, raw))
+}
+
 function parseClockMinutes(clockText) {
   const [hour, minute] = clockText.split(':').map(Number)
   if (hour === 24 && minute === 0) return 1440

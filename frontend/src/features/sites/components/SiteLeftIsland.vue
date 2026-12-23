@@ -166,8 +166,8 @@ const filteredCandidates = computed(() => {
   return list.sort((a, b) => {
     if (a.id === props.bestCandidateId) return -1
     if (b.id === props.bestCandidateId) return 1
-    const gainA = a.gains ? a.gains.blindGain + a.gains.replacementGain : 0
-    const gainB = b.gains ? b.gains.blindGain + b.gains.replacementGain : 0
+    const gainA = a.gains ? a.gains.blindGain + (a.gains.capacityGapGain || 0) + a.gains.replacementGain : 0
+    const gainB = b.gains ? b.gains.blindGain + (b.gains.capacityGapGain || 0) + b.gains.replacementGain : 0
     return gainB - gainA || (b.score ?? b.compositeScore ?? 0) - (a.score ?? a.compositeScore ?? 0)
   })
 })
@@ -176,6 +176,9 @@ const replacementCandidates = computed(() => filteredCandidates.value.filter(c =
 
 function gainTitle(gains) {
   if (!gains) return ''
+  if (gains.mode === 'capacity_gap') {
+    return `纯盲区 +${gains.blindGain.toFixed(1)} · 能力缺口 +${(gains.capacityGapGain || 0).toFixed(1)}（${gains.unit}）`
+  }
   return `纯盲区 +${gains.blindGain.toFixed(2)} · 长期替代 +${gains.replacementGain.toFixed(2)}（${gains.unit}）`
 }
 
@@ -235,7 +238,13 @@ const displayItems = computed(() => {
       address: parts.join(' · ') || '魏都区候选点位',
       badgeText: badge.text,
       badgeTone: badge.tone,
-      opsTag: cand.gains?.replacementGain > 0 ? '长期替代' : '',
+      gTag: cand.gMeta
+        ? (cand.shortfallTag ? `${cand.gMeta.shortLabel}·${cand.shortfallTag}` : cand.gMeta.shortLabel)
+        : '',
+      gTagTone: cand.gMeta?.tone || 'neutral',
+      opsTag: cand.gains?.mode === 'capacity_gap'
+        ? (cand.gains.capacityGapGain > 0 ? '补能扩容' : '')
+        : (cand.gains?.replacementGain > 0 ? '长期替代' : ''),
       opsReason: gainTitle(cand.gains),
       isSelected: props.selectedCandidateId === cand.id,
       isInPlan: stagedIdSet.value.has(cand.id),
@@ -582,6 +591,9 @@ function goNextPage() {
             <div class="sic-left">
               <div class="sic-title-row">
                 <span class="sic-title">{{ item.title }}</span>
+                <span v-if="item.gTag" class="sic-ops-tag" :title="item.opsReason || item.gTag">
+                  {{ item.gTag }}
+                </span>
                 <span v-if="item.isInPlan" class="sic-staged-tag">✓ 已入方案</span>
                 <span
                   v-if="item.opsTag"

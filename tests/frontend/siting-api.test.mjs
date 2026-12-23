@@ -145,3 +145,34 @@ test('buildOptimizeSitingPayload 与 solveOptimizeSitingRemote 对接 /api/sitin
     globalThis.fetch = originalFetch
   }
 })
+
+test('buildOptimizeSitingPayload 在 capacity_gap 模式下携带 baseline_satisfaction、is_blind 并隔离 G0 缺失格', () => {
+  const twoStepAccess = {
+    gridById: new Map([
+      ['A', { gClass: 'G2', satisfaction: 0.2, isBlind: false }],
+      ['B', { gClass: 'G1', satisfaction: 0, isBlind: true }],
+      ['G0', { gClass: 'G0', satisfaction: null, isBlind: false }],
+    ]),
+  }
+  const payload = buildOptimizeSitingPayload({
+    zoneGridIds: ['A', 'B', 'G0'],
+    candidates: [{ id: 'C1', feasible: true }],
+    gridBaselines: {
+      A: { baselineMinutes: 3, baselineCovered: true },
+      B: { baselineMinutes: null, baselineCovered: false },
+      G0: { baselineMinutes: 4, baselineCovered: true },
+    },
+    candidateTravelMinutes: { C1: { A: 2, B: 4, G0: 5 } },
+    demandByGridId: { A: 100, B: 50, G0: null },
+    sitingMode: 'capacity_gap',
+    twoStepAccess,
+  })
+
+  assert.equal(payload.mode, 'capacity_gap')
+  assert.equal(payload.grids[0].baseline_satisfaction, 0.2)
+  assert.equal(payload.grids[0].is_blind, false)
+  assert.equal(payload.grids[1].baseline_satisfaction, 0)
+  assert.equal(payload.grids[1].is_blind, true)
+  assert.equal(payload.grids[2].demand, null)
+  assert.equal(payload.grids[2].baseline_satisfaction, undefined)
+})

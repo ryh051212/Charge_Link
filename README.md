@@ -1,5 +1,63 @@
 # Charge_Link
 
+**2026-12-23 · 快充（DC）× 慢充（AC）双通道 E2SFCA 五类 G 与需求抽屉口径统一（分支 `correct1`）**
+
+```text
+① 需求侧与供给侧快慢充分轨 + 功率折算 → gridDemand.js + serviceStationProfile.js + serviceCapacity.js
+   ├─ gridDemand.js：按五类功能区 × 时段快充占比 α_DC(k,t)（默认保留 ≥15% 刚性慢充兜底无快充口车）将 D_i 守恒拆为 dcDemandVehicles + acDemandVehicles
+   ├─ serviceStationProfile.js：新增 estimateDcServiceMinutes / estimateAcServiceMinutes，挂钩单枪额定功率 dc_gun_rated_kw / ac_gun_rated_kw（缺功率时回退 35/90 分）
+   └─ serviceCapacity.js：严格可加输出 dcCapacityVehicles + acCapacityVehicles === capacityVehicles，同步计入配变封顶 powerLimitFactor
+② 双通道独立 E2SFCA 与综合五类 G → twoStepAccess.js + siteSelection.js + useSiteWorkspace.js
+   ├─ computeDualChannelTwoStepAccess()：快充（D^DC ↔ S^DC）与慢充（D^AC ↔ S^AC）各自独立运行 E2SFCA，快慢富余互不虚抵且各自满足能力守恒
+   ├─ classifyCompositeFiveG()：任一通道高需纯盲区升 G1（标「缺快充 / 缺慢充 / 快慢双盲」）、任一通道高需低供升 G2（标「快充不足 / 慢充不足 / 快慢双缺」）；低需单通道盲区采用方案 A 保持 G4 并留痕「低需慢充待补」
+   ├─ siteSelection.js：STATION_TIER_OPTIONS 新增「社区交流慢充站（12 枪×7kW）」与「交直流混合站（6 快+6 慢）」，变电建议同步结合短板类型输出「建快充 / 建慢充 / 建混合」
+   └─ SiteParamsPanel.vue / SiteLeftIsland.vue / SiteCandidateDrawer.vue：新增「综合 / 仅快充 / 仅慢充」三视角切换与 DC/AC 缺口明细
+③ 需求抽屉 Bug 修复、口径对齐与界面降噪 → DemandGridDrawer.vue + gridDemand.js
+   ├─ 修复 38.31999999999999 枪浮点显示 Bug（统一保留 1 位小数），并在 `extractStationSummary` 透传 S04 `dc_gun_rated_kw` / `ac_gun_rated_kw` / `simultaneous_factor`，避免实景数据回落到仅按枪数展示
+   ├─ 顶部主卡常驻仅展示「辆 / 6h + 热力分与全区均值差 + 进度条」，小时均值（= 底栏 24h 曲线 6 小时之和）与快慢充拆分收进 Hover/点击浮层按需展示
+   └─ 「供需对照 · 本地能力」右侧供给条按快充 DC（蓝）/ 慢充 AC（青绿）相邻色块展示（严格满足 `dcSupplyPct + acSupplyPct === supplyPct`），配单行紧凑图例，详细分轨参数收入 Hover 浮层，移除多余辅助文字行与重复站数卡
+```
+
+验证：分支 `correct1` 运行 `npm run quality` 4/4 全绿——**项目结构 PASS（605 处引用）**、**生产构建 PASS**、**前端测试 355/355 PASS**（含 `two-step-access.test.mjs`、`demand-service-balance.test.mjs` 透传与色块守恒用例、`demand-ux-symbols.test.mjs` Hero/供需 Hover 浮层用例）、**后端测试 236 passed / 10 skipped（既有 PostgreSQL 环境条件跳过）**；桌面浏览器亮暗双主题实景待目视复核。
+
+**2026-12-23 · CL-RFC-17 供需闭环（E2SFCA × 五类 G × `capacity_gap` 选址 × E-1～E-6 修正，分支 `correct1`）**
+
+```text
+① 公共供需对齐纯函数引擎 → frontend/src/features/service/models/twoStepAccess.js
+   ├─ e2sfcaWeight(t_eff)：采用三档距离衰减（0–3 分 1.00 / 3–6 分 0.70 / 6–10 分 0.35 / >10 分 0），排队 q_j 仅进入广义耗时 t_eff = t_ij + q_j，不二次扣减 S_j
+   ├─ computeTwoStepAccess()：Step 1 算站供需比 R_j = min(1, S_j / Σ D_i·G)，Step 2 算格保障率 Sat_i = min(1, Σ R_j·G)、已满足量 Served_i 与真实缺口 Gap_i，守恒校验 Σ Served_i <= Σ S_j
+   ├─ classifyFiveG()：按高需分位门槛 D_high（默认 P75，支持 P50/P65/P75/P85 切换）划出五类 G（G1 高需纯盲区 / G2 高需低供 / G3 低需纯盲区 / G4 高需高供含过渡带 / G5 低需高供）+ G0 缺失待核（严守 null ≠ 0）
+   └─ serviceStationLoad.js（修复 E-4）：单站 10 分钟分流负荷与网格侧 Sat_i / Gap_i 统一委托 computeTwoStepAccess()
+② 新增选址双口径与前后端同源 → backend/siting.py + backend/routers/siting.py + siteSelection.js + sitingApi.js
+   ├─ 修复 E-1：siteSelection.js 移除 estimatedChargingVehicles ?? demandIndex 混用，缺失保持 null（G0 灰态）
+   ├─ 修复 E-2：后端与前端新增 mode = capacity_gap（默认）| geometry_reliability（对照），拆分 blind_gain 与 capacity_gap_gain（保留 replacement_gain 兼容），支持单站有效能力 S_c 守恒消减
+   ├─ 修复 E-3：enrichCandidatesWithPlanningSignals 直接消费五类 G（仅 G1/G2 标「高需求·低供给」），并结合 21 座变电站距离与周边站 powerLimitFactor 输出「原地增容 / 新建分流站 / 最高优补盲」工程建议
+   └─ 修复 E-6：修正 backend/routers/siting.py 需求字段单位描述与 docs/design/2026-12-22-新增选址纠正方案.md 过时说明
+③ 工作区闭环、地图与报告原位增强 → useSiteWorkspace.js + planCoverage.js + useSiteMapLayers.js + SiteParamsPanel.vue + SiteLeftIsland.vue + SiteCandidateDrawer.vue + siteReportBuilder.js + DemandGridDrawer.vue
+   ├─ useSiteWorkspace.js：进入新增选址按情景拉取站格路网矩阵（切区/切情景自动 abort 取消旧请求），计算共享 siteTwoStepAccess 并驱动缺口诊断、排序、前后求解与方案快照
+   ├─ planCoverage.js：快照写入 coverage.mode，跨口径（capacity_gap vs geometry_reliability）隔离并列展示、严禁混口径标优，旧方案照常只读回放
+   ├─ 原位 UI：useSiteMapLayers.js 在既有供需缺口层按五类 G（含 G0 虚线灰态）着色；SiteParamsPanel.vue 增加口径切换与分位门槛；SiteLeftIsland.vue / SiteCandidateDrawer.vue 展示 G 分型、盲区/能力缺口拆分与变电建议；siteReportBuilder.js 同步导出至 Markdown / 打印 PDF
+   └─ 修复 E-5：DemandGridDrawer.vue 与 gridDemand.js 明确天平条为「单格本地快照（不含跨格 10 分钟分流）」
+```
+
+验证：分支 `correct1` 运行 `npm run quality` 4/4 全绿——**项目结构 PASS（602 处引用）**、**生产构建 PASS（Vite 8.3.8）**、**前端测试 352/352 PASS**（新增 `tests/frontend/two-step-access.test.mjs` 及 `service-station-load` / `site-selection-model` / `siting-api` / `site-reliability` / `site-sensitivity-report` / `demand-service-balance` 断言）、**后端测试 236 passed / 10 skipped（既有 PostgreSQL 环境条件跳过）**；桌面浏览器亮暗双主题实景待页面目视复核。
+
+**2026-12-23 · 需求网格抽屉新增「供需对照」双向天平条（方案 B）**
+
+```text
+① 点击地图上任一六边形网格 → DemandGridDrawer.vue（不改动 App.vue 既有链路）
+   └─ 新增 evaluateGridDemandServiceBalance(gridDetail, demandSnapshot)（gridDemand.js）
+      ├─ 需求侧：estimatedChargingVehicles（相对全区峰值归一化为 demandPct）
+      ├─ 服务侧：格内站可用枪数（effectiveGuns → gunCount → dcGuns+acGuns，严守 null ≠ 0）
+      └─ 自动判定：高需低供（每枪≥5辆）/ 高需盲区（0 枪）/ 高需高供 / 枪数缺失 / 低需区
+② 抽屉「相对需求指数」下方原位展示对称双向对照天平条
+   ├─ 左橘条（需求强度 + 辆数/占比）｜ 右蓝条（格内枪数 + 枪数/占比，缺失态 amber 标注且不作 0）
+   ├─ 3 个紧凑数值卡：格内站数 / 全区均值 / 每枪负担（辆/枪）
+   └─ 一句结论 + 按钮复用既有 emit('open-grid-analysis', 'sites') 直达新增选址
+```
+
+验证：`npm run quality` 中 **项目结构 / 生产构建 / 前端测试（含 `tests/frontend/demand-service-balance.test.mjs`）均通过**；后端 `pytest` 232 通过 / 10 跳过 / 2 失败（既有无关项 `tests/backend/test_region_intake.py` 的 `/build` 返回 500，本轮未改动后端）；桌面浏览器亮暗双主题实景待目视复核。
+
 **2026-12-20 · CL-RFC-15 阶段 D3-B 外业硬核踏勘（N6–N8）、轻量 RBAC 与 Docker Compose 部署底座**
 
 ```text

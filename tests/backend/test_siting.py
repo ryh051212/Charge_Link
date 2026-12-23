@@ -453,3 +453,82 @@ def test_api_siting_optimize_allows_null_resource_totals_when_attributes_omitted
     assert data["greedy"]["resource_usage"]["total_capex_wan"] == 90.0
     assert data["greedy"]["resource_usage"]["total_transformer_kva"] is None
     assert data["exact"]["resource_usage"]["total_transformer_kva"] is None
+
+
+def test_capacity_gap_mode_solves_ab_counterexample_and_splits_blind_vs_capacity_gain():
+    """CL-RFC-17 E-2 验收：A(100 辆, Sat=0.2, 缺口 80) vs B(10 辆, 盲区 10)。
+
+    - geometry_reliability 口径认为 A 已覆盖（缺口 0），只能选 B（增益 10）
+    - capacity_gap 口径识别 A 真实缺口 80 > B 盲区 10，首轮必选 C_A 且拆分 blind_gain / capacity_gap_gain
+    """
+    grids = [
+        SitingGridInput(grid_id="A", demand=100.0, baseline_travel_minutes=2.5, baseline_satisfaction=0.2, is_blind=False),
+        SitingGridInput(grid_id="B", demand=10.0, baseline_travel_minutes=12.0, baseline_satisfaction=0.0, is_blind=True),
+        SitingGridInput(grid_id="G0", demand=None, baseline_travel_minutes=5.0, baseline_satisfaction=None, is_blind=False),
+    ]
+    candidates = [
+        SitingCandidateInput(candidate_id="C_A", travel_minutes_by_grid={"A": 2.0}),
+        SitingCandidateInput(candidate_id="C_B", travel_minutes_by_grid={"B": 2.0}),
+    ]
+
+    geo_res = solve_greedy_max_coverage(grids, candidates, max_stations=1, mode="geometry_reliability")
+    assert geo_res["selected_candidate_ids"] == ["C_B"]
+    assert geo_res["blind_gain"] == 10.0
+    assert geo_res["capacity_gap_gain"] == 0.0
+
+    cap_res = compare_greedy_and_exact_siting(grids, candidates, max_stations=1, mode="capacity_gap")
+    for sol in [cap_res["greedy"], cap_res["exact"]]:
+        assert sol["mode"] == "capacity_gap"
+        assert sol["selected_candidate_ids"] == ["C_A"]
+        assert sol["baseline_covered_demand"] == 20.0
+        assert sol["added_covered_demand"] == 80.0
+        assert sol["blind_gain"] == 0.0
+        assert sol["capacity_gap_gain"] == 80.0
+        assert sol["replacement_gain"] == 0.0
+        assert sol["missing_demand_grid_ids"] == ["G0"]
+
+    # 两站全建：纯盲区收益 10 + 能力缺口收益 80 = 90
+    both = solve_greedy_max_coverage(grids, candidates, max_stations=2, mode="capacity_gap")
+    assert both["selected_candidate_ids"] == ["C_A", "C_B"]
+    assert both["blind_gain"] == 10.0
+    assert both["capacity_gap_gain"] == 80.0
+    assert both["final_coverage_rate"] == 1.0
+
+
+def test_capacity_gap_bounded_candidate_capacity_respects_conservation_and_api_validation():
+    """带单站服务能力 S_c 时，单轮消减量严格 <= S_c，剩余缺口可由第二站继续补足；API 校验越界 Sat 返 422。"""
+    body = {
+        "mode": "capacity_gap",
+        "threshold_minutes": 10.0,
+        "max_stations": 2,
+        "grids": [
+            {"grid_id": "A", "demand": 100.0, "baseline_travel_minutes": 3.0, "baseline_satisfaction": 0.2, "is_blind": False},
+            {"grid_id": "B", "demand": 10.0, "baseline_travel_minutes": None, "baseline_satisfaction": 0.0, "is_blind": True},
+        ],
+        "candidates": [
+            {"candidate_id": "C_A1", "travel_minutes_by_grid": {"A": 2.0}, "service_capacity_vehicles": 50.0},
+            {"candidate_id": "C_A2", "travel_minutes_by_grid": {"A": 2.5}, "service_capacity_vehicles": 50.0},
+            {"candidate_id": "C_B", "travel_minutes_by_grid": {"B": 2.0}, "service_capacity_vehicles": 50.0},
+        ],
+    }
+    resp = client.post("/api/siting/optimize", json=body)
+    assert resp.status_code == 200
+    greedy = resp.json()["greedy"]
+    assert greedy["mode"] == "capacity_gap"
+    # 第 1 轮选 C_A1 最多消减 50（<= S_c=50），A 剩 30 > B 的 10，第 2 轮再选 C_A2 补齐剩余 30
+    assert greedy["selected_candidate_ids"] == ["C_A1", "C_A2"]
+    assert greedy["rounds"][0]["marginal_gain"] == 50.0
+    assert greedy["rounds"][1]["marginal_gain"] == 30.0
+    assert greedy["capacity_gap_gain"] == 80.0
+    assert greedy["blind_gain"] == 0.0
+
+    bad = client.post(
+        "/api/siting/optimize",
+        json={
+            "mode": "capacity_gap",
+            "grids": [{"grid_id": "A", "demand": 10, "baseline_satisfaction": 1.2}],
+            "candidates": [],
+        },
+    )
+    assert bad.status_code == 422
+

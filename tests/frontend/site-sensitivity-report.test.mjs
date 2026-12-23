@@ -315,3 +315,54 @@ test('L5 锚定预算敏感性严格单调不降，且预算约束下支持性�
   assert.equal(densityBudgets.points[0].selectedCount, 2)
   assert.equal(densityBudgets.points[0].coveragePct, 65)
 })
+
+test('CL-RFC-17 可研报告展示 E2SFCA 口径、G1/G2 缓解量与变电余量工程建议', () => {
+  const report = buildSitingAssessmentReportData({
+    id: 42,
+    name: 'E2SFCA 供需闭环方案',
+    region: 'weidu',
+    scenario: 'weekday_morning',
+    threshold_minutes: 10,
+    selected_candidate_ids: ['C1'],
+    snapshot: {
+      coverage: {
+        mode: 'capacity_gap',
+        basis: 'estimated_demand',
+        blindGain: 15.5,
+        capacityGapGain: 64.5,
+        g1RelievedCount: 2,
+        g2RelievedCount: 4,
+        grid: { before: 10, after: 12, total: 20 },
+        demand: { before: 100, after: 180, total: 200 },
+      },
+      substationRecommendations: [
+        {
+          candidateId: 'C1',
+          candidateName: '七一路分流站',
+          gClass: 'G2',
+          action: 'new_diversion_station',
+          label: '配变受限·新建分流站',
+          detail: '周边既有站受场地配变上限约束，建议就近新建分流站。',
+        },
+      ],
+      candidates: [
+        { id: 'C1', name: '七一路分流站', coordinates: [113.82, 34.03], stationConfig: { tierLabel: '标准中型站', gunCount: 10, gunPowerKw: 120 } },
+      ],
+      metrics: {
+        baselineCoveragePct: 50,
+        afterCoveragePct: 90,
+        addedCoveragePct: 40,
+      },
+    },
+  })
+
+  assert.equal(report.sitingMode, 'capacity_gap')
+  const md = renderReportToMarkdown(report)
+  assert.match(md, /供需能力缺口（E2SFCA 三档衰减）/)
+  assert.match(md, /G1 2 格 · G2 4 格/)
+  assert.match(md, /纯盲区 \+15\.5 辆 · 能力缺口 \+64\.5 辆/)
+  assert.match(md, /配变受限·新建分流站/)
+
+  const html = renderReportToPrintableHtml(report)
+  assert.match(html, /供需能力缺口（E2SFCA 三档衰减）/)
+})

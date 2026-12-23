@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
 import {
   DAY_TYPE_LABELS,
+  evaluateGridDemandServiceBalance,
   evaluateGridDistrictRelativeMetrics,
   TIME_PERIOD_LABELS,
 } from '../models/gridDemand.js'
@@ -71,7 +72,6 @@ const emit = defineEmits([
 
 // 进入 3D 时默认展示「3D 设计」Tab；若已有选中网格则优先展示「格内信息」
 const activeSubTab = ref(props.is3dMode && !props.selectedGrid ? 'design3d' : 'grid')
-const breakdownOpen = ref(false)
 
 function openGridDetails() {
   activeSubTab.value = 'grid'
@@ -89,7 +89,6 @@ watch(
 watch(
   () => props.selectedGrid?.gridId || '',
   (nextGridId) => {
-    breakdownOpen.value = false
     if (nextGridId && props.activeTab === 'demand') {
       activeSubTab.value = 'grid'
     }
@@ -200,9 +199,16 @@ const rankText = computed(() => {
 })
 
 const relativeMetrics = computed(() => evaluateGridDistrictRelativeMetrics(props.gridDetail, props.demandSnapshot))
+const demandServiceBalance = computed(() => evaluateGridDemandServiceBalance(props.gridDetail, props.demandSnapshot))
 const stationCount = computed(() => relativeMetrics.value.pressure.stationCount)
 const stationsReady = computed(() => stationCount.value != null)
 const stationList = computed(() => stationsReady.value ? props.gridDetail.stations : [])
+
+function formatGunCount(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '—'
+  const rounded = Number(value.toFixed(1))
+  return Number.isInteger(rounded) ? `${rounded}` : rounded.toFixed(1)
+}
 
 function clearStationHover() {
   emit('hover-station', null)
@@ -357,15 +363,6 @@ const categoryBreakdown = computed(() => {
     const poiCount = Number.isFinite(row.count) ? row.count : null
     const poiSharePct = total > 0 && poiCount != null ? (poiCount / total) * 100 : null
     return { ...row, poiCount, poiSharePct }
-  })
-})
-
-// 充电需求占比与 POI 数量占比口径不同，按功能编号匹配，缺项保留为空。
-const demandRows = computed(() => {
-  const parts = props.gridDetail?.demandDecomposition
-  return POI_CATEGORIES.map(({ id, label, color }) => {
-    const part = Array.isArray(parts) ? parts.find(item => item?.id === id) : null
-    return { id, label, color, vehicles: part?.vehicles, sharePercent: part?.sharePercent }
   })
 })
 
@@ -725,24 +722,37 @@ const periodLabel = computed(() => (
         <button type="button" @click="emit('open-grid-analysis', 'sites')">以此格为中心选址</button>
       </div>
 
-      <!-- 1. 相对需求指数 Hero -->
-      <section class="demand-hero">
+      <!-- 1. 时段充电需求主卡（主读数 = 6 小时时段真实充电车辆；小时均值与快慢充拆分 Hover 浮层按需展示） -->
+      <section
+        class="demand-hero is-hoverable"
+        data-tip="hero"
+        tabindex="0"
+        :aria-describedby="activeTip === 'hero' ? tipId : undefined"
+        @mouseenter="showTip"
+        @mouseleave="scheduleTipClose"
+        @focus="showTip"
+        @blur="scheduleTipClose"
+        @click="toggleTip"
+      >
         <div class="hero-top">
           <span class="hero-caption">
             <svg class="mini-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
               <path d="M2.2 10.6V6.8M5.4 10.6V3.4M8.6 10.6V5.2M11.8 10.6V2.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
             </svg>
-            <span>相对需求指数</span>
+            <span>时段充电需求（6h）</span>
+            <span class="tip-cue" aria-hidden="true">i</span>
           </span>
           <span class="rank-pill">{{ rankText }}</span>
         </div>
 
         <div class="hero-main">
           <strong class="hero-score">
-            {{ demandIndex != null ? demandIndex.toFixed(1) : '—' }}
-            <small>/ 100</small>
+            {{ demandServiceBalance.demandVehicles != null ? demandServiceBalance.demandVehicles.toFixed(1) : '—' }}
+            <small>辆 / 6h</small>
           </strong>
-          <span class="hero-diff" :class="`is-${diffFromMeanTone}`">{{ diffFromMeanText }}</span>
+          <span class="hero-diff" :class="`is-${diffFromMeanTone}`">
+            热力分 {{ demandIndex != null ? demandIndex.toFixed(1) : '—' }}/100 · {{ diffFromMeanText }}
+          </span>
         </div>
 
         <div class="hero-bar" aria-hidden="true">
@@ -751,8 +761,115 @@ const periodLabel = computed(() => (
             v-if="districtMean != null"
             class="hero-mean-mark"
             :style="{ left: `${Math.min(100, Math.max(0, districtMean))}%` }"
-            :title="`全区均值 ${districtMean.toFixed(1)}`"
+            :title="`全区热力均值 ${districtMean.toFixed(1)}`"
           ></span>
+        </div>
+      </section>
+
+      <!-- 1.5 单格本地供需能力快照（右侧色块直接区分直流快充 DC / 交流慢充 AC；详细分轨数值 Hover 展示） -->
+      <section class="drawer-section balance-section" aria-label="单格本地供需快照">
+        <div class="section-head">
+          <h3 class="section-title" :title="demandServiceBalance.scopeLabel">
+            供需对照 · 本地能力
+          </h3>
+          <span class="balance-tag" :class="`is-${demandServiceBalance.tone}`">
+            {{ demandServiceBalance.tagLabel }}
+          </span>
+        </div>
+
+        <div
+          class="balance-box is-hoverable"
+          data-tip="balance"
+          tabindex="0"
+          :aria-describedby="activeTip === 'balance' ? tipId : undefined"
+          @mouseenter="showTip"
+          @mouseleave="scheduleTipClose"
+          @focus="showTip"
+          @blur="scheduleTipClose"
+          @click="toggleTip"
+        >
+          <div class="balance-labels">
+            <span class="is-demand">需求（辆/6h）</span>
+            <span class="is-supply">{{ demandServiceBalance.useCapacityBar ? '格内能力（辆/6h）' : '格内有效枪数' }}</span>
+          </div>
+          <div class="balance-track" aria-hidden="true">
+            <div class="balance-half is-left">
+              <span
+                class="balance-fill is-demand"
+                :style="{ width: `${demandServiceBalance.demandPct ?? 0}%` }"
+              ></span>
+            </div>
+            <span class="balance-mid"></span>
+            <div class="balance-half is-right">
+              <template v-if="demandServiceBalance.dcSupplyPct != null && demandServiceBalance.acSupplyPct != null">
+                <span
+                  v-if="demandServiceBalance.dcSupplyPct > 0"
+                  class="balance-fill is-supply-dc"
+                  :style="{ width: `${demandServiceBalance.dcSupplyPct}%` }"
+                ></span>
+                <span
+                  v-if="demandServiceBalance.acSupplyPct > 0"
+                  class="balance-fill is-supply-ac"
+                  :style="{ width: `${demandServiceBalance.acSupplyPct}%` }"
+                ></span>
+              </template>
+              <span
+                v-else
+                class="balance-fill is-supply"
+                :class="{ 'is-missing': demandServiceBalance.supplyPct == null }"
+                :style="{ width: `${demandServiceBalance.supplyPct ?? 0}%` }"
+              ></span>
+            </div>
+          </div>
+          <div class="balance-nums">
+            <span>
+              <strong>{{ demandServiceBalance.demandVehicles != null ? `${demandServiceBalance.demandVehicles.toFixed(1)} 辆` : '—' }}</strong>
+              <template v-if="demandServiceBalance.meanDemand != null"> · 全区均 {{ demandServiceBalance.meanDemand.toFixed(1) }}</template>
+            </span>
+            <span>
+              <strong v-if="demandServiceBalance.capacityVehicles != null">
+                {{ demandServiceBalance.capacityVehicles.toFixed(1) }} 辆/6h
+              </strong>
+              <strong v-else-if="demandServiceBalance.guns != null">{{ formatGunCount(demandServiceBalance.guns) }} 枪</strong>
+              <strong v-else>枪数缺失</strong>
+            </span>
+          </div>
+          <div class="balance-legend" aria-label="供需条图例">
+            <span class="balance-legend-item">
+              <i class="balance-sw is-demand" aria-hidden="true"></i>
+              <span>需求</span>
+            </span>
+            <span
+              class="balance-legend-item"
+              :class="{ 'is-warn': demandServiceBalance.dc.status === 'shortage' || demandServiceBalance.dc.status === 'blind' }"
+            >
+              <i class="balance-sw is-dc" aria-hidden="true"></i>
+              <span>快充 DC</span>
+              <strong v-if="demandServiceBalance.dc.capacityVehicles != null">{{ demandServiceBalance.dc.capacityVehicles.toFixed(1) }}</strong>
+              <strong v-else-if="demandServiceBalance.dc.guns != null">{{ formatGunCount(demandServiceBalance.dc.guns) }}枪</strong>
+            </span>
+            <span
+              class="balance-legend-item"
+              :class="{ 'is-warn': demandServiceBalance.ac.status === 'shortage' || demandServiceBalance.ac.status === 'blind' }"
+            >
+              <i class="balance-sw is-ac" aria-hidden="true"></i>
+              <span>慢充 AC</span>
+              <strong v-if="demandServiceBalance.ac.capacityVehicles != null">{{ demandServiceBalance.ac.capacityVehicles.toFixed(1) }}</strong>
+              <strong v-else-if="demandServiceBalance.ac.guns != null">{{ formatGunCount(demandServiceBalance.ac.guns) }}枪</strong>
+            </span>
+          </div>
+        </div>
+
+        <div class="balance-verdict-row">
+          <span class="balance-verdict-text">{{ demandServiceBalance.verdict }}</span>
+          <button
+            type="button"
+            class="balance-siting-btn"
+            :class="{ 'is-primary': demandServiceBalance.suggestSiting }"
+            @click="emit('open-grid-analysis', 'sites')"
+          >
+            {{ demandServiceBalance.suggestSiting ? '去此格选址' : '查看选址' }}
+          </button>
         </div>
       </section>
 
@@ -849,11 +966,58 @@ const periodLabel = computed(() => (
               </template>
               <div v-if="tipMetric.ratio != null">相对均值<strong>{{ formatMetric(tipMetric.ratio, '×', 2) }}</strong></div>
             </template>
+            <template v-else-if="activeTip === 'hero'">
+              <div class="tip-head">
+                <strong>时段充电需求明细（6h）</strong>
+                <b>{{ rankText }}</b>
+              </div>
+              <div>小时均值<strong>{{ formatMetric(demandServiceBalance.hourlyMeanVehicles, ' 辆/时') }}</strong></div>
+              <div v-if="demandServiceBalance.dc.demandVehicles != null">
+                直流快充 DC 需求<strong>~{{ demandServiceBalance.dc.demandVehicles.toFixed(1) }} 辆</strong>
+              </div>
+              <div v-if="demandServiceBalance.ac.demandVehicles != null">
+                交流慢充 AC 需求<strong>~{{ demandServiceBalance.ac.demandVehicles.toFixed(1) }} 辆</strong>
+              </div>
+              <p>等于底栏 24h 曲线该时段 6 小时之和；热力分按全区八情景峰值归一化为 0–100。</p>
+            </template>
+            <template v-else-if="activeTip === 'balance'">
+              <div class="tip-head">
+                <strong>本地供需能力明细（6h）</strong>
+                <b>{{ demandServiceBalance.tagLabel }}</b>
+              </div>
+              <div>
+                直流快充 DC
+                <strong>
+                  需 {{ demandServiceBalance.dc.demandVehicles != null ? demandServiceBalance.dc.demandVehicles.toFixed(1) : '—' }}
+                  / 能 {{ demandServiceBalance.dc.capacityVehicles != null ? `${demandServiceBalance.dc.capacityVehicles.toFixed(1)} 辆` : (demandServiceBalance.dc.guns != null ? `${formatGunCount(demandServiceBalance.dc.guns)} 枪` : '—') }}
+                </strong>
+              </div>
+              <div v-if="demandServiceBalance.dc.guns != null">
+                快充配置（{{ demandServiceBalance.dc.label }}）
+                <strong>{{ formatGunCount(demandServiceBalance.dc.guns) }} 枪<template v-if="demandServiceBalance.dc.powerKw"> · {{ demandServiceBalance.dc.powerKw }} kW</template></strong>
+              </div>
+              <div>
+                交流慢充 AC
+                <strong>
+                  需 {{ demandServiceBalance.ac.demandVehicles != null ? demandServiceBalance.ac.demandVehicles.toFixed(1) : '—' }}
+                  / 能 {{ demandServiceBalance.ac.capacityVehicles != null ? `${demandServiceBalance.ac.capacityVehicles.toFixed(1)} 辆` : (demandServiceBalance.ac.guns != null ? `${formatGunCount(demandServiceBalance.ac.guns)} 枪` : '—') }}
+                </strong>
+              </div>
+              <div v-if="demandServiceBalance.ac.guns != null">
+                慢充配置（{{ demandServiceBalance.ac.label }}）
+                <strong>{{ formatGunCount(demandServiceBalance.ac.guns) }} 枪<template v-if="demandServiceBalance.ac.powerKw"> · {{ demandServiceBalance.ac.powerKw }} kW</template></strong>
+              </div>
+              <div v-if="demandServiceBalance.guns != null">
+                格内有效枪数 / 装机
+                <strong>{{ formatGunCount(demandServiceBalance.guns) }} 枪<template v-if="demandServiceBalance.installedPowerKw != null"> · {{ demandServiceBalance.installedPowerKw }} kW</template></strong>
+              </div>
+              <p>{{ demandServiceBalance.scopeLabel }}</p>
+            </template>
             <template v-else>
               <strong>本格值 ÷ 全区均值</strong>
               <p>估算车主对比全区有效格，站均压力只对比有站有效格。虚线表示无站，横线表示暂无可比数据。</p>
             </template>
-            <footer>
+            <footer v-if="tipMetric || activeTip === 'legend'">
               <span v-for="(range, i) in scaleRanges" :key="range" :class="`lv-${i + 1}`">
                 <b>{{ i + 1 }}格</b> {{ range }}
               </span>
@@ -980,32 +1144,6 @@ const periodLabel = computed(() => (
             <span v-if="cat.poiCount > 0 && cat.poiSharePct != null" class="mix-chip-pct">{{ Math.round(cat.poiSharePct) }}%</span>
           </button>
         </div>
-      </section>
-
-      <section class="drawer-section">
-        <button
-          type="button" class="section-title demand-summary"
-          :aria-expanded="breakdownOpen"
-          @click="breakdownOpen = !breakdownOpen"
-        >
-          需求构成拆解
-          <span>{{ formatMetric(props.gridDetail?.estimatedChargingVehicles, ' 辆/时段', 2) }}</span>
-          <svg class="sec-sym" viewBox="0 0 14 14" aria-hidden="true">
-            <path d="m3 5 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-          </svg>
-        </button>
-        <table v-if="breakdownOpen" class="demand-breakdown" aria-label="本时段估算充电需求">
-          <thead>
-            <tr><th scope="col">功能</th><th scope="col">充电需求</th><th scope="col">占比</th></tr>
-          </thead>
-          <tbody>
-            <tr v-for="row in demandRows" :key="row.id">
-              <th scope="row"><i :style="{ backgroundColor: row.color }"></i>{{ row.label }}</th>
-              <td>{{ formatMetric(row.vehicles, ' 辆', 2) }}</td>
-              <td>{{ formatMetric(row.sharePercent, '%') }}</td>
-            </tr>
-          </tbody>
-        </table>
       </section>
     </div>
   </aside>
@@ -1168,10 +1306,43 @@ const periodLabel = computed(() => (
 }
 
 .demand-hero {
-  padding: 2px 0 4px;
+  padding: 5px 6px 6px;
+  margin: -3px -6px 0;
+  border-radius: 9px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
+  transition: background-color 140ms ease;
+}
+
+.is-hoverable {
+  cursor: help;
+}
+
+.demand-hero.is-hoverable:hover,
+.demand-hero.is-hoverable:focus-visible {
+  background: var(--felt-card, rgba(255, 255, 255, 0.56));
+  outline: none;
+}
+
+.demand-hero.is-hoverable:focus-visible,
+.balance-box.is-hoverable:focus-visible {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent, #2563eb) 45%, transparent);
+}
+
+.tip-cue {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--text-muted, #71717a) 45%, transparent);
+  font-size: 9px;
+  font-weight: 700;
+  font-style: normal;
+  line-height: 1;
+  color: var(--text-muted, #71717a);
 }
 
 .hero-top,
@@ -1265,6 +1436,195 @@ const periodLabel = computed(() => (
   padding-top: 10px;
   border-top: 1px solid var(--felt-border-subtle, rgba(24, 24, 27, 0.065));
 }
+
+.balance-tag {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: rgba(100, 116, 139, 0.14);
+  color: var(--text-secondary, #475569);
+}
+.balance-tag.is-red { background: color-mix(in srgb, var(--tier-red) 16%, transparent); color: var(--tier-red); }
+.balance-tag.is-orange { background: color-mix(in srgb, #ea580c 16%, transparent); color: #c2410c; }
+.balance-tag.is-amber { background: color-mix(in srgb, var(--tier-amber) 18%, transparent); color: #b45309; }
+.balance-tag.is-green { background: color-mix(in srgb, var(--tier-green) 16%, transparent); color: var(--tier-green); }
+
+[data-theme="dark"] .balance-tag.is-orange { color: #fb923c; }
+[data-theme="dark"] .balance-tag.is-amber { color: #fbbf24; }
+
+.balance-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--felt-border-subtle, rgba(15, 23, 42, 0.08));
+  background: var(--felt-card, rgba(255, 255, 255, 0.54));
+  transition: border-color 140ms ease;
+}
+
+.balance-box.is-hoverable:hover {
+  border-color: color-mix(in srgb, var(--accent, #2563eb) 45%, transparent);
+}
+
+.balance-labels {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.balance-labels .is-demand { color: #c2410c; }
+.balance-labels .is-supply { color: #0369a1; }
+[data-theme="dark"] .balance-labels .is-demand { color: #fb923c; }
+[data-theme="dark"] .balance-labels .is-supply { color: #38bdf8; }
+
+.balance-track {
+  display: grid;
+  grid-template-columns: 1fr 2px 1fr;
+  align-items: center;
+  height: 14px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--tier-track);
+}
+
+.balance-half {
+  display: flex;
+  height: 100%;
+}
+.balance-half.is-left { justify-content: flex-end; }
+.balance-half.is-right { justify-content: flex-start; }
+
+.balance-fill {
+  display: block;
+  height: 100%;
+  transition: width 180ms ease;
+}
+.balance-fill.is-demand {
+  background: #ea580c;
+  border-radius: 999px 0 0 999px;
+}
+.balance-fill.is-supply {
+  background: #0284c7;
+  border-radius: 0 999px 999px 0;
+}
+.balance-fill.is-supply-dc {
+  background: #2563eb;
+}
+.balance-fill.is-supply-ac {
+  background: #14b8a6;
+}
+.balance-fill.is-supply-ac:not(:first-child) {
+  box-shadow: inset 1px 0 0 rgba(255, 255, 255, 0.72);
+}
+.balance-half.is-right > .balance-fill:last-child {
+  border-radius: 0 999px 999px 0;
+}
+.balance-fill.is-supply.is-missing {
+  background: var(--tier-amber);
+}
+.balance-mid {
+  display: block;
+  height: 100%;
+  background: var(--text-primary, #0f172a);
+  opacity: 0.7;
+}
+
+.balance-nums {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+  color: var(--text-muted, #64748b);
+  font-variant-numeric: tabular-nums;
+}
+.balance-nums strong {
+  font-size: 12px;
+  color: var(--text-primary, #0f172a);
+}
+
+.balance-legend {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--felt-border-subtle, rgba(15, 23, 42, 0.08));
+  font-size: 10px;
+  color: var(--text-muted, #64748b);
+  font-variant-numeric: tabular-nums;
+}
+
+.balance-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.balance-legend-item strong {
+  font-weight: 700;
+  color: var(--text-primary, #18181b);
+}
+
+.balance-legend-item.is-warn strong {
+  color: var(--tier-red, #dc2626);
+}
+
+.balance-sw {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+.balance-sw.is-demand { background: #ea580c; }
+.balance-sw.is-dc { background: #2563eb; }
+.balance-sw.is-ac { background: #14b8a6; }
+
+[data-theme="dark"] .balance-fill.is-supply-dc,
+[data-theme="dark"] .balance-sw.is-dc { background: #3b82f6; }
+[data-theme="dark"] .balance-fill.is-supply-ac,
+[data-theme="dark"] .balance-sw.is-ac { background: #2dd4bf; }
+
+.balance-verdict-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--felt-border-subtle, rgba(15, 23, 42, 0.08));
+  background: color-mix(in srgb, var(--text-muted, #64748b) 8%, transparent);
+}
+.balance-verdict-text {
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--text-secondary, #475569);
+}
+
+.balance-siting-btn {
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid rgba(37, 99, 235, 0.28);
+  background: rgba(239, 246, 255, 0.9);
+  color: #1d4ed8;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.balance-siting-btn:hover { background: #dbeafe; }
+.balance-siting-btn.is-primary {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+}
+.balance-siting-btn.is-primary:hover { opacity: 0.92; }
 
 .section-head {
   display: flex;
@@ -1666,39 +2026,6 @@ button.metric-item:focus-visible,
   font-weight: 600;
   color: var(--text-muted, #64748b);
   font-variant-numeric: tabular-nums;
-}
-
-.demand-summary {
-  padding: 0;
-  min-height: 24px;
-  border: 0;
-  background: transparent;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.demand-summary span { margin-left: auto; font-variant-numeric: tabular-nums; }
-.demand-summary:hover, .demand-summary:focus-visible { color: var(--accent, #2563eb); }
-.demand-summary[aria-expanded="true"] svg { transform: rotate(180deg); }
-
-.demand-breakdown {
-  border-collapse: collapse;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-  font-size: 11px;
-  color: var(--text-primary, #18181b);
-}
-
-.demand-breakdown th, .demand-breakdown td { padding: 4px 0; }
-.demand-breakdown th { font-weight: 500; text-align: inherit; }
-.demand-breakdown th:first-child { text-align: left; }
-.demand-breakdown thead { color: var(--text-secondary, #52525b); }
-.demand-breakdown i {
-  display: inline-block;
-  width: 7px;
-  height: 7px;
-  margin-right: 5px;
-  border-radius: 2px;
 }
 
 /* 3D 设计与格内信息共用侧边栏 Tab 与极简控件样式 */

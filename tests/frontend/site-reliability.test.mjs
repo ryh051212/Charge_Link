@@ -5,7 +5,7 @@ import {
 } from '../../frontend/src/features/sites/models/siteSelection.js'
 import { solveSensitivityGreedy } from '../../frontend/src/features/sites/models/siteSensitivity.js'
 import { buildOptimizeSitingPayload } from '../../frontend/src/features/sites/api/sitingApi.js'
-import { coverageReportRows } from '../../frontend/src/features/sites/models/planCoverage.js'
+import { coverageComparisonNote, coverageReportRows } from '../../frontend/src/features/sites/models/planCoverage.js'
 
 const base = { baselineStationId: 'B', baselineMinutes: 4, baselineCovered: true }
 const data = { gridBaselines: {
@@ -83,4 +83,47 @@ test('零需求与缺失需求分开标记，几何兜底不能造出替代收�
   assert.equal(result.coverage.demand, null)
   assert.equal(result.coverage.blindGain, 1)
   assert.equal(result.coverage.replacementGain, 0)
+})
+
+test('CL-RFC-17 方案快照隔离：capacity_gap 与 geometry_reliability 严禁混口径标优，旧方案照常回放', () => {
+  const baseCov = {
+    region: 'weidu',
+    scenario: 'weekday_morning',
+    thresholdMinutes: 10,
+    assetVersion: 'v1',
+    trafficSource: 'static',
+    trafficFactor: 1,
+    basis: 'estimated_demand',
+    grid: { before: 10, after: 12, total: 20 },
+    demand: { before: 60, after: 80, total: 100 },
+  }
+  const legacyPlan = {
+    region: 'weidu',
+    scenario: 'weekday_morning',
+    threshold_minutes: 10,
+    snapshot: { coverage: { ...baseCov } },
+  }
+  const e2sfcaPlan = {
+    region: 'weidu',
+    scenario: 'weekday_morning',
+    threshold_minutes: 10,
+    snapshot: {
+      coverage: {
+        ...baseCov,
+        mode: 'capacity_gap',
+        blindGain: 10,
+        capacityGapGain: 10,
+        g1RelievedCount: 1,
+        g2RelievedCount: 2,
+      },
+    },
+  }
+
+  assert.equal(coverageComparisonNote([legacyPlan, legacyPlan]), '')
+  assert.equal(coverageComparisonNote([e2sfcaPlan, e2sfcaPlan]), '')
+  assert.match(coverageComparisonNote([legacyPlan, e2sfcaPlan]), /口径不同.*仅并列展示/)
+
+  const rows = coverageReportRows(e2sfcaPlan.snapshot.coverage, {})
+  assert.equal(rows[1].label, '供需能力保障率（E2SFCA）')
+  assert.match(rows[1].detail, /辆\/时段.*纯盲区 \+10\.00，能力缺口 \+10\.00（缓解 G1 1 格、缓解 G2 2 格）/)
 })
