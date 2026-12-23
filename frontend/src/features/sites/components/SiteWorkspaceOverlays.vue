@@ -19,6 +19,7 @@ const props = defineProps({
   analysisHour: Number,
   collabMapOverlayPayload: Object,
   hideBottomDock: { type: Boolean, default: false },
+  hideCandidateDrawer: { type: Boolean, default: false },
   autoCollapsed3d: { type: Boolean, default: false },
   focusedStation3d: { type: Object, default: null },
 })
@@ -86,7 +87,7 @@ function handleExpand3DSiteLeft() {
   />
 
   <SiteCandidateDrawer
-    v-if="state.siteShowRightDrawer"
+    v-if="state.siteShowRightDrawer && !hideCandidateDrawer"
     ref="siteDrawerRef"
     :impact="state.siteSelectedCandidateImpact"
     :post-impact="state.sitePostImpact"
@@ -320,6 +321,17 @@ function handleExpand3DSiteLeft() {
 .s3p-chevron {
   font-size: 14px;
   color: var(--text-secondary, #64748b);
+}
+
+:global(:root[data-theme="dark"]) .site3d-collapsed-pill {
+  background: rgba(20, 26, 34, 0.9);
+  border-color: rgba(148, 163, 184, 0.24);
+  color: #f1f5f9;
+}
+
+:global(:root[data-theme="dark"]) .s3p-meta,
+:global(:root[data-theme="dark"]) .s3p-chevron {
+  color: #94a3b8;
 }
 
 /* 民意详情卡停靠右侧，避开左侧工具轨与底部看板；关闭后不占用布局 */

@@ -2573,21 +2573,6 @@ button.metric-item:focus-visible,
   color: #0f172a;
 }
 
-.design3d-legend {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px 10px;
-  padding-top: 4px;
-}
-
-.design3d-legend-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11px;
-  color: #475569;
-}
-
 .design3d-dot {
   width: 8px;
   height: 8px;

@@ -226,9 +226,6 @@ watch(weidu3dRef, (instance) => {
   }
 })
 const mapStageSize = ref({ width: 800, height: 540 })
-const selectedGridPixelPoint = ref(null)
-const selectedServiceStationPixelPoint = ref(null)
-const activeMode = ref('demand')
 const mapMounted = ref(false)
 const mapLoaded = ref(false)
 const mapError = ref('')
@@ -339,37 +336,10 @@ let serviceLayers = null
 let siteLayers = null
 
 function updateSelectedGridProjection() {
-  if (!map || !AMapRef) return
-  currentZoom.value = map.getZoom()
-  const grid = props.selectedGrid
-  if (!grid || grid.centerLng == null || grid.centerLat == null) {
-    selectedGridPixelPoint.value = null
-    return
-  }
-  const gcj02Center = toMapCoordinate([grid.centerLng, grid.centerLat], 'street')
-  const pixel = map.lngLatToContainer(new AMapRef.LngLat(gcj02Center[0], gcj02Center[1]))
-  if (!pixel || !Number.isFinite(pixel.x) || !Number.isFinite(pixel.y)) {
-    selectedGridPixelPoint.value = null
-    return
-  }
-  selectedGridPixelPoint.value = { x: pixel.x, y: pixel.y }
+  if (map) currentZoom.value = map.getZoom()
 }
 
-function updateSelectedServiceStationProjection() {
-  if (!map || !AMapRef) return
-  const station = serviceLayers?.selectedServiceStation.value
-  if (!station || typeof station.lng !== 'number' || typeof station.lat !== 'number') {
-    selectedServiceStationPixelPoint.value = null
-    return
-  }
-  const gcj02 = toMapCoordinate([station.lng, station.lat], 'street')
-  const pixel = map.lngLatToContainer(new AMapRef.LngLat(gcj02[0], gcj02[1]))
-  if (!pixel || !Number.isFinite(pixel.x) || !Number.isFinite(pixel.y)) {
-    selectedServiceStationPixelPoint.value = null
-    return
-  }
-  selectedServiceStationPixelPoint.value = { x: pixel.x, y: pixel.y }
-}
+function updateSelectedServiceStationProjection() {}
 
 function fitDistrictBounds({ immediate = false } = {}) {
   const boundaryPolygons = demandLayers?.getBoundaryPolygons() || []
@@ -893,7 +863,6 @@ const panelContext = computed(() => ({
   siteAnalysis: siteAnalysis.value,
   topDemandGrids: topDemandGrids.value,
   hexGridStats: hexGridStats.value,
-  activeMode: activeMode.value,
   hexSideLengthM: hexSideLengthM.value,
   allowLargeScale: allowLargeScale.value,
   boundaryVisible: boundaryVisible.value,
@@ -1112,10 +1081,6 @@ watch(
     syncStationMarkerStyles()
   },
 )
-
-function selectMapMode(modeKey) {
-  activeMode.value = modeKey
-}
 
 function selectBasemapStyle(styleId) {
   const option = AMAP_BASEMAP_OPTIONS.find(item => item.id === styleId)
@@ -1852,7 +1817,6 @@ defineExpose({
   focusSiteCandidate,
   focusSiteLocation,
   focusNearestSubstation,
-  selectMapMode,
   setHexSideLength,
   toggleBoundaryVisibility,
   toggleHexGridVisibility,
@@ -2283,7 +2247,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <div v-else-if="showDemandScale" class="atlas-top-pill demand-scale-guide" role="group" aria-label="需求指数读图指南">
+      <div v-else-if="showDemandScale && !props.demandCurtainOpen" class="atlas-top-pill demand-scale-guide" role="group" aria-label="需求指数读图指南">
         <strong>相对需求指数</strong>
         <template v-if="demandSnapshot?.poisLoaded">
           <span>低</span>
@@ -2980,212 +2944,6 @@ onBeforeUnmount(() => {
   display: none !important;
 }
 
-.card-toolbar {
-  position: relative;
-  z-index: 10;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 14px;
-  padding: 8px 16px;
-  background: var(--surface-card, #ffffff);
-  border-bottom: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
-}
-
-.toolbar-left {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-shrink: 0;
-}
-
-.card-title {
-  margin: 0;
-  font-size: 12.5px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  color: var(--text-primary, #111827);
-  white-space: nowrap;
-}
-
-.mode-switch {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  background: var(--surface-raised, #f1f5f9);
-  border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
-  border-radius: var(--radius-control, 8px);
-  flex-shrink: 0;
-}
-
-.mode-btn {
-  padding: 4px 10px;
-  border: none;
-  border-radius: var(--radius-tag, 6px);
-  background: transparent;
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--text-muted, #6b7487);
-  white-space: nowrap;
-  cursor: pointer;
-  transition:
-    background-color 0.15s var(--ease-out, ease),
-    color 0.15s var(--ease-out, ease);
-}
-
-.mode-btn.is-active {
-  background: var(--surface-card, #ffffff);
-  font-weight: 600;
-  color: var(--text-primary, #111827);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
-}
-
-.toolbar-right {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-/* 六边形边长调节控件组 */
-.hex-size-control {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 30px;
-  padding: 0 8px;
-  border: 1px solid #cbd5e1;
-  border-radius: 6px;
-  background: #f8fafc;
-  font-size: 12px;
-  color: #334155;
-}
-
-.control-label {
-  font-weight: 500;
-  white-space: nowrap;
-}
-
-.hex-range {
-  width: 78px;
-  accent-color: #0f766e;
-  cursor: pointer;
-}
-
-.hex-number {
-  width: 54px;
-  height: 22px;
-  padding: 0 4px;
-  border: 1px solid #cbd5e1;
-  border-radius: 4px;
-  background: #ffffff;
-  font-size: 12px;
-  font-family: var(--font-mono);
-  color: #0f172a;
-  text-align: right;
-}
-
-.control-unit {
-  color: #64748b;
-}
-
-.toolbar-btn {
-  height: 30px;
-  padding: 0 12px;
-  border: 1px solid #cbd5e1;
-  border-radius: 6px;
-  background: #ffffff;
-  font-size: 12px;
-  font-weight: 500;
-  color: #334155;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
-}
-
-.toolbar-btn:hover {
-  background: #f8fafc;
-  border-color: #94a3b8;
-}
-
-.toolbar-btn.is-active {
-  background: #f0fdfa;
-  border-color: #0f766e;
-  color: #0f766e;
-}
-
-.toolbar-icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  padding: 0;
-}
-
-.toolbar-icon-btn:hover {
-  color: #0f766e;
-  border-color: #0f766e;
-  background: #f0fdfa;
-}
-
-.globe-icon {
-  width: 15px;
-  height: 15px;
-  flex-shrink: 0;
-}
-
-@media (max-width: 1440px) {
-  .card-toolbar {
-    padding: 8px 12px;
-    gap: 6px 8px;
-  }
-
-  .toolbar-left {
-    gap: 8px;
-  }
-
-  .card-title {
-    font-size: 14px;
-  }
-
-  .mode-btn {
-    padding: 4px 8px;
-    font-size: 12px;
-  }
-
-  .toolbar-right {
-    gap: 5px;
-    flex-wrap: nowrap;
-  }
-
-  .hex-size-control {
-    gap: 4px;
-    padding: 0 6px;
-    font-size: 11.5px;
-  }
-
-  .hex-range {
-    width: 44px;
-  }
-
-  .hex-number {
-    width: 44px;
-    font-size: 11.5px;
-  }
-
-  .toolbar-btn {
-    padding: 0 8px;
-    font-size: 11.5px;
-  }
-
-  .toolbar-icon-btn {
-    width: 30px;
-    padding: 0;
-  }
-}
-
 .map-stage {
   position: relative;
   flex: 1;
@@ -3692,38 +3450,6 @@ onBeforeUnmount(() => {
 
 :global(.amap-scalecontrol) {
   display: none !important;
-}
-
-.threshold-badge {
-  display: inline-flex;
-  align-items: center;
-  height: 30px;
-  padding: 0 10px;
-  border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
-  border-radius: var(--radius-tag, 6px);
-  background: var(--surface-subtle, #f8fafc);
-  font-size: 12px;
-  font-weight: 500;
-  font-family: var(--font-mono);
-  color: var(--text-secondary, #4b5565);
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
-
-.mode-notice-pill {
-  position: absolute;
-  top: 12px;
-  left: 296px;
-  right: 348px;
-  max-width: 390px;
-  z-index: 9;
-  padding: 6px 12px;
-  border: 1px solid rgba(15, 118, 110, 0.22);
-  border-radius: var(--radius-control, 8px);
-  background: rgba(255, 255, 255, 0.96);
-  font-size: 11.5px;
-  color: var(--text-secondary, #4b5565);
-  box-shadow: var(--shadow-card, 0 1px 2px rgba(15, 23, 42, 0.04));
 }
 
 .service-legend-bar {
@@ -4759,17 +4485,6 @@ onBeforeUnmount(() => {
   font-size: 10.5px;
   color: #64748b;
   font-variant-numeric: tabular-nums;
-}
-.vsp-show-more-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 3px 6px;
-  border-radius: 6px;
-  background: rgba(15, 23, 42, 0.04);
-  font-size: 11px;
-  font-weight: 600;
-  color: #475569;
 }
 
 :global(:root[data-theme="dark"]) .viewport-stations-pill,

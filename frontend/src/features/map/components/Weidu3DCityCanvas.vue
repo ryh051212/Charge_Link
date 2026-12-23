@@ -12,6 +12,7 @@ import {
 } from '../models/city3dStations.js'
 import { buildServiceHourlySeries } from '../../service/models/serviceHourlyCurve.js'
 import { buildStationModelPlacements, indexCityGeometry, STATION_BAYS_PER_PAGE, STATION_DETAIL_ZOOM } from '../models/city3dPlacement.js'
+import { STATION_3D_FOCUS_EXIT_ZOOM } from '../models/scene3dWorkspaceState.js'
 import {
   buildCityDetails, buildStreetTrees, CITY_DETAIL_ZOOM,
 } from '../models/city3dDetails.js'
@@ -148,7 +149,6 @@ const containerRef = ref(null)
 const ready = ref(false)
 const loading = ref(false)
 const currentMapZoom = ref(13.8)
-const hoveredStationId = ref('')
 const hoveredIndoorId = ref('')
 const focusedDetail = ref(null)
 const selectedItemId = ref('')
@@ -969,10 +969,14 @@ function syncCityDetails() {
 
 function updateDetailBounds() {
   updateTrafficView()
-  closeupZoom.value = Boolean(map && map.getZoom() >= 19)
-  if (!map || map.getZoom() < STATION_DETAIL_ZOOM) {
+  const zoom = map ? map.getZoom() : 0
+  closeupZoom.value = Boolean(map && zoom >= 19)
+  if (!map || zoom < STATION_DETAIL_ZOOM) {
     if (detailBounds.value.length) {
       detailBounds.value = []
+    }
+    // 遵守 17.0z / 15.8z 迟滞防抖：仅在真正拉远至 <= 15.8z 时才关闭单站近景，避免 15.8–17.0 迟滞带内误清 focusedDetail
+    if (!map || zoom <= STATION_3D_FOCUS_EXIT_ZOOM) {
       closeStationDetail()
     }
     return
@@ -1065,7 +1069,6 @@ function getIndoorHit(point) {
 }
 
 function clearHover() {
-  hoveredStationId.value = ''
   hoveredIndoorId.value = ''
   if (map) map.getCanvas().style.cursor = ''
 }
@@ -1125,8 +1128,7 @@ function handleMapPointer(event) {
   const indoorId = getIndoorHit(event.point)
   const keepCutaway = stationId && stationId === hoveredIndoorId.value
   hoveredIndoorId.value = indoorId || (keepCutaway ? stationId : '')
-  hoveredStationId.value = hoveredIndoorId.value || stationId
-  map.getCanvas().style.cursor = hoveredStationId.value ? 'pointer' : ''
+  map.getCanvas().style.cursor = (hoveredIndoorId.value || stationId) ? 'pointer' : ''
 }
 
 function handleMapClick(event) {
@@ -1551,7 +1553,6 @@ watch(
     placementGeometry.value = null
     focusedDetail.value = null
     selectedItemId.value = ''
-    hoveredStationId.value = ''
     hoveredIndoorId.value = ''
     clearFloatingStationMarkers()
 
@@ -2036,7 +2037,11 @@ defineExpose({
     <div
       v-if="props.active && ready && !props.embedded"
       class="city3d-live-badge"
-      :class="{ 'is-dark': props.darkMode, 'is-station': Boolean(focusedStation) }"
+      :class="{
+        'is-dark': props.darkMode,
+        'is-station': Boolean(focusedStation),
+        'is-top-slot': props.activeTab === 'demand',
+      }"
       aria-label="3D 充电情景状态条"
     >
       <template v-if="focusedStation">
@@ -2188,7 +2193,7 @@ defineExpose({
 
 .city3d-live-badge {
   position: absolute;
-  top: 114px;
+  top: calc(var(--nav-float-offset, 72px) + 46px);
   left: 50%;
   transform: translateX(-50%);
   height: 34px;
@@ -2210,6 +2215,10 @@ defineExpose({
   pointer-events: auto;
   overflow: hidden;
   transition: max-width 200ms cubic-bezier(0.22, 1, 0.36, 1), background-color 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.city3d-live-badge.is-top-slot {
+  top: var(--nav-float-offset, 72px);
 }
 
 .city3d-live-badge.is-dark {

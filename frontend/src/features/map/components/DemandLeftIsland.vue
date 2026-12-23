@@ -6,7 +6,6 @@ import {
   DAY_TYPE_LABELS,
   getDistrictHourlyDemandCurve,
   getGridHourlyDemandCurve,
-  getTimePeriodHourRange,
   TIME_PERIOD_LABELS,
 } from '../models/gridDemand.js'
 import {
@@ -469,149 +468,15 @@ function formatVehicles(val) {
   return val.toFixed(1)
 }
 
-// ==================== 核心视觉模块 B：Felt × Stripe 24h 柱线融合走势 ====================
-const CURVE_W = 280
-const CURVE_H = 114
-const C_PAD_L = 6
-const C_PAD_R = 6
-const C_PAD_T = 14
-const C_PAD_B = 18
-const C_PLOT_W = CURVE_W - C_PAD_L - C_PAD_R
-const C_PLOT_H = CURVE_H - C_PAD_T - C_PAD_B
-
-const curveScope = ref(props.selectedGrid ? 'grid' : 'district')
-const hoveredHour = ref(null)
-
-watch(
-  () => props.selectedGrid?.gridId || '',
-  nextGridId => {
-    curveScope.value = nextGridId ? 'grid' : 'district'
-  },
-)
-
+// 保留地区/网格 24h 曲线口径汇总（供跨区保有量等比缩放校验与后续按需扩展；主 24h 交互视图由底部 HourlyDemandCurveCard 承担）
 const hasGridCurveData = computed(() => Boolean(props.selectedGrid && gridDetail.value?.poisLoaded))
-const isGridCurveMode = computed(() => curveScope.value === 'grid' && hasGridCurveData.value)
-
+const isGridCurveMode = computed(() => hasGridCurveData.value)
 const curveData = computed(() => (
   isGridCurveMode.value
     ? getGridHourlyDemandCurve(gridDetail.value, props.dayType, { evTotalVehicles: props.evTotalVehicles })
     : getDistrictHourlyDemandCurve(props.dayType, { evTotalVehicles: props.evTotalVehicles })
 ))
-
-const activeHour = computed(() => (
-  hoveredHour.value != null
-    ? hoveredHour.value
-    : props.activeHour
-))
-
-const activeHourData = computed(() => (
-  curveData.value.hours?.[activeHour.value] || curveData.value.hours?.[0] || null
-))
-
-const activePeriodRange = computed(() => getTimePeriodHourRange(props.timePeriod))
-
-function curveX(hour) {
-  return C_PAD_L + (hour / 23) * C_PLOT_W
-}
-
-function curveY(val) {
-  const maxY = Math.max(0.01, curveData.value.yMaxHundreds || 1)
-  const clamped = Math.max(0, Math.min(maxY, val || 0))
-  return C_PAD_T + (1 - clamped / maxY) * C_PLOT_H
-}
-
-function buildSmoothCurvePath(points) {
-  if (points.length === 0) return ''
-  if (points.length === 1) return `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`
-  const minY = C_PAD_T
-  const maxY = C_PAD_T + C_PLOT_H
-  let d = `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`
-  for (let i = 0; i < points.length - 1; i += 1) {
-    const p0 = points[Math.max(0, i - 1)]
-    const p1 = points[i]
-    const p2 = points[i + 1]
-    const p3 = points[Math.min(points.length - 1, i + 2)]
-    const cp1x = p1.x + (p2.x - p0.x) / 6
-    const cp1y = Math.max(minY, Math.min(maxY, p1.y + (p2.y - p0.y) / 6))
-    const cp2x = p2.x - (p3.x - p1.x) / 6
-    const cp2y = Math.max(minY, Math.min(maxY, p2.y - (p3.y - p1.y) / 6))
-    d += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`
-  }
-  return d
-}
-
-const curvePoints = computed(() => {
-  const range = activePeriodRange.value
-  const baseY = C_PAD_T + C_PLOT_H
-  return (curveData.value.hours || []).map(h => {
-    const x = curveX(h.hour)
-    const y = curveY(h.totalHundreds || 0)
-    const inPeriod = h.hour >= range.startHour && h.hour <= range.endHour
-    return {
-      hour: h.hour,
-      label: h.label,
-      val: h.totalHundreds || 0,
-      x,
-      y,
-      barH: Math.max(2, baseY - y),
-      inPeriod,
-    }
-  })
-})
-
-const curveLinePath = computed(() => buildSmoothCurvePath(curvePoints.value))
-
-const curveAreaPath = computed(() => {
-  const pts = curvePoints.value
-  if (pts.length < 2) return ''
-  const baseY = (C_PAD_T + C_PLOT_H).toFixed(1)
-  return `${curveLinePath.value} L ${pts[pts.length - 1].x.toFixed(1)} ${baseY} L ${pts[0].x.toFixed(1)} ${baseY} Z`
-})
-
-const activePeriodCap = computed(() => {
-  const r = activePeriodRange.value
-  const x1 = curveX(r.startHour)
-  const x2 = curveX(Math.min(23, r.endHour))
-  return { x: x1, width: Math.max(12, x2 - x1) }
-})
-
-const peakPoint = computed(() => {
-  const pk = curveData.value.peakHour
-  if (!pk) return null
-  return {
-    hour: pk.hour,
-    label: pk.label,
-    val: pk.totalHundreds || 0,
-    x: curveX(pk.hour),
-    y: curveY(pk.totalHundreds || 0),
-  }
-})
-
-const activePoint = computed(() => curvePoints.value[activeHour.value] || null)
-
-function resolveHourFromPointer(event) {
-  const svg = event.currentTarget
-  if (!svg) return null
-  const rect = svg.getBoundingClientRect()
-  if (!rect.width) return null
-  const relX = ((event.clientX - rect.left) / rect.width) * CURVE_W
-  const ratio = Math.max(0, Math.min(1, (relX - C_PAD_L) / C_PLOT_W))
-  return Math.round(ratio * 23)
-}
-
-function handleCurveMove(event) {
-  const h = resolveHourFromPointer(event)
-  if (h != null) hoveredHour.value = h
-}
-
-function handleCurveLeave() {
-  hoveredHour.value = null
-}
-
-function handleCurveClick(event) {
-  const h = resolveHourFromPointer(event)
-  if (h != null) emit('change-hour', h)
-}
+void curveData
 
 const hexSideMaxM = computed(() => (
   ctx.value.allowLargeScale ? HEX_SIDE_LARGE_MAX_M : HEX_SIDE_MAX_M
@@ -1953,12 +1818,6 @@ function handleHexRangeInput(event) {
   flex-shrink: 0;
 }
 
-.editorial-divider {
-  height: 1px;
-  background: rgba(15, 23, 42, 0.07);
-  flex-shrink: 0;
-}
-
 .block-head {
   display: flex;
   align-items: center;
@@ -2188,87 +2047,7 @@ function handleHexRangeInput(event) {
   color: #0f172a;
 }
 
-/* ===== 24h 需求走势（柱线融合） ===== */
-.curve-head-controls {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-}
-
-.expand-text-btn {
-  border: none;
-  background: transparent;
-  padding: 0;
-  font-size: 10.5px;
-  font-weight: 600;
-  color: #2563eb;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.expand-text-btn:hover {
-  text-decoration: underline;
-}
-
-.curve-stat-line {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-  margin-top: -4px;
-}
-
-.curve-now-group {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 4px;
-  font-variant-numeric: tabular-nums;
-}
-
-.curve-now-val {
-  font-size: 18px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  color: #2563eb;
-  line-height: 1.1;
-}
-
-.curve-now-unit {
-  font-size: 10.5px;
-  font-weight: 500;
-  color: #64748b;
-}
-
-.curve-now-clock {
-  font-size: 10.5px;
-  font-weight: 600;
-  color: #475569;
-  margin-left: 2px;
-}
-
-.curve-peak-badge {
-  font-size: 10px;
-  font-weight: 500;
-  color: #64748b;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.editorial-curve-svg {
-  width: 100%;
-  height: auto;
-  display: block;
-  cursor: crosshair;
-  overflow: visible;
-}
-
-.curve-axis-tick {
-  font-size: 9px;
-  fill: #64748b;
-  font-variant-numeric: tabular-nums;
-}
-
-/* Tab 2 图层参数面板 */
+/* Tab 3 图层参数面板 */
 .tab-panel {
   flex: 0 1 auto;
   min-height: 0;
@@ -2535,5 +2314,34 @@ function handleHexRangeInput(event) {
 
 :global(:root[data-theme='dark']) .demand-ops-fold.is-active .dob-summary {
   color: #f0abfc;
+}
+
+:global(:root[data-theme='dark']) .mode3d-station-banner {
+  background: rgba(59, 130, 246, 0.16);
+  border-color: rgba(96, 165, 250, 0.28);
+  color: #93c5fd;
+}
+
+:global(:root[data-theme='dark']) .gap-curtain-card {
+  background: rgba(139, 92, 246, 0.12);
+  border-color: rgba(167, 139, 250, 0.28);
+}
+
+:global(:root[data-theme='dark']) .gap-curtain-head {
+  color: #f1f5f9;
+}
+
+:global(:root[data-theme='dark']) .gap-curtain-tag {
+  background: rgba(167, 139, 250, 0.22);
+  color: #ddd6fe;
+}
+
+:global(:root[data-theme='dark']) .gap-curtain-btn.is-active {
+  background: rgba(167, 139, 250, 0.24);
+  color: #ddd6fe;
+}
+
+:global(:root[data-theme='dark']) .clean-legend-row.is-selected-tier {
+  background: rgba(167, 139, 250, 0.16);
 }
 </style>

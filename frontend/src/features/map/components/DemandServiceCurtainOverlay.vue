@@ -19,8 +19,6 @@ const props = defineProps({
   gapSummary: { type: Object, default: null },
   activeGapTier: { type: String, default: '' },
   darkTheme: { type: Boolean, default: false },
-  leftOffsetPx: { type: Number, default: 360 },
-  rightOffsetPx: { type: Number, default: 360 },
 })
 
 const emit = defineEmits(['exit'])
@@ -466,7 +464,7 @@ const rightBadgeSummary = computed(() => {
 
 .demand-curtain-toolbar {
   position: absolute;
-  top: calc(var(--nav-float-offset, 72px) + 46px);
+  top: var(--nav-float-offset, 72px);
   left: 50%;
   transform: translateX(-50%);
   max-width: calc(100vw - 740px);

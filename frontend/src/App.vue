@@ -540,6 +540,7 @@ onBeforeUnmount(() => {
           :day-type="dayType" :analysis-hour="analysisHour"
           :collab-map-overlay-payload="collabMapOverlayPayload"
           :hide-bottom-dock="wb.show3DQueueBottomBar"
+          :hide-candidate-drawer="wb.is3DStationFocusView && demand3DDrawerOpen"
           :auto-collapsed-3d="wb.leftIslandAutoCollapsed" :focused-station-3d="wb.scene3DContext?.focusedStation || null"
           @expand-3d-left="wb.handleExpand3DLeftIsland"
         />

@@ -337,6 +337,14 @@ test('非回归守护：协同台嵌入式 3D 零副作用、Queue3DBottomBar �
   assert.ok(canvas3d.includes('v-if="props.active && ready && !props.embedded"'))
   assert.ok(!canvas3d.includes('class="queue-strip"'))
   assert.ok(!canvas3d.includes('class="city3d-hover-card"'))
+  assert.ok(canvas3d.includes('zoom <= STATION_3D_FOCUS_EXIT_ZOOM'), '3D 迟滞带内（15.8–17.0）不得提前关闭单站近景')
+
+  const overlays = readSrc('features/sites/components/SiteWorkspaceOverlays.vue')
+  assert.ok(overlays.includes('v-if="state.siteShowRightDrawer && !hideCandidateDrawer"'), '3D 单站态不得与选址候选抽屉重叠')
+
+  const mapCard = readSrc('features/map/components/DemandMapCard.vue')
+  assert.ok(mapCard.includes('v-else-if="showDemandScale && !props.demandCurtainOpen"'), '2D 卷帘态顶部不得与需求读图条双层叠加')
+  assert.ok(!mapCard.includes('.card-toolbar {'), '应清理已废弃的旧版工具栏死样式')
 
   const queueBar = readSrc('features/map/components/Queue3DBottomBar.vue')
   assert.ok(!/\bbuildQueueDay\s*\(/.test(queueBar) && !/import[^\n]*\bbuildQueueDay\b/.test(queueBar), 'Queue3DBottomBar 不得再生成第二份 buildQueueDay')

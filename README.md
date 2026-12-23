@@ -17,9 +17,13 @@
    ├─ 右侧「3D 设计 | 站内信息」：独立组件 Station3DDetailPanel.vue 去重站头（移除重复状态标签行）、2×2 KPI（waitMinutes == null 显式标「当前无法安排新车」）、SVG 确定型车位圆环（默认前 16 个 +「更多」展开全部，soc == null 不画假进度弧）；服务分析进 3D 统一切入该视图、退 3D 还原 ServiceStationDrawer
    ├─ 底栏 48px 排队推演胶囊：独立组件 Queue3DBottomBar.vue 复用唯一仿真源（零第二份 buildQueueDay），支持播放推演、24h 排队微柱/展开放大柱图、峰值跳转、15 分钟刻度与车流开关；非魏都区诚实保留原 24h 曲线与提示
    └─ 左岛自动收放：需求 / 服务 / 选址三模块在单站近景（>= 17.0z）自动收起为左上极简胶囊（站名 · 在充/空闲 · 展开），拉远至 <= 15.8z 自动展开，用户手动展开后同站保持打开直到换站或拉远
+④ 自我校验与旧功能/死代码清理（simplify-codebase）
+   ├─ 修复 3D 迟滞带冲突：Weidu3DCityCanvas 仅在 zoom <= 15.8 时调用 closeStationDetail()，不再在 15.8–17.0 迟滞带内提前清空单站近景；需求页 3D 顶部状态条对齐顶槽（is-top-slot）
+   ├─ 修复多浮层叠加：3D 单站态切入「站内信息」时隐藏选址候选抽屉（SiteWorkspaceOverlays hideCandidateDrawer），2D 卷帘态隐藏顶部需求读图条避免双胶囊堆叠，补齐暗色主题对比度
+   └─ 清理历史死代码（净减 460+ 行）：移除 DemandMapCard 废弃旧工具栏样式（.card-toolbar 等 240+ 行）与未读像素投影状态，移除 DemandLeftIsland 废弃 24h 曲线 SVG 渲染代码与死样式（200+ 行），移除 DemandGridDrawer / DemandServiceCurtainOverlay 未使用样式与 props
 ```
 
-验证：分支 `correct2`（B0 基线已存档于 `correct1` `5f4a142`）在 `D:\jstrae\项目学习\ChargeLink` 执行 `npm run quality` 4/4 全绿——**项目结构 PASS（615 处引用）**、**生产构建 PASS（Vite 8.3.8，2.01s，`DemandServiceCurtainOverlay` / `Station3DDetailPanel` / `Queue3DBottomBar` / `Weidu3DCityCanvas` 均独立异步分包）**、**前端测试 361/361 PASS**（含新增 `tests/frontend/rfc19-workbench.test.mjs` 6 组断言）、**后端测试 PASS（236 passed / 10 skipped / 0 failed）**；本次未启动临时常驻服务（零后台进程残留），桌面浏览器 1280/1440/1920 亮暗双主题实景目视复核待 Sun 实机核验。
+验证：分支 `correct2`（B0 基线已存档于 `correct1` `5f4a142`）在 `D:\jstrae\项目学习\ChargeLink` 执行 `npm run quality` 4/4 全绿——**项目结构 PASS**、**生产构建 PASS（Vite 8.3.8，`DemandServiceCurtainOverlay` / `Station3DDetailPanel` / `Queue3DBottomBar` / `Weidu3DCityCanvas` 均独立异步分包）**、**前端测试 361/361 PASS**（含 `tests/frontend/rfc19-workbench.test.mjs` 回归断言）、**后端测试 PASS（236 passed / 10 skipped / 0 failed）**；本次未启动临时常驻服务（零后台进程残留），桌面浏览器 1280/1440/1920 亮暗双主题实景目视复核待 Sun 实机核验。
 
 **2026-12-23 · 快充（DC）× 慢充（AC）双通道 E2SFCA 五类 G 与需求抽屉口径统一（分支 `correct1`）**
 
