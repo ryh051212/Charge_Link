@@ -1,5 +1,26 @@
 # Charge_Link
 
+**2026-12-23 · CL-RFC-19 需求分析与 3D 单站工作台联合优化（B0–B7，分支 `correct2`）**
+
+```text
+① 单一数据源与统一 2D/3D 状态机 → gridDemand.js + scene3dWorkspaceState.js + useMap3DAndView.js + Weidu3DCityCanvas.vue + DemandMapCard.vue + App.vue
+   ├─ gridDemand.js：新增 summarizeDemandServiceGaps()（抽离全区统计 O(N) 一次扫描），按 5 类（高需低供 / 高需盲区 / 高需高供 / 枪数缺失 / 低需区）汇总，严守 null ≠ 0
+   ├─ scene3dWorkspaceState.js：纯函数实现 17.0z 进入 / 15.8z 退出迟滞带防抖（resolve3DStationFocusView）与左栏自动收起/手动展开一次保护（resolve3DLeftIslandState）
+   ├─ Weidu3DCityCanvas.vue & city3dStations.js：共享 buildStationBayItem 输出完整聚焦站车位 focusedAllBays；仅 !embedded 上报 scene-context-change（严守 InboxSpatialStage :embedded="true" 零副作用）
+   └─ useMap3DAndView.js：以单一 computed 下发 demandGapSummary；2D ⇄ 3D 互斥守卫（进 3D 自动置 demandCurtainOpen = false 并保留 selectedGrid / activeGapTier，切区/切主导航自动复位并清理临时 POI 高亮）
+② 2D 供需对照与 S07 10 分钟路网泰森卷帘 → DemandServiceCurtainOverlay.vue（懒加载）+ DemandLeftIsland.vue + DemandMapCard.vue + DemandGridDrawer.vue
+   ├─ DemandLeftIsland.vue：RubberSegment 新增「供需对照」Tab（默认仍停「需求概览」零打扰），原位 196px 大圆环切换 5 类供需占比，点击分片联动 activeGapTier 并在未选格时自动聚焦首格；3D 模式下禁用卷帘并提示切回 2D
+   ├─ DemandServiceCurtainOverlay.vue：仅更新 CSS clip-path: inset(0 0 0 X%) 合成层拖拽，双层绘制 S07 泰森（格内独占块实线高亮 + 周边邻站极淡虚线）并标注「S07 10 分钟路网泰森独占范围 X km²」，未选格展示全区淡轮廓、0 站格诚实标「格内 0 站 · 无格内泰森范围」
+   └─ DemandGridDrawer.vue：开启 2D 卷帘时隐藏「五类功能构成」并清理 activePoiCategoryId，聚焦双向天平条，「相对全区」2×2 卡片直显实值；右下角图例随卷帘切换 5 类计数
+③ 3D 单站近景工作台三模块统一 → Weidu3DCityCanvas.vue + Station3DDetailPanel.vue（懒加载）+ Queue3DBottomBar.vue（懒加载）+ ServiceLeftIsland.vue + SiteWorkspaceOverlays.vue
+   ├─ 顶部固定 34px 单行雾化胶囊：移除画布内部 .queue-strip 与 .city3d-hover-card（仅 !embedded），单站态切当前站状态与 [正俯视] [返回全区]，画布中央零遮挡
+   ├─ 右侧「3D 设计 | 站内信息」：独立组件 Station3DDetailPanel.vue 去重站头（移除重复状态标签行）、2×2 KPI（waitMinutes == null 显式标「当前无法安排新车」）、SVG 确定型车位圆环（默认前 16 个 +「更多」展开全部，soc == null 不画假进度弧）；服务分析进 3D 统一切入该视图、退 3D 还原 ServiceStationDrawer
+   ├─ 底栏 48px 排队推演胶囊：独立组件 Queue3DBottomBar.vue 复用唯一仿真源（零第二份 buildQueueDay），支持播放推演、24h 排队微柱/展开放大柱图、峰值跳转、15 分钟刻度与车流开关；非魏都区诚实保留原 24h 曲线与提示
+   └─ 左岛自动收放：需求 / 服务 / 选址三模块在单站近景（>= 17.0z）自动收起为左上极简胶囊（站名 · 在充/空闲 · 展开），拉远至 <= 15.8z 自动展开，用户手动展开后同站保持打开直到换站或拉远
+```
+
+验证：分支 `correct2`（B0 基线已存档于 `correct1` `5f4a142`）在 `D:\jstrae\项目学习\ChargeLink` 执行 `npm run quality` 4/4 全绿——**项目结构 PASS（615 处引用）**、**生产构建 PASS（Vite 8.3.8，2.01s，`DemandServiceCurtainOverlay` / `Station3DDetailPanel` / `Queue3DBottomBar` / `Weidu3DCityCanvas` 均独立异步分包）**、**前端测试 361/361 PASS**（含新增 `tests/frontend/rfc19-workbench.test.mjs` 6 组断言）、**后端测试 PASS（236 passed / 10 skipped / 0 failed）**；本次未启动临时常驻服务（零后台进程残留），桌面浏览器 1280/1440/1920 亮暗双主题实景目视复核待 Sun 实机核验。
+
 **2026-12-23 · 快充（DC）× 慢充（AC）双通道 E2SFCA 五类 G 与需求抽屉口径统一（分支 `correct1`）**
 
 ```text

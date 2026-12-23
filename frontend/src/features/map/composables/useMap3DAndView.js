@@ -1,5 +1,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { createDefault3DConfig } from '../models/map3dStyle.js'
+import { summarizeDemandServiceGaps } from '../models/gridDemand.js'
+import { resolve3DLeftIslandState, resolve3DStationFocusView } from '../models/scene3dWorkspaceState.js'
 import { fetchCollabSurveys } from '../../auth/api/errorReportsApi.js'
 import { getTimePeriodHourRange } from '../../service/models/serviceHourlyCurve.js'
 
@@ -25,7 +27,7 @@ export function createServiceMapContext() {
 }
 
 export function useMap3DAndView({
-  activeTab, selectTab, regionEpoch, authUser, opsActive, opsShell,
+  activeTab, selectTab, activeRegionId, regionEpoch, authUser, opsActive, opsShell,
   dayType, timePeriod, analysisHour, defaults, activeMeasureTool,
   demandMapRef, serviceMapContext, gridPanelContext,
   siteWorkspace: { siteDrawerOpen, siteInspectedImpact, siteShowRightDrawer, siteLayerState, runAtlasBufferScan },
@@ -156,12 +158,158 @@ export function useMap3DAndView({
   const current3DPitch = ref(56)
   const demand3DDrawerOpen = ref(false)
 
+  // CL-RFC-19：2D 供需对照/泰森卷帘与 3D 单站近景工作台统一状态机
+  const demandGapSummary = computed(() => summarizeDemandServiceGaps(gridPanelContext.value?.demandSnapshot))
+  const demandCurtainOpen = ref(false)
+  const demandActiveGapTier = ref('')
+  const scene3DContext = shallowRef(null)
+  const is3DStationFocusView = ref(false)
+  const userPinnedLeftInStation = ref(false)
+  const last3DFocusedStationId = ref('')
+  const leftIslandAutoCollapsed = ref(false)
+
+  function reset3DStationWorkbenchState() {
+    scene3DContext.value = null
+    is3DStationFocusView.value = false
+    userPinnedLeftInStation.value = false
+    last3DFocusedStationId.value = ''
+    leftIslandAutoCollapsed.value = false
+  }
+
+  function sync3DLeftIslandState(focusedStationId = '') {
+    const next = resolve3DLeftIslandState({
+      is3DMode: Boolean(serviceMapContext.value?.is3DMode),
+      isStationFocusView: is3DStationFocusView.value,
+      focusedStationId,
+      prevStationId: last3DFocusedStationId.value,
+      userPinnedLeftInStation: userPinnedLeftInStation.value,
+    })
+    leftIslandAutoCollapsed.value = next.autoCollapsed
+    userPinnedLeftInStation.value = next.nextPinned
+    last3DFocusedStationId.value = next.nextStationId
+  }
+
+  function handleScene3DContextChange(ctx) {
+    if (!ctx || activeTab.value === 'inbox') return
+    scene3DContext.value = ctx
+    const focusedStation = ctx.focusedStation || null
+    const nextFocus = resolve3DStationFocusView({
+      is3DMode: Boolean(serviceMapContext.value?.is3DMode) && Boolean(ctx.active),
+      zoom: ctx.zoom,
+      hasFocusedStation: Boolean(focusedStation),
+      prevFocusView: is3DStationFocusView.value,
+    })
+    is3DStationFocusView.value = nextFocus
+    sync3DLeftIslandState(focusedStation?.stationId || '')
+    if (nextFocus && focusedStation && !demand3DDrawerOpen.value) {
+      demand3DDrawerOpen.value = true
+    }
+  }
+
+  function handleExpand3DLeftIsland() {
+    if (is3DStationFocusView.value) {
+      userPinnedLeftInStation.value = true
+      leftIslandAutoCollapsed.value = false
+    }
+  }
+
+  function handleToggleDemandCurtain(nextOpen) {
+    if (serviceMapContext.value?.is3DMode) {
+      demandCurtainOpen.value = false
+      return
+    }
+    const target = typeof nextOpen === 'boolean' ? nextOpen : !demandCurtainOpen.value
+    demandCurtainOpen.value = target
+    if (target) {
+      demandMapRef.value?.setDemandGridPoiCategory?.('')
+      void demandMapRef.value?.ensureServiceVoronoiLoaded?.()
+    }
+  }
+
+  function findGridSummaryById(gridId) {
+    const features = gridPanelContext.value?.rawHexGridWgs84?.features
+    if (!gridId || !Array.isArray(features)) return null
+    const hit = features.find(f => String(f?.properties?.gridId || '') === String(gridId))
+    if (!hit?.properties) return null
+    const p = hit.properties
+    return {
+      gridId: String(p.gridId),
+      sideLengthM: typeof p.sideLengthM === 'number' ? p.sideLengthM : null,
+      areaKm2: typeof p.areaKm2 === 'number' ? p.areaKm2 : null,
+      centerLng: typeof p.centerLng === 'number' ? p.centerLng : null,
+      centerLat: typeof p.centerLat === 'number' ? p.centerLat : null,
+    }
+  }
+
+  function handleSelectGapTier(tierId) {
+    const normalized = String(tierId || '')
+    if (!normalized || demandActiveGapTier.value === normalized) {
+      demandActiveGapTier.value = ''
+      return
+    }
+    demandActiveGapTier.value = normalized
+    if (!selectedGrid.value) {
+      const tier = demandGapSummary.value.tiers.find(t => t.id === normalized)
+      const firstSummary = tier?.firstGridId ? findGridSummaryById(tier.firstGridId) : null
+      if (firstSummary) void handleFocusGrid(firstSummary)
+    }
+  }
+
+  function handle3DSeekQueueTime(hour, minuteOfHour) {
+    demandMapRef.value?.seek3DQueueTime?.(hour, minuteOfHour)
+  }
+
+  function handle3DToggleQueuePlayback() {
+    demandMapRef.value?.toggle3DQueuePlayback?.()
+  }
+
+  function handle3DToggleTrafficPaused() {
+    demandMapRef.value?.toggle3DTrafficPaused?.()
+  }
+
+  function handle3DSetTopView() {
+    demandMapRef.value?.set3DTopView?.()
+  }
+
+  function handle3DReturnToDistrict() {
+    demandMapRef.value?.return3DToDistrict?.()
+  }
+
+  function handle3DCloseStationDetail() {
+    demandMapRef.value?.close3DStationDetail?.()
+  }
+
+  function handle3DSelectBay(stationId, bayNumber) {
+    demandMapRef.value?.select3DBay?.(stationId, bayNumber)
+  }
+
+  const show3DQueueBottomBar = computed(() => (
+    Boolean(serviceMapContext.value?.is3DMode)
+    && activeTab.value !== 'inbox'
+    && (activeRegionId?.value || 'weidu') === 'weidu'
+    && Boolean(scene3DContext.value?.simulationActive)
+  ))
+
+  // 2D ⇄ 3D 互斥守卫：进 3D 关闭 2D 卷帘（保留 selectedGrid / demandActiveGapTier 供退回 2D 恢复）
   watch(
     () => Boolean(serviceMapContext.value?.is3DMode),
     (in3D) => {
       demand3DDrawerOpen.value = in3D
+      if (in3D) {
+        demandCurtainOpen.value = false
+      } else {
+        reset3DStationWorkbenchState()
+      }
     },
   )
+
+  // 切研究区或切主导航自动重置临时状态并清理临时 POI 高亮
+  watch([activeTab, regionEpoch], () => {
+    demandCurtainOpen.value = false
+    demandActiveGapTier.value = ''
+    reset3DStationWorkbenchState()
+    demandMapRef.value?.setDemandGridPoiCategory?.('')
+  })
 
   const showDemandRightDrawer = computed(() => (
     Boolean(selectedGrid.value) || (Boolean(serviceMapContext.value?.is3DMode) && demand3DDrawerOpen.value)
@@ -170,8 +318,7 @@ export function useMap3DAndView({
   const showStandalone3DDesignDrawer = computed(() => {
     if (activeTab.value === 'demand' || activeTab.value === 'inbox') return false
     if (!serviceMapContext.value?.is3DMode || !demand3DDrawerOpen.value) return false
-    if (activeTab.value === 'monitoring' && serviceMapContext.value?.selectedStation) return false
-    if (activeTab.value === 'sites' && siteShowRightDrawer.value) return false
+    if (activeTab.value === 'sites' && siteShowRightDrawer.value && !is3DStationFocusView.value) return false
     return true
   })
 
@@ -352,7 +499,29 @@ export function useMap3DAndView({
     demandMapRef.value?.resetDemandFilters?.()
   }
 
+  const workbench = {
+    demandGapSummary,
+    demandCurtainOpen,
+    demandActiveGapTier,
+    scene3DContext,
+    is3DStationFocusView,
+    leftIslandAutoCollapsed,
+    show3DQueueBottomBar,
+    handleScene3DContextChange,
+    handleToggleDemandCurtain,
+    handleSelectGapTier,
+    handleExpand3DLeftIsland,
+    handle3DSeekQueueTime,
+    handle3DToggleQueuePlayback,
+    handle3DToggleTrafficPaused,
+    handle3DSetTopView,
+    handle3DReturnToDistrict,
+    handle3DCloseStationDetail,
+    handle3DSelectBay,
+  }
+
   return {
+    workbench,
     serviceRefreshCount, serviceRefreshing, settingsOpen, selectedGrid, demandGridOrigin,
     demandGridDrawerRef, demandCurveRef, serviceCurveRef, selectedStationSurvey, clearServiceStation,
     handleClickOutsideStudyArea, handleFocusServiceStation, handleFocusServiceRoad,

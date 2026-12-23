@@ -18,15 +18,37 @@ const props = defineProps({
   dayType: String,
   analysisHour: Number,
   collabMapOverlayPayload: Object,
+  hideBottomDock: { type: Boolean, default: false },
+  autoCollapsed3d: { type: Boolean, default: false },
+  focusedStation3d: { type: Object, default: null },
 })
+const emit = defineEmits(['expand-3d-left'])
 // 工作台与 App 同寿命。抽屉保留原始 ref，供打开参数页时在 nextTick 后访问实例。
 const { siteDrawerRef } = props.site
 const state = proxyRefs(props.site)
+
+function handleExpand3DSiteLeft() {
+  state.siteLeftIslandOpen = true
+  emit('expand-3d-left')
+}
 </script>
 
 <template>
+  <button
+    v-if="autoCollapsed3d && focusedStation3d"
+    type="button"
+    class="site3d-collapsed-pill"
+    aria-label="展开新增选址左栏（单站锁定）"
+    @click="handleExpand3DSiteLeft"
+  >
+    <span class="s3p-dot" :style="{ backgroundColor: focusedStation3d.color || '#10b981' }" aria-hidden="true"></span>
+    <strong class="s3p-name" :title="focusedStation3d.name">{{ focusedStation3d.name }}</strong>
+    <span class="s3p-meta">在充 {{ focusedStation3d.occupiedGuns }} / 空闲 {{ focusedStation3d.freeGuns }}</span>
+    <span class="s3p-chevron" aria-hidden="true">›</span>
+  </button>
+
   <SiteLeftIsland
-    :open="state.siteLeftIslandOpen"
+    :open="state.siteLeftIslandOpen && !autoCollapsed3d"
     :plan-status="state.sitePlanStatus"
     :boundary-geojson="serviceMapContext.boundaryGeojson"
     :hex-grid-geojson="state.siteAnalysis?.hexGrid"
@@ -118,6 +140,7 @@ const state = proxyRefs(props.site)
   />
 
   <SiteBottomDock
+    v-if="!hideBottomDock"
     :plan-status="state.sitePlanStatus"
     :plans="state.siteComparisonPlans"
     :active-plan="state.siteActivePlan"
@@ -253,6 +276,50 @@ const state = proxyRefs(props.site)
 .site-suggestions-notice.is-error {
   border-color: rgba(220, 38, 38, 0.32);
   color: var(--status-danger, #dc2626);
+}
+
+.site3d-collapsed-pill {
+  position: absolute;
+  top: var(--nav-float-offset, 60px);
+  left: 64px;
+  z-index: 24;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.09));
+  background: var(--felt-surface, rgba(252, 253, 255, 0.86));
+  backdrop-filter: blur(18px);
+  box-shadow: var(--felt-shadow-sm, 0 4px 14px rgba(15, 23, 42, 0.1));
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--text-primary, #0f172a);
+  cursor: pointer;
+}
+
+.s3p-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.s3p-name {
+  max-width: 148px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.s3p-meta {
+  font-size: 10.5px;
+  color: var(--text-secondary, #64748b);
+}
+
+.s3p-chevron {
+  font-size: 14px;
+  color: var(--text-secondary, #64748b);
 }
 
 /* 民意详情卡停靠右侧，避开左侧工具轨与底部看板；关闭后不占用布局 */

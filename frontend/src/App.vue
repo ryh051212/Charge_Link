@@ -25,6 +25,7 @@ const OpsCollabShell = defineAsyncComponent(() => import('./features/inbox/compo
 const RegionCompareModal = defineAsyncComponent(() => import('./features/map/components/RegionCompareModal.vue'))
 const SitePlansModal = defineAsyncComponent(() => import('./features/sites/components/SitePlansModal.vue'))
 const ServiceStationDrawer = defineAsyncComponent(() => import('./features/service/components/ServiceStationDrawer.vue'))
+const Queue3DBottomBar = defineAsyncComponent(() => import('./features/map/components/Queue3DBottomBar.vue'))
 
 const pagePreloads = []
 function definePage(tab, load) {
@@ -54,42 +55,22 @@ const TIME_OPTIONS = [
 ]
 
 const DEFAULT_STATE = { tab: 'sites', dayType: 'weekday', timePeriod: 'morning' }
-
 const THEME_STORAGE_KEY = 'chargelink_theme'
 function readInitialTheme() {
-  try {
-    return window.localStorage.getItem(THEME_STORAGE_KEY) === 'dark' ? 'dark' : 'light'
-  } catch {
-    return 'light'
-  }
+  try { return window.localStorage.getItem(THEME_STORAGE_KEY) === 'dark' ? 'dark' : 'light' } catch { return 'light' }
 }
 const uiTheme = ref(readInitialTheme())
 const isDarkTheme = computed(() => uiTheme.value === 'dark')
-
 watch(uiTheme, (nextTheme) => {
   if (typeof document !== 'undefined') document.documentElement.dataset.theme = nextTheme
-  try {
-    window.localStorage.setItem(THEME_STORAGE_KEY, nextTheme)
-  } catch {
-    // 存储受限时只保留本次会话的主题。
-  }
+  try { window.localStorage.setItem(THEME_STORAGE_KEY, nextTheme) } catch {}
 }, { immediate: true })
-
-function toggleTheme() {
-  uiTheme.value = uiTheme.value === 'dark' ? 'light' : 'dark'
-}
+function toggleTheme() { uiTheme.value = uiTheme.value === 'dark' ? 'light' : 'dark' }
 
 const activeMeasureTool = ref('')
 const measureCount = ref(0)
-
-function handleSelectMeasureTool(toolId) {
-  activeMeasureTool.value = toolId || ''
-}
-
-function handleClearMeasurements() {
-  demandMapRef.value?.clearMeasurements?.()
-}
-
+const handleSelectMeasureTool = toolId => { activeMeasureTool.value = toolId || '' }
+const handleClearMeasurements = () => demandMapRef.value?.clearMeasurements?.()
 function handleMeasureStateChange(payload) {
   if (typeof payload?.activeTool === 'string') activeMeasureTool.value = payload.activeTool
   if (Number.isFinite(payload?.count)) measureCount.value = payload.count
@@ -140,17 +121,11 @@ watch(authState, (state, _, onCleanup) => {
   }
 }, { flush: 'post' })
 
-function changeDayType(nextDayType) {
-  dayType.value = nextDayType
-}
-
+function changeDayType(nextDayType) { dayType.value = nextDayType }
 function changeTimePeriod(nextPeriod) {
   timePeriod.value = nextPeriod
-  if (hourToTimePeriod(analysisHour.value) !== nextPeriod) {
-    analysisHour.value = getTimePeriodHourRange(nextPeriod).defaultHour
-  }
+  if (hourToTimePeriod(analysisHour.value) !== nextPeriod) analysisHour.value = getTimePeriodHourRange(nextPeriod).defaultHour
 }
-
 function changeAnalysisHour(nextHour) {
   if (!Number.isFinite(nextHour)) return
   analysisHour.value = Math.max(0, Math.min(23, Math.floor(nextHour)))
@@ -365,6 +340,7 @@ const siteWorkspace = useSiteWorkspace({
 })
 const site = proxyRefs(siteWorkspace)
 const {
+  workbench,
   serviceRefreshCount, serviceRefreshing, settingsOpen, selectedGrid, demandGridOrigin,
   demandGridDrawerRef, demandCurveRef, serviceCurveRef, selectedStationSurvey, clearServiceStation,
   handleClickOutsideStudyArea, handleFocusServiceStation, handleFocusServiceRoad,
@@ -380,10 +356,11 @@ const {
   handleFocusGrid, handleRetryPois, handleRetryStations,
   exportAnalysis, resetFilters,
 } = useMap3DAndView({
-  activeTab, selectTab, regionEpoch, authUser, opsActive, opsShell,
+  activeTab, selectTab, activeRegionId, regionEpoch, authUser, opsActive, opsShell,
   dayType, timePeriod, analysisHour, defaults: DEFAULT_STATE, activeMeasureTool,
   demandMapRef, serviceMapContext, gridPanelContext, siteWorkspace,
 })
+const wb = proxyRefs(workbench)
 
 onBeforeUnmount(() => {
   regionListSequence++
@@ -454,9 +431,10 @@ onBeforeUnmount(() => {
           :operational-impact="operationalImpact" :live-traffic-visible="liveTrafficVisible"
           :active-region-id="activeRegionId" :active-region-meta="activeRegionMeta"
           :live-traffic-summary="liveTrafficSummary" :live-traffic-factor="liveTrafficFactor"
-          :site-suggestions="site.siteSuggestionsPayload"
-          :show-site-suggestions="site.siteSuggestionsVisible"
+          :site-suggestions="site.siteSuggestionsPayload" :show-site-suggestions="site.siteSuggestionsVisible"
+          :demand-curtain-open="wb.demandCurtainOpen" :demand-active-gap-tier="wb.demandActiveGapTier" :demand-gap-summary="wb.demandGapSummary"
           @select-site-suggestion="site.handleSelectSiteSuggestion" @toggle-live-traffic="toggleLiveTraffic"
+          @exit-demand-curtain="wb.handleToggleDemandCurtain(false)" @select-gap-tier="wb.handleSelectGapTier"
           @change-hour="changeAnalysisHour" @select-grid="selectGrid"
           @select-inbox-station="mapBridge?.selectStationFromMap($event)"
           @select-3d-bay="mapBridge?.handle3DBaySelected($event)" @return-to-demand-grid="returnToDemandGrid"
@@ -470,6 +448,7 @@ onBeforeUnmount(() => {
           @scan-blank-spot="site.handleScanBlankSpot" @measure-state-change="handleMeasureStateChange"
           @click-outside-study-area="handleClickOutsideStudyArea"
           @3d-pitch-change="pitch => { current3DPitch = pitch }"
+          @scene-3d-context-change="wb.handleScene3DContextChange"
           @exit-site-curtain="site.handleToggleSiteCurtain(false)"
           @inspect-site-impact="payload => { site.siteInspectedImpact = payload; site.siteDrawerOpen = true }"
         />
@@ -517,16 +496,17 @@ onBeforeUnmount(() => {
             :basemap-style="serviceMapContext.basemapStyle" :is3d-mode="serviceMapContext.is3DMode"
             :region-name="activeRegionMeta?.name || '魏都区'" :live-traffic-factor="liveTrafficFactor"
             :operational-impact="operationalImpact"
+            :auto-collapsed-3d="wb.leftIslandAutoCollapsed" :focused-station-3d="wb.scene3DContext?.focusedStation || null"
             @select-station="handleFocusServiceStation" @focus-road="handleFocusServiceRoad"
             @retry="handleRetryStations" @change-map-mode="handleChangeServiceMapMode"
             @change-voronoi-mode="handleChangeVoronoiMode"
             @toggle-status-visibility="handleToggleServiceStatusVisibility"
             @select-basemap="handleSelectServiceBasemap" @toggle-3d="handleToggleService3D"
-            @open-inbox="selectTab('inbox')"
+            @open-inbox="selectTab('inbox')" @expand-3d-left="wb.handleExpand3DLeftIsland"
           />
 
           <ServiceStationDrawer
-            v-if="serviceMapContext.selectedStation"
+            v-if="serviceMapContext.selectedStation && !serviceMapContext.is3DMode"
             :station="serviceMapContext.selectedStation" :stations="serviceMapContext.stations"
             :ev-total-vehicles="activeRegionEvTotal" :station-loads="stationLoads"
             v-bind="{ dayType, timePeriod, activeHour: analysisHour }"
@@ -541,6 +521,7 @@ onBeforeUnmount(() => {
           />
 
           <ServiceHourlyCurveCard
+            v-if="!wb.show3DQueueBottomBar"
             ref="serviceCurveRef" :operational-impact="operationalImpact"
             :ev-total-vehicles="activeRegionEvTotal" :station-loads="stationLoads"
             v-bind="{ dayType, timePeriod, activeHour: analysisHour }"
@@ -558,6 +539,9 @@ onBeforeUnmount(() => {
           :is-dark-theme="isDarkTheme" :map3DConfig="map3DConfig"
           :day-type="dayType" :analysis-hour="analysisHour"
           :collab-map-overlay-payload="collabMapOverlayPayload"
+          :hide-bottom-dock="wb.show3DQueueBottomBar"
+          :auto-collapsed-3d="wb.leftIslandAutoCollapsed" :focused-station-3d="wb.scene3DContext?.focusedStation || null"
+          @expand-3d-left="wb.handleExpand3DLeftIsland"
         />
 
         <template v-else-if="activeTab === 'demand'">
@@ -565,34 +549,39 @@ onBeforeUnmount(() => {
             v-bind="{ dayType, timePeriod, activeHour: analysisHour }"
             :selected-grid="selectedGrid" :panel-context="gridPanelContext"
             :region-name="activeRegionMeta?.name || '魏都区'" :ev-total-vehicles="activeRegionEvTotal" :operational-impact="operationalImpact"
+            :gap-summary="wb.demandGapSummary" :active-gap-tier="wb.demandActiveGapTier" :curtain-open="wb.demandCurtainOpen"
+            :auto-collapsed-3d="wb.leftIslandAutoCollapsed" :focused-station-3d="wb.scene3DContext?.focusedStation || null"
             @change-hour="changeAnalysisHour" @focus-grid="handleFocusGrid"
-            @select-search-suggestion="handleSelectSearchSuggestion"
-            @open-full-24h="handleOpenFull24hGridView" @change-hex-side="handleChangeHexSide"
-            @toggle-boundary="handleToggleBoundary" @toggle-hex-grid="handleToggleHexGrid"
-            @toggle-stations="handleToggleStations" @toggle-poi-all="handleTogglePoiAll"
-            @toggle-poi-category="handleTogglePoiCategory" @select-basemap="handleSelectServiceBasemap"
-            @toggle-3d="handleToggleService3D" @retry-pois="handleRetryPois"
-            @retry-stations="handleRetryStations"
+            @select-search-suggestion="handleSelectSearchSuggestion" @open-full-24h="handleOpenFull24hGridView"
+            @change-hex-side="handleChangeHexSide" @toggle-boundary="handleToggleBoundary"
+            @toggle-hex-grid="handleToggleHexGrid" @toggle-stations="handleToggleStations"
+            @toggle-poi-all="handleTogglePoiAll" @toggle-poi-category="handleTogglePoiCategory"
+            @select-basemap="handleSelectServiceBasemap" @toggle-3d="handleToggleService3D"
+            @retry-pois="handleRetryPois" @retry-stations="handleRetryStations"
             @focus-coords="coords => demandMapRef?.flyToCoordinates?.(coords)"
+            @toggle-curtain="wb.handleToggleDemandCurtain" @select-gap-tier="wb.handleSelectGapTier"
+            @expand-3d-left="wb.handleExpand3DLeftIsland"
           />
 
           <DemandGridDrawer
-            v-if="showDemandRightDrawer"
-            ref="demandGridDrawerRef"
+            v-if="showDemandRightDrawer" ref="demandGridDrawerRef"
             :selected-grid="selectedGrid" :grid-detail="gridPanelContext.gridDetail || null"
             :demand-snapshot="gridPanelContext.demandSnapshot || null" :day-type="dayType"
             :time-period="timePeriod" :is3d-mode="Boolean(serviceMapContext.is3DMode)"
-            :active-tab="activeTab" :map3d-config="map3DConfig"
-            :pitch3d="current3DPitch"
-            @close="handleCloseDemandDrawer" @focus-station="handleFocusStation"
-            @hover-station="handleHoverStation"
-            @select-grid-poi-category="handleSelectGridPoiCategory"
-            @open-grid-analysis="openDemandGridAnalysis" @update-3d-config="handleUpdate3DConfig"
-            @update-3d-pitch="handleUpdate3DPitch" @apply-3d-preset="handleApply3DCameraPreset"
-            @reset-3d-config="handleReset3DConfig"
+            :active-tab="activeTab" :map3d-config="map3DConfig" :pitch3d="current3DPitch"
+            :demand-curtain-open="wb.demandCurtainOpen" :demand-gap-summary="wb.demandGapSummary"
+            :scene3d-context="wb.scene3DContext"
+            @close="handleCloseDemandDrawer" @focus-station="handleFocusStation" @hover-station="handleHoverStation"
+            @select-grid-poi-category="handleSelectGridPoiCategory" @open-grid-analysis="openDemandGridAnalysis"
+            @update-3d-config="handleUpdate3DConfig" @update-3d-pitch="handleUpdate3DPitch"
+            @apply-3d-preset="handleApply3DCameraPreset" @reset-3d-config="handleReset3DConfig"
+            @select-3d-bay="p => wb.handle3DSelectBay(p.stationId, p.bayNumber)"
+            @set-3d-top-view="wb.handle3DSetTopView" @close-3d-station="wb.handle3DCloseStationDetail"
+            @return-3d-district="wb.handle3DReturnToDistrict"
           />
 
           <HourlyDemandCurveCard
+            v-if="!wb.show3DQueueBottomBar"
             ref="demandCurveRef"
             v-bind="{ dayType, timePeriod, activeHour: analysisHour }"
             :selected-grid="selectedGrid" :grid-detail="gridPanelContext.gridDetail || null"
@@ -604,11 +593,22 @@ onBeforeUnmount(() => {
         <DemandGridDrawer
           v-if="showStandalone3DDesignDrawer"
           :selected-grid="null" :is3d-mode="true"
-          :active-tab="activeTab" :map3d-config="map3DConfig"
-          :pitch3d="current3DPitch"
+          :active-tab="activeTab" :map3d-config="map3DConfig" :pitch3d="current3DPitch"
+          :scene3d-context="wb.scene3DContext"
           @close="demand3DDrawerOpen = false" @update-3d-config="handleUpdate3DConfig"
           @update-3d-pitch="handleUpdate3DPitch" @apply-3d-preset="handleApply3DCameraPreset"
           @reset-3d-config="handleReset3DConfig"
+          @select-3d-bay="p => wb.handle3DSelectBay(p.stationId, p.bayNumber)"
+          @set-3d-top-view="wb.handle3DSetTopView" @close-3d-station="wb.handle3DCloseStationDetail"
+          @return-3d-district="wb.handle3DReturnToDistrict"
+        />
+        <Queue3DBottomBar
+          v-if="wb.show3DQueueBottomBar && wb.scene3DContext"
+          :scene3d-context="wb.scene3DContext"
+          :has-right-drawer="showDemandRightDrawer || showStandalone3DDesignDrawer"
+          @toggle-playback="wb.handle3DToggleQueuePlayback"
+          @seek-time="p => wb.handle3DSeekQueueTime(p.hour, p.minute)"
+          @toggle-traffic="wb.handle3DToggleTrafficPaused"
         />
       </section>
     </main>
@@ -662,39 +662,11 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .auth-checking-shell {
-  position: fixed;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--surface-page, #f1f5f9);
-  color: var(--text-secondary, #475569);
-  font-size: 13px;
-  font-weight: 500;
+  position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+  background: var(--surface-page, #f1f5f9); color: var(--text-secondary, #475569); font-size: 13px; font-weight: 500;
 }
-
 /* 全应用 Felt 全屏地图工作区：地图画布 100vw × 100vh 铺底，雾化导航栏与悬浮岛全部浮于画布上方 */
-.workspace-shell {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  min-height: 0;
-  padding: 0;
-}
-
-.center-map-column {
-  position: relative;
-  width: 100%;
-  height: 100%;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-.center-map-card {
-  flex: 1;
-  min-height: 0;
-  height: auto !important;
-}
+.workspace-shell { position: absolute; inset: 0; width: 100%; height: 100%; min-height: 0; padding: 0; }
+.center-map-column { position: relative; width: 100%; height: 100%; min-height: 0; display: flex; flex-direction: column; }
+.center-map-card { flex: 1; min-height: 0; height: auto !important; }
 </style>

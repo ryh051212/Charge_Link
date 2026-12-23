@@ -1288,6 +1288,48 @@ function summarizeGridGuns(detail, demandSnapshot) {
   }
 }
 
+export const DEMAND_GAP_TIERS = [
+  { id: 'underserved', label: '高需低供', color: '#dc2626' },
+  { id: 'blind', label: '高需盲区', color: '#f97316' },
+  { id: 'balanced', label: '高需高供', color: '#16a34a' },
+  { id: 'missing_guns', label: '枪数缺失', color: '#d97706' },
+  { id: 'low_demand', label: '低需区', color: '#94a3b8' },
+]
+
+// 一次性汇总全区需求与本地能力基准，供单格评估与全区供需分类统计共用（避免 O(N²) 重复扫描）
+function computeDemandServiceDistrictStats(demandSnapshot) {
+  const details = demandSnapshot?.detailsByGridId
+  let maxDemand = 0
+  let maxGuns = 0
+  let maxCapacity = 0
+  let demandSum = 0
+  let demandCount = 0
+  const supplyByGridId = new Map()
+  for (const [gridId, item] of details instanceof Map ? details.entries() : []) {
+    const dVal = item?.estimatedChargingVehicles
+    if (typeof dVal === 'number' && Number.isFinite(dVal) && dVal >= 0) {
+      if (dVal > maxDemand) maxDemand = dVal
+      demandSum += dVal
+      demandCount += 1
+    }
+    const itemSupply = summarizeGridGuns(item, demandSnapshot)
+    supplyByGridId.set(gridId, itemSupply)
+    if (itemSupply.guns != null && itemSupply.guns > maxGuns) {
+      maxGuns = itemSupply.guns
+    }
+    if (itemSupply.capacityVehicles != null && itemSupply.capacityVehicles > maxCapacity) {
+      maxCapacity = itemSupply.capacityVehicles
+    }
+  }
+  return {
+    maxDemand,
+    maxGuns,
+    maxCapacity,
+    meanDemand: demandCount > 0 ? demandSum / demandCount : null,
+    supplyByGridId,
+  }
+}
+
 // 供需双向对照天平模型（方案 B + 快慢充能力增强）：
 // - 存在站点功率与配变参数时，同单位对比「需求(辆/6h) vs 格内有效服务能力(辆/6h)」，并拆示快充 DC / 慢充 AC；
 // - 缺功率参数时退回每枪负担，严守 null ≠ 0，并对枪数保留 1 位小数消除浮点尾巴。
@@ -1305,7 +1347,9 @@ export function evaluateGridDemandServiceBalance(gridDetail, demandSnapshot, opt
   )
     ? rawDemand
     : null
-  const gridSupply = summarizeGridGuns(gridDetail, demandSnapshot)
+  const districtStats = options._districtStats || computeDemandServiceDistrictStats(demandSnapshot)
+  const gridSupply = (gridDetail?.gridId && districtStats.supplyByGridId.get(gridDetail.gridId))
+    || summarizeGridGuns(gridDetail, demandSnapshot)
   const {
     stationCount,
     guns,
@@ -1319,30 +1363,11 @@ export function evaluateGridDemandServiceBalance(gridDetail, demandSnapshot, opt
     capacityVehicles,
     stationMix,
   } = gridSupply
-  const details = demandSnapshot?.detailsByGridId
 
-  let maxDemand = demandVehicles ?? 0
-  let maxGuns = guns ?? 0
-  let maxCapacity = capacityVehicles ?? 0
-  let demandSum = 0
-  let demandCount = 0
-  for (const item of details instanceof Map ? details.values() : []) {
-    const dVal = item?.estimatedChargingVehicles
-    if (typeof dVal === 'number' && Number.isFinite(dVal) && dVal >= 0) {
-      if (dVal > maxDemand) maxDemand = dVal
-      demandSum += dVal
-      demandCount += 1
-    }
-    const itemSupply = summarizeGridGuns(item, demandSnapshot)
-    if (itemSupply.guns != null && itemSupply.guns > maxGuns) {
-      maxGuns = itemSupply.guns
-    }
-    if (itemSupply.capacityVehicles != null && itemSupply.capacityVehicles > maxCapacity) {
-      maxCapacity = itemSupply.capacityVehicles
-    }
-  }
-
-  const meanDemand = demandCount > 0 ? demandSum / demandCount : null
+  const maxDemand = Math.max(districtStats.maxDemand, demandVehicles ?? 0)
+  const maxGuns = Math.max(districtStats.maxGuns, guns ?? 0)
+  const maxCapacity = Math.max(districtStats.maxCapacity, capacityVehicles ?? 0)
+  const meanDemand = districtStats.meanDemand
   const demandPct = demandVehicles != null && maxDemand > 0
     ? Math.min(100, Math.round((demandVehicles / maxDemand) * 100))
     : (demandVehicles === 0 ? 0 : null)
@@ -1519,6 +1544,87 @@ export function evaluateGridDemandServiceBalance(gridDetail, demandSnapshot, opt
     tone,
     verdict,
     suggestSiting,
+  }
+}
+
+// 全区供需分类汇总（单一数据源入口，供左岛圆环、2D 卷帘图例与右抽屉共用）：
+// 严格区分 5 类（高需低供 / 高需盲区 / 高需高供 / 枪数缺失 / 低需区），严守 null ≠ 0。
+export function summarizeDemandServiceGaps(demandSnapshot, options = {}) {
+  const poisLoaded = Boolean(demandSnapshot?.poisLoaded)
+  const stationsLoaded = Boolean(demandSnapshot?.stationsLoaded)
+  const details = demandSnapshot?.detailsByGridId
+  const emptyCounts = Object.fromEntries(DEMAND_GAP_TIERS.map(tier => [tier.id, 0]))
+  const emptyTiers = DEMAND_GAP_TIERS.map(tier => ({
+    ...tier,
+    count: 0,
+    sharePct: 0,
+    gridIds: [],
+    firstGridId: '',
+  }))
+
+  if (!poisLoaded || !stationsLoaded || !(details instanceof Map)) {
+    return {
+      ready: false,
+      poisLoaded,
+      stationsLoaded,
+      totalGridCount: details instanceof Map ? details.size : 0,
+      meanDemand: null,
+      maxDemand: null,
+      maxGuns: null,
+      maxCapacity: null,
+      counts: emptyCounts,
+      tiers: emptyTiers,
+      byGridId: new Map(),
+    }
+  }
+
+  const districtStats = computeDemandServiceDistrictStats(demandSnapshot)
+  const byGridId = new Map()
+  const buckets = Object.fromEntries(DEMAND_GAP_TIERS.map(tier => [tier.id, []]))
+
+  for (const [gridId, detail] of details.entries()) {
+    const balance = evaluateGridDemandServiceBalance(detail, demandSnapshot, {
+      ...options,
+      _districtStats: districtStats,
+    })
+    byGridId.set(gridId, balance)
+    if (Object.hasOwn(buckets, balance.status)) {
+      buckets[balance.status].push({
+        gridId,
+        demandVehicles: typeof balance.demandVehicles === 'number' ? balance.demandVehicles : -1,
+      })
+    }
+  }
+
+  const totalGridCount = details.size
+  const counts = {}
+  const tiers = DEMAND_GAP_TIERS.map(tier => {
+    const items = buckets[tier.id]
+    items.sort((a, b) => b.demandVehicles - a.demandVehicles || a.gridId.localeCompare(b.gridId))
+    const gridIds = items.map(item => item.gridId)
+    const count = gridIds.length
+    counts[tier.id] = count
+    return {
+      ...tier,
+      count,
+      sharePct: totalGridCount > 0 ? Number(((count / totalGridCount) * 100).toFixed(1)) : 0,
+      gridIds,
+      firstGridId: gridIds[0] || '',
+    }
+  })
+
+  return {
+    ready: true,
+    poisLoaded: true,
+    stationsLoaded: true,
+    totalGridCount,
+    meanDemand: districtStats.meanDemand,
+    maxDemand: districtStats.maxDemand > 0 ? districtStats.maxDemand : null,
+    maxGuns: districtStats.maxGuns > 0 ? districtStats.maxGuns : null,
+    maxCapacity: districtStats.maxCapacity > 0 ? districtStats.maxCapacity : null,
+    counts,
+    tiers,
+    byGridId,
   }
 }
 

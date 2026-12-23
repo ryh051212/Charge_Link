@@ -37,6 +37,7 @@ import MapBasemapSwitcher from './MapBasemapSwitcher.vue'
 const Weidu3DCityCanvas = defineAsyncComponent(() => import('./Weidu3DCityCanvas.vue'))
 const Mini2DReferenceMap = defineAsyncComponent(() => import('./Mini2DReferenceMap.vue'))
 const SiteCurtainOverlay = defineAsyncComponent(() => import('../../sites/components/SiteCurtainOverlay.vue'))
+const DemandServiceCurtainOverlay = defineAsyncComponent(() => import('./DemandServiceCurtainOverlay.vue'))
 import { createDefault3DConfig, filterStationsInViewport } from '../models/map3dStyle.js'
 // 导入模板中用到的服务监控与选址常量/格式化函数
 import { formatStationShortTitle } from '../../service/models/serviceLiveStatus.js'
@@ -153,6 +154,19 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  // 需求分析 2D 供需对照与 S07 10 分钟泰森卷帘状态（由 App.vue 单一数据源下发）
+  demandCurtainOpen: {
+    type: Boolean,
+    default: false,
+  },
+  demandActiveGapTier: {
+    type: String,
+    default: '',
+  },
+  demandGapSummary: {
+    type: Object,
+    default: null,
+  },
 })
 
 const emit = defineEmits([
@@ -170,6 +184,8 @@ const emit = defineEmits([
   'change-site-map-mode',
   'select-site-zone',
   'exit-site-curtain',
+  'exit-demand-curtain',
+  'select-gap-tier',
   'inspect-site-impact',
   'pick-site-point',
   'scan-blank-spot',
@@ -177,6 +193,7 @@ const emit = defineEmits([
   'measure-state-change',
   'click-outside-study-area',
   '3d-pitch-change',
+  'scene-3d-context-change',
   'select-inbox-station',
   'select-3d-bay',
   'select-site-suggestion',
@@ -1596,7 +1613,10 @@ function scheduleSelectedGridProjection() {
   projectionRafId = requestAnimationFrame(() => {
     projectionRafId = null
     syncViewState()
-    if (isSitesTab.value && props.siteSelectionContext?.curtainOpen) {
+    if (
+      (isSitesTab.value && props.siteSelectionContext?.curtainOpen)
+      || (isDemandTab.value && !is3DMode.value && props.demandCurtainOpen)
+    ) {
       syncCurtainStageSize()
       curtainProjectionTick.value += 1
     }
@@ -1608,6 +1628,16 @@ function scheduleSelectedGridProjection() {
     }
   })
 }
+
+watch(
+  [() => props.demandCurtainOpen, isDemandTab, is3DMode, () => props.dayType, () => props.timePeriod],
+  ([open, demand, in3D]) => {
+    if (!open || !demand || in3D) return
+    syncCurtainStageSize()
+    curtainProjectionTick.value += 1
+    void loadServiceVoronoiData()
+  },
+)
 
 function resetDistrictView() {
   if (is3DMode.value) {
@@ -1755,6 +1785,34 @@ function set3DTopView() {
   weidu3dRef.value?.setStationTopView?.()
 }
 
+function seek3DQueueTime(hour, minuteOfHour) {
+  weidu3dRef.value?.seekQueueTime?.(hour, minuteOfHour)
+}
+
+function toggle3DQueuePlayback() {
+  weidu3dRef.value?.toggleQueuePlayback?.()
+}
+
+function toggle3DTrafficPaused() {
+  weidu3dRef.value?.toggleTrafficPaused?.()
+}
+
+function close3DStationDetail() {
+  weidu3dRef.value?.closeStationDetail?.()
+}
+
+function return3DToDistrict() {
+  weidu3dRef.value?.returnToDistrictView?.()
+}
+
+function clear3DSelectedBay() {
+  weidu3dRef.value?.clearSelectedBay?.()
+}
+
+function ensureServiceVoronoiLoaded() {
+  return loadServiceVoronoiData()
+}
+
 function focus3DStation(station) {
   if (!station) return
   if (is3DMode.value) {
@@ -1811,7 +1869,14 @@ defineExpose({
   set3DPitch,
   apply3DCameraPreset,
   select3DBay,
+  clear3DSelectedBay,
   set3DTopView,
+  seek3DQueueTime,
+  toggle3DQueuePlayback,
+  toggle3DTrafficPaused,
+  close3DStationDetail,
+  return3DToDistrict,
+  ensureServiceVoronoiLoaded,
   resetDistrictView,
   clearMeasurements,
   toggleSiteDemandHex,
@@ -2048,6 +2113,23 @@ onBeforeUnmount(() => {
         @inspect-station="payload => emit('inspect-site-impact', payload)"
       />
 
+      <!-- 需求分析 2D「需求六边形 ← 卷帘 → S07 10 分钟路网泰森」对照层（懒加载，仅 2D 生效） -->
+      <DemandServiceCurtainOverlay
+        v-if="isDemandTab && !is3DMode && props.demandCurtainOpen"
+        :active="true"
+        :project-point="projectWgs84ToContainer"
+        :viewport-tick="curtainProjectionTick"
+        :stage-width="curtainStageSize.w"
+        :stage-height="curtainStageSize.h"
+        :voronoi-payload="serviceVoronoiPayload"
+        :selected-grid="props.selectedGrid"
+        :grid-detail="selectedGridDetail"
+        :gap-summary="props.demandGapSummary"
+        :active-gap-tier="props.demandActiveGapTier"
+        :dark-theme="props.darkTheme"
+        @exit="emit('exit-demand-curtain')"
+      />
+
       <!-- 全画布浅灰/暗黑 3D 城市空间沙盘（首次切入 3D 时按需加载，之后常驻保活便于 2D/3D 无缝切换） -->
       <Weidu3DCityCanvas
         v-if="hasEntered3D"
@@ -2078,6 +2160,7 @@ onBeforeUnmount(() => {
         @pitch-change="pitch => emit('3d-pitch-change', pitch)"
         @zoom-change="handle3DZoomChange"
         @camera-change="handle3DCameraChange"
+        @scene-context-change="ctx => { if (!isInboxTab) emit('scene-3d-context-change', ctx) }"
         @select-station="handle3DSelectStation"
         @select-bay="payload => emit('select-3d-bay', payload)"
         @select-grid-at="handle3DSelectGridAt"
@@ -2594,7 +2677,26 @@ onBeforeUnmount(() => {
         </template>
 
         <template v-else-if="!serviceLegendCollapsed">
-          <div class="service-legend-section">
+          <div v-if="isDemandTab && !is3DMode && props.demandCurtainOpen && props.demandGapSummary?.ready" class="service-legend-section">
+            <span class="service-legend-title">供需对照分类</span>
+            <button
+              v-for="tier in props.demandGapSummary.tiers"
+              :key="tier.id"
+              type="button"
+              class="service-legend-entry is-toggle"
+              :class="{ 'is-muted': props.demandActiveGapTier && props.demandActiveGapTier !== tier.id }"
+              @click="emit('select-gap-tier', tier.id)"
+            >
+              <span class="service-legend-dot" :style="{ backgroundColor: tier.color }"></span>
+              <span>{{ tier.label }} ({{ tier.count }})</span>
+            </button>
+            <span class="service-legend-divider" aria-hidden="true"></span>
+            <span class="service-legend-entry">
+              <span class="service-legend-swatch is-voronoi-single"></span>
+              <span>S07 格内独占泰森</span>
+            </span>
+          </div>
+          <div v-else class="service-legend-section">
             <span v-if="boundaryVisible" class="service-legend-entry">
               <span class="service-legend-swatch is-boundary-swatch"></span>
               <span>{{ activeRegionName }}界</span>

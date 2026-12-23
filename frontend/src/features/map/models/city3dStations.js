@@ -350,6 +350,49 @@ export function buildQueueDay(stations, dayType, openFaultReports = [], serviceH
   return days
 }
 
+function buildStationBayItem({ station, common, live, twinGuns, bayIndex, hour }) {
+  const twinGun = twinGuns?.[bayIndex] || null
+  const { ratedPowerKw: fallbackKw, gunType: fallbackType } = gunInfo(station, bayIndex)
+  const gunType = twinGun ? (twinGun.kind === 'ac' ? '交流' : '直流') : fallbackType
+  const ratedPowerKw = twinGun?.ratedKw ?? fallbackKw
+  const bayCode = twinGun?.normCode || `${gunType === '交流' ? 'AC' : 'DC'}-${String(bayIndex + 1).padStart(2, '0')}`
+  const shortCode = formatShortBayCode(bayCode, bayIndex, gunType)
+
+  let bayState = 'closed'
+  if (twinGun?.liveLocked) {
+    bayState = 'locked'
+  } else if (!live.isOpen) {
+    bayState = 'closed'
+  } else if (twinGun?.state) {
+    bayState = twinGun.state
+  } else {
+    const chargingFallback = Math.floor((bayIndex + 1) * live.occupiedGuns / live.totalGuns) > Math.floor(bayIndex * live.occupiedGuns / live.totalGuns)
+    bayState = chargingFallback ? 'charging' : 'idle'
+  }
+
+  const socPct = bayState === 'charging'
+    ? (typeof twinGun?.socPct === 'number'
+      ? Math.round(twinGun.socPct)
+      : Math.round(computeVehicleSocFraction(common.stationId, bayIndex, hour) * 100))
+    : (bayState === 'occupied' && typeof twinGun?.socPct === 'number' ? Math.round(twinGun.socPct) : null)
+
+  return {
+    itemId: 'bay-' + (bayIndex + 1),
+    bayNumber: bayIndex + 1,
+    bayCode,
+    shortCode,
+    bayState,
+    liveLocked: Boolean(twinGun?.liveLocked),
+    ticketCode: twinGun?.ticketCode || '',
+    faultLabel: twinGun?.faultLabel || '',
+    ratedPowerKw,
+    gunType,
+    socPercent: socPct,
+    actualPowerKw: bayState === 'charging' && typeof twinGun?.actualPowerKw === 'number' ? Number(twinGun.actualPowerKw.toFixed(1)) : null,
+    remainingMinutes: bayState === 'charging' ? (twinGun?.remainingMinutes ?? null) : null,
+  }
+}
+
 function appendStationModel({
   station, point, placement, live, twinGuns, structures, vehicles, bayLabels, details, hour, page, detailed, closeupBays,
 }) {
@@ -390,49 +433,10 @@ function appendStationModel({
     const x = ((row === 0 ? i : i - firstRowCount) - (rowCount - 1) / 2) * 2.96
     const y = rows === 2 ? side * 5.25 : -0.65
     const chargerY = y + side * 2.82
-    const twinGun = twinGuns?.[bayIndex] || null
-    const { ratedPowerKw: fallbackKw, gunType: fallbackType } = gunInfo(station, bayIndex)
-    const gunType = twinGun ? (twinGun.kind === 'ac' ? '交流' : '直流') : fallbackType
-    const ratedPowerKw = twinGun?.ratedKw ?? fallbackKw
-    const bayCode = twinGun?.normCode || `${gunType === '交流' ? 'AC' : 'DC'}-${String(bayIndex + 1).padStart(2, '0')}`
-    const shortCode = formatShortBayCode(bayCode, bayIndex, gunType)
-
-    let bayState = 'closed'
-    if (twinGun?.liveLocked) {
-      bayState = 'locked'
-    } else if (!isOpen) {
-      bayState = 'closed'
-    } else if (twinGun?.state) {
-      bayState = twinGun.state
-    } else {
-      const chargingFallback = Math.floor((bayIndex + 1) * live.occupiedGuns / totalGuns) > Math.floor(bayIndex * live.occupiedGuns / totalGuns)
-      bayState = chargingFallback ? 'charging' : 'idle'
-    }
-
+    const item = buildStationBayItem({ station, common, live, twinGuns, bayIndex, hour })
+    const { itemId, bayCode, shortCode, bayState, ratedPowerKw, socPercent: socPct, liveLocked } = item
     const stStyle = BAY_3D_STATUS_STYLES[bayState] || BAY_3D_STATUS_STYLES.idle
-    const itemId = 'bay-' + (bayIndex + 1)
     const powerColor = ratedPowerKw ? STATION_3D_POWER_BANDS.find(([upper]) => ratedPowerKw <= upper)[1] : '#94a3b8'
-    const socPct = bayState === 'charging'
-      ? (typeof twinGun?.socPct === 'number'
-        ? Math.round(twinGun.socPct)
-        : Math.round(computeVehicleSocFraction(common.stationId, bayIndex, hour) * 100))
-      : (bayState === 'occupied' && typeof twinGun?.socPct === 'number' ? Math.round(twinGun.socPct) : null)
-
-    const item = {
-      itemId,
-      bayNumber: bayIndex + 1,
-      bayCode,
-      shortCode,
-      bayState,
-      liveLocked: Boolean(twinGun?.liveLocked),
-      ticketCode: twinGun?.ticketCode || '',
-      faultLabel: twinGun?.faultLabel || '',
-      ratedPowerKw,
-      gunType,
-      socPercent: socPct,
-      actualPowerKw: bayState === 'charging' && typeof twinGun?.actualPowerKw === 'number' ? Number(twinGun.actualPowerKw.toFixed(1)) : null,
-      remainingMinutes: bayState === 'charging' ? (twinGun?.remainingMinutes ?? null) : null,
-    }
     details.push({ ...item, stationId: common.stationId })
     const hit = { itemId, bayCode, bayState }
     // 精细模型与地图命中面共用本页枪位，避免切换时段或翻页后枪线错位。
@@ -451,7 +455,7 @@ function appendStationModel({
         bayState,
         shortStatus: bayState === 'charging' && socPct != null ? `${socPct}%` : stStyle.shortLabel,
         pillBg: stStyle.pillBg,
-        liveLocked: Boolean(twinGun?.liveLocked),
+        liveLocked,
       },
       geometry: { type: 'Point', coordinates: metersToLngLat(lng, lat, x * scale, (y - side * 2.95) * scale, heading) },
     })
@@ -549,6 +553,7 @@ export function buildLiveChargingStations3D({
   const bayLabels = []
   const details = []
   const closeupBays = []
+  let focusedAllBays = []
   const summary = {
     rawInputCount: stations?.length || 0,
     stationCount: physical.length,
@@ -624,6 +629,12 @@ export function buildLiveChargingStations3D({
       geometry: { type: 'Point', coordinates: placement?.center || coords },
     }
     points.push(point)
+    if (focused && live.totalGuns > 0) {
+      focusedAllBays = Array.from({ length: live.totalGuns }, (_, bayIndex) => ({
+        ...buildStationBayItem({ station, common: point.properties, live, twinGuns, bayIndex, hour: safeHour }),
+        stationId,
+      }))
+    }
     if (live.totalGuns <= 0 || (placements && !placement && !isProposed)) return point
     const visible = cutaway || (!indoor && (focused || canShowDetail(placement?.center || coords, detailBounds)))
     // 街区尺度用站点标记；地库只在打开剖视时生成实体。
@@ -676,7 +687,7 @@ export function buildLiveChargingStations3D({
   }
 
   return {
-    summary, details, closeupBays,
+    summary, details, closeupBays, focusedAllBays,
     stationPoints: { type: 'FeatureCollection', features: points },
     stationStructures: { type: 'FeatureCollection', features: structures },
     liveVehicles: { type: 'FeatureCollection', features: vehicles },

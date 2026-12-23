@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, ref, useId, watch } from 'vue'
 import {
   DAY_TYPE_LABELS,
   evaluateGridDemandServiceBalance,
@@ -14,6 +14,8 @@ import {
   createDefault3DConfig,
   merge3DConfig,
 } from '../models/map3dStyle.js'
+
+const Station3DDetailPanel = defineAsyncComponent(() => import('./Station3DDetailPanel.vue'))
 
 // Atlas × Felt 风格「需求分析」右侧按需滑出网格详情抽屉（336px，自适应内容高度）：
 // 1. 仅在选中六边形网格时于右侧滑出（不遮挡地图与右下角图例），集中呈现需求指数 Hero、核心 KPI、格内充电站清单与五类功能占比条；
@@ -56,6 +58,18 @@ const props = defineProps({
     type: Number,
     default: 56,
   },
+  demandCurtainOpen: {
+    type: Boolean,
+    default: false,
+  },
+  demandGapSummary: {
+    type: Object,
+    default: null,
+  },
+  scene3dContext: {
+    type: Object,
+    default: null,
+  },
 })
 
 const emit = defineEmits([
@@ -68,10 +82,22 @@ const emit = defineEmits([
   'update-3d-pitch',
   'apply-3d-preset',
   'reset-3d-config',
+  'select-3d-bay',
+  'set-3d-top-view',
+  'close-3d-station',
+  'return-3d-district',
 ])
 
-// 进入 3D 时默认展示「3D 设计」Tab；若已有选中网格则优先展示「格内信息」
-const activeSubTab = ref(props.is3dMode && !props.selectedGrid ? 'design3d' : 'grid')
+const focused3DStation = computed(() => (
+  props.is3dMode ? (props.scene3dContext?.focusedStation || null) : null
+))
+
+// 进入 3D 时：有聚焦站优先进「站内信息」，无聚焦站默认「3D 设计」；2D 默认「格内信息」
+const activeSubTab = ref(
+  props.is3dMode
+    ? (props.scene3dContext?.focusedStation ? 'station3d' : (props.selectedGrid ? 'grid' : 'design3d'))
+    : 'grid',
+)
 
 function openGridDetails() {
   activeSubTab.value = 'grid'
@@ -82,21 +108,46 @@ defineExpose({ openGridDetails })
 watch(
   () => props.is3dMode,
   (in3D) => {
-    activeSubTab.value = in3D && !props.selectedGrid ? 'design3d' : 'grid'
+    if (!in3D) {
+      activeSubTab.value = 'grid'
+    } else if (focused3DStation.value) {
+      activeSubTab.value = 'station3d'
+    } else {
+      activeSubTab.value = !props.selectedGrid ? 'design3d' : 'grid'
+    }
+  },
+)
+
+watch(
+  () => focused3DStation.value?.stationId || '',
+  (nextStationId) => {
+    if (!props.is3dMode) return
+    if (nextStationId) {
+      activeSubTab.value = 'station3d'
+    } else if (activeSubTab.value === 'station3d') {
+      activeSubTab.value = props.activeTab === 'demand' && props.selectedGrid ? 'grid' : 'design3d'
+    }
   },
 )
 
 watch(
   () => props.selectedGrid?.gridId || '',
   (nextGridId) => {
-    if (nextGridId && props.activeTab === 'demand') {
+    if (nextGridId && props.activeTab === 'demand' && !focused3DStation.value) {
       activeSubTab.value = 'grid'
     }
   },
 )
 
-const showSubTabBar = computed(() => props.is3dMode && props.activeTab === 'demand')
-const isShowing3DTab = computed(() => props.is3dMode && (activeSubTab.value === 'design3d' || props.activeTab !== 'demand'))
+const showSubTabBar = computed(() => (
+  props.is3dMode && (Boolean(focused3DStation.value) || props.activeTab === 'demand')
+))
+const isShowing3DStationTab = computed(() => (
+  props.is3dMode && Boolean(focused3DStation.value) && activeSubTab.value === 'station3d'
+))
+const isShowing3DTab = computed(() => (
+  props.is3dMode && !isShowing3DStationTab.value && (activeSubTab.value === 'design3d' || props.activeTab !== 'demand')
+))
 const resolved3DConfig = computed(() => merge3DConfig(props.map3dConfig))
 const activeBuildingModeDesc = computed(() => (
   BUILDING_COLOR_MODES.find(item => item.id === resolved3DConfig.value.buildingColorMode)?.description || ''
@@ -199,7 +250,13 @@ const rankText = computed(() => {
 })
 
 const relativeMetrics = computed(() => evaluateGridDistrictRelativeMetrics(props.gridDetail, props.demandSnapshot))
-const demandServiceBalance = computed(() => evaluateGridDemandServiceBalance(props.gridDetail, props.demandSnapshot))
+const demandServiceBalance = computed(() => {
+  const gid = props.gridDetail?.gridId
+  const cached = gid && props.demandGapSummary?.byGridId instanceof Map
+    ? props.demandGapSummary.byGridId.get(gid)
+    : null
+  return cached || evaluateGridDemandServiceBalance(props.gridDetail, props.demandSnapshot)
+})
 const stationCount = computed(() => relativeMetrics.value.pressure.stationCount)
 const stationsReady = computed(() => stationCount.value != null)
 const stationList = computed(() => stationsReady.value ? props.gridDetail.stations : [])
@@ -348,6 +405,9 @@ watch([
   () => props.selectedGrid?.gridId, () => props.gridDetail?.pois,
   () => props.activeTab, () => props.is3dMode, activeSubTab,
 ], resetGridPoiCategory)
+watch(() => props.demandCurtainOpen, (open) => {
+  if (open) resetGridPoiCategory()
+})
 onBeforeUnmount(resetGridPoiCategory)
 
 const totalPoiInBreakdown = computed(() => {
@@ -398,7 +458,16 @@ const periodLabel = computed(() => (
 
     <header class="drawer-head">
       <div class="drawer-identity">
-        <template v-if="isShowing3DTab">
+        <template v-if="isShowing3DStationTab && focused3DStation">
+          <div class="drawer-title-row">
+            <span class="hex-chip is-3d">站内信息</span>
+            <span class="dom-badge">{{ focused3DStation.totalGuns }} 枪</span>
+          </div>
+          <p class="drawer-sub">
+            {{ props.scene3dContext?.summary?.hourLabel ? `情景 ${props.scene3dContext.summary.hourLabel}` : periodLabel }}
+          </p>
+        </template>
+        <template v-else-if="isShowing3DTab">
           <div class="drawer-title-row">
             <span class="hex-chip is-3d">3D 设计</span>
             <span class="dom-badge">{{ props.activeTab === 'demand' ? '建筑融合' : '建筑外观' }}</span>
@@ -439,7 +508,7 @@ const periodLabel = computed(() => (
       </button>
     </header>
 
-    <!-- 进入 3D 界面时，在同一个侧边栏顶部提供极简 Tab 切换：3D 设计 | 格内信息 -->
+    <!-- 进入 3D 界面时，在同一个侧边栏顶部提供极简 Tab 切换：3D 设计 | 站内信息（或格内信息） -->
     <div v-if="showSubTabBar" class="drawer-tab-bar" role="tablist" aria-label="右侧侧边栏切换">
       <button
         type="button"
@@ -452,6 +521,18 @@ const periodLabel = computed(() => (
         3D 设计
       </button>
       <button
+        v-if="focused3DStation"
+        type="button"
+        role="tab"
+        class="drawer-tab-btn"
+        :class="{ 'is-active': activeSubTab === 'station3d' }"
+        :aria-selected="activeSubTab === 'station3d'"
+        @click="activeSubTab = 'station3d'"
+      >
+        站内信息
+      </button>
+      <button
+        v-else
         type="button"
         role="tab"
         class="drawer-tab-btn"
@@ -464,8 +545,25 @@ const periodLabel = computed(() => (
       </button>
     </div>
 
+    <!-- Tab C：3D 单站近景「站内信息」（独立组件，避免继续撑大 DemandGridDrawer） -->
+    <div v-if="isShowing3DStationTab && focused3DStation" class="drawer-scroll">
+      <Station3DDetailPanel
+        :station="focused3DStation"
+        :bays="props.scene3dContext?.focusedAllBays || []"
+        :selected-item="props.scene3dContext?.selectedItem || null"
+        :cutaway-active="Boolean(props.scene3dContext?.cutawayActive)"
+        :simulation-active="Boolean(props.scene3dContext?.simulationActive)"
+        :has-placement="Boolean(props.scene3dContext?.hasPlacement)"
+        :hour-label="props.scene3dContext?.summary?.hourLabel || ''"
+        @select-bay="payload => emit('select-3d-bay', payload)"
+        @set-top-view="emit('set-3d-top-view')"
+        @restore-building="emit('close-3d-station')"
+        @return-district="emit('return-3d-district')"
+      />
+    </div>
+
     <!-- Tab A：3D 设计面板（建筑外观 + 饼盘高亮 + 建模文件图层 + 视角光照） -->
-    <div v-if="isShowing3DTab" class="drawer-scroll design3d-scroll">
+    <div v-else-if="isShowing3DTab" class="drawer-scroll design3d-scroll">
       <!-- 1. 建筑物外观与配色 -->
       <section class="design3d-card">
         <div class="design3d-head">
@@ -767,7 +865,7 @@ const periodLabel = computed(() => (
       </section>
 
       <!-- 1.5 单格本地供需能力快照（右侧色块直接区分直流快充 DC / 交流慢充 AC；详细分轨数值 Hover 展示） -->
-      <section class="drawer-section balance-section" aria-label="单格本地供需快照">
+      <section class="drawer-section balance-section" :class="{ 'is-curtain-focus': props.demandCurtainOpen }" aria-label="单格本地供需快照">
         <div class="section-head">
           <h3 class="section-title" :title="demandServiceBalance.scopeLabel">
             供需对照 · 本地能力
@@ -910,9 +1008,14 @@ const periodLabel = computed(() => (
               </span>
               <span class="metric-content">
                 <span>{{ metricNames[key] }}</span>
-                <span v-if="metric.level" class="energy-bars" :class="`lv-${metric.level}`" aria-hidden="true">
-                  <i v-for="n in 4" :key="n" :class="[`s${n}`, { 'is-on': n <= metric.level }]"></i>
-                  <i class="tier-dot"></i>
+                <span v-if="metric.level" class="metric-val-row">
+                  <span class="energy-bars" :class="`lv-${metric.level}`" aria-hidden="true">
+                    <i v-for="n in 4" :key="n" :class="[`s${n}`, { 'is-on': n <= metric.level }]"></i>
+                    <i class="tier-dot"></i>
+                  </span>
+                  <strong class="metric-direct-num">
+                    {{ key === 'owners' ? formatMetric(metric.value, '辆') : formatMetric(metric.value, '辆/站') }}
+                  </strong>
                 </span>
                 <span v-else-if="metric.status === 'zero_station'" class="zero-station-symbol">无站空白</span>
                 <strong v-else>—</strong>
@@ -1078,8 +1181,8 @@ const periodLabel = computed(() => (
         </ul>
       </section>
 
-      <!-- 4. 五类功能构成：100% 胶囊分段占比条 + 交互式标签矩阵 -->
-      <section v-if="categoryBreakdown.length > 0" class="drawer-section" :class="{ 'has-grid-pois': activePoiCategoryId }">
+      <!-- 4. 五类功能构成：100% 胶囊分段占比条 + 交互式标签矩阵（开启 2D 泰森卷帘时隐藏并清空 POI 高亮） -->
+      <section v-if="categoryBreakdown.length > 0 && !props.demandCurtainOpen" class="drawer-section" :class="{ 'has-grid-pois': activePoiCategoryId }">
         <div class="section-head">
           <h3 class="section-title">
             <svg class="sec-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
@@ -1171,6 +1274,26 @@ const periodLabel = computed(() => (
 .grid-analysis-links button:hover {
   background: rgba(37, 99, 235, 0.14);
 }
+.balance-section.is-curtain-focus {
+  border-color: rgba(109, 40, 217, 0.34);
+  box-shadow: 0 0 0 2px rgba(109, 40, 217, 0.1);
+  transition: border-color 200ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.metric-val-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.metric-direct-num {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-primary, #0f172a);
+  white-space: nowrap;
+}
+
 .grid-drawer {
   position: absolute;
   top: var(--nav-float-offset, 60px);

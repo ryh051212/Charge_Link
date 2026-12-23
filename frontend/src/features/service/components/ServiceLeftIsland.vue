@@ -106,6 +106,14 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  autoCollapsed3d: {
+    type: Boolean,
+    default: false,
+  },
+  focusedStation3d: {
+    type: Object,
+    default: null,
+  },
 })
 
 const emit = defineEmits([
@@ -118,6 +126,7 @@ const emit = defineEmits([
   'select-basemap',
   'toggle-3d',
   'open-inbox',
+  'expand-3d-left',
 ])
 
 // 默认停留在「全区总览」，与「站点清单」互换位置
@@ -128,6 +137,12 @@ const panelTabs = [
 ]
 const activeTab = ref('overview')
 const collapsed = ref(false)
+const isCollapsed = computed(() => collapsed.value || Boolean(props.autoCollapsed3d))
+
+function handleExpandIsland() {
+  collapsed.value = false
+  if (props.autoCollapsed3d) emit('expand-3d-left')
+}
 const searchQuery = ref('')
 const siteFilter = ref('all') // 'all' | 'high_load' | 'closed' | 'congested'
 const hoveredGaugeKey = ref(null)
@@ -590,15 +605,25 @@ function openFilteredSites(filterKey) {
 <template>
   <!-- 收起态：左上角 Felt 雾化悬浮胶囊，释放 100% 地图视野 -->
   <button
-    v-if="collapsed"
+    v-if="isCollapsed"
     type="button"
     class="island-collapsed-pill"
-    aria-label="展开服务监控面板"
-    @click="collapsed = false"
+    :aria-label="props.autoCollapsed3d && props.focusedStation3d ? '展开服务监控左栏（单站锁定）' : '展开服务监控面板'"
+    @click="handleExpandIsland"
   >
-    <span class="brand-dot" aria-hidden="true"></span>
-    <span class="pill-title">服务监控</span>
-    <span class="pill-meta">在服 {{ overview.inServiceCount }}/{{ overview.total }}</span>
+    <span
+      class="brand-dot"
+      :style="props.autoCollapsed3d && props.focusedStation3d ? { backgroundColor: props.focusedStation3d.color || '#10b981' } : undefined"
+      aria-hidden="true"
+    ></span>
+    <template v-if="props.autoCollapsed3d && props.focusedStation3d">
+      <span class="pill-title" :title="props.focusedStation3d.name">{{ props.focusedStation3d.name }}</span>
+      <span class="pill-meta">在充 {{ props.focusedStation3d.occupiedGuns }} / 空闲 {{ props.focusedStation3d.freeGuns }}</span>
+    </template>
+    <template v-else>
+      <span class="pill-title">服务监控</span>
+      <span class="pill-meta">在服 {{ overview.inServiceCount }}/{{ overview.total }}</span>
+    </template>
     <span class="pill-chevron" aria-hidden="true">›</span>
   </button>
 

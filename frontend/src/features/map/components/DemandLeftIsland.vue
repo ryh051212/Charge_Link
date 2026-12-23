@@ -51,6 +51,26 @@ const props = defineProps({
     type: Number,
     default: null,
   },
+  gapSummary: {
+    type: Object,
+    default: null,
+  },
+  activeGapTier: {
+    type: String,
+    default: '',
+  },
+  curtainOpen: {
+    type: Boolean,
+    default: false,
+  },
+  autoCollapsed3d: {
+    type: Boolean,
+    default: false,
+  },
+  focusedStation3d: {
+    type: Object,
+    default: null,
+  },
 })
 
 const emit = defineEmits([
@@ -69,6 +89,9 @@ const emit = defineEmits([
   'retry-pois',
   'retry-stations',
   'focus-coords',
+  'toggle-curtain',
+  'select-gap-tier',
+  'expand-3d-left',
 ])
 
 // 统一的 Atlas × Felt 现代冷色编辑调色板（自动响应浅色/Atlas暗夜黑 CSS 变量切换）
@@ -82,10 +105,13 @@ const EDITORIAL_RING_PALETTE = {
 
 const panelTabs = [
   { value: 'overview', label: '需求概览' },
+  { value: 'balance', label: '供需对照' },
   { value: 'layers', label: '图层参数' },
 ]
 const activeTab = ref('overview')
 const collapsed = ref(false)
+const isCollapsed = computed(() => collapsed.value || Boolean(props.autoCollapsed3d))
+const hoveredGapTierId = ref('')
 const hotGridOpen = ref(false)
 const hotGridToggleRef = ref(null)
 const hotGridDrawerRef = ref(null)
@@ -161,6 +187,14 @@ function handleHotGridEscape(event) {
 watch([activeTab, collapsed], () => {
   hotGridOpen.value = false
 })
+watch(() => props.autoCollapsed3d, (autoHide) => {
+  if (autoHide) hotGridOpen.value = false
+})
+
+function handleExpandIsland() {
+  collapsed.value = false
+  if (props.autoCollapsed3d) emit('expand-3d-left')
+}
 
 onMounted(() => {
   document.addEventListener('click', handleDocumentClick)
@@ -399,6 +433,36 @@ const ringStationSubtext = computed(() => {
   return totalSt != null ? `${totalSt} 座在册站` : ''
 })
 
+// ==================== 供需对照 Tab：原位 196px 分段圆环（与 2D 泰森卷帘共用单一数据源） ====================
+const gapTiers = computed(() => props.gapSummary?.tiers || [])
+const positiveGapTiers = computed(() => gapTiers.value.filter(tier => tier.count > 0))
+const singleFullGapTier = computed(() => (
+  props.gapSummary?.ready && positiveGapTiers.value.length === 1 ? positiveGapTiers.value[0] : null
+))
+const gapRingArcs = computed(() => {
+  if (!props.gapSummary?.ready || !props.gapSummary.totalGridCount) return []
+  const items = positiveGapTiers.value
+  if (items.length <= 1) return []
+  const total = props.gapSummary.totalGridCount
+  const gapDeg = items.length >= 4 ? 8.4 : 7.0
+  let cursor = -90
+  return items.map(item => {
+    const rawSweep = (item.count / total) * 360
+    const pad = Math.min(gapDeg / 2, rawSweep * 0.28)
+    const startDeg = cursor + pad
+    const endDeg = Math.max(startDeg + 1.2, cursor + rawSweep - pad)
+    cursor += rawSweep
+    return {
+      ...item,
+      path: buildRoundedArcPath(RING_CX, RING_CY, RING_R, startDeg, endDeg),
+    }
+  })
+})
+const highlightedGapTier = computed(() => {
+  const id = hoveredGapTierId.value || props.activeGapTier
+  return id ? gapTiers.value.find(tier => tier.id === id) || null : null
+})
+
 function formatVehicles(val) {
   if (typeof val !== 'number' || !Number.isFinite(val)) return '—'
   if (val >= 1000) return val.toLocaleString('zh-CN', { maximumFractionDigits: 0 })
@@ -562,17 +626,28 @@ function handleHexRangeInput(event) {
 </script>
 
 <template>
-  <!-- 收起态：左上角 Felt 雾化悬浮胶囊 -->
+  <!-- 收起态：左上角 Felt 雾化悬浮胶囊（3D 单站自动收起态展示当前站摘要，点击手动展开一次锁定） -->
   <button
-    v-if="collapsed"
+    v-if="isCollapsed"
     type="button"
     class="island-collapsed-pill"
-    aria-label="展开需求分析面板"
-    @click="collapsed = false"
+    :class="{ 'is-3d-station-pill': props.autoCollapsed3d && props.focusedStation3d }"
+    :aria-label="props.autoCollapsed3d && props.focusedStation3d ? '展开需求分析左栏（单站锁定）' : '展开需求分析面板'"
+    @click="handleExpandIsland"
   >
-    <span class="brand-dot" aria-hidden="true"></span>
-    <span class="pill-title">需求分析</span>
-    <span class="pill-meta">{{ hexGridStats?.cellCount ?? '—' }} 格 · {{ ctx.stationTotalCount ?? 0 }} 站</span>
+    <span
+      class="brand-dot"
+      :style="props.autoCollapsed3d && props.focusedStation3d ? { backgroundColor: props.focusedStation3d.color || '#10b981' } : undefined"
+      aria-hidden="true"
+    ></span>
+    <template v-if="props.autoCollapsed3d && props.focusedStation3d">
+      <span class="pill-title pill-station-name" :title="props.focusedStation3d.name">{{ props.focusedStation3d.name }}</span>
+      <span class="pill-meta">在充 {{ props.focusedStation3d.occupiedGuns }} / 空闲 {{ props.focusedStation3d.freeGuns }}</span>
+    </template>
+    <template v-else>
+      <span class="pill-title">需求分析</span>
+      <span class="pill-meta">{{ hexGridStats?.cellCount ?? '—' }} 格 · {{ ctx.stationTotalCount ?? 0 }} 站</span>
+    </template>
     <span class="pill-chevron" aria-hidden="true">›</span>
   </button>
 
@@ -614,6 +689,9 @@ function handleHexRangeInput(event) {
             <circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.35" />
             <circle cx="7" cy="7" r="1.8" stroke="currentColor" stroke-width="1.2" />
           </svg>
+          <svg v-else-if="item.value === 'balance'" class="tab-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+            <path d="M7 2v10M2.2 5.2h9.6M3.4 9.5l1.6-4.3 1.6 4.3M7.4 9.5 9 5.2l1.6 4.3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
           <svg v-else class="tab-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
             <path d="M7 2.2 12 4.9 7 7.6 2 4.9 7 2.2Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
             <path d="M2.2 7.8 7 10.4l4.8-2.6" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
@@ -625,6 +703,10 @@ function handleHexRangeInput(event) {
 
     <!-- Tab 1: 需求概览（无框 Felt 流体结构：检索 + 196px 圆头大圆环 + 24h 柱线融合走势） -->
     <div v-if="activeTab === 'overview'" class="overview-flow">
+      <div v-if="ctx.is3DMode" class="mode3d-station-banner" role="status">
+        <span>3D 全区站点口径 · 在册 {{ ctx.stationTotalCount ?? '—' }} 站</span>
+        <small>放大至单站自动收起左栏</small>
+      </div>
       <section
         v-if="props.operationalImpact?.hasAnyImpact"
         class="demand-ops-fold"
@@ -949,7 +1031,133 @@ function handleHexRangeInput(event) {
       </section>
     </div>
 
-    <!-- Tab 2: 图层参数 -->
+    <!-- Tab 2: 供需对照（196px 供需分类大圆环 + 2D S07 10 分钟泰森卷帘入口，共用单一数据源） -->
+    <div v-else-if="activeTab === 'balance'" class="overview-flow">
+      <section class="gap-curtain-card" aria-label="2D 泰森卷帘对照控制">
+        <div class="gap-curtain-head">
+          <strong>S07 10 分钟路网泰森卷帘</strong>
+          <span class="gap-curtain-tag">{{ props.curtainOpen ? '对照中' : '2D 专属' }}</span>
+        </div>
+        <p class="gap-curtain-desc">
+          {{ ctx.is3DMode
+            ? '3D 模式下暂不支持 2D 泰森卷帘，请先切回 2D 平面地图。'
+            : '左屏保留需求热力，右屏对照 S07 10 分钟路网泰森独占块与邻站边界。' }}
+        </p>
+        <button
+          type="button"
+          class="gap-curtain-btn"
+          :class="{ 'is-active': props.curtainOpen }"
+          :disabled="Boolean(ctx.is3DMode)"
+          @click="emit('toggle-curtain')"
+        >
+          {{ props.curtainOpen ? '退出 S07 泰森卷帘' : '开启 S07 泰森卷帘对照' }}
+        </button>
+      </section>
+
+      <section class="editorial-block" aria-label="全区供需分类占比">
+        <div class="block-head">
+          <div class="block-title-group">
+            <h3 class="block-title">供需平衡分类</h3>
+            <span v-if="props.activeGapTier" class="context-pill is-grid">已筛选</span>
+          </div>
+          <span class="block-subtle-meta">{{ dayTypeLabel }} · {{ timePeriodLabel }}</span>
+        </div>
+
+        <div class="hero-ring-stage">
+          <svg
+            class="hero-ring-svg"
+            viewBox="0 0 216 216"
+            role="img"
+            aria-label="全区网格供需对照五类占比圆环"
+          >
+            <circle :cx="RING_CX" :cy="RING_CY" r="98" fill="none" stroke="rgba(15, 23, 42, 0.055)" stroke-width="1" stroke-dasharray="2 4" />
+            <circle :cx="RING_CX" :cy="RING_CY" :r="RING_R" fill="none" stroke="rgba(15, 23, 42, 0.055)" stroke-width="13.5" />
+            <circle :cx="RING_CX" :cy="RING_CY" r="65" fill="rgba(255, 255, 255, 0.34)" stroke="rgba(255, 255, 255, 0.72)" stroke-width="1" />
+
+            <circle
+              v-if="singleFullGapTier"
+              :cx="RING_CX"
+              :cy="RING_CY"
+              :r="RING_R"
+              fill="none"
+              :stroke="singleFullGapTier.color"
+              stroke-width="13.5"
+              class="ring-arc is-clickable"
+              :class="{ 'is-hovered': highlightedGapTier?.id === singleFullGapTier.id }"
+              @mouseenter="hoveredGapTierId = singleFullGapTier.id"
+              @mouseleave="hoveredGapTierId = ''"
+              @click="emit('select-gap-tier', singleFullGapTier.id)"
+            />
+
+            <path
+              v-for="arc in gapRingArcs"
+              :key="`gap-${arc.id}`"
+              :d="arc.path"
+              fill="none"
+              :stroke="arc.color"
+              stroke-linecap="round"
+              class="ring-arc is-clickable"
+              :class="{
+                'is-hovered': highlightedGapTier?.id === arc.id,
+                'is-dimmed': highlightedGapTier && highlightedGapTier.id !== arc.id,
+              }"
+              @mouseenter="hoveredGapTierId = arc.id"
+              @mouseleave="hoveredGapTierId = ''"
+              @click="emit('select-gap-tier', arc.id)"
+            >
+              <title>{{ arc.label }}：{{ arc.count }} 格（{{ arc.sharePct.toFixed(1) }}%）</title>
+            </path>
+          </svg>
+
+          <div class="hero-ring-center">
+            <template v-if="!props.gapSummary?.ready">
+              <strong class="ring-num is-muted">待就绪</strong>
+              <span class="ring-sub">等待需求与站表</span>
+            </template>
+            <template v-else-if="highlightedGapTier">
+              <span class="ring-kicker">
+                <i class="kicker-dot" :style="{ backgroundColor: highlightedGapTier.color }"></i>
+                <span>{{ highlightedGapTier.label }}</span>
+              </span>
+              <strong class="ring-num">{{ highlightedGapTier.count }}<small>格</small></strong>
+              <span class="ring-sub">占 {{ highlightedGapTier.sharePct.toFixed(1) }}%</span>
+            </template>
+            <template v-else>
+              <span class="ring-kicker">全区分析网格</span>
+              <strong class="ring-num">{{ props.gapSummary.totalGridCount }}</strong>
+              <span class="ring-sub">点击分片聚焦首格</span>
+            </template>
+          </div>
+        </div>
+
+        <ul class="clean-legend" aria-label="供需对照五类网格计数">
+          <li
+            v-for="tier in gapTiers"
+            :key="tier.id"
+            class="clean-legend-row is-clickable"
+            :class="{
+              'is-hovered': highlightedGapTier?.id === tier.id,
+              'is-dimmed': highlightedGapTier && highlightedGapTier.id !== tier.id,
+              'is-selected-tier': props.activeGapTier === tier.id,
+            }"
+            @mouseenter="hoveredGapTierId = tier.id"
+            @mouseleave="hoveredGapTierId = ''"
+            @click="emit('select-gap-tier', tier.id)"
+          >
+            <span class="cl-left">
+              <span class="cl-swatch" :style="{ backgroundColor: tier.color }"></span>
+              <span class="cl-name">{{ tier.label }}</span>
+            </span>
+            <span class="cl-right">
+              <span class="cl-val">{{ props.gapSummary?.ready ? `${tier.count} 格` : '—' }}</span>
+              <strong class="cl-pct">{{ props.gapSummary?.ready ? `${tier.sharePct.toFixed(1)}%` : '' }}</strong>
+            </span>
+          </li>
+        </ul>
+      </section>
+    </div>
+
+    <!-- Tab 3: 图层参数 -->
     <div v-else class="tab-panel is-scroll">
       <section class="island-section">
         <div class="section-head">
@@ -1129,6 +1337,100 @@ function handleHexRangeInput(event) {
 .pill-chevron {
   font-size: 15px;
   color: #64748b;
+}
+
+.mode3d-station-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: rgba(37, 99, 235, 0.08);
+  border: 1px solid rgba(37, 99, 235, 0.18);
+  font-size: 11px;
+  font-weight: 600;
+  color: #1d4ed8;
+}
+
+.mode3d-station-banner small {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-secondary, #64748b);
+}
+
+.gap-curtain-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(109, 40, 217, 0.2);
+  background: rgba(109, 40, 217, 0.05);
+}
+
+.gap-curtain-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-primary, #0f172a);
+}
+
+.gap-curtain-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(109, 40, 217, 0.12);
+  color: #6d28d9;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.gap-curtain-desc {
+  margin: 0;
+  font-size: 10.8px;
+  line-height: 1.45;
+  color: var(--text-secondary, #64748b);
+}
+
+.gap-curtain-btn {
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid rgba(109, 40, 217, 0.34);
+  background: #6d28d9;
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease;
+}
+
+.gap-curtain-btn.is-active {
+  background: rgba(109, 40, 217, 0.14);
+  color: #6d28d9;
+}
+
+.gap-curtain-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ring-arc.is-clickable,
+.clean-legend-row.is-clickable {
+  cursor: pointer;
+}
+
+.clean-legend-row.is-selected-tier {
+  background: rgba(109, 40, 217, 0.08);
+  border-radius: 6px;
+}
+
+.pill-station-name {
+  max-width: 148px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .left-island {

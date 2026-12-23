@@ -135,6 +135,7 @@ const emit = defineEmits([
   'pitch-change',
   'zoom-change',
   'camera-change',
+  'scene-context-change',
   'select-station',
   'select-bay',
   'select-grid-at',
@@ -146,6 +147,7 @@ const emit = defineEmits([
 const containerRef = ref(null)
 const ready = ref(false)
 const loading = ref(false)
+const currentMapZoom = ref(13.8)
 const hoveredStationId = ref('')
 const hoveredIndoorId = ref('')
 const focusedDetail = ref(null)
@@ -347,15 +349,14 @@ const detailModel = computed(() => {
   if (!placement || !bays.length) return null
   return { placement, bays, stationId: focusedStation.value.stationId }
 })
-const visibleStation = computed(() => focusedStation.value || stationPointsById.value.get(hoveredStationId.value)?.properties)
-const selectedItem = computed(() => liveStations3D.value.details.find(item => (
-  item.stationId === focusedDetail.value?.stationId && item.itemId === selectedItemId.value
-)))
-const focusedBayCount = computed(() => liveStations3D.value.details.filter(item => (
-  item.stationId === focusedDetail.value?.stationId && item.bayNumber
-)).length)
-const focusedFirstBay = computed(() => (focusedDetail.value?.page || 0) * STATION_BAYS_PER_PAGE + 1)
-const focusedLastBay = computed(() => focusedFirstBay.value + focusedBayCount.value - 1)
+const selectedItem = computed(() => {
+  const sid = focusedDetail.value?.stationId
+  const itemId = selectedItemId.value
+  if (!sid || !itemId) return null
+  return liveStations3D.value.details.find(item => item.stationId === sid && item.itemId === itemId)
+    || liveStations3D.value.focusedAllBays?.find(item => item.stationId === sid && item.itemId === itemId)
+    || null
+})
 
 // 新增选址缓冲区（暖橙 3D 光幕）与待建设蓝区（3D 台地）GeoJSON
 const siteBuffer3D = computed(() => {
@@ -1054,17 +1055,6 @@ const stationHitLayers = [
   'stations-vehicles-3d', 'station-vehicle-hit', 'stations-structures-3d',
   'station-bay-numbers', 'stations-point-dot', 'stations-point-halo',
 ]
-const bayBoardLabels = {
-  charging: '充电中',
-  idle: '空闲可用',
-  free: '空闲可用',
-  occupied: '停充占位',
-  fault: '设备故障',
-  locked: '实况封锁',
-  offline: '终端失联',
-  closed: '停用闭站',
-  queue: '排队等候',
-}
 
 function getStationHits(point) {
   return map.queryRenderedFeatures(point, { layers: stationHitLayers })
@@ -1112,14 +1102,6 @@ function closeStationDetail() {
   focusedDetail.value = null
   selectedItemId.value = ''
   clearHover()
-}
-
-function changeBayPage(offset) {
-  if (!focusedDetail.value) return
-  const next = focusedDetail.value.page + offset
-  if (next < 0 || next * STATION_BAYS_PER_PAGE >= focusedStation.value.totalGuns) return
-  focusedDetail.value = { ...focusedDetail.value, page: next }
-  selectedItemId.value = ''
 }
 
 function setStationTopView() {
@@ -1394,12 +1376,16 @@ function ensureMapInitialized(startCamera = null) {
 
   map.on('zoom', () => {
     if (!map) return
-    emit('zoom-change', map.getZoom())
+    const z = map.getZoom()
+    currentMapZoom.value = z
+    emit('zoom-change', z)
   })
 
   map.on('moveend', () => {
     if (map) {
-      emit('zoom-change', map.getZoom())
+      const z = map.getZoom()
+      currentMapZoom.value = z
+      emit('zoom-change', z)
       emitCameraSnapshot()
     }
     updateDetailBounds()
@@ -1415,7 +1401,9 @@ function ensureMapInitialized(startCamera = null) {
   map.on('load', () => {
     ready.value = true
     loading.value = false
-    emit('zoom-change', map.getZoom())
+    const z = map.getZoom()
+    currentMapZoom.value = z
+    emit('zoom-change', z)
     emit('pitch-change', map.getPitch())
     emitCameraSnapshot()
     apply3DThemePalette()
@@ -1952,6 +1940,58 @@ function selectBayByNumber(stationId, bayNumber) {
   selectedItemId.value = `bay-${num}`
 }
 
+function clearSelectedBay() {
+  selectedItemId.value = ''
+}
+
+function toggleTrafficPaused() {
+  trafficPaused.value = !trafficPaused.value
+}
+
+function returnToDistrictView() {
+  closeStationDetail()
+  resetDistrict()
+}
+
+// 非嵌入式主工作台才向父层上报 3D 场景态势（严格保持 :embedded="true" 协同台零副作用）
+const sceneContextSnapshot = computed(() => {
+  if (props.embedded) return null
+  const focused = focusedStation.value || null
+  return {
+    active: props.active,
+    ready: ready.value,
+    regionId: props.regionId,
+    simulationActive: simulationActive.value,
+    zoom: currentMapZoom.value,
+    summary: liveStations3D.value.summary,
+    focusedStation: focused,
+    cutawayActive: Boolean(focused && cutawayStationId.value === focused.stationId),
+    focusedAllBays: liveStations3D.value.focusedAllBays || [],
+    selectedItem: selectedItem.value || null,
+    selectedItemId: selectedItemId.value,
+    hasPlacement: Boolean(focused && stationPlacements.value?.placements?.has(focused.stationId)),
+    queue: {
+      playing: playing.value,
+      minute: minute.value,
+      activeHour: props.activeHour,
+      dayType: props.dayType,
+      trend: queueTrend.value,
+      trafficPaused: trafficPaused.value,
+      trafficCount: trafficCars.value.length,
+      roadsLayerVisible: props.map3dConfig?.modelLayers?.roads !== false,
+    },
+  }
+})
+
+watch(
+  sceneContextSnapshot,
+  (snapshot) => {
+    if (props.embedded || !snapshot) return
+    emit('scene-context-change', snapshot)
+  },
+  { immediate: true },
+)
+
 defineExpose({
   enterFrom2DCamera,
   easeToFlatForExit,
@@ -1962,8 +2002,13 @@ defineExpose({
   setPitch,
   setCameraView,
   selectBayByNumber,
+  clearSelectedBay,
   closeStationDetail,
+  returnToDistrictView,
   setStationTopView,
+  seekQueueTime: seekTime,
+  toggleQueuePlayback: togglePlayback,
+  toggleTrafficPaused,
   applyCameraPreset,
   resetNorth,
   resetDistrict,
@@ -1987,10 +2032,42 @@ defineExpose({
       <span>{{ props.darkMode ? `正在切换至${props.regionId === 'weidu' ? '魏都区' : '当前研究区'}暗夜 3D 实景模型…` : `正在切换至${props.regionId === 'weidu' ? '魏都区' : '当前研究区'}浅灰 3D 实景模型…` }}</span>
     </div>
 
-    <!-- 顶部居中轻量实时在充车辆态势徽标（不遮挡已有左右浮岛，支持一键近景飞览在充站） -->
-    <div v-if="props.active && ready && !props.embedded" class="city3d-live-badge" :class="{ 'is-dark': props.darkMode }" aria-label="3D 充电情景概况">
-      <span class="live-dot" aria-hidden="true"></span>
-      <template v-if="theaterInView">
+    <!-- 顶部居中固定 34px 单行雾化胶囊（仅非嵌入式主工作台显示；随视角切「全区 ⇄ 当前站」，画布中央零遮挡） -->
+    <div
+      v-if="props.active && ready && !props.embedded"
+      class="city3d-live-badge"
+      :class="{ 'is-dark': props.darkMode, 'is-station': Boolean(focusedStation) }"
+      aria-label="3D 充电情景状态条"
+    >
+      <template v-if="focusedStation">
+        <span class="live-dot" :style="{ backgroundColor: focusedStation.color || '#10b981' }" aria-hidden="true"></span>
+        <strong class="live-station-name" :title="focusedStation.name">{{ focusedStation.name }}</strong>
+        <span class="live-status-text">{{ focusedStation.statusLabel }}</span>
+        <span v-if="focusedStation.placementType === 'underground_or_indoor'" class="live-indoor-pill">
+          {{ cutawayStationId === focusedStation.stationId ? '室内剖视' : '地库/室内' }}
+        </span>
+        <span class="live-sep" aria-hidden="true"></span>
+        <span>在充 <strong>{{ focusedStation.occupiedGuns }}</strong> · 空闲 <strong>{{ focusedStation.freeGuns }}</strong></span>
+        <span class="live-sep" aria-hidden="true"></span>
+        <span>占用率 <strong>{{ Math.round(focusedStation.loadPct) }}%</strong></span>
+        <template v-if="simulationActive && !focusedStation.isProposed">
+          <span class="live-sep" aria-hidden="true"></span>
+          <span class="live-queue">
+            排队 {{ focusedStation.queueVehicles }} 辆
+            <template v-if="focusedStation.waitMinutes == null"> · 暂无法排入</template>
+          </span>
+        </template>
+        <template v-else-if="props.regionId !== 'weidu'">
+          <span class="live-sep" aria-hidden="true"></span>
+          <span class="live-status-text">未启用 15 分钟排队仿真</span>
+        </template>
+        <span class="live-sep" aria-hidden="true"></span>
+        <button type="button" class="live-closeup-btn" title="垂直正俯视当前充电站" @click="setStationTopView">正俯视</button>
+        <button type="button" class="live-closeup-btn is-neutral" title="关闭单站近景并返回全区 3D 鸟瞰" @click="returnToDistrictView">返回全区</button>
+      </template>
+
+      <template v-else-if="theaterInView">
+        <span class="live-dot" aria-hidden="true"></span>
         <strong>许都大剧院 · {{ showOriginalTheater ? '原版' : '精细版' }}</strong>
         <button
           type="button"
@@ -1998,6 +2075,7 @@ defineExpose({
           title="保持相机位置，仅切换剧院模型"
           @click="showOriginalTheater = !showOriginalTheater"
         >{{ showOriginalTheater ? '看新版' : '看原版' }}</button>
+        <span class="live-sep" aria-hidden="true"></span>
         <span>情景 {{ liveStations3D.summary.hourLabel }}</span>
         <button
           v-for="point in theaterStations"
@@ -2007,138 +2085,33 @@ defineExpose({
           :title="point.properties.name"
           @click="selectStationFromMap(point.properties.stationId)"
         >{{ point.properties.name.includes('目的地') ? '目的地站' : '剧院站' }}</button>
+        <button type="button" class="live-closeup-btn" title="近景查看车位、车辆与情景电量" @click="focusNearestActiveStation">近景看站</button>
       </template>
-      <template v-else>
-        <span>{{ liveStations3D.summary.physicalStationCount }} 站 · {{ props.dayType === 'weekend' ? '周末' : '工作日' }}仿真 {{ liveStations3D.summary.hourLabel }}</span>
-        <strong>{{ liveStations3D.summary.totalChargingVehicles }} 辆在充</strong>
-        <span class="live-queue">排队 {{ liveStations3D.summary.totalQueueVehicles }} 辆</span>
-      </template>
-      <button
-        type="button"
-        class="live-closeup-btn"
-        title="近景查看车位、车辆与情景电量"
-        @click="focusNearestActiveStation"
-      >
-        近景看站
-      </button>
-      <button
-        v-if="district && (!theaterInView || focusedStation) && props.map3dConfig?.modelLayers?.landmarks !== false"
-        type="button"
-        class="live-closeup-btn"
-        title="定位许都大剧院并对照地标模型"
-        @click="focusTheater"
-      >剧院样板</button>
-      <button
-        v-if="longestQueue && props.map3dConfig?.modelLayers?.stations3D !== false"
-        type="button" class="live-closeup-btn"
-        :title="`${longestQueue.name} · 排队 ${longestQueue.queueVehicles} 辆`"
-        @click="selectStationFromMap(longestQueue.stationId)"
-      >最长队列</button>
-      <div v-if="simulationActive" class="queue-strip" aria-label="三维排队仿真">
-        <button type="button" class="live-closeup-btn" title="每步推进 15 分钟" @click="togglePlayback">
-          {{ playing ? '暂停推演' : '播放推演' }}
-        </button>
-        <span>{{ queueTrend.selected ? '本站' : '全区' }}排队</span>
-        <div class="queue-bars" aria-label="24 小时排队车辆数，点击切换时刻">
-          <button
-            v-for="bar in queueTrend.bars" :key="bar.hour" type="button"
-            :title="bar.label" :aria-label="bar.label" :aria-pressed="bar.hour === props.activeHour"
-            @click="seekTime(bar.hour, minute)"
-          ><i :style="{ height: (2 + 18 * bar.count / (queueTrend.peak || 1)) + 'px' }"></i></button>
-        </div>
-        <button
-          v-if="queueTrend.peak" type="button" class="peak-time"
-          :title="`跳到全天排队峰值 · ${queueTrend.peak} 辆`"
-          @click="seekTime(Math.floor(queueTrend.peakTime / 60), queueTrend.peakTime % 60)"
-        >峰 {{ formatSimClock(0, queueTrend.peakTime) }}</button>
-        <span v-else>全天无队列</span>
-        <select v-model.number="minute" aria-label="仿真分钟">
-          <option v-for="m in [0, 15, 30, 45]" :key="m" :value="m">{{ String(m).padStart(2, '0') }} 分</option>
-        </select>
-        <button
-          v-if="props.map3dConfig?.modelLayers?.roads !== false" type="button" class="live-closeup-btn"
-          :disabled="!trafficCars.length" :title="trafficCars.length ? '道路车辆为分时示意' : '放大至 15 级并移至机动车道附近'"
-          @click="trafficPaused = !trafficPaused"
-        >{{ !trafficCars.length ? '放大看车流' : trafficPaused ? '启动车流' : '暂停车流' }}</button>
-      </div>
-    </div>
 
-    <div
-      v-if="props.active && visibleStation && !props.embedded"
-      class="city3d-hover-card"
-      :class="{ 'is-inspecting': focusedStation, 'is-dark': props.darkMode, 'with-queue': simulationActive }"
-    >
-      <div class="hc-head">
-        <span class="hc-dot" :style="{ backgroundColor: visibleStation.color }" aria-hidden="true"></span>
-        <strong class="hc-name">{{ visibleStation.name }}</strong>
-        <span class="hc-tag">{{ visibleStation.statusLabel }}</span>
-        <span v-if="visibleStation.placementType === 'underground_or_indoor'" class="hc-tag is-indoor">
-          {{ cutawayStationId === visibleStation.stationId ? '室内剖视' : '地库 / 室内' }}
-        </span>
-        <button v-if="focusedStation" type="button" class="hc-action hc-close" aria-label="关闭站点近景" @click="closeStationDetail">×</button>
-      </div>
-      <div class="hc-metrics">
-        <span>在充 <strong>{{ visibleStation.occupiedGuns }}</strong></span>
-        <span>空闲 <strong>{{ visibleStation.freeGuns }}</strong></span>
-        <span v-if="visibleStation.occupiedOnlyGuns > 0">占位 <strong>{{ visibleStation.occupiedOnlyGuns }}</strong></span>
-        <span v-if="visibleStation.faultGuns > 0" class="is-warn">故障/封锁 <strong>{{ visibleStation.faultGuns }}</strong></span>
-        <span v-if="visibleStation.offlineGuns > 0">失联 <strong>{{ visibleStation.offlineGuns }}</strong></span>
-        <span>{{ simulationActive && !visibleStation.isProposed ? '可用枪占用率' : '负荷' }} <strong>{{ Math.round(visibleStation.loadPct) }}%</strong></span>
-      </div>
-      <div v-if="simulationActive && !visibleStation.isProposed" class="hc-metrics">
-        <span>排队 <strong>{{ visibleStation.queueVehicles }} 辆</strong></span>
-        <span v-if="visibleStation.waitMinutes == null">当前无法安排新车</span>
-        <span v-else-if="visibleStation.waitMinutes">现在到站约等 <strong>{{ visibleStation.waitMinutes }} 分钟</strong></span>
-        <span v-else>随到随充</span>
-        <span v-if="visibleStation.queueVehicles">橙色车仅展示队首部分</span>
-      </div>
-      <div v-if="props.regionId === 'weidu' && stationPlacements?.placements.has(visibleStation.stationId)" class="hc-submeta">
-        站坪布局示意
-        <span v-if="visibleStation.offsetM">展示位置偏移约 {{ visibleStation.offsetM }} 米 · 原始坐标保留</span>
-      </div>
-      <div v-if="visibleStation.placementType === 'underground_or_indoor'" class="hc-submeta">
-        <span>{{ visibleStation.hostBuildingName }}</span>
-        <span v-if="cutawayStationId === visibleStation.stationId">室内车位示意</span>
-      </div>
-      <div v-if="focusedStation" class="hc-controls">
-        <span v-if="focusedBayCount">车位 {{ focusedFirstBay }}–{{ focusedLastBay }} / {{ focusedStation.totalGuns }}</span>
-        <span v-else-if="focusedStation.totalGuns === 0">待补枪位资料</span>
-        <span v-else>现场位置待核实</span>
-        <button v-if="focusedFirstBay > 1" type="button" class="hc-action" @click="changeBayPage(-1)">上一组</button>
-        <button v-if="focusedBayCount && focusedLastBay < focusedStation.totalGuns" type="button" class="hc-action" @click="changeBayPage(1)">下一组</button>
-        <button type="button" class="hc-action" @click="setStationTopView">正俯视</button>
+      <template v-else>
+        <span class="live-dot" aria-hidden="true"></span>
+        <span>{{ liveStations3D.summary.physicalStationCount }} 站 · {{ props.dayType === 'weekend' ? '周末' : '工作日' }} {{ liveStations3D.summary.hourLabel }}</span>
+        <span class="live-sep" aria-hidden="true"></span>
+        <strong>{{ liveStations3D.summary.totalChargingVehicles }} 辆在充</strong>
+        <span class="live-sep" aria-hidden="true"></span>
+        <span class="live-queue">排队 {{ liveStations3D.summary.totalQueueVehicles }} 辆</span>
+        <span class="live-sep" aria-hidden="true"></span>
+        <button type="button" class="live-closeup-btn" title="近景查看车位、车辆与情景电量" @click="focusNearestActiveStation">近景看站</button>
         <button
-          v-if="cutawayStationId === focusedStation.stationId && focusedStation.hasHost"
+          v-if="district && props.map3dConfig?.modelLayers?.landmarks !== false"
           type="button"
-          class="hc-action"
-          @click="closeStationDetail"
-        >还原建筑</button>
-      </div>
-      <div v-if="selectedItem" class="hc-vehicle" role="status">
-        <div class="hc-vehicle-head">
-          <strong>{{ selectedItem.bayCode || (selectedItem.bayNumber ? String(selectedItem.bayNumber).padStart(2, '0') + ' 号车位' : '候充车辆 ' + selectedItem.queueNumber) }}</strong>
-          <span class="hc-tag" :class="'is-' + selectedItem.bayState">{{ bayBoardLabels[selectedItem.bayState] || selectedItem.bayState }}</span>
-          <span class="hc-sim-label">{{ selectedItem.liveLocked ? `工单 ${selectedItem.ticketCode}` : `情景 · ${liveStations3D.summary.hourLabel}` }}</span>
-        </div>
-        <div class="hc-metrics">
-          <span v-if="selectedItem.bayNumber">{{ selectedItem.gunType || '枪型待补' }} · {{ selectedItem.ratedPowerKw ? selectedItem.ratedPowerKw + ' kW 额定' : '额定功率待补' }}</span>
-          <span v-if="selectedItem.actualPowerKw != null">实时 <strong>{{ selectedItem.actualPowerKw }} kW</strong></span>
-          <span v-if="selectedItem.socPercent != null">电量 <strong>{{ selectedItem.socPercent }}%</strong></span>
-          <span v-if="selectedItem.remainingMinutes != null">剩 <strong>{{ selectedItem.remainingMinutes }} 分</strong></span>
-          <span v-if="selectedItem.waitMinutes != null">该车还需等 <strong>{{ selectedItem.waitMinutes }} 分钟</strong></span>
-        </div>
-        <div v-if="selectedItem.faultLabel" class="hc-fault-note">{{ selectedItem.faultLabel }}</div>
-        <progress v-if="selectedItem.socPercent != null" :value="selectedItem.socPercent" max="100" aria-label="情景车辆电量"></progress>
-      </div>
-      <span v-else-if="focusedBayCount" class="hc-submeta">点击车位或桩体查看枪位状态与情景电量</span>
-      <div v-if="focusedBayCount" class="hc-power-key" aria-label="车位状态图例">
-        <span>车位状态</span>
-        <span><i style="background:#16a34a"></i>空闲</span>
-        <span><i style="background:#2563eb"></i>在充</span>
-        <span><i style="background:#f59e0b"></i>占位</span>
-        <span><i style="background:#dc2626"></i>故障/封锁</span>
-        <span><i style="background:#64748b"></i>失联</span>
-      </div>
+          class="live-closeup-btn"
+          title="定位许都大剧院并对照地标模型"
+          @click="focusTheater"
+        >剧院样板</button>
+        <button
+          v-if="longestQueue && props.map3dConfig?.modelLayers?.stations3D !== false"
+          type="button"
+          class="live-closeup-btn"
+          :title="`${longestQueue.name} · 排队 ${longestQueue.queueVehicles} 辆`"
+          @click="selectStationFromMap(longestQueue.stationId)"
+        >最长队列</button>
+      </template>
     </div>
   </div>
 </template>
@@ -2215,88 +2188,131 @@ defineExpose({
 
 .city3d-live-badge {
   position: absolute;
-  top: 116px;
+  top: 114px;
   left: 50%;
   transform: translateX(-50%);
-  max-width: min(640px, calc(100vw - 760px));
+  height: 34px;
+  max-width: min(860px, calc(100vw - 440px));
   z-index: 10;
-  padding: 4px 11px;
+  padding: 0 12px;
   border-radius: 999px;
-  border: 1px solid rgba(15, 23, 42, 0.085);
-  background: rgba(252, 253, 255, 0.84);
-  backdrop-filter: blur(16px);
-  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
+  border: 1px solid var(--border-subtle, rgba(15, 23, 42, 0.09));
+  background: var(--surface-floating, rgba(252, 253, 255, 0.88));
+  backdrop-filter: blur(18px);
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.09);
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  font-size: 10.6px;
-  color: #475569;
+  font-size: 11.2px;
+  color: var(--text-secondary, #475569);
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
   pointer-events: auto;
+  overflow: hidden;
+  transition: max-width 200ms cubic-bezier(0.22, 1, 0.36, 1), background-color 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.queue-strip {
-  position: absolute;
-  top: calc(100% + 4px);
-  left: 50%;
-  transform: translateX(-50%);
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 5px 10px;
-  border: 1px solid rgba(100, 116, 139, 0.18);
-  border-radius: 12px;
-  background: rgba(252, 253, 255, 0.96);
-  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.09);
+.city3d-live-badge.is-dark {
+  background: rgba(20, 26, 34, 0.9);
+  border-color: rgba(148, 163, 184, 0.22);
+  color: #cbd5e1;
 }
-.queue-bars { display: flex; align-items: end; }
-.queue-bars button {
-  width: 7px;
-  height: 22px;
-  padding: 0 1px;
-  display: flex;
-  align-items: end;
-  background: none;
-  border: 0;
-  cursor: pointer;
+
+.city3d-live-badge strong {
+  color: var(--text-primary, #0f172a);
+  font-weight: 700;
 }
-.queue-bars i { width: 100%; border-radius: 2px; background: #eaaa50; }
-.queue-bars button:hover i, .queue-bars button[aria-pressed="true"] i { background: #2872e4; }
-.queue-bars button[aria-pressed="true"] { box-shadow: 0 2px #2872e4; }
-.queue-strip select, .peak-time {
-  color: inherit;
-  cursor: pointer;
-  background: transparent;
-  border: 0;
-  padding: 0;
-  font: inherit;
+
+.city3d-live-badge.is-dark strong {
+  color: #f8fafc;
 }
-.queue-strip select { border-left: 1px solid #96aabe; padding-left: 4px; }
-.peak-time:hover { text-decoration: underline; }
-.city3d-live-badge.is-dark, .is-dark .queue-strip { background: #1e2b3b; color: #e2e8f0; color-scheme: dark; }
-.is-dark .live-closeup-btn { color: #a5ccff; }
-.is-dark .live-queue { color: #ffd084; }
-.city3d-live-badge.is-dark strong { color: #63e4c1; }
-.city3d-hover-card.with-queue { top: 188px; }
-.live-closeup-btn:disabled { color: #8291a6; cursor: default; }
+
+.live-station-name {
+  max-width: 175px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.live-status-text {
+  font-weight: 600;
+  color: #059669;
+}
+
+.city3d-live-badge.is-dark .live-status-text {
+  color: #63e4c1;
+}
+
+.live-indoor-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(37, 99, 235, 0.12);
+  color: #1d4ed8;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.city3d-live-badge.is-dark .live-indoor-pill {
+  background: rgba(59, 130, 246, 0.24);
+  color: #93c5fd;
+}
+
+.live-sep {
+  width: 1px;
+  height: 13px;
+  background: rgba(148, 163, 184, 0.34);
+  flex-shrink: 0;
+}
 
 .live-closeup-btn {
-  height: 20px;
-  padding: 0 8px;
+  height: 22px;
+  padding: 0 9px;
   border-radius: 999px;
   border: 1px solid rgba(37, 99, 235, 0.28);
   background: rgba(37, 99, 235, 0.1);
   color: #1d4ed8;
-  font-size: 10px;
+  font-size: 10.5px;
   font-weight: 700;
   cursor: pointer;
+  flex-shrink: 0;
   transition: background-color 140ms ease, border-color 140ms ease;
 }
 
 .live-closeup-btn:hover {
   background: rgba(37, 99, 235, 0.2);
   border-color: rgba(37, 99, 235, 0.5);
+}
+
+.live-closeup-btn.is-neutral {
+  border-color: rgba(100, 116, 139, 0.28);
+  background: rgba(100, 116, 139, 0.1);
+  color: #334155;
+}
+
+.live-closeup-btn.is-neutral:hover {
+  background: rgba(100, 116, 139, 0.2);
+}
+
+.city3d-live-badge.is-dark .live-closeup-btn {
+  background: rgba(59, 130, 246, 0.22);
+  border-color: rgba(96, 165, 250, 0.35);
+  color: #a5ccff;
+}
+
+.city3d-live-badge.is-dark .live-closeup-btn.is-neutral {
+  background: rgba(148, 163, 184, 0.16);
+  border-color: rgba(148, 163, 184, 0.28);
+  color: #e2e8f0;
+}
+
+.city3d-live-badge.is-dark .live-queue {
+  background: rgba(245, 158, 11, 0.2);
+  color: #ffd084;
+}
+
+.live-closeup-btn:disabled {
+  color: #8291a6;
+  cursor: default;
 }
 
 :deep(.city3d-station-pill) {
@@ -2388,162 +2404,20 @@ defineExpose({
   border-radius: 999px;
 }
 
-.city3d-live-badge strong {
-  color: #059669;
-  font-weight: 700;
-}
-
 .live-dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
   background: #10b981;
   box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.22);
+  flex-shrink: 0;
 }
 
 .live-queue {
-  padding: 1px 6px;
+  padding: 1px 7px;
   border-radius: 999px;
   background: rgba(245, 158, 11, 0.14);
   color: #b45309;
   font-weight: 600;
 }
-
-.city3d-hover-card {
-  position: absolute;
-  top: 148px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 14;
-  padding: 9px 13px;
-  border-radius: 12px;
-  border: 1px solid rgba(15, 23, 42, 0.1);
-  background: rgba(252, 253, 255, 0.9);
-  backdrop-filter: blur(20px);
-  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.12);
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  pointer-events: none;
-}
-
-.hc-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.hc-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  flex-shrink: 0;
-}
-
-.hc-name {
-  font-size: 12px;
-  font-weight: 700;
-  color: #0f172a;
-}
-
-.hc-tag {
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: rgba(15, 23, 42, 0.06);
-  font-size: 10px;
-  font-weight: 600;
-  color: #475569;
-}
-
-.hc-tag.is-indoor {
-  background: rgba(37, 99, 235, 0.1);
-  color: #1d4ed8;
-}
-
-.hc-submeta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding-top: 4px;
-  border-top: 1px solid rgba(15, 23, 42, 0.06);
-  font-size: 10px;
-  color: #64748b;
-}
-
-.hc-metrics {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  font-size: 11px;
-  color: #475569;
-  font-variant-numeric: tabular-nums;
-}
-
-.hc-metrics strong {
-  color: #0f172a;
-  font-weight: 700;
-}
-
-.hc-metrics .is-warn strong {
-  color: #dc2626;
-}
-
-.city3d-hover-card.is-inspecting {
-  pointer-events: auto;
-  min-width: 280px;
-  max-width: min(460px, calc(100% - 48px));
-}
-
-.hc-close { margin-left: auto; }
-.hc-controls, .hc-vehicle-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 5px 8px;
-  font-size: 11px;
-  color: #475569;
-}
-.hc-controls { border-top: 1px solid #e1e9f0; padding-top: 5px; }
-.hc-action {
-  border: 1px solid #d7e1eb;
-  border-radius: 6px;
-  padding: 2px 6px;
-  background: white;
-  color: #244b72;
-  font: inherit;
-  cursor: pointer;
-}
-.hc-action:hover, .hc-action:focus-visible { border-color: #4288bd; }
-.hc-vehicle {
-  display: grid;
-  gap: 5px;
-  border-radius: 8px;
-  background: #edf4f8;
-  padding: 6px 8px;
-}
-.hc-vehicle-head strong { color: #132840; }
-.hc-vehicle progress { width: 100%; max-height: 6px; accent-color: #0c9672; }
-.hc-tag.is-charging { background: #dbeafe; color: #1d4ed8; }
-.hc-tag.is-idle, .hc-tag.is-free { background: #dcfce7; color: #15803d; }
-.hc-tag.is-occupied { background: #fef3c7; color: #b45309; }
-.hc-tag.is-fault, .hc-tag.is-locked { background: #fee2e2; color: #dc2626; }
-.hc-tag.is-offline, .hc-tag.is-closed { background: #e2e8f0; color: #475569; }
-.hc-tag.is-queue { background: #fef3c7; color: #92400e; }
-.hc-fault-note { font-size: 10.5px; font-weight: 600; color: #dc2626; }
-.hc-sim-label { margin-left: auto; color: #567088; font-size: 10px; }
-.hc-power-key {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 5px 8px;
-  color: #526578;
-  font-size: 10px;
-}
-.hc-power-key i { display: inline-block; width: 8px; height: 3px; margin-right: 3px; vertical-align: middle; }
-.city3d-hover-card.is-dark { background: rgba(31, 37, 43, 0.96); border-color: #405063; }
-.is-dark .hc-name, .is-dark .hc-metrics strong, .is-dark .hc-vehicle-head strong { color: #edf6ff; }
-.is-dark .hc-metrics, .is-dark .hc-submeta, .is-dark .hc-controls, .is-dark .hc-sim-label, .is-dark .hc-power-key { color: #b7c5d3; }
-.is-dark .hc-tag { background: #374556; color: #dce7f4; }
-.is-dark .hc-controls { border-color: #425063; }
-.is-dark .hc-action, .is-dark .hc-vehicle { background: #2a3743; color: #dce7f4; border-color: #526578; }
 </style>
