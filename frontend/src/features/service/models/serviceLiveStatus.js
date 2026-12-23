@@ -175,6 +175,7 @@ export function parseOpeningHoursMask({
     return {
       known: true,
       isClosedAllDay: true,
+      isWindowInferred: false,
       displayLabel: rawText || '暂停开放',
       hours: Array(24).fill(false),
     }
@@ -194,6 +195,7 @@ export function parseOpeningHoursMask({
     return {
       known: true,
       isClosedAllDay: hours.every(open => !open),
+      isWindowInferred: false,
       displayLabel: range.label,
       hours,
     }
@@ -204,12 +206,13 @@ export function parseOpeningHoursMask({
     return {
       known: true,
       isClosedAllDay: false,
+      isWindowInferred: false,
       displayLabel: rawText || '00:00–24:00',
       hours: Array(24).fill(true),
     }
   }
 
-  // 匹配 '约 12h/日' 等按日开放小时数（按白天 08:00 起算的估算窗口）
+  // 匹配 '约 12h/日' 等按日开放小时数（缺少起止时刻，按白天 08:00 起算并标记推断窗口）
   const approxHoursMatch = rawText.match(/(\d{1,2})\s*h/i)
   const effectiveDailyHours = Number.isFinite(dailyOpenHours) && dailyOpenHours > 0
     ? Math.round(dailyOpenHours)
@@ -222,6 +225,7 @@ export function parseOpeningHoursMask({
     return {
       known: true,
       isClosedAllDay: false,
+      isWindowInferred: true,
       displayLabel: rawText || `约 ${effectiveDailyHours}h/日`,
       hours,
     }
@@ -231,6 +235,7 @@ export function parseOpeningHoursMask({
     return {
       known: true,
       isClosedAllDay: false,
+      isWindowInferred: true,
       displayLabel: '00:00–24:00',
       hours: Array(24).fill(true),
     }
@@ -239,6 +244,7 @@ export function parseOpeningHoursMask({
   return {
     known: false,
     isClosedAllDay: false,
+    isWindowInferred: false,
     displayLabel: '未知',
     hours: Array(24).fill(null),
   }

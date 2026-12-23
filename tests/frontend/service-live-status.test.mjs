@@ -270,3 +270,12 @@ test('buildService24hAnalytics supports single-station vs district comparison, c
   assert.equal(fallbackDistrict.effectiveScope, 'district')
   assert.equal(fallbackDistrict.hours.every(h => h.isOpen && h.loadPct != null), true)
 })
+
+test('S-4: parseOpeningHoursMask flags inferred opening windows explicitly', () => {
+  assert.equal(parseOpeningHoursMask({ openingHours: '00:00-24:00', dailyOpenHours: 24, publicAccess: true }).isWindowInferred, false)
+  assert.equal(parseOpeningHoursMask({ openingHours: '08:30-18:30', publicAccess: true }).isWindowInferred, false)
+  assert.equal(parseOpeningHoursMask({ openingHours: '暂停开放', dailyOpenHours: 0, publicAccess: false }).isWindowInferred, false)
+  assert.equal(parseOpeningHoursMask({ openingHours: null, dailyOpenHours: null, publicAccess: null }).isWindowInferred, false)
+  assert.equal(parseOpeningHoursMask({ openingHours: '约 12h/日', dailyOpenHours: 12, publicAccess: true }).isWindowInferred, true)
+  assert.equal(parseOpeningHoursMask({ openingHours: '', dailyOpenHours: null, publicAccess: true }).isWindowInferred, true)
+})

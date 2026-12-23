@@ -279,3 +279,47 @@ test('computeCardResponsiveScale responds to vertical, horizontal, and diagonal 
   assert.equal(computeCardResponsiveScale({ width: 180, height: 90, baseWidth: 348, baseHeight: 200 }), 0.78)
   assert.equal(computeCardResponsiveScale({ width: 640, height: 420, baseWidth: 348, baseHeight: 200 }), 1.38)
 })
+
+test('S-3: buildPeriodEfficiencySummary keeps effectiveGuns null when missing even if gunCount is known', () => {
+  const onlyGunCount = buildPeriodEfficiencySummary([
+    {
+      id: 'st-no-eff',
+      name: '缺有效枪测试站',
+      insideBoundary: true,
+      publicAccess: true,
+      gunCount: 10,
+      effectiveGuns: null,
+      openingHours: '00:00-24:00',
+      dailyOpenHours: 24,
+    },
+  ], 9)
+  assert.equal(onlyGunCount.inServiceGuns, 10)
+  assert.equal(onlyGunCount.inServiceEffectiveGuns, null)
+  assert.equal(onlyGunCount.inServiceEffectiveGunKnownCount, 0)
+
+  const mixed = buildPeriodEfficiencySummary([
+    {
+      id: 'st-a',
+      name: '已知有效枪站',
+      insideBoundary: true,
+      publicAccess: true,
+      gunCount: 10,
+      effectiveGuns: 8.5,
+      openingHours: '00:00-24:00',
+      dailyOpenHours: 24,
+    },
+    {
+      id: 'st-b',
+      name: '缺失有效枪站',
+      insideBoundary: true,
+      publicAccess: true,
+      gunCount: 6,
+      effectiveGuns: null,
+      openingHours: '00:00-24:00',
+      dailyOpenHours: 24,
+    },
+  ], 9)
+  assert.equal(mixed.inServiceGuns, 16)
+  assert.equal(mixed.inServiceEffectiveGuns, 8.5)
+  assert.equal(mixed.inServiceEffectiveGunKnownCount, 1)
+})

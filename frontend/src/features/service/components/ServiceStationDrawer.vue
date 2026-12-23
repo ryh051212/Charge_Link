@@ -869,7 +869,7 @@ const entryPreviewRoadLabel = computed(() => (
             </span>
             <div class="metric-content">
               <dt>营业时间</dt>
-              <dd>{{ props.station.openingHours || '未知' }}</dd>
+              <dd>{{ props.station.openingHours || '未知' }}<small v-if="snapshot.openingMask?.isWindowInferred" class="opening-inferred-tag">（推断窗口）</small></dd>
             </div>
           </div>
 
@@ -1054,7 +1054,7 @@ const entryPreviewRoadLabel = computed(() => (
             <div>
               <h3 class="entry-modal-title">出入口实景与踏勘档案 · {{ props.station.name }}</h3>
               <p class="entry-modal-subtitle">
-                入口道路：{{ entryPreviewRoadLabel }} · 营业时间：{{ snapshot.openingHoursLabel }}
+                入口道路：{{ entryPreviewRoadLabel }} · 营业时间：{{ snapshot.openingHoursLabel }}<template v-if="snapshot.openingMask?.isWindowInferred">（推断窗口）</template>
               </p>
             </div>
             <button
