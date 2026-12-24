@@ -13,6 +13,7 @@ from backend.site_eval import (
     SiteEvaluationUnavailableError,
     evaluate_district_buildable,
     evaluate_site_point,
+    evaluate_station_rings,
     evaluate_station_travel,
 )
 from backend.siting import (
@@ -364,6 +365,27 @@ def get_station_travel(
         return JSONResponse(status_code=400, content={"error": "研究区未登记"})
     try:
         return JSONResponse(content=evaluate_station_travel(scenario, region_id))
+    except SiteEvaluationUnavailableError as exc:
+        return JSONResponse(status_code=503, content={"error": str(exc)})
+    except SiteEvaluationError as exc:
+        return JSONResponse(status_code=400, content={"error": str(exc)})
+
+
+@router.get("/api/service/station-rings")
+def get_service_station_rings(
+    station_id: str = Query(min_length=1, description="目标充电站 ID"),
+    scenario: str = Query(default="weekday_morning", description="情景键"),
+    region: str | None = Query(default=None, description="研究区 ID"),
+) -> JSONResponse:
+    """返回单站 3 / 6 / 9 分钟有向路网等时圈与圈内站点精确车程，供服务分析阶段排队对比使用。"""
+    if scenario not in SCENARIO_KEYS:
+        return JSONResponse(status_code=400, content={"error": "情景键无效"})
+    default_region, registry = load_regions_registry()
+    region_id = (region or "").strip() or default_region
+    if region_id not in registry:
+        return JSONResponse(status_code=400, content={"error": "研究区未登记"})
+    try:
+        return JSONResponse(content=evaluate_station_rings(station_id.strip(), scenario, region_id))
     except SiteEvaluationUnavailableError as exc:
         return JSONResponse(status_code=503, content={"error": str(exc)})
     except SiteEvaluationError as exc:

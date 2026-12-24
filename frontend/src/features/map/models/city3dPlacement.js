@@ -263,9 +263,12 @@ function fitPlacement(origin, angle, totalGuns, nearby, host, roadSegments, wate
 }
 
 // 同一区域内的站坪、窗带和行道树共用轮廓和线段索引。
-export function indexCityGeometry({ buildings, landmarks, roads, water }) {
+export function indexCityGeometry({ buildings, landmarks, roads, water, landuse }) {
   return {
     buildingIndex: indexPolygons(buildings),
+    // 排除覆盖多省的背景绿地，避免把整个城区当作公园种树。
+    gardens: indexPolygons(landuse).filter(({ properties, bounds: [w, s, e, n] }) =>
+      ['park', 'forest', 'green', 'horticulture'].includes(properties.kind) && e - w < 0.1 && n - s < 0.1),
     landmarkParts: indexPolygons(landmarks),
     roadSegments: indexLineSegments(roads),
     waterPolygons: indexPolygons(water),
@@ -285,19 +288,41 @@ export function streetTreePositions(index, placements, view) {
   const lakes = waterPolygons.filter(poly => overlaps(margin, poly.bounds))
   const stations = Array.from(placements.values()).filter(p => overlaps(margin, [...p.center, ...p.center]))
   const trees = []
+  function canPlant(center, angle) {
+    if (stations.some(p => Math.hypot(...localPoint(center, p.center)) < 19)) return false
+    if (trees.some(p => Math.abs(p[0] - center[0]) * LNG_M < 6 && Math.abs(p[1] - center[1]) * LAT_M < 6)) return false
+    return footprintFits({
+      center, angle, width: 2.5, depth: 2.5, nearby, roadSegments: roads, waterPolygons: lakes, waterLines: rivers,
+    })
+  }
   for (const { a, dx, dy, length2, halfWidth, cls } of roads) {
     if (!['trunk', 'primary', 'secondary', 'tertiary'].includes(cls)) continue
     const length = Math.sqrt(length2)
     const angle = Math.atan2(dy, dx)
-    for (let along = 7; along < length - 4; along += 14) {
+    for (let along = 6; along < length - 4; along += 10) {
       for (const side of [-1, 1]) {
         const center = geoPoint(a, along, side * (halfWidth + 3.6), angle)
         if (!overlaps(view, [...center, ...center])) continue
-        if (stations.some(p => Math.hypot(...localPoint(center, p.center)) < 19)) continue
-        if (trees.some(p => Math.abs(p[0] - center[0]) * LNG_M < 6 && Math.abs(p[1] - center[1]) * LAT_M < 6)) continue
-        if (!footprintFits({
-          center, angle, width: 2.5, depth: 2.5, nearby, roadSegments: roads, waterPolygons: lakes, waterLines: rivers,
-        })) continue
+        if (!canPlant(center, angle)) continue
+        // 第三个值指向路面，供路灯的悬臂定向，坐标仍为经纬度。
+        trees.push([...center, angle - side * Math.PI / 2])
+        if (trees.length >= 240) return trees
+      }
+    }
+  }
+  // 林地和公园按固定米制网格错落采样，保留内环空地，和路边树共用上限。
+  for (const garden of index.gardens) {
+    const [x0, y0, x1, y1] = garden.bounds
+    if (!overlaps(view, garden.bounds)) continue
+    const spacing = garden.properties.kind === 'forest' ? 11 : 17
+    const startX = Math.floor(Math.max(w, x0) * LNG_M / spacing)
+    const startY = Math.floor(Math.max(s, y0) * LAT_M / spacing)
+    for (let i = startX; i * spacing < Math.min(e, x1) * LNG_M; i++) {
+      for (let j = startY; j * spacing < Math.min(n, y1) * LAT_M; j++) {
+        const x = (i * spacing + (i * 17 + j * 7) % 9) / LNG_M
+        const y = (j * spacing + (j * 23 + i * 13) % 11) / LAT_M
+        const center = [x, y]
+        if (x > e || y > n || x < w || y < s || !contains(garden, center) || !canPlant(center, 0)) continue
         trees.push(center)
         if (trees.length >= 240) return trees
       }

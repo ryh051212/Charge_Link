@@ -6,6 +6,7 @@
 - 本模块通过一个线程安全的常驻 Node JSONL 子进程复用该引擎，既避免重复重写引入数值偏差，
   又在首次加载后保持毫秒级响应，同时让 FastAPI 成为唯一对外 API 服务入口。
 """
+from collections import OrderedDict
 import atexit
 import json
 import logging
@@ -27,6 +28,8 @@ _proc: subprocess.Popen[str] | None = None
 _proc_asset_root: str | None = None
 _stdout_queue: queue.Queue[str | None] | None = None
 _req_seq = 0
+_STATION_RINGS_CACHE_MAX = 256
+_station_rings_cache: OrderedDict[tuple[str, str, str, str], dict[str, Any]] = OrderedDict()
 
 
 class SiteEvaluationError(Exception):
@@ -185,3 +188,25 @@ def evaluate_district_buildable(params: dict[str, Any]) -> dict[str, Any]:
 def evaluate_station_travel(scenario: str, region: str) -> dict[str, Any]:
     """复用选址路网，返回按网格和既有站索引的车程分钟数。"""
     return _call_worker({"action": "station_travel", "params": {"scenario": scenario, "region": region}})
+
+
+def evaluate_station_rings(station_id: str, scenario: str, region: str) -> dict[str, Any]:
+    """基于常驻 OSM 路网返回单站 3/6/9 分钟光滑等时圈与圈内站点精确车程（带内存 LRU 缓存）。"""
+    asset_key = os.environ.get("CHARGELINK_ASSET_ROOT", "")
+    cache_key = (asset_key, region, scenario, station_id)
+    with _lock:
+        cached = _station_rings_cache.get(cache_key)
+        if cached is not None:
+            _station_rings_cache.move_to_end(cache_key)
+            return cached
+
+    result = _call_worker({
+        "action": "station_isochrone_rings",
+        "params": {"stationId": station_id, "scenario": scenario, "region": region},
+    })
+    with _lock:
+        _station_rings_cache[cache_key] = result
+        _station_rings_cache.move_to_end(cache_key)
+        while len(_station_rings_cache) > _STATION_RINGS_CACHE_MAX:
+            _station_rings_cache.popitem(last=False)
+    return result

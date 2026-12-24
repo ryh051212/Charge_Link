@@ -39,8 +39,8 @@ export const STATION_3D_STATUS_COLORS = {
   proposed: { primary: '#2563eb', glow: '#38bdf8', soft: '#bfdbfe', label: '拟建新站' },
 }
 
-// 现代新能源车清透漆面色板（在深灰站坪与浅灰背景建筑间保持极高辨识度）
-const EV_BODY_COLORS = ['#ffffff', '#e0f2fe', '#dbeafe', '#ecfdf5', '#f1f5f9']
+// 同一站点与枪位在刷新后保持相同漆色。
+const EV_BODY_COLORS = ['#eff4fa', '#427eaa', '#4c6079', '#39847f', '#b65743']
 
 function metricDistM(aLng, aLat, bLng, bLat) {
   return Math.hypot(
@@ -443,7 +443,10 @@ function appendStationModel({
     const bodyColor = bayState === 'charging'
       ? EV_BODY_COLORS[(bayIndex + Math.abs(Math.round(lng * 1000))) % EV_BODY_COLORS.length]
       : '#e2d6c3'
-    closeupBays?.push({ x, y, side, chargerY, bayState, itemId, bodyColor })
+    closeupBays?.push({
+      x, y, side, chargerY, bayState, itemId, bodyColor, beacon: stStyle.beacon,
+      center: metersToLngLat(lng, lat, x * scale, y * scale, heading),
+    })
 
     bayLabels.push({
       type: 'Feature',
@@ -462,9 +465,9 @@ function appendStationModel({
 
     // 1. 车位状态边框、底面、限位轮挡与功率色带
     addPart(vehicles, 'bay_outline', [x, y, 1.38, 2.5], 0.22, 0.28, stStyle.outline, hit)
-    addPart(vehicles, 'bay_inner', [x, y, 1.24, 2.38], 0.28, 0.31, stStyle.inner, hit)
-    addPart(vehicles, 'bay_power_strip', [x, y - side * 2.18, 1.22, 0.18], 0.31, 0.34, powerColor, hit)
-    addPart(structures, 'wheel_stop', [x, y + side * 2.02, 0.94, 0.11], 0.31, 0.43, bayState === 'locked' || bayState === 'fault' ? '#dc2626' : '#cbd5e1', hit)
+    addPart(vehicles, 'bay_inner', [x, y, 1.295, 2.42], 0.28, 0.31, closeupBays ? '#334354' : stStyle.inner, hit)
+    addPart(vehicles, 'bay_power_strip', [x, y - side * 2.297, 1.17, 0.078], 0.31, 0.324, powerColor, hit)
+    addPart(structures, 'wheel_stop', [x, y + side * 2.02, 0.94, 0.11], 0.31, 0.43, bayState === 'locked' || bayState === 'fault' ? '#dc2626' : '#202936', hit)
 
     // 2. 独立充电桩体 + 屏幕 + 状态灯带 + 顶部状态信标（封锁/故障时升高红灯凸显）
     const beaconTop = bayState === 'locked' ? 2.48 : (bayState === 'fault' ? 2.24 : 2.12)

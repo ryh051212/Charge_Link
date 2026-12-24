@@ -1,10 +1,12 @@
 <script setup>
-import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import {
   buildServiceLiveStatusSnapshot,
 } from '../models/serviceLiveStatus.js'
 import { DEFAULT_TRAVEL_TIME_MIN } from '../models/serviceNav.js'
 import { resolveStationRoadAnnotation } from '../models/serviceRoadNetwork.js'
+import { buildServiceStageQueueSummary } from '../models/serviceStageQueue.js'
+import { fetchServiceStationRings } from '../../map/api/mapData.js'
 import { simulateStationOutageBackup } from '../../inbox/models/arrivalDecision.js'
 import {
   fetchStationCrowdSummary,
@@ -89,9 +91,13 @@ const props = defineProps({
     type: Number,
     default: 1,
   },
+  activeRegionId: {
+    type: String,
+    default: 'weidu',
+  },
 })
 
-const emit = defineEmits(['close', 'change-hour', 'open-full-24h', 'open-report'])
+const emit = defineEmits(['close', 'change-hour', 'open-full-24h', 'open-report', 'select-stage-ring', 'select-station'])
 
 const stationOpsImpact = computed(() => (
   props.operationalImpact?.stationImpactsById?.[props.station?.id] || null
@@ -108,8 +114,75 @@ watch(() => props.station?.id, () => {
   twinPanelOpen.value = false
   backupPanelOpen.value = false
   crowdPanelOpen.value = false
+  activeStageMin.value = null
+  stageListOpen.value = false
   closeEntryPreview()
   entryMeta.value = null
+})
+
+// 3 / 6 / 9 分钟分阶段排队时长与范围内站点清单（累计圈，含本站，优先真路网等时圈并透明降级）
+const stageRingsPayload = shallowRef(null)
+const stageRingsLoading = ref(false)
+const activeStageMin = ref(null)
+const stageListOpen = ref(false)
+
+watch(
+  [() => props.station?.id, () => props.dayType, () => props.timePeriod, () => props.activeRegionId],
+  async ([id, day, period, region], _, onCleanup) => {
+    const controller = new AbortController()
+    onCleanup(() => controller.abort())
+    stageRingsPayload.value = null
+    if (!id) {
+      stageRingsLoading.value = false
+      return
+    }
+    stageRingsLoading.value = true
+    try {
+      const payload = await fetchServiceStationRings(id, `${day}_${period}`, {
+        region,
+        signal: controller.signal,
+      })
+      if (!controller.signal.aborted) {
+        stageRingsPayload.value = payload
+      }
+    } catch {
+      if (!controller.signal.aborted) {
+        stageRingsPayload.value = null
+      }
+    } finally {
+      if (!controller.signal.aborted) {
+        stageRingsLoading.value = false
+      }
+    }
+  },
+  { immediate: true },
+)
+
+function toggleStageMin(minutes) {
+  activeStageMin.value = activeStageMin.value === minutes ? null : minutes
+}
+
+function toggleStageList() {
+  stageListOpen.value = !stageListOpen.value
+}
+
+function handleStageListKeydown(event) {
+  if (!stageListOpen.value || event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return
+  if (entryPreviewOpen.value || (typeof document !== 'undefined' && document.querySelector('[role="dialog"][aria-modal="true"]'))) return
+  stageListOpen.value = false
+  event.preventDefault()
+}
+
+function handleSelectNearbyStation(entry) {
+  if (!entry?.station) return
+  stageListOpen.value = false
+  emit('select-station', entry.station)
+}
+
+onMounted(() => {
+  if (typeof document !== 'undefined') {
+    document.addEventListener('keydown', handleStageListKeydown)
+  }
 })
 
 const crowdSummary = ref(null)
@@ -363,6 +436,10 @@ watch(
 onBeforeUnmount(() => {
   activeResizeCleanup?.()
   closeEntryPreview()
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('keydown', handleStageListKeydown)
+  }
+  emit('select-stage-ring', null)
 })
 
 // 复用现有单站实况快照与排队估算模型
@@ -497,6 +574,112 @@ const loadBarWidth = computed(() => {
   if (typeof pct !== 'number' || !Number.isFinite(pct)) return '0%'
   return `${Math.max(0, Math.min(100, pct))}%`
 })
+
+const stageQueueSummary = computed(() => buildServiceStageQueueSummary({
+  station: props.station,
+  stations: props.stations,
+  ringsPayload: stageRingsPayload.value,
+  stationLoads: props.stationLoads,
+  operationalImpact: props.operationalImpact,
+  stationRoadAnnotations: props.stationRoadAnnotations,
+  dayType: props.dayType,
+  timePeriod: props.timePeriod,
+  activeHour: props.activeHour,
+  evTotalVehicles: props.evTotalVehicles,
+  liveTrafficFactor: props.liveTrafficFactor,
+}))
+
+const activeStageData = computed(() => (
+  activeStageMin.value != null ? (stageQueueSummary.value.stagesByMinute[activeStageMin.value] || null) : null
+))
+
+const listStageData = computed(() => (
+  activeStageData.value || stageQueueSummary.value.stagesByMinute[9] || null
+))
+
+function resolveLevelAccent(level) {
+  if (level === 'smooth') return '#2563eb'
+  if (level === 'mild' || level === 'busy') return '#d97706'
+  if (level === 'congested') return '#dc2626'
+  return '#64748b'
+}
+
+const heroQueueView = computed(() => {
+  const stage = activeStageData.value
+  if (!stage) {
+    return {
+      isStageMode: false,
+      level: queueInfo.value.level,
+      accentColor: accentColor.value,
+      caption: `预估排队 · ${snapshot.value.currentLabel}`,
+      pillLabel: queueInfo.value.estimatedMinutes === 0 ? '低负荷情景' : queueInfo.value.label,
+      displayValue: queueInfo.value.estimatedMinutes === 0 ? '预计无需排队' : queueInfo.value.displayValue,
+      loadPct: effectiveLoadPct.value,
+      loadBarWidth: loadBarWidth.value,
+      detail: queueInfo.value.detail,
+      subline: snapshot.value.loadSourceLabel,
+      bestStation: null,
+      isSelfBest: false,
+    }
+  }
+  const best = stage.bestStation
+  if (!best) {
+    return {
+      isStageMode: true,
+      level: 'unknown',
+      accentColor: '#64748b',
+      caption: `${stage.minutes} 分钟内最短排队 · ${snapshot.value.currentLabel}`,
+      pillLabel: '暂无可用',
+      displayValue: '暂无可用站',
+      loadPct: null,
+      loadBarWidth: '0%',
+      detail: `${stage.minutes} 分钟累计范围内暂无营业且可用的充电站`,
+      subline: `${stageQueueSummary.value.sourceLabel} · 共 ${stage.totalCount} 站`,
+      bestStation: null,
+      isSelfBest: false,
+    }
+  }
+  const loadPct = typeof best.effectiveLoadPct === 'number' && Number.isFinite(best.effectiveLoadPct)
+    ? best.effectiveLoadPct
+    : null
+  return {
+    isStageMode: true,
+    level: best.level,
+    accentColor: resolveLevelAccent(best.level),
+    caption: stage.isSelfBest
+      ? `${stage.minutes} 分钟内最短排队 · 本站最优`
+      : `${stage.minutes} 分钟内最短排队 · 车程 ${best.driveMinutes.toFixed(1)} 分`,
+    pillLabel: stage.isSelfBest ? '本站最优' : best.label,
+    displayValue: best.displayValue,
+    loadPct,
+    loadBarWidth: loadPct != null ? `${Math.max(0, Math.min(100, loadPct))}%` : '0%',
+    detail: stage.isSelfBest
+      ? `${best.name}（本站）· ${best.detail}`
+      : `推荐站：${best.name} · ${best.detail}`,
+    subline: `${stageQueueSummary.value.sourceLabel} · ${stage.minutes} 分钟内共 ${stage.totalCount} 站（可参选 ${stage.eligibleCount} 站）`,
+    bestStation: best,
+    isSelfBest: stage.isSelfBest,
+  }
+})
+
+watch(
+  [activeStageData, () => props.station?.id, () => stageQueueSummary.value.source],
+  ([stage, sid, source]) => {
+    if (!stage || !sid) {
+      emit('select-stage-ring', null)
+      return
+    }
+    emit('select-stage-ring', {
+      stationId: String(sid),
+      minutes: stage.minutes,
+      source,
+      ringGeojson: stage.ringGeojson,
+      bestStation: stage.bestStation,
+      stations: stage.stations,
+    })
+  },
+  { flush: 'post' },
+)
 
 const effectiveVoronoiAreaKm2 = computed(() => {
   const raw = props.voronoiAnalysis?.voronoiAreaKm2
@@ -673,8 +856,41 @@ const entryPreviewRoadLabel = computed(() => (
         </div>
       </section>
 
-      <!-- 排队时长与负荷使用同一时刻的情景估算 -->
-      <section class="queue-hero" :class="`is-${queueInfo.level}`" :style="{ '--hero-accent': accentColor }">
+      <!-- 3 / 6 / 9 分钟不同阶段排队时长符号条（默认符号轻提示，点击地图高亮对应累计范围并联动下方最短排队） -->
+      <section class="stage-queue-strip" aria-label="3、6、9 分钟阶段排队时长对照">
+        <div class="stage-strip-row" role="group" aria-label="选择车程阶段范围">
+          <button
+            v-for="stage in stageQueueSummary.stages"
+            :key="stage.minutes"
+            type="button"
+            class="stage-chip"
+            :class="[`is-${stage.tone}`, { 'is-active': activeStageMin === stage.minutes }]"
+            :aria-pressed="activeStageMin === stage.minutes"
+            :title="`${stage.label}累计圈内共 ${stage.totalCount} 站，最短排队：${stage.shortWaitText}（点击高亮地图范围，再点取消）`"
+            @click="toggleStageMin(stage.minutes)"
+          >
+            <span class="stage-chip-top">
+              <i class="stage-dot" :class="`is-${stage.tone}`" aria-hidden="true"></i>
+              <strong>{{ stage.shortLabel }}</strong>
+              <span class="stage-count">{{ stage.totalCount }}站</span>
+            </span>
+            <span class="stage-wait">{{ stage.shortWaitText }}</span>
+          </button>
+        </div>
+        <div class="stage-legend-line">
+          <span class="stage-legend-syms" aria-label="排队状态符号说明">
+            <span><i class="stage-dot is-smooth" aria-hidden="true"></i>免排队</span>
+            <span><i class="stage-dot is-mild" aria-hidden="true"></i>短时</span>
+            <span><i class="stage-dot is-congested" aria-hidden="true"></i>较长</span>
+          </span>
+          <span class="stage-legend-src">
+            {{ stageRingsLoading ? '路网计算中…' : stageQueueSummary.sourceLabel }}
+          </span>
+        </div>
+      </section>
+
+      <!-- 排队时长与负荷：默认展示本站，选中 3/6/9 后联动展示范围内最短排队站；右上角清单查看范围内其余站点 -->
+      <section class="queue-hero" :class="`is-${heroQueueView.level}`" :style="{ '--hero-accent': heroQueueView.accentColor }">
         <div class="queue-top-row">
           <span class="queue-caption">
             <svg class="mini-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
@@ -686,29 +902,92 @@ const entryPreviewRoadLabel = computed(() => (
                 stroke-linejoin="round"
               />
             </svg>
-            <span>预估排队 · {{ snapshot.currentLabel }}</span>
+            <span>{{ heroQueueView.caption }}</span>
           </span>
-          <span class="queue-pill" :class="`is-${queueInfo.level}`">{{ queueInfo.estimatedMinutes === 0 ? '低负荷情景' : queueInfo.label }}</span>
+          <div class="queue-top-right">
+            <span class="queue-pill" :class="`is-${heroQueueView.level}`">{{ heroQueueView.pillLabel }}</span>
+            <button
+              type="button"
+              class="stage-list-btn"
+              :class="{ 'is-open': stageListOpen }"
+              :aria-expanded="stageListOpen"
+              :title="`查看 ${listStageData?.minutes ?? 9} 分钟范围内其他站点清单（${listStageData?.otherCount ?? 0} 站）`"
+              :aria-label="`查看 ${listStageData?.minutes ?? 9} 分钟范围内其他站点清单`"
+              @click="toggleStageList"
+            >
+              <svg viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                <path d="M2.5 3.6h9M2.5 7h9M2.5 10.4h6.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+              </svg>
+              <span>{{ listStageData?.otherCount ?? 0 }}</span>
+            </button>
+          </div>
         </div>
 
         <div class="queue-main-row">
-          <strong class="queue-duration">{{ queueInfo.estimatedMinutes === 0 ? '预计无需排队' : queueInfo.displayValue }}</strong>
+          <strong class="queue-duration">{{ heroQueueView.displayValue }}</strong>
           <span class="queue-load-text">
             <svg class="mini-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
               <path d="M2.2 9.8a5.2 5.2 0 1 1 9.6 0" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
               <path d="M7 9.4 9.6 6.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
             </svg>
-            <span>{{ effectiveLoadPct == null ? '估算负荷 —' : `估算负荷 ${effectiveLoadPct.toFixed(1)}%` }}</span>
+            <span>{{ heroQueueView.loadPct == null ? '估算负荷 —' : `估算负荷 ${heroQueueView.loadPct.toFixed(1)}%` }}</span>
           </span>
         </div>
 
-        <div v-if="effectiveLoadPct !== null" class="load-track" aria-hidden="true">
-          <div class="load-fill" :style="{ width: loadBarWidth }"></div>
+        <div v-if="heroQueueView.loadPct !== null" class="load-track" aria-hidden="true">
+          <div class="load-fill" :style="{ width: heroQueueView.loadBarWidth }"></div>
           <span class="load-warn-mark" title="85% 警戒阈值"></span>
         </div>
 
-        <p class="queue-subline">{{ queueInfo.detail }}</p>
-        <p v-if="snapshot.loadSourceLabel" class="queue-subline">{{ snapshot.loadSourceLabel }}</p>
+        <div class="queue-sub-row">
+          <p class="queue-subline">{{ heroQueueView.detail }}</p>
+          <button
+            v-if="heroQueueView.isStageMode && heroQueueView.bestStation && !heroQueueView.isSelfBest"
+            type="button"
+            class="stage-jump-btn"
+            @click="handleSelectNearbyStation(heroQueueView.bestStation)"
+          >
+            切至该站
+          </button>
+        </div>
+        <p v-if="heroQueueView.subline" class="queue-subline">{{ heroQueueView.subline }}</p>
+
+        <!-- 右上角清单展开面板：展示当前对应范围内的其余站点 -->
+        <div v-if="stageListOpen && listStageData" class="stage-stations-panel" role="region" :aria-label="`${listStageData.minutes} 分钟范围内其他站点清单`">
+          <div class="stage-stations-head">
+            <strong>{{ listStageData.minutes }} 分钟内其他站点（{{ listStageData.otherCount }}）</strong>
+            <button type="button" class="stage-stations-close" @click="stageListOpen = false">收起</button>
+          </div>
+          <p v-if="listStageData.otherStations.length === 0" class="stage-stations-empty">
+            当前 {{ listStageData.minutes }} 分钟累计范围内暂无其他可展示站点。
+          </p>
+          <ul v-else class="stage-stations-list" role="list">
+            <li v-for="entry in listStageData.otherStations" :key="entry.id">
+              <button
+                type="button"
+                class="stage-station-item"
+                :class="{ 'is-ineligible': !entry.eligible }"
+                @click="handleSelectNearbyStation(entry)"
+              >
+                <span class="stage-st-main">
+                  <span class="stage-st-name" :title="entry.name">
+                    <i class="stage-dot" :class="`is-${entry.level}`" aria-hidden="true"></i>
+                    <span>{{ entry.name }}</span>
+                    <em v-if="entry.isCurrentStation" class="stage-self-tag">本站</em>
+                  </span>
+                  <span class="stage-st-meta">
+                    车程 {{ entry.driveMinutes.toFixed(1) }} 分
+                    <template v-if="entry.effectiveLoadPct != null"> · 负荷 {{ entry.effectiveLoadPct.toFixed(0) }}%</template>
+                    <template v-if="entry.gunCount != null"> · {{ entry.gunCount }} 枪</template>
+                  </span>
+                </span>
+                <span class="stage-st-wait" :class="`is-${entry.level}`">
+                  {{ entry.estimatedMinutes === 0 ? '免排队' : (entry.estimatedMinutes != null ? `约 ${entry.estimatedMinutes} 分` : entry.displayValue) }}
+                </span>
+              </button>
+            </li>
+          </ul>
+        </div>
       </section>
 
       <section class="drawer-section" :class="{ 'is-section-collapsed': !capacityOpen }">
@@ -2345,6 +2624,334 @@ const entryPreviewRoadLabel = computed(() => (
 
 :global(:root[data-theme='dark']) .outage-backup-total {
   color: #93c5fd;
+}
+
+/* 3 / 6 / 9 分钟阶段排队符号条与周边站点清单 */
+.stage-queue-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.stage-strip-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.stage-chip {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  background: rgba(248, 250, 252, 0.85);
+  color: var(--text-primary, #0f172a);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 160ms ease, background-color 160ms ease, box-shadow 160ms ease;
+}
+
+.stage-chip:hover {
+  border-color: rgba(37, 99, 235, 0.45);
+}
+
+.stage-chip.is-active {
+  border-color: #2563eb;
+  background: rgba(239, 246, 255, 0.96);
+  box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.25);
+}
+
+.stage-chip-top {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.stage-count {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--text-muted, #64748b);
+}
+
+.stage-wait {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-primary, #0f172a);
+  font-variant-numeric: tabular-nums;
+}
+
+.stage-chip.is-smooth .stage-wait { color: #047857; }
+.stage-chip.is-mild .stage-wait,
+.stage-chip.is-busy .stage-wait { color: #b45309; }
+.stage-chip.is-congested .stage-wait { color: #dc2626; }
+.stage-chip.is-unknown .stage-wait { color: #64748b; }
+
+.stage-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: #94a3b8;
+}
+.stage-dot.is-smooth { background: #10b981; }
+.stage-dot.is-mild,
+.stage-dot.is-busy { background: #f59e0b; }
+.stage-dot.is-congested { background: #ef4444; }
+.stage-dot.is-closed,
+.stage-dot.is-unknown { background: #94a3b8; }
+
+.stage-legend-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--text-muted, #64748b);
+}
+
+.stage-legend-syms {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.stage-legend-syms > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.stage-legend-src {
+  font-size: 10px;
+  color: var(--text-muted, #64748b);
+  white-space: nowrap;
+}
+
+.queue-top-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.stage-list-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(37, 99, 235, 0.28);
+  background: rgba(255, 255, 255, 0.85);
+  color: #1d4ed8;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+  transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease;
+}
+
+.stage-list-btn svg {
+  width: 11px;
+  height: 11px;
+}
+
+.stage-list-btn:hover,
+.stage-list-btn.is-open {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+}
+
+.queue-sub-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.stage-jump-btn {
+  border: 1px solid rgba(37, 99, 235, 0.35);
+  background: rgba(255, 255, 255, 0.9);
+  color: #1d4ed8;
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.stage-jump-btn:hover { background: #dbeafe; }
+
+.stage-stations-panel {
+  margin-top: 6px;
+  padding-top: 7px;
+  border-top: 1px dashed rgba(15, 23, 42, 0.12);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.stage-stations-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-primary, #0f172a);
+}
+
+.stage-stations-close {
+  border: 0;
+  background: transparent;
+  color: #2563eb;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+.stage-stations-empty {
+  margin: 0;
+  font-size: 11px;
+  color: var(--text-muted, #64748b);
+}
+
+.stage-stations-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 186px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.stage-station-item {
+  width: 100%;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.78);
+  padding: 5px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.stage-station-item:hover {
+  border-color: rgba(37, 99, 235, 0.4);
+  background: rgba(255, 255, 255, 0.98);
+}
+
+.stage-station-item.is-ineligible {
+  opacity: 0.68;
+}
+
+.stage-st-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.stage-st-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary, #0f172a);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stage-st-name > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stage-self-tag {
+  font-style: normal;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(37, 99, 235, 0.14);
+  color: #1d4ed8;
+  flex-shrink: 0;
+}
+
+.stage-st-meta {
+  font-size: 10.5px;
+  color: var(--text-muted, #64748b);
+  font-variant-numeric: tabular-nums;
+}
+
+.stage-st-wait {
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  color: #475569;
+}
+.stage-st-wait.is-smooth { color: #047857; }
+.stage-st-wait.is-mild,
+.stage-st-wait.is-busy { color: #b45309; }
+.stage-st-wait.is-congested { color: #dc2626; }
+
+:global(:root[data-theme='dark']) .stage-chip {
+  border-color: rgba(255, 255, 255, 0.1);
+  background: rgba(30, 41, 59, 0.68);
+  color: #e2e8f0;
+}
+:global(:root[data-theme='dark']) .stage-chip.is-active {
+  border-color: #60a5fa;
+  background: rgba(37, 99, 235, 0.24);
+}
+:global(:root[data-theme='dark']) .stage-chip.is-smooth .stage-wait,
+:global(:root[data-theme='dark']) .stage-st-wait.is-smooth { color: #34d399; }
+:global(:root[data-theme='dark']) .stage-chip.is-mild .stage-wait,
+:global(:root[data-theme='dark']) .stage-chip.is-busy .stage-wait,
+:global(:root[data-theme='dark']) .stage-st-wait.is-mild,
+:global(:root[data-theme='dark']) .stage-st-wait.is-busy { color: #fbbf24; }
+:global(:root[data-theme='dark']) .stage-chip.is-congested .stage-wait,
+:global(:root[data-theme='dark']) .stage-st-wait.is-congested { color: #f87171; }
+:global(:root[data-theme='dark']) .stage-list-btn,
+:global(:root[data-theme='dark']) .stage-jump-btn {
+  background: rgba(30, 41, 59, 0.85);
+  border-color: rgba(96, 165, 250, 0.36);
+  color: #93c5fd;
+}
+:global(:root[data-theme='dark']) .stage-list-btn.is-open {
+  background: #2563eb;
+  border-color: #60a5fa;
+  color: #ffffff;
+}
+:global(:root[data-theme='dark']) .stage-stations-panel {
+  border-top-color: rgba(255, 255, 255, 0.12);
+}
+:global(:root[data-theme='dark']) .stage-station-item {
+  border-color: rgba(255, 255, 255, 0.08);
+  background: rgba(15, 23, 42, 0.65);
+}
+:global(:root[data-theme='dark']) .stage-station-item:hover {
+  border-color: rgba(96, 165, 250, 0.45);
+  background: rgba(30, 41, 59, 0.9);
 }
 
 </style>

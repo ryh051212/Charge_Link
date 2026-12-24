@@ -5,10 +5,10 @@ import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url'
 import 'maplibre-gl/dist/maplibre-gl.css'
 import { fetchLocalCity3DScene } from '../../map/api/mapData.js'
 import Mini2DReferenceMap from '../../map/components/Mini2DReferenceMap.vue'
+import { CITY_3D_MAX_ZOOM } from '../../map/models/scene3dWorkspaceState.js'
 import { useCity3dCloseupLayer } from '../../map/composables/useCity3dCloseupLayer.js'
 import {
   buildCityDetails,
-  buildStreetTrees,
   CITY_DETAIL_ZOOM,
 } from '../../map/models/city3dDetails.js'
 import {
@@ -868,7 +868,7 @@ function buildAnchorHexGeoJSON() {
 const LOCAL_STATION_LAYER_IDS = [
   'stations-structures-3d',
   'stations-vehicles-3d',
-  'station-vehicle-hit',
+  'station-vehicle-hit', 'station-hardware-hit',
   'station-bay-numbers',
   'stations-point-halo',
   'stations-point-dot',
@@ -899,6 +899,7 @@ function buildMapStyle(scene, center, districtData) {
       landmarks: { type: 'geojson', data: scene.landmarks || EMPTY_FC },
       theater: { type: 'geojson', data: districtData?.theater || EMPTY_FC, tolerance: 0, maxzoom: 20 },
       facades: { type: 'geojson', data: EMPTY_FC, tolerance: 0, maxzoom: 20 },
+      road_marks: { type: 'geojson', data: EMPTY_FC, tolerance: 0, maxzoom: 21 },
       street_trees: { type: 'geojson', data: EMPTY_FC, tolerance: 0, maxzoom: 20 },
       radiusCircle: { type: 'geojson', data: radiusCircle },
       anchorHex: { type: 'geojson', data: anchorHex },
@@ -1080,7 +1081,7 @@ function syncLocalCityDetails() {
   const ml = merged3DConfig.value.modelLayers
   if (props.regionId !== 'weidu' || !geometry || zoom < CITY_DETAIL_ZOOM) {
     map.getSource('facades')?.setData(EMPTY_FC)
-    map.getSource('street_trees')?.setData(EMPTY_FC)
+    syncStreet(null)
     return
   }
   const c = map.getCenter()
@@ -1090,11 +1091,7 @@ function syncLocalCityDetails() {
     ? EMPTY_FC
     : buildCityDetails(geometry.index.buildingIndex, [c.lng, c.lat], bounds, zoom)
   map.getSource('facades')?.setData(facades)
-  const showTrees = ml?.landuse !== false && geometry.water?.features?.length
-  const trees = showTrees
-    ? buildStreetTrees(geometry.index, localStationPlacements.value, [c.lng, c.lat], bounds, zoom)
-    : EMPTY_FC
-  map.getSource('street_trees')?.setData(trees)
+  syncStreet(geometry, localStationPlacements.value, [c.lng, c.lat], bounds, zoom, ml)
 }
 
 function syncTheaterFilters() {
@@ -1109,7 +1106,7 @@ function syncTheaterFilters() {
   }
 }
 
-const { theaterRendered, removeDistrictLayer } = useCity3dCloseupLayer({
+const { theaterRendered, syncStreet, removeDistrictLayer } = useCity3dCloseupLayer({
   getMap: () => map,
   isReady: mapReady,
   theaterModel,
@@ -1257,6 +1254,7 @@ function resetAllOverlayPanels() {
 function disposeMap() {
   cleanupStationDrag()
   clearDrawLabelMarkers()
+  syncStreet(null)
   removeDistrictLayer()
   mapReady.value = false
   closeupZoom.value = false
@@ -1313,6 +1311,7 @@ async function initLocal3DScene() {
       landmarks: scene.landmarks,
       roads: scene.roads,
       water: scene.water,
+      landuse: scene.landuse,
     }
     geometry.index = indexCityGeometry(geometry)
     if (props.regionId === 'weidu' && scene.roads?.features?.length && scene.water?.features?.length) {
@@ -1332,7 +1331,7 @@ async function initLocal3DScene() {
       bearing: -24,
       maxPitch: 76,
       minZoom: 13.8,
-      maxZoom: 20.2,
+      maxZoom: CITY_3D_MAX_ZOOM,
       antialias: true,
       attributionControl: false,
     })
@@ -1386,7 +1385,7 @@ async function initLocal3DScene() {
     }
 
     // 支持在 3D 场景中直接左键拖动拟建充电站旋转朝向
-    for (const stationLayerId of ['stations-structures-3d', 'stations-vehicles-3d', 'station-vehicle-hit']) {
+    for (const stationLayerId of ['stations-structures-3d', 'stations-vehicles-3d', 'station-vehicle-hit', 'station-hardware-hit']) {
       map.on('mouseenter', stationLayerId, event => {
         if (map && !activeDrawTool.value && !stationDragState && isProposedStationEvent(event)) {
           map.getCanvas().style.cursor = 'grab'

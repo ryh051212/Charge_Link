@@ -357,12 +357,16 @@ const rightBadgeSummary = computed(() => {
 .demand-curtain-right-tint {
   position: absolute;
   inset: 0;
-  background: rgba(248, 250, 252, 0.24);
+  background: rgba(248, 250, 252, 0.74);
+  backdrop-filter: saturate(28%) blur(1.4px);
+  -webkit-backdrop-filter: saturate(28%) blur(1.4px);
   pointer-events: none;
 }
 
 .demand-curtain-root.is-dark .demand-curtain-right-tint {
-  background: rgba(9, 13, 22, 0.3);
+  background: rgba(11, 17, 30, 0.78);
+  backdrop-filter: saturate(32%) blur(1.4px);
+  -webkit-backdrop-filter: saturate(32%) blur(1.4px);
 }
 
 .demand-curtain-svg {
@@ -467,14 +471,14 @@ const rightBadgeSummary = computed(() => {
   top: var(--nav-float-offset, 72px);
   left: 50%;
   transform: translateX(-50%);
-  max-width: calc(100vw - 740px);
+  max-width: min(880px, calc(100vw - 140px));
   z-index: 22;
   display: inline-flex;
   align-items: center;
   gap: 6px;
   padding: 5px 10px;
   border-radius: 999px;
-  background: var(--surface-floating, rgba(255, 255, 255, 0.92));
+  background: var(--surface-floating, rgba(255, 255, 255, 0.94));
   border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.35));
   box-shadow: 0 6px 20px rgba(15, 23, 42, 0.12);
   backdrop-filter: blur(14px);
@@ -482,11 +486,12 @@ const rightBadgeSummary = computed(() => {
   color: var(--text-primary, #0f172a);
   pointer-events: auto;
   white-space: nowrap;
+  overflow: hidden;
   font-variant-numeric: tabular-nums;
 }
 
 .demand-curtain-root.is-dark .demand-curtain-toolbar {
-  background: rgba(15, 23, 42, 0.9);
+  background: rgba(15, 23, 42, 0.92);
   border-color: rgba(148, 163, 184, 0.26);
   color: #f1f5f9;
 }
@@ -495,14 +500,21 @@ const rightBadgeSummary = computed(() => {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  max-width: 240px;
+  min-width: 0;
+  flex: 0 1 auto;
+  max-width: 210px;
   overflow: hidden;
   text-overflow: ellipsis;
   font-weight: 600;
 }
 
+.dct-side-tag > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .dct-side-tag.is-right {
-  max-width: 290px;
+  max-width: 250px;
   color: #6d28d9;
 }
 

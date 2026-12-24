@@ -109,6 +109,46 @@ function toNonNegativeFiniteOrNull(value) {
   return Number.isFinite(num) && num >= 0 ? num : null
 }
 
+/** 按交通修正因子等比缩放路网车程矩阵，不修改原始矩阵对象。 */
+export function scaleStationMinutesByGrid(stationMinutesByGrid, trafficFactor = 1) {
+  if (!stationMinutesByGrid || typeof stationMinutesByGrid !== 'object') return stationMinutesByGrid
+  const factor = Number.isFinite(trafficFactor) && trafficFactor > 0 ? trafficFactor : 1
+  if (Math.abs(factor - 1) < 1e-6) return stationMinutesByGrid
+  const scaled = {}
+  for (const [gridId, row] of Object.entries(stationMinutesByGrid)) {
+    if (!row || typeof row !== 'object') {
+      scaled[gridId] = row
+      continue
+    }
+    const nextRow = {}
+    for (const [stationId, minutes] of Object.entries(row)) {
+      nextRow[stationId] = typeof minutes === 'number' && Number.isFinite(minutes) && minutes >= 0
+        ? minutes * factor
+        : minutes
+    }
+    scaled[gridId] = nextRow
+  }
+  return scaled
+}
+
+/** 校验路网耗时矩阵与网格需求集合是否存在有效网格 ID 配对，防止跨版本/跨尺度误算。 */
+export function hasMatchingGridRoutes(grids, stationMinutesByGrid) {
+  if (!stationMinutesByGrid || typeof stationMinutesByGrid !== 'object') return false
+  const routeKeys = Object.keys(stationMinutesByGrid)
+  if (!routeKeys.length) return false
+  if (grids instanceof Map) {
+    return routeKeys.some(id => grids.has(id))
+  }
+  if (Array.isArray(grids)) {
+    const idSet = new Set(grids.filter(g => g && g.gridId != null).map(g => String(g.gridId)))
+    return routeKeys.some(id => idSet.has(id))
+  }
+  if (grids && typeof grids === 'object') {
+    return routeKeys.some(id => Object.hasOwn(grids, id))
+  }
+  return false
+}
+
 /**
  * 计算 E2SFCA / 标准 2SFCA 距离衰减权重 G(t_eff)。
  * - effectiveMinutes = t_ij(d,t) + q_j(d,t)
@@ -876,6 +916,62 @@ export function computeDualChannelTwoStepAccess({
     })
   }
 
+  // 合并站侧双通道结果：严守 null ≠ 0，纯快充站不因 AC=0 被误标缺失，缺数格污染按通道透传至总盘。
+  const combinedStationById = new Map()
+  for (const sid of new Set([...dcAccess.stationById.keys(), ...acAccess.stationById.keys()])) {
+    const dcRow = dcAccess.stationById.get(sid) || null
+    const acRow = acAccess.stationById.get(sid) || null
+    const dcCap = dcRow?.capacityVehicles ?? null
+    const acCap = acRow?.capacityVehicles ?? null
+    const hasMissingCap = dcCap === null || acCap === null
+    const capacityVehicles = hasMissingCap ? null : dcCap + acCap
+    const dcInService = dcCap !== null && dcCap > 0
+    const acInService = acCap !== null && acCap > 0
+    const inService = !hasMissingCap && capacityVehicles > 0
+
+    let allocatedVehicles = null
+    let loadPct = null
+    let weightedDemand = null
+    let supplyRatio = null
+    if (inService) {
+      const missingAlloc = (dcInService && dcRow.allocatedVehicles === null)
+        || (acInService && acRow.allocatedVehicles === null)
+      if (!missingAlloc) {
+        allocatedVehicles = (dcInService ? dcRow.allocatedVehicles : 0)
+          + (acInService ? acRow.allocatedVehicles : 0)
+        loadPct = (allocatedVehicles / capacityVehicles) * 100
+      }
+      weightedDemand = (dcInService ? (dcRow.weightedDemand ?? 0) : 0)
+        + (acInService ? (acRow.weightedDemand ?? 0) : 0)
+      supplyRatio = weightedDemand > 0 ? Math.min(1, capacityVehicles / weightedDemand) : 1
+    }
+
+    combinedStationById.set(sid, {
+      stationId: sid,
+      capacityVehicles,
+      dcCapacityVehicles: dcCap,
+      acCapacityVehicles: acCap,
+      powerLimitFactor: dcRow?.powerLimitFactor ?? acRow?.powerLimitFactor ?? null,
+      queueMinutes: dcRow?.queueMinutes ?? acRow?.queueMinutes ?? 0,
+      weightedDemand,
+      supplyRatio,
+      dcSupplyRatio: dcRow?.supplyRatio ?? null,
+      acSupplyRatio: acRow?.supplyRatio ?? null,
+      allocatedVehicles,
+      dcAllocatedVehicles: dcRow?.allocatedVehicles ?? null,
+      acAllocatedVehicles: acRow?.allocatedVehicles ?? null,
+      loadPct,
+      dcLoadPct: dcRow?.loadPct ?? null,
+      acLoadPct: acRow?.loadPct ?? null,
+      reachableGridCount: Math.max(dcRow?.reachableGridCount ?? 0, acRow?.reachableGridCount ?? 0),
+      hasMissingDemandReach: Boolean(dcRow?.hasMissingDemandReach || acRow?.hasMissingDemandReach),
+    })
+  }
+
+  const unassignedVehicles = dcAccess.unassignedVehicles === null || acAccess.unassignedVehicles === null
+    ? null
+    : dcAccess.unassignedVehicles + acAccess.unassignedVehicles
+
   const combinedResult = {
     channel: 'combined',
     decayMode: dcAccess.decayMode,
@@ -885,6 +981,8 @@ export function computeDualChannelTwoStepAccess({
     dcHighDemandThreshold: dcAccess.highDemandThreshold,
     acHighDemandThreshold: acAccess.highDemandThreshold,
     gridById: combinedGridById,
+    stationById: combinedStationById,
+    unassignedVehicles,
     gClassCounts,
     summary: {
       totalGridCount: totalDemandByGrid.size,

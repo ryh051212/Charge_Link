@@ -24,11 +24,12 @@ import {
   evaluateSitePlan,
   findNearestSubstationInfo,
   FIXED_SITE_TRAVEL_LIMIT_MIN,
+  GRID_SIMULTANEITY_FACTOR,
   LAND_ACQUISITION_MODES,
 } from './siteSelection.js'
 
-// 与 siteSelection.js / site-selection-router.mjs / siteReportBuilder.js 统一同时率 0.60 与华中电网减排系数
-const DC_SIMULTANEITY_FACTOR = 0.6
+// 复用 siteSelection.js 单一配变设计同时率常量（0.60），与单枪有效利用率（0.65）区分
+const DC_SIMULTANEITY_FACTOR = GRID_SIMULTANEITY_FACTOR
 const NET_SERVICE_MARGIN_YUAN_PER_KWH = 0.38
 const ANNUAL_OPEX_RETENTION = 0.78
 const CHARGING_SESSION_ENERGY_KWH = 36

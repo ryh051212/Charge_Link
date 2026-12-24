@@ -1,6 +1,6 @@
 import {
   BoxGeometry, BufferGeometry, CatmullRomCurve3, Color, CylinderGeometry, Float32BufferAttribute,
-  Mesh, MeshStandardMaterial, Scene, TubeGeometry, Vector3,
+  InstancedMesh, Matrix4, Mesh, MeshBasicMaterial, MeshStandardMaterial, Scene, Shape, ShapeGeometry, TubeGeometry, Vector3,
 } from 'three'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 
@@ -43,9 +43,94 @@ function vehicleShell(profile, x, y, side, paint) {
   return geometry
 }
 
-// 局部坐标以米计，车辆朝负 Y，桩在正 Y。另一排仅翻转纵向位置。
-export function buildStationDetails(bays) {
+const kitParts = [
+  'EV_Paint', 'EV_Glass', 'EV_Trim', 'EV_Alloy', 'EV_DRL', 'EV_Tail', 'EV_Plate',
+  'DC_Case', 'DC_Frame', 'DC_Display', 'DC_Status', 'DC_Warning', 'DC_Stop', 'DC_Logo',
+]
+
+export function prepareStationKit(scene) {
+  const parts = kitParts.map(name => scene.getObjectByName(name))
+  if (parts.some(part => !part?.isMesh || !part.geometry.attributes.position?.count || !part.material.isMeshStandardMaterial)) {
+    throw new Error('车桩模型部件或材质不完整')
+  }
+  // 标准 glTF 为 Y 向上，恢复成站坪局部 Z 向上，翻页时直接复用网格。
+  scene.updateMatrixWorld()
+  for (const part of parts) part.geometry.applyMatrix4(part.matrixWorld).rotateX(Math.PI / 2)
+  return parts
+}
+
+function addStationInstances(scene, bays, kit) {
+  const parked = bays.filter(bay => bay.bayState === 'charging' || bay.bayState === 'occupied')
+  const matrix = new Matrix4()
+  for (const { name, geometry, material } of kit) {
+    const vehicle = name.startsWith('EV_')
+    const targets = vehicle ? parked : bays
+    if (!targets.length) continue
+    const finish = name === 'DC_Status' ? new MeshBasicMaterial() : material.clone()
+    const mesh = new InstancedMesh(geometry, finish, targets.length)
+    mesh.name = name
+    mesh.castShadow = mesh.receiveShadow = true
+    targets.forEach(({ x, y, chargerY, side, bodyColor, beacon }, index) => {
+      matrix.makeRotationZ(side === 1 ? 0 : Math.PI)
+      matrix.setPosition(x, vehicle ? y : chargerY, vehicle ? 0.31 : 0.22)
+      mesh.setMatrixAt(index, matrix)
+      if (name === 'EV_Paint') mesh.setColorAt(index, new Color(bodyColor))
+      if (name === 'DC_Status') mesh.setColorAt(index, new Color(beacon))
+    })
+    scene.add(mesh)
+  }
+}
+
+function addBayMarkings(add, x, y, side, hasVehicle) {
+  for (const sign of [-1, 1]) {
+    const strip = new BoxGeometry(0.29, 0.225, 0.015)
+    add('reflector', strip.translate(x + sign * 0.635, y + side * 2.02, 0.437))
+  }
+  if (!hasVehicle) {
+    const bolt = new Shape()
+    bolt.moveTo(0.29, 0.813)
+    bolt.lineTo(-0.402, -0.097)
+    bolt.lineTo(-0.059, -0.097)
+    bolt.lineTo(-0.31, -0.87)
+    bolt.lineTo(0.434, 0.1)
+    bolt.lineTo(0.071, 0.1)
+    bolt.closePath()
+    add('marking', new ShapeGeometry(bolt).rotateZ(side === 1 ? 0 : Math.PI).translate(x, y, 0.321))
+    for (const sign of [-1, 1]) {
+      for (const direction of [-1, 1]) {
+        const edgeX = x + sign * 0.715
+        const edgeY = y + direction * 1.19
+        add('marking', new BoxGeometry(0.06, 0.382, 0.01).translate(edgeX, edgeY, 0.32))
+        add('marking', new BoxGeometry(0.31, 0.06, 0.01).translate(edgeX - sign * 0.18, edgeY + direction * 0.161, 0.32))
+      }
+    }
+  }
+}
+
+function addChargerCable(add, x, chargerY, side, charging) {
+  const at = (dx, dy, z) => new Vector3(x + dx * side, chargerY + dy * side, z)
+  // 绕开防撞柱和车尾，末段水平插入后翼子板或桩侧枪座。
+  const socket = charging ? at(0.975, -0.94, 1.035) : at(0.449, 0, 1.15)
+  const grip = socket.clone()
+  grip.x += 0.166 * side
+  const path = new CatmullRomCurve3([
+    at(0.42, 0.075, 1.543), at(0.591, 0.04, 1.435), at(0.61, -0.16, 0.745),
+    ...(charging
+      ? [at(0.807, -0.41, 0.466), at(1.131, -0.714, 0.55)]
+      : [at(0.58, -0.35, 0.486), at(0.59, -0.267, 0.754)]),
+    grip.clone().add(new Vector3(side * 0.03, -0.045 * side, -0.12)), grip,
+  ])
+  add('rubber', new TubeGeometry(path, 32, 0.026, 8, false))
+  const plug = new CylinderGeometry(0.055, 0.062, 0.218, 12).rotateZ(Math.PI / 2)
+  add('handle', plug.translate(socket.x + side * 0.096, socket.y, socket.z))
+  const sleeve = new CylinderGeometry(0.051, 0.039, 0.157, 12).rotateX(Math.PI / 2 - side * 0.31)
+  add('rubber', sleeve.translate(grip.x, grip.y - side * 0.018, grip.z - 0.065))
+}
+
+// 桩在正 Y 侧时车头朝负 Y，另一排的车、枪线与桩统一转半圈。
+export function buildStationDetails(bays, kit = null) {
   const scene = new Scene()
+  if (kit) addStationInstances(scene, bays, kit)
   const groups = new Map()
   function add(material, geometry) {
     if (!groups.has(material)) groups.set(material, [])
@@ -55,6 +140,11 @@ export function buildStationDetails(bays) {
   for (const { x, y, side, chargerY, bayState, bodyColor = '#f1f5f9' } of bays) {
     const charging = bayState === 'charging'
     const hasVehicle = charging || bayState === 'occupied'
+    if (kit) {
+      addBayMarkings(add, x, y, side, hasVehicle)
+      addChargerCable(add, x, chargerY, side, charging)
+      continue
+    }
     const at = (dx, dy, z) => new Vector3(x + dx, chargerY + dy * side, z)
     // 在充时接至后侧车身，其余状态将枪线收回桩侧，弧线最低点高于站坪。
     const end = charging ? at(0.97, -1.31, 0.94) : at(0.45, -0.08, 1.15)
@@ -105,6 +195,8 @@ export function buildStationDetails(bays) {
   }
 
   const finishes = {
+    marking: { color: 0xc4d6df, roughness: 0.92 },
+    reflector: { color: 0xffbc32, roughness: 0.54 },
     rubber: { color: 0x172031, roughness: 0.92 },
     handle: { color: 0x19cbbb, roughness: 0.44 },
     alloy: { color: 0xc3cfdb, metalness: 0.45, roughness: 0.35 },

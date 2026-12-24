@@ -97,6 +97,7 @@ export function useServiceMapLayers({
   let roadPolylineItems = []
   let voronoiOverlayGroup = null
   let singleVoronoiOverlayGroup = null
+  let stageRingOverlayGroup = null
   const voronoiCacheByScenario = new Map()
   let stationAbortController = null
   let roadAbortController = null
@@ -317,6 +318,7 @@ export function useServiceMapLayers({
   function clearSelectedServiceStation() {
     selectedServiceStationId.value = ''
     syncSelectedServiceHalo(null)
+    clearServiceStageRing()
   }
 
   function focusServiceStation(station) {
@@ -466,6 +468,77 @@ export function useServiceMapLayers({
         strokeOpacity: isSelected ? 0.98 : (isTravelMode ? Math.min(0.96, view.strokeOpacity + 0.1) : view.strokeOpacity * 0.84),
         zIndex: isSelected ? 48 : (view.statusKey === 'congested' || view.statusKey === 'severe' ? 38 : 30),
       })
+    }
+  }
+
+  function clearServiceStageRing() {
+    const map = getMap()
+    if (map && stageRingOverlayGroup) {
+      map.remove(stageRingOverlayGroup)
+    }
+    stageRingOverlayGroup = null
+  }
+
+  function setServiceStageRing(payload) {
+    clearServiceStageRing()
+    const map = getMap()
+    const AMapRef = getAMap()
+    if (!payload || !map || !AMapRef || !isMonitoringTab.value || is3DMode.value) return
+
+    const stageStyleMap = {
+      3: { fill: '#5eead4', stroke: '#0d9488', opacity: 0.22 },
+      6: { fill: '#93c5fd', stroke: '#2563eb', opacity: 0.18 },
+      9: { fill: '#c4b5fd', stroke: '#7c3aed', opacity: 0.16 },
+    }
+    const style = stageStyleMap[payload.minutes] || stageStyleMap[6]
+    const isEstimated = payload.source !== 'road_network'
+    const overlays = []
+
+    if (payload.ringGeojson) {
+      const feature = { type: 'Feature', properties: {}, geometry: payload.ringGeojson }
+      const polys = buildAmapPolygonsFromFeature(feature, {
+        fillColor: style.fill,
+        fillOpacity: style.opacity,
+        strokeColor: style.stroke,
+        strokeWeight: 2.4,
+        strokeOpacity: 0.95,
+        strokeStyle: isEstimated ? 'dashed' : 'solid',
+        lineJoin: 'round',
+        zIndex: 27,
+        bubble: true,
+      })
+      overlays.push(...polys)
+    }
+
+    const bestId = payload.bestStation?.id ? String(payload.bestStation.id) : ''
+    for (const item of payload.stations || []) {
+      const lng = Number(item?.lng)
+      const lat = Number(item?.lat)
+      if (!Number.isFinite(lng) || !Number.isFinite(lat)) continue
+      const sid = String(item.id || '')
+      const isBest = Boolean(bestId && sid === bestId)
+      const gcj02 = toMapCoordinate([lng, lat], 'street')
+      const marker = new AMapRef.CircleMarker({
+        center: gcj02,
+        radius: isBest ? 11 : 7,
+        fillColor: isBest ? '#10b981' : style.stroke,
+        fillOpacity: isBest ? 0.34 : 0.18,
+        strokeColor: isBest ? '#059669' : style.stroke,
+        strokeWeight: isBest ? 2.6 : 1.6,
+        strokeOpacity: 0.95,
+        zIndex: isBest ? 69 : 66,
+        cursor: 'pointer',
+        bubble: false,
+      })
+      if (sid) {
+        marker.on('click', () => handleStationMarkerClick(sid))
+      }
+      overlays.push(marker)
+    }
+
+    if (overlays.length > 0) {
+      stageRingOverlayGroup = new AMapRef.OverlayGroup(overlays)
+      map.add(stageRingOverlayGroup)
     }
   }
 
@@ -829,8 +902,9 @@ export function useServiceMapLayers({
   ], syncStationMarkerStyles, { flush: 'post' })
 
   watch(
-    () => selectedServiceStation.value?.id || '',
-    () => {
+    [() => selectedServiceStation.value?.id || '', () => Boolean(isMonitoringTab?.value), () => Boolean(is3DMode?.value)],
+    ([sid, monitoring, in3D]) => {
+      if (!sid || !monitoring || in3D) clearServiceStageRing()
       updateSelectedServiceStationProjection()
     },
   )
@@ -856,6 +930,7 @@ export function useServiceMapLayers({
     serviceVoronoiPayload.value = null
     clearRoadOverlays()
     clearVoronoiOverlays()
+    clearServiceStageRing()
     const map = getMap()
     if (map) {
       if (selectedServiceHaloMarker) {
@@ -888,6 +963,7 @@ export function useServiceMapLayers({
     if (map) {
       clearRoadOverlays()
       clearVoronoiOverlays()
+      clearServiceStageRing()
       if (selectedServiceHaloMarker) {
         map.remove(selectedServiceHaloMarker)
         selectedServiceHaloMarker = null
@@ -950,6 +1026,8 @@ export function useServiceMapLayers({
     focusRoad,
     setServiceMapMode,
     setVoronoiMode,
+    setServiceStageRing,
+    clearServiceStageRing,
     resetServiceOverlaysForRegionChange,
     dispose,
   }

@@ -1,4 +1,7 @@
 """B5 新增选址贪心测试：验证手算样例、并集去重、确定性并列、提前停止与 HTTP 422 校验。"""
+import json
+from pathlib import Path
+
 from fastapi.testclient import TestClient
 
 from backend.main import app
@@ -531,4 +534,67 @@ def test_capacity_gap_bounded_candidate_capacity_respects_conservation_and_api_v
         },
     )
     assert bad.status_code == 422
+
+
+def test_capacity_gap_bounded_rejects_missing_capacity_and_zero_capacity_has_zero_gain():
+    """有限容量模式下：缺容量候选排除排名（不得靠隐式无限容量获选）、0 容量增益 0、不误标全局最优。"""
+    body = {
+        "mode": "capacity_gap",
+        "threshold_minutes": 10.0,
+        "max_stations": 1,
+        "grids": [
+            {"grid_id": "A", "demand": 100.0, "baseline_travel_minutes": 3.0, "baseline_satisfaction": 0.2, "is_blind": False},
+        ],
+        "candidates": [
+            {"candidate_id": "C_CAP50", "travel_minutes_by_grid": {"A": 2.0}, "service_capacity_vehicles": 50.0},
+            {"candidate_id": "C_ZERO", "travel_minutes_by_grid": {"A": 1.0}, "service_capacity_vehicles": 0.0},
+            {"candidate_id": "C_MISSING", "travel_minutes_by_grid": {"A": 1.0}, "service_capacity_vehicles": None},
+        ],
+    }
+    resp = client.post("/api/siting/optimize", json=body)
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["greedy"]["selected_candidate_ids"] == ["C_CAP50"]
+    assert data["greedy"]["added_covered_demand"] == 50.0
+    assert data["greedy"]["remaining_uncovered_demand"] == 30.0
+    assert data["rejected_candidates"] == [{"candidate_id": "C_MISSING", "reasons": ["missing_service_capacity"]}]
+    assert data["exact"]["optimal"] is False
+    assert data["comparison"]["exact_proven_optimal"] is False
+    assert data["comparison"]["is_greedy_optimal"] is False
+
+    # 仅提交 0 容量候选时增益严格为 0，不选出无效站点
+    zero_only = client.post(
+        "/api/siting/optimize",
+        json={**body, "candidates": [{"candidate_id": "C_ZERO", "travel_minutes_by_grid": {"A": 1.0}, "service_capacity_vehicles": 0.0}]},
+    )
+    assert zero_only.status_code == 200
+    assert zero_only.json()["greedy"]["selected_candidate_ids"] == []
+    assert zero_only.json()["greedy"]["added_covered_demand"] == 0.0
+
+
+def test_shared_bounded_capacity_fixture_matches_backend():
+    """前后端共享 JSON 样例：后端 /api/siting/optimize 严格满足同一组有限容量契约预期。"""
+    fixture_path = Path(__file__).resolve().parent.parent / "fixtures" / "siting_bounded_capacity.json"
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+
+    for tc in fixture["cases"]:
+        body = {
+            "mode": fixture["mode"],
+            "threshold_minutes": fixture["threshold_minutes"],
+            "max_stations": tc["max_stations"],
+            "grids": tc["grids"],
+            "candidates": tc["candidates"],
+        }
+        resp = client.post("/api/siting/optimize", json=body)
+        assert resp.status_code == 200, tc["id"]
+        data = resp.json()
+        exp = tc["expected"]
+
+        assert data["greedy"]["selected_candidate_ids"] == exp["selected_candidate_ids"], tc["id"]
+        assert [r["marginal_gain"] for r in data["greedy"]["rounds"]] == exp["round_marginal_gains"], tc["id"]
+        assert data["greedy"]["added_covered_demand"] == exp["added_covered_demand"], tc["id"]
+        assert data["greedy"]["remaining_uncovered_demand"] == exp["remaining_uncovered_demand"], tc["id"]
+        assert data["rejected_candidates"] == exp["rejected_candidates"], tc["id"]
+        assert data["exact"]["optimal"] is exp["exact_optimal"], tc["id"]
+        assert data["comparison"]["is_greedy_optimal"] is exp["is_greedy_optimal"], tc["id"]
 

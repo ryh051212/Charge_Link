@@ -20,7 +20,8 @@ const options = {
   demandSnapshot: {
     dayType: 'weekday', timePeriod: 'morning', poisLoaded: true,
     detailsByGridId: new Map([
-      ['H1', { estimatedChargingVehicles: 60 }], ['H2', { estimatedChargingVehicles: 12 }],
+      ['H1', { estimatedChargingVehicles: 60, dcDemandVehicles: 60, acDemandVehicles: 0 }],
+      ['H2', { estimatedChargingVehicles: 12, dcDemandVehicles: 12, acDemandVehicles: 0 }],
     ]),
   },
   stationMinutesByGrid: { H1: { A: 2, B: 3, C: 2, D: 0 }, H2: { A: 10.01, B: null, C: -1 } },
@@ -59,6 +60,21 @@ test('同档 0–3 分等权分配不重算（4/20 枪各分 30 辆，负荷 125
   assert.ok(Math.abs(dA.allocatedVehicles + dB.allocatedVehicles - 60) < 1e-6)
   assert.equal(decayed.twoStepAccess.gridById.get('H2').isBlind, true)
   assert.equal(decayed.twoStepAccess.summary.conserved, true)
+
+  // 双通道验证：纯快充站仅承接 DC 需求，不虚抵慢充缺口
+  const dualMix = computeStationServiceLoads({
+    ...options,
+    demandSnapshot: {
+      dayType: 'weekday', timePeriod: 'morning', poisLoaded: true,
+      detailsByGridId: new Map([
+        ['H1', { estimatedChargingVehicles: 60, dcDemandVehicles: 40, acDemandVehicles: 20 }],
+      ]),
+    },
+    stationMinutesByGrid: { H1: { A: 2, B: 2 } },
+  })
+  assert.equal(dualMix.byId.get('A').dcAllocatedVehicles, 20)
+  assert.equal(dualMix.byId.get('A').acAllocatedVehicles, null)
+  assert.equal(dualMix.twoStepAccess.gridById.get('H1').gapAc, 20)
 })
 
 test('无矩阵回落全区真实均值，未知与闭站不分配；真零、缺失需求与过期情景严格区分', () => {

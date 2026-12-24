@@ -176,3 +176,42 @@ test('buildOptimizeSitingPayload 在 capacity_gap 模式下携带 baseline_satis
   assert.equal(payload.grids[2].demand, null)
   assert.equal(payload.grids[2].baseline_satisfaction, undefined)
 })
+
+test('buildOptimizeSitingPayload 透传 service_capacity_vehicles（保留 0 与 null），未证明最优时不误标 isGreedyOptimal', () => {
+  const payload = buildOptimizeSitingPayload({
+    zoneGridIds: ['A'],
+    candidates: [
+      { id: 'C1', feasible: true },
+      { id: 'C0', feasible: true },
+      { id: 'CN', feasible: true },
+    ],
+    gridBaselines: { A: { baselineMinutes: 3, baselineCovered: true } },
+    candidateTravelMinutes: { C1: { A: 2 }, C0: { A: 2 }, CN: { A: 2 } },
+    demandByGridId: { A: 100 },
+    sitingMode: 'capacity_gap',
+    twoStepAccess: { gridById: new Map([['A', { gClass: 'G2', satisfaction: 0.2, isBlind: false }]]) },
+    resourceByCandidateId: {
+      C1: { serviceCapacityVehicles: 50, capexWan: 80 },
+      C0: { serviceCapacityVehicles: 0, capexWan: 40 },
+      CN: { serviceCapacityVehicles: null, capexWan: 60 },
+    },
+  })
+
+  assert.equal(payload.candidates[0].service_capacity_vehicles, 50)
+  assert.equal(payload.candidates[1].service_capacity_vehicles, 0)
+  assert.equal(payload.candidates[2].service_capacity_vehicles, null)
+
+  const merged = mergeRemoteOptimizeResult(
+    { greedy: { selectedIds: ['C1'], boundedCapacity: true }, exact: null, comparison: { boundedCapacity: true } },
+    {
+      greedy: { selected_candidate_ids: ['C1'], added_covered_demand: 50, rounds: [] },
+      exact: { selected_candidate_ids: ['C1'], optimal: false, nodes_explored: 0 },
+      comparison: { is_greedy_optimal: true, exact_proven_optimal: false, optimality_gap_demand: 0 },
+      rejected_candidates: [{ candidate_id: 'CN', reasons: ['missing_service_capacity'] }],
+    },
+  )
+  assert.equal(merged.comparison.exactProvenOptimal, false)
+  assert.equal(merged.comparison.isGreedyOptimal, false)
+  assert.equal(merged.comparison.boundedCapacity, true)
+  assert.deepEqual(merged.rejectedCandidates, [{ candidateId: 'CN', reasons: ['missing_service_capacity'] }])
+})

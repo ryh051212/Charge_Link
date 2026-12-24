@@ -125,13 +125,73 @@ test('evaluateGridDemandServiceBalance 消除浮点枪数尾巴，并按功率/�
   assert.equal(res.useCapacityBar, true)
   assert.ok(res.dc.capacityVehicles > 40)
   assert.ok(res.ac.capacityVehicles < 5)
-  // 交流慢充需求 17.2 > 本地慢充能力（仅 4 把 7kW 慢充枪）→ 自动暴露慢充短板而非只看总枪数误判「充足」！
+  // B1 + 85% 总盘优先：总能力远高于需求（负荷 < 85%）归入高需高供，但保留慢充短板副标而非误判高需低供
   assert.equal(res.ac.status, 'shortage')
-  assert.equal(res.status, 'underserved')
-  assert.match(res.verdict, /交流慢充能力偏紧/)
+  assert.equal(res.status, 'balanced')
+  assert.equal(res.tagLabel, '高需高供')
+  assert.equal(res.structuralGap, 'ac_tight')
+  assert.equal(res.structuralGapLabel, '慢充偏紧')
+  assert.match(res.verdict, /充足.*交流慢充偏紧/)
+  // 同单位同标尺：总供给 > 总需求时，右侧供给条严格长于左侧需求条
+  assert.ok(res.supplyPct > res.demandPct)
   // 右侧堆叠色块比例严格守恒：dcSupplyPct + acSupplyPct === supplyPct
   assert.equal(res.dcSupplyPct + res.acSupplyPct, res.supplyPct)
   assert.ok(res.dcSupplyPct > res.acSupplyPct && res.acSupplyPct >= 2)
+})
+
+test('evaluateGridDemandServiceBalance B1 + 85% 阈值与同标尺天平条回归防护（严防总量充足格误判高需低供）', () => {
+  // 复现魏都真实案例：纯快充站总量远超需求（如 9.5 vs 56.9），以及高需真偏紧（14.2 vs 10.1）
+  const pureDcAmple = {
+    gridId: 'H061',
+    estimatedChargingVehicles: 9.5,
+    dcDemandVehicles: 5.6,
+    acDemandVehicles: 3.9,
+    stations: [
+      {
+        id: 's-dc', publicAccess: true, effectiveGuns: 18, dcGuns: 18, acGuns: 0,
+        dcGunRatedKw: 120, acGunRatedKw: 0, installedPowerKw: 2160, siteCapacityLimitKw: 1300, simultaneousFactor: 0.6,
+      },
+    ],
+  }
+  const trueShortage = {
+    gridId: 'H100',
+    estimatedChargingVehicles: 14.2,
+    dcDemandVehicles: 9.2,
+    acDemandVehicles: 5.0,
+    stations: [
+      {
+        id: 's-small', publicAccess: true, effectiveGuns: 4, dcGuns: 2, acGuns: 2,
+        dcGunRatedKw: 60, acGunRatedKw: 7, installedPowerKw: 134, siteCapacityLimitKw: 120, simultaneousFactor: 0.6,
+      },
+    ],
+  }
+  const lowGrid = {
+    gridId: 'H001',
+    estimatedChargingVehicles: 2.0,
+    stations: [],
+  }
+  const snap = makeSnapshot([pureDcAmple, trueShortage, lowGrid])
+
+  const rAmple = evaluateGridDemandServiceBalance(pureDcAmple, snap)
+  assert.ok(rAmple.capacityVehicles > rAmple.demandVehicles)
+  assert.ok(rAmple.totalLoadRatio < 0.85)
+  assert.equal(rAmple.status, 'balanced')
+  assert.equal(rAmple.tagLabel, '高需高供')
+  assert.equal(rAmple.structuralGap, 'missing_ac')
+  assert.equal(rAmple.structuralGapLabel, '缺慢充')
+  assert.equal(rAmple.suggestSiting, false)
+  // 同标尺校验：供给远大于需求时，supplyPct = 100 > demandPct
+  assert.equal(rAmple.supplyPct, 100)
+  assert.ok(rAmple.demandPct < 40)
+
+  const rShort = evaluateGridDemandServiceBalance(trueShortage, snap)
+  assert.ok(rShort.totalLoadRatio >= 0.85)
+  assert.equal(rShort.status, 'underserved')
+  assert.equal(rShort.tagLabel, '高需低供')
+  assert.equal(rShort.suggestSiting, true)
+  // 需求大于供给时，左侧需求条严格长于右侧供给条
+  assert.equal(rShort.demandPct, 100)
+  assert.ok(rShort.supplyPct < 100)
 })
 
 test('spatialIndexPointsToHexGrid 透传 S04 单枪额定功率与同时系数，使真实站表直接核算辆/6h能力并拆出快慢充色块', () => {

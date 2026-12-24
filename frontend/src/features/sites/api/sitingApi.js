@@ -30,6 +30,7 @@ export function buildGreedySitingPayload({
   travelLimitMinutes = FIXED_SITE_TRAVEL_LIMIT_MIN,
   sitingMode = 'geometry_reliability',
   twoStepAccess = null,
+  resourceByCandidateId = null,
 } = {}) {
   const budget = Math.max(1, Math.min(20, Math.floor(Number(maxStations) || 2)))
   const threshold = Number.isFinite(Number(travelLimitMinutes)) && Number(travelLimitMinutes) > 0
@@ -74,10 +75,22 @@ export function buildGreedySitingPayload({
       const m = rawMinutesMap[gid]
       travelMinutesByGrid[String(gid)] = toNonNegativeOrNull(m)
     }
-    return {
+    const res = resourceByCandidateId?.[cand.id]
+    const hasCapField = Boolean(
+      (res && Object.hasOwn(res, 'serviceCapacityVehicles'))
+      || Object.hasOwn(cand, 'serviceCapacityVehicles'),
+    )
+    const item = {
       candidate_id: String(cand.id),
       travel_minutes_by_grid: travelMinutesByGrid,
     }
+    if (hasCapField) {
+      const rawCap = res && Object.hasOwn(res, 'serviceCapacityVehicles')
+        ? res.serviceCapacityVehicles
+        : cand.serviceCapacityVehicles
+      item.service_capacity_vehicles = toNonNegativeOrNull(rawCap)
+    }
+    return item
   })
 
   return {
@@ -167,17 +180,25 @@ export function buildOptimizeSitingPayload({
     travelLimitMinutes,
     sitingMode,
     twoStepAccess,
+    resourceByCandidateId,
   })
 
   const enrichedCandidates = base.candidates.map((item) => {
     const res = resourceByCandidateId?.[item.candidate_id] || {}
-    return {
+    const enriched = {
       ...item,
       capex_wan: toNonNegativeOrNull(res.capexWan),
       transformer_load_kva: toNonNegativeOrNull(res.transformerLoadKva),
       transformer_capacity_kva: toNonNegativeOrNull(res.transformerCapacityKva),
       estimated_queue_minutes: toNonNegativeOrNull(res.estimatedQueueMinutes),
     }
+    if (Object.hasOwn(res, 'serviceCapacityVehicles') || Object.hasOwn(item, 'service_capacity_vehicles')) {
+      const rawCap = Object.hasOwn(res, 'serviceCapacityVehicles')
+        ? res.serviceCapacityVehicles
+        : item.service_capacity_vehicles
+      enriched.service_capacity_vehicles = toNonNegativeOrNull(rawCap)
+    }
+    return enriched
   })
 
   return {
@@ -247,11 +268,12 @@ export function mergeRemoteOptimizeResult(localBundle, remoteData) {
   const cmpRemote = remoteData.comparison
   const comparison = cmpRemote
     ? {
-        isGreedyOptimal: Boolean(cmpRemote.is_greedy_optimal),
+        isGreedyOptimal: Boolean(cmpRemote.exact_proven_optimal) && Boolean(cmpRemote.is_greedy_optimal),
         optimalityGapDemand: cmpRemote.optimality_gap_demand ?? 0,
         optimalityGapRatePct: cmpRemote.optimality_gap_rate_pct ?? 0,
         optimalityGapPct: cmpRemote.optimality_gap_pct ?? 0,
         exactProvenOptimal: Boolean(cmpRemote.exact_proven_optimal),
+        boundedCapacity: Boolean(localBundle.comparison?.boundedCapacity || localBundle.greedy?.boundedCapacity),
         solverMs: cmpRemote.solver_ms ?? null,
       }
     : localBundle.comparison

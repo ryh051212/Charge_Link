@@ -6,6 +6,7 @@ import {
   computeTravelSecondsFromSnap,
   evaluateCustomSitePoint,
   evaluateDistrictBuildableOverview,
+  evaluateStationIsochroneRings,
   getSiteSelectionRouter,
   isStationAvailableAtScenario,
   MAX_EXPLORE_SEC,
@@ -51,6 +52,8 @@ rl.on('line', (line) => {
       result = evaluateDistrictBuildableOverview(msg.params || {})
     } else if (msg.action === 'station_travel') {
       result = stationTravel(msg.params || {})
+    } else if (msg.action === 'station_isochrone_rings') {
+      result = evaluateStationIsochroneRings(msg.params || {})
     } else {
       result = evaluateCustomSitePoint(msg.params || {})
     }

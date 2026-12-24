@@ -367,6 +367,15 @@ const constraintRows = computed(() => {
 const solverSummary = computed(() => {
   const rejected = props.rejectedCandidates?.length || 0
   const comp = props.solverComparison
+  if (comp?.boundedCapacity || comp?.exactProvenOptimal === false) {
+    return {
+      tone: 'is-neutral',
+      text: rejected > 0
+        ? `已拦截 ${rejected} 处 · 有限容量贪心可行解（未证明全局最优）`
+        : '有限容量贪心可行解（受单站能力限额，未证明全局最优）',
+      badge: '有限容量·贪心',
+    }
+  }
   if (comp?.isGreedyOptimal) {
     return {
       tone: 'is-optimal',

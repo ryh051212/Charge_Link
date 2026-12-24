@@ -189,6 +189,43 @@ export async function fetchServiceVoronoi(scenarioKey = 'weekday_morning', { reg
   return data
 }
 
+// 请求服务分析单站 3 / 6 / 9 分钟有向路网等时圈与圈内站点精确车程
+export async function fetchServiceStationRings(
+  stationId,
+  scenarioKey = 'weekday_morning',
+  { region = null, signal } = {},
+) {
+  const sid = encodeURIComponent(String(stationId || '').trim())
+  const safeKey = encodeURIComponent(String(scenarioKey || 'weekday_morning'))
+  const response = await fetch(
+    appendRegionQuery(`/api/service/station-rings?station_id=${sid}&scenario=${safeKey}`, region),
+    {
+      method: 'GET',
+      signal,
+      headers: {
+        Accept: 'application/json',
+      },
+    },
+  )
+
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}`
+    try {
+      const payload = await response.json()
+      if (payload?.error) detail = payload.error
+    } catch {
+      // 保留 HTTP 状态码提示
+    }
+    throw new Error(`加载单站 3/6/9 分钟范围失败（${detail}）`)
+  }
+
+  const data = await response.json()
+  if (!data || typeof data !== 'object' || !Array.isArray(data.stations)) {
+    throw new Error('单站 3/6/9 分钟范围数据格式无效：缺少 stations 数组')
+  }
+  return data
+}
+
 // 请求指定日型×时段情景的固定 10 分钟新增选址片区、候选场地与耗时矩阵 JSON（L01）
 export async function fetchSiteSelectionScenario(scenarioKey = 'weekday_night', { region = null, signal } = {}) {
   const safeKey = encodeURIComponent(String(scenarioKey || 'weekday_night'))

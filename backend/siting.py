@@ -237,9 +237,13 @@ def _prepare_siting_inputs(
 def _check_single_candidate_feasibility(
     cand: SitingCandidateInput,
     constraints: SitingConstraints,
+    *,
+    require_service_capacity: bool = False,
 ) -> list[str]:
-    """检查单个候选站是否满足单站配变容量、排队时长及总预算/总配变单站上限。"""
+    """检查单个候选站是否满足单站配变容量、排队时长、有限容量完整度及总限额。"""
     reasons: list[str] = []
+    if require_service_capacity and cand.service_capacity_vehicles is None:
+        reasons.append("missing_service_capacity")
     if (
         cand.transformer_load_kva is not None
         and cand.transformer_capacity_kva is not None
@@ -329,10 +333,16 @@ def _compute_candidate_marginal_reduction(
     remaining_gap_by_grid: dict[str, float],
     threshold_minutes: float,
     mode: str,
+    *,
+    has_bounded_capacity: bool = False,
 ) -> tuple[list[str], dict[str, float], float]:
     """计算单个候选站在当前剩余缺口上的边际消减明细，支持 capacity_gap 下的 S_c 容量守恒。"""
     active_ids = sorted(gid for gid in coverable_ids if remaining_gap_by_grid.get(gid, 0.0) > 1e-9)
     if not active_ids:
+        return [], {}, 0.0
+
+    if mode == "capacity_gap" and has_bounded_capacity and cand.service_capacity_vehicles is None:
+        # 有限容量模式下缺容量候选不得靠隐式无限容量获取收益
         return [], {}, 0.0
 
     if mode != "capacity_gap" or cand.service_capacity_vehicles is None:
@@ -436,11 +446,13 @@ def solve_constrained_greedy_max_coverage(
     candidate_cover_sets: dict[str, set[str]] = prep["candidate_cover_sets"]
     candidate_by_id: dict[str, SitingCandidateInput] = prep["candidate_by_id"]
 
-    # 第一步：筛除单站即违反配变容量/排队上限/总限额的候选点，保留淘汰原因用于前端与报告解释
+    # 第一步：筛除单站即违反配变容量/排队上限/有限容量缺失/总限额的候选点，保留淘汰原因用于前端与报告解释
     rejected_candidates: list[dict] = []
     remaining_candidate_ids: list[str] = []
     for cand in candidates:
-        reasons = _check_single_candidate_feasibility(cand, safe_constraints)
+        reasons = _check_single_candidate_feasibility(
+            cand, safe_constraints, require_service_capacity=has_bounded_capacity
+        )
         if reasons:
             rejected_candidates.append({"candidate_id": cand.candidate_id, "reasons": reasons})
         else:
@@ -503,6 +515,7 @@ def solve_constrained_greedy_max_coverage(
                         remaining_gap,
                         threshold_minutes,
                         resolved_mode,
+                        has_bounded_capacity=True,
                     )
                 else:
                     newly_covered_ids = sorted(candidate_cover_sets[cid] - covered_ids)
@@ -963,7 +976,7 @@ def compare_greedy_and_exact_siting(
             else 0.0
         )
         comparison = {
-            "is_greedy_optimal": gap_demand <= 1e-4,
+            "is_greedy_optimal": bool(exact_result["optimal"]) and gap_demand <= 1e-4,
             "optimality_gap_demand": gap_demand,
             "optimality_gap_rate_pct": gap_rate_pct,
             "optimality_gap_pct": optimality_gap_pct,

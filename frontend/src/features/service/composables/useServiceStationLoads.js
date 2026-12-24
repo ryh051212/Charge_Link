@@ -5,7 +5,7 @@ import { computeStationServiceLoads } from '../models/serviceStationLoad.js'
 
 export function useServiceStationLoads({
   authState, activeTab, activeRegionId, regionEpoch, dayType, timePeriod,
-  networkStations, gridPanelContext, operationalImpact, reliability,
+  networkStations, gridPanelContext, operationalImpact, reliability, liveTrafficFactor = null,
 }) {
   const routes = shallowRef(null)
   const enabled = computed(() => authState.value === 'authenticated' && activeTab.value === 'monitoring')
@@ -29,5 +29,6 @@ export function useServiceStationLoads({
     stationMinutesByGrid: routes.value,
     demandSnapshot: gridPanelContext.value?.siteAnalysis?.demandSnapshot,
     reliabilityById: reliability.longReliabilityFactors.value.factorsById,
+    trafficFactor: liveTrafficFactor?.value ?? 1,
   }))
 }

@@ -12,9 +12,9 @@ import {
 } from '../models/city3dStations.js'
 import { buildServiceHourlySeries } from '../../service/models/serviceHourlyCurve.js'
 import { buildStationModelPlacements, indexCityGeometry, STATION_BAYS_PER_PAGE, STATION_DETAIL_ZOOM } from '../models/city3dPlacement.js'
-import { STATION_3D_FOCUS_EXIT_ZOOM } from '../models/scene3dWorkspaceState.js'
+import { CITY_3D_MAX_ZOOM, STATION_3D_FOCUS_EXIT_ZOOM } from '../models/scene3dWorkspaceState.js'
 import {
-  buildCityDetails, buildStreetTrees, CITY_DETAIL_ZOOM,
+  buildCityDetails, CITY_DETAIL_ZOOM,
 } from '../models/city3dDetails.js'
 import {
   applyCity3DEnvironmentPalette,
@@ -27,6 +27,8 @@ import {
   setCity3DLayerGroupVisibility,
 } from '../models/city3dSharedLayers.js'
 import { useCity3dCloseupLayer } from '../composables/useCity3dCloseupLayer.js'
+import { useXcuCampus } from '../composables/useXcuCampus.js'
+import { campusBuildingIds, campusInView, XCU_VIEWS } from '../models/xcuCampus.js'
 import { buildXuduDistrict, THEATER_KEY } from '../models/xuduDistrict.js'
 import { buildTrafficPaths, TRAFFIC_ZOOM } from '../models/city3dTraffic.js'
 import { QUEUE_STEP } from '../models/city3dQueue.js'
@@ -479,6 +481,7 @@ function buildWeiduLightGrey3DStyle() {
       buildings: { type: 'geojson', data: city3dLayerUrl('buildings'), tolerance: 0.45 },
       hero_3d: { type: 'geojson', data: city3dLayerUrl('landmarks') },
       theater: { type: 'geojson', data: EMPTY_FC, tolerance: 0, maxzoom: 20 },
+      road_marks: { type: 'geojson', data: EMPTY_FC, tolerance: 0, maxzoom: 21 },
       street_trees: { type: 'geojson', data: EMPTY_FC, tolerance: 0, maxzoom: 20 },
       facades: { type: 'geojson', data: EMPTY_FC, tolerance: 0, maxzoom: 20 },
       demand_hex: { type: 'geojson', data: demandHexOverlayGeoJSON.value },
@@ -650,7 +653,7 @@ function buildWeiduLightGrey3DStyle() {
         minzoom: 13.2,
         layout: {
           'symbol-placement': 'line',
-          'symbol-spacing': 320,
+          'symbol-spacing': 490,
           'text-field': ['get', 'n'],
           'text-size': ['interpolate', ['linear'], ['zoom'], 13.2, 10.5, 16, 13],
           'text-max-angle': 32,
@@ -863,10 +866,25 @@ function syncDynamicSources() {
   }
 }
 
-const { theaterRendered, removeDistrictLayer } = useCity3dCloseupLayer({
+const campusNearby = ref(false)
+const campusEnabled = computed(() => {
+  const cfg = merge3DConfig(props.map3dConfig)
+  return props.regionId === 'weidu' && cfg.modelLayers.buildings && cfg.modelLayers.landmarks
+    && cfg.landmarkOriginalColor && !cfg.highlightedZoneId && cfg.buildingColorMode !== 'custom'
+    && cfg.buildingColorMode !== 'building_fz'
+})
+const campusIds = computed(() => {
+  const buildings = placementGeometry.value?.buildings
+  return campusEnabled.value && buildings?.features ? campusBuildingIds(buildings) : []
+})
+const campusVisible = computed(() => props.active && ready.value && campusNearby.value
+  && campusIds.value.length > 0 && !cutawayStationId.value)
+const { campusModel, original: originalCampus, failed: campusFailed } = useXcuCampus(campusVisible)
+const { theaterRendered, campusRendered, syncStreet, removeDistrictLayer } = useCity3dCloseupLayer({
   getMap: () => map,
   isReady: ready,
   theaterModel,
+  campusModel,
   stationModel: detailModel,
   heightScale,
   sunAzimuth,
@@ -949,7 +967,7 @@ function syncCityDetails() {
   const layers = props.map3dConfig?.modelLayers
   if (!props.active || props.regionId !== 'weidu' || !geometry || zoom < CITY_DETAIL_ZOOM) {
     updateGeoJSONSource('facades', EMPTY_FC)
-    updateGeoJSONSource('street_trees', EMPTY_FC)
+    syncStreet(null)
     return
   }
   const { lng, lat } = map.getCenter()
@@ -960,16 +978,13 @@ function syncCityDetails() {
     ? EMPTY_FC
     : buildCityDetails(geometry.index.buildingIndex, center, bounds, zoom)
   updateGeoJSONSource('facades', facades)
-  const showTrees = layers?.landuse !== false && geometry.water?.features?.length
-  const trees = showTrees
-    ? buildStreetTrees(geometry.index, stationPlacements.value.placements, center, bounds, zoom)
-    : EMPTY_FC
-  updateGeoJSONSource('street_trees', trees)
+  syncStreet(geometry, stationPlacements.value.placements, center, bounds, zoom, layers)
 }
 
 function updateDetailBounds() {
   updateTrafficView()
   const zoom = map ? map.getZoom() : 0
+  campusNearby.value = campusInView(map?.getBounds(), zoom)
   closeupZoom.value = Boolean(map && zoom >= 19)
   if (!map || zoom < STATION_DETAIL_ZOOM) {
     if (detailBounds.value.length) {
@@ -989,8 +1004,8 @@ function updateDetailBounds() {
 async function loadStationPlacement() {
   const scene = map
   const request = ++placementRequest
-  const sources = ['buildings', 'hero_3d', 'roads', 'water'].map(id => scene.getSource(id))
-  const [buildings, landmarks, roads, water] = await Promise.allSettled(sources.map(source => source?.getData?.()))
+  const sources = ['buildings', 'hero_3d', 'roads', 'water', 'landuse'].map(id => scene.getSource(id))
+  const [buildings, landmarks, roads, water, landuse] = await Promise.allSettled(sources.map(source => source?.getData?.()))
   if (map !== scene || request !== placementRequest) return
   if (buildings.status === 'fulfilled') {
     const geometry = {
@@ -998,6 +1013,7 @@ async function loadStationPlacement() {
       landmarks: landmarks.status === 'fulfilled' ? landmarks.value : null,
       roads: roads.status === 'fulfilled' ? roads.value : null,
       water: water.status === 'fulfilled' ? water.value : null,
+      landuse: landuse.status === 'fulfilled' ? landuse.value : null,
     }
     geometry.index = indexCityGeometry(geometry)
     if (props.regionId === 'weidu' && geometry.roads?.features?.length && geometry.water?.features?.length) {
@@ -1019,7 +1035,8 @@ async function loadStationPlacement() {
 function syncCutaway() {
   if (!map || !ready.value) return
   const model = stationPlacements.value?.placements.get(cutawayStationId.value)
-  const hostIds = model?.hostIds || []
+  const hostIds = [...(model?.hostIds || [])]
+  if (campusRendered.value) hostIds.push(...campusIds.value)
   const landmarkKey = model?.landmarkKey
   const buildingFilter = hostIds.length
     ? ['!', ['in', ['get', 'id'], ['literal', hostIds]]]
@@ -1056,7 +1073,7 @@ function highlightSelectedBay() {
 }
 
 const stationHitLayers = [
-  'stations-vehicles-3d', 'station-vehicle-hit', 'stations-structures-3d',
+  'stations-vehicles-3d', 'station-vehicle-hit', 'station-hardware-hit', 'stations-structures-3d',
   'station-bay-numbers', 'stations-point-dot', 'stations-point-halo',
 ]
 
@@ -1105,6 +1122,19 @@ function closeStationDetail() {
   focusedDetail.value = null
   selectedItemId.value = ''
   clearHover()
+}
+
+function focusBayModel() {
+  if (!detailModel.value) return
+  const { placement, bays } = detailModel.value
+  const target = bays.find(bay => bay.itemId === selectedItemId.value)
+    || bays.find(bay => bay.bayState === 'charging')
+    || bays[0]
+  // 从车头斜侧观察，第二排与第一排朝向相反，缩小的站坪相应拉近。
+  const bearing = (target.side === 1 ? -28 : 152) - placement.headingRad * 180 / Math.PI
+  const zoom = Math.min(CITY_3D_MAX_ZOOM, 22.15 - Math.log2(placement.scale))
+  const [lng, lat] = target.center
+  flyToLocation({ lng, lat, zoom, pitch: 60, bearing })
 }
 
 function setStationTopView() {
@@ -1270,6 +1300,11 @@ function syncFloatingStationMarkers() {
   }
 }
 
+function focusCampus(view) {
+  closeStationDetail()
+  flyToLocation(view)
+}
+
 function focusTheater() {
   if (!district.value) return
   closeStationDetail()
@@ -1329,7 +1364,7 @@ function ensureMapInitialized(startCamera = null) {
     bearing: Number.isFinite(cam.bearing) ? cam.bearing : 0,
     maxPitch: 75,
     minZoom: 11.6,
-    maxZoom: 20.2,
+    maxZoom: CITY_3D_MAX_ZOOM,
     antialias: true,
     attributionControl: false,
     localIdeographFontFamily: "'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif",
@@ -1639,8 +1674,8 @@ function apply3DThemePalette() {
     map.setPaintProperty('weidu-boundary-line', 'line-color', dark ? '#71717a' : '#334155')
   }
   if (map.getLayer('road-labels')) {
-    map.setPaintProperty('road-labels', 'text-color', dark ? '#a1a1aa' : '#475569')
-    map.setPaintProperty('road-labels', 'text-halo-color', dark ? '#0c0c0e' : '#ffffff')
+    map.setPaintProperty('road-labels', 'text-color', ['step', ['zoom'], dark ? '#b1bed0' : '#475569', 16, '#e4e9ee'])
+    map.setPaintProperty('road-labels', 'text-halo-color', ['step', ['zoom'], dark ? '#0c0c0e' : '#ffffff', 16, '#45505e'])
   }
   if (map.getLayer('water-labels')) {
     map.setPaintProperty('water-labels', 'text-color', dark ? '#10e8a0' : '#0369a1')
@@ -1855,14 +1890,14 @@ watch(
 watch(liveStations3D, syncChargingSources)
 watch(district, sample => updateGeoJSONSource('theater', sample?.theater))
 watch([
-  stationPlacements, () => props.active,
+  stationPlacements, () => props.active, () => props.map3dConfig?.modelLayers?.roads,
   () => props.map3dConfig?.modelLayers?.buildings, () => props.map3dConfig?.modelLayers?.landuse,
 ], syncCityDetails)
 watch([() => props.activeHour, minute, queueDay, () => props.selectedStationId, stationPlacements, proposedStationTarget], syncFloatingStationMarkers)
 watch(stationPlacements, placement => {
   updateGeoJSONSource('indoor_building_hits', placement?.indoorHits)
 })
-watch([cutawayStationId, stationPlacements, showOriginalTheater, theaterRendered], syncCutaway)
+watch([cutawayStationId, stationPlacements, showOriginalTheater, theaterRendered, campusRendered, campusIds], syncCutaway)
 watch([theaterInView, () => props.active], ([visible, active]) => {
   if (!visible || !active) showOriginalTheater.value = false
 })
@@ -1926,7 +1961,7 @@ function setCameraView({ pitch, bearing, zoom } = {}) {
   const opts = {}
   if (Number.isFinite(pitch)) opts.pitch = Math.max(0, Math.min(75, Number(pitch)))
   if (Number.isFinite(bearing)) opts.bearing = Number(bearing)
-  if (Number.isFinite(zoom)) opts.zoom = Math.max(11.6, Math.min(20.2, Number(zoom)))
+  if (Number.isFinite(zoom)) opts.zoom = Math.max(11.6, Math.min(CITY_3D_MAX_ZOOM, Number(zoom)))
   if (Object.keys(opts).length > 0) {
     map.jumpTo(opts)
   }
@@ -2067,10 +2102,23 @@ defineExpose({
           <span class="live-status-text">未启用 15 分钟排队仿真</span>
         </template>
         <span class="live-sep" aria-hidden="true"></span>
+        <button v-if="detailModel" type="button" class="live-closeup-btn" title="近看选中枪位，未选择时优先显示在充车辆" @click="focusBayModel">车桩特写</button>
         <button type="button" class="live-closeup-btn" title="垂直正俯视当前充电站" @click="setStationTopView">正俯视</button>
         <button type="button" class="live-closeup-btn is-neutral" title="关闭单站近景并返回全区 3D 鸟瞰" @click="returnToDistrictView">返回全区</button>
       </template>
 
+      <template v-else-if="campusVisible">
+        <strong>许昌学院 · {{ campusRendered ? '精细版' : '原版' }}</strong>
+        <span v-if="campusFailed">模型未载入</span>
+        <button v-else type="button" class="live-closeup-btn" :disabled="!campusModel && !originalCampus"
+          title="保持当前视角切换校园建筑" @click="originalCampus = !originalCampus"
+        >{{ originalCampus ? '看新版' : '看原版' }}</button>
+        <button v-for="view in XCU_VIEWS" :key="view.name" type="button" class="live-closeup-btn"
+          @click="focusCampus(view)">{{ view.name }}</button>
+        <button type="button" class="live-closeup-btn is-neutral" @click="returnToDistrictView">返回全区</button>
+        <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer"
+          title="校界和部分轮廓来自 OpenStreetMap，楼高与景观为估算">© OpenStreetMap</a>
+      </template>
       <template v-else-if="theaterInView">
         <span class="live-dot" aria-hidden="true"></span>
         <strong>许都大剧院 · {{ showOriginalTheater ? '原版' : '精细版' }}</strong>
@@ -2109,6 +2157,8 @@ defineExpose({
           title="定位许都大剧院并对照地标模型"
           @click="focusTheater"
         >剧院样板</button>
+        <button v-if="campusEnabled" type="button" class="live-closeup-btn"
+          @click="focusCampus(XCU_VIEWS[0])">许昌学院</button>
         <button
           v-if="longestQueue && props.map3dConfig?.modelLayers?.stations3D !== false"
           type="button"

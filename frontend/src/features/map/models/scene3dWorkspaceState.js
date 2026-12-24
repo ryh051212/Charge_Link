@@ -1,5 +1,6 @@
 // 3D 单站近景迟滞防抖状态机与左栏自动收起保护（纯函数，无 Vue 依赖便于单测与多模块复用）
 
+export const CITY_3D_MAX_ZOOM = 22.6
 export const STATION_3D_FOCUS_ENTER_ZOOM = 17.0
 export const STATION_3D_FOCUS_EXIT_ZOOM = 15.8
 

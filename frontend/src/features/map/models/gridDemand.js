@@ -1330,13 +1330,19 @@ function computeDemandServiceDistrictStats(demandSnapshot) {
   }
 }
 
-// 供需双向对照天平模型（方案 B + 快慢充能力增强）：
-// - 存在站点功率与配变参数时，同单位对比「需求(辆/6h) vs 格内有效服务能力(辆/6h)」，并拆示快充 DC / 慢充 AC；
+// 供需双向对照天平模型（方案 B + 快慢充能力增强 + B1 总盘优先与同标尺）：
+// - 存在站点功率与配变参数时，同单位同标尺对比「需求(辆/6h) vs 格内有效服务能力(辆/6h)」，并拆示快充 DC / 慢充 AC；
+// - 判定遵循总盘优先（负荷率 >= 85% 判高需低供），总量充足但缺单类枪归入高需高供并输出结构副标（structuralGap）；
 // - 缺功率参数时退回每枪负担，严守 null ≠ 0，并对枪数保留 1 位小数消除浮点尾巴。
+export const DEFAULT_UNDERSERVED_LOAD_RATIO = 0.85
+
 export function evaluateGridDemandServiceBalance(gridDetail, demandSnapshot, options = {}) {
   const loadPerGunLimit = Number.isFinite(options.loadPerGunLimit) && options.loadPerGunLimit > 0
     ? options.loadPerGunLimit
     : 5
+  const underservedLoadRatio = Number.isFinite(options.underservedLoadRatio) && options.underservedLoadRatio > 0
+    ? options.underservedLoadRatio
+    : DEFAULT_UNDERSERVED_LOAD_RATIO
   const rawDemand = gridDetail?.estimatedChargingVehicles
   const demandVehicles = (
     demandSnapshot?.poisLoaded !== false
@@ -1368,14 +1374,22 @@ export function evaluateGridDemandServiceBalance(gridDetail, demandSnapshot, opt
   const maxGuns = Math.max(districtStats.maxGuns, guns ?? 0)
   const maxCapacity = Math.max(districtStats.maxCapacity, capacityVehicles ?? 0)
   const meanDemand = districtStats.meanDemand
-  const demandPct = demandVehicles != null && maxDemand > 0
-    ? Math.min(100, Math.round((demandVehicles / maxDemand) * 100))
-    : (demandVehicles === 0 ? 0 : null)
   const useCapacityBar = capacityVehicles !== null && maxCapacity > 0
+  // 同单位（辆/6h）下采用单格共同标尺，确保「供给 > 需求」时右条严格长于左条，彻底消除双标尺视觉倒挂
+  const sameUnitScaleMax = useCapacityBar
+    ? Math.max(demandVehicles ?? 0, capacityVehicles ?? 0, meanDemand ?? 0)
+    : 0
+  const demandPct = useCapacityBar
+    ? (demandVehicles != null && sameUnitScaleMax > 0
+        ? Math.min(100, Math.round((demandVehicles / sameUnitScaleMax) * 100))
+        : (demandVehicles === 0 ? 0 : null))
+    : (demandVehicles != null && maxDemand > 0
+        ? Math.min(100, Math.round((demandVehicles / maxDemand) * 100))
+        : (demandVehicles === 0 ? 0 : null))
   const supplyPct = guns === null
     ? null
     : (useCapacityBar
-        ? Math.min(100, Math.round((capacityVehicles / maxCapacity) * 100))
+        ? (sameUnitScaleMax > 0 ? Math.min(100, Math.round((capacityVehicles / sameUnitScaleMax) * 100)) : 0)
         : (maxGuns > 0 ? Math.min(100, Math.round((guns / maxGuns) * 100)) : 0))
   // 将右侧供给条按快充 DC / 慢充 AC 占比拆分为相邻色块，严格满足 dcSupplyPct + acSupplyPct === supplyPct
   let dcSupplyPct = null
@@ -1403,8 +1417,11 @@ export function evaluateGridDemandServiceBalance(gridDetail, demandSnapshot, opt
   const loadPerGun = demandVehicles != null && guns != null && guns > 0
     ? demandVehicles / guns
     : null
-  const capacityLoadPct = demandVehicles != null && capacityVehicles != null && capacityVehicles > 0
-    ? Math.round((demandVehicles / capacityVehicles) * 100)
+  const totalLoadRatio = demandVehicles != null && capacityVehicles != null && capacityVehicles > 0
+    ? demandVehicles / capacityVehicles
+    : null
+  const capacityLoadPct = totalLoadRatio != null
+    ? Math.round(totalLoadRatio * 100)
     : null
 
   const rawDcDemand = gridDetail?.dcDemandVehicles
@@ -1454,7 +1471,27 @@ export function evaluateGridDemandServiceBalance(gridDetail, demandSnapshot, opt
   const dc = buildChannelRow(dcDemandVehicles, dcCapacityVehicles, dcGuns, dcPowerKw)
   const ac = buildChannelRow(acDemandVehicles, acCapacityVehicles, acGuns, acPowerKw)
 
+  let structuralGap = 'none'
+  let structuralGapLabel = ''
+  if (capacityVehicles !== null && stationCount > 0 && guns > 0) {
+    const dcShort = dc.status === 'blind' || dc.status === 'shortage'
+    const acShort = ac.status === 'blind' || ac.status === 'shortage'
+    if (dcShort && acShort) {
+      structuralGap = 'both'
+      structuralGapLabel = '快慢均紧'
+    } else if (dcShort) {
+      structuralGap = dc.status === 'blind' ? 'missing_dc' : 'dc_tight'
+      structuralGapLabel = dc.status === 'blind' ? '缺快充' : '快充偏紧'
+    } else if (acShort) {
+      structuralGap = ac.status === 'blind' ? 'missing_ac' : 'ac_tight'
+      structuralGapLabel = ac.status === 'blind' ? '缺慢充' : '慢充偏紧'
+    }
+  }
+
   const highDemandThreshold = meanDemand != null ? meanDemand : 5
+  const isTotalUnderserved = capacityVehicles !== null
+    ? (capacityVehicles <= 0 || (totalLoadRatio !== null && totalLoadRatio >= underservedLoadRatio))
+    : (loadPerGun != null && loadPerGun >= loadPerGunLimit)
   let status = 'missing_demand'
   let tagLabel = '数据未就绪'
   let tone = 'neutral'
@@ -1474,6 +1511,8 @@ export function evaluateGridDemandServiceBalance(gridDetail, demandSnapshot, opt
     status = 'low_demand'
     tagLabel = '低需区'
     tone = 'neutral'
+    structuralGap = 'none'
+    structuralGapLabel = ''
     verdict = stationCount === 0
       ? '当前时段需求低于全区均值，暂不优先补站'
       : (capacityVehicles != null
@@ -1483,23 +1522,18 @@ export function evaluateGridDemandServiceBalance(gridDetail, demandSnapshot, opt
     status = 'blind'
     tagLabel = '高需盲区'
     tone = 'orange'
+    structuralGap = 'none'
+    structuralGapLabel = ''
     verdict = '高于全区均值且格内 0 可用枪，建议优先选址补盲'
     suggestSiting = true
-  } else if (
-    (capacityVehicles !== null && (dc.status === 'blind' || ac.status === 'blind' || dc.status === 'shortage' || ac.status === 'shortage'))
-    || (capacityVehicles === null && loadPerGun != null && loadPerGun >= loadPerGunLimit)
-  ) {
+  } else if (isTotalUnderserved) {
     status = 'underserved'
     tagLabel = '高需低供'
     tone = 'red'
-    if (dc.status === 'blind' || dc.status === 'shortage') {
-      verdict = dc.status === 'blind'
-        ? `格内缺少直流快充枪（快充需求 ${dc.demandVehicles} 辆/6h），需补建快充`
-        : `直流快充能力偏紧（需求 ${dc.demandVehicles} vs 能力 ${dc.capacityVehicles} 辆/6h）`
-    } else if (ac.status === 'blind' || ac.status === 'shortage') {
-      verdict = ac.status === 'blind'
-        ? `格内缺少交流慢充枪（无快充口车慢充需求 ${ac.demandVehicles} 辆/6h），建议补慢充`
-        : `交流慢充能力偏紧（需求 ${ac.demandVehicles} vs 能力 ${ac.capacityVehicles} 辆/6h）`
+    if (capacityVehicles !== null) {
+      const loadText = capacityLoadPct != null ? `负荷 ${capacityLoadPct}%` : '能力不足'
+      const gapNote = structuralGapLabel ? `（${structuralGapLabel}）` : ''
+      verdict = `格内总能力偏紧（需求 ${demandVehicles.toFixed(1)} vs 能力 ${capacityVehicles.toFixed(1)} 辆/6h，${loadText}）${gapNote}`
     } else {
       verdict = `每枪扛 ${loadPerGun.toFixed(1)} 辆，格内服务能力偏紧`
     }
@@ -1508,14 +1542,26 @@ export function evaluateGridDemandServiceBalance(gridDetail, demandSnapshot, opt
     status = 'balanced'
     tagLabel = '高需高供'
     tone = 'green'
-    verdict = capacityVehicles != null
-      ? `格内快慢充总能力 ${capacityVehicles.toFixed(1)} 辆/6h（负荷 ${capacityLoadPct ?? 0}%），本地承接充足`
-      : `每枪扛 ${loadPerGun != null ? loadPerGun.toFixed(1) : '—'} 辆，当前格内能力充足`
+    if (capacityVehicles != null) {
+      if (structuralGap === 'missing_ac') {
+        verdict = `格内总能力 ${capacityVehicles.toFixed(1)} 辆/6h（负荷 ${capacityLoadPct ?? 0}%）充足，但缺少交流慢充枪（慢充需求 ${ac.demandVehicles} 辆/6h）`
+      } else if (structuralGap === 'ac_tight') {
+        verdict = `格内总能力 ${capacityVehicles.toFixed(1)} 辆/6h（负荷 ${capacityLoadPct ?? 0}%）充足，交流慢充偏紧（需 ${ac.demandVehicles} vs 能 ${ac.capacityVehicles}）`
+      } else if (structuralGap === 'missing_dc') {
+        verdict = `格内总能力 ${capacityVehicles.toFixed(1)} 辆/6h（负荷 ${capacityLoadPct ?? 0}%）充足，但缺少直流快充枪（快充需求 ${dc.demandVehicles} 辆/6h）`
+      } else if (structuralGap === 'dc_tight') {
+        verdict = `格内总能力 ${capacityVehicles.toFixed(1)} 辆/6h（负荷 ${capacityLoadPct ?? 0}%）充足，直流快充偏紧（需 ${dc.demandVehicles} vs 能 ${dc.capacityVehicles}）`
+      } else {
+        verdict = `格内快慢充总能力 ${capacityVehicles.toFixed(1)} 辆/6h（负荷 ${capacityLoadPct ?? 0}%），本地承接充足`
+      }
+    } else {
+      verdict = `每枪扛 ${loadPerGun != null ? loadPerGun.toFixed(1) : '—'} 辆，当前格内能力充足`
+    }
   }
 
   return {
     scope: 'local_grid_snapshot',
-    scopeLabel: '单格本地能力快照（含功率与配变折算；跨格 10 分钟 E2SFCA 见新增选址）',
+    scopeLabel: '单格本地能力快照（同单位同标尺，含功率与配变折算；跨格 10 分钟 E2SFCA 见新增选址）',
     demandVehicles,
     hourlyMeanVehicles: demandVehicles != null ? Number((demandVehicles / 6).toFixed(2)) : null,
     meanDemand,
@@ -1530,8 +1576,11 @@ export function evaluateGridDemandServiceBalance(gridDetail, demandSnapshot, opt
     capacityVehicles,
     dcCapacityVehicles,
     acCapacityVehicles,
+    totalLoadRatio,
     capacityLoadPct,
     useCapacityBar,
+    structuralGap,
+    structuralGapLabel,
     dc,
     ac,
     maxGuns: maxGuns > 0 ? maxGuns : null,

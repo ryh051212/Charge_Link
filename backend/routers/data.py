@@ -4,7 +4,7 @@ import math
 from typing import Any
 
 from fastapi import APIRouter, Query
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 from backend.ai import build_weighted_siting_inputs
 from backend.city3d_clip import clip_local_city3d_scene
@@ -425,6 +425,28 @@ def read_site_selection(
 
 
 _OPTIONAL_CITY3D_LAYERS = frozenset({"landmarks", "road_labels", "water_labels", "landuse", "mask"})
+
+
+def _serve_city_model(key: str, label: str) -> Response:
+    path = resolve_region_asset_file("weidu", key)
+    if path is None or not path.is_file():
+        return JSONResponse(status_code=404, content={"error": f"未找到{label}模型"})
+    return FileResponse(path, media_type="model/gltf-binary")
+
+
+@router.get("/api/city3d/weidu/xcu.glb")
+def read_xcu_campus() -> Response:
+    return _serve_city_model("xcuCampus", "许昌学院")
+
+
+@router.get("/api/city3d/weidu/streets.glb")
+def read_street_kit() -> Response:
+    return _serve_city_model("streetKit", "街景")
+
+
+@router.get("/api/city3d/weidu/ev-kit.glb")
+def read_ev_kit() -> Response:
+    return _serve_city_model("evKit", "车辆与充电桩")
 
 
 @router.get("/api/city3d/layer")

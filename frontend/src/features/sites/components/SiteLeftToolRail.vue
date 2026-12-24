@@ -119,6 +119,21 @@ const openPanel = ref('') // '' | 'layers' | 'measure' | 'export'
 const railRef = ref(null)
 
 const isSitesTab = computed(() => props.activeTab === 'sites')
+const isDemandTab = computed(() => props.activeTab === 'demand')
+const isCurtainTab = computed(() => isSitesTab.value || isDemandTab.value)
+const curtainButtonTitle = computed(() => {
+  if (isDemandTab.value) {
+    if (!props.curtainEnabled) return '3D 模式暂不支持 2D 泰森卷帘，请先切回 2D'
+    return props.curtainOpen ? '退出需求 / S07 泰森卷帘对照' : '开启需求热力 / S07 10 分钟泰森卷帘对照'
+  }
+  return props.curtainEnabled
+    ? (props.curtainOpen ? '关闭主地图建前/建后卷帘' : '开启主地图建前/建后卷帘对比')
+    : '选择站点后启用卷帘对比'
+})
+const curtainTooltipText = computed(() => {
+  if (props.curtainOpen) return '退出卷帘'
+  return isDemandTab.value ? '泰森卷帘' : '卷帘对比'
+})
 
 const hasLayerActive = computed(() => (
   isSitesTab.value && (
@@ -239,16 +254,16 @@ onBeforeUnmount(() => {
 
       <span class="rail-sep" aria-hidden="true"></span>
 
-      <!-- 1b. 主地图建前/建后卷帘独立开关（仅在新增选址页显示，避免非选址页灰显占位） -->
-      <div v-if="isSitesTab" class="rail-item-wrap">
+      <!-- 1b. 主地图卷帘独立开关（新增选址：建前/建后；需求分析：需求热力 / S07 泰森对照） -->
+      <div v-if="isCurtainTab" class="rail-item-wrap">
         <button
           type="button"
           class="rail-btn"
-          :class="{ 'is-active': isSitesTab && props.curtainOpen }"
+          :class="{ 'is-active': isCurtainTab && props.curtainOpen }"
           :disabled="!props.curtainEnabled"
-          :aria-pressed="isSitesTab && props.curtainOpen"
-          :title="props.curtainEnabled ? (props.curtainOpen ? '关闭主地图建前/建后卷帘' : '开启主地图建前/建后卷帘对比') : '选择站点后启用卷帘对比'"
-          aria-label="建前建后卷帘对比"
+          :aria-pressed="isCurtainTab && props.curtainOpen"
+          :title="curtainButtonTitle"
+          :aria-label="isDemandTab ? '需求与泰森卷帘对照' : '建前建后卷帘对比'"
           @click="emit('toggle-curtain')"
         >
           <svg class="rail-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
@@ -256,7 +271,7 @@ onBeforeUnmount(() => {
           </svg>
         </button>
         <span class="rail-tooltip" role="tooltip">
-          {{ props.curtainOpen ? '退出卷帘' : '卷帘对比' }}
+          {{ curtainTooltipText }}
         </span>
       </div>
 

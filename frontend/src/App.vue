@@ -8,6 +8,7 @@ import { useStationReliability } from './features/inbox/composables/useStationRe
 import { fetchRegions, fetchWeiduBoundary, fetchWeiduStations } from './features/map/api/mapData.js'
 import { summarizeServiceStations } from './features/service/models/serviceMap.js'
 import { useServiceStationLoads } from './features/service/composables/useServiceStationLoads.js'
+import { useDemandTwoStepAccess } from './features/map/composables/useDemandTwoStepAccess.js'
 import { DEFAULT_TRAVEL_TIME_MIN, SERVICE_DATA_SCOPE } from './features/service/models/serviceNav.js'
 import { getTimePeriodHourRange, hourToTimePeriod } from './features/service/models/serviceHourlyCurve.js'
 import { DISTRICT_ALL_ZONE_ID } from './features/sites/models/siteSelection.js'
@@ -250,13 +251,23 @@ const roster = {
 }
 provide('collabStaff', roster)
 
+const {
+  liveTrafficVisible, liveTrafficFactorInfo, liveTrafficFactor, liveTrafficSummary,
+  currentRoadScenario, effectiveStationRoadAnnotations, toggleLiveTraffic,
+} = useLiveTraffic({ authState, activeRegionId, regionRevision, serviceMapContext, dayType, timePeriod })
+
 const networkStations = computed(() => serviceMapContext.value.stations || [])
 const reliability = useStationReliability(networkStations, authUser, regionEpoch, collabSyncedAt)
 provide('stationReliability', reliability)
 const stationLoads = useServiceStationLoads({
   authState, activeTab, activeRegionId, regionEpoch, dayType, timePeriod,
-  networkStations, gridPanelContext, operationalImpact, reliability,
+  networkStations, gridPanelContext, operationalImpact, reliability, liveTrafficFactor,
 })
+const demandTwoStepAccess = useDemandTwoStepAccess({
+  authState, activeTab, activeRegionId, regionEpoch, dayType, timePeriod,
+  networkStations, gridPanelContext, operationalImpact, reliability, liveTrafficFactor,
+})
+provide('demandTwoStepAccess', demandTwoStepAccess)
 
 provide('openArrivalDecision', report => { arrivalReport.value = report })
 watch([regionEpoch, authUser, activeTab], () => {
@@ -326,11 +337,6 @@ function openInboxReport(ticketCode) {
   pendingTicket.value = ticketCode
   selectTab('inbox')
 }
-
-const {
-  liveTrafficVisible, liveTrafficFactorInfo, liveTrafficFactor, liveTrafficSummary,
-  currentRoadScenario, effectiveStationRoadAnnotations, toggleLiveTraffic,
-} = useLiveTraffic({ authState, activeRegionId, regionRevision, serviceMapContext, dayType, timePeriod })
 
 const siteWorkspace = useSiteWorkspace({
   activeTab, authState, dayType, timePeriod, changeTimePeriod, selectTab,
@@ -461,11 +467,13 @@ onBeforeUnmount(() => {
           :layer-state="site.siteRailLayerState" :active-measure-tool="activeMeasureTool"
           :measure-count="measureCount" :site-plan-ready="Boolean(site.sitePlanStatus.hasResult)"
           :staged-count="site.siteStagedCandidateIds.length" :staged-labels="site.siteStagedLabels"
-          :curtain-open="site.siteCurtainOpen" :curtain-enabled="site.siteCurtainEnabled"
+          :curtain-open="activeTab === 'demand' ? wb.demandCurtainOpen : site.siteCurtainOpen"
+          :curtain-enabled="activeTab === 'demand' ? !serviceMapContext.is3DMode : site.siteCurtainEnabled"
           :station-count="serviceMapContext.stations?.length ?? null"
           :substation-count="serviceMapContext.substationsGeojson?.features?.length ?? null"
           @select-tab="selectTab" @toggle-left-island="site.siteLeftIslandOpen = !site.siteLeftIslandOpen"
-          @close-left-island="site.siteLeftIslandOpen = false" @toggle-curtain="site.handleToggleSiteCurtain"
+          @close-left-island="site.siteLeftIslandOpen = false"
+          @toggle-curtain="activeTab === 'demand' ? wb.handleToggleDemandCurtain() : site.handleToggleSiteCurtain()"
           @change-map-mode="mode => { site.siteMapMode = mode }"
           @change-contour-view-mode="site.handleChangeSiteContourViewMode"
           @toggle-demand-hex="site.handleToggleSiteDemandHex"
@@ -516,8 +524,11 @@ onBeforeUnmount(() => {
             :station-survey="serviceMapContext.selectedStation.stationSurvey ?? selectedStationSurvey"
             :locked-bays="serviceMapContext.selectedStation.lockedBays ?? []"
             :operational-impact="operationalImpact" :live-traffic-factor="liveTrafficFactor"
+            :active-region-id="activeRegionId"
             @close="clearServiceStation" @change-hour="changeAnalysisHour"
             @open-full-24h="handleOpenFull24hStationView" @open-report="openInboxReport"
+            @select-stage-ring="payload => demandMapRef?.setServiceStageRing?.(payload)"
+            @select-station="handleFocusServiceStation"
           />
 
           <ServiceHourlyCurveCard
@@ -574,6 +585,7 @@ onBeforeUnmount(() => {
             :scene3d-context="wb.scene3DContext"
             @close="handleCloseDemandDrawer" @focus-station="handleFocusStation" @hover-station="handleHoverStation"
             @select-grid-poi-category="handleSelectGridPoiCategory" @open-grid-analysis="openDemandGridAnalysis"
+            @toggle-curtain="wb.handleToggleDemandCurtain"
             @update-3d-config="handleUpdate3DConfig" @update-3d-pitch="handleUpdate3DPitch"
             @apply-3d-preset="handleApply3DCameraPreset" @reset-3d-config="handleReset3DConfig"
             @select-3d-bay="p => wb.handle3DSelectBay(p.stationId, p.bayNumber)"

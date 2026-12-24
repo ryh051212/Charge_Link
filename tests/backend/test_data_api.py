@@ -16,6 +16,22 @@ from backend.paths import ASSET_FILES, resolve_asset_file, resolve_scenario_asse
 client = TestClient(app)
 
 
+@pytest.mark.parametrize("key,filename", [
+    ("xcuCampus", "xcu.glb"), ("evKit", "ev-kit.glb"), ("streetKit", "streets.glb"),
+])
+def test_city_model_is_binary_and_missing_file_is_not_an_empty_layer(tmp_path, monkeypatch, key, filename):
+    monkeypatch.setenv("CHARGELINK_ASSET_ROOT", str(tmp_path))
+    url = f"/api/city3d/weidu/{filename}"
+    assert client.get(url).status_code == 404
+    path = tmp_path / ASSET_FILES[key]
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"glTF\x02\x00\xff")
+    response = client.get(url)
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "model/gltf-binary"
+    assert response.content == path.read_bytes()
+
+
 def _write_asset(root: Path, asset_key: str, payload: dict) -> None:
     """测试辅助函数：在临时资产目录中按白名单相对路径写入一份极简 JSON/GeoJSON 样本。"""
     target = root / ASSET_FILES[asset_key]

@@ -1427,6 +1427,7 @@ export function getSiteSelectionRouter(regionId = DEFAULT_REGION_ID) {
     routableEdges,
     reverseAdj,
     nodeIdsStr,
+    nodeCoordsMetric,
     nodeCount,
     restrictions,
     segGrid,
@@ -1467,6 +1468,148 @@ function resolveLandUseContext(coordsWgs84, poiGrid) {
 }
 
 const VALID_SCENARIO_KEYS = new Set(SCENARIO_DEFINITIONS.map(s => s.key))
+
+const DEFAULT_STAGE_THRESHOLDS_MIN = [3, 6, 9]
+
+/**
+ * 基于已加载的 OSM 有向路网，以单次 9 分钟反向 Dijkstra 同时生成某充电站的
+ * 3 / 6 / 9 分钟光滑等时圈（Marching Squares）及圈内全部充电站精确路网车程。
+ */
+export function evaluateStationIsochroneRings({
+  stationId = '',
+  scenario = 'weekday_morning',
+  region = DEFAULT_REGION_ID,
+  thresholds = DEFAULT_STAGE_THRESHOLDS_MIN,
+} = {}) {
+  const safeStationId = String(stationId || '').trim()
+  if (!safeStationId) throw new Error('缺少 station_id 参数')
+  const safeScenario = VALID_SCENARIO_KEYS.has(scenario) ? scenario : 'weekday_morning'
+  const cleanThresholds = (Array.isArray(thresholds) && thresholds.length ? thresholds : DEFAULT_STAGE_THRESHOLDS_MIN)
+    .map(v => Number(v))
+    .filter(v => Number.isFinite(v) && v > 0 && v <= 30)
+    .sort((a, b) => a - b)
+  const stageMins = cleanThresholds.length ? cleanThresholds : DEFAULT_STAGE_THRESHOLDS_MIN
+  const maxMin = stageMins[stageMins.length - 1]
+  const maxSec = maxMin * 60
+
+  const router = getSiteSelectionRouter(region)
+  setActiveRegionRouterContext(router.regionContext)
+  const origin = router.stationItems.find(st => st.id === safeStationId) || null
+  if (!origin) throw new Error(`未找到充电站：${safeStationId}`)
+
+  const [originMx, originMy] = toMeters(origin.coordsWgs84)
+  if (!origin.snap) {
+    return {
+      stationId: origin.id,
+      scenario: safeScenario,
+      region: router.regionId,
+      source: 'unconnected',
+      thresholds: stageMins,
+      rings: Object.fromEntries(stageMins.map(m => [String(m), null])),
+      stations: [{ stationId: origin.id, driveMinutes: 0 }],
+    }
+  }
+
+  const reachedNodeCosts = runReverseNodeCosts(origin.snap, router, safeScenario, maxSec + 45)
+  const stations = []
+  for (const st of router.stationItems) {
+    if (st.id === origin.id) {
+      stations.push({ stationId: st.id, driveMinutes: 0 })
+      continue
+    }
+    if (!st.snap) continue
+    const sec = computeTravelSecondsFromSnap(st.snap, origin.snap, reachedNodeCosts, router.routableEdges, safeScenario)
+    if (!Number.isFinite(sec) || sec < 0 || sec > maxSec) continue
+    stations.push({
+      stationId: st.id,
+      driveMinutes: roundTo(sec / 60, 1),
+    })
+  }
+  stations.sort((a, b) => a.driveMinutes - b.driveMinutes || a.stationId.localeCompare(b.stationId))
+
+  // 在可达节点外包框内构建局部 120m 连续耗时场，用既有 Marching Squares 提取 3 / 6 / 9 分钟光滑轮廓
+  let minX = originMx
+  let maxX = originMx
+  let minY = originMy
+  let maxY = originMy
+  const reachedSamples = [{ x: originMx, y: originMy, cost: 0 }]
+  for (let i = 0; i < router.nodeCount; i += 1) {
+    const cost = reachedNodeCosts[i]
+    if (!Number.isFinite(cost) || cost > maxSec + 30) continue
+    const coord = router.nodeCoordsMetric[i]
+    if (!coord) continue
+    const [nx, ny] = coord
+    if (nx < minX) minX = nx
+    if (nx > maxX) maxX = nx
+    if (ny < minY) minY = ny
+    if (ny > maxY) maxY = ny
+    reachedSamples.push({ x: nx, y: ny, cost })
+  }
+
+  const padM = 360
+  const spanM = Math.max(maxX - minX + padM * 2, maxY - minY + padM * 2)
+  const cellSizeM = Math.max(90, Math.min(180, Math.ceil(spanM / 96)))
+  const startX = minX - padM
+  const startY = minY - padM
+  const cols = Math.max(4, Math.ceil((maxX - minX + padM * 2) / cellSizeM))
+  const rows = Math.max(4, Math.ceil((maxY - minY + padM * 2) / cellSizeM))
+  const field = new Float32Array(cols * rows)
+  field.fill(Infinity)
+
+  const influenceM = Math.max(240, cellSizeM * 2.2)
+  const influenceCells = Math.ceil(influenceM / cellSizeM)
+  const connectorSpeedMps = 18 / 3.6 // 与路网吸附步速口径一致（18 km/h）
+
+  for (let s = 0; s < reachedSamples.length; s += 1) {
+    const sample = reachedSamples[s]
+    const cx = Math.floor((sample.x - startX) / cellSizeM)
+    const cy = Math.floor((sample.y - startY) / cellSizeM)
+    const c0 = Math.max(0, cx - influenceCells)
+    const c1 = Math.min(cols - 1, cx + influenceCells)
+    const r0 = Math.max(0, cy - influenceCells)
+    const r1 = Math.min(rows - 1, cy + influenceCells)
+    for (let r = r0; r <= r1; r += 1) {
+      const gy = startY + (r + 0.5) * cellSizeM
+      const dy = gy - sample.y
+      for (let c = c0; c <= c1; c += 1) {
+        const gx = startX + (c + 0.5) * cellSizeM
+        const dx = gx - sample.x
+        const dist = Math.hypot(dx, dy)
+        if (dist > influenceM) continue
+        const total = sample.cost + dist / connectorSpeedMps
+        const idx = r * cols + c
+        if (total < field[idx]) field[idx] = total
+      }
+    }
+  }
+
+  const cornerToLngLat = (gx, gy) => fromMeters([
+    startX + gx * cellSizeM,
+    startY + gy * cellSizeM,
+  ])
+
+  const rings = {}
+  for (const m of stageMins) {
+    rings[String(m)] = buildSmoothIsochroneGeometry(
+      field,
+      cols,
+      rows,
+      m * 60,
+      cornerToLngLat,
+      { outsideFallback: maxSec + 180, smoothIterations: 2, epsilon: 0.45, minRingArea: 0.08 },
+    )
+  }
+
+  return {
+    stationId: origin.id,
+    scenario: safeScenario,
+    region: router.regionId,
+    source: 'road_network',
+    thresholds: stageMins,
+    rings,
+    stations,
+  }
+}
 
 // 以用户点击点为圆心，结合遥感影像提取建筑与水体先去除不可建实体，再叠加魏都区边界、既有站避让、高速退让、
 // 地价上限、站型规模（面积/消防退距）、停车载体与路网拥堵等附加条件，通过 Marching Squares 动态勾勒实时变化的可建设空白区域。

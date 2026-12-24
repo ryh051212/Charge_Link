@@ -434,6 +434,9 @@ const {
   demandSnapshot,
   siteGrid,
   siteAnalysis,
+  analysisSideM,
+  isBaselineScale,
+  gridVersion,
   selectedGridDetail,
   topDemandGrids,
   showDemandScale,
@@ -599,6 +602,7 @@ const {
   focusRoad,
   setServiceMapMode,
   setVoronoiMode,
+  setServiceStageRing,
 } = serviceLayers
 
 const roadSpeedKmh = computed(() => {
@@ -864,6 +868,9 @@ const panelContext = computed(() => ({
   topDemandGrids: topDemandGrids.value,
   hexGridStats: hexGridStats.value,
   hexSideLengthM: hexSideLengthM.value,
+  analysisSideM: analysisSideM.value,
+  isBaselineScale: isBaselineScale.value,
+  gridVersion: gridVersion.value,
   allowLargeScale: allowLargeScale.value,
   boundaryVisible: boundaryVisible.value,
   hexGridVisible: hexGridVisible.value,
@@ -1827,6 +1834,7 @@ defineExpose({
   handleSelectSearchSuggestion,
   setServiceMapMode,
   setVoronoiMode,
+  setServiceStageRing,
   toggleServiceStatusVisibility,
   selectBasemapStyle,
   toggle3DMode,

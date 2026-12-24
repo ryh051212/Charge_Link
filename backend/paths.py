@@ -60,6 +60,9 @@ ASSET_FILES: dict[str, str] = {
     "city3dLanduse": "08_魏都区3D城市建模/landuse.geojson",
     "city3dBoundary": "08_魏都区3D城市建模/boundary.geojson",
     "city3dMask": "08_魏都区3D城市建模/weidu_mask.geojson",
+    "streetKit": "99_新数据待整理/魏都街景3D_20261224/streets.glb",
+    "evKit": "99_新数据待整理/车辆与充电站3D_20261223/ev-kit.glb",
+    "xcuCampus": "99_新数据待整理/许昌学院3D_20261223/xcu.glb",
 }
 
 # 3D 城市模型静态图层查询参数白名单：?name= -> ASSET_FILES 键名

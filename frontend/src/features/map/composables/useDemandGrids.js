@@ -27,15 +27,32 @@ export function useDemandGrids({
       : null
   })
 
+  const resolvedDisplaySideM = computed(() => {
+    const baseSide = resolvedAnalysisSideM.value
+    const allowLarge = baseSide > HEX_SIDE_DEFAULT_M
+    const requestedSide = clampHexSideLength(toValue(displaySideM), { allowLargeScale: allowLarge })
+    return allowLarge ? Math.max(baseSide, requestedSide) : requestedSide
+  })
+
   const displayGrid = computed(() => {
     const geometry = toValue(boundary)
     if (!geometry) return null
     const baseSide = resolvedAnalysisSideM.value
     const allowLarge = baseSide > HEX_SIDE_DEFAULT_M
-    const requestedSide = clampHexSideLength(toValue(displaySideM), { allowLargeScale: allowLarge })
-    const effectiveSide = allowLarge ? Math.max(baseSide, requestedSide) : requestedSide
+    const effectiveSide = resolvedDisplaySideM.value
     if (effectiveSide === baseSide) return siteGrid.value
     return generateWeiduHexGrid(geometry, effectiveSide, { allowLargeScale: allowLarge })
+  })
+
+  const isBaselineScale = computed(() => resolvedDisplaySideM.value === resolvedAnalysisSideM.value)
+
+  // 生成基准分析网格版本签名（边长 + 网格数 + 首尾网格 ID），用于跨页与路网矩阵配对核验。
+  const gridVersion = computed(() => {
+    const features = siteGrid.value?.features
+    if (!Array.isArray(features) || !features.length) return ''
+    const firstId = features[0]?.properties?.gridId || ''
+    const lastId = features[features.length - 1]?.properties?.gridId || ''
+    return `hex_${resolvedAnalysisSideM.value}m_${features.length}_${firstId}_${lastId}`
   })
 
   function indexGrid(grid) {
@@ -55,6 +72,8 @@ export function useDemandGrids({
   const siteAnalysis = computed(() => ({
     hexGrid: siteGrid.value,
     demandSnapshot: siteDemand.value,
+    analysisSideM: resolvedAnalysisSideM.value,
+    gridVersion: gridVersion.value,
   }))
 
   // 展示尺度与基准尺度一致时复用索引和需求，避免重复分配 POI 和站点。
@@ -67,5 +86,15 @@ export function useDemandGrids({
     return calculateDemand(displayIndex.value)
   })
 
-  return { displayGrid, displayIndex, displayDemand, siteGrid, siteAnalysis }
+  return {
+    displayGrid,
+    displayIndex,
+    displayDemand,
+    siteGrid,
+    siteAnalysis,
+    analysisSideM: resolvedAnalysisSideM,
+    displaySideM: resolvedDisplaySideM,
+    isBaselineScale,
+    gridVersion,
+  }
 }

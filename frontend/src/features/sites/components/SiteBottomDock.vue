@@ -1089,7 +1089,7 @@ const CAPEX_TONES = {
         {{ decision.verdict.grade }} · {{ decision.verdict.label }}
       </span>
       <button
-        v-if="exactComparisonPlan && props.solverComparison && !props.solverComparison.isGreedyOptimal && exactComparisonPlan.key !== props.activePlan?.key"
+        v-if="exactComparisonPlan && props.solverComparison && props.solverComparison.exactProvenOptimal && !props.solverComparison.isGreedyOptimal && exactComparisonPlan.key !== props.activePlan?.key"
         type="button"
         class="exact-gap-pill is-better"
         title="点击切换至分支定界全局精确最优方案对比"
@@ -1097,6 +1097,13 @@ const CAPEX_TONES = {
       >
         精确最优 +{{ props.solverComparison.optimalityGapRatePct }}% · 切换
       </button>
+      <span
+        v-else-if="props.solverComparison?.boundedCapacity || props.solverComparison?.exactProvenOptimal === false"
+        class="exact-gap-pill"
+        title="有限容量模式当前返回贪心可行解，未进行分支定界全局最优证明"
+      >
+        有限容量 · 贪心可行解
+      </span>
       <span
         v-else-if="props.solverComparison?.isGreedyOptimal"
         class="exact-gap-pill is-optimal"

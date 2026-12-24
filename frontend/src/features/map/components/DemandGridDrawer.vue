@@ -78,6 +78,7 @@ const emit = defineEmits([
   'hover-station',
   'select-grid-poi-category',
   'open-grid-analysis',
+  'toggle-curtain',
   'update-3d-config',
   'update-3d-pitch',
   'apply-3d-preset',
@@ -870,9 +871,29 @@ const periodLabel = computed(() => (
           <h3 class="section-title" :title="demandServiceBalance.scopeLabel">
             供需对照 · 本地能力
           </h3>
-          <span class="balance-tag" :class="`is-${demandServiceBalance.tone}`">
-            {{ demandServiceBalance.tagLabel }}
-          </span>
+          <div class="balance-head-actions">
+            <span class="balance-tag" :class="`is-${demandServiceBalance.tone}`">
+              {{ demandServiceBalance.tagLabel }}
+            </span>
+            <span
+              v-if="demandServiceBalance.status === 'balanced' && demandServiceBalance.structuralGapLabel"
+              class="balance-sub-tag"
+              :title="`总量充足（负荷 ${demandServiceBalance.capacityLoadPct ?? 0}%），结构短板：${demandServiceBalance.structuralGapLabel}`"
+            >
+              {{ demandServiceBalance.structuralGapLabel }}
+            </span>
+            <button
+              v-if="props.activeTab === 'demand'"
+              type="button"
+              class="balance-curtain-btn"
+              :class="{ 'is-active': props.demandCurtainOpen }"
+              :disabled="props.is3dMode"
+              :title="props.is3dMode ? '3D 模式暂不支持 2D 泰森卷帘，请先切回 2D' : (props.demandCurtainOpen ? '退出 S07 泰森卷帘对照' : '开启 S07 10 分钟泰森卷帘对照')"
+              @click="emit('toggle-curtain')"
+            >
+              {{ props.demandCurtainOpen ? '退卷帘' : '卷帘' }}
+            </button>
+          </div>
         </div>
 
         <div
@@ -1086,7 +1107,13 @@ const periodLabel = computed(() => (
             <template v-else-if="activeTip === 'balance'">
               <div class="tip-head">
                 <strong>本地供需能力明细（6h）</strong>
-                <b>{{ demandServiceBalance.tagLabel }}</b>
+                <b>
+                  {{ demandServiceBalance.tagLabel }}<template v-if="demandServiceBalance.status === 'balanced' && demandServiceBalance.structuralGapLabel"> · {{ demandServiceBalance.structuralGapLabel }}</template>
+                </b>
+              </div>
+              <div v-if="demandServiceBalance.capacityLoadPct != null">
+                本地总负荷率（≥85% 判偏紧）
+                <strong>{{ demandServiceBalance.capacityLoadPct }}%</strong>
               </div>
               <div>
                 直流快充 DC
@@ -1560,6 +1587,13 @@ const periodLabel = computed(() => (
   border-top: 1px solid var(--felt-border-subtle, rgba(24, 24, 27, 0.065));
 }
 
+.balance-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
 .balance-tag {
   padding: 1px 7px;
   border-radius: 999px;
@@ -1574,8 +1608,52 @@ const periodLabel = computed(() => (
 .balance-tag.is-amber { background: color-mix(in srgb, var(--tier-amber) 18%, transparent); color: #b45309; }
 .balance-tag.is-green { background: color-mix(in srgb, var(--tier-green) 16%, transparent); color: var(--tier-green); }
 
+.balance-sub-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: color-mix(in srgb, var(--tier-amber, #d97706) 16%, transparent);
+  color: #b45309;
+}
+
+.balance-curtain-btn {
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(109, 40, 217, 0.28);
+  background: rgba(109, 40, 217, 0.08);
+  color: #6d28d9;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 160ms ease, color 160ms ease;
+}
+.balance-curtain-btn:hover:not(:disabled) { background: rgba(109, 40, 217, 0.16); }
+.balance-curtain-btn.is-active {
+  background: #6d28d9;
+  border-color: #6d28d9;
+  color: #ffffff;
+}
+.balance-curtain-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 [data-theme="dark"] .balance-tag.is-orange { color: #fb923c; }
-[data-theme="dark"] .balance-tag.is-amber { color: #fbbf24; }
+[data-theme="dark"] .balance-tag.is-amber,
+[data-theme="dark"] .balance-sub-tag { color: #fbbf24; }
+[data-theme="dark"] .balance-curtain-btn {
+  border-color: rgba(167, 139, 250, 0.36);
+  background: rgba(167, 139, 250, 0.14);
+  color: #ddd6fe;
+}
+[data-theme="dark"] .balance-curtain-btn.is-active {
+  background: #7c3aed;
+  border-color: #a78bfa;
+  color: #ffffff;
+}
 
 .balance-box {
   display: flex;

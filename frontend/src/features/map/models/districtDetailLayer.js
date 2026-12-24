@@ -1,8 +1,9 @@
 import {
   Camera, DataTexture, DirectionalLight, EquirectangularReflectionMapping, HemisphereLight,
   Matrix4, Mesh, PCFSoftShadowMap, PlaneGeometry, ShadowMaterial, SRGBColorSpace, Vector3,
-  Vector4, WebGLRenderer,
+  Scene, Vector4, WebGLRenderer,
 } from 'three'
+import { buildStreetInstances } from './streetInstances.js'
 import { buildStationDetails } from './stationCloseup.js'
 import { buildTheaterDetails } from './theaterCloseup.js'
 
@@ -67,10 +68,14 @@ function setupScene(scene, origin, heading, scale, heightFactor, radius, environ
 
 function disposeScene(model) {
   if (!model) return
+  // 校园 GLB 在原版对比时保留，避免其反向持有已移除的灯光、接影面和环境贴图。
+  model.campusGroup?.removeFromParent()
   model.sun.shadow.dispose()
   for (const object of model.scene.children) {
     if (!object.isMesh) continue
-    object.geometry.dispose()
+    // 车桩实例共享的几何由加载器释放，翻页时只回收实例缓冲和本页材质。
+    if (object.isInstancedMesh) object.dispose()
+    else object.geometry.dispose()
     object.material.map?.dispose()
     object.material.dispose()
   }
@@ -93,7 +98,9 @@ export function createDistrictLayer(onFailure) {
   const environment = skyTexture()
   let renderer
   let theater
+  let campus
   let station
+  let street
   let failed = false
   return {
     id: 'xudu-detail',
@@ -112,15 +119,31 @@ export function createDistrictLayer(onFailure) {
       const scene = buildTheaterDetails(district.theaterBlocks)
       theater = setupScene(scene, origin, district.headingRad, 1, heightFactor, 110, environment)
     },
-    setStation(origin, placement, bays) {
+    setCampus(origin, group, heightFactor) {
+      // GLB 由校园加载器持有，临时切回原版时只回收灯光与接影面。
+      disposeScene(campus)
+      campus = null
+      if (!group) return
+      campus = setupScene(new Scene(), origin, 0, 1, 1, 690, environment)
+      campus.campusGroup = group
+      campus.scene.add(group)
+      campus.transform.scale(new Vector3(1, 1, heightFactor))
+    },
+    setStreet(origin, layout, kit) {
+      disposeScene(street)
+      street = null
+      if (!layout || !kit) return
+      street = setupScene(buildStreetInstances(layout, kit), origin, 0, 1, 1, 320, environment)
+    },
+    setStation(origin, placement, bays, kit) {
       disposeScene(station)
       station = null
       if (!placement) return
-      station = setupScene(buildStationDetails(bays), origin, placement.headingRad, placement.scale, 1, 18, environment)
+      station = setupScene(buildStationDetails(bays, kit), origin, placement.headingRad, placement.scale, 1, 18, environment)
     },
     setLighting(azimuth, dark) {
       const angle = azimuth * Math.PI / 180
-      for (const model of [theater, station]) {
+      for (const model of [theater, campus, street, station]) {
         if (!model) continue
         const { scene, sky, sun, radius } = model
         const depth = radius * 2
@@ -128,6 +151,28 @@ export function createDistrictLayer(onFailure) {
         sun.intensity = dark ? 0.65 : 2.15
         sky.intensity = dark ? 0.62 : 1.25
         scene.environmentIntensity = dark ? 0.32 : 0.95
+        if (model === street) {
+          for (const mesh of scene.children) {
+            if (mesh.name === 'Light') mesh.material.emissiveIntensity = dark ? 2.4 : 0
+            if (mesh.name === 'Pool') mesh.visible = dark
+          }
+        }
+        if (model === station) {
+          for (const mesh of scene.children) {
+            if (['EV_DRL', 'EV_Tail', 'DC_Logo', 'DC_Display'].includes(mesh.name)) {
+              mesh.material.emissive.copy(mesh.material.color)
+              mesh.material.emissiveIntensity = dark ? 1.05 : 0.24
+            }
+          }
+        }
+        if (model === campus) {
+          scene.traverse(object => {
+            if (object.material?.name === '天光玻璃') {
+              object.material.emissive.setHex(dark ? 0xffbf76 : 0)
+              object.material.emissiveIntensity = 0.68
+            }
+          })
+        }
         sun.shadow.needsUpdate = true
       }
     },
@@ -137,7 +182,7 @@ export function createDistrictLayer(onFailure) {
         renderer.resetState()
         // 分栏或窗口缩放后，阴影绘制完成时也要恢复到地图当前的像素尺寸。
         renderer.setViewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight)
-        for (const model of [theater, station]) {
+        for (const model of [theater, campus, street, station]) {
           if (!model) continue
           if (!syncCamera(camera, frame.defaultProjectionData.mainMatrix, model.transform)) {
             throw new Error('无法确定近景相机位置')
@@ -152,8 +197,10 @@ export function createDistrictLayer(onFailure) {
     },
     onRemove() {
       disposeScene(theater)
+      disposeScene(campus)
       disposeScene(station)
-      theater = station = null
+      disposeScene(street)
+      theater = campus = station = street = null
       environment.dispose()
       renderer?.dispose()
       renderer = null

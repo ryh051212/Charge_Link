@@ -1,8 +1,23 @@
 // 新增选址分析纯函数模型（L2 约束核查 + L3 最大覆盖贪心 + L4 固定 10 分钟并集去重对比 + E2SFCA 供需能力缺口）：
 // 零 Vue / DOM 依赖，可独立进行小样例手算核对与单元测试。
-import { FIVE_G_META, RECOMMENDED_STATION_TYPE_META } from '../../service/models/twoStepAccess.js'
+import {
+  computeDistrictServiceCapacity,
+  computeStationServiceCapacity,
+  DEFAULT_UTILIZATION_FACTOR,
+} from '../../service/models/serviceCapacity.js'
+import {
+  computeDualChannelTwoStepAccess,
+  DEFAULT_HIGH_DEMAND_PERCENTILE,
+  e2sfcaWeight,
+  FIVE_G_META,
+  hasMatchingGridRoutes,
+  RECOMMENDED_STATION_TYPE_META,
+  scaleStationMinutesByGrid,
+} from '../../service/models/twoStepAccess.js'
 
 export const FIXED_SITE_TRAVEL_LIMIT_MIN = 10
+// 配变设计同时率（电力/配变 kVA 核算口径）；与 serviceCapacity.js 的单枪有效利用率 DEFAULT_UTILIZATION_FACTOR (0.65) 职责区分。
+export const GRID_SIMULTANEITY_FACTOR = 0.6
 export const DISTRICT_ALL_ZONE_ID = 'district_all'
 export const DEFAULT_SITING_MODE = 'capacity_gap'
 
@@ -303,7 +318,7 @@ export function computeStationConfigMetrics(raw = {}) {
   const dcGunCount = chargeMode === 'ac' ? 0 : (chargeMode === 'mixed' ? Math.ceil(gunCount / 2) : gunCount)
   const acGunCount = chargeMode === 'ac' ? gunCount : (chargeMode === 'mixed' ? Math.floor(gunCount / 2) : 0)
   const totalPowerKw = dcGunCount * gunPowerKw + acGunCount * 7
-  const rawKva = (totalPowerKw * 0.6) / 0.9
+  const rawKva = (totalPowerKw * GRID_SIMULTANEITY_FACTOR) / 0.9
   const transformerKva = STANDARD_TRANSFORMER_KVA.find(v => v >= rawKva) || Math.ceil(rawKva / 500) * 500
   const requiredAreaM2 = Math.max(preset.minAreaM2, Math.round(gunCount * 32 + 40))
   const unitDcCostWan = gunPowerKw <= 60 ? 4.2 : (gunPowerKw <= 120 ? 7.2 : (gunPowerKw <= 180 ? 9.8 : 12.8))
@@ -942,6 +957,203 @@ export function buildZoneDemandContext(
   }
 }
 
+/**
+ * 选址页共享双通道 E2SFCA 入口（与需求页、服务页复用同一套 gridDemand / serviceCapacity / twoStepAccess）。
+ * P75 高需门槛默认按整个研究区 demandSnapshot 计算，框选子片区时沿用该门槛。
+ */
+export function computeSiteTwoStepAccess({
+  demandSnapshot = null,
+  stations = [],
+  stationMinutesByGrid = null,
+  dayType = 'weekday',
+  timePeriod = 'morning',
+  reliabilityById = null,
+  utilizationFactor = DEFAULT_UTILIZATION_FACTOR,
+  trafficFactor = 1,
+  highDemandPercentile = DEFAULT_HIGH_DEMAND_PERCENTILE,
+  channel = 'combined',
+  queueMinutesByStationId = null,
+} = {}) {
+  const grids = demandSnapshot?.detailsByGridId
+  if (
+    !stationMinutesByGrid
+    || !Object.keys(stationMinutesByGrid).length
+    || !(grids instanceof Map)
+    || !grids.size
+    || demandSnapshot.poisLoaded === false
+    || !Array.isArray(stations)
+    || !stations.length
+  ) {
+    return null
+  }
+  if (
+    (demandSnapshot.dayType && demandSnapshot.dayType !== dayType)
+    || (demandSnapshot.timePeriod && demandSnapshot.timePeriod !== timePeriod)
+  ) {
+    return null
+  }
+  if (!hasMatchingGridRoutes(grids, stationMinutesByGrid)) return null
+
+  const scaledRoutes = scaleStationMinutesByGrid(stationMinutesByGrid, trafficFactor)
+  const supply = computeDistrictServiceCapacity(stations, {
+    dayType,
+    timePeriod,
+    longReliabilityById: reliabilityById,
+    utilizationFactor,
+  })
+  return computeDualChannelTwoStepAccess({
+    grids,
+    stations: supply.stationCapacities,
+    stationMinutesByGrid: scaledRoutes,
+    queueMinutesByStationId,
+    thresholdMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
+    decayMode: 'e2sfca',
+    highDemandPercentile,
+    channel,
+  })
+}
+
+/**
+ * 统一按 serviceCapacity.js 同源公式核算拟建候选站有效服务能力 S_c（辆/6h 时段）：
+ * - 候选站型、枪数、功率、营业窗口与配变约束使用同一套输入；
+ * - 严守 null ≠ 0：显式传 null 或缺少站型配置时返回 null（标待核）；0 枪或 0 配变或闭站返回 0。
+ */
+export function computeCandidateServiceCapacity({
+  candidate = null,
+  stationConfig = null,
+  dayType = 'weekday',
+  timePeriod = 'morning',
+  reliabilityFactor = 1,
+  utilizationFactor = DEFAULT_UTILIZATION_FACTOR,
+} = {}) {
+  if (candidate && Object.hasOwn(candidate, 'serviceCapacityVehicles')) {
+    const explicit = toNonNegativeFiniteOrNull(candidate.serviceCapacityVehicles)
+    return {
+      capacityVehicles: explicit,
+      dcCapacityVehicles: toNonNegativeFiniteOrNull(candidate.dcServiceCapacityVehicles),
+      acCapacityVehicles: toNonNegativeFiniteOrNull(candidate.acServiceCapacityVehicles),
+      missingFields: explicit === null ? ['serviceCapacityVehicles'] : [],
+      capacityBreakdown: null,
+    }
+  }
+
+  const rawConfig = candidate?.stationConfig ?? stationConfig
+  if (!rawConfig || typeof rawConfig !== 'object') {
+    return {
+      capacityVehicles: null,
+      dcCapacityVehicles: null,
+      acCapacityVehicles: null,
+      missingFields: ['stationConfig'],
+      capacityBreakdown: null,
+    }
+  }
+
+  const cfg = computeStationConfigMetrics(rawConfig)
+  const transformerCapKva = toNonNegativeFiniteOrNull(candidate?.transformerCapacityKva)
+  const siteCapacityLimitKw = transformerCapKva !== null
+    ? transformerCapKva * 0.9
+    : cfg.transformerKva * 0.9
+  const openingHours = candidate?.openingHours ?? rawConfig.openingHours ?? '24h'
+
+  const res = computeStationServiceCapacity({
+    id: candidate?.id ?? 'candidate',
+    publicAccess: candidate?.publicAccess ?? true,
+    openingHours,
+    effectiveGuns: cfg.gunCount,
+    gunCount: cfg.gunCount,
+    dcGuns: cfg.dcGunCount,
+    acGuns: cfg.acGunCount,
+    dcGunRatedKw: cfg.dcGunCount > 0 ? cfg.gunPowerKw : 0,
+    acGunRatedKw: cfg.acGunCount > 0 ? 7 : 0,
+    simultaneousFactor: GRID_SIMULTANEITY_FACTOR,
+    installedPowerKw: cfg.totalPowerKw,
+    siteCapacityLimitKw,
+  }, {
+    dayType,
+    timePeriod,
+    reliabilityFactor,
+    utilizationFactor,
+  })
+
+  return {
+    capacityVehicles: res.capacityVehicles,
+    dcCapacityVehicles: res.dcCapacityVehicles,
+    acCapacityVehicles: res.acCapacityVehicles,
+    missingFields: res.missingFields,
+    capacityBreakdown: res.capacityBreakdown,
+  }
+}
+
+function resolveCandidateServiceCapacity(candId, cand, resourceByCandidateId) {
+  const res = resourceByCandidateId?.[candId]
+  if (res && Object.hasOwn(res, 'serviceCapacityVehicles')) {
+    return {
+      hasField: true,
+      capacity: toNonNegativeFiniteOrNull(res.serviceCapacityVehicles),
+    }
+  }
+  if (cand && Object.hasOwn(cand, 'serviceCapacityVehicles')) {
+    return {
+      hasField: true,
+      capacity: toNonNegativeFiniteOrNull(cand.serviceCapacityVehicles),
+    }
+  }
+  return { hasField: false, capacity: null }
+}
+
+function hasBoundedCapacityContext(resolvedMode, candidateIds, candidateById, resourceByCandidateId) {
+  if (resolvedMode !== 'capacity_gap') return false
+  for (const cid of candidateIds) {
+    const info = resolveCandidateServiceCapacity(cid, candidateById.get(cid), resourceByCandidateId)
+    if (info.hasField && info.capacity !== null) return true
+  }
+  return false
+}
+
+// 与 backend/siting.py:_compute_candidate_marginal_reduction 同构的有限容量边际消减函数：
+// 单站总消减严格 <= S_c，每格消减严格 <= 剩余缺口，重叠候选不重复消减。
+function computeCandidateMarginalReduction({
+  candId,
+  coverList,
+  remainingGapByGrid,
+  candidateTravelMinutes,
+  limit,
+  serviceCapacityVehicles,
+}) {
+  if (serviceCapacityVehicles === null || serviceCapacityVehicles <= 1e-9) {
+    return { improvedIds: [], gainsByGrid: new Map(), totalGain: 0 }
+  }
+  const times = candidateTravelMinutes?.[candId] || {}
+  const weights = []
+  let weightedGapSum = 0
+  for (const gid of coverList) {
+    const rem = remainingGapByGrid.get(gid) || 0
+    if (rem <= 1e-9) continue
+    const m = times[gid]
+    if (typeof m !== 'number' || !Number.isFinite(m) || m < 0 || m > limit) continue
+    const w = e2sfcaWeight(m, { thresholdMinutes: limit, decayMode: 'e2sfca' })
+    if (w <= 0) continue
+    weights.push({ gid, rem, w })
+    weightedGapSum += rem * w
+  }
+  if (weightedGapSum <= 1e-9) {
+    return { improvedIds: [], gainsByGrid: new Map(), totalGain: 0 }
+  }
+  const ratio = Math.min(1, serviceCapacityVehicles / weightedGapSum)
+  const gainsByGrid = new Map()
+  const improvedIds = []
+  let totalGain = 0
+  for (const { gid, rem, w } of weights) {
+    const delta = rem * Math.min(1, ratio * w)
+    if (delta > 1e-9) {
+      gainsByGrid.set(gid, delta)
+      improvedIds.push(gid)
+      totalGain += delta
+    }
+  }
+  return { improvedIds, gainsByGrid, totalGain }
+}
+
 // L4 单方案覆盖评价（固定 10 分钟纯道路阈值，严格并集去重，每一格仅计一次）
 export function evaluateSitePlan({
   zoneGridIds = [],
@@ -952,6 +1164,8 @@ export function evaluateSitePlan({
   travelLimitMinutes = FIXED_SITE_TRAVEL_LIMIT_MIN,
   sitingMode = 'geometry_reliability',
   twoStepAccess = null,
+  resourceByCandidateId = null,
+  candidates = null,
 }) {
   const safeSelected = [...new Set(selectedCandidateIds.filter(Boolean))]
   const limit = Number.isFinite(travelLimitMinutes) && travelLimitMinutes > 0
@@ -968,6 +1182,40 @@ export function evaluateSitePlan({
     gapByGrid,
     gClassByGrid,
   } = buildZoneDemandContext(zoneGridIds, gridBaselines, demandByGridId, limit, { sitingMode, twoStepAccess })
+
+  const candidateById = new Map((Array.isArray(candidates) ? candidates : []).filter(Boolean).map(c => [c.id, c]))
+  const useBoundedCapacity = resolvedMode === 'capacity_gap' && Boolean(
+    resourceByCandidateId
+    && (
+      Object.values(resourceByCandidateId).some(r => r && Object.hasOwn(r, 'serviceCapacityVehicles'))
+      || (Array.isArray(candidates) && candidates.some(c => c && Object.hasOwn(c, 'serviceCapacityVehicles')))
+    ),
+  )
+
+  const boundedGainByGrid = new Map()
+  let hasPendingCapacity = false
+  if (useBoundedCapacity && safeSelected.length > 0) {
+    const remainingGap = new Map(gapByGrid)
+    for (const cid of safeSelected) {
+      const capInfo = resolveCandidateServiceCapacity(cid, candidateById.get(cid), resourceByCandidateId)
+      if (capInfo.capacity === null) {
+        hasPendingCapacity = true
+        continue
+      }
+      const { gainsByGrid } = computeCandidateMarginalReduction({
+        candId: cid,
+        coverList: zoneGridIds,
+        remainingGapByGrid: remainingGap,
+        candidateTravelMinutes,
+        limit,
+        serviceCapacityVehicles: capInfo.capacity,
+      })
+      for (const [gid, delta] of gainsByGrid) {
+        boundedGainByGrid.set(gid, (boundedGainByGrid.get(gid) || 0) + delta)
+        remainingGap.set(gid, Math.max(0, (remainingGap.get(gid) || 0) - delta))
+      }
+    }
+  }
 
   const demand = { before: 0, after: 0, total: 0 }
   let blindGain = 0
@@ -1008,28 +1256,33 @@ export function evaluateSitePlan({
     }
 
     const candidateReaches = bestCandidateMinutes !== null && bestCandidateMinutes <= limit
-    const coveredAfter = baselineCovered || candidateReaches
+    const boundedDelta = useBoundedCapacity ? (boundedGainByGrid.get(gid) || 0) : null
+    const effectiveReaches = useBoundedCapacity ? boundedDelta > 1e-9 : candidateReaches
+    const coveredAfter = baselineCovered || effectiveReaches
     demand.total += gridDemand
     const supply = supplyByGrid.get(gid)
     const gap = gapByGrid.get(gid)
+    const gainedOnGrid = useBoundedCapacity ? boundedDelta : (candidateReaches ? gap : 0)
     demand.before += gridDemand * supply
-    demand.after += candidateReaches ? gridDemand : gridDemand * supply
+    demand.after += useBoundedCapacity
+      ? Math.min(gridDemand, gridDemand * supply + (useDemandWeight ? gainedOnGrid : 0))
+      : (candidateReaches ? gridDemand : gridDemand * supply)
     let status = 'uncovered'
     if (baselineCovered) {
       status = 'existing_covered'
       existingCoveredGridCount += 1
-      if (candidateReaches && gap > 1e-9) {
+      if (gainedOnGrid > 1e-9) {
         if (resolvedMode === 'capacity_gap') {
-          capacityGapGain += gap
+          capacityGapGain += gainedOnGrid
           if (gClass === 'G2') g2RelievedCount += 1
         } else {
-          replacementGain += gap
+          replacementGain += gainedOnGrid
         }
       }
-    } else if (candidateReaches) {
+    } else if (effectiveReaches) {
       status = 'newly_covered'
       newlyCoveredGridIds.push(gid)
-      blindGain += gap
+      blindGain += gainedOnGrid
       if (gClass === 'G1') g1RelievedCount += 1
     } else {
       uncoveredGridIds.push(gid)
@@ -1074,6 +1327,8 @@ export function evaluateSitePlan({
 
   return {
     sitingMode: resolvedMode,
+    boundedCapacity: useBoundedCapacity,
+    hasPendingCapacity,
     selectedCandidateIds: safeSelected,
     travelLimitMinutes: limit,
     demandBasis: useDemandWeight ? 'estimated_demand' : 'grid_count_fallback',
@@ -1081,6 +1336,7 @@ export function evaluateSitePlan({
     totalGridCount: zoneGridIds.length,
     coverage: {
       mode: resolvedMode,
+      boundedCapacity: useBoundedCapacity,
       blindGain: roundTo(blindGain, 6),
       capacityGapGain: roundTo(capacityGapGain, 6),
       replacementGain: roundTo(replacementGain, 6),
@@ -1182,7 +1438,7 @@ export function estimateCandidateCapexBreakdown({
   }
 }
 
-/** 估算候选点参与带约束选址时的工程资源属性（CAPEX、配变负荷/上限、高峰排队时长）。 */
+/** 估算候选点参与带约束选址时的工程资源属性（CAPEX、配变负荷/上限、高峰排队时长与有效服务能力 S_c）。 */
 export function estimateCandidateSitingResources({
   candidate,
   stationConfig = null,
@@ -1193,6 +1449,9 @@ export function estimateCandidateSitingResources({
   demandByGridId = {},
   candidateTravelMinutes = {},
   travelLimitMinutes = FIXED_SITE_TRAVEL_LIMIT_MIN,
+  dayType = 'weekday',
+  timePeriod = 'morning',
+  utilizationFactor = DEFAULT_UTILIZATION_FACTOR,
 } = {}) {
   if (!candidate) return null
   const breakdown = estimateCandidateCapexBreakdown({ candidate, stationConfig, landMode, substations })
@@ -1205,6 +1464,13 @@ export function estimateCandidateSitingResources({
     : breakdown.cfg.transformerKva
 
   const transformerCapacityKva = toNonNegativeFiniteOrNull(candidate.transformerCapacityKva)
+  const serviceCapacity = computeCandidateServiceCapacity({
+    candidate,
+    stationConfig,
+    dayType,
+    timePeriod,
+    utilizationFactor,
+  })
 
   let estimatedQueueMinutes = toNonNegativeFiniteOrNull(candidate.estimatedQueueMinutes)
   if (estimatedQueueMinutes === null) {
@@ -1263,6 +1529,10 @@ export function estimateCandidateSitingResources({
     transformerLoadKva,
     transformerCapacityKva,
     estimatedQueueMinutes,
+    serviceCapacityVehicles: serviceCapacity.capacityVehicles,
+    dcServiceCapacityVehicles: serviceCapacity.dcCapacityVehicles,
+    acServiceCapacityVehicles: serviceCapacity.acCapacityVehicles,
+    capacityPending: serviceCapacity.capacityVehicles === null,
   }
 }
 
@@ -1351,6 +1621,20 @@ export function solveConstrainedGreedyMaxCoverage({
   const maxBudget = safeConstraints.maxBudgetWan ?? null
   const maxTotalKva = safeConstraints.maxTotalTransformerKva ?? null
 
+  const limit = Number.isFinite(travelLimitMinutes) && travelLimitMinutes > 0
+    ? travelLimitMinutes
+    : FIXED_SITE_TRAVEL_LIMIT_MIN
+  const zoneCtx = buildZoneDemandContext(zoneGridIds, gridBaselines, demandByGridId, limit, { sitingMode, twoStepAccess })
+  const { sitingMode: resolvedMode, totalWeight, baselineCoveredWeight, baselineCoveredByGrid, gapByGrid, gapGridIds } = zoneCtx
+
+  const candidateById = new Map(candidates.filter(Boolean).map(c => [c.id, c]))
+  const hasBoundedCapacity = hasBoundedCapacityContext(
+    resolvedMode,
+    candidates.filter(Boolean).map(c => c.id),
+    candidateById,
+    resourceByCandidateId,
+  )
+
   const rejectedCandidates = []
   const eligibleCandidates = []
   for (const cand of candidates) {
@@ -1363,18 +1647,18 @@ export function solveConstrainedGreedyMaxCoverage({
       estimatedQueueMinutes: cand.estimatedQueueMinutes,
     }
     const reasons = checkCandidateResourceConstraints(cand, res, safeConstraints)
+    if (hasBoundedCapacity) {
+      const capInfo = resolveCandidateServiceCapacity(cand.id, cand, resourceByCandidateId)
+      if (capInfo.capacity === null) {
+        reasons.push('missing_service_capacity')
+      }
+    }
     if (reasons.length > 0) {
       rejectedCandidates.push({ candidateId: cand.id, reasons })
     } else {
       eligibleCandidates.push(cand)
     }
   }
-
-  const limit = Number.isFinite(travelLimitMinutes) && travelLimitMinutes > 0
-    ? travelLimitMinutes
-    : FIXED_SITE_TRAVEL_LIMIT_MIN
-  const zoneCtx = buildZoneDemandContext(zoneGridIds, gridBaselines, demandByGridId, limit, { sitingMode, twoStepAccess })
-  const { sitingMode: resolvedMode, totalWeight, baselineCoveredWeight, baselineCoveredByGrid, gapByGrid, gapGridIds } = zoneCtx
 
   // 只对候选点可触达的缺口算边际，保留未舍入权重。
   const coverableByCandId = new Map()
@@ -1394,6 +1678,7 @@ export function solveConstrainedGreedyMaxCoverage({
     const passSelectedIds = []
     const passSelectedSet = new Set()
     const passCoveredNew = new Set()
+    const remainingGap = new Map(gapByGrid)
     const passRounds = []
     let passCoveredWeight = baselineCoveredWeight
     let usedBudgetWan = 0
@@ -1424,12 +1709,28 @@ export function solveConstrainedGreedyMaxCoverage({
       for (const cand of remaining) {
         const coverList = coverableByCandId.get(cand.id) || []
         let marginalDemand = 0
-        const newGrids = []
-        for (const gid of coverList) {
-          if (passCoveredNew.has(gid)) continue
-          const w = gapByGrid.get(gid) || 0
-          marginalDemand += w
-          newGrids.push(gid)
+        let newGrids = []
+        let gainsByGrid = null
+        if (hasBoundedCapacity) {
+          const capInfo = resolveCandidateServiceCapacity(cand.id, cand, resourceByCandidateId)
+          const reduced = computeCandidateMarginalReduction({
+            candId: cand.id,
+            coverList,
+            remainingGapByGrid: remainingGap,
+            candidateTravelMinutes,
+            limit,
+            serviceCapacityVehicles: capInfo.capacity,
+          })
+          marginalDemand = reduced.totalGain
+          newGrids = reduced.improvedIds
+          gainsByGrid = reduced.gainsByGrid
+        } else {
+          for (const gid of coverList) {
+            if (passCoveredNew.has(gid)) continue
+            const w = gapByGrid.get(gid) || 0
+            marginalDemand += w
+            newGrids.push(gid)
+          }
         }
         if (marginalDemand <= 1e-9) continue
 
@@ -1445,7 +1746,7 @@ export function solveConstrainedGreedyMaxCoverage({
         }
 
         if (!bestPick) {
-          bestPick = { candidate: cand, rankScore, marginalDemand, newGrids }
+          bestPick = { candidate: cand, rankScore, marginalDemand, newGrids, gainsByGrid }
         } else {
           const sameScore = (
             (!Number.isFinite(rankScore) && !Number.isFinite(bestPick.rankScore))
@@ -1464,7 +1765,7 @@ export function solveConstrainedGreedyMaxCoverage({
             )
           )
           if (isBetter) {
-            bestPick = { candidate: cand, rankScore, marginalDemand, newGrids }
+            bestPick = { candidate: cand, rankScore, marginalDemand, newGrids, gainsByGrid }
           }
         }
       }
@@ -1481,12 +1782,22 @@ export function solveConstrainedGreedyMaxCoverage({
 
       passSelectedIds.push(bestPick.candidate.id)
       passSelectedSet.add(bestPick.candidate.id)
-      for (const gid of bestPick.newGrids) passCoveredNew.add(gid)
+      if (hasBoundedCapacity && bestPick.gainsByGrid) {
+        for (const [gid, delta] of bestPick.gainsByGrid) {
+          const nextRem = Math.max(0, (remainingGap.get(gid) || 0) - delta)
+          remainingGap.set(gid, nextRem)
+          if (nextRem <= 1e-9) passCoveredNew.add(gid)
+        }
+      } else {
+        for (const gid of bestPick.newGrids) passCoveredNew.add(gid)
+      }
       passCoveredWeight += bestPick.marginalDemand
 
       const nextPct = totalWeight > 0 ? roundTo((passCoveredWeight / totalWeight) * 100, 1) : 0
       const blind = bestPick.newGrids.filter(gid => !baselineCoveredByGrid.get(gid))
-      const blindGain = blind.reduce((sum, gid) => sum + gapByGrid.get(gid), 0)
+      const blindGain = hasBoundedCapacity && bestPick.gainsByGrid
+        ? blind.reduce((sum, gid) => sum + (bestPick.gainsByGrid.get(gid) || 0), 0)
+        : blind.reduce((sum, gid) => sum + gapByGrid.get(gid), 0)
       const nonBlindGain = Math.max(0, bestPick.marginalDemand - blindGain)
       passRounds.push({
         round: roundIdx,
@@ -1540,10 +1851,13 @@ export function solveConstrainedGreedyMaxCoverage({
     travelLimitMinutes: limit,
     sitingMode,
     twoStepAccess,
+    resourceByCandidateId: hasBoundedCapacity ? resourceByCandidateId : null,
+    candidates,
   })
 
   return {
     sitingMode: resolvedMode,
+    boundedCapacity: hasBoundedCapacity,
     selectedIds: bestPass.selectedIds,
     rounds: bestPass.rounds,
     stoppedReason: bestPass.stoppedReason,
@@ -1591,6 +1905,20 @@ export function solveExactMaxCoverage({
     sitingMode,
     twoStepAccess,
   })
+
+  if (greedySeed.boundedCapacity) {
+    // 带单站容量上限的连续分配问题返回贪心可行解并显式标明 optimal=false，避免位掩码高估容量。
+    return {
+      selectedIds: [...greedySeed.selectedIds],
+      optimal: false,
+      boundedCapacity: true,
+      method: 'bounded_capacity_greedy',
+      nodesExplored: 0,
+      evaluation: greedySeed.evaluation,
+      rejectedCandidates: greedySeed.rejectedCandidates,
+      resourceUsage: greedySeed.resourceUsage,
+    }
+  }
 
   // 与 evaluateSitePlan / 贪心严格共用同一套按 limit 重算的基线覆盖集合与未舍入需求权重
   const { gapByGrid, gapGridIds: uncoveredGrids } = buildZoneDemandContext(
@@ -1773,10 +2101,11 @@ export function compareSitingSolvers(options = {}) {
     greedy,
     exact,
     comparison: {
-      isGreedyOptimal: gapDemand <= 1e-4,
+      isGreedyOptimal: Boolean(exact.optimal) && gapDemand <= 1e-4,
       optimalityGapDemand: gapDemand,
       optimalityGapRatePct: gapPctPoints,
       exactProvenOptimal: Boolean(exact.optimal),
+      boundedCapacity: Boolean(greedy.boundedCapacity),
     },
   }
 }
@@ -1823,6 +2152,7 @@ export function buildComparisonPlans({
   travelLimitMinutes = FIXED_SITE_TRAVEL_LIMIT_MIN,
   sitingMode = 'geometry_reliability',
   twoStepAccess = null,
+  resourceByCandidateId = null,
 }) {
   const candidateById = new Map(candidates.map(c => [c.id, c]))
   const plans = []
@@ -1881,6 +2211,8 @@ export function buildComparisonPlans({
         travelLimitMinutes,
         sitingMode,
         twoStepAccess,
+        resourceByCandidateId,
+        candidates,
       }),
     })
   }
@@ -1912,6 +2244,8 @@ export function buildComparisonPlans({
         travelLimitMinutes,
         sitingMode,
         twoStepAccess,
+        resourceByCandidateId,
+        candidates,
       }),
     })
   }
@@ -1955,6 +2289,8 @@ export function buildComparisonPlans({
         travelLimitMinutes,
         sitingMode,
         twoStepAccess,
+        resourceByCandidateId,
+        candidates,
       }),
     })
   }
@@ -1990,6 +2326,8 @@ export function buildComparisonPlans({
           travelLimitMinutes,
           sitingMode,
           twoStepAccess,
+          resourceByCandidateId,
+          candidates,
         }),
       })
     }
@@ -2009,6 +2347,7 @@ export function buildCandidateImpactSummary({
   travelLimitMinutes = FIXED_SITE_TRAVEL_LIMIT_MIN,
   sitingMode = 'geometry_reliability',
   twoStepAccess = null,
+  resourceByCandidateId = null,
 }) {
   if (!candidate) return null
   const singleEval = evaluateSitePlan({
@@ -2020,6 +2359,8 @@ export function buildCandidateImpactSummary({
     travelLimitMinutes,
     sitingMode,
     twoStepAccess,
+    resourceByCandidateId,
+    candidates: [candidate],
   })
 
   // 找一个最具代表性的耗时缩短网格（优先选新变可达且基准有明确分钟数的盲区格）
@@ -2084,25 +2425,38 @@ export function rankOptimalCandidates({
   travelLimitMinutes = FIXED_SITE_TRAVEL_LIMIT_MIN,
   sitingMode = 'geometry_reliability',
   twoStepAccess = null,
+  resourceByCandidateId = null,
 }) {
+  const candidateById = new Map(candidates.filter(Boolean).map(c => [c.id, c]))
+  const useBoundedCapacity = hasBoundedCapacityContext(
+    sitingMode,
+    candidates.filter(Boolean).map(c => c.id),
+    candidateById,
+    resourceByCandidateId,
+  )
   const scored = candidates.map(cand => {
     const verification = evaluateCandidateVerification(cand, checklistByCandidateId[cand.id])
+    const capInfo = resolveCandidateServiceCapacity(cand.id, cand, resourceByCandidateId)
+    const capacityPending = useBoundedCapacity && capInfo.capacity === null
+    const rankEligible = verification.eligible && !capacityPending
     const singleEval = evaluateSitePlan({
       zoneGridIds,
       gridBaselines,
       candidateTravelMinutes,
       demandByGridId,
-      selectedCandidateIds: verification.eligible ? [cand.id] : [],
+      selectedCandidateIds: rankEligible ? [cand.id] : [],
       travelLimitMinutes,
       sitingMode,
       twoStepAccess,
+      resourceByCandidateId: useBoundedCapacity ? resourceByCandidateId : null,
+      candidates: [cand],
     })
 
     // 计算片区可达网格的平均车程缩短（分钟），便于全覆盖片区（如东城片区）也能客观分出最优
     let improvedGridCount = 0
     let totalSavedMin = 0
     const candTimes = candidateTravelMinutes?.[cand.id] || {}
-    if (verification.eligible) {
+    if (rankEligible) {
       for (const gid of zoneGridIds) {
         const baseMin = gridBaselines[gid]?.baselineMinutes
         const newMin = candTimes[gid]
@@ -2118,7 +2472,9 @@ export function rankOptimalCandidates({
     return {
       candidate: cand,
       verification,
-      eligible: verification.eligible,
+      eligible: rankEligible,
+      capacityPending,
+      serviceCapacityVehicles: capInfo.hasField ? capInfo.capacity : null,
       gain: singleEval.coverage.blindGain + singleEval.coverage.capacityGapGain + singleEval.coverage.replacementGain,
       gainPctPoints: singleEval.gainPctPoints,
       newlyCoveredGridCount: singleEval.newlyCoveredGridCount,
