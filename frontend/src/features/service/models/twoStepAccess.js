@@ -347,6 +347,8 @@ export function computeTwoStepAccess({
   stations,
   stationMinutesByGrid = null,
   queueMinutesByStationId = null,
+  queueFeedbackMode = 'effective_time',
+  queueDamping = 0.5,
   thresholdMinutes = DEFAULT_ACCESS_THRESHOLD_MIN,
   decayMode = 'e2sfca',
   highDemandPercentile = DEFAULT_HIGH_DEMAND_PERCENTILE,
@@ -355,6 +357,8 @@ export function computeTwoStepAccess({
     ? thresholdMinutes
     : DEFAULT_ACCESS_THRESHOLD_MIN
   const resolvedDecayMode = decayMode === 'uniform' ? 'uniform' : 'e2sfca'
+  const reweightReachableOnly = queueFeedbackMode === 'reweight_reachable'
+  const damping = Number.isFinite(queueDamping) && queueDamping > 0 ? queueDamping : 0.5
   const gridEntries = normalizeGridDemandEntries(grids)
   const stationMap = normalizeStationCapacities(stations)
 
@@ -398,7 +402,16 @@ export function computeTwoStepAccess({
       if (!st) continue
 
       const effectiveMinutes = travelMinutes + st.queueMinutes
-      const weight = e2sfcaWeight(effectiveMinutes, { thresholdMinutes: limit, decayMode: resolvedDecayMode })
+      let weight
+      if (reweightReachableOnly) {
+        // 纯车程判定 10 分钟路网可达性；排队时长仅在可达站之间阻尼调整分流权重，绝不把可达站踢成盲区
+        const travelWeight = e2sfcaWeight(travelMinutes, { thresholdMinutes: limit, decayMode: resolvedDecayMode })
+        weight = travelWeight > 0
+          ? travelWeight / (1 + damping * (st.queueMinutes / limit))
+          : 0
+      } else {
+        weight = e2sfcaWeight(effectiveMinutes, { thresholdMinutes: limit, decayMode: resolvedDecayMode })
+      }
       if (weight <= 0) continue
 
       if (st.capacityVehicles === null) {
@@ -752,6 +765,8 @@ export function computeDualChannelTwoStepAccess({
   stations,
   stationMinutesByGrid = null,
   queueMinutesByStationId = null,
+  queueFeedbackMode = 'effective_time',
+  queueDamping = 0.5,
   thresholdMinutes = DEFAULT_ACCESS_THRESHOLD_MIN,
   decayMode = 'e2sfca',
   highDemandPercentile = DEFAULT_HIGH_DEMAND_PERCENTILE,
@@ -808,6 +823,8 @@ export function computeDualChannelTwoStepAccess({
     stations: dcStations,
     stationMinutesByGrid,
     queueMinutesByStationId,
+    queueFeedbackMode,
+    queueDamping,
     thresholdMinutes,
     decayMode,
     highDemandPercentile,
@@ -817,6 +834,8 @@ export function computeDualChannelTwoStepAccess({
     stations: acStations,
     stationMinutesByGrid,
     queueMinutesByStationId,
+    queueFeedbackMode,
+    queueDamping,
     thresholdMinutes,
     decayMode,
     highDemandPercentile,

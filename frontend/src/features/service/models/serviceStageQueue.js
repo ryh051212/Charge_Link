@@ -4,9 +4,11 @@
 // 3. 优先消费后端 OSM 真路网等时圈（source='road_network'），不可用时诚实降级为道路情景均速估算圈（source='speed_estimate'）。
 
 import {
+  applyOperationalImpactToQueue,
   estimateStationQueueMetrics,
-  parseOpeningHoursMask,
-} from './serviceLiveStatus.js'
+  formatQueueShortText,
+} from './serviceQueueModel.js'
+import { parseOpeningHoursMask } from './serviceStationProfile.js'
 import { buildServiceHourlySeries, normalizeHourIndex } from './serviceHourlyCurve.js'
 import { resolveStationRoadAnnotation } from './serviceRoadNetwork.js'
 import { stationLoadAtHour } from './serviceStationLoad.js'
@@ -151,35 +153,24 @@ export function evaluateStationQueueEntry(
     dcGuns: station?.dcGuns ?? null,
     acGuns: station?.acGuns ?? null,
     effectiveGuns: station?.effectiveGuns ?? null,
+    dcGunRatedKw: station?.dcGunRatedKw ?? null,
+    acGunRatedKw: station?.acGunRatedKw ?? null,
   })
 
-  if (ops?.fullStationSealed) {
+  if (ops?.fullStationSealed || (ops?.serviceAffected && effectiveLoadPct != null)) {
+    const impacted = applyOperationalImpactToQueue(baseQueue, { ops, effectiveLoadPct })
     return {
-      estimatedMinutes: null,
-      effectiveLoadPct: null,
-      level: 'congested',
-      label: '全站封锁停服',
-      displayValue: '暂停服务',
-      detail: `全站 ${ops.totalGuns} 枪已封锁，暂无法服务`,
-      eligible: false,
-    }
-  }
-
-  if (ops?.serviceAffected && effectiveLoadPct != null) {
-    const availGuns = Math.max(1, ops.totalGuns - ops.sealedGuns)
-    const factor = 1 / Math.max(0.4, ops.serviceCapacityFactor)
-    const estMin = baseQueue.estimatedMinutes != null
-      ? Math.max(baseQueue.estimatedMinutes, Math.round((baseQueue.estimatedMinutes + 3) * factor))
-      : Math.round(4 * factor)
-    const level = effectiveLoadPct >= 85 ? 'congested' : (effectiveLoadPct >= 72 ? 'busy' : 'mild')
-    return {
-      estimatedMinutes: estMin,
-      effectiveLoadPct,
-      level,
-      label: level === 'congested' ? '降容拥堵' : '服务降容',
-      displayValue: `约 ${estMin} 分钟`,
-      detail: `封锁 ${ops.sealedGuns}/${ops.totalGuns} 枪（余 ${availGuns} 枪），有效负荷 ${effectiveLoadPct.toFixed(1)}%`,
-      eligible: true,
+      estimatedMinutes: impacted.estimatedMinutes,
+      rawEstimatedMinutes: impacted.rawEstimatedMinutes,
+      isCapped: Boolean(impacted.isCapped),
+      isOverloaded: Boolean(impacted.isOverloaded),
+      effectiveLoadPct: ops?.fullStationSealed ? null : effectiveLoadPct,
+      level: impacted.level,
+      label: impacted.label,
+      displayValue: impacted.displayValue,
+      shortDisplayValue: impacted.shortDisplayValue,
+      detail: impacted.detail,
+      eligible: Boolean(impacted.eligible),
     }
   }
 
@@ -189,17 +180,24 @@ export function evaluateStationQueueEntry(
 
   return {
     estimatedMinutes: baseQueue.estimatedMinutes,
+    rawEstimatedMinutes: baseQueue.rawEstimatedMinutes,
+    isCapped: Boolean(baseQueue.isCapped),
+    isOverloaded: Boolean(baseQueue.isOverloaded),
     effectiveLoadPct,
     level: baseQueue.level,
     label: baseQueue.estimatedMinutes === 0 ? '低负荷情景' : baseQueue.label,
     displayValue: baseQueue.estimatedMinutes === 0 ? '预计无需排队' : baseQueue.displayValue,
+    shortDisplayValue: baseQueue.shortDisplayValue,
     detail: baseQueue.detail,
     eligible,
   }
 }
 
 function compareEligibleEntries(a, b) {
-  if (a.estimatedMinutes !== b.estimatedMinutes) return a.estimatedMinutes - b.estimatedMinutes
+  // 严重超载（达 45 分钟展示上限）按未截断 rawEstimatedMinutes 区分轻重，避免爆仓站并列混淆
+  const waitA = a.rawEstimatedMinutes ?? a.estimatedMinutes
+  const waitB = b.rawEstimatedMinutes ?? b.estimatedMinutes
+  if (waitA !== waitB) return waitA - waitB
   const loadA = Number.isFinite(a.effectiveLoadPct) ? a.effectiveLoadPct : Infinity
   const loadB = Number.isFinite(b.effectiveLoadPct) ? b.effectiveLoadPct : Infinity
   if (loadA !== loadB) return loadA - loadB
@@ -211,15 +209,14 @@ function compareEligibleEntries(a, b) {
 function resolveStageTone(bestStation) {
   if (!bestStation || bestStation.estimatedMinutes === null) return 'unknown'
   if (bestStation.estimatedMinutes === 0) return 'smooth'
+  if (bestStation.isOverloaded || bestStation.isCapped || bestStation.estimatedMinutes > 12) return 'congested'
   if (bestStation.estimatedMinutes <= 5) return 'mild'
-  if (bestStation.estimatedMinutes <= 12) return 'busy'
-  return 'congested'
+  return 'busy'
 }
 
 function formatStageShortWait(bestStation) {
   if (!bestStation || bestStation.estimatedMinutes === null) return '暂无可用'
-  if (bestStation.estimatedMinutes === 0) return '免排队'
-  return `约 ${bestStation.estimatedMinutes} 分`
+  return formatQueueShortText(bestStation)
 }
 
 /**
@@ -354,6 +351,7 @@ export function buildServiceStageQueueSummary({
   return {
     source,
     sourceLabel,
+    direction: effectivePayload.direction || 'from_station',
     stages,
     stagesByMinute,
   }

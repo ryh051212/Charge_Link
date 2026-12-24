@@ -127,6 +127,7 @@ const emit = defineEmits([
   'toggle-3d',
   'open-inbox',
   'expand-3d-left',
+  'jump-to-siting',
 ])
 
 // 默认停留在「全区总览」，与「站点清单」互换位置
@@ -596,6 +597,30 @@ function handleAlertClick(item) {
   }
 }
 
+function handleJumpAlertToSiting(item) {
+  const st = item?.station
+  if (!st) return
+  const row = props.stationLoads?.byId?.get(String(st.id ?? ''))
+  const dcHigh = typeof row?.dcLoadPct === 'number' && row.dcLoadPct >= 85
+  const acHigh = typeof row?.acLoadPct === 'number' && row.acLoadPct >= 85
+  let recommendedChannel = 'dc_fast'
+  if (dcHigh && acHigh) recommendedChannel = 'mixed'
+  else if (acHigh && !dcHigh) recommendedChannel = 'ac_slow'
+  else if ((Number(st.acGuns) || 0) > 0 && (Number(st.dcGuns) || 0) === 0) recommendedChannel = 'ac_slow'
+  else if ((Number(st.dcGuns) || 0) > 0 && (Number(st.acGuns) || 0) > 0) recommendedChannel = 'mixed'
+  const coords = Array.isArray(st.coordinates) && st.coordinates.length >= 2
+    ? st.coordinates
+    : (Number.isFinite(st.lng) && Number.isFinite(st.lat) ? [st.lng, st.lat] : null)
+  emit('jump-to-siting', {
+    focusStationId: st.id,
+    focusStationName: st.name || st.id,
+    coordinates: coords,
+    recommendedChannel,
+    dayType: props.dayType,
+    timePeriod: props.timePeriod,
+  })
+}
+
 function openFilteredSites(filterKey) {
   siteFilter.value = filterKey
   activeTab.value = 'sites'
@@ -944,6 +969,17 @@ function openFilteredSites(filterKey) {
 
               <span class="alert-right">
                 <strong class="alert-metric" :class="`is-${item.tone}`">{{ item.metricValue }}</strong>
+                <span
+                  v-if="item.kind === 'load' && item.station && (item.tone === 'danger' || item.tone === 'warn')"
+                  role="button"
+                  tabindex="0"
+                  class="alert-siting-chip"
+                  title="带参数直达新增选址缓解此站负荷"
+                  @click.stop="handleJumpAlertToSiting(item)"
+                  @keydown.enter.stop.prevent="handleJumpAlertToSiting(item)"
+                >
+                  去选址
+                </span>
                 <svg
                   v-if="item.actionType !== 'none'"
                   class="alert-arrow"
@@ -3184,5 +3220,25 @@ function openFilteredSites(filterKey) {
   background: rgba(255, 255, 255, 0.05);
   border-color: rgba(255, 255, 255, 0.08);
   color: #f1f5f9;
+}
+
+.alert-siting-chip {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(217, 119, 6, 0.14);
+  color: #b45309;
+  white-space: nowrap;
+}
+
+.alert-siting-chip:hover {
+  background: #d97706;
+  color: #ffffff;
+}
+
+:global(:root[data-theme='dark']) .alert-siting-chip {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fcd34d;
 }
 </style>

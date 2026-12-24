@@ -13,7 +13,9 @@ import {
 
 import { computeStationServiceLoads, stationLoadAtHour } from './serviceStationLoad.js'
 import { DC_AVG_SERVICE_MINUTES, AC_AVG_SERVICE_MINUTES, parseOpeningHoursMask } from './serviceStationProfile.js'
+import { estimateStationQueueMetrics } from './serviceQueueModel.js'
 export { DC_AVG_SERVICE_MINUTES, AC_AVG_SERVICE_MINUTES, openingMinuteRange, parseOpeningHoursMask } from './serviceStationProfile.js'
+export { estimateStationQueueMetrics, estimateQueueWaitMinutes } from './serviceQueueModel.js'
 
 // 左上角「实时实况 / 情景实况」卡片纯数据模型（对齐参考图「枪位状态 + 车辆充电情况 + 阈值刻度负荷条 + 开闭条 + 入口电价」）：
 // 1. 与时间轴共用 S04 分小时需求和有效供给；
@@ -22,116 +24,9 @@ export { DC_AVG_SERVICE_MINUTES, AC_AVG_SERVICE_MINUTES, openingMinuteRange, par
 
 const DC_VISUAL_SLOT_COUNT = 6
 const AC_VISUAL_SLOT_COUNT = 4
-// 单站排队估算常量：负荷率低于 65% 视为随到随充；快/慢充平均单车服务时长按 35 / 90 分钟加权
-const QUEUE_LOAD_THRESHOLD_PCT = 65
-const MAX_ESTIMATED_QUEUE_MINUTES = 45
 
 function clampNumber(value, min, max) {
   return Math.max(min, Math.min(max, value))
-}
-
-// 依据站点实时/情景负荷率、交直流枪数与有效枪数估算单站排队时长（分钟）：
-// - 严格区分闭站（closed）、未知枪数/负荷（unknown）与无需排队（0 分钟），绝不把缺失值静默填成 0；
-// - 利用率高于 65% 后按快慢充加权服务时长与并行枪数 1/sqrt(c/4) 效应非线性爬升，显式标注为情景估算。
-export function estimateStationQueueMetrics({
-  isOpen = false,
-  statusKey = 'available',
-  accessPolicy = null,
-  currentLoadPct = null,
-  dcGuns = null,
-  acGuns = null,
-  effectiveGuns = null,
-} = {}) {
-  if (statusKey === 'unavailable') {
-    return {
-      estimatedMinutes: null,
-      queueVehicles: 0,
-      level: 'closed',
-      label: accessPolicy || '暂停开放',
-      displayValue: '暂不开放',
-      detail: '当前站点未对外开放',
-    }
-  }
-
-  if (!isOpen) {
-    return {
-      estimatedMinutes: null,
-      queueVehicles: 0,
-      level: 'closed',
-      label: '非营业时段',
-      displayValue: '当前闭站',
-      detail: '当前时刻不在营业时段内',
-    }
-  }
-
-  const safeDc = typeof dcGuns === 'number' && Number.isFinite(dcGuns) && dcGuns >= 0 ? dcGuns : null
-  const safeAc = typeof acGuns === 'number' && Number.isFinite(acGuns) && acGuns >= 0 ? acGuns : null
-  const hasKnownGuns = safeDc !== null || safeAc !== null
-  const totalGuns = (safeDc ?? 0) + (safeAc ?? 0)
-
-  if (typeof currentLoadPct !== 'number' || !Number.isFinite(currentLoadPct) || !hasKnownGuns || totalGuns <= 0) {
-    return {
-      estimatedMinutes: null,
-      queueVehicles: null,
-      level: 'unknown',
-      label: '数据待补',
-      displayValue: '未知',
-      detail: '缺少枪数或负荷参数',
-    }
-  }
-
-  const safeLoadPct = clampNumber(currentLoadPct, 0, 100)
-  if (safeLoadPct < QUEUE_LOAD_THRESHOLD_PCT) {
-    return {
-      estimatedMinutes: 0,
-      queueVehicles: 0,
-      level: 'smooth',
-      label: '随到随充',
-      displayValue: '无需排队',
-      detail: '枪位余量充足',
-    }
-  }
-
-  const serviceChannels = typeof effectiveGuns === 'number' && Number.isFinite(effectiveGuns) && effectiveGuns > 0
-    ? effectiveGuns
-    : totalGuns
-  const dcShare = (safeDc ?? 0) / totalGuns
-  const acShare = (safeAc ?? 0) / totalGuns
-  const avgServiceMin = dcShare * DC_AVG_SERVICE_MINUTES + acShare * AC_AVG_SERVICE_MINUTES
-
-  const excessRatio = (safeLoadPct - QUEUE_LOAD_THRESHOLD_PCT) / (100 - QUEUE_LOAD_THRESHOLD_PCT)
-  const rawMinutes = avgServiceMin * 0.45 * (excessRatio ** 1.65) / Math.sqrt(Math.max(1, serviceChannels / 4))
-  const estimatedMinutes = Math.max(1, Math.min(MAX_ESTIMATED_QUEUE_MINUTES, Math.round(rawMinutes)))
-
-  let queueVehicles = 0
-  if (safeLoadPct >= SERVICE_LOAD_WARNING_PCT) {
-    queueVehicles = Math.max(1, Math.round(((safeLoadPct - 80) / 20) * Math.max(2, serviceChannels * 0.35)))
-  } else if (safeLoadPct >= 72) {
-    queueVehicles = 1
-  }
-
-  let level = 'mild'
-  let label = '轻微排队'
-  if (estimatedMinutes > 12) {
-    level = 'congested'
-    label = '排队较长'
-  } else if (estimatedMinutes > 5) {
-    level = 'busy'
-    label = '短时排队'
-  }
-
-  const detail = queueVehicles > 0
-    ? `预估约 ${queueVehicles} 车排队`
-    : '高峰临界，可能需短时等候'
-
-  return {
-    estimatedMinutes,
-    queueVehicles,
-    level,
-    label,
-    displayValue: `约 ${estimatedMinutes} 分钟`,
-    detail,
-  }
 }
 
 // 仅保留给独立孪生演练和选址预测。服务监控使用路网分配，禁止重复折减可用率。

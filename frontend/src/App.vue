@@ -364,7 +364,7 @@ const {
 } = useMap3DAndView({
   activeTab, selectTab, activeRegionId, regionEpoch, authUser, opsActive, opsShell,
   dayType, timePeriod, analysisHour, defaults: DEFAULT_STATE, activeMeasureTool,
-  demandMapRef, serviceMapContext, gridPanelContext, siteWorkspace,
+  demandMapRef, serviceMapContext, gridPanelContext, demandTwoStepAccess, siteWorkspace,
 })
 const wb = proxyRefs(workbench)
 
@@ -438,7 +438,7 @@ onBeforeUnmount(() => {
           :active-region-id="activeRegionId" :active-region-meta="activeRegionMeta"
           :live-traffic-summary="liveTrafficSummary" :live-traffic-factor="liveTrafficFactor"
           :site-suggestions="site.siteSuggestionsPayload" :show-site-suggestions="site.siteSuggestionsVisible"
-          :demand-curtain-open="wb.demandCurtainOpen" :demand-active-gap-tier="wb.demandActiveGapTier" :demand-gap-summary="wb.demandGapSummary"
+          :demand-curtain-open="wb.demandCurtainOpen" :demand-map-metric="wb.demandMapMetric" :demand-active-gap-tier="wb.demandActiveGapTier" :demand-gap-summary="wb.demandGapSummary"
           @select-site-suggestion="site.handleSelectSiteSuggestion" @toggle-live-traffic="toggleLiveTraffic"
           @exit-demand-curtain="wb.handleToggleDemandCurtain(false)" @select-gap-tier="wb.handleSelectGapTier"
           @change-hour="changeAnalysisHour" @select-grid="selectGrid"
@@ -511,6 +511,7 @@ onBeforeUnmount(() => {
             @toggle-status-visibility="handleToggleServiceStatusVisibility"
             @select-basemap="handleSelectServiceBasemap" @toggle-3d="handleToggleService3D"
             @open-inbox="selectTab('inbox')" @expand-3d-left="wb.handleExpand3DLeftIsland"
+            @jump-to-siting="site.handleJumpToSitingWithParams"
           />
 
           <ServiceStationDrawer
@@ -529,6 +530,7 @@ onBeforeUnmount(() => {
             @open-full-24h="handleOpenFull24hStationView" @open-report="openInboxReport"
             @select-stage-ring="payload => demandMapRef?.setServiceStageRing?.(payload)"
             @select-station="handleFocusServiceStation"
+            @jump-to-siting="site.handleJumpToSitingWithParams"
           />
 
           <ServiceHourlyCurveCard
@@ -561,7 +563,7 @@ onBeforeUnmount(() => {
             v-bind="{ dayType, timePeriod, activeHour: analysisHour }"
             :selected-grid="selectedGrid" :panel-context="gridPanelContext"
             :region-name="activeRegionMeta?.name || '魏都区'" :ev-total-vehicles="activeRegionEvTotal" :operational-impact="operationalImpact"
-            :gap-summary="wb.demandGapSummary" :active-gap-tier="wb.demandActiveGapTier" :curtain-open="wb.demandCurtainOpen"
+            :gap-summary="wb.demandGapSummary" :map-metric="wb.demandMapMetric" :active-gap-tier="wb.demandActiveGapTier" :curtain-open="wb.demandCurtainOpen"
             :auto-collapsed-3d="wb.leftIslandAutoCollapsed" :focused-station-3d="wb.scene3DContext?.focusedStation || null"
             @change-hour="changeAnalysisHour" @focus-grid="handleFocusGrid"
             @select-search-suggestion="handleSelectSearchSuggestion" @open-full-24h="handleOpenFull24hGridView"
@@ -572,6 +574,7 @@ onBeforeUnmount(() => {
             @retry-pois="handleRetryPois" @retry-stations="handleRetryStations"
             @focus-coords="coords => demandMapRef?.flyToCoordinates?.(coords)"
             @toggle-curtain="wb.handleToggleDemandCurtain" @select-gap-tier="wb.handleSelectGapTier"
+            @change-map-metric="wb.handleChangeDemandMapMetric"
             @expand-3d-left="wb.handleExpand3DLeftIsland"
           />
 
@@ -582,6 +585,7 @@ onBeforeUnmount(() => {
             :time-period="timePeriod" :is3d-mode="Boolean(serviceMapContext.is3DMode)"
             :active-tab="activeTab" :map3d-config="map3DConfig" :pitch3d="current3DPitch"
             :demand-curtain-open="wb.demandCurtainOpen" :demand-gap-summary="wb.demandGapSummary"
+            :substations-geojson="serviceMapContext.substationsGeojson || null"
             :scene3d-context="wb.scene3DContext"
             @close="handleCloseDemandDrawer" @focus-station="handleFocusStation" @hover-station="handleHoverStation"
             @select-grid-poi-category="handleSelectGridPoiCategory" @open-grid-analysis="openDemandGridAnalysis"

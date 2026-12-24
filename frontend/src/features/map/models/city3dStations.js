@@ -518,6 +518,11 @@ function appendStationModel({
   }
 }
 
+// 碰撞计算和实际绘制必须使用同一枪数，避免跨过单排、双排的尺寸分界。
+export function proposedStationGunCount(stationConfig) {
+  return Math.max(1, Math.round(Number(stationConfig?.gunCount) || 10))
+}
+
 function canShowDetail([lng, lat], bounds) {
   if (bounds === null) return true
   if (bounds.length !== 4) return false
@@ -623,6 +628,7 @@ export function buildLiveChargingStations3D({
         hasHost: placement?.hasHost ?? false,
         inDistrict: placement?.inDistrict ?? false,
         offsetM: placement?.offsetM ?? 0,
+        markerOnly: Boolean(placements && !placement),
         mergedPoiCount: station.mergedPoiCount || 1,
         subBrandsText: Array.isArray(station.subBrands) ? station.subBrands.join(' / ') : '',
         color: hasLiveLock ? '#dc2626' : STATION_3D_STATUS_COLORS[stateKey].primary,
@@ -638,7 +644,7 @@ export function buildLiveChargingStations3D({
         stationId,
       }))
     }
-    if (live.totalGuns <= 0 || (placements && !placement && !isProposed)) return point
+    if (live.totalGuns <= 0 || (placements && !placement)) return point
     const visible = cutaway || (!indoor && (focused || canShowDetail(placement?.center || coords, detailBounds)))
     // 街区尺度用站点标记；地库只在打开剖视时生成实体。
     if (!visible) return point
@@ -674,7 +680,7 @@ export function buildLiveChargingStations3D({
   const proposalCoords = readStationCoords(proposedStation)
   if (proposedStation && proposalCoords) {
     const stationId = String(proposedStation.id || 'proposed_p1')
-    const totalGuns = Math.max(1, Math.round(Number(stationConfig?.gunCount) || 10))
+    const totalGuns = proposedStationGunCount(stationConfig)
     const occupiedGuns = Math.min(totalGuns, Math.round(totalGuns * baseLoadPct / 100))
     addStation({
       id: stationId,

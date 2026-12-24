@@ -229,9 +229,9 @@ export function buildPeriodEfficiencySummary(
       }
     : {
         ready: false,
-        label: `${travelTimeMinutes} 分钟路网泰森区`,
-        statusText: '待接 S2',
-        note: `S2 许昌有向路网与 ${travelTimeMinutes} 分钟泰森服务区尚未接入，当前展示 S04 真实供给效能，不绘制虚假服务域。`,
+        label: `${travelTimeMinutes} 分钟路网覆盖`,
+        statusText: '暂无路网矩阵',
+        note: `当前地区暂无有向路网与 ${travelTimeMinutes} 分钟服务域标注，当前展示 S04 真实供给效能（使用全区均值估算），不绘制虚假服务域。`,
       }
 
   const avgTravelStatus = avgReachableMin != null
@@ -242,8 +242,8 @@ export function buildPeriodEfficiencySummary(
       }
     : {
         ready: false,
-        displayValue: '待接 S2 路网',
-        note: '需接入 S2 许昌有向路网最短路径耗时模型后计算，当前如实标注未接入。',
+        displayValue: '暂无路网矩阵',
+        note: '当前地区暂无有向路网最短路径耗时矩阵（使用全区均值估算），当前如实标注未就绪。',
       }
 
   return {
@@ -455,7 +455,7 @@ export function buildMonitoringAlerts({
     }
   }
 
-  // ③ 路网拥堵与盲区监测项：未传入 S06 标注时保持「待接 S2 路网」；已传入时展示真实拥堵瓶颈路与 >10 分钟盲区格
+  // ③ 路网拥堵与盲区监测项：未传入有向路网标注时如实标明当前地区暂无路网矩阵；已传入时展示真实拥堵瓶颈路与 >10 分钟盲区格
   const roadSummary = stationRoadAnnotations
     ? buildDistrictRoadCapabilitySummary(stationRoadAnnotations, dayType, hourToTimePeriod(safeHour))
     : null
@@ -469,8 +469,8 @@ export function buildMonitoringAlerts({
       isActiveAlert: false,
       pendingS2: true,
       title: '路网盲区',
-      statusText: '待接 S2 路网',
-      detail: `车程 > ${travelTimeMinutes} 分钟的服务盲区需基于 S2 许昌有向路网与 S3 阈值覆盖计算，当前尚未接入，不生成估算盲区。`,
+      statusText: '暂无路网矩阵',
+      detail: `当前地区暂无有向路网矩阵，车程 > ${travelTimeMinutes} 分钟的服务盲区暂无法核算（使用全区均值估算），不生成估算盲区。`,
       station: null,
       roadSummary: null,
       actionType: 'open_travel_mode',

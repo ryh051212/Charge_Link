@@ -97,6 +97,12 @@ class SitingGridItem(BaseModel):
     is_blind: bool | None = Field(
         default=None, description="10 分钟内是否无可达在服站（capacity_gap 模式用于拆分纯盲区与能力缺口）"
     )
+    dc_gap: float | None = Field(
+        default=None, ge=0, allow_inf_nan=False, description="快充 DC 通道缺口（辆/时段，capacity_gap 双通道匹配可选）"
+    )
+    ac_gap: float | None = Field(
+        default=None, ge=0, allow_inf_nan=False, description="慢充 AC 通道缺口（辆/时段，capacity_gap 双通道匹配可选）"
+    )
 
 
 class SitingCandidateItem(BaseModel):
@@ -115,6 +121,12 @@ class SitingCandidateItem(BaseModel):
     estimated_queue_minutes: float | None = Field(default=None, ge=0, allow_inf_nan=False, description="单站估算高峰排队时长（分钟）")
     service_capacity_vehicles: float | None = Field(
         default=None, ge=0, allow_inf_nan=False, description="拟建单站有效服务能力 S_c（辆/时段，capacity_gap 模式可选）"
+    )
+    dc_service_capacity_vehicles: float | None = Field(
+        default=None, ge=0, allow_inf_nan=False, description="拟建单站快充 DC 有效服务能力（辆/时段，双通道匹配可选）"
+    )
+    ac_service_capacity_vehicles: float | None = Field(
+        default=None, ge=0, allow_inf_nan=False, description="拟建单站慢充 AC 有效服务能力（辆/时段，双通道匹配可选）"
     )
 
     @field_validator("travel_minutes_by_grid")
@@ -197,6 +209,9 @@ class GreedySitingResponse(CoverageGain):
 
     mode: str = "geometry_reliability"
     method: str
+    channel_matched: bool = False
+    dc_gain: float = 0.0
+    ac_gain: float = 0.0
     threshold_minutes: float
     max_stations: int
     total_valid_demand: float
@@ -225,6 +240,8 @@ def compute_greedy_siting(payload: GreedySitingRequest) -> GreedySitingResponse:
             candidate_id=item.candidate_id,
             travel_minutes_by_grid=item.travel_minutes_by_grid,
             service_capacity_vehicles=item.service_capacity_vehicles,
+            dc_service_capacity_vehicles=item.dc_service_capacity_vehicles,
+            ac_service_capacity_vehicles=item.ac_service_capacity_vehicles,
         )
         for item in payload.candidates
     ]

@@ -5,6 +5,7 @@ import {
   computeStationServiceCapacity,
   DEFAULT_UTILIZATION_FACTOR,
 } from '../../service/models/serviceCapacity.js'
+import { estimateQueueWaitMinutes } from '../../service/models/serviceQueueModel.js'
 import {
   computeDualChannelTwoStepAccess,
   DEFAULT_HIGH_DEMAND_PERCENTILE,
@@ -925,9 +926,13 @@ export function buildZoneDemandContext(
 
   const useDemandWeight = totalEstimatedDemand > 0 && (!hasGap || gapDemand > 0)
   const gapByGrid = new Map()
+  const dcGapByGrid = new Map()
+  const acGapByGrid = new Map()
+  let hasChannelGaps = false
   const gapGridIds = []
   let totalWeight = 0
   let baselineCoveredWeight = 0
+  const accessChannel = twoStepAccess?.channel || 'combined'
   for (const gid of zoneGridIds) {
     const isMissingG0 = useCapacityGap && gClassByGrid.get(gid) === 'G0'
     const rawDemand = isMissingG0 ? null : demandByGridId?.[gid]
@@ -940,6 +945,35 @@ export function buildZoneDemandContext(
     baselineCoveredWeight += weight * served
     const gap = weight * (1 - served)
     gapByGrid.set(gid, gap)
+
+    if (useCapacityGap && useDemandWeight && !isMissingG0) {
+      const acc = accessGridMap.get(gid)
+      if (acc) {
+        if (accessChannel === 'dc') {
+          dcGapByGrid.set(gid, gap)
+          acGapByGrid.set(gid, 0)
+          hasChannelGaps = true
+        } else if (accessChannel === 'ac') {
+          dcGapByGrid.set(gid, 0)
+          acGapByGrid.set(gid, gap)
+          hasChannelGaps = true
+        } else if (typeof acc.gapDc === 'number' && Number.isFinite(acc.gapDc) && typeof acc.gapAc === 'number' && Number.isFinite(acc.gapAc)) {
+          const rawDc = Math.max(0, acc.gapDc)
+          const rawAc = Math.max(0, acc.gapAc)
+          const rawSum = rawDc + rawAc
+          if (rawSum > 1e-9 && Math.abs(rawSum - gap) > 1e-4 && gap > 1e-9) {
+            const scale = gap / rawSum
+            dcGapByGrid.set(gid, rawDc * scale)
+            acGapByGrid.set(gid, rawAc * scale)
+          } else {
+            dcGapByGrid.set(gid, rawDc)
+            acGapByGrid.set(gid, rawAc)
+          }
+          hasChannelGaps = true
+        }
+      }
+    }
+
     // 需求加权时保留已知零需求盲格，便于与后端按改善格数决胜。
     if (gap > 1e-9 || (!baselineCoveredByGrid.get(gid) && rawDemand === 0)) gapGridIds.push(gid)
   }
@@ -952,6 +986,9 @@ export function buildZoneDemandContext(
     baselineCoveredByGrid,
     supplyByGrid,
     gapByGrid,
+    dcGapByGrid,
+    acGapByGrid,
+    hasChannelGaps,
     gapGridIds,
     gClassByGrid,
   }
@@ -1086,19 +1123,32 @@ export function computeCandidateServiceCapacity({
 
 function resolveCandidateServiceCapacity(candId, cand, resourceByCandidateId) {
   const res = resourceByCandidateId?.[candId]
-  if (res && Object.hasOwn(res, 'serviceCapacityVehicles')) {
-    return {
-      hasField: true,
-      capacity: toNonNegativeFiniteOrNull(res.serviceCapacityVehicles),
-    }
+  const hasCap = Boolean((res && Object.hasOwn(res, 'serviceCapacityVehicles')) || (cand && Object.hasOwn(cand, 'serviceCapacityVehicles')))
+  const hasDc = Boolean((res && Object.hasOwn(res, 'dcServiceCapacityVehicles')) || (cand && Object.hasOwn(cand, 'dcServiceCapacityVehicles')))
+  const hasAc = Boolean((res && Object.hasOwn(res, 'acServiceCapacityVehicles')) || (cand && Object.hasOwn(cand, 'acServiceCapacityVehicles')))
+  const rawCap = res && Object.hasOwn(res, 'serviceCapacityVehicles')
+    ? res.serviceCapacityVehicles
+    : (cand && Object.hasOwn(cand, 'serviceCapacityVehicles') ? cand.serviceCapacityVehicles : null)
+  const rawDc = res && Object.hasOwn(res, 'dcServiceCapacityVehicles')
+    ? res.dcServiceCapacityVehicles
+    : (cand && Object.hasOwn(cand, 'dcServiceCapacityVehicles') ? cand.dcServiceCapacityVehicles : null)
+  const rawAc = res && Object.hasOwn(res, 'acServiceCapacityVehicles')
+    ? res.acServiceCapacityVehicles
+    : (cand && Object.hasOwn(cand, 'acServiceCapacityVehicles') ? cand.acServiceCapacityVehicles : null)
+
+  const dcCapacity = hasDc ? toNonNegativeFiniteOrNull(rawDc) : null
+  const acCapacity = hasAc ? toNonNegativeFiniteOrNull(rawAc) : null
+  let capacity = hasCap ? toNonNegativeFiniteOrNull(rawCap) : null
+  if (capacity === null && dcCapacity !== null && acCapacity !== null) {
+    capacity = dcCapacity + acCapacity
   }
-  if (cand && Object.hasOwn(cand, 'serviceCapacityVehicles')) {
-    return {
-      hasField: true,
-      capacity: toNonNegativeFiniteOrNull(cand.serviceCapacityVehicles),
-    }
+  return {
+    hasField: hasCap || hasDc || hasAc,
+    hasChannelFields: hasDc || hasAc,
+    capacity,
+    dcCapacity,
+    acCapacity,
   }
-  return { hasField: false, capacity: null }
 }
 
 function hasBoundedCapacityContext(resolvedMode, candidateIds, candidateById, resourceByCandidateId) {
@@ -1110,24 +1160,31 @@ function hasBoundedCapacityContext(resolvedMode, candidateIds, candidateById, re
   return false
 }
 
-// 与 backend/siting.py:_compute_candidate_marginal_reduction 同构的有限容量边际消减函数：
-// 单站总消减严格 <= S_c，每格消减严格 <= 剩余缺口，重叠候选不重复消减。
-function computeCandidateMarginalReduction({
+function hasChannelMatchingContext(resolvedMode, hasChannelGaps, candidateIds, candidateById, resourceByCandidateId) {
+  if (resolvedMode !== 'capacity_gap' || !hasChannelGaps) return false
+  for (const cid of candidateIds) {
+    const info = resolveCandidateServiceCapacity(cid, candidateById.get(cid), resourceByCandidateId)
+    if (info.hasChannelFields && (info.dcCapacity !== null || info.acCapacity !== null)) return true
+  }
+  return false
+}
+
+function computeSingleChannelMarginalReduction({
   candId,
   coverList,
-  remainingGapByGrid,
+  remainingChannelGap,
   candidateTravelMinutes,
   limit,
-  serviceCapacityVehicles,
+  channelCapacityVehicles,
 }) {
-  if (serviceCapacityVehicles === null || serviceCapacityVehicles <= 1e-9) {
-    return { improvedIds: [], gainsByGrid: new Map(), totalGain: 0 }
+  if (channelCapacityVehicles === null || channelCapacityVehicles <= 1e-9) {
+    return { gainsByGrid: new Map(), totalGain: 0 }
   }
   const times = candidateTravelMinutes?.[candId] || {}
   const weights = []
   let weightedGapSum = 0
   for (const gid of coverList) {
-    const rem = remainingGapByGrid.get(gid) || 0
+    const rem = remainingChannelGap.get(gid) || 0
     if (rem <= 1e-9) continue
     const m = times[gid]
     if (typeof m !== 'number' || !Number.isFinite(m) || m < 0 || m > limit) continue
@@ -1137,21 +1194,117 @@ function computeCandidateMarginalReduction({
     weightedGapSum += rem * w
   }
   if (weightedGapSum <= 1e-9) {
-    return { improvedIds: [], gainsByGrid: new Map(), totalGain: 0 }
+    return { gainsByGrid: new Map(), totalGain: 0 }
   }
-  const ratio = Math.min(1, serviceCapacityVehicles / weightedGapSum)
+  const ratio = Math.min(1, channelCapacityVehicles / weightedGapSum)
   const gainsByGrid = new Map()
-  const improvedIds = []
   let totalGain = 0
   for (const { gid, rem, w } of weights) {
     const delta = rem * Math.min(1, ratio * w)
     if (delta > 1e-9) {
       gainsByGrid.set(gid, delta)
-      improvedIds.push(gid)
       totalGain += delta
     }
   }
-  return { improvedIds, gainsByGrid, totalGain }
+  return { gainsByGrid, totalGain }
+}
+
+// 与 backend/siting.py:_compute_candidate_marginal_reduction 同构的有限容量边际消减函数：
+// 单站总消减严格 <= S_c，每格消减严格 <= 剩余缺口，支持快慢充双通道独立守恒（互不虚抵）。
+function computeCandidateMarginalReduction({
+  candId,
+  coverList,
+  remainingGapByGrid,
+  remainingDcGapByGrid = null,
+  remainingAcGapByGrid = null,
+  candidateTravelMinutes,
+  limit,
+  serviceCapacityVehicles,
+  dcServiceCapacityVehicles = null,
+  acServiceCapacityVehicles = null,
+  hasChannelMatching = false,
+}) {
+  if (
+    hasChannelMatching
+    && remainingDcGapByGrid instanceof Map
+    && remainingAcGapByGrid instanceof Map
+    && (dcServiceCapacityVehicles !== null || acServiceCapacityVehicles !== null)
+  ) {
+    const dcRes = computeSingleChannelMarginalReduction({
+      candId,
+      coverList,
+      remainingChannelGap: remainingDcGapByGrid,
+      candidateTravelMinutes,
+      limit,
+      channelCapacityVehicles: dcServiceCapacityVehicles ?? 0,
+    })
+    const acRes = computeSingleChannelMarginalReduction({
+      candId,
+      coverList,
+      remainingChannelGap: remainingAcGapByGrid,
+      candidateTravelMinutes,
+      limit,
+      channelCapacityVehicles: acServiceCapacityVehicles ?? 0,
+    })
+    const gainsByGrid = new Map()
+    const dcGainsByGrid = new Map()
+    const acGainsByGrid = new Map()
+    const improvedIds = []
+    let totalGain = 0
+    let dcGain = 0
+    let acGain = 0
+    for (const gid of coverList) {
+      let dg = dcRes.gainsByGrid.get(gid) || 0
+      let ag = acRes.gainsByGrid.get(gid) || 0
+      let sum = dg + ag
+      if (sum <= 1e-9) continue
+      const remTotal = remainingGapByGrid.get(gid) || 0
+      if (sum > remTotal && sum > 1e-9) {
+        const scale = remTotal / sum
+        dg *= scale
+        ag *= scale
+        sum = dg + ag
+      }
+      if (sum > 1e-9) {
+        gainsByGrid.set(gid, sum)
+        if (dg > 1e-9) dcGainsByGrid.set(gid, dg)
+        if (ag > 1e-9) acGainsByGrid.set(gid, ag)
+        improvedIds.push(gid)
+        totalGain += sum
+        dcGain += dg
+        acGain += ag
+      }
+    }
+    return { improvedIds, gainsByGrid, dcGainsByGrid, acGainsByGrid, totalGain, dcGain, acGain }
+  }
+
+  const single = computeSingleChannelMarginalReduction({
+    candId,
+    coverList,
+    remainingChannelGap: remainingGapByGrid,
+    candidateTravelMinutes,
+    limit,
+    channelCapacityVehicles: serviceCapacityVehicles,
+  })
+  return {
+    improvedIds: [...single.gainsByGrid.keys()],
+    gainsByGrid: single.gainsByGrid,
+    dcGainsByGrid: new Map(),
+    acGainsByGrid: new Map(),
+    totalGain: single.totalGain,
+    dcGain: 0,
+    acGain: 0,
+  }
+}
+
+/**
+ * 辅助决策指标：每万元消减缺口量（辆/时段·万元）。
+ * 严守 null ≠ 0：投资成本缺失或 <= 0、或增量非有限数时返回 null（前端标「待核」）。
+ */
+export function computeGapReductionPer10kWan(gainedDemand, totalCapexWan) {
+  if (typeof gainedDemand !== 'number' || !Number.isFinite(gainedDemand) || gainedDemand < 0) return null
+  if (typeof totalCapexWan !== 'number' || !Number.isFinite(totalCapexWan) || totalCapexWan <= 0) return null
+  return roundTo(gainedDemand / totalCapexWan, 3)
 }
 
 // L4 单方案覆盖评价（固定 10 分钟纯道路阈值，严格并集去重，每一格仅计一次）
@@ -1180,39 +1333,67 @@ export function evaluateSitePlan({
     baselineCoveredWeight,
     supplyByGrid,
     gapByGrid,
+    dcGapByGrid,
+    acGapByGrid,
+    hasChannelGaps,
     gClassByGrid,
   } = buildZoneDemandContext(zoneGridIds, gridBaselines, demandByGridId, limit, { sitingMode, twoStepAccess })
 
   const candidateById = new Map((Array.isArray(candidates) ? candidates : []).filter(Boolean).map(c => [c.id, c]))
-  const useBoundedCapacity = resolvedMode === 'capacity_gap' && Boolean(
-    resourceByCandidateId
-    && (
-      Object.values(resourceByCandidateId).some(r => r && Object.hasOwn(r, 'serviceCapacityVehicles'))
-      || (Array.isArray(candidates) && candidates.some(c => c && Object.hasOwn(c, 'serviceCapacityVehicles')))
-    ),
+  const allCandidateIds = [...new Set([
+    ...safeSelected,
+    ...(Array.isArray(candidates) ? candidates.filter(Boolean).map(c => c.id) : []),
+    ...(resourceByCandidateId ? Object.keys(resourceByCandidateId) : []),
+  ])]
+  const useBoundedCapacity = hasBoundedCapacityContext(resolvedMode, allCandidateIds, candidateById, resourceByCandidateId)
+  const useChannelMatching = useBoundedCapacity && hasChannelMatchingContext(
+    resolvedMode,
+    hasChannelGaps,
+    allCandidateIds,
+    candidateById,
+    resourceByCandidateId,
   )
 
   const boundedGainByGrid = new Map()
   let hasPendingCapacity = false
+  let totalDcGain = 0
+  let totalAcGain = 0
   if (useBoundedCapacity && safeSelected.length > 0) {
     const remainingGap = new Map(gapByGrid)
+    const remainingDcGap = useChannelMatching ? new Map(dcGapByGrid) : null
+    const remainingAcGap = useChannelMatching ? new Map(acGapByGrid) : null
     for (const cid of safeSelected) {
       const capInfo = resolveCandidateServiceCapacity(cid, candidateById.get(cid), resourceByCandidateId)
       if (capInfo.capacity === null) {
         hasPendingCapacity = true
         continue
       }
-      const { gainsByGrid } = computeCandidateMarginalReduction({
+      const reduced = computeCandidateMarginalReduction({
         candId: cid,
         coverList: zoneGridIds,
         remainingGapByGrid: remainingGap,
+        remainingDcGapByGrid: remainingDcGap,
+        remainingAcGapByGrid: remainingAcGap,
         candidateTravelMinutes,
         limit,
         serviceCapacityVehicles: capInfo.capacity,
+        dcServiceCapacityVehicles: capInfo.dcCapacity,
+        acServiceCapacityVehicles: capInfo.acCapacity,
+        hasChannelMatching: useChannelMatching,
       })
-      for (const [gid, delta] of gainsByGrid) {
+      for (const [gid, delta] of reduced.gainsByGrid) {
         boundedGainByGrid.set(gid, (boundedGainByGrid.get(gid) || 0) + delta)
         remainingGap.set(gid, Math.max(0, (remainingGap.get(gid) || 0) - delta))
+      }
+      if (useChannelMatching) {
+        for (const [gid, dg] of reduced.dcGainsByGrid) {
+          remainingDcGap.set(gid, Math.max(0, (remainingDcGap.get(gid) || 0) - dg))
+          totalDcGain += dg
+        }
+        for (const [gid, ag] of reduced.acGainsByGrid) {
+          remainingAcGap.set(gid, Math.max(0, (remainingAcGap.get(gid) || 0) - ag))
+          totalAcGain += ag
+        }
       }
     }
   }
@@ -1328,6 +1509,7 @@ export function evaluateSitePlan({
   return {
     sitingMode: resolvedMode,
     boundedCapacity: useBoundedCapacity,
+    channelMatched: useChannelMatching,
     hasPendingCapacity,
     selectedCandidateIds: safeSelected,
     travelLimitMinutes: limit,
@@ -1337,9 +1519,12 @@ export function evaluateSitePlan({
     coverage: {
       mode: resolvedMode,
       boundedCapacity: useBoundedCapacity,
+      channelMatched: useChannelMatching,
       blindGain: roundTo(blindGain, 6),
       capacityGapGain: roundTo(capacityGapGain, 6),
       replacementGain: roundTo(replacementGain, 6),
+      dcGain: roundTo(totalDcGain, 6),
+      acGain: roundTo(totalAcGain, 6),
       g1RelievedCount,
       g2RelievedCount,
       grid: {
@@ -1510,18 +1695,22 @@ export function estimateCandidateSitingResources({
       }
     }
 
-    // 按单枪功率修正小时周转能力（基准 120kW 快充 35 分钟/车次 ≈ 1.71 车/时），并限制合理排队上限（45 分钟）
+    // 统一复用 serviceQueueModel.js 排队估算模型，消除选址与服务监控排队公式分裂
     const powerFactor = Math.max(0.75, Math.min(1.35, Math.sqrt(breakdown.cfg.gunPowerKw / 120)))
     const hourlyGunCapacity = Math.max(1, breakdown.cfg.gunCount * (60 / 35) * powerFactor)
     const peakHourlyArrivals = capturedDemand * 0.28
     const hourlyRatio = peakHourlyArrivals / hourlyGunCapacity
-    if (hourlyRatio <= 0.65) {
-      estimatedQueueMinutes = roundTo(hourlyRatio * 2.4, 1)
-    } else if (hourlyRatio <= 1.0) {
-      estimatedQueueMinutes = roundTo(1.56 + ((hourlyRatio - 0.65) / 0.35) * 5.94, 1)
-    } else {
-      estimatedQueueMinutes = roundTo(Math.min(45, 7.5 + (hourlyRatio - 1.0) * 14), 1)
-    }
+    const queueResult = estimateQueueWaitMinutes({
+      isOpen: true,
+      statusKey: 'available',
+      loadRatio: hourlyRatio,
+      dcGuns: breakdown.cfg.dcGunCount,
+      acGuns: breakdown.cfg.acGunCount,
+      effectiveGuns: breakdown.cfg.gunCount,
+      dcGunRatedKw: breakdown.cfg.dcGunCount > 0 ? breakdown.cfg.gunPowerKw : null,
+      acGunRatedKw: breakdown.cfg.acGunCount > 0 ? 7 : null,
+    })
+    estimatedQueueMinutes = queueResult.estimatedMinutes
   }
 
   return {
@@ -1625,12 +1814,30 @@ export function solveConstrainedGreedyMaxCoverage({
     ? travelLimitMinutes
     : FIXED_SITE_TRAVEL_LIMIT_MIN
   const zoneCtx = buildZoneDemandContext(zoneGridIds, gridBaselines, demandByGridId, limit, { sitingMode, twoStepAccess })
-  const { sitingMode: resolvedMode, totalWeight, baselineCoveredWeight, baselineCoveredByGrid, gapByGrid, gapGridIds } = zoneCtx
+  const {
+    sitingMode: resolvedMode,
+    totalWeight,
+    baselineCoveredWeight,
+    baselineCoveredByGrid,
+    gapByGrid,
+    dcGapByGrid,
+    acGapByGrid,
+    hasChannelGaps,
+    gapGridIds,
+  } = zoneCtx
 
   const candidateById = new Map(candidates.filter(Boolean).map(c => [c.id, c]))
+  const candidateIds = candidates.filter(Boolean).map(c => c.id)
   const hasBoundedCapacity = hasBoundedCapacityContext(
     resolvedMode,
-    candidates.filter(Boolean).map(c => c.id),
+    candidateIds,
+    candidateById,
+    resourceByCandidateId,
+  )
+  const hasChannelMatching = hasBoundedCapacity && hasChannelMatchingContext(
+    resolvedMode,
+    hasChannelGaps,
+    candidateIds,
     candidateById,
     resourceByCandidateId,
   )
@@ -1679,6 +1886,8 @@ export function solveConstrainedGreedyMaxCoverage({
     const passSelectedSet = new Set()
     const passCoveredNew = new Set()
     const remainingGap = new Map(gapByGrid)
+    const remainingDcGap = hasChannelMatching ? new Map(dcGapByGrid) : null
+    const remainingAcGap = hasChannelMatching ? new Map(acGapByGrid) : null
     const passRounds = []
     let passCoveredWeight = baselineCoveredWeight
     let usedBudgetWan = 0
@@ -1711,19 +1920,28 @@ export function solveConstrainedGreedyMaxCoverage({
         let marginalDemand = 0
         let newGrids = []
         let gainsByGrid = null
+        let dcGainsByGrid = null
+        let acGainsByGrid = null
         if (hasBoundedCapacity) {
           const capInfo = resolveCandidateServiceCapacity(cand.id, cand, resourceByCandidateId)
           const reduced = computeCandidateMarginalReduction({
             candId: cand.id,
             coverList,
             remainingGapByGrid: remainingGap,
+            remainingDcGapByGrid: remainingDcGap,
+            remainingAcGapByGrid: remainingAcGap,
             candidateTravelMinutes,
             limit,
             serviceCapacityVehicles: capInfo.capacity,
+            dcServiceCapacityVehicles: capInfo.dcCapacity,
+            acServiceCapacityVehicles: capInfo.acCapacity,
+            hasChannelMatching,
           })
           marginalDemand = reduced.totalGain
           newGrids = reduced.improvedIds
           gainsByGrid = reduced.gainsByGrid
+          dcGainsByGrid = reduced.dcGainsByGrid
+          acGainsByGrid = reduced.acGainsByGrid
         } else {
           for (const gid of coverList) {
             if (passCoveredNew.has(gid)) continue
@@ -1746,7 +1964,7 @@ export function solveConstrainedGreedyMaxCoverage({
         }
 
         if (!bestPick) {
-          bestPick = { candidate: cand, rankScore, marginalDemand, newGrids, gainsByGrid }
+          bestPick = { candidate: cand, rankScore, marginalDemand, newGrids, gainsByGrid, dcGainsByGrid, acGainsByGrid }
         } else {
           const sameScore = (
             (!Number.isFinite(rankScore) && !Number.isFinite(bestPick.rankScore))
@@ -1765,7 +1983,7 @@ export function solveConstrainedGreedyMaxCoverage({
             )
           )
           if (isBetter) {
-            bestPick = { candidate: cand, rankScore, marginalDemand, newGrids, gainsByGrid }
+            bestPick = { candidate: cand, rankScore, marginalDemand, newGrids, gainsByGrid, dcGainsByGrid, acGainsByGrid }
           }
         }
       }
@@ -1787,6 +2005,18 @@ export function solveConstrainedGreedyMaxCoverage({
           const nextRem = Math.max(0, (remainingGap.get(gid) || 0) - delta)
           remainingGap.set(gid, nextRem)
           if (nextRem <= 1e-9) passCoveredNew.add(gid)
+        }
+        if (hasChannelMatching) {
+          if (bestPick.dcGainsByGrid) {
+            for (const [gid, dg] of bestPick.dcGainsByGrid) {
+              remainingDcGap.set(gid, Math.max(0, (remainingDcGap.get(gid) || 0) - dg))
+            }
+          }
+          if (bestPick.acGainsByGrid) {
+            for (const [gid, ag] of bestPick.acGainsByGrid) {
+              remainingAcGap.set(gid, Math.max(0, (remainingAcGap.get(gid) || 0) - ag))
+            }
+          }
         }
       } else {
         for (const gid of bestPick.newGrids) passCoveredNew.add(gid)
@@ -1858,6 +2088,7 @@ export function solveConstrainedGreedyMaxCoverage({
   return {
     sitingMode: resolvedMode,
     boundedCapacity: hasBoundedCapacity,
+    channelMatched: hasChannelMatching,
     selectedIds: bestPass.selectedIds,
     rounds: bestPass.rounds,
     stoppedReason: bestPass.stoppedReason,

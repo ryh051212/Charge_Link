@@ -30,6 +30,7 @@ import {
 import {
   buildLiveChargingStations3D,
   deduplicateNearbyStationsFor3D,
+  proposedStationGunCount,
 } from '../../map/models/city3dStations.js'
 import { createDefault3DConfig, merge3DConfig } from '../../map/models/map3dStyle.js'
 import { buildXuduDistrict, THEATER_KEY } from '../../map/models/xuduDistrict.js'
@@ -706,7 +707,7 @@ const sunAzimuth = computed(() => {
 })
 
 const proposedStationId = computed(() => String(props.candidate?.id || 'proposed_p1'))
-const proposedGunCount = computed(() => Math.max(1, Math.round(Number(props.stationConfig?.gunCount) || 10)))
+const proposedGunCount = computed(() => proposedStationGunCount(props.stationConfig))
 const isBayDisplayCapped = computed(() => proposedGunCount.value > 16)
 const footDataSourceText = computed(() => (
   props.regionId === 'weidu'
@@ -732,33 +733,31 @@ const nearbyPhysicalStations = computed(() => {
   return deduplicateNearbyStationsFor3D(nearby)
 })
 
+const existingPlacements = computed(() => {
+  const geometry = localGeometry.value
+  if (!geometry) return null
+  const layers = [geometry.buildings, geometry.landmarks, geometry.roads, geometry.water, geometry.landuse]
+  if (!layers.every(layer => Array.isArray(layer?.features))) return null
+  return buildStationModelPlacements({ stations: nearbyPhysicalStations.value, ...geometry })
+})
+
 const localStationPlacements = computed(() => {
   const center = centerCoords.value
-  const geometry = localGeometry.value
-  const mapPlacements = new Map()
-  if (geometry) {
-    const base = buildStationModelPlacements({
-      stations: nearbyPhysicalStations.value,
-      ...geometry,
-    })
-    for (const [id, placement] of base.placements.entries()) {
-      mapPlacements.set(id, placement)
-    }
-  }
-  if (center) {
-    const inDistrict = Boolean(geometry?.district && geometry.district.distance(center) <= 500)
-    mapPlacements.set(proposedStationId.value, {
-      center,
-      headingRad: (stationHeadingDeg.value * Math.PI) / 180,
-      scale: 1,
-      indoor: false,
-      hasHost: false,
-      inDistrict,
-      offsetM: 0,
-    })
-  }
-  return mapPlacements
+  const base = existingPlacements.value
+  if (!base || !center) return new Map()
+  return buildStationModelPlacements({
+    ...localGeometry.value,
+    base,
+    stations: [{
+      id: proposedStationId.value,
+      coordinates: center,
+      gunCount: proposedGunCount.value,
+      isProposed: true,
+      headingRad: stationHeadingDeg.value * Math.PI / 180,
+    }],
+  }).placements
 })
+const proposedPlacement = computed(() => localStationPlacements.value.get(proposedStationId.value))
 
 const localLiveStations3D = computed(() => {
   const center = centerCoords.value
@@ -807,7 +806,7 @@ const theaterModel = computed(() => {
 const proposedDetailModel = computed(() => {
   if (!props.open || !mapReady.value || !closeupZoom.value) return null
   if (merged3DConfig.value.modelLayers?.stations3D === false) return null
-  const placement = localStationPlacements.value.get(proposedStationId.value)
+  const placement = proposedPlacement.value
   const bays = localLiveStations3D.value.closeupBays || []
   if (!placement || bays.length === 0) return null
   return { placement, bays, stationId: proposedStationId.value }
@@ -1149,10 +1148,11 @@ function applyCameraPreset(presetKey, immediate = false) {
     topdown: { zoom: 16.0, pitch: 0, bearing: 0 },
   }[presetKey] || { zoom: 17.6, pitch: 58, bearing: -24 }
 
+  const center = proposedPlacement.value?.center || centerCoords.value
   if (immediate) {
-    map.jumpTo({ center: centerCoords.value, ...target })
+    map.jumpTo({ center, ...target })
   } else {
-    map.easeTo({ center: centerCoords.value, ...target, duration: 520 })
+    map.easeTo({ center, ...target, duration: 520 })
   }
 }
 
@@ -1314,7 +1314,7 @@ async function initLocal3DScene() {
       landuse: scene.landuse,
     }
     geometry.index = indexCityGeometry(geometry)
-    if (props.regionId === 'weidu' && scene.roads?.features?.length && scene.water?.features?.length) {
+    if (props.regionId === 'weidu') {
       geometry.district = buildXuduDistrict(geometry)
     }
     localGeometry.value = geometry
@@ -1398,11 +1398,14 @@ async function initLocal3DScene() {
       })
       map.on('mousedown', stationLayerId, event => {
         if (activeDrawTool.value || event.originalEvent?.button !== 0 || !isProposedStationEvent(event)) return
+        if (!proposedPlacement.value) return
         event.preventDefault?.()
         event.originalEvent?.stopPropagation?.()
         cleanupStationDrag()
 
-        const startAngle = computePointerAngleDeg(event.lngLat, center)
+        // 旋转以按下时的展示中心为轴，避免退让重算改变拖动角度。
+        const pivot = proposedPlacement.value.center
+        const startAngle = computePointerAngleDeg(event.lngLat, pivot)
         stationDragState = {
           startPointerDeg: startAngle ?? 0,
           startHeadingDeg: stationHeadingDeg.value,
@@ -1412,7 +1415,7 @@ async function initLocal3DScene() {
 
         const onMove = moveEvent => {
           if (!stationDragState || !moveEvent?.lngLat) return
-          const curAngle = computePointerAngleDeg(moveEvent.lngLat, center)
+          const curAngle = computePointerAngleDeg(moveEvent.lngLat, pivot)
           if (curAngle == null) return
           stationHeadingDeg.value = normalizeSignedDeg(
             stationDragState.startHeadingDeg + (curAngle - stationDragState.startPointerDeg),
@@ -1420,6 +1423,7 @@ async function initLocal3DScene() {
         }
         const onEnd = () => {
           cleanupStationDrag()
+          syncLocalCityDetails()
           if (map) map.getCanvas().style.cursor = activeDrawTool.value ? 'crosshair' : ''
         }
 
@@ -1535,6 +1539,13 @@ watch(
   { immediate: true },
 )
 
+// 旋转拖动结束后再同步树位，避免每帧重建周边建筑。
+watch(proposedPlacement, (current, previous) => {
+  if (stationDragState) return
+  if (current?.center[0] === previous?.center[0] && current?.center[1] === previous?.center[1]) return
+  syncLocalCityDetails()
+})
+
 watch(
   localLiveStations3D,
   () => {
@@ -1578,6 +1589,8 @@ onBeforeUnmount(() => {
           <div class="head-brand">
             <span class="badge-3d">3D 踏勘</span>
             <strong class="site-title">{{ stationCode }} · {{ stationName }}</strong>
+            <span v-if="localGeometry && !proposedPlacement" class="grid-tag">未确认可用站坪，仅显示原始点位</span>
+            <span v-else-if="proposedPlacement?.offsetM" class="grid-tag">模型退让 {{ proposedPlacement.offsetM }} m，选址坐标不变</span>
             <span v-if="props.localImpact?.anchorGridId" class="grid-tag">
               {{ props.localImpact.anchorGridId }} · {{ props.radiusM }}m 实景圈
             </span>

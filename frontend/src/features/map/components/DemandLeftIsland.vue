@@ -2,10 +2,10 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import RubberSegment from '../../../shared/components/RubberSegment.vue'
 import {
+  buildPriorityDemandGrids,
   buildSearchSuggestions,
   DAY_TYPE_LABELS,
-  getDistrictHourlyDemandCurve,
-  getGridHourlyDemandCurve,
+  DEMAND_MAP_METRIC_OPTIONS,
   TIME_PERIOD_LABELS,
 } from '../models/gridDemand.js'
 import {
@@ -54,6 +54,10 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  mapMetric: {
+    type: String,
+    default: 'index',
+  },
   activeGapTier: {
     type: String,
     default: '',
@@ -90,6 +94,7 @@ const emit = defineEmits([
   'focus-coords',
   'toggle-curtain',
   'select-gap-tier',
+  'change-map-metric',
   'expand-3d-left',
 ])
 
@@ -183,6 +188,14 @@ function handleHotGridEscape(event) {
   event.preventDefault()
 }
 
+watch(activeTab, (nextTab) => {
+  if (nextTab === 'balance') {
+    emit('change-map-metric', 'gap')
+  } else if (nextTab === 'overview') {
+    emit('change-map-metric', 'index')
+  }
+})
+
 watch([activeTab, collapsed], () => {
   hotGridOpen.value = false
 })
@@ -214,6 +227,14 @@ const hexGridStats = computed(() => ctx.value.hexGridStats || null)
 
 const topDemandGrids = computed(() => (ctx.value.topDemandGrids || []).slice(0, 10))
 const topDemandSummary = computed(() => topDemandGrids.value.slice(0, 3))
+const priorityDemandGrids = computed(() => buildPriorityDemandGrids(
+  ctx.value.rawHexGridWgs84 || null,
+  demandSnapshot.value,
+  props.gapSummary,
+  { limit: 10 },
+))
+const priorityGridOpen = ref(false)
+const prioritySummary = computed(() => priorityDemandGrids.value.slice(0, 4))
 
 const maxDemandIndex = computed(() => {
   let max = 0
@@ -467,16 +488,6 @@ function formatVehicles(val) {
   if (val >= 1000) return val.toLocaleString('zh-CN', { maximumFractionDigits: 0 })
   return val.toFixed(1)
 }
-
-// 保留地区/网格 24h 曲线口径汇总（供跨区保有量等比缩放校验与后续按需扩展；主 24h 交互视图由底部 HourlyDemandCurveCard 承担）
-const hasGridCurveData = computed(() => Boolean(props.selectedGrid && gridDetail.value?.poisLoaded))
-const isGridCurveMode = computed(() => hasGridCurveData.value)
-const curveData = computed(() => (
-  isGridCurveMode.value
-    ? getGridHourlyDemandCurve(gridDetail.value, props.dayType, { evTotalVehicles: props.evTotalVehicles })
-    : getDistrictHourlyDemandCurve(props.dayType, { evTotalVehicles: props.evTotalVehicles })
-))
-void curveData
 
 const hexSideMaxM = computed(() => (
   ctx.value.allowLargeScale ? HEX_SIDE_LARGE_MAX_M : HEX_SIDE_MAX_M
@@ -896,8 +907,79 @@ function handleHexRangeInput(event) {
       </section>
     </div>
 
-    <!-- Tab 2: 供需对照（196px 供需分类大圆环 + 2D S07 10 分钟泰森卷帘入口，共用单一数据源） -->
+    <!-- Tab 2: 供需对照（统一 E2SFCA/本地快照口径 + 三视角地图着色 + 急需补强榜 + 196px 供需分类大圆环） -->
     <div v-else-if="activeTab === 'balance'" class="overview-flow">
+      <section class="demand-metric-bar" aria-label="供需地图着色视角与口径">
+        <div class="metric-scope-row">
+          <span
+            class="scope-badge"
+            :class="props.gapSummary?.scope === 'e2sfca_10min' ? 'is-network' : 'is-fallback'"
+            :title="props.gapSummary?.scopeLabel || '格内供需快照'"
+          >
+            {{ props.gapSummary?.scope === 'e2sfca_10min' ? '10 分钟双通道 E2SFCA' : (props.gapSummary?.scopeLabel || '格内供需快照') }}
+          </span>
+        </div>
+        <div class="metric-seg" role="tablist" aria-label="地图着色视角">
+          <button
+            v-for="opt in DEMAND_MAP_METRIC_OPTIONS"
+            :key="opt.key"
+            type="button"
+            role="tab"
+            class="metric-seg-btn"
+            :class="{ 'is-active': props.mapMetric === opt.key }"
+            :aria-selected="props.mapMetric === opt.key"
+            @click="emit('change-map-metric', opt.key)"
+          >
+            {{ opt.label }}
+          </button>
+        </div>
+      </section>
+
+      <section class="priority-grid-section" aria-label="急需补强网格 Top10">
+        <div class="block-head">
+          <div class="block-title-group">
+            <h3 class="block-title">急需补强榜</h3>
+            <span class="context-pill is-grid">G1→G2</span>
+          </div>
+          <button
+            v-if="priorityDemandGrids.length > 4"
+            type="button"
+            class="priority-toggle-btn"
+            :aria-expanded="priorityGridOpen"
+            @click="priorityGridOpen = !priorityGridOpen"
+          >
+            {{ priorityGridOpen ? '收起' : `展开 ${priorityDemandGrids.length}` }}
+          </button>
+        </div>
+        <ol v-if="priorityDemandGrids.length" class="priority-grid-list">
+          <li v-for="(item, idx) in (priorityGridOpen ? priorityDemandGrids : prioritySummary)" :key="item.gridId">
+            <button
+              type="button"
+              class="priority-grid-row"
+              :aria-current="item.gridId === props.selectedGrid?.gridId ? 'true' : undefined"
+              @click="emit('focus-grid', item.gridSummary)"
+            >
+              <span class="pg-rank">{{ idx + 1 }}</span>
+              <span class="pg-main">
+                <span class="pg-top">
+                  <strong class="pg-id">{{ item.gridId }}</strong>
+                  <span class="pg-badge" :class="`is-${item.tone}`">{{ item.gClass || item.tagLabel }}</span>
+                  <span v-if="item.shortfallTag" class="pg-shortfall">{{ item.shortfallTag }}</span>
+                </span>
+                <span class="pg-meta">
+                  格内 {{ item.stationCount ?? '—' }} 站
+                  <template v-if="item.reachableStationCount != null"> · 10分可达 {{ item.reachableStationCount }} 站</template>
+                </span>
+              </span>
+              <strong class="pg-gap">缺 {{ item.gapVehicles.toFixed(1) }}<small>辆</small></strong>
+            </button>
+          </li>
+        </ol>
+        <p v-else class="hot-grid-status" role="status">
+          {{ props.gapSummary?.ready ? '当前情景暂无 G1/G2 急需补强网格（G0 缺失格已排除）' : '正在计算供需缺口…' }}
+        </p>
+      </section>
+
       <section class="gap-curtain-card" aria-label="2D 泰森卷帘对照控制">
         <div class="gap-curtain-head">
           <strong>S07 10 分钟路网泰森卷帘</strong>
@@ -2343,5 +2425,206 @@ function handleHexRangeInput(event) {
 
 :global(:root[data-theme='dark']) .clean-legend-row.is-selected-tier {
   background: rgba(167, 139, 250, 0.16);
+}
+
+.demand-metric-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.03);
+  border: 1px solid rgba(15, 23, 42, 0.06);
+}
+
+.metric-scope-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.scope-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.scope-badge.is-network {
+  background: rgba(37, 99, 235, 0.12);
+  color: #1d4ed8;
+}
+
+.scope-badge.is-fallback {
+  background: rgba(217, 119, 6, 0.14);
+  color: #b45309;
+}
+
+.metric-seg {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+}
+
+.metric-seg-btn {
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.65);
+  color: #475569;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.metric-seg-btn.is-active {
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.priority-grid-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.priority-toggle-btn {
+  border: none;
+  background: transparent;
+  color: #2563eb;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.priority-grid-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.priority-grid-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid rgba(15, 23, 42, 0.06);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.6);
+  text-align: left;
+  cursor: pointer;
+}
+
+.priority-grid-row:hover,
+.priority-grid-row[aria-current='true'] {
+  border-color: rgba(37, 99, 235, 0.35);
+  background: rgba(37, 99, 235, 0.06);
+}
+
+.pg-rank {
+  width: 16px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #64748b;
+  text-align: center;
+  flex: none;
+}
+
+.pg-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pg-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.pg-id {
+  font-size: 12px;
+  color: #0f172a;
+}
+
+.pg-badge {
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.pg-badge.is-orange {
+  background: rgba(234, 88, 12, 0.14);
+  color: #c2410c;
+}
+
+.pg-badge.is-red {
+  background: rgba(220, 38, 38, 0.14);
+  color: #b91c1c;
+}
+
+.pg-shortfall {
+  font-size: 10px;
+  color: #4f46e5;
+  font-weight: 600;
+}
+
+.pg-meta {
+  font-size: 10.5px;
+  color: #64748b;
+}
+
+.pg-gap {
+  font-size: 12px;
+  color: #b91c1c;
+  white-space: nowrap;
+}
+
+.pg-gap small {
+  font-size: 10px;
+  font-weight: 500;
+  margin-left: 1px;
+}
+
+:global(:root[data-theme='dark']) .demand-metric-bar {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.08);
+}
+
+:global(:root[data-theme='dark']) .metric-seg-btn {
+  background: rgba(255, 255, 255, 0.06);
+  color: #cbd5e1;
+}
+
+:global(:root[data-theme='dark']) .priority-grid-row {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.08);
+}
+
+:global(:root[data-theme='dark']) .pg-id {
+  color: #f1f5f9;
+}
+
+:global(:root[data-theme='dark']) .scope-badge.is-network {
+  background: rgba(59, 130, 246, 0.22);
+  color: #93c5fd;
+}
+
+:global(:root[data-theme='dark']) .scope-badge.is-fallback {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fcd34d;
 }
 </style>

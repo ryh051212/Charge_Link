@@ -59,12 +59,16 @@ const props = defineProps({
   sensitivityInput: { type: Object, default: null },
   selectedCandidate: { type: Object, default: null },
   financeAssumptions: { type: Object, default: null },
+  eightScenarioCheck: { type: Object, default: null },
+  eightScenarioLoading: { type: Boolean, default: false },
+  eightScenarioError: { type: String, default: '' },
 })
 
 const emit = defineEmits([
   'select-plan',
   'generate-plan',
   'retry-finance',
+  'run-eight-scenario-check',
   'change-max-stations',
   'focus-location',
   'open-3d-preview',
@@ -651,9 +655,17 @@ watch(activeViewTab, () => {
 })
 
 function expandDock(tab = 'area') {
-  activeViewTab.value = ['area', 'econ', 'sensitivity', 'reliability'].includes(tab) ? tab : 'area'
+  activeViewTab.value = ['area', 'econ', 'sensitivity', 'reliability', 'scenarios'].includes(tab) ? tab : 'area'
   expanded.value = true
 }
+
+const activePlanGapPer10kWan = computed(() => {
+  const gained = props.activePlan?.evaluation?.gainedDemand
+  const capex = props.investment?.totalCapexWan ?? props.decisionImpact?.finance?.totalCapexWan ?? null
+  if (typeof gained !== 'number' || !Number.isFinite(gained) || gained < 0) return null
+  if (typeof capex !== 'number' || !Number.isFinite(capex) || capex <= 0) return null
+  return Number((gained / capex).toFixed(2))
+})
 
 function formatShiftedOwners(owners) {
   if (!Number.isFinite(owners)) return '0.0'
@@ -1040,6 +1052,12 @@ const CAPEX_TONES = {
           @click="activeViewTab = 'reliability'">
           L5 可靠度
         </button>
+        <button type="button" role="tab" class="view-tab-btn"
+          :class="{ 'is-active': activeViewTab === 'scenarios' }"
+          :aria-selected="activeViewTab === 'scenarios'"
+          @click="activeViewTab = 'scenarios'; if (!props.eightScenarioCheck?.isComplete && !props.eightScenarioLoading) emit('run-eight-scenario-check')">
+          8 情景
+        </button>
       </div>
 
       <div class="head-right">
@@ -1113,6 +1131,13 @@ const CAPEX_TONES = {
       </span>
       <span v-if="props.rejectedCandidates.length > 0" class="exact-gap-pill is-filtered">
         约束筛 {{ props.rejectedCandidates.length }} 站
+      </span>
+      <span
+        v-if="hasAddedStations"
+        class="exact-gap-pill"
+        title="辅助指标：每万元估算投资可消减的需求缺口量（辆/时段·万）；缺成本时标「待核」"
+      >
+        每万减缺 {{ activePlanGapPer10kWan != null ? `${activePlanGapPer10kWan.toFixed(2)} 辆` : '待核' }}
       </span>
     </div>
 
@@ -1429,6 +1454,53 @@ const CAPEX_TONES = {
     </div>
 
     <ReliabilitySensitivity v-else-if="activeViewTab === 'reliability'" />
+
+    <!-- Tab 4：8 情景全时段校验（同组合在工作日/周末 × 4 时段的覆盖与最薄弱时段提示） -->
+    <div v-else-if="activeViewTab === 'scenarios'" class="dock-tab-body">
+      <div v-if="hasAddedStations" class="scenarios-check-wrap">
+        <div class="scenarios-check-head">
+          <span class="scenarios-check-summary">
+            <template v-if="props.eightScenarioCheck?.weakestScenario">
+              最薄弱时段：<strong>{{ props.eightScenarioCheck.weakestScenario.label }}</strong>
+              （建后 {{ props.eightScenarioCheck.weakestScenario.afterCoveragePct }}%，余缺 {{ props.eightScenarioCheck.weakestScenario.remainingGapDemand }}）
+            </template>
+            <template v-else>
+              同组合 8 情景校验（工作日/周末 × 4 时段）
+            </template>
+          </span>
+          <button
+            type="button"
+            class="mini-action"
+            :disabled="props.eightScenarioLoading"
+            @click="emit('run-eight-scenario-check')"
+          >
+            {{ props.eightScenarioLoading ? '校验中…' : (props.eightScenarioCheck?.isComplete ? '重新校验' : '拉取全 8 情景') }}
+          </button>
+        </div>
+        <p v-if="props.eightScenarioError" class="dock-empty-state" role="alert">{{ props.eightScenarioError }}</p>
+        <div v-else-if="props.eightScenarioCheck?.scenarios?.length" class="scenarios-grid">
+          <div
+            v-for="row in props.eightScenarioCheck.scenarios"
+            :key="row.key"
+            class="scenario-cell"
+            :class="{ 'is-weakest': row.isWeakest, 'is-pending': !row.ready }"
+          >
+            <div class="sc-top">
+              <span class="sc-label">{{ row.label }}</span>
+              <span v-if="row.isWeakest" class="sc-weak-tag">最弱</span>
+            </div>
+            <div v-if="row.ready" class="sc-metrics">
+              <strong>{{ row.afterCoveragePct }}%</strong>
+              <span class="sc-gain">+{{ row.gainPctPoints }}pp</span>
+              <span class="sc-gap">余缺 {{ row.remainingGapDemand }}</span>
+            </div>
+            <div v-else class="sc-metrics is-muted">待拉取</div>
+          </div>
+        </div>
+        <p v-else class="dock-empty-state">点击「拉取全 8 情景」核验当前组合在工作日/周末全时段表现。</p>
+      </div>
+      <p v-else class="dock-empty-state" role="status">请先选择新增建设方案后再执行 8 情景校验。</p>
+    </div>
 
     <!-- Tab 3：L5 参数敏感性分析（极简左图 + 右三项核心决策数，随选站实时变化） -->
     <div v-else-if="activeViewTab === 'sensitivity'" class="dock-tab-body">
@@ -2955,5 +3027,107 @@ const CAPEX_TONES = {
   .view-tab-btn {
     transition: none;
   }
+}
+
+.scenarios-check-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.scenarios-check-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-secondary, #475569);
+}
+
+.scenarios-check-summary strong {
+  color: #b45309;
+  font-weight: 700;
+}
+
+.scenarios-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.scenario-cell {
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  border-radius: 8px;
+  padding: 6px 8px;
+  background: rgba(248, 250, 252, 0.78);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.scenario-cell.is-weakest {
+  border-color: rgba(217, 119, 6, 0.55);
+  background: rgba(254, 243, 199, 0.52);
+}
+
+.scenario-cell.is-pending {
+  opacity: 0.65;
+}
+
+.sc-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  font-size: 10.5px;
+  color: var(--text-secondary, #64748b);
+}
+
+.sc-weak-tag {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(217, 119, 6, 0.16);
+  color: #b45309;
+  font-size: 9.5px;
+  font-weight: 700;
+}
+
+.sc-metrics {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sc-metrics strong {
+  font-size: 12.5px;
+  color: var(--text-primary, #0f172a);
+}
+
+.sc-gain {
+  color: #059669;
+  font-weight: 600;
+}
+
+.sc-gap,
+.sc-metrics.is-muted {
+  color: var(--text-muted, #64748b);
+  font-size: 10px;
+}
+
+:global(:root[data-theme="dark"]) .scenario-cell {
+  background: rgba(30, 41, 59, 0.72);
+  border-color: rgba(148, 163, 184, 0.18);
+}
+
+:global(:root[data-theme="dark"]) .scenario-cell.is-weakest {
+  background: rgba(180, 83, 9, 0.22);
+  border-color: rgba(245, 158, 11, 0.55);
+}
+
+:global(:root[data-theme="dark"]) .scenarios-check-summary strong,
+:global(:root[data-theme="dark"]) .sc-weak-tag {
+  color: #fbbf24;
 }
 </style>

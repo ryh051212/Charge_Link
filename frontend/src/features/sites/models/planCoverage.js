@@ -18,11 +18,15 @@ export function coverageComparisonNote(plans, gridOnly = false) {
   const signatures = new Set()
   const modes = new Set()
   const boundedModes = new Set()
+  const channels = new Set()
+  const modelVersions = new Set()
   for (const plan of plans) {
     const c = plan?.snapshot?.coverage
     const basis = gridOnly ? 'grid_count_fallback' : c?.basis
     const mode = c?.mode === 'capacity_gap' ? 'capacity_gap' : 'geometry_reliability'
     const bounded = c?.boundedCapacity === true
+    const channel = c?.channel === 'dc' || c?.channel === 'ac' ? c.channel : 'combined'
+    const modelVersion = typeof c?.modelVersion === 'string' && c.modelVersion ? c.modelVersion : 'legacy'
     const counts = basis === 'estimated_demand' ? c?.demand : c?.grid
     if (!c?.region || !c.scenario || !c.assetVersion || !c.trafficSource
       || !Number.isFinite(c.trafficFactor) || c.trafficFactor <= 0
@@ -32,17 +36,25 @@ export function coverageComparisonNote(plans, gridOnly = false) {
       || !validCounts(counts) || !validCounts(c.grid)) return '口径未记录，仅并列展示'
     if (!gridOnly) {
       modes.add(mode)
-      if (mode === 'capacity_gap') boundedModes.add(bounded)
+      if (mode === 'capacity_gap') {
+        boundedModes.add(bounded)
+        channels.add(channel)
+        modelVersions.add(modelVersion)
+      }
     }
     signatures.add(JSON.stringify([
       c.region, c.scenario, c.assetVersion, c.trafficSource, c.trafficFactor.toFixed(6),
       basis, !gridOnly ? mode : 'grid', !gridOnly && mode === 'capacity_gap' ? bounded : false,
+      !gridOnly && mode === 'capacity_gap' ? channel : 'combined',
+      !gridOnly && mode === 'capacity_gap' ? modelVersion : 'legacy',
       c.grid.total, counts.total.toFixed(6), counts.before.toFixed(6),
       !gridOnly && Boolean(c.reliabilityPending),
     ]))
   }
   if (modes.size > 1) return '选址缺口口径不同（E2SFCA vs 车程可靠度），仅并列展示'
   if (boundedModes.size > 1) return '选址容量口径不同（有限容量 vs 无限容量），仅并列展示'
+  if (channels.size > 1) return '选址通道口径不同（综合 / 快充 / 慢充），仅并列展示'
+  if (modelVersions.size > 1) return '模型版本口径不同，仅并列展示'
   return signatures.size > 1 ? '计算条件不同，仅并列展示' : ''
 }
 

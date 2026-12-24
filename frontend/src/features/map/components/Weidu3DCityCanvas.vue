@@ -8,6 +8,7 @@ import {
   buildQueueDay,
   buildSiteBuffer3DGeoJSON,
   deduplicateNearbyStationsFor3D,
+  proposedStationGunCount,
   STATION_3D_POWER_BANDS,
 } from '../models/city3dStations.js'
 import { buildServiceHourlySeries } from '../../service/models/serviceHourlyCurve.js'
@@ -254,19 +255,25 @@ watch([simulationActive, () => props.activeTab, () => props.dayType], () => {
   minute.value = 0
   expectedHour = null
 })
-const stationPlacements = computed(() => {
+// 切换候选站只重算拟建站，已有站坪的占地和剖视命中保持不变。
+const existingPlacements = computed(() => {
   if (!placementGeometry.value) return null
-  const stations = [...physicalStations.value]
+  return buildStationModelPlacements({ stations: physicalStations.value, ...placementGeometry.value })
+})
+const stationPlacements = computed(() => {
+  const base = existingPlacements.value
   const proposal = proposedStationTarget.value
-  if (proposal) {
-    stations.push({
-      ...proposal,
+  if (!base || !proposal) return base
+  return buildStationModelPlacements({
+    ...placementGeometry.value,
+    base,
+    stations: [{
       id: proposal.id || 'proposed_p1',
-      gunCount: Number(props.siteSelectionContext?.stationConfig?.gunCount) || 10,
+      coordinates: proposal.coordinates,
+      gunCount: proposedStationGunCount(props.siteSelectionContext?.stationConfig),
       isProposed: true,
-    })
-  }
-  return buildStationModelPlacements({ stations, ...placementGeometry.value })
+    }],
+  })
 })
 
 // 单站点击锁定剖视，悬停只临时打开已匹配的建筑。
@@ -288,7 +295,8 @@ const liveStations3D = computed(() => buildLiveChargingStations3D({
   selectedStationId: props.selectedStationId,
   proposedStation: proposedStationTarget.value,
   stationConfig: props.siteSelectionContext?.stationConfig || null,
-  placements: stationPlacements.value?.placements,
+  // 图层就绪前仅显示业务点位，避免短暂在道路上生成车位。
+  placements: stationPlacements.value?.placements ?? new Map(),
   detailedStations: props.regionId === 'weidu',
   detailBounds: detailBounds.value,
   cutawayStationId: cutawayStationId.value,
@@ -1007,16 +1015,17 @@ async function loadStationPlacement() {
   const sources = ['buildings', 'hero_3d', 'roads', 'water', 'landuse'].map(id => scene.getSource(id))
   const [buildings, landmarks, roads, water, landuse] = await Promise.allSettled(sources.map(source => source?.getData?.()))
   if (map !== scene || request !== placementRequest) return
-  if (buildings.status === 'fulfilled') {
+  const layers = [buildings, landmarks, roads, water, landuse]
+  if (layers.every(layer => layer.status === 'fulfilled' && Array.isArray(layer.value?.features))) {
     const geometry = {
       buildings: buildings.value,
-      landmarks: landmarks.status === 'fulfilled' ? landmarks.value : null,
-      roads: roads.status === 'fulfilled' ? roads.value : null,
-      water: water.status === 'fulfilled' ? water.value : null,
-      landuse: landuse.status === 'fulfilled' ? landuse.value : null,
+      landmarks: landmarks.value,
+      roads: roads.value,
+      water: water.value,
+      landuse: landuse.value,
     }
     geometry.index = indexCityGeometry(geometry)
-    if (props.regionId === 'weidu' && geometry.roads?.features?.length && geometry.water?.features?.length) {
+    if (props.regionId === 'weidu') {
       geometry.district = buildXuduDistrict(geometry)
     }
     placementGeometry.value = geometry
@@ -1217,7 +1226,7 @@ function syncFloatingStationMarkers() {
     const coords = feat?.geometry?.coordinates
     const p = feat?.properties
     if (!Array.isArray(coords) || coords.length < 2 || !p) continue
-    if (zoom >= STATION_DETAIL_ZOOM && (p.placementType !== 'underground_or_indoor' || p.hasHost)) continue
+    if (zoom >= STATION_DETAIL_ZOOM && !p.markerOnly && (p.placementType !== 'underground_or_indoor' || p.hasHost)) continue
     if (!bounds.contains(coords)) continue
     const d2 = (coords[0] - center.lng) ** 2 + (coords[1] - center.lat) ** 2
     const priority = (p.isProposed ? -100 : 0) + (p.isSelected ? -50 : 0) + (p.stateKey === 'closed' ? 10 : 0)
@@ -1243,7 +1252,12 @@ function syncFloatingStationMarkers() {
     dot.style.backgroundColor = p.color || '#10b981'
     topRow.appendChild(dot)
 
-    if (p.isProposed) {
+    if (p.markerOnly) {
+      const badge = document.createElement('span')
+      badge.className = 'csp-tag'
+      badge.textContent = '仅点位'
+      topRow.appendChild(badge)
+    } else if (p.isProposed) {
       const badge = document.createElement('span')
       badge.className = 'csp-tag is-blue'
       badge.textContent = '拟建'
@@ -1949,7 +1963,7 @@ function focusStationFrom2D(station) {
   if (id) {
     focusedDetail.value = { stationId: id, page: 0 }
     selectedItemId.value = ''
-    if (!placed) pendingFocusStationId = id
+    pendingFocusStationId = stationPlacements.value ? '' : id
   }
   if (Number.isFinite(lng) && Number.isFinite(lat)) {
     flyToLocation({ lng, lat, zoom: 19.3, pitch: 54 })
@@ -2083,7 +2097,8 @@ defineExpose({
         <span class="live-dot" :style="{ backgroundColor: focusedStation.color || '#10b981' }" aria-hidden="true"></span>
         <strong class="live-station-name" :title="focusedStation.name">{{ focusedStation.name }}</strong>
         <span class="live-status-text">{{ focusedStation.statusLabel }}</span>
-        <span v-if="focusedStation.placementType === 'underground_or_indoor'" class="live-indoor-pill">
+        <span v-if="focusedStation.markerOnly" class="live-indoor-pill">站坪未落位 · 仅显示原始点位</span>
+        <span v-else-if="focusedStation.placementType === 'underground_or_indoor'" class="live-indoor-pill">
           {{ cutawayStationId === focusedStation.stationId ? '室内剖视' : '地库/室内' }}
         </span>
         <span class="live-sep" aria-hidden="true"></span>

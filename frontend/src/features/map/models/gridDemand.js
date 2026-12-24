@@ -1296,6 +1296,118 @@ export const DEMAND_GAP_TIERS = [
   { id: 'low_demand', label: '低需区', color: '#94a3b8' },
 ]
 
+export const DEMAND_MAP_METRIC_OPTIONS = [
+  { key: 'index', label: '需求热度' },
+  { key: 'gap', label: '供需缺口' },
+  { key: 'charge_mix', label: '快慢充错配' },
+]
+
+const E2SFCA_GCLASS_TIER_MAP = {
+  G1: { status: 'blind', tagLabel: 'G1 高需纯盲区', tone: 'orange', fill: '#ea580c', fillOpacity: 0.48, stroke: '#c2410c' },
+  G2: { status: 'underserved', tagLabel: 'G2 高需低供', tone: 'red', fill: '#f59e0b', fillOpacity: 0.40, stroke: '#b45309' },
+  G3: { status: 'low_demand', tagLabel: 'G3 低需盲区', tone: 'neutral', fill: '#94a3b8', fillOpacity: 0.24, stroke: '#64748b' },
+  G4: { status: 'balanced', tagLabel: 'G4 高需高供', tone: 'green', fill: '#16a34a', fillOpacity: 0.24, stroke: '#15803d' },
+  G5: { status: 'low_demand', tagLabel: 'G5 低需高供', tone: 'neutral', fill: '#cbd5e1', fillOpacity: 0.14, stroke: '#94a3b8' },
+  G0: { status: 'missing_guns', tagLabel: 'G0 缺失待核', tone: 'amber', fill: '#e2e8f0', fillOpacity: 0.30, stroke: '#64748b', strokeStyle: 'dashed' },
+}
+
+const LOCAL_STATUS_FILL_MAP = {
+  blind: { fill: '#f97316', fillOpacity: 0.46, stroke: '#c2410c' },
+  underserved: { fill: '#dc2626', fillOpacity: 0.42, stroke: '#991b1b' },
+  balanced: { fill: '#16a34a', fillOpacity: 0.24, stroke: '#15803d' },
+  missing_guns: { fill: '#d97706', fillOpacity: 0.28, stroke: '#92400e', strokeStyle: 'dashed' },
+  low_demand: { fill: '#94a3b8', fillOpacity: 0.16, stroke: '#64748b' },
+}
+
+/**
+ * 需求分析 2D 六边形三视角着色与缺口筛选高亮纯函数：
+ * - index：沿用相对需求热度渐变；
+ * - gap：消费同源五类 G（E2SFCA）或本地 5 类供需缺口色板；
+ * - charge_mix：快充短板（蓝紫）/ 慢充短板（青绿）/ 双缺（深红）/ 均衡（淡灰）/ G0（虚线灰）；
+ * - activeGapTier 激活时高亮匹配网格，非匹配网格 fillOpacity 压暗至 0.10。
+ */
+export function resolveDemandHexFillStyle({
+  indexFill = { fillColor: '#e2e8f0', fillOpacity: 0.18 },
+  balance = null,
+  metric = 'index',
+  activeGapTier = '',
+  darkTheme = false,
+} = {}) {
+  let fillColor = indexFill.fillColor
+  let fillOpacity = indexFill.fillOpacity
+  let strokeColor = null
+  let strokeStyle = 'solid'
+
+  if (metric === 'gap' && balance) {
+    const style = (balance.gClass && E2SFCA_GCLASS_TIER_MAP[balance.gClass])
+      || LOCAL_STATUS_FILL_MAP[balance.status]
+      || null
+    if (style) {
+      fillColor = style.fill
+      fillOpacity = darkTheme ? Math.min(0.62, style.fillOpacity + 0.08) : style.fillOpacity
+      strokeColor = style.stroke
+      strokeStyle = style.strokeStyle || 'solid'
+    }
+  } else if (metric === 'charge_mix' && balance) {
+    if (balance.gClass === 'G0' || balance.status === 'missing_guns' || balance.status === 'missing_demand') {
+      fillColor = '#cbd5e1'
+      fillOpacity = 0.24
+      strokeColor = '#64748b'
+      strokeStyle = 'dashed'
+    } else {
+      const gapDc = typeof balance.gapDc === 'number' && Number.isFinite(balance.gapDc) ? balance.gapDc : null
+      const gapAc = typeof balance.gapAc === 'number' && Number.isFinite(balance.gapAc) ? balance.gapAc : null
+      const tag = String(balance.shortfallTag || balance.structuralGapLabel || '')
+      const dcShort = (gapDc !== null && gapDc > 0.1 && (balance.satDc ?? 1) < 0.6)
+        || tag.includes('双盲') || tag.includes('双缺') || tag.includes('快充') || balance.structuralGap === 'both' || balance.structuralGap === 'missing_dc' || balance.structuralGap === 'dc_tight'
+      const acShort = (gapAc !== null && gapAc > 0.1 && (balance.satAc ?? 1) < 0.6)
+        || tag.includes('双盲') || tag.includes('双缺') || tag.includes('慢充') || balance.structuralGap === 'both' || balance.structuralGap === 'missing_ac' || balance.structuralGap === 'ac_tight'
+
+      if (dcShort && acShort) {
+        fillColor = '#be123c'
+        fillOpacity = 0.46
+        strokeColor = '#881337'
+      } else if (dcShort) {
+        fillColor = '#4f46e5'
+        fillOpacity = 0.42
+        strokeColor = '#3730a3'
+      } else if (acShort) {
+        fillColor = '#0d9488'
+        fillOpacity = 0.42
+        strokeColor = '#115e59'
+      } else {
+        fillColor = darkTheme ? '#334155' : '#cbd5e1'
+        fillOpacity = 0.14
+        strokeColor = '#94a3b8'
+      }
+    }
+  }
+
+  let isDimmed = false
+  let isHighlighted = false
+  if (activeGapTier) {
+    const matched = Boolean(
+      balance && (balance.status === activeGapTier || balance.gClass === activeGapTier),
+    )
+    if (matched) {
+      isHighlighted = true
+      fillOpacity = Math.max(fillOpacity, 0.46)
+    } else {
+      isDimmed = true
+      fillOpacity = 0.1
+    }
+  }
+
+  return {
+    fillColor,
+    fillOpacity,
+    strokeColor,
+    strokeStyle,
+    isDimmed,
+    isHighlighted,
+  }
+}
+
 // 一次性汇总全区需求与本地能力基准，供单格评估与全区供需分类统计共用（避免 O(N²) 重复扫描）
 function computeDemandServiceDistrictStats(demandSnapshot) {
   const details = demandSnapshot?.detailsByGridId
@@ -1597,11 +1709,109 @@ export function evaluateGridDemandServiceBalance(gridDetail, demandSnapshot, opt
 }
 
 // 全区供需分类汇总（单一数据源入口，供左岛圆环、2D 卷帘图例与右抽屉共用）：
-// 严格区分 5 类（高需低供 / 高需盲区 / 高需高供 / 枪数缺失 / 低需区），严守 null ≠ 0。
+// 将双通道 E2SFCA 单格结果合流进单格供需对象，保证地图、图例、榜单、右抽屉同读一个结果。
+function mergeTwoStepAccessIntoBalance(localBalance, acc, scopeLabel) {
+  const gClass = acc.gClass || 'G0'
+  const mapped = E2SFCA_GCLASS_TIER_MAP[gClass] || E2SFCA_GCLASS_TIER_MAP.G0
+  const satPct = typeof acc.satisfaction === 'number' && Number.isFinite(acc.satisfaction)
+    ? Math.round(acc.satisfaction * 100)
+    : null
+  const gapTotal = typeof acc.gapVehicles === 'number' && Number.isFinite(acc.gapVehicles)
+    ? Number(acc.gapVehicles.toFixed(1))
+    : null
+  const gapDc = typeof acc.gapDc === 'number' && Number.isFinite(acc.gapDc)
+    ? Number(acc.gapDc.toFixed(1))
+    : null
+  const gapAc = typeof acc.gapAc === 'number' && Number.isFinite(acc.gapAc)
+    ? Number(acc.gapAc.toFixed(1))
+    : null
+  const reachableCount = Number.isFinite(acc.reachableStationCount) ? acc.reachableStationCount : 0
+  const shortfallTag = acc.shortfallTag || ''
+  const localStations = localBalance.stationCount
+
+  let verdict = localBalance.verdict
+  if (gClass === 'G0') {
+    verdict = '需求或周边关键供给字段缺失（null ≠ 0），补齐数据后再诊断'
+  } else if (gClass === 'G1') {
+    if (reachableCount > 0 && shortfallTag) {
+      verdict = `G1 高需纯盲区（${shortfallTag}）：10 分钟路网可达 ${reachableCount} 座在服站，但该通道缺口 ${shortfallTag === '缺慢充' ? (gapAc ?? gapTotal ?? '—') : (gapDc ?? gapTotal ?? '—')} 辆/6h`
+    } else {
+      verdict = `G1 高需纯盲区（${shortfallTag || '快慢双盲'}）：10 分钟路网 0 座可达在服站，缺口 ${gapTotal ?? '—'} 辆/6h`
+    }
+  } else if (gClass === 'G2') {
+    const channelHint = shortfallTag ? `（${shortfallTag}）` : ''
+    const neighborHint = localStations === 0 && reachableCount > 0
+      ? `格内 0 站，10 分钟可达 ${reachableCount} 座邻站，`
+      : `10 分钟可达 ${reachableCount} 座站，`
+    verdict = `G2 高需低供${channelHint}：${neighborHint}保障率 ${satPct ?? '—'}%，真实缺口 ${gapTotal ?? '—'} 辆/6h`
+  } else if (gClass === 'G4') {
+    const neighborHint = localStations === 0 && reachableCount > 0
+      ? `格内 0 站，但 10 分钟路网可达 ${reachableCount} 座邻站，`
+      : `10 分钟可达 ${reachableCount} 座站，`
+    const lowHint = acc.lowDemandGapHint ? `（${acc.lowDemandGapHint}）` : ''
+    verdict = `${acc.gSubLabel || 'G4 高需高供'}：${neighborHint}保障率 ${satPct ?? '—'}%${lowHint}`
+  } else if (gClass === 'G3') {
+    verdict = `G3 低需纯盲区：10 分钟路网 0 座可达在服站，当前需求 ${localBalance.demandVehicles?.toFixed(1) ?? '—'} 辆/6h`
+  } else {
+    const neighborHint = localStations === 0 && reachableCount > 0
+      ? `格内 0 站，10 分钟可达 ${reachableCount} 座邻站，`
+      : ''
+    verdict = `${acc.gSubLabel || 'G5 低需高供'}：${neighborHint}保障率 ${satPct ?? '—'}%，严控重复建设`
+  }
+
+  return {
+    ...localBalance,
+    scope: 'e2sfca_10min',
+    scopeLabel: scopeLabel || '10 分钟双通道 E2SFCA',
+    fallbackReason: null,
+    status: mapped.status,
+    tagLabel: mapped.tagLabel,
+    tone: mapped.tone,
+    verdict,
+    suggestSiting: gClass === 'G1' || gClass === 'G2',
+    gClass,
+    gClassDc: acc.gClassDc || 'G0',
+    gClassAc: acc.gClassAc || 'G0',
+    gSubClass: acc.gSubClass || gClass,
+    gSubLabel: acc.gSubLabel || mapped.tagLabel,
+    shortfallTag,
+    lowDemandGapHint: acc.lowDemandGapHint || '',
+    recommendedStationType: acc.recommendedStationType || 'none',
+    satisfaction: acc.satisfaction ?? null,
+    satDc: acc.satDc ?? null,
+    satAc: acc.satAc ?? null,
+    servedVehicles: acc.servedVehicles ?? null,
+    gapVehicles: gapTotal,
+    gapDc,
+    gapAc,
+    hasReachableStation: Boolean(acc.hasReachableStation),
+    hasReachableDc: Boolean(acc.hasReachableDc),
+    hasReachableAc: Boolean(acc.hasReachableAc),
+    reachableStationCount: reachableCount,
+    reachableStations: Array.isArray(acc.reachableStations) ? acc.reachableStations : [],
+    minTravelMinutes: acc.minTravelMinutes ?? null,
+  }
+}
+
+// 全区供需分类汇总（单一数据源入口，供左岛圆环、急需补强榜、2D 缺口着色/卷帘与右抽屉共用）：
+// - 传入 twoStepAccessResult 且 scope === 'e2sfca_10min' 时，消费双通道 E2SFCA（G1–G5 + G0）；
+// - 边长不一致或路网矩阵未就绪时，诚实降级为「格内供需快照」并显式标注 fallbackReason。
 export function summarizeDemandServiceGaps(demandSnapshot, options = {}) {
   const poisLoaded = Boolean(demandSnapshot?.poisLoaded)
   const stationsLoaded = Boolean(demandSnapshot?.stationsLoaded)
   const details = demandSnapshot?.detailsByGridId
+  const twoStepResult = options.twoStepAccessResult || null
+  const useNetworkE2sfca = Boolean(
+    twoStepResult?.scope === 'e2sfca_10min'
+    && twoStepResult.twoStepAccess?.gridById instanceof Map
+    && twoStepResult.twoStepAccess.gridById.size > 0,
+  )
+  const resolvedScope = useNetworkE2sfca ? 'e2sfca_10min' : 'local_grid_snapshot'
+  const resolvedScopeLabel = useNetworkE2sfca
+    ? (twoStepResult.scopeLabel || '10 分钟双通道 E2SFCA')
+    : (twoStepResult?.scopeLabel || '格内供需快照')
+  const fallbackReason = useNetworkE2sfca ? null : (twoStepResult?.fallbackReason || null)
+
   const emptyCounts = Object.fromEntries(DEMAND_GAP_TIERS.map(tier => [tier.id, 0]))
   const emptyTiers = DEMAND_GAP_TIERS.map(tier => ({
     ...tier,
@@ -1614,13 +1824,18 @@ export function summarizeDemandServiceGaps(demandSnapshot, options = {}) {
   if (!poisLoaded || !stationsLoaded || !(details instanceof Map)) {
     return {
       ready: false,
+      scope: resolvedScope,
+      scopeLabel: resolvedScopeLabel,
+      fallbackReason,
       poisLoaded,
       stationsLoaded,
       totalGridCount: details instanceof Map ? details.size : 0,
       meanDemand: null,
+      highDemandThreshold: null,
       maxDemand: null,
       maxGuns: null,
       maxCapacity: null,
+      gClassCounts: null,
       counts: emptyCounts,
       tiers: emptyTiers,
       byGridId: new Map(),
@@ -1630,16 +1845,48 @@ export function summarizeDemandServiceGaps(demandSnapshot, options = {}) {
   const districtStats = computeDemandServiceDistrictStats(demandSnapshot)
   const byGridId = new Map()
   const buckets = Object.fromEntries(DEMAND_GAP_TIERS.map(tier => [tier.id, []]))
+  const accessGridById = useNetworkE2sfca ? twoStepResult.twoStepAccess.gridById : null
 
   for (const [gridId, detail] of details.entries()) {
-    const balance = evaluateGridDemandServiceBalance(detail, demandSnapshot, {
+    const localBalance = evaluateGridDemandServiceBalance(detail, demandSnapshot, {
       ...options,
       _districtStats: districtStats,
     })
+    const acc = accessGridById ? accessGridById.get(gridId) : null
+    const balance = acc
+      ? mergeTwoStepAccessIntoBalance(localBalance, acc, resolvedScopeLabel)
+      : {
+          ...localBalance,
+          scope: 'local_grid_snapshot',
+          scopeLabel: resolvedScopeLabel,
+          fallbackReason,
+          gClass: null,
+          shortfallTag: localBalance.structuralGapLabel || '',
+          recommendedStationType: null,
+          satisfaction: null,
+          satDc: null,
+          satAc: null,
+          gapVehicles: localBalance.demandVehicles != null && localBalance.capacityVehicles != null
+            ? Number(Math.max(0, localBalance.demandVehicles - localBalance.capacityVehicles).toFixed(1))
+            : (localBalance.status === 'blind' ? localBalance.demandVehicles : null),
+          gapDc: localBalance.dc?.demandVehicles != null && localBalance.dc?.capacityVehicles != null
+            ? Number(Math.max(0, localBalance.dc.demandVehicles - localBalance.dc.capacityVehicles).toFixed(1))
+            : null,
+          gapAc: localBalance.ac?.demandVehicles != null && localBalance.ac?.capacityVehicles != null
+            ? Number(Math.max(0, localBalance.ac.demandVehicles - localBalance.ac.capacityVehicles).toFixed(1))
+            : null,
+          reachableStationCount: null,
+          reachableStations: [],
+        }
+
     byGridId.set(gridId, balance)
     if (Object.hasOwn(buckets, balance.status)) {
+      const sortMetric = typeof balance.gapVehicles === 'number' && Number.isFinite(balance.gapVehicles)
+        ? balance.gapVehicles
+        : (typeof balance.demandVehicles === 'number' ? balance.demandVehicles : -1)
       buckets[balance.status].push({
         gridId,
+        sortMetric,
         demandVehicles: typeof balance.demandVehicles === 'number' ? balance.demandVehicles : -1,
       })
     }
@@ -1649,7 +1896,11 @@ export function summarizeDemandServiceGaps(demandSnapshot, options = {}) {
   const counts = {}
   const tiers = DEMAND_GAP_TIERS.map(tier => {
     const items = buckets[tier.id]
-    items.sort((a, b) => b.demandVehicles - a.demandVehicles || a.gridId.localeCompare(b.gridId))
+    items.sort((a, b) => (
+      (b.sortMetric - a.sortMetric)
+      || (b.demandVehicles - a.demandVehicles)
+      || a.gridId.localeCompare(b.gridId)
+    ))
     const gridIds = items.map(item => item.gridId)
     const count = gridIds.length
     counts[tier.id] = count
@@ -1664,13 +1915,18 @@ export function summarizeDemandServiceGaps(demandSnapshot, options = {}) {
 
   return {
     ready: true,
+    scope: resolvedScope,
+    scopeLabel: resolvedScopeLabel,
+    fallbackReason,
     poisLoaded: true,
     stationsLoaded: true,
     totalGridCount,
     meanDemand: districtStats.meanDemand,
+    highDemandThreshold: useNetworkE2sfca ? (twoStepResult.twoStepAccess.highDemandThreshold ?? null) : null,
     maxDemand: districtStats.maxDemand > 0 ? districtStats.maxDemand : null,
     maxGuns: districtStats.maxGuns > 0 ? districtStats.maxGuns : null,
     maxCapacity: districtStats.maxCapacity > 0 ? districtStats.maxCapacity : null,
+    gClassCounts: useNetworkE2sfca ? { ...twoStepResult.twoStepAccess.gClassCounts } : null,
     counts,
     tiers,
     byGridId,
@@ -1727,6 +1983,64 @@ export function buildTopDemandGrids(hexGridWgs84, demandSnapshot, { limit = 10 }
   ranked.sort((a, b) => (
     b.demandIndex - a.demandIndex
     || (b.estimatedOwnerScale ?? -1) - (a.estimatedOwnerScale ?? -1)
+    || a.gridId.localeCompare(b.gridId)
+  ))
+
+  return ranked.slice(0, Math.max(0, limit))
+}
+
+/**
+ * 急需补强网格 Top N 排行（与供需地图、图例、右侧诊断卡同读同一份 gapSummary）：
+ * - 严格剔除 G0 / 缺失待核（missing_guns / missing_demand / missing_stations）；
+ * - 按 G1 纯盲区（blind） → G2 高需低供（underserved）分层，组内按缺口辆/6h（gapVehicles）降序，稳定按 gridId 破平。
+ */
+export function buildPriorityDemandGrids(hexGridWgs84, demandSnapshot, gapSummary, { limit = 10 } = {}) {
+  if (!gapSummary?.ready || !(gapSummary.byGridId instanceof Map) || !demandSnapshot?.poisLoaded) {
+    return []
+  }
+  const gridSummaryById = extractGridSummaryMap(hexGridWgs84)
+  const ranked = []
+
+  for (const [gridId, balance] of gapSummary.byGridId.entries()) {
+    if (!balance || balance.gClass === 'G0' || balance.status === 'missing_guns' || balance.status === 'missing_demand' || balance.status === 'missing_stations') {
+      continue
+    }
+    const isBlind = balance.gClass === 'G1' || balance.status === 'blind'
+    const isUnderserved = balance.gClass === 'G2' || balance.status === 'underserved'
+    if (!isBlind && !isUnderserved) continue
+
+    const detail = demandSnapshot.detailsByGridId?.get(gridId) || null
+    const gridSummary = gridSummaryById.get(gridId) || { gridId }
+    const gapVehicles = typeof balance.gapVehicles === 'number' && Number.isFinite(balance.gapVehicles)
+      ? balance.gapVehicles
+      : (typeof balance.demandVehicles === 'number' && Number.isFinite(balance.demandVehicles) ? balance.demandVehicles : null)
+    if (gapVehicles === null) continue
+
+    ranked.push({
+      gridId,
+      priorityTier: isBlind ? 2 : 1,
+      gClass: balance.gClass || null,
+      status: balance.status,
+      tagLabel: balance.tagLabel,
+      tone: balance.tone,
+      shortfallTag: balance.shortfallTag || '',
+      recommendedStationType: balance.recommendedStationType || null,
+      demandVehicles: balance.demandVehicles,
+      gapVehicles,
+      gapDc: balance.gapDc ?? null,
+      gapAc: balance.gapAc ?? null,
+      satisfaction: balance.satisfaction ?? null,
+      stationCount: balance.stationCount,
+      reachableStationCount: balance.reachableStationCount ?? null,
+      dominantLabel: detail?.dominantZone?.label || '待判定',
+      gridSummary,
+    })
+  }
+
+  ranked.sort((a, b) => (
+    (b.priorityTier - a.priorityTier)
+    || (b.gapVehicles - a.gapVehicles)
+    || ((b.demandVehicles ?? -1) - (a.demandVehicles ?? -1))
     || a.gridId.localeCompare(b.gridId)
   ))
 

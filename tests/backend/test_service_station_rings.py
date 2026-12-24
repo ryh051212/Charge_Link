@@ -32,6 +32,7 @@ def test_service_station_rings_returns_3_6_9_road_network_rings():
     assert resp.status_code == 200
     data = resp.json()
     assert data["stationId"] == "amap:B0LRJ4GMGV"
+    assert data["direction"] == "from_station"
     assert data["source"] == "road_network"
     assert data["thresholds"] == [3, 6, 9]
     assert set(data["rings"].keys()) == {"3", "6", "9"}

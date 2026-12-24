@@ -1022,6 +1022,104 @@ export function runReverseNodeCosts(targetSnap, router, scenarioKey, maxSec = MA
 }
 
 /**
+ * 单源正向 Dijkstra：求从起点 originSnap 出发沿有向路网前往全图节点及各出边的最短车程，
+ * 严格遵守单行道方向与转向限制，用于「从本站出发前往备选站」3/6/9 分钟等时圈计算。
+ */
+export function runForwardNodeCosts(originSnap, router, scenarioKey, maxSec = MAX_EXPLORE_SEC) {
+  if (!originSnap) return null
+  const { routableEdges: edges, forwardAdj, nodeIdsStr, nodeCount, restrictions } = router
+  const keyStride = Math.max(65536, edges.length + 2)
+  const costs = new Map()
+  const heap = new MinHeap()
+  const reachedNodeCosts = new Float32Array(nodeCount)
+  reachedNodeCosts.fill(Infinity)
+  // 按「驶入出边」记录合法转向后的最短到达耗时，确保终点所在边严格遵守禁转约束
+  const reachedOutgoingEdgeCosts = new Float32Array(edges.length)
+  reachedOutgoingEdgeCosts.fill(Infinity)
+
+  for (const branch of originSnap.branches) {
+    const edge = edges[branch.edgeIdx]
+    const edgeTime = edge.secondsByScenario[scenarioKey]
+    const prevIdx = branch.fraction < 1 - 1e-6 ? branch.edgeIdx : -1
+    const key = edge.bIdx * keyStride + (prevIdx + 1)
+    const cost = (1 - branch.fraction) * edgeTime + originSnap.connectorSeconds
+    if (cost <= maxSec && cost < (costs.get(key) ?? Infinity)) {
+      costs.set(key, cost)
+      heap.push({ cost, nodeIdx: edge.bIdx, prevIdx })
+    }
+    // 起点正好吸附在有向边起点（fraction === 0）时，同步从起点 aIdx 无转向限制起播
+    if (branch.fraction <= 1e-6) {
+      const startKey = edge.aIdx * keyStride
+      const startCost = originSnap.connectorSeconds
+      if (startCost <= maxSec && startCost < (costs.get(startKey) ?? Infinity)) {
+        costs.set(startKey, startCost)
+        heap.push({ cost: startCost, nodeIdx: edge.aIdx, prevIdx: -1 })
+      }
+    }
+  }
+
+  while (heap.size > 0) {
+    const current = heap.pop()
+    const curKey = current.nodeIdx * keyStride + (current.prevIdx + 1)
+    if (current.cost !== costs.get(curKey)) continue
+
+    if (current.cost < reachedNodeCosts[current.nodeIdx]) {
+      reachedNodeCosts[current.nodeIdx] = current.cost
+    }
+
+    const outgoingIndices = forwardAdj?.[current.nodeIdx]
+    if (!outgoingIndices) continue
+    const nodeIdStr = nodeIdsStr[current.nodeIdx]
+    const inEdge = current.prevIdx >= 0 ? edges[current.prevIdx] : null
+    for (let i = 0; i < outgoingIndices.length; i += 1) {
+      const outIdx = outgoingIndices[i]
+      if (inEdge && !allowedTurn(restrictions, nodeIdStr, inEdge, outIdx, edges)) continue
+      if (current.cost < reachedOutgoingEdgeCosts[outIdx]) {
+        reachedOutgoingEdgeCosts[outIdx] = current.cost
+      }
+      const outEdge = edges[outIdx]
+      const total = current.cost + outEdge.secondsByScenario[scenarioKey]
+      if (total > maxSec) continue
+      const nextKey = outEdge.bIdx * keyStride + (outIdx + 1)
+      if (total < (costs.get(nextKey) ?? Infinity)) {
+        costs.set(nextKey, total)
+        heap.push({ cost: total, nodeIdx: outEdge.bIdx, prevIdx: outIdx })
+      }
+    }
+  }
+
+  reachedNodeCosts.byOutgoingEdge = reachedOutgoingEdgeCosts
+  return reachedNodeCosts
+}
+
+/** 配合 runForwardNodeCosts，计算从 originSnap 正向驾驶到 targetSnap 的最短秒数。 */
+export function computeForwardTravelSecondsToSnap(originSnap, targetSnap, reachedNodeCosts, edges, scenarioKey) {
+  if (!originSnap || !targetSnap || !reachedNodeCosts) return Infinity
+  let bestSec = Infinity
+
+  for (const oBr of originSnap.branches) {
+    for (const tBr of targetSnap.branches) {
+      if (oBr.edgeIdx === tBr.edgeIdx && tBr.fraction >= oBr.fraction) {
+        const edgeTime = edges[oBr.edgeIdx].secondsByScenario[scenarioKey]
+        const directSec = (tBr.fraction - oBr.fraction) * edgeTime + originSnap.connectorSeconds + targetSnap.connectorSeconds
+        if (directSec < bestSec) bestSec = directSec
+      }
+    }
+  }
+
+  const byOutgoingEdge = reachedNodeCosts.byOutgoingEdge || null
+  for (const br of targetSnap.branches) {
+    const edge = edges[br.edgeIdx]
+    const edgeEntryCost = byOutgoingEdge ? byOutgoingEdge[br.edgeIdx] : reachedNodeCosts[edge.aIdx]
+    if (!Number.isFinite(edgeEntryCost)) continue
+    const totalSec = edgeEntryCost + br.fraction * edge.secondsByScenario[scenarioKey] + targetSnap.connectorSeconds
+    if (totalSec < bestSec) bestSec = totalSec
+  }
+
+  return bestSec
+}
+
+/**
  * 多源反向 Dijkstra：一次遍历同时求出全图各节点与各入射边到最近目标点（如全部在营充电站）的最短车程与归属索引，
  * 把大城市既有覆盖基线求解从 O(站点数 × 路网规模) 降至 O(路网规模)。
  */
@@ -1295,6 +1393,7 @@ export function getSiteSelectionRouter(regionId = DEFAULT_REGION_ID) {
 
   const restrictions = buildTurnRestrictions(networkJSON.turnRestrictions || [])
   const routableEdges = []
+  const forwardAdj = new Array(nodeCount)
   const reverseAdj = new Array(nodeCount)
 
   for (const rawEdge of networkJSON.edges || []) {
@@ -1329,6 +1428,8 @@ export function getSiteSelectionRouter(regionId = DEFAULT_REGION_ID) {
       secondsByScenario,
       ttiByScenario,
     })
+    if (!forwardAdj[aIdx]) forwardAdj[aIdx] = []
+    forwardAdj[aIdx].push(edgeIdx)
     if (!reverseAdj[bIdx]) reverseAdj[bIdx] = []
     reverseAdj[bIdx].push(edgeIdx)
   }
@@ -1425,6 +1526,7 @@ export function getSiteSelectionRouter(regionId = DEFAULT_REGION_ID) {
     osmParkingPoints,
     residentialPois,
     routableEdges,
+    forwardAdj,
     reverseAdj,
     nodeIdsStr,
     nodeCoordsMetric,
@@ -1472,8 +1574,8 @@ const VALID_SCENARIO_KEYS = new Set(SCENARIO_DEFINITIONS.map(s => s.key))
 const DEFAULT_STAGE_THRESHOLDS_MIN = [3, 6, 9]
 
 /**
- * 基于已加载的 OSM 有向路网，以单次 9 分钟反向 Dijkstra 同时生成某充电站的
- * 3 / 6 / 9 分钟光滑等时圈（Marching Squares）及圈内全部充电站精确路网车程。
+ * 基于已加载的 OSM 有向路网，以单次 9 分钟正向 Dijkstra（从本站出发前往周边备选站）同时生成某充电站的
+ * 3 / 6 / 9 分钟光滑等时圈（Marching Squares）及圈内全部充电站精确有向路网车程。
  */
 export function evaluateStationIsochroneRings({
   stationId = '',
@@ -1503,6 +1605,7 @@ export function evaluateStationIsochroneRings({
       stationId: origin.id,
       scenario: safeScenario,
       region: router.regionId,
+      direction: 'from_station',
       source: 'unconnected',
       thresholds: stageMins,
       rings: Object.fromEntries(stageMins.map(m => [String(m), null])),
@@ -1510,7 +1613,7 @@ export function evaluateStationIsochroneRings({
     }
   }
 
-  const reachedNodeCosts = runReverseNodeCosts(origin.snap, router, safeScenario, maxSec + 45)
+  const reachedNodeCosts = runForwardNodeCosts(origin.snap, router, safeScenario, maxSec + 45)
   const stations = []
   for (const st of router.stationItems) {
     if (st.id === origin.id) {
@@ -1518,7 +1621,7 @@ export function evaluateStationIsochroneRings({
       continue
     }
     if (!st.snap) continue
-    const sec = computeTravelSecondsFromSnap(st.snap, origin.snap, reachedNodeCosts, router.routableEdges, safeScenario)
+    const sec = computeForwardTravelSecondsToSnap(origin.snap, st.snap, reachedNodeCosts, router.routableEdges, safeScenario)
     if (!Number.isFinite(sec) || sec < 0 || sec > maxSec) continue
     stations.push({
       stationId: st.id,
@@ -1604,6 +1707,7 @@ export function evaluateStationIsochroneRings({
     stationId: origin.id,
     scenario: safeScenario,
     region: router.regionId,
+    direction: 'from_station',
     source: 'road_network',
     thresholds: stageMins,
     rings,

@@ -6,6 +6,10 @@ import {
   evaluateGridDistrictRelativeMetrics,
   TIME_PERIOD_LABELS,
 } from '../models/gridDemand.js'
+import {
+  buildSubstationActionRecommendation,
+  findNearestSubstationInfo,
+} from '../../sites/models/siteSelection.js'
 import { POI_CATEGORIES } from '../models/poiLayers.js'
 import {
   BUILDING_COLOR_MODES,
@@ -64,6 +68,10 @@ const props = defineProps({
   },
   demandGapSummary: {
     type: Object,
+    default: null,
+  },
+  substationsGeojson: {
+    type: [Object, Array],
     default: null,
   },
   scene3dContext: {
@@ -257,6 +265,30 @@ const demandServiceBalance = computed(() => {
     ? props.demandGapSummary.byGridId.get(gid)
     : null
   return cached || evaluateGridDemandServiceBalance(props.gridDetail, props.demandSnapshot)
+})
+const whyHighOpen = ref(false)
+const demandDecompositionRows = computed(() => {
+  const rows = Array.isArray(props.gridDetail?.demandDecomposition) ? props.gridDetail.demandDecomposition : []
+  return rows
+    .filter(item => Number.isFinite(item?.vehicles) && item.vehicles > 0)
+    .sort((a, b) => b.vehicles - a.vehicles)
+})
+const nearestSubstationInfo = computed(() => {
+  const lng = props.selectedGrid?.centerLng
+  const lat = props.selectedGrid?.centerLat
+  if (!Number.isFinite(lng) || !Number.isFinite(lat) || !props.substationsGeojson) return null
+  return findNearestSubstationInfo([lng, lat], props.substationsGeojson)
+})
+const planningRecommendation = computed(() => {
+  const bal = demandServiceBalance.value
+  if (!bal?.gClass) return null
+  return buildSubstationActionRecommendation({
+    gClass: bal.gClass,
+    shortfallTag: bal.shortfallTag || '',
+    recommendedStationType: bal.recommendedStationType || 'none',
+    reachableStations: bal.reachableStations || [],
+    nearestSubstation: nearestSubstationInfo.value,
+  })
 })
 const stationCount = computed(() => relativeMetrics.value.pressure.stationCount)
 const stationsReady = computed(() => stationCount.value != null)
@@ -865,22 +897,22 @@ const periodLabel = computed(() => (
         </div>
       </section>
 
-      <!-- 1.5 单格本地供需能力快照（右侧色块直接区分直流快充 DC / 交流慢充 AC；详细分轨数值 Hover 展示） -->
-      <section class="drawer-section balance-section" :class="{ 'is-curtain-focus': props.demandCurtainOpen }" aria-label="单格本地供需快照">
+      <!-- 1.5 规划诊断卡（优先 10 分钟双通道 E2SFCA，非基准边长或无矩阵时诚实降级格内供需快照） -->
+      <section class="drawer-section balance-section" :class="{ 'is-curtain-focus': props.demandCurtainOpen }" aria-label="网格规划诊断卡">
         <div class="section-head">
           <h3 class="section-title" :title="demandServiceBalance.scopeLabel">
-            供需对照 · 本地能力
+            {{ demandServiceBalance.scope === 'e2sfca_10min' ? '规划诊断 · 10分路网' : '供需对照 · 格内快照' }}
           </h3>
           <div class="balance-head-actions">
             <span class="balance-tag" :class="`is-${demandServiceBalance.tone}`">
               {{ demandServiceBalance.tagLabel }}
             </span>
             <span
-              v-if="demandServiceBalance.status === 'balanced' && demandServiceBalance.structuralGapLabel"
+              v-if="demandServiceBalance.shortfallTag || (demandServiceBalance.status === 'balanced' && demandServiceBalance.structuralGapLabel)"
               class="balance-sub-tag"
-              :title="`总量充足（负荷 ${demandServiceBalance.capacityLoadPct ?? 0}%），结构短板：${demandServiceBalance.structuralGapLabel}`"
+              :title="`结构短板：${demandServiceBalance.shortfallTag || demandServiceBalance.structuralGapLabel}`"
             >
-              {{ demandServiceBalance.structuralGapLabel }}
+              {{ demandServiceBalance.shortfallTag || demandServiceBalance.structuralGapLabel }}
             </span>
             <button
               v-if="props.activeTab === 'demand'"
@@ -894,6 +926,17 @@ const periodLabel = computed(() => (
               {{ props.demandCurtainOpen ? '退卷帘' : '卷帘' }}
             </button>
           </div>
+        </div>
+
+        <div class="diag-scope-strip">
+          <span class="diag-scope-pill" :class="demandServiceBalance.scope === 'e2sfca_10min' ? 'is-network' : 'is-fallback'">
+            {{ demandServiceBalance.scope === 'e2sfca_10min' ? '10 分钟双通道 E2SFCA' : (demandServiceBalance.scopeLabel || '格内供需快照') }}
+          </span>
+          <span v-if="demandServiceBalance.scope === 'e2sfca_10min' && demandServiceBalance.reachableStationCount != null" class="diag-reach-text">
+            10分可达 {{ demandServiceBalance.reachableStationCount }} 站
+            <template v-if="demandServiceBalance.satisfaction != null"> · 保障 {{ Math.round(demandServiceBalance.satisfaction * 100) }}%</template>
+            <template v-if="demandServiceBalance.gapVehicles != null"> · 缺口 {{ demandServiceBalance.gapVehicles.toFixed(1) }} 辆</template>
+          </span>
         </div>
 
         <div
@@ -985,10 +1028,43 @@ const periodLabel = computed(() => (
             type="button"
             class="balance-siting-btn"
             :class="{ 'is-primary': demandServiceBalance.suggestSiting }"
-            @click="emit('open-grid-analysis', 'sites')"
+            @click="emit('open-grid-analysis', {
+              tab: 'sites',
+              focusGridId: props.selectedGrid?.gridId || '',
+              recommendedChannel: demandServiceBalance.recommendedStationType || '',
+              dayType: props.dayType,
+              timePeriod: props.timePeriod,
+            })"
           >
             {{ demandServiceBalance.suggestSiting ? '去此格选址' : '查看选址' }}
           </button>
+        </div>
+
+        <div v-if="planningRecommendation || nearestSubstationInfo" class="diag-action-note">
+          <strong v-if="planningRecommendation" class="diag-action-label">{{ planningRecommendation.label }}</strong>
+          <span v-if="planningRecommendation">{{ planningRecommendation.detail }}</span>
+          <span v-else-if="nearestSubstationInfo">最近变电站：{{ nearestSubstationInfo.name }}（直线约 {{ nearestSubstationInfo.distKm }} km）</span>
+        </div>
+
+        <div v-if="demandDecompositionRows.length" class="diag-why-box">
+          <button
+            type="button"
+            class="diag-why-toggle"
+            :aria-expanded="whyHighOpen"
+            @click="whyHighOpen = !whyHighOpen"
+          >
+            <span>为什么高 · 五类功能贡献拆解</span>
+            <span>{{ whyHighOpen ? '收起' : '展开' }}</span>
+          </button>
+          <ul v-if="whyHighOpen" class="diag-why-list">
+            <li v-for="row in demandDecompositionRows" :key="row.id" class="diag-why-row">
+              <span class="diag-why-name">
+                <i :style="{ backgroundColor: row.color }"></i>
+                <span>{{ row.label }}</span>
+              </span>
+              <strong>{{ row.vehicles.toFixed(1) }} 辆 ({{ row.sharePercent.toFixed(0) }}%)</strong>
+            </li>
+          </ul>
         </div>
       </section>
 
@@ -2688,6 +2764,131 @@ button.metric-item:focus-visible,
   font-size: 12px;
   line-height: 1.6;
   color: #64748b;
+}
+
+.diag-scope-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.diag-scope-pill {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.diag-scope-pill.is-network {
+  background: rgba(37, 99, 235, 0.12);
+  color: #1d4ed8;
+}
+
+.diag-scope-pill.is-fallback {
+  background: rgba(217, 119, 6, 0.14);
+  color: #b45309;
+}
+
+.diag-reach-text {
+  font-size: 11px;
+  color: #475569;
+  font-weight: 600;
+}
+
+.diag-action-note {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.035);
+  font-size: 11px;
+  line-height: 1.45;
+  color: #475569;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.diag-action-label {
+  color: #0f172a;
+  font-size: 11.5px;
+}
+
+.diag-why-box {
+  margin-top: 6px;
+  border-top: 1px dashed rgba(15, 23, 42, 0.08);
+  padding-top: 6px;
+}
+
+.diag-why-toggle {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  border: none;
+  background: transparent;
+  padding: 2px 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: #475569;
+  cursor: pointer;
+}
+
+.diag-why-list {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.diag-why-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+  color: #334155;
+}
+
+.diag-why-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.diag-why-name i {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+:global(:root[data-theme='dark']) .diag-scope-pill.is-network {
+  background: rgba(59, 130, 246, 0.22);
+  color: #93c5fd;
+}
+
+:global(:root[data-theme='dark']) .diag-scope-pill.is-fallback {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fcd34d;
+}
+
+:global(:root[data-theme='dark']) .diag-reach-text,
+:global(:root[data-theme='dark']) .diag-action-note,
+:global(:root[data-theme='dark']) .diag-why-toggle,
+:global(:root[data-theme='dark']) .diag-why-row {
+  color: #cbd5e1;
+}
+
+:global(:root[data-theme='dark']) .diag-action-note {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+:global(:root[data-theme='dark']) .diag-action-label {
+  color: #f1f5f9;
 }
 
 </style>

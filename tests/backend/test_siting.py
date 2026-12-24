@@ -598,3 +598,76 @@ def test_shared_bounded_capacity_fixture_matches_backend():
         assert data["exact"]["optimal"] is exp["exact_optimal"], tc["id"]
         assert data["comparison"]["is_greedy_optimal"] is exp["is_greedy_optimal"], tc["id"]
 
+
+def test_capacity_gap_dc_ac_channel_matching_and_conservation():
+    """快慢充通道独立守恒：纯快充站不消减纯慢充缺口，重叠候选不超原格各通道缺口。"""
+    body = {
+        "mode": "capacity_gap",
+        "threshold_minutes": 10.0,
+        "max_stations": 2,
+        "grids": [
+            {
+                "grid_id": "H_AC",
+                "demand": 100.0,
+                "baseline_travel_minutes": None,
+                "baseline_satisfaction": 0.0,
+                "is_blind": True,
+                "dc_gap": 0.0,
+                "ac_gap": 100.0,
+            },
+            {
+                "grid_id": "H_DC",
+                "demand": 60.0,
+                "baseline_travel_minutes": None,
+                "baseline_satisfaction": 0.0,
+                "is_blind": True,
+                "dc_gap": 60.0,
+                "ac_gap": 0.0,
+            },
+        ],
+        "candidates": [
+            {
+                "candidate_id": "C_DC_ONLY",
+                "travel_minutes_by_grid": {"H_AC": 2.0, "H_DC": 25.0},
+                "service_capacity_vehicles": 90.0,
+                "dc_service_capacity_vehicles": 90.0,
+                "ac_service_capacity_vehicles": 0.0,
+            },
+            {
+                "candidate_id": "C_AC_ONLY",
+                "travel_minutes_by_grid": {"H_AC": 2.0, "H_DC": 2.0},
+                "service_capacity_vehicles": 40.0,
+                "dc_service_capacity_vehicles": 0.0,
+                "ac_service_capacity_vehicles": 40.0,
+            },
+            {
+                "candidate_id": "C_MIXED",
+                "travel_minutes_by_grid": {"H_AC": 2.0, "H_DC": 2.0},
+                "service_capacity_vehicles": 80.0,
+                "dc_service_capacity_vehicles": 50.0,
+                "ac_service_capacity_vehicles": 30.0,
+            },
+        ],
+    }
+    resp = client.post("/api/siting/optimize", json=body)
+    assert resp.status_code == 200
+    data = resp.json()
+    greedy = data["greedy"]
+    assert greedy["channel_matched"] is True
+    assert greedy["selected_candidate_ids"] == ["C_MIXED", "C_AC_ONLY"]
+    assert "C_DC_ONLY" not in greedy["selected_candidate_ids"]
+    assert greedy["dc_gain"] == 50.0
+    assert greedy["ac_gain"] == 70.0
+    assert greedy["added_covered_demand"] == 120.0
+    assert greedy["remaining_uncovered_demand"] == 40.0
+
+    # 仅提交纯快充候选覆盖纯慢充缺口时，增益严格为 0 且不选中
+    dc_only_resp = client.post(
+        "/api/siting/optimize",
+        json={**body, "candidates": [body["candidates"][0]]},
+    )
+    assert dc_only_resp.status_code == 200
+    assert dc_only_resp.json()["greedy"]["selected_candidate_ids"] == []
+    assert dc_only_resp.json()["greedy"]["added_covered_demand"] == 0.0
+
+

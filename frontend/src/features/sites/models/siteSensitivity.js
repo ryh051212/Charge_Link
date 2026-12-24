@@ -753,6 +753,19 @@ export function buildSavedPlansComparison(plans = [], regionLabelMap = {}) {
     const estimatedTransformer = toFiniteOrNull(metrics.totalTransformerKva)
       ?? (allKvaKnown ? kvaValues.reduce((sum, v) => sum + v, 0) : null)
 
+    const totalCapexWan = toFiniteOrNull(metrics.totalCapexWan)
+    const gainedDemand = toFiniteOrNull(metrics.gainedDemand)
+      ?? (
+        toFiniteOrNull(snap.coverage?.demand?.after) !== null
+        && toFiniteOrNull(snap.coverage?.demand?.before) !== null
+          ? Math.max(0, snap.coverage.demand.after - snap.coverage.demand.before)
+          : null
+      )
+    const gapPer10kWan = toFiniteOrNull(metrics.gapPer10kWan)
+      ?? (gainedDemand !== null && totalCapexWan !== null && totalCapexWan > 0
+        ? roundTo(gainedDemand / totalCapexWan, 3)
+        : null)
+
     return {
       id: plan.id,
       snapshot: snap,
@@ -766,7 +779,8 @@ export function buildSavedPlansComparison(plans = [], regionLabelMap = {}) {
       afterCoveragePct: afterCovPct,
       addedCoveragePct: addedCovPct,
       blindClearedCount: toFiniteOrNull(metrics.blindClearedCount),
-      totalCapexWan: toFiniteOrNull(metrics.totalCapexWan),
+      totalCapexWan,
+      gapPer10kWan,
       totalTransformerKva: estimatedTransformer,
       paybackYears: toFiniteOrNull(metrics.paybackYears),
       optimalityGapRatePct: toFiniteOrNull(metrics.optimalityGapRatePct),
@@ -784,6 +798,7 @@ export function buildSavedPlansComparison(plans = [], regionLabelMap = {}) {
     { key: 'addedCoveragePct', label: '覆盖净增益', format: v => (v !== null ? `+${v.toFixed(1)} 个百分点` : '—'), prefer: 'max' },
     { key: 'blindClearedCount', label: '盲区清零网格', format: v => (v !== null ? `${Math.round(v)} 格` : '—'), prefer: 'max' },
     { key: 'totalCapexWan', label: '估算总投资', format: v => (v !== null ? `${v.toFixed(1)} 万元` : '—'), prefer: 'min' },
+    { key: 'gapPer10kWan', label: '每万元消减缺口量（辅助）', format: v => (v !== null ? `${v.toFixed(2)} 辆/万` : '待核'), prefer: null },
     { key: 'totalTransformerKva', label: '新增配变负荷', format: v => (v !== null ? `${Math.round(v)} kVA` : '—'), prefer: 'min' },
     { key: 'paybackYears', label: '静态回本周期', format: v => (v !== null ? `${v.toFixed(1)} 年` : '—'), prefer: 'min' },
     {

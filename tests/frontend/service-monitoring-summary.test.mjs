@@ -176,13 +176,13 @@ test('buildPeriodEfficiencySummary computes inside-boundary supply and never fab
   assert.equal(morningEff.inServicePowerKw, 1920)
   assert.equal(morningEff.gunRatioPct, 29.6)
 
-  // S2 路网未接入前，泰森区与平均到站时长必须明确标注未接入且数值为 null
+  // 路网标注未就绪时，必须明确标注暂无路网矩阵且数值为 null（不再残留「待接 S2」）
   assert.equal(morningEff.voronoiStatus.ready, false)
-  assert.equal(morningEff.voronoiStatus.label, '10 分钟路网泰森区')
-  assert.equal(morningEff.voronoiStatus.statusText, '待接 S2')
+  assert.equal(morningEff.voronoiStatus.label, '10 分钟路网覆盖')
+  assert.equal(morningEff.voronoiStatus.statusText, '暂无路网矩阵')
   assert.equal(morningEff.avgTravelMinutes, null)
   assert.equal(morningEff.avgTravelStatus.ready, false)
-  assert.match(morningEff.avgTravelStatus.displayValue, /S2/)
+  assert.equal(morningEff.avgTravelStatus.displayValue, '暂无路网矩阵')
 
   // 20:00：4S 店闭站后在服站 2→1、在服枪数 16→12
   const nightEff = buildPeriodEfficiencySummary(stations, 20)
@@ -216,7 +216,7 @@ test('buildMonitoringAlerts reflects real load thresholds, prioritizes off-hours
   assert.equal(morningAlerts.items[2].kind, 'blind_spot')
   assert.equal(morningAlerts.items[2].pendingS2, true)
   assert.equal(morningAlerts.items[2].isActiveAlert, false)
-  assert.match(morningAlerts.items[2].statusText, /S2/)
+  assert.equal(morningAlerts.items[2].statusText, '暂无路网矩阵')
 
   // 工作日 18:00 高峰：全区均值越过 85% 警戒线，触发高负荷 + 闭站退出共 2 项
   const peakAlerts = buildMonitoringAlerts({ stations, hourlyCapacityVehicles, dayType: 'weekday', activeHour: 18 })

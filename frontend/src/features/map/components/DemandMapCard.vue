@@ -159,6 +159,10 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  demandMapMetric: {
+    type: String,
+    default: 'index',
+  },
   demandActiveGapTier: {
     type: String,
     default: '',
@@ -406,6 +410,9 @@ demandLayers = useDemandMapLayers({
   getSiteShowDemandHex: () => siteLayers?.siteShowDemandHex.value ?? false,
   getLocating: () => locating.value,
   userLocationWgs84: userLocationWgs84Proxy,
+  demandMapMetric: () => props.demandMapMetric,
+  demandActiveGapTier: () => props.demandActiveGapTier,
+  demandGapSummary: () => props.demandGapSummary,
   fitDistrictBounds,
   emitSelectGrid: summary => emit('select-grid', summary),
   updateSelectedGridProjection,
@@ -2255,15 +2262,32 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <div v-else-if="showDemandScale && !props.demandCurtainOpen" class="atlas-top-pill demand-scale-guide" role="group" aria-label="需求指数读图指南">
-        <strong>相对需求指数</strong>
-        <template v-if="demandSnapshot?.poisLoaded">
-          <span>低</span>
-          <span class="demand-heat-bar" :style="{ background: demandScaleGradient }" aria-hidden="true"></span>
-          <span>高</span>
+      <div v-else-if="showDemandScale && !props.demandCurtainOpen" class="atlas-top-pill demand-scale-guide" role="group" aria-label="需求分析地图图例">
+        <template v-if="props.demandMapMetric === 'gap'">
+          <strong>供需缺口</strong>
+          <span class="demand-cat-chip"><i style="background:#ea580c"></i>G1 盲区</span>
+          <span class="demand-cat-chip"><i style="background:#f59e0b"></i>G2 低供</span>
+          <span class="demand-cat-chip"><i style="background:#16a34a"></i>G4 达标</span>
+          <span class="demand-cat-chip"><i style="background:#cbd5e1"></i>G0/低需</span>
+          <span class="demand-scale-scenario">{{ props.demandGapSummary?.scopeLabel || demandScaleScenario }}</span>
         </template>
-        <span v-else role="status">{{ poiError ? '暂不可用' : '计算中…' }}</span>
-        <span class="demand-scale-scenario">{{ demandScaleScenario }}</span>
+        <template v-else-if="props.demandMapMetric === 'charge_mix'">
+          <strong>快慢充错配</strong>
+          <span class="demand-cat-chip"><i style="background:#4f46e5"></i>缺快充</span>
+          <span class="demand-cat-chip"><i style="background:#0d9488"></i>缺慢充</span>
+          <span class="demand-cat-chip"><i style="background:#be123c"></i>双缺</span>
+          <span class="demand-scale-scenario">{{ props.demandGapSummary?.scopeLabel || demandScaleScenario }}</span>
+        </template>
+        <template v-else>
+          <strong>相对需求指数</strong>
+          <template v-if="demandSnapshot?.poisLoaded">
+            <span>低</span>
+            <span class="demand-heat-bar" :style="{ background: demandScaleGradient }" aria-hidden="true"></span>
+            <span>高</span>
+          </template>
+          <span v-else role="status">{{ poiError ? '暂不可用' : '计算中…' }}</span>
+          <span class="demand-scale-scenario">{{ demandScaleScenario }}</span>
+        </template>
       </div>
 
       <div v-if="activeGridOrigin" class="atlas-top-pill grid-origin-pill" role="group" aria-label="跨模块需求网格定位">
@@ -5016,5 +5040,21 @@ onBeforeUnmount(() => {
 :global(.cl-ops-map-tag.is-sites) {
   background: rgba(194, 65, 12, 0.94);
   color: #fff7ed;
+}
+
+.demand-cat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: inherit;
+  white-space: nowrap;
+}
+
+.demand-cat-chip i {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  display: inline-block;
 }
 </style>

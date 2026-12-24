@@ -100,7 +100,8 @@ const waitSummaryText = computed(() => {
       <div class="s3d-title-row">
         <strong class="s3d-name" :title="props.station.name">{{ props.station.name }}</strong>
       </div>
-      <div v-if="props.station.hostBuildingName || props.station.offsetM" class="s3d-submeta">
+      <div v-if="props.station.markerOnly" class="s3d-submeta">未确认可用站坪，仅显示原始点位</div>
+      <div v-else-if="props.station.hostBuildingName || props.station.offsetM" class="s3d-submeta">
         <span v-if="props.station.hostBuildingName">{{ props.station.hostBuildingName }}</span>
         <span v-if="props.station.offsetM">布局偏移约 {{ props.station.offsetM }} m · 保留原坐标</span>
       </div>

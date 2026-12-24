@@ -1,5 +1,6 @@
 import { hourToTimePeriod } from '../../map/models/gridDemand.js'
 import { computeDistrictServiceCapacity } from './serviceCapacity.js'
+import { estimateQueueWaitMinutes } from './serviceQueueModel.js'
 import {
   computeDualChannelTwoStepAccess,
   DEFAULT_ACCESS_THRESHOLD_MIN,
@@ -13,9 +14,11 @@ const DEMAND_PENDING = '全区均值估算（待加载网格需求）'
 
 // 路网矩阵使用基准分析网格，不可用展示网格、几何距离或最近站字段替代。
 // 与需求分析、新增选址共用 computeDualChannelTwoStepAccess()（双通道 E2SFCA），DC/AC 各自独立守恒、互不虚抵。
+// 排队反馈默认关闭（enableQueueFeedback=false）；开启时仅在纯车程可达站之间阻尼调整分流权重，不改变 10 分钟路网可达集合。
 export function computeStationServiceLoads({
   stations, dayType = 'weekday', timePeriod = 'morning', demandSnapshot, stationMinutesByGrid,
   reliabilityById, utilizationFactor, queueMinutesByStationId = null,
+  enableQueueFeedback = false, queueFeedbackMode = null, queueDamping = 0.5,
   decayMode = 'e2sfca', highDemandPercentile = DEFAULT_HIGH_DEMAND_PERCENTILE,
   channel = 'combined', trafficFactor = 1,
 }) {
@@ -41,7 +44,7 @@ export function computeStationServiceLoads({
   const result = {
     byId, dayType, timePeriod, hourlyCapacityVehicles: supply.hourlyCapacityVehicles,
     source: 'district', sourceLabel: MATRIX_PENDING, unassignedVehicles: null,
-    twoStepAccess: null,
+    twoStepAccess: null, queueFeedbackApplied: false, queueMinutesByStationId: null,
   }
   if (!stationMinutesByGrid || !Object.keys(stationMinutesByGrid).length) return result
   const grids = demandSnapshot?.detailsByGridId
@@ -54,16 +57,62 @@ export function computeStationServiceLoads({
   if (!hasMatchingGridRoutes(grids, stationMinutesByGrid)) return result
 
   const scaledRoutes = scaleStationMinutesByGrid(stationMinutesByGrid, trafficFactor)
-  const twoStepAccess = computeDualChannelTwoStepAccess({
+  let twoStepAccess = computeDualChannelTwoStepAccess({
     grids,
     stations: supply.stationCapacities,
     stationMinutesByGrid: scaledRoutes,
     queueMinutesByStationId,
+    queueFeedbackMode: queueFeedbackMode ?? (queueMinutesByStationId ? 'reweight_reachable' : 'effective_time'),
+    queueDamping,
     thresholdMinutes: DEFAULT_ACCESS_THRESHOLD_MIN,
     decayMode,
     highDemandPercentile,
     channel,
   })
+
+  let appliedQueueMap = queueMinutesByStationId || null
+  let queueFeedbackApplied = Boolean(queueMinutesByStationId && Object.keys(queueMinutesByStationId).length)
+
+  if (enableQueueFeedback && !queueMinutesByStationId) {
+    const derivedQueue = {}
+    let hasPositiveQueue = false
+    for (const [stationId, row] of byId) {
+      const accessRow = twoStepAccess.stationById?.get(stationId)
+      if (!accessRow || accessRow.loadPct === null) continue
+      const bd = row.capacityBreakdown
+      const q = estimateQueueWaitMinutes({
+        isOpen: true,
+        statusKey: 'available',
+        currentLoadPct: accessRow.loadPct,
+        dcGuns: bd?.dcGuns ?? null,
+        acGuns: bd?.acGuns ?? null,
+        effectiveGuns: bd?.effectiveGuns ?? null,
+        dcGunRatedKw: bd?.dcGunRatedKw ?? null,
+        acGunRatedKw: bd?.acGunRatedKw ?? null,
+      })
+      const mins = q.rawEstimatedMinutes ?? q.estimatedMinutes
+      if (typeof mins === 'number' && Number.isFinite(mins) && mins > 0) {
+        derivedQueue[stationId] = mins
+        hasPositiveQueue = true
+      }
+    }
+    appliedQueueMap = derivedQueue
+    queueFeedbackApplied = true
+    if (hasPositiveQueue) {
+      twoStepAccess = computeDualChannelTwoStepAccess({
+        grids,
+        stations: supply.stationCapacities,
+        stationMinutesByGrid: scaledRoutes,
+        queueMinutesByStationId: derivedQueue,
+        queueFeedbackMode: 'reweight_reachable',
+        queueDamping,
+        thresholdMinutes: DEFAULT_ACCESS_THRESHOLD_MIN,
+        decayMode,
+        highDemandPercentile,
+        channel,
+      })
+    }
+  }
 
   for (const [stationId, row] of byId) {
     const accessRow = twoStepAccess.stationById?.get(stationId)
@@ -85,6 +134,8 @@ export function computeStationServiceLoads({
     sourceLabel: decayMode === 'uniform' ? '10 分钟路网分配 · 时段负荷' : '10 分钟 E2SFCA 路网分配 · 时段负荷',
     unassignedVehicles: twoStepAccess.unassignedVehicles ?? null,
     twoStepAccess,
+    queueFeedbackApplied,
+    queueMinutesByStationId: appliedQueueMap,
   }
 }
 

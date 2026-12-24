@@ -18,6 +18,7 @@ import {
   buildTopDemandGrids,
   DAY_TYPE_LABELS,
   getGridDemandDetail,
+  resolveDemandHexFillStyle,
   TIME_PERIOD_LABELS,
 } from '../models/gridDemand.js'
 import { buildHexZoneSectorsGeoJSON, enrichHexGridFor3D } from '../models/map3dStyle.js'
@@ -88,6 +89,9 @@ export function useDemandMapLayers({
   getSiteShowDemandHex,
   getLocating,
   userLocationWgs84,
+  demandMapMetric = () => 'index',
+  demandActiveGapTier = () => '',
+  demandGapSummary = () => null,
   fitDistrictBounds,
   emitSelectGrid,
   updateSelectedGridProjection,
@@ -370,14 +374,25 @@ export function useDemandMapLayers({
 
     const isDark = Boolean(darkTheme())
     const isDarkBasemap = getIsDarkBasemapActive()
-    const baseFill = getHexDemandFillStyle(demandIndex, { darkTheme: isDark })
+    const indexFill = getHexDemandFillStyle(demandIndex, { darkTheme: isDark })
+    const metric = isDemandTab.value ? (demandMapMetric?.() || 'index') : 'index'
+    const activeTier = isDemandTab.value ? (demandActiveGapTier?.() || '') : ''
+    const gapSummary = demandGapSummary?.() || null
+    const balance = gapSummary?.byGridId instanceof Map && gridId ? gapSummary.byGridId.get(gridId) : null
+    const resolvedFill = resolveDemandHexFillStyle({
+      indexFill,
+      balance,
+      metric,
+      activeGapTier: activeTier,
+      darkTheme: isDark,
+    })
     const isSelected = selectedGrid()?.gridId === gridId
     const isHovered = hoverGridId === gridId
 
     if (isSelected) {
       return {
-        fillColor: baseFill.fillColor,
-        fillOpacity: is3DMode.value ? 0.26 : Math.max(baseFill.fillOpacity, 0.46),
+        fillColor: resolvedFill.fillColor,
+        fillOpacity: is3DMode.value ? 0.26 : Math.max(resolvedFill.fillOpacity, 0.48),
         strokeColor: (isDark ? '#10e8a0' : '#4f46e5'),
         strokeWeight: 2.8,
         strokeOpacity: 0.98,
@@ -388,24 +403,27 @@ export function useDemandMapLayers({
 
     if (isHovered) {
       return {
-        fillColor: baseFill.fillColor,
-        fillOpacity: Math.max(baseFill.fillOpacity, 0.36),
+        fillColor: resolvedFill.fillColor,
+        fillOpacity: Math.max(resolvedFill.fillOpacity, 0.38),
         strokeColor: (isDark ? '#34f5b5' : (isDarkBasemap ? '#a5b4fc' : '#4f46e5')),
         strokeWeight: 1.8,
         strokeOpacity: 0.92,
-        strokeStyle: 'solid',
+        strokeStyle: resolvedFill.strokeStyle,
         zIndex: 30,
       }
     }
 
+    const defaultStroke = isDark ? 'rgba(255, 255, 255, 0.16)' : (isDarkBasemap ? '#cbd5e1' : '#64748b')
     return {
-      fillColor: baseFill.fillColor,
-      fillOpacity: baseFill.fillOpacity,
-      strokeColor: isDark ? 'rgba(255, 255, 255, 0.16)' : (isDarkBasemap ? '#cbd5e1' : '#64748b'),
-      strokeWeight: 1,
-      strokeOpacity: isDark ? 0.52 : (isDarkBasemap ? 0.45 : 0.28),
-      strokeStyle: 'solid',
-      zIndex: 20,
+      fillColor: resolvedFill.fillColor,
+      fillOpacity: resolvedFill.fillOpacity,
+      strokeColor: resolvedFill.isDimmed ? defaultStroke : (resolvedFill.strokeColor || defaultStroke),
+      strokeWeight: resolvedFill.isHighlighted ? 1.55 : 1,
+      strokeOpacity: resolvedFill.isDimmed
+        ? 0.18
+        : (resolvedFill.isHighlighted ? 0.88 : (isDark ? 0.52 : (isDarkBasemap ? 0.45 : 0.28))),
+      strokeStyle: resolvedFill.strokeStyle,
+      zIndex: resolvedFill.isHighlighted ? 26 : 20,
     }
   }
 
@@ -931,7 +949,7 @@ export function useDemandMapLayers({
     calloutOpen.value = false
   }
 
-  watch(demandSnapshot, () => {
+  watch([demandSnapshot, () => demandMapMetric?.(), () => demandActiveGapTier?.(), () => demandGapSummary?.()], () => {
     syncHexDemandColors()
   })
 

@@ -4,6 +4,7 @@ import { evaluateSiteSelectionPoint, fetchDistrictBuildableOverview, fetchSiteSe
 import { applyLiveTrafficToSitingData, scaleTravelMinutesMap } from '../../service/models/liveClock.js'
 import { DEFAULT_HIGH_DEMAND_PERCENTILE } from '../../service/models/twoStepAccess.js'
 import { pointInPolygonRings } from '../../map/models/hexGrid.js'
+import { getGridChargingStartsByPeriod } from '../../map/models/gridDemand.js'
 import {
   buildCandidateImpactSummary,
   buildComparisonPlans,
@@ -13,6 +14,7 @@ import {
   buildSiteExportPayload,
   attachStationReliability,
   compareSitingSolvers,
+  computeGapReductionPer10kWan,
   computeSiteTwoStepAccess,
   computeStationConfigMetrics,
   DEFAULT_SITE_STATION_CLEARANCE_M,
@@ -46,6 +48,7 @@ import {
   computePlanStationRelief,
   computeSpatialCoverageAndEquity,
   DEFAULT_FINANCE_ASSUMPTIONS,
+  evaluatePlanAcrossScenarios,
   PLAN_FINANCE_SCENARIOS,
 } from '../models/sitePostImpact.js'
 import {
@@ -432,12 +435,20 @@ export function useSiteWorkspace({
         unit: evaluation.demandUnitLabel,
       })
     }
-    return siteZoneCandidatesBase.value.map(candidate => ({
-      ...candidate,
-      serviceCapacityVehicles: siteCandidateResources.value[candidate.id]?.serviceCapacityVehicles ?? null,
-      capacityPending: Boolean(siteCandidateResources.value[candidate.id]?.capacityPending),
-      gains: gains.get(candidate.id),
-    }))
+    return siteZoneCandidatesBase.value.map(candidate => {
+      const res = siteCandidateResources.value[candidate.id]
+      const g = gains.get(candidate.id)
+      const totalGain = g ? (g.blindGain + (g.capacityGapGain || 0) + g.replacementGain) : null
+      return {
+        ...candidate,
+        serviceCapacityVehicles: res?.serviceCapacityVehicles ?? null,
+        dcServiceCapacityVehicles: res?.dcServiceCapacityVehicles ?? null,
+        acServiceCapacityVehicles: res?.acServiceCapacityVehicles ?? null,
+        capacityPending: Boolean(res?.capacityPending),
+        gapPer10kWan: computeGapReductionPer10kWan(totalGain, res?.capexWan ?? null),
+        gains: g,
+      }
+    })
   })
 
   const siteSolverConstraints = computed(() => ({
@@ -835,6 +846,9 @@ export function useSiteWorkspace({
       dayType: dayType.value,
       timePeriod: timePeriod.value,
       travelLimitMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
+      stationMinutesByGrid: siteStationTravel.value,
+      trafficFactor: liveTrafficFactor.value,
+      longReliabilityById: longReliabilityById.value,
     })
   }
 
@@ -869,6 +883,9 @@ export function useSiteWorkspace({
       stations: stationContext.stations,
       dayType: dayType.value,
       timePeriod: timePeriod.value,
+      stationMinutesByGrid: siteStationTravel.value,
+      trafficFactor: liveTrafficFactor.value,
+      longReliabilityById: longReliabilityById.value,
     })
   })
 
@@ -1097,6 +1114,14 @@ export function useSiteWorkspace({
       ? invest.paybackYears
       : (Number.isFinite(decision?.finance?.dynamicPaybackYears) ? decision.finance.dynamicPaybackYears : null)
 
+    const totalCapexWanVal = Number.isFinite(invest?.totalCapexWan)
+      ? invest.totalCapexWan
+      : (Number.isFinite(decision?.finance?.totalCapexWan) ? decision.finance.totalCapexWan : null)
+    const gainedDemandVal = Number.isFinite(siteActivePlan.value.evaluation.gainedDemand)
+      ? siteActivePlan.value.evaluation.gainedDemand
+      : null
+    const gapPer10kWanVal = computeGapReductionPer10kWan(gainedDemandVal, totalCapexWanVal)
+
     return {
       regionId: activeRegionId.value,
       scenario: `${dayType.value}_${timePeriod.value}`,
@@ -1111,6 +1136,9 @@ export function useSiteWorkspace({
           ...siteActivePlan.value.evaluation.coverage,
           mode: siteActivePlan.value.evaluation.sitingMode || siteSitingMode.value,
           boundedCapacity: Boolean(siteActivePlan.value.evaluation.boundedCapacity),
+          channel: siteAccessChannel.value,
+          channelMatched: Boolean(siteActivePlan.value.evaluation.channelMatched),
+          modelVersion: 'cl-rfc-27-v1',
           highDemandPercentile: siteHighDemandPercentile.value,
           gClassCounts: siteTwoStepAccess.value?.gClassCounts ? { ...siteTwoStepAccess.value.gClassCounts } : null,
           reliabilityPending: Boolean(siteReliabilityNotice.value),
@@ -1153,9 +1181,9 @@ export function useSiteWorkspace({
           afterGini: Number.isFinite(spatial?.afterGini) ? spatial.afterGini : null,
           giniDelta: Number.isFinite(spatial?.giniDelta) ? spatial.giniDelta : null,
           savedJourneyMin: Number.isFinite(decision?.journey?.savedTotalMin) ? decision.journey.savedTotalMin : null,
-          totalCapexWan: Number.isFinite(invest?.totalCapexWan)
-            ? invest.totalCapexWan
-            : (Number.isFinite(decision?.finance?.totalCapexWan) ? decision.finance.totalCapexWan : null),
+          totalCapexWan: totalCapexWanVal,
+          gainedDemand: gainedDemandVal,
+          gapPer10kWan: gapPer10kWanVal,
           totalTransformerKva: totalTransformerKva > 0 ? totalTransformerKva : null,
           dailyAddedKwh,
           annualNetRevenueWan,
@@ -2345,8 +2373,190 @@ export function useSiteWorkspace({
     { immediate: true },
   )
 
+  // 同一组合 8 情景全时段校验（按需触发，复用 siteScenarioCache，自动取消旧请求）
+  const siteEightScenarioData = shallowRef(null)
+  const siteEightScenarioLoading = ref(false)
+  const siteEightScenarioError = ref('')
+  let eightScenarioController = null
+
+  function cancelEightScenarioCheck() {
+    eightScenarioController?.abort()
+    eightScenarioController = null
+    siteEightScenarioLoading.value = false
+  }
+
+  async function handleRunEightScenarioCheck() {
+    const candidates = sitePlanCandidates.value
+    const zone = siteActiveZone.value
+    if (!zone || candidates.length === 0) return
+    cancelEightScenarioCheck()
+    const controller = new AbortController()
+    eightScenarioController = controller
+    siteEightScenarioLoading.value = true
+    siteEightScenarioError.value = ''
+    const regionId = activeRegionId.value
+    const candidateKey = JSON.stringify(candidates.map(c => c.id))
+    try {
+      const entries = await Promise.all(PLAN_FINANCE_SCENARIOS.map(async ({ key }) => {
+        const cacheKey = `${regionId}::${key}`
+        let data = siteScenarioCache.get(cacheKey)
+        if (!data) {
+          data = await fetchSiteSelectionScenario(key, { region: regionId, signal: controller.signal })
+          if (!controller.signal.aborted && regionId === activeRegionId.value) {
+            siteScenarioCache.set(cacheKey, data)
+          }
+        }
+        const travelMinutes = { ...data.candidateTravelMinutes }
+        for (const cand of candidates) {
+          if (cand.sourceType !== 'custom_map_pick') continue
+          const cached = siteCustomTravelById.value[cand.id]
+          if (cached?.scenarioKey === key) {
+            travelMinutes[cand.id] = cached.minutes
+          }
+        }
+        return [key, { gridBaselines: data.gridBaselines, candidateTravelMinutes: travelMinutes }]
+      }))
+      if (controller.signal.aborted || regionId !== activeRegionId.value) return
+      siteEightScenarioData.value = {
+        regionId,
+        candidateKey,
+        scenariosByKey: Object.fromEntries(entries),
+      }
+    } catch (error) {
+      if (controller.signal.aborted) return
+      siteEightScenarioError.value = error?.message || '8 情景全时段校验拉取失败'
+    } finally {
+      if (eightScenarioController === controller) {
+        siteEightScenarioLoading.value = false
+        eightScenarioController = null
+      }
+    }
+  }
+
+  const siteEightScenarioCheck = computed(() => {
+    const zone = siteActiveZone.value
+    const candidates = sitePlanCandidates.value
+    if (!zone || candidates.length === 0) return null
+    const candidateKey = JSON.stringify(candidates.map(c => c.id))
+    let scenariosByKey = null
+    if (siteEightScenarioData.value?.regionId === activeRegionId.value && siteEightScenarioData.value?.candidateKey === candidateKey) {
+      scenariosByKey = siteEightScenarioData.value.scenariosByKey
+    } else if (planFinanceRoutes.value?.status === 'ready' && planFinanceRoutes.value?.candidateKey === planFinanceCandidateKey.value) {
+      scenariosByKey = planFinanceRoutes.value.scenarios
+    } else {
+      const partial = {}
+      for (const { key } of PLAN_FINANCE_SCENARIOS) {
+        const cached = siteScenarioCache.get(`${activeRegionId.value}::${key}`)
+        if (cached) {
+          partial[key] = {
+            gridBaselines: cached.gridBaselines,
+            candidateTravelMinutes: cached.candidateTravelMinutes,
+          }
+        }
+      }
+      if (Object.keys(partial).length > 0) scenariosByKey = partial
+    }
+    if (!scenariosByKey) return null
+
+    const demandSnapshot = siteAnalysis.value?.demandSnapshot || null
+    const details = demandSnapshot?.detailsByGridId instanceof Map ? demandSnapshot.detailsByGridId : null
+    const demandByScenario = {}
+    for (const { key, dayType: scDay, timePeriod: scPeriod } of PLAN_FINANCE_SCENARIOS) {
+      const map = {}
+      if (details) {
+        for (const gid of zone.gridIds || []) {
+          const detail = details.get(gid)
+          const starts = detail ? getGridChargingStartsByPeriod(detail, scDay, { vehicleScaleFactor: demandSnapshot.vehicleScaleFactor }) : null
+          const val = starts?.[scPeriod]
+          if (typeof val === 'number' && Number.isFinite(val)) {
+            map[gid] = val
+          } else if (scDay === dayType.value && scPeriod === timePeriod.value && Number.isFinite(siteDemandByGridId.value?.[gid])) {
+            map[gid] = siteDemandByGridId.value[gid]
+          }
+        }
+      }
+      demandByScenario[key] = map
+    }
+
+    return evaluatePlanAcrossScenarios({
+      selectedCandidateIds: candidates.map(c => c.id),
+      candidates: siteZoneCandidates.value,
+      zoneGridIds: zone.gridIds || [],
+      scenariosByKey,
+      demandByScenario,
+      twoStepAccessByScenario: { [siteScenarioKey.value]: siteTwoStepAccess.value },
+      resourceByCandidateId: siteCandidateResources.value,
+      sitingMode: siteSitingMode.value,
+      travelLimitMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
+    })
+  })
+
+  // 跨模块带参数直达新增选址：同步日型/时段、预置推荐站型与快慢充通道、定位目标网格或过载老站周边
+  function handleJumpToSitingWithParams(params = {}) {
+    if (!params || typeof params !== 'object') {
+      selectTab('sites')
+      return
+    }
+    if (params.dayType === 'weekday' || params.dayType === 'weekend') {
+      dayType.value = params.dayType
+    }
+    if (typeof params.timePeriod === 'string' && params.timePeriod) {
+      changeTimePeriod(params.timePeriod)
+    }
+
+    const rec = params.recommendedChannel || params.recommendedStationType || ''
+    let presetLabel = ''
+    if (rec === 'dc_fast' || rec === 'dc') {
+      siteAccessChannel.value = 'dc'
+      siteStationConfig.value = computeStationConfigMetrics({ tier: 'standard', gunCount: 10, gunPowerKw: 120 })
+      presetLabel = '直流快充站（10 枪 120kW）'
+    } else if (rec === 'ac_slow' || rec === 'ac') {
+      siteAccessChannel.value = 'ac'
+      siteStationConfig.value = computeStationConfigMetrics({ tier: 'ac_community', gunCount: 12, gunPowerKw: 7 })
+      presetLabel = '交流慢充站（12 枪 7kW）'
+    } else if (rec === 'mixed') {
+      siteAccessChannel.value = 'combined'
+      siteStationConfig.value = computeStationConfigMetrics({ tier: 'mixed_standard', gunCount: 12, gunPowerKw: 120 })
+      presetLabel = '交直流混合站（6 快 + 6 慢）'
+    } else {
+      siteAccessChannel.value = 'combined'
+    }
+
+    if (params.focusGridId) {
+      siteActiveBlankSpotGridId.value = String(params.focusGridId)
+    }
+    const targetName = params.focusGridId
+      ? `网格 ${params.focusGridId}`
+      : (params.focusStationName ? `过载站「${params.focusStationName}」周边` : '目标片区')
+    sitePickHint.value = presetLabel
+      ? `已定位 ${targetName} · 预置${presetLabel}`
+      : `已定位 ${targetName}，可查看周边候选或发起圈选`
+
+    siteMapMode.value = 'demand_gap'
+    siteLeftIslandOpen.value = true
+    selectTab('sites')
+
+    const coords = Array.isArray(params.coordinates) && params.coordinates.length >= 2 ? params.coordinates : null
+    nextTick(() => {
+      // 若已有匹配该网格或距目标点最近的候选站，优先选中并聚焦
+      const matched = params.focusGridId
+        ? siteZoneCandidates.value.find(c => String(c.gridId) === String(params.focusGridId) && c.feasible !== false)
+        : null
+      if (matched) {
+        siteSelectedCandidateId.value = matched.id
+        siteDrawerOpen.value = true
+        demandMapRef.value?.focusSiteCandidate?.(matched)
+        return
+      }
+      if (coords) {
+        demandMapRef.value?.focusSiteCandidate?.({ coordinates: coords })
+      }
+    })
+  }
+
   function cancelSiteRequests() {
     cancelPlanRestore()
+    cancelEightScenarioCheck()
     greedySitingController?.abort()
     greedySitingController = null
     siteFetchSeq += 1
@@ -2368,6 +2578,8 @@ export function useSiteWorkspace({
     cancelSuggestionRequests()
     if (reloadSuggestions) void loadSiteSuggestions()
     siteScenarioCache.clear()
+    siteEightScenarioData.value = null
+    siteEightScenarioError.value = ''
     sitePickError.value = ''
     sitePickHint.value = ''
     siteError.value = ''
@@ -2417,6 +2629,8 @@ export function useSiteWorkspace({
     siteSelectedCandidateImpact, sitePostImpact, sitePlanSingleImpact, sitePlanStationRelief,
     sitePlanInvestment, siteActivePlanSpatialImpact, profileWorkspaceSummary, siteCurrentPlanDraft,
     siteSensitivityInput, siteLocalHexImpact, siteCurtainEnabled, siteDecisionImpact,
+    siteEightScenarioCheck, siteEightScenarioLoading, siteEightScenarioError, handleRunEightScenarioCheck,
+    handleJumpToSitingWithParams,
     handleToggleSiteCurtain, siteShowRightDrawer, siteSelectedNearbyCarriers, siteMapPayload,
     handleSelectSiteZone, handleToggleSiteIndex, handleChangeSiteMaxStations, handleGenerateSitePlan,
     handleSelectSitePlan, restoreMessage, restoreController, cancelPlanRestore, handleApplySavedPlan,

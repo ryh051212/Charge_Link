@@ -55,7 +55,7 @@ function handleSeekPeak() {
       <header class="q3d-exp-head">
         <div class="q3d-exp-title">
           <strong>{{ trend.selected && focusedStation ? `${focusedStation.name} · 24h 排队推演` : '魏都区全区 · 24h 排队推演' }}</strong>
-          <span class="q3d-exp-sub">{{ dayLabel }} · 当前 {{ clockLabel }} · 确定性 15 分钟情景仿真（非真实订单）</span>
+          <span class="q3d-exp-sub">{{ dayLabel }} · 当前 {{ clockLabel }} · 3D 离散车辆仿真（15 分钟情景，与稳态排队估算独立）</span>
         </div>
         <button type="button" class="q3d-pill-btn" @click="expanded = false">收起</button>
       </header>

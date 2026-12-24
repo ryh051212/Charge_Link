@@ -6,6 +6,7 @@ import {
 import { DEFAULT_TRAVEL_TIME_MIN } from '../models/serviceNav.js'
 import { resolveStationRoadAnnotation } from '../models/serviceRoadNetwork.js'
 import { buildServiceStageQueueSummary } from '../models/serviceStageQueue.js'
+import { applyOperationalImpactToQueue, formatQueueShortText } from '../models/serviceQueueModel.js'
 import { fetchServiceStationRings } from '../../map/api/mapData.js'
 import { simulateStationOutageBackup } from '../../inbox/models/arrivalDecision.js'
 import {
@@ -97,7 +98,7 @@ const props = defineProps({
   },
 })
 
-const emit = defineEmits(['close', 'change-hour', 'open-full-24h', 'open-report', 'select-stage-ring', 'select-station'])
+const emit = defineEmits(['close', 'change-hour', 'open-full-24h', 'open-report', 'select-stage-ring', 'select-station', 'jump-to-siting'])
 
 const stationOpsImpact = computed(() => (
   props.operationalImpact?.stationImpactsById?.[props.station?.id] || null
@@ -500,38 +501,60 @@ const capacityRows = computed(() => {
 const queueInfo = computed(() => {
   const base = snapshot.value.queue || {
     estimatedMinutes: null,
+    rawEstimatedMinutes: null,
+    isCapped: false,
     level: 'unknown',
     label: '数据待补',
     displayValue: '未知',
+    shortDisplayValue: '未知',
     detail: '缺少枪数或负荷参数',
   }
   const ops = stationOpsImpact.value
-  if (ops?.fullStationSealed) {
-    return {
-      estimatedMinutes: null,
-      level: 'congested',
-      label: '全站封锁停服',
-      displayValue: '暂停服务',
-      detail: `全站 ${ops.totalGuns} 枪已封锁，10 分钟有效服务覆盖归零，请分流至周边可用站`,
-    }
-  }
-  if (ops?.serviceAffected && effectiveLoadPct.value != null) {
-    const availGuns = Math.max(1, ops.totalGuns - ops.sealedGuns)
-    const factor = 1 / Math.max(0.4, ops.serviceCapacityFactor)
-    const estMin = base.estimatedMinutes != null
-      ? Math.max(base.estimatedMinutes, Math.round((base.estimatedMinutes + 3) * factor))
-      : Math.round(4 * factor)
-    const level = effectiveLoadPct.value >= 85 ? 'congested' : (effectiveLoadPct.value >= 72 ? 'busy' : 'mild')
-    return {
-      estimatedMinutes: estMin,
-      level,
-      label: level === 'congested' ? '降容拥堵' : '服务降容',
-      displayValue: `约 ${estMin} 分钟`,
-      detail: `封锁 ${ops.sealedGuns}/${ops.totalGuns} 枪（余 ${availGuns} 枪在服），有效负荷上浮至 ${effectiveLoadPct.value.toFixed(1)}%`,
-    }
-  }
-  return base
+  return applyOperationalImpactToQueue(base, {
+    ops,
+    effectiveLoadPct: effectiveLoadPct.value,
+    sealedDetail: ops?.fullStationSealed
+      ? `全站 ${ops.totalGuns} 枪已封锁，10 分钟有效服务覆盖归零，请分流至周边可用站`
+      : null,
+  })
 })
+
+// 过载（≥85%）或配变功率受限或全站封锁时，提供带参数直达新增选址的缓解入口
+const needsSitingRelief = computed(() => Boolean(
+  (typeof effectiveLoadPct.value === 'number' && Number.isFinite(effectiveLoadPct.value) && effectiveLoadPct.value >= 85)
+  || (typeof capacity.value?.capacityBreakdown?.powerLimitFactor === 'number' && capacity.value.capacityBreakdown.powerLimitFactor < 0.999)
+  || stationOpsImpact.value?.fullStationSealed,
+))
+
+const recommendedSitingChannel = computed(() => {
+  const row = props.stationLoads?.byId?.get(String(props.station?.id ?? ''))
+  const dcHigh = typeof row?.dcLoadPct === 'number' && row.dcLoadPct >= 85
+  const acHigh = typeof row?.acLoadPct === 'number' && row.acLoadPct >= 85
+  if (dcHigh && acHigh) return 'mixed'
+  if (acHigh && !dcHigh) return 'ac_slow'
+  if (dcHigh && !acHigh) return 'dc_fast'
+  const dcGuns = Number(props.station?.dcGuns) || 0
+  const acGuns = Number(props.station?.acGuns) || 0
+  if (acGuns > 0 && dcGuns === 0) return 'ac_slow'
+  if (dcGuns > 0 && acGuns > 0) return 'mixed'
+  return 'dc_fast'
+})
+
+function handleJumpStationToSiting() {
+  const st = props.station
+  if (!st) return
+  const coords = Array.isArray(st.coordinates) && st.coordinates.length >= 2
+    ? st.coordinates
+    : (Number.isFinite(st.lng) && Number.isFinite(st.lat) ? [st.lng, st.lat] : null)
+  emit('jump-to-siting', {
+    focusStationId: st.id,
+    focusStationName: st.name || st.id,
+    coordinates: coords,
+    recommendedChannel: recommendedSitingChannel.value,
+    dayType: props.dayType,
+    timePeriod: props.timePeriod,
+  })
+}
 
 // 仅当本站需要排队或受异常影响时才展示周边替补站
 const showBackupSection = computed(() => Boolean(
@@ -647,16 +670,16 @@ const heroQueueView = computed(() => {
     level: best.level,
     accentColor: resolveLevelAccent(best.level),
     caption: stage.isSelfBest
-      ? `${stage.minutes} 分钟内最短排队 · 本站最优`
-      : `${stage.minutes} 分钟内最短排队 · 车程 ${best.driveMinutes.toFixed(1)} 分`,
+      ? `从本站出发 ${stage.minutes} 分钟内最短等候 · 本站最优`
+      : `从本站出发 ${stage.minutes} 分钟内最短等候 · 车程 ${best.driveMinutes.toFixed(1)} 分`,
     pillLabel: stage.isSelfBest ? '本站最优' : best.label,
     displayValue: best.displayValue,
     loadPct,
     loadBarWidth: loadPct != null ? `${Math.max(0, Math.min(100, loadPct))}%` : '0%',
     detail: stage.isSelfBest
-      ? `${best.name}（本站）· ${best.detail}`
-      : `推荐站：${best.name} · ${best.detail}`,
-    subline: `${stageQueueSummary.value.sourceLabel} · ${stage.minutes} 分钟内共 ${stage.totalCount} 站（可参选 ${stage.eligibleCount} 站）`,
+      ? `${best.name}（本站）· 到站等候：${best.displayValue} · ${best.detail}`
+      : `推荐站：${best.name} · 车程 ${best.driveMinutes.toFixed(1)} 分 / 等候 ${best.displayValue}`,
+    subline: `${stageQueueSummary.value.sourceLabel}（从本站出发） · ${stage.minutes} 分钟内共 ${stage.totalCount} 站（可参选 ${stage.eligibleCount} 站）`,
     bestStation: best,
     isSelfBest: stage.isSelfBest,
   }
@@ -976,13 +999,13 @@ const entryPreviewRoadLabel = computed(() => (
                     <em v-if="entry.isCurrentStation" class="stage-self-tag">本站</em>
                   </span>
                   <span class="stage-st-meta">
-                    车程 {{ entry.driveMinutes.toFixed(1) }} 分
+                    出发车程 {{ entry.driveMinutes.toFixed(1) }} 分
                     <template v-if="entry.effectiveLoadPct != null"> · 负荷 {{ entry.effectiveLoadPct.toFixed(0) }}%</template>
                     <template v-if="entry.gunCount != null"> · {{ entry.gunCount }} 枪</template>
                   </span>
                 </span>
                 <span class="stage-st-wait" :class="`is-${entry.level}`">
-                  {{ entry.estimatedMinutes === 0 ? '免排队' : (entry.estimatedMinutes != null ? `约 ${entry.estimatedMinutes} 分` : entry.displayValue) }}
+                  {{ entry.estimatedMinutes != null ? `等候 ${formatQueueShortText(entry)}` : entry.displayValue }}
                 </span>
               </button>
             </li>
@@ -1006,6 +1029,18 @@ const entryPreviewRoadLabel = computed(() => (
             <dt>{{ label }}</dt><dd>{{ value }}</dd>
           </template>
         </dl>
+        <div v-if="needsSitingRelief" class="siting-relief-bar">
+          <span>
+            {{ stationOpsImpact?.fullStationSealed
+              ? '站点全站封锁，周边供给承压'
+              : (effectiveLoadPct != null && effectiveLoadPct >= 85
+                ? `高峰负荷 ${effectiveLoadPct.toFixed(0)}% 超警戒线`
+                : '配变功率受限，需周边补点分流') }}
+          </span>
+          <button type="button" class="siting-relief-btn" @click="handleJumpStationToSiting">
+            去新增选址缓解 →
+          </button>
+        </div>
       </section>
 
       <!-- 1.5. 预估排队下方：分段圆环符号展示逐枪充电情况（叠加移动端实况封枪） -->
@@ -2952,6 +2987,42 @@ const entryPreviewRoadLabel = computed(() => (
 :global(:root[data-theme='dark']) .stage-station-item:hover {
   border-color: rgba(96, 165, 250, 0.45);
   background: rgba(30, 41, 59, 0.9);
+}
+
+.siting-relief-bar {
+  margin-top: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(217, 119, 6, 0.28);
+  background: rgba(254, 243, 199, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: #92400e;
+}
+
+.siting-relief-btn {
+  border: none;
+  background: #d97706;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.siting-relief-btn:hover {
+  background: #b45309;
+}
+
+:global(:root[data-theme='dark']) .siting-relief-bar {
+  background: rgba(180, 83, 9, 0.2);
+  border-color: rgba(245, 158, 11, 0.35);
+  color: #fcd34d;
 }
 
 </style>

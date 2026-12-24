@@ -29,7 +29,7 @@ export function createServiceMapContext() {
 export function useMap3DAndView({
   activeTab, selectTab, activeRegionId, regionEpoch, authUser, opsActive, opsShell,
   dayType, timePeriod, analysisHour, defaults, activeMeasureTool,
-  demandMapRef, serviceMapContext, gridPanelContext,
+  demandMapRef, serviceMapContext, gridPanelContext, demandTwoStepAccess = null,
   siteWorkspace: { siteDrawerOpen, siteInspectedImpact, siteShowRightDrawer, siteLayerState, runAtlasBufferScan },
 }) {
   // 服务监控专用：点击「刷新」按钮递增的序号，供后续 S1–S4 面板监听重算或重载数据
@@ -158,10 +158,18 @@ export function useMap3DAndView({
   const current3DPitch = ref(56)
   const demand3DDrawerOpen = ref(false)
 
-  // CL-RFC-19：2D 供需对照/泰森卷帘与 3D 单站近景工作台统一状态机
-  const demandGapSummary = computed(() => summarizeDemandServiceGaps(gridPanelContext.value?.demandSnapshot))
+  // CL-RFC-19 & CL-RFC-24/27：统一双通道 E2SFCA 供需诊断真源（未就绪或非基准尺度自动降级格内快照）与 2D/3D 状态机
+  const demandGapSummary = computed(() => summarizeDemandServiceGaps(
+    gridPanelContext.value?.demandSnapshot,
+    { twoStepAccessResult: demandTwoStepAccess?.value || null },
+  ))
+  const demandMapMetric = ref('index')
   const demandCurtainOpen = ref(false)
   const demandActiveGapTier = ref('')
+
+  function handleChangeDemandMapMetric(nextMetric) {
+    demandMapMetric.value = nextMetric === 'gap' || nextMetric === 'charge_mix' ? nextMetric : 'index'
+  }
   const scene3DContext = shallowRef(null)
   const is3DStationFocusView = ref(false)
   const userPinnedLeftInStation = ref(false)
@@ -248,6 +256,9 @@ export function useMap3DAndView({
       return
     }
     demandActiveGapTier.value = normalized
+    if (demandMapMetric.value === 'index') {
+      demandMapMetric.value = 'gap'
+    }
     if (!selectedGrid.value) {
       const tier = demandGapSummary.value.tiers.find(t => t.id === normalized)
       const firstSummary = tier?.firstGridId ? findGridSummaryById(tier.firstGridId) : null
@@ -307,6 +318,7 @@ export function useMap3DAndView({
   watch([activeTab, regionEpoch], () => {
     demandCurtainOpen.value = false
     demandActiveGapTier.value = ''
+    demandMapMetric.value = 'index'
     reset3DStationWorkbenchState()
     demandMapRef.value?.setDemandGridPoiCategory?.('')
   })
@@ -415,12 +427,30 @@ export function useMap3DAndView({
     selectedGrid.value = gridInfo || null
   }
 
-  function openDemandGridAnalysis(nextTab) {
+  function openDemandGridAnalysis(target) {
+    const nextTab = typeof target === 'string' ? target : target?.tab
     const grid = selectedGrid.value
     if (!Number.isFinite(grid?.centerLng) || !Number.isFinite(grid?.centerLat)) return
     if (nextTab !== 'monitoring' && nextTab !== 'sites') return
 
     demandGridOrigin.value = grid
+    if (nextTab === 'sites' && typeof siteWorkspace?.handleJumpToSitingWithParams === 'function') {
+      const gridBalance = demandGapSummary.value?.byGridId instanceof Map
+        ? demandGapSummary.value.byGridId.get(grid.gridId)
+        : null
+      const recommendedChannel = (typeof target === 'object' && target?.recommendedChannel)
+        || gridBalance?.recommendedStationType
+        || ''
+      siteWorkspace.handleJumpToSitingWithParams({
+        focusGridId: (typeof target === 'object' && target?.focusGridId) || grid.gridId,
+        coordinates: [grid.centerLng, grid.centerLat],
+        recommendedChannel,
+        dayType: (typeof target === 'object' && target?.dayType) || dayType.value,
+        timePeriod: (typeof target === 'object' && target?.timePeriod) || timePeriod.value,
+      })
+      return
+    }
+
     selectTab(nextTab)
     if (nextTab === 'monitoring') demandMapRef.value?.setVoronoiMode('voronoi')
   }
@@ -494,6 +524,8 @@ export function useMap3DAndView({
     settingsOpen.value = false
     // 同步清空地图选中的网格高亮、POI 勾选筛选、边长与测量标注
     selectGrid(null)
+    demandActiveGapTier.value = ''
+    demandMapMetric.value = 'index'
     activeMeasureTool.value = ''
     demandMapRef.value?.clearMeasurements?.()
     demandMapRef.value?.resetDemandFilters?.()
@@ -501,6 +533,7 @@ export function useMap3DAndView({
 
   const workbench = {
     demandGapSummary,
+    demandMapMetric,
     demandCurtainOpen,
     demandActiveGapTier,
     scene3DContext,
@@ -508,6 +541,7 @@ export function useMap3DAndView({
     leftIslandAutoCollapsed,
     show3DQueueBottomBar,
     handleScene3DContextChange,
+    handleChangeDemandMapMetric,
     handleToggleDemandCurtain,
     handleSelectGapTier,
     handleExpand3DLeftIsland,

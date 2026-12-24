@@ -60,6 +60,18 @@ export function buildGreedySitingPayload({
     if (useCapacityGap && acc && acc.gClass !== 'G0' && typeof acc.satisfaction === 'number' && Number.isFinite(acc.satisfaction)) {
       item.baseline_satisfaction = Math.max(0, Math.min(1, acc.satisfaction))
       item.is_blind = Boolean(acc.isBlind)
+      const channel = twoStepAccess?.channel || 'combined'
+      const rawGap = typeof acc.gapVehicles === 'number' && Number.isFinite(acc.gapVehicles) ? Math.max(0, acc.gapVehicles) : null
+      if (channel === 'dc' && rawGap !== null) {
+        item.dc_gap = rawGap
+        item.ac_gap = 0
+      } else if (channel === 'ac' && rawGap !== null) {
+        item.dc_gap = 0
+        item.ac_gap = rawGap
+      } else if (typeof acc.gapDc === 'number' && Number.isFinite(acc.gapDc) && typeof acc.gapAc === 'number' && Number.isFinite(acc.gapAc)) {
+        item.dc_gap = Math.max(0, acc.gapDc)
+        item.ac_gap = Math.max(0, acc.gapAc)
+      }
     }
     return item
   })
@@ -80,6 +92,14 @@ export function buildGreedySitingPayload({
       (res && Object.hasOwn(res, 'serviceCapacityVehicles'))
       || Object.hasOwn(cand, 'serviceCapacityVehicles'),
     )
+    const hasDcCapField = Boolean(
+      (res && Object.hasOwn(res, 'dcServiceCapacityVehicles'))
+      || Object.hasOwn(cand, 'dcServiceCapacityVehicles'),
+    )
+    const hasAcCapField = Boolean(
+      (res && Object.hasOwn(res, 'acServiceCapacityVehicles'))
+      || Object.hasOwn(cand, 'acServiceCapacityVehicles'),
+    )
     const item = {
       candidate_id: String(cand.id),
       travel_minutes_by_grid: travelMinutesByGrid,
@@ -89,6 +109,18 @@ export function buildGreedySitingPayload({
         ? res.serviceCapacityVehicles
         : cand.serviceCapacityVehicles
       item.service_capacity_vehicles = toNonNegativeOrNull(rawCap)
+    }
+    if (hasDcCapField) {
+      const rawDc = res && Object.hasOwn(res, 'dcServiceCapacityVehicles')
+        ? res.dcServiceCapacityVehicles
+        : cand.dcServiceCapacityVehicles
+      item.dc_service_capacity_vehicles = toNonNegativeOrNull(rawDc)
+    }
+    if (hasAcCapField) {
+      const rawAc = res && Object.hasOwn(res, 'acServiceCapacityVehicles')
+        ? res.acServiceCapacityVehicles
+        : cand.acServiceCapacityVehicles
+      item.ac_service_capacity_vehicles = toNonNegativeOrNull(rawAc)
     }
     return item
   })
@@ -197,6 +229,18 @@ export function buildOptimizeSitingPayload({
         ? res.serviceCapacityVehicles
         : item.service_capacity_vehicles
       enriched.service_capacity_vehicles = toNonNegativeOrNull(rawCap)
+    }
+    if (Object.hasOwn(res, 'dcServiceCapacityVehicles') || Object.hasOwn(item, 'dc_service_capacity_vehicles')) {
+      const rawDc = Object.hasOwn(res, 'dcServiceCapacityVehicles')
+        ? res.dcServiceCapacityVehicles
+        : item.dc_service_capacity_vehicles
+      enriched.dc_service_capacity_vehicles = toNonNegativeOrNull(rawDc)
+    }
+    if (Object.hasOwn(res, 'acServiceCapacityVehicles') || Object.hasOwn(item, 'ac_service_capacity_vehicles')) {
+      const rawAc = Object.hasOwn(res, 'acServiceCapacityVehicles')
+        ? res.acServiceCapacityVehicles
+        : item.ac_service_capacity_vehicles
+      enriched.ac_service_capacity_vehicles = toNonNegativeOrNull(rawAc)
     }
     return enriched
   })

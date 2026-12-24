@@ -1,4 +1,4 @@
-import { ROAD_HALF_WIDTH_BY_CLS, streetTreePositions } from './city3dPlacement.js'
+import { ROAD_HALF_WIDTH_BY_CLS, roadCasingHalfWidth, streetTreePositions } from './city3dPlacement.js'
 import { clamp3DViewportBounds } from './map3dStyle.js'
 
 export const CITY_DETAIL_ZOOM = 16
@@ -242,8 +242,7 @@ export function roadWidth(casing) {
   const pixelsPerMeter = 512 * 2 ** 17 / (360 * LAT_M * Math.cos(34.035 * Math.PI / 180))
   const widths = ['match', ROAD_CLASS]
   for (const [cls, half] of Object.entries(ROAD_HALF_WIDTH_BY_CLS)) {
-    const sidewalk = half >= 6.5 ? 4.3 : 1.4
-    widths.push(cls, 2 * (half + (casing ? sidewalk : 0)) * pixelsPerMeter)
+    widths.push(cls, 2 * (casing ? roadCasingHalfWidth(cls) : half) * pixelsPerMeter)
   }
   widths.push(['footway', 'steps', 'path', 'cycleway', 'pedestrian'], casing ? 6 : 4, casing ? 19 : 16)
   return ['interpolate', ['exponential', 2], ['zoom'],
