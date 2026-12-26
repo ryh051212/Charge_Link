@@ -37,7 +37,6 @@ const props = defineProps({
     type: Object,
     default: () => ({
       showDemandHex: false,
-      showServiceVoronoi: false,
       showRoads: false,
       showSubstations: true,
       stationsVisible: false,
@@ -92,7 +91,6 @@ const emit = defineEmits([
   'change-map-mode',
   'change-contour-view-mode',
   'toggle-demand-hex',
-  'toggle-service-voronoi',
   'toggle-roads',
   'toggle-substations',
   'toggle-stations',
@@ -119,12 +117,26 @@ const openPanel = ref('') // '' | 'layers' | 'measure' | 'export'
 const railRef = ref(null)
 
 const isSitesTab = computed(() => props.activeTab === 'sites')
+const isDemandTab = computed(() => props.activeTab === 'demand')
+const isCurtainTab = computed(() => isSitesTab.value || isDemandTab.value)
+const curtainButtonTitle = computed(() => {
+  if (isDemandTab.value) {
+    if (!props.curtainEnabled) return '3D 模式暂不支持 2D 供需反差卷帘，请先切回 2D'
+    return props.curtainOpen ? '退出需求 / E2SFCA 供需反差卷帘' : '开启需求强度 / E2SFCA 供需反差卷帘'
+  }
+  return props.curtainEnabled
+    ? (props.curtainOpen ? '关闭主地图建前/建后卷帘' : '开启主地图建前/建后卷帘对比')
+    : '选择站点后启用卷帘对比'
+})
+const curtainTooltipText = computed(() => {
+  if (props.curtainOpen) return '退出卷帘'
+  return isDemandTab.value ? '供需卷帘' : '卷帘对比'
+})
 
 const hasLayerActive = computed(() => (
   isSitesTab.value && (
     props.siteMapMode === 'coverage_gain'
     || props.layerState?.showDemandHex
-    || props.layerState?.showServiceVoronoi
     || props.layerState?.showRoads
     || props.layerState?.showSiteSuggestions
     || props.layerState?.poiVisible
@@ -239,16 +251,16 @@ onBeforeUnmount(() => {
 
       <span class="rail-sep" aria-hidden="true"></span>
 
-      <!-- 1b. 主地图建前/建后卷帘独立开关（仅在新增选址页显示，避免非选址页灰显占位） -->
-      <div v-if="isSitesTab" class="rail-item-wrap">
+      <!-- 1b. 主地图卷帘独立开关（新增选址：建前/建后；需求分析：需求热力 / S07 泰森对照） -->
+      <div v-if="isCurtainTab" class="rail-item-wrap">
         <button
           type="button"
           class="rail-btn"
-          :class="{ 'is-active': isSitesTab && props.curtainOpen }"
+          :class="{ 'is-active': isCurtainTab && props.curtainOpen }"
           :disabled="!props.curtainEnabled"
-          :aria-pressed="isSitesTab && props.curtainOpen"
-          :title="props.curtainEnabled ? (props.curtainOpen ? '关闭主地图建前/建后卷帘' : '开启主地图建前/建后卷帘对比') : '选择站点后启用卷帘对比'"
-          aria-label="建前建后卷帘对比"
+          :aria-pressed="isCurtainTab && props.curtainOpen"
+          :title="curtainButtonTitle"
+          :aria-label="isDemandTab ? '需求与泰森卷帘对照' : '建前建后卷帘对比'"
           @click="emit('toggle-curtain')"
         >
           <svg class="rail-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
@@ -256,7 +268,7 @@ onBeforeUnmount(() => {
           </svg>
         </button>
         <span class="rail-tooltip" role="tooltip">
-          {{ props.curtainOpen ? '退出卷帘' : '卷帘对比' }}
+          {{ curtainTooltipText }}
         </span>
       </div>
 
@@ -360,31 +372,6 @@ onBeforeUnmount(() => {
             <span class="rp-layer-name">需求六边形</span>
             <span class="rp-eye" :class="{ 'is-on': props.layerState?.showDemandHex }" aria-hidden="true">
               <svg v-if="props.layerState?.showDemandHex" viewBox="0 0 16 16" width="14" height="14" fill="none">
-                <path d="M1.8 8s2.4-4 6.2-4 6.2 4 6.2 4-2.4 4-6.2 4-6.2-4-6.2-4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
-                <circle cx="8" cy="8" r="1.7" fill="currentColor" />
-              </svg>
-              <svg v-else viewBox="0 0 16 16" width="14" height="14" fill="none">
-                <path d="M2.2 8s2.2-3.4 5.8-3.4c1 0 2 .3 2.8.7M13.8 8s-2.2 3.4-5.8 3.4c-1 0-2-.3-2.8-.7M2.6 13.4 13.4 2.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
-              </svg>
-            </span>
-          </button>
-
-          <button
-            type="button"
-            class="rp-layer-row"
-            :class="{ 'is-on': props.layerState?.showServiceVoronoi }"
-            :aria-pressed="Boolean(props.layerState?.showServiceVoronoi)"
-            @click="emit('toggle-service-voronoi')"
-          >
-            <span class="rp-sym-box" aria-hidden="true">
-              <svg viewBox="0 0 18 18" width="16" height="16" fill="none">
-                <path d="M3 4.2 9.4 2.6l5.6 3.8-2.2 8.2-7.8.8L3 4.2Z" fill="#bfdbfe" fill-opacity="0.7" stroke="#475569" stroke-width="1.15" stroke-linejoin="round" />
-                <path d="M9.4 2.6 8.6 9.4 3 10.6M8.6 9.4l4.2 5.2" stroke="#475569" stroke-width="1.1" stroke-linecap="round" />
-              </svg>
-            </span>
-            <span class="rp-layer-name">10分钟泰森区</span>
-            <span class="rp-eye" :class="{ 'is-on': props.layerState?.showServiceVoronoi }" aria-hidden="true">
-              <svg v-if="props.layerState?.showServiceVoronoi" viewBox="0 0 16 16" width="14" height="14" fill="none">
                 <path d="M1.8 8s2.4-4 6.2-4 6.2 4 6.2 4-2.4 4-6.2 4-6.2-4-6.2-4Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
                 <circle cx="8" cy="8" r="1.7" fill="currentColor" />
               </svg>

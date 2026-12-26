@@ -5,11 +5,10 @@
 
 import { resolveStationRoadAnnotation } from './serviceRoadNetwork.js'
 
-// 服务监控地图展示模式（对齐参考图顶栏切换结构；S2/S3 路网耗时等时圈在后续步骤接入）
+// 服务监控地图主视图模式（方案 3C：仅保留单站服务区与网格保障，道路耗时下沉为独立图层开关）
 export const SERVICE_MAP_MODES = [
-  { key: 'partition', label: '服务分区' },
-  { key: 'travel_time', label: '道路耗时' },
-  { key: 'trend', label: '运行趋势' },
+  { key: 'partition', label: '单站服务区' },
+  { key: 'grid_coverage', label: '网格保障' },
 ]
 
 // 站点供给状态分类色标与图例定义
@@ -135,6 +134,7 @@ export function extractServiceStationDetail(feature, timePeriod = 'morning', opt
     dcGunRatedKw: toFiniteOrNull(props.dc_gun_rated_kw),
     acGunRatedKw: toFiniteOrNull(props.ac_gun_rated_kw),
     maxGunPowerKw: toFiniteOrNull(props.max_gun_power_kw),
+    simultaneousFactor: toFiniteOrNull(props.simultaneous_factor),
     installedPowerKw: toFiniteOrNull(props.installed_power_kw),
     siteCapacityLimitKw: toFiniteOrNull(props.site_capacity_limit_kw),
     openingHours: props.opening_hours || null,

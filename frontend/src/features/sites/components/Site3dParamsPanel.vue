@@ -158,6 +158,11 @@ const exclusionTooltip = computed(() => {
 const solverNoteText = computed(() => {
   const rejected = props.rejectedCandidates?.length || 0
   const comp = props.solverComparison
+  if (comp?.boundedCapacity || comp?.exactProvenOptimal === false) {
+    return rejected > 0
+      ? `已拦截 ${rejected} 处超限点 · 有限容量贪心可行解（未证明全局最优）。`
+      : '求解：有限容量贪心可行解（受单站能力限额，未证明全局最优）。'
+  }
   if (comp?.isGreedyOptimal) {
     return rejected > 0
       ? `已拦截 ${rejected} 处超限点 · 贪心与分支定界同解（GAP 0.0%）。`

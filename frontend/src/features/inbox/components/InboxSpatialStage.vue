@@ -1,5 +1,6 @@
 <script setup>
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { CITY_3D_MAX_ZOOM } from '../../map/models/scene3dWorkspaceState.js'
 import { loadAMapSDK } from '../../map/config/amapLoader.js'
 import {
   resolveAmapDisplayConfig,
@@ -1483,7 +1484,7 @@ defineExpose({
         <input
           type="range"
           min="11.6"
-          max="20.2"
+          :max="CITY_3D_MAX_ZOOM"
           step="0.2"
           aria-label="缩放"
           :value="cam3d.zoom"

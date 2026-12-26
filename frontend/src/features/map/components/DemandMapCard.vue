@@ -37,15 +37,21 @@ import MapBasemapSwitcher from './MapBasemapSwitcher.vue'
 const Weidu3DCityCanvas = defineAsyncComponent(() => import('./Weidu3DCityCanvas.vue'))
 const Mini2DReferenceMap = defineAsyncComponent(() => import('./Mini2DReferenceMap.vue'))
 const SiteCurtainOverlay = defineAsyncComponent(() => import('../../sites/components/SiteCurtainOverlay.vue'))
+const DemandServiceCurtainOverlay = defineAsyncComponent(() => import('./DemandServiceCurtainOverlay.vue'))
 import { createDefault3DConfig, filterStationsInViewport } from '../models/map3dStyle.js'
 // 导入模板中用到的服务监控与选址常量/格式化函数
 import { formatStationShortTitle } from '../../service/models/serviceLiveStatus.js'
-import { SERVICE_STATION_STATUS } from '../../service/models/serviceMap.js'
+import { SERVICE_MAP_MODES, SERVICE_STATION_STATUS } from '../../service/models/serviceMap.js'
+import {
+  buildServiceGridCoverageDetail,
+  SERVICE_GRID_COVERAGE_LEGENDS,
+  SERVICE_GRID_COVERAGE_METRICS,
+} from '../../service/models/serviceGridCoverage.js'
 import {
   buildDistrictRoadCapabilitySummary,
   pointInGeoJSONGeometry,
   ROAD_CONGESTION_STATUS,
-  SERVICE_VORONOI_MODES,
+  VORONOI_LOAD_TIERS,
 } from '../../service/models/serviceRoadNetwork.js'
 import { formatServiceAreaCoverage } from '../../service/models/serviceNav.js'
 import { SITE_MAP_MODES } from '../../sites/models/siteSelection.js'
@@ -122,6 +128,11 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  // 站级 6h 供给能力与路网分摊负荷（用于泰森服务区承载压力着色，与左岛/右抽屉同源）
+  stationLoads: {
+    type: Object,
+    default: null,
+  },
   // 多城市研究区切换（默认 weidu 许昌魏都区）
   activeRegionId: {
     type: String,
@@ -153,6 +164,35 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  // 需求分析 2D 供需对照与 S07 10 分钟泰森卷帘状态（由 App.vue 单一数据源下发）
+  demandCurtainOpen: {
+    type: Boolean,
+    default: false,
+  },
+  demandMapMetric: {
+    type: String,
+    default: 'index',
+  },
+  demandActiveGapTier: {
+    type: String,
+    default: '',
+  },
+  demandGapSummary: {
+    type: Object,
+    default: null,
+  },
+  demandWhatIfDegradedIds: {
+    type: Array,
+    default: () => [],
+  },
+  demandTwoStepAccess: {
+    type: Object,
+    default: null,
+  },
+  allPeriodMeta: {
+    type: Object,
+    default: null,
+  },
 })
 
 const emit = defineEmits([
@@ -170,6 +210,8 @@ const emit = defineEmits([
   'change-site-map-mode',
   'select-site-zone',
   'exit-site-curtain',
+  'exit-demand-curtain',
+  'select-gap-tier',
   'inspect-site-impact',
   'pick-site-point',
   'scan-blank-spot',
@@ -177,6 +219,7 @@ const emit = defineEmits([
   'measure-state-change',
   'click-outside-study-area',
   '3d-pitch-change',
+  'scene-3d-context-change',
   'select-inbox-station',
   'select-3d-bay',
   'select-site-suggestion',
@@ -209,9 +252,6 @@ watch(weidu3dRef, (instance) => {
   }
 })
 const mapStageSize = ref({ width: 800, height: 540 })
-const selectedGridPixelPoint = ref(null)
-const selectedServiceStationPixelPoint = ref(null)
-const activeMode = ref('demand')
 const mapMounted = ref(false)
 const mapLoaded = ref(false)
 const mapError = ref('')
@@ -322,37 +362,10 @@ let serviceLayers = null
 let siteLayers = null
 
 function updateSelectedGridProjection() {
-  if (!map || !AMapRef) return
-  currentZoom.value = map.getZoom()
-  const grid = props.selectedGrid
-  if (!grid || grid.centerLng == null || grid.centerLat == null) {
-    selectedGridPixelPoint.value = null
-    return
-  }
-  const gcj02Center = toMapCoordinate([grid.centerLng, grid.centerLat], 'street')
-  const pixel = map.lngLatToContainer(new AMapRef.LngLat(gcj02Center[0], gcj02Center[1]))
-  if (!pixel || !Number.isFinite(pixel.x) || !Number.isFinite(pixel.y)) {
-    selectedGridPixelPoint.value = null
-    return
-  }
-  selectedGridPixelPoint.value = { x: pixel.x, y: pixel.y }
+  if (map) currentZoom.value = map.getZoom()
 }
 
-function updateSelectedServiceStationProjection() {
-  if (!map || !AMapRef) return
-  const station = serviceLayers?.selectedServiceStation.value
-  if (!station || typeof station.lng !== 'number' || typeof station.lat !== 'number') {
-    selectedServiceStationPixelPoint.value = null
-    return
-  }
-  const gcj02 = toMapCoordinate([station.lng, station.lat], 'street')
-  const pixel = map.lngLatToContainer(new AMapRef.LngLat(gcj02[0], gcj02[1]))
-  if (!pixel || !Number.isFinite(pixel.x) || !Number.isFinite(pixel.y)) {
-    selectedServiceStationPixelPoint.value = null
-    return
-  }
-  selectedServiceStationPixelPoint.value = { x: pixel.x, y: pixel.y }
-}
+function updateSelectedServiceStationProjection() {}
 
 function fitDistrictBounds({ immediate = false } = {}) {
   const boundaryPolygons = demandLayers?.getBoundaryPolygons() || []
@@ -364,7 +377,8 @@ function fitDistrictBounds({ immediate = false } = {}) {
 }
 
 function focusStation(station) {
-  if (typeof station?.lng !== 'number' || typeof station?.lat !== 'number') return
+  if (!Number.isFinite(station?.lng) || !Number.isFinite(station?.lat)) return
+  if (Math.abs(station.lng) > 180 || Math.abs(station.lat) > 90) return
   if (is3DMode.value) {
     weidu3dRef.value?.focusStationFrom2D?.(station)
   }
@@ -395,6 +409,8 @@ function flyToCoordinates({ lng, lat, zoom = 16 } = {}) {
 demandLayers = useDemandMapLayers({
   getMap: () => map,
   getAMap: () => AMapRef,
+  mapLoaded,
+  focusStation,
   isUnmounted: () => isUnmounted,
   dayType: () => props.dayType,
   timePeriod: () => props.timePeriod,
@@ -416,6 +432,16 @@ demandLayers = useDemandMapLayers({
   getSiteShowDemandHex: () => siteLayers?.siteShowDemandHex.value ?? false,
   getLocating: () => locating.value,
   userLocationWgs84: userLocationWgs84Proxy,
+  demandMapMetric: () => props.demandMapMetric,
+  demandActiveGapTier: () => props.demandActiveGapTier,
+  demandGapSummary: () => props.demandGapSummary,
+  demandWhatIfDegradedIds: () => props.demandWhatIfDegradedIds,
+  isServiceGridCoverageActive: () => isMonitoringTab.value && serviceLayers?.serviceActiveMode?.value === 'grid_coverage',
+  getServiceGridCoverageAccess: () => props.stationLoads?.twoStepAccess ?? null,
+  getServiceGridAvgQueueById: () => serviceGridAvgQueueById.value,
+  getServiceGridMetric: () => serviceLayers?.serviceGridMetric?.value || 'sat',
+  getSelectedServiceGridId: () => serviceLayers?.selectedServiceGridId?.value || '',
+  onSelectServiceGrid: gid => serviceLayers?.selectServiceGrid?.(gid),
   fitDistrictBounds,
   emitSelectGrid: summary => emit('select-grid', summary),
   updateSelectedGridProjection,
@@ -427,6 +453,7 @@ const {
   boundaryError,
   boundaryVisible,
   hexSideLengthM,
+  allowLargeScale,
   hexGridVisible,
   hexGridStats,
   calloutOpen,
@@ -443,6 +470,9 @@ const {
   demandSnapshot,
   siteGrid,
   siteAnalysis,
+  analysisSideM,
+  isBaselineScale,
+  gridVersion,
   selectedGridDetail,
   topDemandGrids,
   showDemandScale,
@@ -547,10 +577,10 @@ serviceLayers = useServiceMapLayers({
   is3DMode,
   getWeidu3DRef: () => weidu3dRef.value,
   getSiteSelectionContext: () => props.siteSelectionContext,
-  // 选址只显示高德路况，静态道路留给服务监控的「道路耗时」。
+  // 选址只显示高德路况，静态道路留给服务监控的「道路耗时」独立叠加开关。
   getSiteShowRoads: () => false,
-  getSiteShowServiceVoronoi: () => siteLayers?.siteShowServiceVoronoi.value ?? false,
   getOperationalImpact: () => props.operationalImpact,
+  getStationLoads: () => props.stationLoads,
   rawStationsWgs84,
   rawPoisWgs84,
   regionId: () => props.activeRegionId,
@@ -566,7 +596,11 @@ serviceLayers = useServiceMapLayers({
 
 const {
   serviceActiveMode,
-  voronoiMode,
+  roadLayerVisible,
+  serviceGridMetric,
+  selectedServiceGridId,
+  voronoiBasis,
+  capabilityVoronoiAvailable,
   activeSingleVoronoiId,
   visibleServiceStatusKeys,
   selectedRoadOsmId,
@@ -597,7 +631,6 @@ const {
   loadWeiduStations,
   syncRoadNetworkStyles,
   syncVoronoiVisibility,
-  rebuildVoronoiPolygonsIfReady,
   loadServiceVoronoiData,
   abortVoronoiFetch,
   clearVoronoiCache,
@@ -607,8 +640,61 @@ const {
   closeSelectedRoad,
   focusRoad,
   setServiceMapMode,
-  setVoronoiMode,
+  setRoadLayerVisible,
+  toggleRoadLayerVisibility,
+  setServiceGridMetric,
+  selectServiceGrid,
+  setVoronoiBasis,
+  setServiceStageRing,
 } = serviceLayers
+
+const serviceGridAvgQueueById = computed(() => {
+  const mapOut = new Map()
+  const access = props.stationLoads?.twoStepAccess
+  if (!(access?.gridById instanceof Map)) return mapOut
+  const stations = serviceStationSummary.value.stations || []
+  for (const gid of access.gridById.keys()) {
+    const detail = buildServiceGridCoverageDetail({
+      gridId: gid,
+      twoStepAccess: access,
+      stationLoads: props.stationLoads,
+      stations,
+    })
+    if (detail && detail.avgQueueMinutes != null) {
+      mapOut.set(gid, detail.avgQueueMinutes)
+    }
+  }
+  return mapOut
+})
+
+const selectedServiceGridDetail = computed(() => {
+  if (!isMonitoringTab.value || serviceActiveMode.value !== 'grid_coverage') return null
+  const gid = selectedServiceGridId.value
+  if (!gid) return null
+  const feat = rawHexGridWgs84.value?.features?.find(f => String(f?.properties?.gridId || '') === gid)
+  const p = feat?.properties || null
+  const hexSummary = p
+    ? { gridId: gid, centerLng: p.centerLng, centerLat: p.centerLat, sideLengthM: p.sideLengthM, areaKm2: p.areaKm2 }
+    : null
+  return buildServiceGridCoverageDetail({
+    gridId: gid,
+    twoStepAccess: props.stationLoads?.twoStepAccess ?? null,
+    stationLoads: props.stationLoads,
+    stations: serviceStationSummary.value.stations || [],
+    hexSummary,
+  })
+})
+
+watch(
+  [isMonitoringTab, serviceActiveMode, serviceGridMetric, selectedServiceGridId, () => props.stationLoads?.twoStepAccess],
+  () => {
+    if (!isMonitoringTab.value) return
+    const showHex = serviceActiveMode.value === 'grid_coverage'
+    setHexGridOverlayVisibility(showHex)
+    if (showHex) syncHexDemandColors()
+  },
+  { flush: 'post' },
+)
 
 const roadSpeedKmh = computed(() => {
   const baseSpeed = buildDistrictRoadCapabilitySummary(
@@ -671,9 +757,6 @@ siteLayers = useSiteMapLayers({
   stationsVisible,
   poiVisible,
   enabledPoiCategories,
-  serviceVoronoiPayload,
-  loadServiceVoronoiData,
-  syncVoronoiVisibility,
   setHexGridOverlayVisibility,
   flyToCoordinates,
   emitSelectSiteCandidate: id => emit('select-site-candidate', id),
@@ -685,7 +768,6 @@ siteLayers = useSiteMapLayers({
 const {
   siteActiveMode,
   siteShowDemandHex,
-  siteShowServiceVoronoi,
   siteShowSubstations,
   siteDisplayedMode,
   substationsPointsGeojson,
@@ -694,7 +776,6 @@ const {
   syncCurtainStageSize,
   projectWgs84ToContainer,
   toggleSiteDemandHex,
-  toggleSiteServiceVoronoi,
   syncSubstationsVisibility,
   loadWeiduSubstations,
   toggleSiteSubstations,
@@ -704,15 +785,11 @@ const {
   focusSiteLocation,
 } = siteLayers
 
-const serviceModes = [
-  ...SERVICE_VORONOI_MODES.map(({ key, label, note }) => ({ value: key, label, title: note })),
-  { value: 'travel_time', label: '道路耗时' },
-]
+const serviceModes = SERVICE_MAP_MODES.map(({ key, label }) => ({ value: key, label }))
 const serviceView = computed({
-  get: () => serviceActiveMode.value === 'travel_time' ? 'travel_time' : voronoiMode.value,
+  get: () => serviceActiveMode.value,
   set(mode) {
-    if (mode === 'travel_time') setServiceMapMode(mode)
-    else setVoronoiMode(mode)
+    setServiceMapMode(mode)
   },
 })
 const siteModes = computed(() => SITE_MAP_MODES.map(({ key, label }) => ({
@@ -872,8 +949,11 @@ const panelContext = computed(() => ({
   siteAnalysis: siteAnalysis.value,
   topDemandGrids: topDemandGrids.value,
   hexGridStats: hexGridStats.value,
-  activeMode: activeMode.value,
   hexSideLengthM: hexSideLengthM.value,
+  analysisSideM: analysisSideM.value,
+  isBaselineScale: isBaselineScale.value,
+  gridVersion: gridVersion.value,
+  allowLargeScale: allowLargeScale.value,
   boundaryVisible: boundaryVisible.value,
   hexGridVisible: hexGridVisible.value,
   stationsVisible: stationsVisible.value,
@@ -921,6 +1001,49 @@ const gridOriginServiceText = computed(() => {
   return `格中心所在服务区 · ${formatStationShortTitle(area.properties?.stationName) || '可达站点'}`
 })
 
+const gridOriginTooltip = computed(() => {
+  const grid = activeGridOrigin.value
+  if (!grid) return ''
+  const parts = [`需求格 ${grid.gridId}`]
+  if (grid.sideLengthM) parts.push(`${grid.sideLengthM} m`)
+  if (gridOriginServiceText.value) parts.push(gridOriginServiceText.value)
+  return parts.join(' · ')
+})
+
+const showServiceGridLegendBar = computed(
+  () => isMonitoringTab.value && serviceActiveMode.value === 'grid_coverage',
+)
+
+const serviceGridLegendItems = computed(
+  () => SERVICE_GRID_COVERAGE_LEGENDS[serviceGridMetric.value] || SERVICE_GRID_COVERAGE_LEGENDS.sat,
+)
+
+// 顶部服务监控指标按钮悬停 0.5s 后才弹出解释气泡，避免快速划过时干扰地图操作。
+const TOP_PILL_TOOLTIP_DELAY_MS = 500
+const ROAD_LAYER_TOOLTIP_TEXT = '道路耗时（TTI）：叠加当前时段路网拥堵指数；TTI 为情景车程与畅通车程的比值，越大越拥堵。'
+const activeTopPillTipKey = ref('')
+let topPillTipTimer = null
+
+function clearTopPillTip() {
+  if (topPillTipTimer !== null) {
+    clearTimeout(topPillTipTimer)
+    topPillTipTimer = null
+  }
+  activeTopPillTipKey.value = ''
+}
+
+function scheduleTopPillTip(key) {
+  if (isUnmounted) return
+  clearTopPillTip()
+  topPillTipTimer = window.setTimeout(() => {
+    topPillTipTimer = null
+    if (isUnmounted) return
+    activeTopPillTipKey.value = key
+  }, TOP_PILL_TOOLTIP_DELAY_MS)
+}
+
+watch([isMonitoringTab, serviceActiveMode], clearTopPillTip)
+
 watch(
   [
     serviceStationSummary,
@@ -931,7 +1054,12 @@ watch(
     substationsPointsGeojson,
     stationRoadAnnotations,
     serviceActiveMode,
-    voronoiMode,
+    roadLayerVisible,
+    serviceGridMetric,
+    selectedServiceGridId,
+    selectedServiceGridDetail,
+    voronoiBasis,
+    capabilityVoronoiAvailable,
     voronoiMeta,
     visibleServiceStatusKeys,
     basemapStyle,
@@ -941,7 +1069,6 @@ watch(
     stationsLoading,
     stationsError,
     siteShowDemandHex,
-    siteShowServiceVoronoi,
     siteShowSubstations,
     stationsVisible,
     poiVisible,
@@ -962,7 +1089,12 @@ watch(
       substationsGeojson: substationsPointsGeojson.value,
       stationRoadAnnotations: stationRoadAnnotations.value,
       serviceMapMode: serviceActiveMode.value,
-      voronoiMode: voronoiMode.value,
+      roadLayerVisible: roadLayerVisible.value,
+      serviceGridMetric: serviceGridMetric.value,
+      selectedServiceGridId: selectedServiceGridId.value,
+      selectedServiceGridDetail: selectedServiceGridDetail.value,
+      voronoiBasis: voronoiBasis.value,
+      capabilityVoronoiAvailable: capabilityVoronoiAvailable.value,
       voronoiMeta: voronoiMeta.value,
       voronoiPayload: serviceVoronoiPayload.value,
       visibleServiceStatusKeys: visibleServiceStatusKeys.value,
@@ -1090,10 +1222,6 @@ watch(
     syncStationMarkerStyles()
   },
 )
-
-function selectMapMode(modeKey) {
-  activeMode.value = modeKey
-}
 
 function selectBasemapStyle(styleId) {
   const option = AMAP_BASEMAP_OPTIONS.find(item => item.id === styleId)
@@ -1521,8 +1649,9 @@ watch([activeGridOrigin, () => props.activeTab, mapLoaded], () => {
 // 一次页签变更只处理一次离场和入场，图层统一读取最终状态。
 watch(() => props.activeTab, (tab, previous, onCleanup) => {
   if (previous === 'monitoring') {
-    if (!isSitesTab.value || !siteShowServiceVoronoi.value) abortVoronoiFetch()
+    abortVoronoiFetch()
     selectedServiceStationId.value = ''
+    selectedServiceGridId.value = ''
     selectedRoadOsmId.value = ''
     hexGridVisible.value = savedDemandHexVisible
   }
@@ -1547,6 +1676,9 @@ watch(() => props.activeTab, (tab, previous, onCleanup) => {
       })
     })
     onCleanup(() => cancelAnimationFrame(frame))
+  } else if (tab === 'monitoring' && serviceActiveMode.value === 'grid_coverage') {
+    setHexGridOverlayVisibility(true)
+    syncHexDemandColors()
   } else {
     setHexGridOverlayVisibility(isSitesTab.value && siteShowDemandHex.value)
   }
@@ -1554,7 +1686,7 @@ watch(() => props.activeTab, (tab, previous, onCleanup) => {
   if (tab === 'sites') void loadWeiduSubstations()
   if (tab === 'sites' || tab === 'monitoring') {
     void loadServiceRoadData()
-    if (tab === 'monitoring' || siteShowServiceVoronoi.value) void loadServiceVoronoiData()
+    if (tab === 'monitoring') void loadServiceVoronoiData()
   } else {
     syncRoadNetworkStyles()
   }
@@ -1591,7 +1723,10 @@ function scheduleSelectedGridProjection() {
   projectionRafId = requestAnimationFrame(() => {
     projectionRafId = null
     syncViewState()
-    if (isSitesTab.value && props.siteSelectionContext?.curtainOpen) {
+    if (
+      (isSitesTab.value && props.siteSelectionContext?.curtainOpen)
+      || (isDemandTab.value && !is3DMode.value && props.demandCurtainOpen)
+    ) {
       syncCurtainStageSize()
       curtainProjectionTick.value += 1
     }
@@ -1603,6 +1738,15 @@ function scheduleSelectedGridProjection() {
     }
   })
 }
+
+watch(
+  [() => props.demandCurtainOpen, isDemandTab, is3DMode, () => props.dayType, () => props.timePeriod],
+  ([open, demand, in3D]) => {
+    if (!open || !demand || in3D) return
+    syncCurtainStageSize()
+    curtainProjectionTick.value += 1
+  },
+)
 
 function resetDistrictView() {
   if (is3DMode.value) {
@@ -1646,9 +1790,6 @@ watch(
       } else if (isSitesTab.value) {
         void loadServiceRoadData({ force: true })
         void loadWeiduSubstations()
-        if (siteLayers?.siteShowServiceVoronoi.value) {
-          void loadServiceVoronoiData({ force: true })
-        }
       }
     }
   },
@@ -1750,6 +1891,34 @@ function set3DTopView() {
   weidu3dRef.value?.setStationTopView?.()
 }
 
+function seek3DQueueTime(hour, minuteOfHour) {
+  weidu3dRef.value?.seekQueueTime?.(hour, minuteOfHour)
+}
+
+function toggle3DQueuePlayback() {
+  weidu3dRef.value?.toggleQueuePlayback?.()
+}
+
+function toggle3DTrafficPaused() {
+  weidu3dRef.value?.toggleTrafficPaused?.()
+}
+
+function close3DStationDetail() {
+  weidu3dRef.value?.closeStationDetail?.()
+}
+
+function return3DToDistrict() {
+  weidu3dRef.value?.returnToDistrictView?.()
+}
+
+function clear3DSelectedBay() {
+  weidu3dRef.value?.clearSelectedBay?.()
+}
+
+function ensureServiceVoronoiLoaded() {
+  return loadServiceVoronoiData()
+}
+
 function focus3DStation(station) {
   if (!station) return
   if (is3DMode.value) {
@@ -1761,7 +1930,7 @@ function focus3DStation(station) {
 
 const showLiveTrafficLayer = computed(() => props.liveTrafficVisible
   && !is3DMode.value
-  && !(isMonitoringTab.value && serviceActiveMode.value === 'travel_time'))
+  && !(isMonitoringTab.value && roadLayerVisible.value))
 
 watch(showLiveTrafficLayer, function syncLiveTrafficLayer(visible) {
   if (!trafficLayer) return
@@ -1780,6 +1949,8 @@ function resetDemandFilters() {
 defineExpose({
   focusGrid,
   focusStation,
+  highlightDemandStation: demandLayers.highlightDemandStation,
+  setDemandGridPoiCategory: demandLayers.setDemandGridPoiCategory,
   focus3DStation,
   flyToCoordinates,
   focusServiceStation,
@@ -1787,7 +1958,6 @@ defineExpose({
   focusSiteCandidate,
   focusSiteLocation,
   focusNearestSubstation,
-  selectMapMode,
   setHexSideLength,
   toggleBoundaryVisibility,
   toggleHexGridVisibility,
@@ -1797,18 +1967,29 @@ defineExpose({
   resetDemandFilters,
   handleSelectSearchSuggestion,
   setServiceMapMode,
-  setVoronoiMode,
+  setRoadLayerVisible,
+  toggleRoadLayerVisibility,
+  setServiceGridMetric,
+  selectServiceGrid,
+  setVoronoiBasis,
+  setServiceStageRing,
   toggleServiceStatusVisibility,
   selectBasemapStyle,
   toggle3DMode,
   set3DPitch,
   apply3DCameraPreset,
   select3DBay,
+  clear3DSelectedBay,
   set3DTopView,
+  seek3DQueueTime,
+  toggle3DQueuePlayback,
+  toggle3DTrafficPaused,
+  close3DStationDetail,
+  return3DToDistrict,
+  ensureServiceVoronoiLoaded,
   resetDistrictView,
   clearMeasurements,
   toggleSiteDemandHex,
-  toggleSiteServiceVoronoi,
   toggleSiteSubstations,
   getSiteLayerState,
   clearServiceStation: clearSelectedServiceStation,
@@ -1943,7 +2124,6 @@ onMounted(async () => {
       void loadWeiduSubstations()
     }
     rebuildRoadPolylinesIfReady()
-    rebuildVoronoiPolygonsIfReady()
   } catch (error) {
     if (!isUnmounted) {
       mapError.value = error?.message || '高德地图 JS API 2.0 初始化失败，请检查密钥与网络连接'
@@ -1967,6 +2147,7 @@ onBeforeUnmount(() => {
   clearCollabOverlays()
   clearOpsImpactOverlays()
   clearErrorToastTimer()
+  clearTopPillTip()
   document.removeEventListener('click', handleHelpMenuOutsideClick)
   document.removeEventListener('keydown', handleHelpMenuKeydown)
   if (projectionRafId !== null) {
@@ -2041,6 +2222,27 @@ onBeforeUnmount(() => {
         @inspect-station="payload => emit('inspect-site-impact', payload)"
       />
 
+      <!-- 需求分析 2D「需求强度 ← 双变量卷帘 → E2SFCA 保障率/缺口 + 10 分钟可达站 OD 连线」对照层（方案 2A） -->
+      <DemandServiceCurtainOverlay
+        v-if="isDemandTab && !is3DMode && props.demandCurtainOpen"
+        :active="true"
+        :project-point="projectWgs84ToContainer"
+        :viewport-tick="curtainProjectionTick"
+        :stage-width="curtainStageSize.w"
+        :stage-height="curtainStageSize.h"
+        :hex-grid-geojson="rawHexGridWgs84"
+        :two-step-access="props.demandTwoStepAccess"
+        :stations-list="serviceStationSummary.stations"
+        :voronoi-payload="serviceVoronoiPayload"
+        :selected-grid="props.selectedGrid"
+        :grid-detail="selectedGridDetail"
+        :gap-summary="props.demandGapSummary"
+        :active-gap-tier="props.demandActiveGapTier"
+        :all-period-meta="props.allPeriodMeta"
+        :dark-theme="props.darkTheme"
+        @exit="emit('exit-demand-curtain')"
+      />
+
       <!-- 全画布浅灰/暗黑 3D 城市空间沙盘（首次切入 3D 时按需加载，之后常驻保活便于 2D/3D 无缝切换） -->
       <Weidu3DCityCanvas
         v-if="hasEntered3D"
@@ -2071,6 +2273,7 @@ onBeforeUnmount(() => {
         @pitch-change="pitch => emit('3d-pitch-change', pitch)"
         @zoom-change="handle3DZoomChange"
         @camera-change="handle3DCameraChange"
+        @scene-context-change="ctx => { if (!isInboxTab) emit('scene-3d-context-change', ctx) }"
         @select-station="handle3DSelectStation"
         @select-bay="payload => emit('select-3d-bay', payload)"
         @select-grid-at="handle3DSelectGridAt"
@@ -2092,131 +2295,223 @@ onBeforeUnmount(() => {
         @switch-to-2d="toggle3DMode"
       />
 
-      <!-- 全应用 Atlas 顶部居中悬浮视图切换胶囊 -->
-      <div
-        v-if="isMonitoringTab"
-        class="atlas-top-pill"
-        role="region"
-        aria-label="服务监控图层视图快捷切换"
-      >
-        <RubberSegment
-          v-model="serviceView"
-          class="map-view-segment"
-          role="tablist"
-          aria-label="视图模式"
-          :items="serviceModes"
-        />
-
-        <template v-if="serviceActiveMode === 'partition'">
-          <span v-if="!voronoiMeta" class="voronoi-meta-stat" role="status">当前情景服务区暂未就绪</span>
-          <span
-            v-else-if="voronoiMode === 'voronoi'"
-            class="voronoi-meta-stat"
-            title="以研究区面积为分母。统计在车程阈值内可到达任一可用站的区域。"
-          >
-            {{ formatServiceAreaCoverage(voronoiMeta.coveredAreaPct, props.travelTimeMinutes) }}
-          </span>
-          <span v-else-if="!activeSingleVoronoiStationId" class="voronoi-meta-stat">点击站点查看服务区</span>
-        </template>
-        <span v-else-if="serviceActiveMode === 'travel_time'" class="voronoi-meta-stat">
-          点击路段查看情景速度
-        </span>
-      </div>
-
-      <div
-        v-else-if="isSitesTab"
-        class="atlas-top-pill"
-        role="region"
-        aria-label="新增选址地图视图快捷切换"
-      >
-        <RubberSegment
-          class="map-view-segment"
-          role="tablist"
-          aria-label="选址视图模式"
-          :items="siteModes"
-          :model-value="siteDisplayedMode"
-          :equal-slots="false"
-          :stretch="100" :squash="3" :glide="75" draggable
-          @update:model-value="selectSiteMode"
-        />
-
-        <span class="pill-divider" aria-hidden="true"></span>
-        <button
-          type="button"
-          class="voronoi-seg-btn traffic-toggle"
-          :class="{ 'is-active': props.liveTrafficVisible }"
-          :aria-pressed="props.liveTrafficVisible"
-          :title="props.liveTrafficSummary || '切换实时路况图层（高德实时拥堵，每 3 分钟自动刷新）'"
-          @click="emit('toggle-live-traffic')"
+      <!-- 全应用 Atlas 顶部居中悬浮条容器（垂直弹性排列，确保主切换条与下方图例/定位条始终保持间距零重叠） -->
+      <div class="atlas-top-stack">
+        <div
+          v-if="isMonitoringTab"
+          class="atlas-top-pill atlas-top-primary"
+          role="region"
+          aria-label="服务监控图层视图快捷切换"
         >
-          <span>道路情况</span>
-        </button>
-      </div>
+          <RubberSegment
+            v-model="serviceView"
+            class="map-view-segment"
+            role="tablist"
+            aria-label="视图模式"
+            :items="serviceModes"
+          />
 
-      <!-- 站点回传工作台 3D 轻量视角切换胶囊（仅 3D 模式下出现，2D 下保持中央画布完全通透） -->
-      <div
-        v-else-if="isInboxTab && is3DMode"
-        class="atlas-top-pill"
-        role="region"
-        aria-label="站点回传 3D 视角快捷控制"
-      >
-        <div class="voronoi-seg-group">
+          <template v-if="serviceActiveMode === 'partition'">
+            <span v-if="!voronoiMeta" class="voronoi-meta-stat" role="status">当前情景单站服务区暂未就绪</span>
+            <span v-else-if="!activeSingleVoronoiStationId" class="voronoi-meta-stat">点击站点查看单站服务区</span>
+          </template>
+          <div v-else-if="serviceActiveMode === 'grid_coverage'" class="service-grid-metric-pills" role="group" aria-label="网格保障指标">
+            <span
+              v-for="m in SERVICE_GRID_COVERAGE_METRICS"
+              :key="m.key"
+              class="sgm-tip-anchor"
+            >
+              <button
+                type="button"
+                class="sgm-pill-btn"
+                :class="{ 'is-active': serviceGridMetric === m.key }"
+                :aria-describedby="activeTopPillTipKey === m.key ? `top-pill-tip-${m.key}` : undefined"
+                @click="clearTopPillTip(); setServiceGridMetric(m.key)"
+                @mouseenter="scheduleTopPillTip(m.key)"
+                @mouseleave="clearTopPillTip"
+                @focus="scheduleTopPillTip(m.key)"
+                @blur="clearTopPillTip"
+              >
+                {{ m.shortLabel }}
+              </button>
+              <span
+                v-if="activeTopPillTipKey === m.key"
+                :id="`top-pill-tip-${m.key}`"
+                class="top-pill-tip"
+                role="tooltip"
+              >
+                {{ m.description }}
+              </span>
+            </span>
+          </div>
+          <span class="sgm-tip-anchor">
+            <button
+              type="button"
+              class="sgm-road-toggle"
+              :class="{ 'is-active': roadLayerVisible }"
+              :aria-pressed="roadLayerVisible"
+              :aria-describedby="activeTopPillTipKey === 'road_tti' ? 'top-pill-tip-road-tti' : undefined"
+              @click="clearTopPillTip(); toggleRoadLayerVisibility()"
+              @mouseenter="scheduleTopPillTip('road_tti')"
+              @mouseleave="clearTopPillTip"
+              @focus="scheduleTopPillTip('road_tti')"
+              @blur="clearTopPillTip"
+            >
+              {{ roadLayerVisible ? '路网 TTI ✓' : '+ 道路耗时' }}
+            </button>
+            <span
+              v-if="activeTopPillTipKey === 'road_tti'"
+              id="top-pill-tip-road-tti"
+              class="top-pill-tip is-align-end"
+              role="tooltip"
+            >
+              {{ ROAD_LAYER_TOOLTIP_TEXT }}
+            </span>
+          </span>
+        </div>
+
+        <div
+          v-else-if="isSitesTab"
+          class="atlas-top-pill atlas-top-primary"
+          role="region"
+          aria-label="新增选址地图视图快捷切换"
+        >
+          <RubberSegment
+            class="map-view-segment"
+            role="tablist"
+            aria-label="选址视图模式"
+            :items="siteModes"
+            :model-value="siteDisplayedMode"
+            :equal-slots="false"
+            :stretch="100" :squash="3" :glide="75" draggable
+            @update:model-value="selectSiteMode"
+          />
+
+          <span class="pill-divider" aria-hidden="true"></span>
           <button
             type="button"
-            class="voronoi-seg-btn"
-            @click="() => { const st = findStationByAnyId(effective3DStationId); if (st) focus3DStation(st) }"
+            class="voronoi-seg-btn traffic-toggle"
+            :class="{ 'is-active': props.liveTrafficVisible }"
+            :aria-pressed="props.liveTrafficVisible"
+            :title="props.liveTrafficSummary || '切换实时路况图层（高德实时拥堵，每 3 分钟自动刷新）'"
+            @click="emit('toggle-live-traffic')"
           >
-            <span>站景近看</span>
-          </button>
-          <button
-            type="button"
-            class="voronoi-seg-btn"
-            @click="set3DTopView"
-          >
-            <span>正俯视</span>
-          </button>
-          <button
-            type="button"
-            class="voronoi-seg-btn"
-            @click="resetDistrictView"
-          >
-            <span>全区鸟瞰</span>
+            <span>道路情况</span>
           </button>
         </div>
-        <span class="pill-divider" aria-hidden="true"></span>
-        <button
-          type="button"
-          class="voronoi-seg-btn is-active"
-          @click="toggle3DMode"
+
+        <!-- 站点回传工作台 3D 轻量视角切换胶囊（仅 3D 模式下出现，2D 下保持中央画布完全通透） -->
+        <div
+          v-else-if="isInboxTab && is3DMode"
+          class="atlas-top-pill atlas-top-primary"
+          role="region"
+          aria-label="站点回传 3D 视角快捷控制"
         >
-          <span>切回 2D</span>
-        </button>
-      </div>
+          <div class="voronoi-seg-group">
+            <button
+              type="button"
+              class="voronoi-seg-btn"
+              @click="() => { const st = findStationByAnyId(effective3DStationId); if (st) focus3DStation(st) }"
+            >
+              <span>站景近看</span>
+            </button>
+            <button
+              type="button"
+              class="voronoi-seg-btn"
+              @click="set3DTopView"
+            >
+              <span>正俯视</span>
+            </button>
+            <button
+              type="button"
+              class="voronoi-seg-btn"
+              @click="resetDistrictView"
+            >
+              <span>全区鸟瞰</span>
+            </button>
+          </div>
+          <span class="pill-divider" aria-hidden="true"></span>
+          <button
+            type="button"
+            class="voronoi-seg-btn is-active"
+            @click="toggle3DMode"
+          >
+            <span>切回 2D</span>
+          </button>
+        </div>
 
-      <div v-else-if="showDemandScale" class="atlas-top-pill demand-scale-guide" role="group" aria-label="需求指数读图指南">
-        <strong>相对需求指数</strong>
-        <template v-if="demandSnapshot?.poisLoaded">
-          <span>低</span>
-          <span class="demand-heat-bar" :style="{ background: demandScaleGradient }" aria-hidden="true"></span>
-          <span>高</span>
-        </template>
-        <span v-else role="status">{{ poiError ? '暂不可用' : '计算中…' }}</span>
-        <span class="demand-scale-scenario">{{ demandScaleScenario }}</span>
-      </div>
+        <div v-else-if="showDemandScale && !props.demandCurtainOpen" class="atlas-top-pill atlas-top-primary demand-scale-guide" role="group" aria-label="需求分析地图图例">
+          <template v-if="props.demandMapMetric === 'gap'">
+            <strong>供需缺口</strong>
+            <span class="demand-cat-chip"><i style="background:#ea580c"></i>G1 盲区</span>
+            <span class="demand-cat-chip"><i style="background:#f59e0b"></i>G2 低供</span>
+            <span class="demand-cat-chip"><i style="background:#16a34a"></i>G4 达标</span>
+            <span class="demand-cat-chip"><i style="background:#cbd5e1"></i>G0/低需</span>
+            <span class="demand-scale-scenario">{{ props.demandGapSummary?.scopeLabel || demandScaleScenario }}</span>
+          </template>
+          <template v-else-if="props.demandMapMetric === 'charge_mix'">
+            <strong>快慢充错配</strong>
+            <span class="demand-cat-chip"><i style="background:#4f46e5"></i>缺快充</span>
+            <span class="demand-cat-chip"><i style="background:#0d9488"></i>缺慢充</span>
+            <span class="demand-cat-chip"><i style="background:#be123c"></i>双缺</span>
+            <span class="demand-scale-scenario">{{ props.demandGapSummary?.scopeLabel || demandScaleScenario }}</span>
+          </template>
+          <template v-else>
+            <strong>相对需求指数</strong>
+            <template v-if="demandSnapshot?.poisLoaded">
+              <span>低</span>
+              <span class="demand-heat-bar" :style="{ background: demandScaleGradient }" aria-hidden="true"></span>
+              <span>高</span>
+            </template>
+            <span v-else role="status">{{ poiError ? '暂不可用' : '计算中…' }}</span>
+            <span class="demand-scale-scenario">{{ demandScaleScenario }}</span>
+          </template>
+        </div>
 
-      <div v-if="activeGridOrigin" class="atlas-top-pill grid-origin-pill" role="group" aria-label="跨模块需求网格定位">
-        <strong class="grid-origin-label">需求格 {{ activeGridOrigin.gridId }}<template v-if="activeGridOrigin.sideLengthM"> · {{ activeGridOrigin.sideLengthM }} m</template></strong>
-        <span v-if="gridOriginServiceText" class="grid-origin-summary" role="status" :title="gridOriginServiceText">{{ gridOriginServiceText }}</span>
-        <button type="button" class="voronoi-seg-btn" @click="focusGridOrigin">定位</button>
-        <button
-          v-if="isSitesTab"
-          type="button"
-          class="voronoi-seg-btn is-active"
-          :disabled="gridOriginInStudyArea !== true || props.siteSelectionContext?.pickingLoading"
-          @click="emit('scan-around-demand-grid')"
-        >按格中心圈选</button>
-        <button type="button" class="voronoi-seg-btn" @click="emit('return-to-demand-grid')">回需求详情</button>
-        <button type="button" class="voronoi-seg-btn grid-origin-close" aria-label="清除网格定位" @click="emit('clear-demand-grid-origin')">×</button>
+        <!-- 第二条悬浮条：网格保障图例置顶到此处，与上方切换条保持间距；有跨模块定位格时精简合并展示 -->
+        <div
+          v-if="showServiceGridLegendBar || activeGridOrigin"
+          class="atlas-top-pill atlas-second-bar"
+          :class="{ 'grid-origin-pill': Boolean(activeGridOrigin) }"
+          role="group"
+          :aria-label="showServiceGridLegendBar ? '网格保障图例与网格定位' : '跨模块需求网格定位'"
+        >
+          <div v-if="showServiceGridLegendBar" class="sgm-inline-legend" aria-label="网格保障着色图例">
+            <span
+              v-for="item in serviceGridLegendItems"
+              :key="item.label"
+              class="sgm-legend-chip"
+            >
+              <i
+                class="sgm-legend-swatch"
+                :class="{ 'is-dashed': item.label.includes('待核') }"
+                :style="{ backgroundColor: item.color, borderColor: item.color }"
+                aria-hidden="true"
+              ></i>
+              <span>{{ item.label }}</span>
+            </span>
+          </div>
+
+          <span
+            v-if="showServiceGridLegendBar && activeGridOrigin"
+            class="pill-divider"
+            aria-hidden="true"
+          ></span>
+
+          <template v-if="activeGridOrigin">
+            <strong class="grid-origin-label" :title="gridOriginTooltip">需求格 {{ activeGridOrigin.gridId }}</strong>
+            <button type="button" class="voronoi-seg-btn" @click="focusGridOrigin">定位</button>
+            <button
+              v-if="isSitesTab"
+              type="button"
+              class="voronoi-seg-btn is-active"
+              :disabled="gridOriginInStudyArea !== true || props.siteSelectionContext?.pickingLoading"
+              @click="emit('scan-around-demand-grid')"
+            >按格中心圈选</button>
+            <button type="button" class="voronoi-seg-btn" @click="emit('return-to-demand-grid')">返回需求分析</button>
+            <button type="button" class="voronoi-seg-btn grid-origin-close" aria-label="清除网格定位" @click="emit('clear-demand-grid-origin')">×</button>
+          </template>
+        </div>
       </div>
 
       <!-- 仿 Felt 顶部悬浮空间测量状态条（仅在 2D 激活测量或存在测量标注时出现，位于顶部居中） -->
@@ -2225,8 +2520,8 @@ onBeforeUnmount(() => {
         class="felt-measure-hud"
         :class="{
           'is-top-slot': isDemandTab && !showDemandScale,
-          'is-after-grid-origin': activeGridOrigin,
-          'is-after-demand-scale': showDemandScale,
+          'is-after-grid-origin': Boolean(activeGridOrigin) || showServiceGridLegendBar,
+          'is-after-demand-scale': showDemandScale && !activeGridOrigin,
         }"
         role="status"
         aria-label="空间测量状态与操作"
@@ -2467,39 +2762,44 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
-          <span class="service-legend-divider" aria-hidden="true"></span>
+          <template v-if="serviceActiveMode === 'partition'">
+            <span class="service-legend-divider" aria-hidden="true"></span>
+            <div class="service-legend-section">
+              <span class="service-legend-title">
+                {{ voronoiBasis === 'capability' ? '单站 15 分钟含排队（离线）· 承载压力' : `单站 ${props.travelTimeMinutes} 分钟纯车程 · 承载压力` }}
+              </span>
+              <span v-for="tier in VORONOI_LOAD_TIERS" :key="tier.key" class="service-legend-entry">
+                <span
+                  class="service-legend-swatch"
+                  :style="{
+                    backgroundColor: tier.color,
+                    borderColor: tier.stroke,
+                    borderStyle: tier.key === 'unknown' ? 'dashed' : 'solid',
+                  }"
+                ></span>
+                <span>{{ tier.label }}</span>
+              </span>
+            </div>
+          </template>
 
-          <div v-if="serviceActiveMode === 'partition' && voronoiMode === 'single'" class="service-legend-section">
-            <span class="service-legend-title">{{ props.travelTimeMinutes }} 分钟 · 仅计车程</span>
-            <span class="service-legend-entry">
-              <span class="service-legend-swatch is-voronoi-single"></span>
-              <span>单站服务区</span>
-            </span>
-          </div>
-
-          <div v-else-if="serviceActiveMode === 'partition' && voronoiMode === 'voronoi'" class="service-legend-section">
-            <span class="service-legend-title">{{ props.travelTimeMinutes }} 分钟 · 仅计车程</span>
-            <span class="service-legend-entry">
-              <span class="service-legend-swatch is-voronoi"></span>
-              <span>全区服务分区</span>
-            </span>
-          </div>
-
-          <div v-else class="service-legend-section">
-            <span class="service-legend-title">情景路况（TTI）</span>
-            <span class="service-legend-entry">
-              <span class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.smooth.color }"></span>
-              <span>畅通</span>
-            </span>
-            <span class="service-legend-entry">
-              <span class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.slow.color }"></span>
-              <span>缓行</span>
-            </span>
-            <span class="service-legend-entry">
-              <span class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.congested.color }"></span>
-              <span>拥堵</span>
-            </span>
-          </div>
+          <template v-if="roadLayerVisible">
+            <span class="service-legend-divider" aria-hidden="true"></span>
+            <div class="service-legend-section">
+              <span class="service-legend-title">情景路况（TTI）</span>
+              <span class="service-legend-entry">
+                <span class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.smooth.color }"></span>
+                <span>畅通</span>
+              </span>
+              <span class="service-legend-entry">
+                <span class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.slow.color }"></span>
+                <span>缓行</span>
+              </span>
+              <span class="service-legend-entry">
+                <span class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.congested.color }"></span>
+                <span>拥堵</span>
+              </span>
+            </div>
+          </template>
         </template>
 
         <template v-else-if="!serviceLegendCollapsed && isSitesTab">
@@ -2587,7 +2887,26 @@ onBeforeUnmount(() => {
         </template>
 
         <template v-else-if="!serviceLegendCollapsed">
-          <div class="service-legend-section">
+          <div v-if="isDemandTab && !is3DMode && props.demandCurtainOpen && props.demandGapSummary?.ready" class="service-legend-section">
+            <span class="service-legend-title">供需对照分类</span>
+            <button
+              v-for="tier in props.demandGapSummary.tiers"
+              :key="tier.id"
+              type="button"
+              class="service-legend-entry is-toggle"
+              :class="{ 'is-muted': props.demandActiveGapTier && props.demandActiveGapTier !== tier.id }"
+              @click="emit('select-gap-tier', tier.id)"
+            >
+              <span class="service-legend-dot" :style="{ backgroundColor: tier.color }"></span>
+              <span>{{ tier.label }} ({{ tier.count }})</span>
+            </button>
+            <span class="service-legend-divider" aria-hidden="true"></span>
+            <span class="service-legend-entry" title="基于 S07 10 分钟路网泰森独占分区">
+              <span class="service-legend-swatch is-voronoi-single"></span>
+              <span>格内独占泰森</span>
+            </span>
+          </div>
+          <div v-else class="service-legend-section">
             <span v-if="boundaryVisible" class="service-legend-entry">
               <span class="service-legend-swatch is-boundary-swatch"></span>
               <span>{{ activeRegionName }}界</span>
@@ -2869,212 +3188,6 @@ onBeforeUnmount(() => {
 .demand-map-card.is-atlas-fullbleed :deep(.amap-logo),
 .demand-map-card.is-atlas-fullbleed :deep(.amap-copyright) {
   display: none !important;
-}
-
-.card-toolbar {
-  position: relative;
-  z-index: 10;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 14px;
-  padding: 8px 16px;
-  background: var(--surface-card, #ffffff);
-  border-bottom: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
-}
-
-.toolbar-left {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-shrink: 0;
-}
-
-.card-title {
-  margin: 0;
-  font-size: 12.5px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  color: var(--text-primary, #111827);
-  white-space: nowrap;
-}
-
-.mode-switch {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  background: var(--surface-raised, #f1f5f9);
-  border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
-  border-radius: var(--radius-control, 8px);
-  flex-shrink: 0;
-}
-
-.mode-btn {
-  padding: 4px 10px;
-  border: none;
-  border-radius: var(--radius-tag, 6px);
-  background: transparent;
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--text-muted, #6b7487);
-  white-space: nowrap;
-  cursor: pointer;
-  transition:
-    background-color 0.15s var(--ease-out, ease),
-    color 0.15s var(--ease-out, ease);
-}
-
-.mode-btn.is-active {
-  background: var(--surface-card, #ffffff);
-  font-weight: 600;
-  color: var(--text-primary, #111827);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
-}
-
-.toolbar-right {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-/* 六边形边长调节控件组 */
-.hex-size-control {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 30px;
-  padding: 0 8px;
-  border: 1px solid #cbd5e1;
-  border-radius: 6px;
-  background: #f8fafc;
-  font-size: 12px;
-  color: #334155;
-}
-
-.control-label {
-  font-weight: 500;
-  white-space: nowrap;
-}
-
-.hex-range {
-  width: 78px;
-  accent-color: #0f766e;
-  cursor: pointer;
-}
-
-.hex-number {
-  width: 54px;
-  height: 22px;
-  padding: 0 4px;
-  border: 1px solid #cbd5e1;
-  border-radius: 4px;
-  background: #ffffff;
-  font-size: 12px;
-  font-family: var(--font-mono);
-  color: #0f172a;
-  text-align: right;
-}
-
-.control-unit {
-  color: #64748b;
-}
-
-.toolbar-btn {
-  height: 30px;
-  padding: 0 12px;
-  border: 1px solid #cbd5e1;
-  border-radius: 6px;
-  background: #ffffff;
-  font-size: 12px;
-  font-weight: 500;
-  color: #334155;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
-}
-
-.toolbar-btn:hover {
-  background: #f8fafc;
-  border-color: #94a3b8;
-}
-
-.toolbar-btn.is-active {
-  background: #f0fdfa;
-  border-color: #0f766e;
-  color: #0f766e;
-}
-
-.toolbar-icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  padding: 0;
-}
-
-.toolbar-icon-btn:hover {
-  color: #0f766e;
-  border-color: #0f766e;
-  background: #f0fdfa;
-}
-
-.globe-icon {
-  width: 15px;
-  height: 15px;
-  flex-shrink: 0;
-}
-
-@media (max-width: 1440px) {
-  .card-toolbar {
-    padding: 8px 12px;
-    gap: 6px 8px;
-  }
-
-  .toolbar-left {
-    gap: 8px;
-  }
-
-  .card-title {
-    font-size: 14px;
-  }
-
-  .mode-btn {
-    padding: 4px 8px;
-    font-size: 12px;
-  }
-
-  .toolbar-right {
-    gap: 5px;
-    flex-wrap: nowrap;
-  }
-
-  .hex-size-control {
-    gap: 4px;
-    padding: 0 6px;
-    font-size: 11.5px;
-  }
-
-  .hex-range {
-    width: 44px;
-  }
-
-  .hex-number {
-    width: 44px;
-    font-size: 11.5px;
-  }
-
-  .toolbar-btn {
-    padding: 0 8px;
-    font-size: 11.5px;
-  }
-
-  .toolbar-icon-btn {
-    width: 30px;
-    padding: 0;
-  }
 }
 
 .map-stage {
@@ -3585,38 +3698,6 @@ onBeforeUnmount(() => {
   display: none !important;
 }
 
-.threshold-badge {
-  display: inline-flex;
-  align-items: center;
-  height: 30px;
-  padding: 0 10px;
-  border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
-  border-radius: var(--radius-tag, 6px);
-  background: var(--surface-subtle, #f8fafc);
-  font-size: 12px;
-  font-weight: 500;
-  font-family: var(--font-mono);
-  color: var(--text-secondary, #4b5565);
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
-
-.mode-notice-pill {
-  position: absolute;
-  top: 12px;
-  left: 296px;
-  right: 348px;
-  max-width: 390px;
-  z-index: 9;
-  padding: 6px 12px;
-  border: 1px solid rgba(15, 118, 110, 0.22);
-  border-radius: var(--radius-control, 8px);
-  background: rgba(255, 255, 255, 0.96);
-  font-size: 11.5px;
-  color: var(--text-secondary, #4b5565);
-  box-shadow: var(--shadow-card, 0 1px 2px rgba(15, 23, 42, 0.04));
-}
-
 .service-legend-bar {
   position: absolute;
   left: 12px;
@@ -3747,12 +3828,22 @@ onBeforeUnmount(() => {
   color: #64748b;
 }
 
-.atlas-top-pill {
+.atlas-top-stack {
   position: absolute;
   top: var(--nav-float-offset, 72px);
   left: 50%;
   transform: translateX(-50%);
   z-index: 14;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  max-width: calc(100% - 32px);
+  pointer-events: none;
+}
+
+.atlas-top-pill {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -3764,29 +3855,36 @@ onBeforeUnmount(() => {
   box-shadow: var(--felt-shadow);
   backdrop-filter: var(--control-glass-blur, blur(18px) saturate(165%));
   -webkit-backdrop-filter: var(--felt-blur, blur(22px) saturate(175%));
+  pointer-events: auto;
+}
+
+.atlas-top-primary {
+  z-index: 2;
+}
+
+.atlas-second-bar {
+  z-index: 1;
+  min-height: 32px;
+  padding: 4px 10px;
+  gap: 8px;
+  flex-wrap: nowrap;
+  font-size: 11px;
+  color: var(--text-primary, #111827);
 }
 
 .grid-origin-pill {
-  top: calc(var(--nav-float-offset, 72px) + 42px);
-  gap: 4px;
-  padding: 4px 5px 4px 9px;
+  gap: 6px;
+  padding: 4px 6px 4px 10px;
   font-size: 11px;
   color: var(--text-primary, #111827);
 }
 
 .grid-origin-label { white-space: nowrap; color: var(--accent, #2563eb); }
 
-.grid-origin-summary {
-  max-width: 220px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .grid-origin-pill .voronoi-seg-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .grid-origin-close { font-size: 14px; padding-inline: 7px; }
-.felt-measure-hud.is-after-grid-origin { top: calc(var(--nav-float-offset, 72px) + 84px); }
-.felt-measure-hud.is-after-demand-scale { top: calc(var(--nav-float-offset, 72px) + 38px); }
+.felt-measure-hud.is-after-grid-origin { top: calc(var(--nav-float-offset, 72px) + 96px); }
+.felt-measure-hud.is-after-demand-scale { top: calc(var(--nav-float-offset, 72px) + 46px); }
 
 .service-legend-section {
   display: flex;
@@ -4273,6 +4371,178 @@ onBeforeUnmount(() => {
   color: #94a3b8;
 }
 
+.map-canvas :deep(.demand-grid-poi-pin) {
+  position: relative;
+  box-sizing: border-box;
+  width: 9px;
+  height: 9px;
+  border: 1.5px solid #fff;
+  border-radius: 50%;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.18);
+  transition: transform 140ms ease;
+  cursor: help;
+}
+
+.map-canvas :deep(.demand-grid-poi-pin:hover) {
+  transform: scale(1.28);
+}
+
+.map-canvas :deep(.demand-grid-poi-pin span) {
+  display: none;
+  position: absolute;
+  bottom: calc(100% + 5px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: #fff;
+  color: #0f172a;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.16);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.map-canvas :deep(.demand-grid-poi-pin:hover span) { display: block; }
+[data-theme="dark"] .map-canvas :deep(.demand-grid-poi-pin) { border-color: #0f172a; }
+[data-theme="dark"] .map-canvas :deep(.demand-grid-poi-pin span) {
+  background: #1e293b;
+  color: #f8fafc;
+}
+
+/* 选格站点固定 18px 透明锚点盒：常态 15px 白底细环空心微闪电，悬停/联动翻转实心蓝并展开至 18px。 */
+.map-canvas :deep(.demand-station-pin) {
+  --pin-ring: #059669;
+  --pin-surface: rgba(255, 255, 255, 0.96);
+  --pin-active: #2563eb;
+  --pin-ink: #fff;
+  --pin-bolt-idle: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 16'%3E%3Cpath fill='%23059669' d='M7.2 1L2 9h3.7L4.8 15 10 7H6.3L7.2 1z'/%3E%3C/svg%3E");
+  --pin-bolt-active: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 16'%3E%3Cpath fill='%23ffffff' d='M7.2 1L2 9h3.7L4.8 15 10 7H6.3L7.2 1z'/%3E%3C/svg%3E");
+  position: relative;
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  width: 18px;
+  height: 18px;
+  cursor: pointer;
+}
+
+[data-theme="dark"] .map-canvas :deep(.demand-station-pin) {
+  --pin-ring: #34d399;
+  --pin-surface: rgba(15, 23, 42, 0.92);
+  --pin-active: #60a5fa;
+  --pin-ink: #0f172a;
+  --pin-bolt-idle: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 16'%3E%3Cpath fill='%2334d399' d='M7.2 1L2 9h3.7L4.8 15 10 7H6.3L7.2 1z'/%3E%3C/svg%3E");
+  --pin-bolt-active: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 16'%3E%3Cpath fill='%230f172a' d='M7.2 1L2 9h3.7L4.8 15 10 7H6.3L7.2 1z'/%3E%3C/svg%3E");
+}
+
+.map-canvas :deep(.demand-station-pin::before) {
+  content: '';
+  box-sizing: border-box;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 1.5px solid var(--pin-ring);
+  background-color: var(--pin-surface);
+  background-image: var(--pin-bolt-idle);
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 7px 9px;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.14);
+  transition: width 160ms ease, height 160ms ease, background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.map-canvas :deep(.demand-station-pin.is-highlighted::before) {
+  width: 18px;
+  height: 18px;
+  border-color: var(--pin-ink);
+  background-color: var(--pin-active);
+  background-image: var(--pin-bolt-active);
+  background-size: 8px 11px;
+  box-shadow: 0 2px 6px rgba(37, 99, 235, 0.28);
+}
+
+.map-canvas :deep(.demand-station-pin.is-highlighted::after) {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border: 1.5px solid var(--pin-active);
+  border-radius: 50%;
+  pointer-events: none;
+  animation: amap2dPulse 1.5s ease-out infinite;
+}
+
+.map-canvas :deep(.demand-station-pin span) {
+  display: none;
+  position: absolute;
+  bottom: calc(100% + 5px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--pin-active);
+  color: var(--pin-ink);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.18);
+  font-size: 11px;
+  line-height: 1.4;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.map-canvas :deep(.demand-station-pin.is-highlighted span) { display: block; }
+
+.map-canvas :deep(.demand-hex-reset-btn) {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid rgba(59, 110, 165, 0.28);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(10px);
+  color: #365d8a;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.14);
+  cursor: pointer;
+  transition: transform 140ms ease, background 140ms ease, border-color 140ms ease;
+}
+
+.map-canvas :deep(.demand-hex-reset-btn svg) {
+  width: 14px;
+  height: 14px;
+}
+
+.map-canvas :deep(.demand-hex-reset-btn:hover) {
+  background: #eff6ff;
+  border-color: rgba(59, 110, 165, 0.55);
+  transform: scale(1.06);
+}
+
+.map-canvas :deep(.demand-hex-reset-btn:focus-visible) {
+  outline: 2px solid var(--accent, #2563eb);
+  outline-offset: 1px;
+}
+
+[data-theme="dark"] .map-canvas :deep(.demand-hex-reset-btn) {
+  background: rgba(24, 30, 40, 0.92);
+  border-color: rgba(148, 186, 226, 0.35);
+  color: #b4cde6;
+}
+
+[data-theme="dark"] .map-canvas :deep(.demand-hex-reset-btn:hover) {
+  background: rgba(39, 52, 71, 0.95);
+  border-color: rgba(148, 186, 226, 0.6);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .map-canvas :deep(.demand-station-pin.is-highlighted::after) { animation: none; }
+  .map-canvas :deep(.demand-station-pin::before),
+  .map-canvas :deep(.demand-grid-poi-pin),
+  .map-canvas :deep(.demand-hex-reset-btn) { transition: none; }
+}
+
 /* ==================== 2D 通用选中站脉冲高亮与视野内充电站胶囊 ==================== */
 :deep(.amap-2d-selected-pin) {
   position: relative;
@@ -4478,17 +4748,6 @@ onBeforeUnmount(() => {
   font-size: 10.5px;
   color: #64748b;
   font-variant-numeric: tabular-nums;
-}
-.vsp-show-more-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 3px 6px;
-  border-radius: 6px;
-  background: rgba(15, 23, 42, 0.04);
-  font-size: 11px;
-  font-weight: 600;
-  color: #475569;
 }
 
 :global(:root[data-theme="dark"]) .viewport-stations-pill,
@@ -5012,5 +5271,130 @@ onBeforeUnmount(() => {
 :global(.cl-ops-map-tag.is-sites) {
   background: rgba(194, 65, 12, 0.94);
   color: #fff7ed;
+}
+
+.demand-cat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: inherit;
+  white-space: nowrap;
+}
+
+.demand-cat-chip i {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+.service-grid-metric-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.16);
+}
+
+.sgm-pill-btn,
+.sgm-road-toggle {
+  border: 1px solid transparent;
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.sgm-pill-btn.is-active {
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.sgm-road-toggle {
+  border-color: rgba(148, 163, 184, 0.35);
+}
+
+.sgm-road-toggle.is-active {
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(16, 185, 129, 0.55);
+  color: #047857;
+}
+
+.sgm-tip-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.top-pill-tip {
+  position: absolute;
+  top: calc(100% + 9px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 40;
+  width: max-content;
+  max-width: 248px;
+  padding: 7px 10px;
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.12));
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.985);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.45;
+  color: var(--text-primary, #1f2937);
+  text-align: left;
+  white-space: normal;
+  pointer-events: none;
+}
+
+:global(:root[data-theme="dark"]) .top-pill-tip {
+  background: rgba(24, 24, 28, 0.985);
+  border-color: rgba(255, 255, 255, 0.14);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+.top-pill-tip.is-align-end {
+  left: auto;
+  right: 0;
+  transform: none;
+}
+
+.sgm-inline-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.sgm-legend-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--text-secondary, #334155);
+  white-space: nowrap;
+}
+
+.sgm-legend-swatch {
+  width: 9px;
+  height: 9px;
+  border-radius: 2.5px;
+  border: 1px solid transparent;
+  box-sizing: border-box;
+  flex-shrink: 0;
+}
+
+.sgm-legend-swatch.is-dashed {
+  border-style: dashed;
+  background-color: rgba(148, 163, 184, 0.25) !important;
 }
 </style>

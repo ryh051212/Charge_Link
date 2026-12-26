@@ -2,12 +2,14 @@ import { computed, ref, shallowRef, watch } from 'vue'
 import { fetchWeiduSubstations } from '../../map/api/mapData.js'
 import { fromMapCoordinate, toMapCoordinate, toMapGeoJSON } from '../../map/config/basemaps.js'
 import { evaluateCandidateVerification, SITE_HEX_COLORS } from '../models/siteSelection.js'
+import { FIVE_G_META } from '../../service/models/twoStepAccess.js'
 
 const SITE_GAP_PALETTE = {
-  critical_blank: { fill: '#fb923c', fillOpacity: 0.44, stroke: '#ea580c', strokeWidth: 1.2 },
-  underserved: { fill: '#fbbf24', fillOpacity: 0.3, stroke: '#d97706', strokeWidth: 1.0 },
-  low_demand_blank: { fill: '#cbd5e1', fillOpacity: 0.24, stroke: '#94a3b8', strokeWidth: 0.8 },
-  served: { fill: '#e2e8f0', fillOpacity: 0.08, stroke: '#cbd5e1', strokeWidth: 0.55 },
+  critical_blank: { fill: '#ea580c', fillOpacity: 0.46, stroke: '#c2410c', strokeWidth: 1.3 },
+  underserved: { fill: '#f59e0b', fillOpacity: 0.34, stroke: '#b45309', strokeWidth: 1.1 },
+  low_demand_blank: { fill: '#94a3b8', fillOpacity: 0.26, stroke: '#64748b', strokeWidth: 0.85 },
+  served: { fill: '#e2e8f0', fillOpacity: 0.1, stroke: '#cbd5e1', strokeWidth: 0.55 },
+  missing: { fill: '#e2e8f0', fillOpacity: 0.28, stroke: '#64748b', strokeWidth: 0.9, strokeStyle: 'dashed' },
   dimmed: { fill: '#f1f5f9', fillOpacity: 0.04, stroke: '#cbd5e1', strokeWidth: 0.45 },
 }
 
@@ -41,9 +43,6 @@ export function useSiteMapLayers({
   stationsVisible,
   poiVisible,
   enabledPoiCategories,
-  serviceVoronoiPayload,
-  loadServiceVoronoiData,
-  syncVoronoiVisibility,
   setHexGridOverlayVisibility,
   flyToCoordinates,
   emitSelectSiteCandidate,
@@ -53,7 +52,6 @@ export function useSiteMapLayers({
 }) {
   const siteActiveMode = ref(siteSelectionContext()?.mapMode || 'demand_gap')
   const siteShowDemandHex = ref(false)
-  const siteShowServiceVoronoi = ref(false)
   const siteShowSubstations = ref(true)
 
   watch(
@@ -129,14 +127,6 @@ export function useSiteMapLayers({
   function toggleSiteDemandHex() {
     siteShowDemandHex.value = !siteShowDemandHex.value
     setHexGridOverlayVisibility(siteShowDemandHex.value)
-  }
-
-  function toggleSiteServiceVoronoi() {
-    siteShowServiceVoronoi.value = !siteShowServiceVoronoi.value
-    if (siteShowServiceVoronoi.value) {
-      void loadServiceVoronoiData()
-    }
-    syncVoronoiVisibility()
   }
 
   function syncSubstationsVisibility() {
@@ -336,7 +326,6 @@ export function useSiteMapLayers({
   function getSiteLayerState() {
     return {
       showDemandHex: siteShowDemandHex.value,
-      showServiceVoronoi: siteShowServiceVoronoi.value,
       showSubstations: siteShowSubstations.value,
       stationsVisible: stationsVisible.value,
       poiVisible: poiVisible.value,
@@ -460,7 +449,16 @@ export function useSiteMapLayers({
           palette = SITE_GAP_PALETTE.dimmed
         }
       } else {
-        palette = SITE_GAP_PALETTE[gapTier] || SITE_GAP_PALETTE.served
+        const gMeta = gapRec?.gClass ? FIVE_G_META[gapRec.gClass] : null
+        palette = gMeta
+          ? {
+              fill: gMeta.fill,
+              fillOpacity: gMeta.fillOpacity,
+              stroke: gMeta.stroke,
+              strokeWidth: gMeta.strokeWidth,
+              strokeStyle: gapRec.gClass === 'G0' ? 'dashed' : 'solid',
+            }
+          : (SITE_GAP_PALETTE[gapTier] || SITE_GAP_PALETTE.served)
       }
 
       if (mode !== 'coverage_gain' && gapTierFilter !== 'all' && gapTier !== gapTierFilter) {
@@ -479,6 +477,7 @@ export function useSiteMapLayers({
         fillOpacity: isFocusedSpot ? Math.min(0.62, palette.fillOpacity + 0.16) : effectiveFillOpacity,
         strokeColor: isFocusedSpot ? '#2563eb' : palette.stroke,
         strokeWeight: isFocusedSpot ? 2.4 : palette.strokeWidth,
+        strokeStyle: isFocusedSpot ? 'solid' : (palette.strokeStyle || 'solid'),
         strokeOpacity: isFocusedSpot ? 0.96 : effectiveStrokeOpacity,
         zIndex: isFocusedSpot ? 40 : (gapTier === 'critical_blank' ? 37 : 35),
         cursor: 'crosshair',
@@ -970,7 +969,6 @@ export function useSiteMapLayers({
   return {
     siteActiveMode,
     siteShowDemandHex,
-    siteShowServiceVoronoi,
     siteShowSubstations,
     siteDisplayedMode,
     substationsPointsGeojson,
@@ -979,7 +977,6 @@ export function useSiteMapLayers({
     syncCurtainStageSize,
     projectWgs84ToContainer,
     toggleSiteDemandHex,
-    toggleSiteServiceVoronoi,
     syncSubstationsVisibility,
     loadWeiduSubstations,
     toggleSiteSubstations,

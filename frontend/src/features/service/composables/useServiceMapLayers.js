@@ -20,32 +20,13 @@ import {
   extractStationVoronoiMetrics,
   isServiceStationMarkerVisible,
   pickDefaultSingleVoronoiStationId,
-  SERVICE_VORONOI_MODES,
+  resolveVoronoiLoadStyle,
 } from '../models/serviceRoadNetwork.js'
 
-// 全区泰森多边形制图级柔和多色板（避开充电站主蓝 #2563eb，保证服务区与点位清晰分层）
-const VORONOI_PASTEL_PALETTE = [
-  '#ddd6fe', // 柔紫罗兰
-  '#a7f3d0', // 柔薄荷绿
-  '#fde68a', // 柔暖杏黄
-  '#fbcfe8', // 柔樱花粉
-  '#bbf7d0', // 柔鼠尾草
-  '#fed7aa', // 柔蜜桃橙
-  '#e9d5ff', // 柔丁香紫
-  '#d9f99d', // 柔青柠绿
-]
-
-function pickVoronoiPastelFill(stationId, index) {
-  let hash = index * 7 + 3
-  const text = String(stationId || '')
-  for (let i = 0; i < text.length; i += 1) {
-    hash = (hash * 31 + text.charCodeAt(i)) >>> 0
-  }
-  return VORONOI_PASTEL_PALETTE[hash % VORONOI_PASTEL_PALETTE.length]
-}
-
 /**
- * 服务监控图层管理（247 站供给分类点位、S06 分时路网速度、S07 单站/全区 10 分钟泰森分区）。
+ * 服务监控图层管理（方案 3C）：
+ * - 247 站供给分类点位、单站 10 分钟/15 分钟路网服务区、独立叠加的 S06 分时道路耗时图层，
+ *   以及与单站服务区并列的「网格保障」视图状态。
  */
 export function useServiceMapLayers({
   getMap,
@@ -62,8 +43,8 @@ export function useServiceMapLayers({
   getWeidu3DRef,
   getSiteSelectionContext,
   getSiteShowRoads,
-  getSiteShowServiceVoronoi,
   getOperationalImpact = null,
+  getStationLoads = null,
   rawStationsWgs84: externalRawStationsWgs84 = null,
   rawPoisWgs84,
   regionId = () => '',
@@ -71,8 +52,12 @@ export function useServiceMapLayers({
   onSelectInboxStation = null,
   updateSelectedServiceStationProjection,
 }) {
-  const serviceActiveMode = ref('partition')
-  const voronoiMode = ref('single')
+  const serviceActiveMode = ref('partition') // 'partition'（单站服务区） | 'grid_coverage'（网格保障）
+  const roadLayerVisible = ref(false) // S06 道路耗时独立图层开关，默认关闭，可任意叠加
+  const serviceGridMetric = ref('sat') // 'sat' | 'reachable' | 'queue'
+  const selectedServiceGridId = ref('')
+  const voronoiBasis = ref('travel_time') // 'travel_time' (S07 10min 纯车程) | 'capability' (S08 15min 含排队离线对照)
+  const capabilityVoronoiAvailable = ref(true)
   const activeSingleVoronoiId = ref('')
   const visibleServiceStatusKeys = ref(['available', 'unavailable', 'review'])
   const selectedRoadOsmId = ref('')
@@ -95,8 +80,8 @@ export function useServiceMapLayers({
   let selectedServiceHaloMarker = null
   let roadOverlayGroup = null
   let roadPolylineItems = []
-  let voronoiOverlayGroup = null
   let singleVoronoiOverlayGroup = null
+  let stageRingOverlayGroup = null
   const voronoiCacheByScenario = new Map()
   let stationAbortController = null
   let roadAbortController = null
@@ -151,30 +136,18 @@ export function useServiceMapLayers({
   const activeVoronoiFor3D = computed(() => {
     const payload = serviceVoronoiPayload.value
     if (!payload || serviceActiveMode.value !== 'partition') return null
-    if (voronoiMode.value === 'single') {
-      const sid = activeSingleVoronoiStationId.value
-      const feat = payload.voronoi?.features?.find(f => String(f?.properties?.stationId) === String(sid))
-      if (!feat) return null
-      return {
-        type: 'FeatureCollection',
-        features: [{
-          ...feat,
-          properties: { ...feat.properties, fillColor: '#ddd6fe', strokeColor: '#7c3aed' },
-        }],
-      }
-    }
-    const feats = payload.voronoi?.features || []
-    if (feats.length === 0) return null
+    const sid = activeSingleVoronoiStationId.value
+    if (!sid) return null
+    const feat = payload.voronoi?.features?.find(f => String(f?.properties?.stationId) === String(sid))
+      || payload.stationServiceAreas?.features?.find(f => String(f?.properties?.stationId) === String(sid))
+    if (!feat) return null
+    const style = computeVoronoiStationStyle(String(sid), { isSingle: true, hasVoronoi: true })
     return {
       type: 'FeatureCollection',
-      features: feats.map((feat, idx) => ({
+      features: [{
         ...feat,
-        properties: {
-          ...feat.properties,
-          fillColor: ['#e0e7ff', '#d1fae5', '#fef3c7', '#fce7f3', '#e0f2fe', '#ede9fe'][idx % 6],
-          strokeColor: '#64748b',
-        },
-      })),
+        properties: { ...feat.properties, fillColor: style.fillColor, strokeColor: style.strokeColor },
+      }],
     }
   })
 
@@ -259,7 +232,6 @@ export function useServiceMapLayers({
       if (monitoring) {
         const status = classifyServiceStation(item.feature)
         const isHighlightedSingle = serviceActiveMode.value === 'partition'
-          && voronoiMode.value === 'single'
           && activeSingleVoronoiStationId.value === item.stationId
         const markerFill = dark && status.key === 'available' ? primaryStationFill : status.color
         item.marker.setOptions({
@@ -317,6 +289,7 @@ export function useServiceMapLayers({
   function clearSelectedServiceStation() {
     selectedServiceStationId.value = ''
     syncSelectedServiceHalo(null)
+    clearServiceStageRing()
   }
 
   function focusServiceStation(station) {
@@ -446,14 +419,14 @@ export function useServiceMapLayers({
 
   function syncRoadNetworkStyles() {
     if (!roadOverlayGroup) return
-    const showInMonitoring = isMonitoringTab.value && serviceActiveMode.value !== 'partition'
+    const showInMonitoring = isMonitoringTab.value && roadLayerVisible.value
     const showInSites = isSitesTab.value && getSiteShowRoads()
     if (!showInMonitoring && !showInSites) {
       roadOverlayGroup.hide()
       return
     }
     roadOverlayGroup.show()
-    const isTravelMode = showInSites || serviceActiveMode.value === 'travel_time'
+    const isTravelMode = showInSites || roadLayerVisible.value
     const selectedId = selectedRoadOsmId.value
 
     for (const item of roadPolylineItems) {
@@ -469,6 +442,77 @@ export function useServiceMapLayers({
     }
   }
 
+  function clearServiceStageRing() {
+    const map = getMap()
+    if (map && stageRingOverlayGroup) {
+      map.remove(stageRingOverlayGroup)
+    }
+    stageRingOverlayGroup = null
+  }
+
+  function setServiceStageRing(payload) {
+    clearServiceStageRing()
+    const map = getMap()
+    const AMapRef = getAMap()
+    if (!payload || !map || !AMapRef || !isMonitoringTab.value || is3DMode.value) return
+
+    const stageStyleMap = {
+      3: { fill: '#5eead4', stroke: '#0d9488', opacity: 0.22 },
+      6: { fill: '#93c5fd', stroke: '#2563eb', opacity: 0.18 },
+      9: { fill: '#c4b5fd', stroke: '#7c3aed', opacity: 0.16 },
+    }
+    const style = stageStyleMap[payload.minutes] || stageStyleMap[6]
+    const isEstimated = payload.source !== 'road_network'
+    const overlays = []
+
+    if (payload.ringGeojson) {
+      const feature = { type: 'Feature', properties: {}, geometry: payload.ringGeojson }
+      const polys = buildAmapPolygonsFromFeature(feature, {
+        fillColor: style.fill,
+        fillOpacity: style.opacity,
+        strokeColor: style.stroke,
+        strokeWeight: 2.4,
+        strokeOpacity: 0.95,
+        strokeStyle: isEstimated ? 'dashed' : 'solid',
+        lineJoin: 'round',
+        zIndex: 27,
+        bubble: true,
+      })
+      overlays.push(...polys)
+    }
+
+    const bestId = payload.bestStation?.id ? String(payload.bestStation.id) : ''
+    for (const item of payload.stations || []) {
+      const lng = Number(item?.lng)
+      const lat = Number(item?.lat)
+      if (!Number.isFinite(lng) || !Number.isFinite(lat)) continue
+      const sid = String(item.id || '')
+      const isBest = Boolean(bestId && sid === bestId)
+      const gcj02 = toMapCoordinate([lng, lat], 'street')
+      const marker = new AMapRef.CircleMarker({
+        center: gcj02,
+        radius: isBest ? 11 : 7,
+        fillColor: isBest ? '#10b981' : style.stroke,
+        fillOpacity: isBest ? 0.34 : 0.18,
+        strokeColor: isBest ? '#059669' : style.stroke,
+        strokeWeight: isBest ? 2.6 : 1.6,
+        strokeOpacity: 0.95,
+        zIndex: isBest ? 69 : 66,
+        cursor: 'pointer',
+        bubble: false,
+      })
+      if (sid) {
+        marker.on('click', () => handleStationMarkerClick(sid))
+      }
+      overlays.push(marker)
+    }
+
+    if (overlays.length > 0) {
+      stageRingOverlayGroup = new AMapRef.OverlayGroup(overlays)
+      map.add(stageRingOverlayGroup)
+    }
+  }
+
   function clearSingleVoronoiOverlays() {
     const map = getMap()
     if (map && singleVoronoiOverlayGroup) {
@@ -477,12 +521,26 @@ export function useServiceMapLayers({
     singleVoronoiOverlayGroup = null
   }
 
-  function clearVoronoiOverlays() {
-    const map = getMap()
-    if (map && voronoiOverlayGroup) {
-      map.remove(voronoiOverlayGroup)
+  function computeVoronoiStationStyle(stationId, { isSingle = false, hasVoronoi = true } = {}) {
+    const stImpact = getOperationalImpact?.()?.stationImpactsById?.[stationId] || null
+    const loads = typeof getStationLoads === 'function' ? getStationLoads() : null
+    const hasNetworkSource = loads?.source === 'network'
+    const loadRow = hasNetworkSource && loads?.byId instanceof Map
+      ? loads.byId.get(String(stationId))
+      : null
+    const style = resolveVoronoiLoadStyle({
+      loadPct: loadRow?.loadPct ?? null,
+      serviceLevel: stImpact?.serviceLevel ?? null,
+      hasNetworkSource,
+      isSingle,
+    })
+    if (!hasVoronoi) {
+      return { ...style, strokeStyle: 'dashed' }
     }
-    voronoiOverlayGroup = null
+    return style
+  }
+
+  function clearVoronoiOverlays() {
     clearSingleVoronoiOverlays()
   }
 
@@ -509,7 +567,6 @@ export function useServiceMapLayers({
     const map = getMap()
     const AMapRef = getAMap()
     if (!map || !AMapRef || !isMonitoringTab.value || serviceActiveMode.value !== 'partition') return
-    if (voronoiMode.value !== 'single') return
     const payload = serviceVoronoiPayload.value
     const sid = activeSingleVoronoiStationId.value
     if (!payload || !sid) return
@@ -519,21 +576,18 @@ export function useServiceMapLayers({
     const targetFeat = vorFeat || areaFeat
     if (!targetFeat) return
 
-    const stImpact = getOperationalImpact?.()?.stationImpactsById?.[sid] || null
-    const isOutage = stImpact?.serviceLevel === 'outage'
-    const isDegraded = stImpact?.serviceLevel === 'degraded'
-
+    const style = computeVoronoiStationStyle(sid, { isSingle: true, hasVoronoi: Boolean(vorFeat) })
     const overlays = buildAmapPolygonsFromFeature(
       targetFeat,
       {
-        fillColor: isOutage ? '#fecaca' : (isDegraded ? '#fde68a' : '#ddd6fe'),
-        fillOpacity: isOutage ? 0.48 : (isDegraded ? 0.44 : 0.46),
-        strokeColor: isOutage ? '#dc2626' : (isDegraded ? '#d97706' : '#7c3aed'),
-        strokeWeight: isOutage || isDegraded ? 2.6 : 2.2,
-        strokeOpacity: 0.96,
-        strokeStyle: (isOutage || isDegraded || !vorFeat) ? 'dashed' : 'solid',
+        fillColor: style.fillColor,
+        fillOpacity: style.fillOpacity,
+        strokeColor: style.strokeColor,
+        strokeWeight: style.strokeWeight,
+        strokeOpacity: style.strokeOpacity,
+        strokeStyle: style.strokeStyle,
         lineJoin: 'round',
-        zIndex: 24,
+        zIndex: style.zIndex,
         cursor: 'pointer',
         bubble: false,
       },
@@ -543,6 +597,34 @@ export function useServiceMapLayers({
       },
     )
 
+    // 若 S07 等时圈附带 3/6 分钟衰减子圈，则叠加渐变核心层（与截断高斯衰减直觉统一）
+    if (!vorFeat && Array.isArray(areaFeat?.properties?.decayBands)) {
+      for (const band of areaFeat.properties.decayBands) {
+        if (!band?.geometry) continue
+        const isCore = band.minutes <= 3
+        const bandOverlays = buildAmapPolygonsFromFeature(
+          { type: 'Feature', geometry: band.geometry, properties: {} },
+          {
+            fillColor: style.fillColor,
+            fillOpacity: isCore ? Math.min(0.46, (style.fillOpacity ?? 0.16) + 0.22) : Math.min(0.28, (style.fillOpacity ?? 0.16) + 0.1),
+            strokeColor: style.strokeColor,
+            strokeWeight: isCore ? 1.2 : 0.9,
+            strokeOpacity: isCore ? 0.55 : 0.35,
+            strokeStyle: 'dashed',
+            lineJoin: 'round',
+            zIndex: (style.zIndex ?? 6) + (isCore ? 2 : 1),
+            cursor: 'pointer',
+            bubble: false,
+          },
+          () => {
+            if (!isMonitoringTab.value || !sid) return
+            handleStationMarkerClick(sid)
+          },
+        )
+        overlays.push(...bandOverlays)
+      }
+    }
+
     if (overlays.length > 0) {
       singleVoronoiOverlayGroup = new AMapRef.OverlayGroup(overlays)
       map.add(singleVoronoiOverlayGroup)
@@ -550,94 +632,63 @@ export function useServiceMapLayers({
   }
 
   function syncVoronoiVisibility() {
-    const showMonitoringPartition = isMonitoringTab.value && serviceActiveMode.value === 'partition'
-    const showSiteVoronoi = isSitesTab.value && getSiteShowServiceVoronoi()
-    if (voronoiOverlayGroup) {
-      if ((showMonitoringPartition && voronoiMode.value === 'voronoi') || showSiteVoronoi) {
-        voronoiOverlayGroup.show()
-      } else {
-        voronoiOverlayGroup.hide()
-      }
-    }
     syncSingleVoronoiPolygons()
   }
 
-  function rebuildVoronoiPolygonsIfReady() {
-    const map = getMap()
-    const AMapRef = getAMap()
-    if (!map || !AMapRef || !serviceVoronoiPayload.value) return
-    clearVoronoiOverlays()
+  function refreshSingleVoronoiAfterLoad() {
     const payload = serviceVoronoiPayload.value
-
-    const voronoiPolys = []
-    const voronoiFeatures = payload.voronoi?.features || []
-    const impactsById = getOperationalImpact?.()?.stationImpactsById || {}
-    for (let idx = 0; idx < voronoiFeatures.length; idx += 1) {
-      const feat = voronoiFeatures[idx]
-      const sid = String(feat?.properties?.stationId || '')
-      const stImpact = impactsById[sid] || null
-      const isOutage = stImpact?.serviceLevel === 'outage'
-      const isDegraded = stImpact?.serviceLevel === 'degraded'
-      const fillColor = isOutage ? '#fca5a5' : (isDegraded ? '#fde68a' : pickVoronoiPastelFill(sid, idx))
-      const baseStroke = isOutage ? '#dc2626' : (isDegraded ? '#d97706' : '#475569')
-      const baseWeight = isOutage ? 2.2 : (isDegraded ? 1.8 : 1.25)
-      const baseOpacity = isOutage ? 0.54 : (isDegraded ? 0.50 : 0.48)
-      const polys = buildAmapPolygonsFromFeature(
-        feat,
-        {
-          fillColor,
-          fillOpacity: baseOpacity,
-          strokeColor: baseStroke,
-          strokeWeight: baseWeight,
-          strokeOpacity: isOutage || isDegraded ? 0.94 : 0.78,
-          strokeStyle: isOutage || isDegraded ? 'dashed' : 'solid',
-          lineJoin: 'round',
-          zIndex: isOutage ? 22 : (isDegraded ? 20 : 18),
-          cursor: 'pointer',
-          bubble: false,
-        },
-        () => {
-          if (!isMonitoringTab.value || !sid) return
-          handleStationMarkerClick(sid)
-        },
-      )
-      for (const poly of polys) {
-        poly.on('mouseover', () => {
-          poly.setOptions({ fillOpacity: Math.min(0.74, baseOpacity + 0.18), strokeWeight: baseWeight + 0.7, strokeColor: '#0f172a' })
-        })
-        poly.on('mouseout', () => {
-          poly.setOptions({ fillOpacity: baseOpacity, strokeWeight: baseWeight, strokeColor: baseStroke })
-        })
-      }
-      voronoiPolys.push(...polys)
-    }
-    voronoiOverlayGroup = new AMapRef.OverlayGroup(voronoiPolys)
-    map.add(voronoiOverlayGroup)
-
+    if (!payload) return
     if (!activeSingleVoronoiId.value) {
       activeSingleVoronoiId.value = pickDefaultSingleVoronoiStationId(payload)
     }
-
     syncVoronoiVisibility()
   }
 
   if (typeof getOperationalImpact === 'function') {
     watch(
-      // 分区样式只依赖受影响的站点及服务等级，忽略其余运营统计变化。
+      // 分区样式只依赖受影响的站点及服务等级，忽略其余运营统计变化；原地换色不重建无关叠加层。
       () => JSON.stringify(getOperationalImpact()?.serviceAffectedStations?.map(s => [s.stationId, s.serviceLevel])),
       () => {
         if (serviceVoronoiPayload.value) {
-          rebuildVoronoiPolygonsIfReady()
+          syncSingleVoronoiPolygons()
         }
       },
       { deep: false },
     )
   }
 
+  if (typeof getStationLoads === 'function') {
+    watch(
+      // 仅在路网分配源或各站负荷档位变化时更新单站服务区着色。
+      () => {
+        const loads = getStationLoads()
+        if (!loads || loads.source !== 'network' || !(loads.byId instanceof Map)) {
+          return String(loads?.source || 'none')
+        }
+        const parts = []
+        for (const [sid, row] of loads.byId) {
+          const tier = resolveVoronoiLoadStyle({
+            loadPct: row?.loadPct ?? null,
+            hasNetworkSource: true,
+          }).tier
+          parts.push(`${sid}:${tier}`)
+        }
+        parts.sort()
+        return `network|${parts.join(',')}`
+      },
+      () => {
+        if (serviceVoronoiPayload.value) {
+          syncSingleVoronoiPolygons()
+        }
+      },
+    )
+  }
+
   async function loadServiceVoronoiData({ force = false } = {}) {
     const activeRegion = regionId() || 'weidu'
     const scenarioKey = buildRoadScenarioKey(dayType(), timePeriod())
-    const cacheKey = `${activeRegion}::${scenarioKey}`
+    const basis = voronoiBasis.value === 'capability' ? 'capability' : 'travel_time'
+    const cacheKey = `${activeRegion}::${basis}::${scenarioKey}`
     voronoiAbortController?.abort()
     voronoiAbortController = null
     if (force) {
@@ -646,9 +697,8 @@ export function useServiceMapLayers({
 
     const cached = voronoiCacheByScenario.get(cacheKey)
     if (cached) {
-      if (cached === serviceVoronoiPayload.value && voronoiOverlayGroup) return
       serviceVoronoiPayload.value = cached
-      rebuildVoronoiPolygonsIfReady()
+      refreshSingleVoronoiAfterLoad()
       return
     }
 
@@ -658,14 +708,26 @@ export function useServiceMapLayers({
     voronoiAbortController = controller
 
     try {
-      const payload = await fetchServiceVoronoi(scenarioKey, { region: activeRegion, signal: controller.signal })
+      const payload = await fetchServiceVoronoi(scenarioKey, {
+        region: activeRegion,
+        mode: basis,
+        signal: controller.signal,
+      })
       if (controller.signal.aborted || activeRegion !== (regionId() || 'weidu') || isUnmounted()) return
+      if (basis === 'capability') capabilityVoronoiAvailable.value = true
       voronoiCacheByScenario.set(cacheKey, payload)
       serviceVoronoiPayload.value = payload
-      rebuildVoronoiPolygonsIfReady()
+      refreshSingleVoronoiAfterLoad()
     } catch (error) {
       if (controller.signal.aborted || error?.name === 'AbortError') return
-      console.warn('[ChargeLink] 加载 10 分钟路网泰森分区失败：', error?.message)
+      if (basis === 'capability' && error?.status === 404) {
+        // 研究区无 S08 离线资产时优雅隐藏该选项并静默回退 S07 10 分钟纯车程
+        capabilityVoronoiAvailable.value = false
+        voronoiBasis.value = 'travel_time'
+        void loadServiceVoronoiData()
+        return
+      }
+      console.warn('[ChargeLink] 加载单站路网服务区失败：', error?.message)
     } finally {
       if (voronoiAbortController === controller) voronoiAbortController = null
     }
@@ -796,30 +858,63 @@ export function useServiceMapLayers({
   function setServiceMapMode(modeKey) {
     if (!SERVICE_MAP_MODES.some(mode => mode.key === modeKey)) return
     serviceActiveMode.value = modeKey
+    if (modeKey === 'grid_coverage') {
+      clearSelectedServiceStation()
+    } else {
+      selectedServiceGridId.value = ''
+    }
   }
 
-  function setVoronoiMode(modeKey) {
-    if (!SERVICE_VORONOI_MODES.some(mode => mode.key === modeKey)) return
-    serviceActiveMode.value = 'partition'
-    voronoiMode.value = modeKey
+  function setRoadLayerVisible(nextVisible) {
+    roadLayerVisible.value = Boolean(nextVisible)
+    if (roadLayerVisible.value && isMonitoringTab.value) {
+      void loadServiceRoadData()
+    }
+    syncRoadNetworkStyles()
+  }
+
+  function toggleRoadLayerVisibility() {
+    setRoadLayerVisible(!roadLayerVisible.value)
+  }
+
+  function setServiceGridMetric(nextMetric) {
+    serviceGridMetric.value = nextMetric === 'reachable' || nextMetric === 'queue' ? nextMetric : 'sat'
+  }
+
+  function selectServiceGrid(gridId) {
+    selectedServiceGridId.value = gridId ? String(gridId) : ''
+  }
+
+  function setVoronoiBasis(nextBasis) {
+    const normalized = nextBasis === 'capability' && capabilityVoronoiAvailable.value ? 'capability' : 'travel_time'
+    if (normalized === voronoiBasis.value) return
+    voronoiBasis.value = normalized
+    if (isMonitoringTab.value && serviceActiveMode.value === 'partition') {
+      void loadServiceVoronoiData()
+    }
   }
 
   watch(
     [dayType, timePeriod],
     () => {
       syncRoadNetworkStyles()
-      if (isMonitoringTab.value || (isSitesTab.value && getSiteShowServiceVoronoi())) {
+      if (isMonitoringTab.value && serviceActiveMode.value === 'partition') {
         void loadServiceVoronoiData()
       }
     },
   )
 
-  watch(serviceActiveMode, syncRoadNetworkStyles)
+  watch([serviceActiveMode, roadLayerVisible], () => {
+    if (isMonitoringTab.value && roadLayerVisible.value) {
+      void loadServiceRoadData()
+    }
+    syncRoadNetworkStyles()
+  })
 
   // 等页签、选站和可见性更新完成，同一轮切换只给全站标记写一次样式。
   const layerInputs = [
     isMonitoringTab, isSitesTab, () => Boolean(isInboxTab?.value),
-    serviceActiveMode, voronoiMode, selectedServiceStationId, activeSingleVoronoiId,
+    serviceActiveMode, selectedServiceStationId, activeSingleVoronoiId,
   ]
   watch(layerInputs, syncVoronoiVisibility, { flush: 'post' })
   watch([
@@ -829,8 +924,9 @@ export function useServiceMapLayers({
   ], syncStationMarkerStyles, { flush: 'post' })
 
   watch(
-    () => selectedServiceStation.value?.id || '',
-    () => {
+    [() => selectedServiceStation.value?.id || '', () => Boolean(isMonitoringTab?.value), () => Boolean(is3DMode?.value)],
+    ([sid, monitoring, in3D]) => {
+      if (!sid || !monitoring || in3D) clearServiceStageRing()
       updateSelectedServiceStationProjection()
     },
   )
@@ -843,10 +939,13 @@ export function useServiceMapLayers({
     voronoiAbortController?.abort()
     voronoiAbortController = null
     voronoiCacheByScenario.clear()
+    voronoiBasis.value = 'travel_time'
+    capabilityVoronoiAvailable.value = true
     stationsLoaded.value = false
     stationTotalCount.value = 0
     stationsError.value = ''
     selectedServiceStationId.value = ''
+    selectedServiceGridId.value = ''
     activeSingleVoronoiId.value = ''
     selectedRoadOsmId.value = ''
     rawStationsWgs84.value = null
@@ -856,6 +955,7 @@ export function useServiceMapLayers({
     serviceVoronoiPayload.value = null
     clearRoadOverlays()
     clearVoronoiOverlays()
+    clearServiceStageRing()
     const map = getMap()
     if (map) {
       if (selectedServiceHaloMarker) {
@@ -888,6 +988,7 @@ export function useServiceMapLayers({
     if (map) {
       clearRoadOverlays()
       clearVoronoiOverlays()
+      clearServiceStageRing()
       if (selectedServiceHaloMarker) {
         map.remove(selectedServiceHaloMarker)
         selectedServiceHaloMarker = null
@@ -902,7 +1003,11 @@ export function useServiceMapLayers({
 
   return {
     serviceActiveMode,
-    voronoiMode,
+    roadLayerVisible,
+    serviceGridMetric,
+    selectedServiceGridId,
+    voronoiBasis,
+    capabilityVoronoiAvailable,
     activeSingleVoronoiId,
     visibleServiceStatusKeys,
     selectedRoadOsmId,
@@ -939,7 +1044,6 @@ export function useServiceMapLayers({
     syncRoadNetworkStyles,
     clearVoronoiOverlays,
     syncVoronoiVisibility,
-    rebuildVoronoiPolygonsIfReady,
     loadServiceVoronoiData,
     abortVoronoiFetch,
     clearVoronoiCache,
@@ -949,7 +1053,13 @@ export function useServiceMapLayers({
     closeSelectedRoad,
     focusRoad,
     setServiceMapMode,
-    setVoronoiMode,
+    setRoadLayerVisible,
+    toggleRoadLayerVisibility,
+    setServiceGridMetric,
+    selectServiceGrid,
+    setVoronoiBasis,
+    setServiceStageRing,
+    clearServiceStageRing,
     resetServiceOverlaysForRegionChange,
     dispose,
   }

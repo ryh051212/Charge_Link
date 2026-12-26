@@ -49,7 +49,7 @@ test('共享 3D 图层构造器输出完整的用地水系、道路、建筑细�
   assert.equal(waterLanduse[0].paint['fill-opacity'], 0.14)
 
   const roads = buildCityRoadLayers({ dark: true, satellite: false })
-  assert.deepEqual(roads.map(l => l.id), ['roads-casing', 'roads-main', 'road-centerlines', 'rail-line'])
+  assert.deepEqual(roads.map(l => l.id), ['roads-casing', 'roads-main', 'road-centerlines', 'road-markings', 'rail-line'])
   assert.equal(roads[0].paint['line-color'], '#0a0a0c')
 
   const arch = buildCityArchitectureLayers({
@@ -72,16 +72,16 @@ test('共享 3D 图层构造器输出完整的用地水系、道路、建筑细�
   const stations = buildCityStationExtrusionLayers()
   assert.deepEqual(
     stations.map(l => l.id),
-    ['stations-structures-3d', 'stations-vehicles-3d', 'station-vehicle-hit', 'station-bay-numbers'],
+    ['stations-structures-3d', 'stations-vehicles-3d', 'station-vehicle-hit', 'station-hardware-hit', 'station-bay-numbers'],
   )
 })
 
 test('applyCity3DEnvironmentPalette 与卫星叠底/近景车辆过滤按真实图层安全同步', () => {
   const map = createMockMap([
     'bg-canvas', 'satellite-imagery', 'landuse-fill', 'water-fill', 'water-bank', 'water-line',
-    'roads-casing', 'roads-main', 'road-centerlines', 'rail-line',
+    'roads-casing', 'roads-main', 'road-centerlines', 'road-markings', 'rail-line',
     'building-footing', 'buildings-3d', 'landmarks-3d', 'xudu-theater', 'city-facades', 'street-trees',
-    'stations-structures-3d', 'stations-vehicles-3d', 'station-vehicle-hit', 'station-bay-numbers',
+    'stations-structures-3d', 'stations-vehicles-3d', 'station-vehicle-hit', 'station-hardware-hit', 'station-bay-numbers',
   ])
 
   applyCity3DEnvironmentPalette(map, {
@@ -117,12 +117,27 @@ test('applyCity3DEnvironmentPalette 与卫星叠底/近景车辆过滤按真实�
   assert.ok(map.paintCalls.some(c => c.id === 'landuse-fill' && c.prop === 'fill-opacity' && c.val === 0.14))
 
   syncCity3DVehicleCloseupFilter(map, 'st-100')
-  assert.equal(map.filterCalls.length, 2)
+  assert.equal(map.filterCalls.length, 4)
   assert.equal(map.filterCalls[0].id, 'stations-vehicles-3d')
   assert.equal(map.filterCalls[0].filter[0], '!')
   assert.equal(map.filterCalls[1].id, 'station-vehicle-hit')
 
+  assert.deepEqual(map.filterCalls[1].filter[2][2][1], ['ev_body', 'ev_cabin'])
+  assert.deepEqual(map.filterCalls[2], { id: 'stations-structures-3d', filter: null })
+  assert.deepEqual(map.filterCalls[3], { id: 'station-hardware-hit', filter: ['literal', false] })
+
+  map.filterCalls.length = 0
+  syncCity3DVehicleCloseupFilter(map, 'st-100', true)
+  const [vehicles, carHits, structures, chargerHits] = map.filterCalls
+  assert.deepEqual(vehicles.filter, ['!', carHits.filter])
+  assert.deepEqual(structures.filter, ['!', chargerHits.filter])
+  assert.deepEqual(carHits.filter[1], ['==', ['get', 'stationId'], 'st-100'])
+  assert.deepEqual(chargerHits.filter[1], carHits.filter[1])
+  assert.deepEqual(carHits.filter[2][2][1], ['ev_body', 'ev_cabin', 'headlamp', 'tail_lamp', 'ev_charge_glow'])
+  assert.ok(chargerHits.filter[2][2][1].includes('charger_body'))
+  assert.ok(!chargerHits.filter[2][2][1].includes('pad'))
+
+  map.filterCalls.length = 0
   syncCity3DVehicleCloseupFilter(map, null)
-  assert.equal(map.filterCalls[2].filter, null)
-  assert.deepEqual(map.filterCalls[3].filter, ['literal', false])
+  assert.deepEqual(map.filterCalls.map(call => call.filter), [null, ['literal', false], null, ['literal', false]])
 })

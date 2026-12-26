@@ -122,7 +122,7 @@ export function buildCityRoadLayers({ dark = false, satellite = false } = {}) {
       filter: ['!=', ROAD_CLASS, 'standard_gauge'],
       layout: { 'line-join': 'round', 'line-cap': 'round' },
       paint: {
-        'line-color': id === 'roads-casing' ? (dark ? '#0a0a0c' : '#cbd5e1') : roadColor(dark),
+        'line-color': id === 'roads-casing' ? (dark ? '#0a0a0c' : '#c9c7bd') : roadColor(dark),
         'line-width': roadWidth(id === 'roads-casing'),
         'line-opacity': satellite ? 0.72 : 1,
       },
@@ -138,6 +138,20 @@ export function buildCityRoadLayers({ dark = false, satellite = false } = {}) {
         'line-opacity': ['interpolate', ['linear'], ['zoom'], 15.5, 0, 17, satellite ? 0.52 : 0.84],
         'line-width': ['interpolate', ['exponential', 2], ['zoom'], 16, 1, 20, 3.2],
         'line-dasharray': [6, 5],
+      },
+    },
+    {
+      id: 'road-markings',
+      type: 'line',
+      source: 'road_marks',
+      minzoom: 17,
+      paint: {
+        'line-color': ['match', ['get', 'kind'], 'median', '#f9c255', '#f7f8ef'],
+        'line-opacity': ['interpolate', ['linear'], ['zoom'], 17, 0.46, 18.5, 0.89],
+        'line-width': ['interpolate', ['exponential', 2], ['zoom'],
+          17, ['max', 0.78, ['*', 2.02, ['get', 'width']]],
+          23, ['*', 129.28, ['get', 'width']],
+        ],
       },
     },
     {
@@ -278,18 +292,21 @@ export function buildCityStationExtrusionLayers() {
         'fill-extrusion-vertical-gradient': true,
       },
     },
-    // Three.js 曲面车身无法被地图直接拾取，沿用原车身和座舱作为透明命中体
-    {
-      id: 'station-vehicle-hit',
+    // Three.js 网格不能直接拾取，保留原车桩轮廓供鼠标命中。
+    ...[
+      ['station-vehicle-hit', 'stations_vehicles'],
+      ['station-hardware-hit', 'stations_structures'],
+    ].map(([id, source]) => ({
+      id,
       type: 'fill-extrusion',
-      source: 'stations_vehicles',
+      source,
       filter: ['literal', false],
       paint: {
         'fill-extrusion-base': ['get', 'base'],
         'fill-extrusion-height': ['get', 'height'],
         'fill-extrusion-opacity': 0,
       },
-    },
+    })),
     {
       id: 'station-bay-numbers',
       type: 'symbol',
@@ -372,17 +389,22 @@ export function setCity3DLayerGroupVisibility(mapInstance, layerIds, visible) {
 /**
  * Three.js 近景曲面车辆启用时，隐藏对应站点的平顶车辆拉伸体并切换到透明命中层，防穿模。
  */
-export function syncCity3DVehicleCloseupFilter(mapInstance, stationId) {
+export function syncCity3DVehicleCloseupFilter(mapInstance, stationId, kitReady = false) {
   if (!mapInstance) return
-  const body = stationId
-    ? ['all', ['==', ['get', 'stationId'], stationId], ['in', ['get', 'part'], ['literal', ['ev_body', 'ev_cabin']]]]
-    : null
-  if (mapInstance.getLayer?.('stations-vehicles-3d')) {
-    mapInstance.setFilter('stations-vehicles-3d', body ? ['!', body] : null)
+  function replaceParts(layer, hitLayer, parts) {
+    const match = stationId && parts.length
+      ? ['all', ['==', ['get', 'stationId'], stationId], ['in', ['get', 'part'], ['literal', parts]]]
+      : null
+    if (mapInstance.getLayer?.(layer)) mapInstance.setFilter(layer, match ? ['!', match] : null)
+    if (mapInstance.getLayer?.(hitLayer)) mapInstance.setFilter(hitLayer, match || ['literal', false])
   }
-  if (mapInstance.getLayer?.('station-vehicle-hit')) {
-    mapInstance.setFilter('station-vehicle-hit', body || ['literal', false])
-  }
+  const vehicle = ['ev_body', 'ev_cabin']
+  if (kitReady) vehicle.push('headlamp', 'tail_lamp', 'ev_charge_glow')
+  replaceParts('stations-vehicles-3d', 'station-vehicle-hit', vehicle)
+  replaceParts('stations-structures-3d', 'station-hardware-hit', kitReady ? [
+    'charger_pedestal', 'charger_body', 'charger_screen', 'charger_status', 'charger_cap',
+    'bollard', 'reflector', 'terminal', 'holster',
+  ] : [])
 }
 
 /**
@@ -443,7 +465,7 @@ export function applyCity3DEnvironmentPalette(mapInstance, {
   if (modelLayers) {
     setCity3DLayerGroupVisibility(mapInstance, [buildingsLayerId, 'city-facades', 'building-footing'], Boolean(modelLayers.buildings))
     setCity3DLayerGroupVisibility(mapInstance, [landmarksLayerId, 'xudu-theater'], Boolean(modelLayers.landmarks))
-    setCity3DLayerGroupVisibility(mapInstance, ['roads-casing', 'roads-main', 'road-centerlines', 'rail-line'], Boolean(modelLayers.roads))
+    setCity3DLayerGroupVisibility(mapInstance, ['roads-casing', 'roads-main', 'road-centerlines', 'road-markings', 'rail-line'], Boolean(modelLayers.roads))
     setCity3DLayerGroupVisibility(mapInstance, ['road-labels'], Boolean(modelLayers.roadLabels))
     setCity3DLayerGroupVisibility(mapInstance, ['water-fill', 'water-bank', 'water-line', 'water-labels'], Boolean(modelLayers.water))
     setCity3DLayerGroupVisibility(mapInstance, ['landuse-fill', 'street-trees'], Boolean(modelLayers.landuse))
@@ -466,7 +488,7 @@ export function applyCity3DEnvironmentPalette(mapInstance, {
     mapInstance.setPaintProperty('water-line', 'line-color', dark ? '#1f4b57' : '#6ab8e6')
   }
   if (mapInstance.getLayer?.('roads-casing')) {
-    mapInstance.setPaintProperty('roads-casing', 'line-color', dark ? '#0a0a0c' : '#cbd5e1')
+    mapInstance.setPaintProperty('roads-casing', 'line-color', dark ? '#0a0a0c' : '#c9c7bd')
   }
   if (mapInstance.getLayer?.('roads-main')) {
     mapInstance.setPaintProperty('roads-main', 'line-color', roadColor(dark))

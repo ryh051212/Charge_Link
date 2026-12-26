@@ -31,6 +31,7 @@ class AiChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=1000)
     history: list[AiHistoryItem] = Field(default_factory=list, max_length=12)
     region: str | None = Field(default=None, max_length=64)
+    context_tab: Literal["sites", "demand", "monitoring", "inbox"] | None = None
 
     @field_validator("message")
     @classmethod
@@ -48,4 +49,6 @@ def chat_with_ai(
 ) -> dict:
     """接收用户自然语言指令，返回中文回复及前端待执行的地图动作列表。"""
     history_dicts = [{"role": item.role, "content": item.content} for item in payload.history]
-    return run_ai_chat(payload.message, history=history_dicts, region=payload.region)
+    return run_ai_chat(
+        payload.message, history=history_dicts, region=payload.region, context_tab=payload.context_tab,
+    )

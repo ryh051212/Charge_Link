@@ -7,16 +7,17 @@ import {
 } from '../models/serviceMonitoringSummary.js'
 import {
   buildServiceLiveStatusSnapshot,
-  estimateStationLoadPct,
   formatStationShortTitle,
   parseOpeningHoursMask,
 } from '../models/serviceLiveStatus.js'
 import {
   buildDistrictRoadCapabilitySummary,
   ROAD_CONGESTION_STATUS,
-  SERVICE_VORONOI_MODES,
 } from '../models/serviceRoadNetwork.js'
+import { SERVICE_GRID_COVERAGE_METRICS } from '../models/serviceGridCoverage.js'
 import { SERVICE_MAP_MODES, SERVICE_STATION_STATUS } from '../models/serviceMap.js'
+import { applyServiceRestrictions } from '../models/serviceCapacity.js'
+import { stationLoadAtHour } from '../models/serviceStationLoad.js'
 import { DEFAULT_TRAVEL_TIME_MIN, formatServiceAreaCoverage } from '../models/serviceNav.js'
 import { AMAP_BASEMAP_OPTIONS } from '../../map/config/basemaps.js'
 
@@ -27,6 +28,8 @@ import { AMAP_BASEMAP_OPTIONS } from '../../map/config/basemaps.js'
 // 3. 视觉呼应需求分析的简洁大气编辑流，但采用运维专属的 210° 半圆分段仪表弧、发丝线态势摘要条与左侧色条告警列表，避免套娃框与样式照搬。
 
 const props = defineProps({
+  evTotalVehicles: Number,
+  stationLoads: Object,
   stations: {
     type: Array,
     default: () => [],
@@ -63,9 +66,21 @@ const props = defineProps({
     type: String,
     default: 'partition',
   },
-  voronoiMode: {
+  roadLayerVisible: {
+    type: Boolean,
+    default: false,
+  },
+  serviceGridMetric: {
     type: String,
-    default: 'single',
+    default: 'sat',
+  },
+  voronoiBasis: {
+    type: String,
+    default: 'travel_time',
+  },
+  capabilityVoronoiAvailable: {
+    type: Boolean,
+    default: false,
   },
   voronoiMeta: {
     type: Object,
@@ -103,6 +118,14 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  autoCollapsed3d: {
+    type: Boolean,
+    default: false,
+  },
+  focusedStation3d: {
+    type: Object,
+    default: null,
+  },
 })
 
 const emit = defineEmits([
@@ -110,11 +133,15 @@ const emit = defineEmits([
   'focus-road',
   'retry',
   'change-map-mode',
-  'change-voronoi-mode',
+  'toggle-road-layer',
+  'change-grid-metric',
+  'change-voronoi-basis',
   'toggle-status-visibility',
   'select-basemap',
   'toggle-3d',
   'open-inbox',
+  'expand-3d-left',
+  'jump-to-siting',
 ])
 
 // 默认停留在「全区总览」，与「站点清单」互换位置
@@ -125,24 +152,27 @@ const panelTabs = [
 ]
 const activeTab = ref('overview')
 const collapsed = ref(false)
+const isCollapsed = computed(() => collapsed.value || Boolean(props.autoCollapsed3d))
+
+function handleExpandIsland() {
+  collapsed.value = false
+  if (props.autoCollapsed3d) emit('expand-3d-left')
+}
 const searchQuery = ref('')
 const siteFilter = ref('all') // 'all' | 'high_load' | 'closed' | 'congested'
 const hoveredGaugeKey = ref(null)
 const hoveredRoadKey = ref(null)
-// 视图模式分工自动折叠：
-// - 道路耗时（travel_time）：展开「当前路网态势」，折叠「监控告警与瓶颈」（以 `!` 展示）
-// - 非道路耗时（单站/全区泰森）：展开「监控告警与瓶颈」，折叠「当前路网态势」（收拢为单行 TTI 条）
-const alertsCollapsed = ref(props.serviceMapMode === 'travel_time')
-const roadCollapsed = ref(props.serviceMapMode !== 'travel_time')
+// 道路耗时（S06 TTI）下沉为独立叠加图层：开启道路图层时自动展开「当前路网态势」
+const alertsCollapsed = ref(Boolean(props.roadLayerVisible))
+const roadCollapsed = ref(!props.roadLayerVisible)
 // 运营封锁覆盖联动详情：默认收起为单行，点击后展开受影响站点明细
 const opsPanelOpen = ref(false)
 
 watch(
-  () => props.serviceMapMode,
-  (mode) => {
-    const isRoadMode = mode === 'travel_time'
-    alertsCollapsed.value = isRoadMode
-    roadCollapsed.value = !isRoadMode
+  () => props.roadLayerVisible,
+  (visible) => {
+    alertsCollapsed.value = Boolean(visible)
+    roadCollapsed.value = !visible
   },
 )
 
@@ -200,37 +230,15 @@ onBeforeUnmount(() => {
 })
 
 // ==================== 全区汇总模型（融合 CL-OPS-STD v2.0 实时封锁联动，同步修改自身供给/告警/清单指标） ====================
-const effectiveStationsForService = computed(() => {
-  const list = Array.isArray(props.stations) ? props.stations : []
-  const byId = props.operationalImpact?.stationImpactsById || null
-  if (!byId) return list
-  return list.map((st) => {
-    const ops = byId[String(st.id)] || byId[st.id]
-    if (!ops || !ops.serviceAffected) return st
-    if (ops.fullStationSealed) {
-      return {
-        ...st,
-        publicAccess: false,
-        accessPolicy: '暂停开放',
-        openingHours: '暂停开放',
-        availabilityRate: 0,
-      }
-    }
-    const baseAvail = typeof st.availabilityRate === 'number' && Number.isFinite(st.availabilityRate)
-      ? st.availabilityRate
-      : 0.92
-    return {
-      ...st,
-      availabilityRate: Number((baseAvail * ops.serviceCapacityFactor).toFixed(3)),
-    }
-  })
-})
+const effectiveStationsForService = computed(() => applyServiceRestrictions(props.stations, props.operationalImpact))
 
 const districtSnapshot = computed(() => buildServiceLiveStatusSnapshot({
   dayType: props.dayType,
   activeHour: props.activeHour,
   selectedStation: null,
   stations: effectiveStationsForService.value,
+  evTotalVehicles: props.evTotalVehicles,
+  stationLoads: props.stationLoads,
   liveMode: props.liveMode,
   liveMinute: props.liveMinute,
   liveTrafficFactor: props.liveTrafficFactor,
@@ -240,6 +248,8 @@ const overview = computed(() => buildStationOverviewSummary(effectiveStationsFor
 
 const alertSummary = computed(() => buildMonitoringAlerts({
   stations: effectiveStationsForService.value,
+  evTotalVehicles: props.evTotalVehicles,
+  stationLoads: props.stationLoads,
   dayType: props.dayType,
   activeHour: props.activeHour,
   travelTimeMinutes: DEFAULT_TRAVEL_TIME_MIN,
@@ -440,7 +450,7 @@ const hoveredGaugeSegment = computed(() => (
 
 // ==================== 站点清单数据预计算 ====================
 const enrichedStations = computed(() => {
-  const baseLoad = districtSnapshot.value.currentLoadPct ?? 0
+  const baseLoad = districtSnapshot.value.currentLoadPct
   const hour = Math.max(0, Math.min(23, Math.floor(Number(props.activeHour) || 0)))
   const list = Array.isArray(props.stations) ? props.stations : []
   const opsById = props.operationalImpact?.stationImpactsById || {}
@@ -455,13 +465,7 @@ const enrichedStations = computed(() => {
     const isFullSealed = Boolean(ops?.fullStationSealed)
     const isUnavailable = st.statusKey === 'unavailable' || isFullSealed
     const isOpen = !isUnavailable && mask.hours[hour] !== false
-    const effectiveAvail = (ops?.serviceAffected && !isFullSealed)
-      ? (st.availabilityRate ?? 0.92) * ops.serviceCapacityFactor
-      : st.availabilityRate
-    const rawLoadPct = isOpen ? estimateStationLoadPct(baseLoad, effectiveAvail) : null
-    const loadPct = rawLoadPct != null && ops?.serviceAffected && !isFullSealed
-      ? Math.min(99, Number((rawLoadPct / Math.max(0.42, ops.serviceCapacityFactor)).toFixed(1)))
-      : rawLoadPct
+    const { loadPct, sourceLabel } = stationLoadAtHour(props.stationLoads, st.id, hour, baseLoad)
     const isHighLoad = loadPct != null && loadPct >= 75
     const isCongestedRoad = st.roadAnnotation?.nearbyStatusKey === 'congested'
       || st.roadAnnotation?.nearbyStatusKey === 'severe'
@@ -497,6 +501,9 @@ const enrichedStations = computed(() => {
     } else if (st.statusKey === 'review') {
       tagLabel = st.insideBoundary === false ? '区外缓冲' : '待核'
       tagTone = 'muted'
+    } else if (loadPct == null) {
+      tagLabel = '待核'
+      tagTone = 'muted'
     }
 
     const hasKnownGuns = st.dcGuns != null || st.acGuns != null || st.gunCount != null
@@ -520,7 +527,8 @@ const enrichedStations = computed(() => {
       isHighLoad,
       isCongestedRoad,
       loadPct,
-      loadWidthPct: loadPct != null ? Math.max(4, Math.min(100, Math.round(loadPct))) : 0,
+      sourceLabel,
+      loadWidthPct: loadPct != null ? Math.max(0, Math.min(100, loadPct)) : 0,
       loadTone,
       tagLabel,
       tagTone,
@@ -596,8 +604,32 @@ function handleAlertClick(item) {
     return
   }
   if (item.actionType === 'open_travel_mode') {
-    emit('change-map-mode', 'travel_time')
+    emit('toggle-road-layer', true)
   }
+}
+
+function handleJumpAlertToSiting(item) {
+  const st = item?.station
+  if (!st) return
+  const row = props.stationLoads?.byId?.get(String(st.id ?? ''))
+  const dcHigh = typeof row?.dcLoadPct === 'number' && row.dcLoadPct >= 85
+  const acHigh = typeof row?.acLoadPct === 'number' && row.acLoadPct >= 85
+  let recommendedChannel = 'dc_fast'
+  if (dcHigh && acHigh) recommendedChannel = 'mixed'
+  else if (acHigh && !dcHigh) recommendedChannel = 'ac_slow'
+  else if ((Number(st.acGuns) || 0) > 0 && (Number(st.dcGuns) || 0) === 0) recommendedChannel = 'ac_slow'
+  else if ((Number(st.dcGuns) || 0) > 0 && (Number(st.acGuns) || 0) > 0) recommendedChannel = 'mixed'
+  const coords = Array.isArray(st.coordinates) && st.coordinates.length >= 2
+    ? st.coordinates
+    : (Number.isFinite(st.lng) && Number.isFinite(st.lat) ? [st.lng, st.lat] : null)
+  emit('jump-to-siting', {
+    focusStationId: st.id,
+    focusStationName: st.name || st.id,
+    coordinates: coords,
+    recommendedChannel,
+    dayType: props.dayType,
+    timePeriod: props.timePeriod,
+  })
 }
 
 function openFilteredSites(filterKey) {
@@ -609,15 +641,25 @@ function openFilteredSites(filterKey) {
 <template>
   <!-- 收起态：左上角 Felt 雾化悬浮胶囊，释放 100% 地图视野 -->
   <button
-    v-if="collapsed"
+    v-if="isCollapsed"
     type="button"
     class="island-collapsed-pill"
-    aria-label="展开服务监控面板"
-    @click="collapsed = false"
+    :aria-label="props.autoCollapsed3d && props.focusedStation3d ? '展开服务监控左栏（单站锁定）' : '展开服务监控面板'"
+    @click="handleExpandIsland"
   >
-    <span class="brand-dot" aria-hidden="true"></span>
-    <span class="pill-title">服务监控</span>
-    <span class="pill-meta">在服 {{ overview.inServiceCount }}/{{ overview.total }}</span>
+    <span
+      class="brand-dot"
+      :style="props.autoCollapsed3d && props.focusedStation3d ? { backgroundColor: props.focusedStation3d.color || '#10b981' } : undefined"
+      aria-hidden="true"
+    ></span>
+    <template v-if="props.autoCollapsed3d && props.focusedStation3d">
+      <span class="pill-title" :title="props.focusedStation3d.name">{{ props.focusedStation3d.name }}</span>
+      <span class="pill-meta">在充 {{ props.focusedStation3d.occupiedGuns }} / 空闲 {{ props.focusedStation3d.freeGuns }}</span>
+    </template>
+    <template v-else>
+      <span class="pill-title">服务监控</span>
+      <span class="pill-meta">在服 {{ overview.inServiceCount }}/{{ overview.total }}</span>
+    </template>
     <span class="pill-chevron" aria-hidden="true">›</span>
   </button>
 
@@ -938,6 +980,17 @@ function openFilteredSites(filterKey) {
 
               <span class="alert-right">
                 <strong class="alert-metric" :class="`is-${item.tone}`">{{ item.metricValue }}</strong>
+                <span
+                  v-if="item.kind === 'load' && item.station && (item.tone === 'danger' || item.tone === 'warn')"
+                  role="button"
+                  tabindex="0"
+                  class="alert-siting-chip"
+                  title="带参数直达新增选址缓解此站负荷"
+                  @click.stop="handleJumpAlertToSiting(item)"
+                  @keydown.enter.stop.prevent="handleJumpAlertToSiting(item)"
+                >
+                  去选址
+                </span>
                 <svg
                   v-if="item.actionType !== 'none'"
                   class="alert-arrow"
@@ -997,12 +1050,12 @@ function openFilteredSites(filterKey) {
               <button
                 type="button"
                 class="road-mode-link"
-                title="切换至道路耗时视图查看全区拥堵路网"
-                @click="emit('change-map-mode', 'travel_time')"
+                :title="props.roadLayerVisible ? '隐藏道路耗时图层' : '叠加道路耗时图层'"
+                @click="emit('toggle-road-layer')"
               >
                 <span>TTI {{ roadSummary.avgTti ?? '—' }}</span>
                 <span class="road-link-sep" aria-hidden="true">·</span>
-                <span>路网</span>
+                <span>{{ props.roadLayerVisible ? '隐藏路网' : '叠路网' }}</span>
                 <span aria-hidden="true">↗</span>
               </button>
             </div>
@@ -1167,7 +1220,7 @@ function openFilteredSites(filterKey) {
             </span>
             <span class="site-metric" :class="`is-${item.loadTone}`" :title="item.isOpen ? '站点估算负荷' : '情景闭站'">
               <template v-if="!item.isOpen">闭站</template>
-              <template v-else>{{ item.loadPct != null ? `${item.loadPct.toFixed(0)}%` : '—' }}</template>
+              <span v-else :title="item.sourceLabel">{{ item.loadPct != null ? `${item.loadPct.toFixed(0)}%` : '—' }}</span>
             </span>
           </div>
 
@@ -1237,38 +1290,79 @@ function openFilteredSites(filterKey) {
         </div>
 
         <div v-if="props.serviceMapMode === 'partition'" class="layer-inline-box">
-          <div class="inline-row">
-            <span class="inline-label">显示范围</span>
+          <div v-if="props.capabilityVoronoiAvailable" class="inline-row">
+            <span class="inline-label">单站服务口径</span>
             <div class="mini-seg">
               <button
-                v-for="item in SERVICE_VORONOI_MODES"
-                :key="item.key"
                 type="button"
                 class="mini-seg-btn"
-                :class="{ 'is-active': props.voronoiMode === item.key }"
-                :aria-pressed="props.voronoiMode === item.key"
-                :title="item.note"
-                @click="emit('change-voronoi-mode', item.key)"
+                :class="{ 'is-active': props.voronoiBasis !== 'capability' }"
+                :aria-pressed="props.voronoiBasis !== 'capability'"
+                title="S07 10 分钟纯车程路网服务区（不含排队）"
+                @click="emit('change-voronoi-basis', 'travel_time')"
               >
-                {{ item.label }}
+                纯车程
+              </button>
+              <button
+                type="button"
+                class="mini-seg-btn"
+                :class="{ 'is-active': props.voronoiBasis === 'capability' }"
+                :aria-pressed="props.voronoiBasis === 'capability'"
+                title="S08 15 分钟含排队能力服务区离线对照（非实时）"
+                @click="emit('change-voronoi-basis', 'capability')"
+              >
+                含排队能力
               </button>
             </div>
           </div>
-          <p v-if="!props.voronoiMeta" class="inline-note">当前情景服务区暂未就绪。</p>
-          <p v-else-if="props.voronoiMode === 'voronoi'" class="inline-note">
-            {{ formatServiceAreaCoverage(props.voronoiMeta.coveredAreaPct) }} · {{ props.voronoiMeta.availableStationCount }} 座可用站
+          <p v-if="!props.voronoiMeta" class="inline-note">当前情景单站服务区暂未就绪。</p>
+          <p v-else-if="props.voronoiBasis === 'capability'" class="inline-note">
+            15 分钟、含排队、离线估算（有效 {{ props.voronoiMeta.effectiveStationCount ?? props.voronoiMeta.availableStationCount }} 站）· 点站查看单站服务区。
           </p>
-          <p v-else class="inline-note">点击地图上的充电站查看本站服务区。</p>
+          <p v-else class="inline-note">点击地图上的充电站查看本站 10 分钟路网服务区。</p>
         </div>
 
-        <div v-else-if="roadSummary.loaded" class="layer-inline-box">
+        <div v-else-if="props.serviceMapMode === 'grid_coverage'" class="layer-inline-box">
           <div class="inline-row">
-            <span class="inline-label">拥堵分布（TTI {{ roadSummary.avgTti }}）</span>
-            <span class="inline-note">{{ roadSummary.avgSpeedKmh }} km/h</span>
+            <span class="inline-label">网格着色指标</span>
+            <div class="mini-seg">
+              <button
+                v-for="m in SERVICE_GRID_COVERAGE_METRICS"
+                :key="m.key"
+                type="button"
+                class="mini-seg-btn"
+                :class="{ 'is-active': props.serviceGridMetric === m.key }"
+                :aria-pressed="props.serviceGridMetric === m.key"
+                @click="emit('change-grid-metric', m.key)"
+              >
+                {{ m.shortLabel }}
+              </button>
+            </div>
           </div>
-          <div class="congestion-track is-compact">
-            <span
-              v-for="seg in roadCongestionBars"
+          <p class="inline-note">基于 E2SFCA 投影回六边形网格，点击任意网格反查 10 分钟实际可达站。</p>
+        </div>
+
+        <div class="layer-inline-box">
+          <div class="inline-row">
+            <span class="inline-label">道路耗时（S06 路网 TTI）</span>
+            <button
+              type="button"
+              class="mini-seg-btn"
+              :class="{ 'is-active': props.roadLayerVisible }"
+              :aria-pressed="props.roadLayerVisible"
+              @click="emit('toggle-road-layer')"
+            >
+              {{ props.roadLayerVisible ? '已叠加' : '点击叠加' }}
+            </button>
+          </div>
+          <template v-if="roadSummary.loaded">
+            <div class="inline-row">
+              <span class="inline-note">TTI {{ roadSummary.avgTti }} · 均速 {{ roadSummary.avgSpeedKmh }} km/h</span>
+              <span class="inline-note">可叠加于任意主视图</span>
+            </div>
+            <div class="congestion-track is-compact">
+              <span
+                v-for="seg in roadCongestionBars"
               :key="seg.key"
               class="congestion-seg"
               :style="{ width: `${seg.pct}%`, backgroundColor: seg.color }"
@@ -1286,6 +1380,7 @@ function openFilteredSites(filterKey) {
               <strong>TTI {{ Number.isFinite(Number(road.avgTti ?? road.tti)) ? Number(road.avgTti ?? road.tti).toFixed(2) : '—' }}</strong>
             </button>
           </div>
+          </template>
         </div>
       </section>
 
@@ -3178,5 +3273,25 @@ function openFilteredSites(filterKey) {
   background: rgba(255, 255, 255, 0.05);
   border-color: rgba(255, 255, 255, 0.08);
   color: #f1f5f9;
+}
+
+.alert-siting-chip {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(217, 119, 6, 0.14);
+  color: #b45309;
+  white-space: nowrap;
+}
+
+.alert-siting-chip:hover {
+  background: #d97706;
+  color: #ffffff;
+}
+
+:global(:root[data-theme='dark']) .alert-siting-chip {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fcd34d;
 }
 </style>

@@ -36,7 +36,12 @@ const CELL_AREA_KM2 = (CELL_SIZE_M * CELL_SIZE_M) / 1_000_000
 const TRAVEL_LIMIT_SEC = 600 // 固定 10 分钟纯道路耗时阈值（不计排队）
 const STATION_SNAP_MAX_M = 300
 const CELL_SNAP_MAX_M = 400
-const ACCESS_WALK_SPEED_MPS = 10 / 3.6
+// 校准为支路出车 15 km/h（封顶 90s），替代此前偏失真的 10 km/h，并加主干交叉口轻度信号灯延迟（15s）
+const ACCESS_CONNECTOR_SPEED_MPS = 15 / 3.6
+const MAX_CONNECTOR_SECONDS = 90
+const MAJOR_INTERSECTION_DELAY_SEC = 15
+const MAJOR_HIGHWAY_SET = new Set(['trunk', 'trunk_link', 'primary', 'primary_link', 'secondary', 'secondary_link'])
+const SMALL_HOLE_MAX_CELLS = 10
 
 const SCENARIO_CLOCK_HOURS = {
   early_morning: 2,
@@ -287,31 +292,132 @@ function buildSegmentIndex(edges, nodeCoordsMetric) {
   return segGrid
 }
 
-function snapMetricPoint(px, py, maxDistM, segGrid, edges) {
+// 无向 BFS 识别可通行路网最大连通分量边集合，防止采样格/站点落入断头路孤岛产生假破洞
+function computeMainComponentEdgeSet(edges = []) {
+  const undir = new Map()
+  for (let i = 0; i < edges.length; i += 1) {
+    const e = edges[i]
+    if (!e) continue
+    let la = undir.get(e.aIdx)
+    if (!la) { la = []; undir.set(e.aIdx, la) }
+    la.push(e.bIdx)
+    let lb = undir.get(e.bIdx)
+    if (!lb) { lb = []; undir.set(e.bIdx, lb) }
+    lb.push(e.aIdx)
+  }
+  const compOf = new Map()
+  let bestComp = 0
+  let bestSize = 0
+  let cid = 0
+  for (const start of undir.keys()) {
+    if (compOf.has(start)) continue
+    cid += 1
+    const stack = [start]
+    compOf.set(start, cid)
+    let sz = 0
+    while (stack.length > 0) {
+      const u = stack.pop()
+      sz += 1
+      const nbrs = undir.get(u) || []
+      for (let k = 0; k < nbrs.length; k += 1) {
+        const v = nbrs[k]
+        if (!compOf.has(v)) {
+          compOf.set(v, cid)
+          stack.push(v)
+        }
+      }
+    }
+    if (sz > bestSize) {
+      bestSize = sz
+      bestComp = cid
+    }
+  }
+  const allowed = new Set()
+  for (let i = 0; i < edges.length; i += 1) {
+    const e = edges[i]
+    if (e && compOf.get(e.aIdx) === bestComp) allowed.add(i)
+  }
+  return allowed
+}
+
+function snapMetricPoint(px, py, maxDistM, segGrid, edges, allowedEdgeSet = null) {
   const candidates = segGrid.queryRadius(px, py, maxDistM + 550)
   let best = null
   for (const entry of candidates) {
     const seg = entry.item
+    if (allowedEdgeSet && !seg.edgeIndices.some(idx => allowedEdgeSet.has(idx))) continue
     const info = pointToSegmentInfo(px, py, seg.ax, seg.ay, seg.bx, seg.by)
     if (info.dist <= maxDistM && (!best || info.dist < best.distM)) {
       best = { seg, distM: info.dist, fraction: info.fraction }
     }
   }
   if (!best) return null
-  const branches = best.seg.edgeIndices.map(edgeIdx => {
+  const validIndices = allowedEdgeSet
+    ? best.seg.edgeIndices.filter(idx => allowedEdgeSet.has(idx))
+    : best.seg.edgeIndices
+  const branches = validIndices.map(edgeIdx => {
     const edge = edges[edgeIdx]
     const f = edge.aIdx === best.seg.aIdx ? best.fraction : 1 - best.fraction
     return { edgeIdx, fraction: f, bIdx: edge.bIdx }
   })
   return {
     distM: best.distM,
-    connectorSeconds: best.distM / ACCESS_WALK_SPEED_MPS,
+    connectorSeconds: Math.min(MAX_CONNECTOR_SECONDS, best.distM / ACCESS_CONNECTOR_SPEED_MPS),
     branches,
   }
 }
 
-// 反向有向 Dijkstra（仅纯道路耗时 ≤ 600s，不计排队时间；按入射边保留首段禁转合法性）
-function runReverseNodeCosts(targetSnap, edges, reverseAdj, nodeIdsStr, nodeCount, restrictions, scenarioKey) {
+// 仅填充完全被可达格包围的极小封闭不可达空洞（≤ maxHoleCells 格），消除采样离散导致的碎洞
+function fillTinyInternalHoles(timeField, cols, rows, limitSec, maxHoleCells = SMALL_HOLE_MAX_CELLS) {
+  const total = cols * rows
+  const visited = new Uint8Array(total)
+  const queue = new Int32Array(total)
+
+  for (let idx = 0; idx < total; idx += 1) {
+    if (timeField[idx] <= limitSec || visited[idx]) continue
+    let head = 0
+    let tail = 0
+    let touchesBorder = false
+    let neighborSum = 0
+    let neighborCount = 0
+    const hole = []
+
+    visited[idx] = 1
+    queue[tail++] = idx
+
+    while (head < tail) {
+      const cur = queue[head++]
+      hole.push(cur)
+      const c = cur % cols
+      const r = (cur - c) / cols
+      if (c === 0 || c === cols - 1 || r === 0 || r === rows - 1) touchesBorder = true
+
+      const neighbors = []
+      if (c > 0) neighbors.push(cur - 1)
+      if (c + 1 < cols) neighbors.push(cur + 1)
+      if (r > 0) neighbors.push(cur - cols)
+      if (r + 1 < rows) neighbors.push(cur + cols)
+
+      for (const nIdx of neighbors) {
+        if (timeField[nIdx] <= limitSec) {
+          neighborSum += timeField[nIdx]
+          neighborCount += 1
+        } else if (!visited[nIdx]) {
+          visited[nIdx] = 1
+          queue[tail++] = nIdx
+        }
+      }
+    }
+
+    if (!touchesBorder && hole.length <= maxHoleCells && neighborCount > 0) {
+      const fillVal = Math.min(limitSec, neighborSum / neighborCount)
+      for (const cellIdx of hole) timeField[cellIdx] = fillVal
+    }
+  }
+}
+
+// 反向有向 Dijkstra（仅纯道路耗时 ≤ 600s，不计排队时间；含主干交叉口轻度信号灯延迟）
+function runReverseNodeCosts(targetSnap, edges, reverseAdj, nodeIdsStr, nodeCount, restrictions, scenarioKey, signalNodeFlags = null) {
   if (!targetSnap) return null
   const keyStride = Math.max(65536, edges.length + 2)
   const costs = new Map()
@@ -360,7 +466,16 @@ function runReverseNodeCosts(targetSnap, edges, reverseAdj, nodeIdsStr, nodeCoun
       if (current.cost < reachedIncomingEdgeCosts[inIdx]) {
         reachedIncomingEdgeCosts[inIdx] = current.cost
       }
-      const total = current.cost + inEdge.secondsByScenario[scenarioKey]
+      const nextEdge = current.nextIdx >= 0 ? edges[current.nextIdx] : null
+      const signalDelay = (
+        signalNodeFlags
+        && signalNodeFlags[current.nodeIdx]
+        && nextEdge
+        && inEdge.way !== nextEdge.way
+      )
+        ? MAJOR_INTERSECTION_DELAY_SEC
+        : 0
+      const total = current.cost + inEdge.secondsByScenario[scenarioKey] + signalDelay
       if (total > TRAVEL_LIMIT_SEC) continue
       const nextKey = inEdge.aIdx * keyStride + (inIdx + 1)
       if (total < (costs.get(nextKey) ?? Infinity)) {
@@ -446,6 +561,7 @@ function main() {
       aIdx,
       bIdx,
       way: wayId,
+      highway: rawEdge.highway || null,
       lengthM: Number(rawEdge.lengthM),
       secondsByScenario,
     })
@@ -454,6 +570,26 @@ function main() {
   }
 
   const segGrid = buildSegmentIndex(routableEdges, nodeCoordsMetric)
+  const mainComponentEdgeSet = computeMainComponentEdgeSet(routableEdges)
+  // 识别主干交叉口节点（≥3 条关联边且含 trunk/primary/secondary），仅在不同道路间转向/切换时计入 15s 信号灯延迟
+  const nodeWaySets = new Array(nodeCount)
+  const nodeHasMajorEdge = new Uint8Array(nodeCount)
+  for (const e of routableEdges) {
+    if (MAJOR_HIGHWAY_SET.has(e.highway)) {
+      nodeHasMajorEdge[e.aIdx] = 1
+      nodeHasMajorEdge[e.bIdx] = 1
+    }
+    if (!nodeWaySets[e.aIdx]) nodeWaySets[e.aIdx] = new Set()
+    if (!nodeWaySets[e.bIdx]) nodeWaySets[e.bIdx] = new Set()
+    nodeWaySets[e.aIdx].add(e.way)
+    nodeWaySets[e.bIdx].add(e.way)
+  }
+  const signalNodeFlags = new Uint8Array(nodeCount)
+  for (let i = 0; i < nodeCount; i += 1) {
+    if (nodeHasMajorEdge[i] && nodeWaySets[i] && nodeWaySets[i].size >= 2) {
+      signalNodeFlags[i] = 1
+    }
+  }
 
   // 2. 在魏都区行政边界内生成 60m 精细采样场并吸附到有向路网
   const boundaryPolygonsMetric = extractBoundaryPolygonsMetric(boundaryGeoJSON)
@@ -484,7 +620,7 @@ function main() {
       const cx = originX + (col + 0.5) * CELL_SIZE_M
       const cy = originY + (row + 0.5) * CELL_SIZE_M
       if (!pointInBoundaryMetric([cx, cy], boundaryPolygonsMetric)) continue
-      const snap = snapMetricPoint(cx, cy, CELL_SNAP_MAX_M, segGrid, routableEdges)
+      const snap = snapMetricPoint(cx, cy, CELL_SNAP_MAX_M, segGrid, routableEdges, mainComponentEdgeSet)
       cells.push({ col, row, gridIdx: row * cols + col, cx, cy, snap })
     }
   }
@@ -497,7 +633,7 @@ function main() {
     const coords = feat.geometry?.coordinates
     if (!Array.isArray(coords) || coords.length < 2) continue
     const [sx, sy] = toMeters(coords)
-    const snap = snapMetricPoint(sx, sy, STATION_SNAP_MAX_M, segGrid, routableEdges)
+    const snap = snapMetricPoint(sx, sy, STATION_SNAP_MAX_M, segGrid, routableEdges, mainComponentEdgeSet)
     const homeCol = Math.floor((sx - originX) / CELL_SIZE_M)
     const homeRow = Math.floor((sy - originY) / CELL_SIZE_M)
     const homeGridIdx = (homeCol >= 0 && homeCol < cols && homeRow >= 0 && homeRow < rows)
@@ -544,6 +680,7 @@ function main() {
         nodeCount,
         restrictions,
         sc.key,
+        signalNodeFlags,
       )
       if (!reachedNodes) continue
 
@@ -587,7 +724,8 @@ function main() {
       }
 
       if (reachableCount > 0) {
-        // 使用 Marching Squares 在连续道路耗时标量场上直接提取 10 分钟光滑等时圈（零方块锯齿）
+        // 先填充被可达格完全包围的极小封闭空洞，再用 Marching Squares 提取 3/6/10 分钟三层光滑衰减等时圈
+        fillTinyInternalHoles(stationTimeField, cols, rows, TRAVEL_LIMIT_SEC, SMALL_HOLE_MAX_CELLS)
         const isoGeom = buildSmoothIsochroneGeometry(
           stationTimeField,
           cols,
@@ -597,10 +735,39 @@ function main() {
           {
             outsideFallback: TRAVEL_LIMIT_SEC + 90,
             smoothIterations: 3,
-            epsilon: 0.6,
-            minRingArea: 0.2,
+            epsilon: 0.75,
+            minRingArea: 0.25,
           },
         )
+        const iso3Geom = buildSmoothIsochroneGeometry(
+          stationTimeField,
+          cols,
+          rows,
+          180,
+          cornerToLngLat,
+          {
+            outsideFallback: 240,
+            smoothIterations: 3,
+            epsilon: 0.6,
+            minRingArea: 0.12,
+          },
+        )
+        const iso6Geom = buildSmoothIsochroneGeometry(
+          stationTimeField,
+          cols,
+          rows,
+          360,
+          cornerToLngLat,
+          {
+            outsideFallback: 420,
+            smoothIterations: 3,
+            epsilon: 0.65,
+            minRingArea: 0.18,
+          },
+        )
+        const decayBands = []
+        if (iso6Geom) decayBands.push({ minutes: 6, label: '3–6 分钟', geometry: iso6Geom })
+        if (iso3Geom) decayBands.push({ minutes: 3, label: '0–3 分钟', geometry: iso3Geom })
         if (isoGeom) {
           stationAreaFeatures.push({
             type: 'Feature',
@@ -619,6 +786,7 @@ function main() {
               coverageSharePct: roundTo((reachableCount / cells.length) * 100, 1),
               avgTravelMin: roundTo(secSum / reachableCount / 60, 2),
               maxTravelMin: roundTo(maxSec / 60, 2),
+              decayBands,
             },
           })
         }

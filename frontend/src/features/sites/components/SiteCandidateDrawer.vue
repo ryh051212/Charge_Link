@@ -47,6 +47,9 @@ const props = defineProps({
   maxBudgetWan: { type: Number, default: null },
   maxTransformerKva: { type: Number, default: null },
   maxQueueMinutes: { type: Number, default: null },
+  sitingMode: { type: String, default: 'capacity_gap' },
+  highDemandPercentile: { type: Number, default: 0.75 },
+  accessChannel: { type: String, default: 'combined' },
   rejectedCandidates: { type: Array, default: () => [] },
   solverComparison: { type: Object, default: null },
   isBest: { type: Boolean, default: false },
@@ -74,6 +77,9 @@ const emit = defineEmits([
   'change-max-transformer-kva',
   'change-max-queue-minutes',
   'reset-solver-constraints',
+  'change-siting-mode',
+  'change-high-demand-percentile',
+  'change-access-channel',
   'open-3d-preview',
   'focus-location',
   'focus-nearest-substation',
@@ -783,10 +789,10 @@ const regionCoordText = computed(() => {
         </section>
 
         <section
-          v-if="candidate?.gains"
+          v-if="candidate?.gains || candidate?.gClass"
           class="compact-card ops-site-fold"
           :class="{ 'is-open': opsDetailOpen }"
-          aria-label="可靠供给缺口分项"
+          aria-label="五类 G 与供需缺口收益"
         >
           <button
             type="button"
@@ -796,27 +802,61 @@ const regionCoordText = computed(() => {
           >
             <span class="ops-site-left">
               <span class="ops-site-dot" aria-hidden="true"></span>
-              <span class="card-title">可靠覆盖收益</span>
+              <span class="card-title">
+                {{ candidate?.gains?.mode === 'capacity_gap' || candidate?.gClass ? '五类 G 与供需缺口' : '可靠覆盖收益' }}
+              </span>
             </span>
             <span class="ops-site-right">
-              <span class="load-pill is-ops-boost">{{ candidate.gains.unit }}</span>
+              <span v-if="candidate?.gMeta" class="load-pill is-ops-boost">
+                {{ candidate.shortfallTag ? `${candidate.gMeta.shortLabel} · ${candidate.shortfallTag}` : candidate.gMeta.shortLabel }}
+              </span>
+              <span v-else-if="candidate?.gains" class="load-pill is-ops-boost">{{ candidate.gains.unit }}</span>
               <svg class="ops-site-chevron" :class="{ 'is-open': opsDetailOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
                 <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
               </svg>
             </span>
           </button>
           <div v-if="opsDetailOpen" class="ops-site-body">
-            <div class="ops-boost-grid">
+            <div v-if="candidate?.gClass" class="ops-boost-grid">
               <div class="ob-cell">
-                <small>纯盲区新增覆盖</small>
-                <strong>+{{ candidate.gains.blindGain.toFixed(2) }}</strong>
+                <small>所在格保障率 Sat</small>
+                <strong>{{ candidate.satisfaction != null ? `${Math.round(candidate.satisfaction * 100)}%` : '待核' }}</strong>
               </div>
               <div class="ob-cell">
-                <small>长期低可靠站替代</small>
-                <strong>+{{ candidate.gains.replacementGain.toFixed(2) }}</strong>
+                <small>所在格真实缺口 Gap</small>
+                <strong>{{ candidate.gapVehicles != null ? `${candidate.gapVehicles.toFixed(1)} 辆` : '—' }}</strong>
               </div>
             </div>
-            <p v-if="candidate.gains.replacementGain > 0" class="ops-boost-reasons">
+            <div v-if="candidate?.gClassDc || candidate?.gClassAc" class="ops-boost-grid">
+              <div class="ob-cell">
+                <small>快充 DC（{{ candidate.gClassDc || '—' }}）</small>
+                <strong>
+                  {{ candidate.satDc != null ? `${Math.round(candidate.satDc * 100)}%` : '待核' }}
+                  <template v-if="candidate.gapDc != null"> · 缺 {{ candidate.gapDc.toFixed(1) }}</template>
+                </strong>
+              </div>
+              <div class="ob-cell">
+                <small>慢充 AC（{{ candidate.gClassAc || '—' }}）</small>
+                <strong>
+                  {{ candidate.satAc != null ? `${Math.round(candidate.satAc * 100)}%` : '待核' }}
+                  <template v-if="candidate.gapAc != null"> · 缺 {{ candidate.gapAc.toFixed(1) }}</template>
+                </strong>
+              </div>
+            </div>
+            <div v-if="candidate?.gains" class="ops-boost-grid">
+              <div class="ob-cell">
+                <small>纯盲区新增（{{ candidate.gains.unit }}）</small>
+                <strong>+{{ candidate.gains.blindGain.toFixed(1) }}</strong>
+              </div>
+              <div class="ob-cell">
+                <small>{{ candidate.gains.mode === 'capacity_gap' ? '能力缺口缓解' : '长期低可靠站替代' }}</small>
+                <strong>+{{ (candidate.gains.mode === 'capacity_gap' ? (candidate.gains.capacityGapGain || 0) : candidate.gains.replacementGain).toFixed(1) }}</strong>
+              </div>
+            </div>
+            <p v-if="candidate?.substationAction" class="ops-boost-reasons">
+              <strong>{{ candidate.substationAction.label }}：</strong>{{ candidate.substationAction.detail }}
+            </p>
+            <p v-else-if="candidate?.gains?.replacementGain > 0" class="ops-boost-reasons">
               先比较旧站整改或换桩成本与新建替代站成本。已按 10 分钟内最可靠的既有站扣除备用供给。
             </p>
           </div>
@@ -1043,6 +1083,9 @@ const regionCoordText = computed(() => {
           :max-budget-wan="props.maxBudgetWan"
           :max-transformer-kva="props.maxTransformerKva"
           :max-queue-minutes="props.maxQueueMinutes"
+          :siting-mode="props.sitingMode"
+          :high-demand-percentile="props.highDemandPercentile"
+          :access-channel="props.accessChannel"
           :rejected-candidates="props.rejectedCandidates"
           :solver-comparison="props.solverComparison"
           :decision-impact="props.decisionImpact"
@@ -1061,6 +1104,9 @@ const regionCoordText = computed(() => {
           @change-max-transformer-kva="emit('change-max-transformer-kva', $event)"
           @change-max-queue-minutes="emit('change-max-queue-minutes', $event)"
           @reset-solver-constraints="emit('reset-solver-constraints')"
+          @change-siting-mode="emit('change-siting-mode', $event)"
+          @change-high-demand-percentile="emit('change-high-demand-percentile', $event)"
+          @change-access-channel="emit('change-access-channel', $event)"
           @change-contour-view-mode="emit('change-contour-view-mode', $event)"
         />
       </div>

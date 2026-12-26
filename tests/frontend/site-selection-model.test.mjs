@@ -2,12 +2,14 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import test from 'node:test'
 import { resolveAssetFile } from '../../scripts/lib/source-paths.mjs'
+import { computeTwoStepAccess } from '../../frontend/src/features/service/models/twoStepAccess.js'
 import {
   buildCandidateImpactSummary,
   buildComparisonPlans,
   buildDistrictAllZone,
   buildDistrictDemandServiceGap,
   buildSiteExportPayload,
+  buildSubstationActionRecommendation,
   compareSitingSolvers,
   computeStationConfigMetrics,
   enrichCandidatesWithPlanningSignals,
@@ -210,8 +212,8 @@ test('station config metrics and high-demand-low-supply / land-value planning ta
 
   const demandSnapshot = {
     detailsByGridId: new Map([
-      ['G1', { demandIndex: 42, stations: [], dominantZone: '居住社区' }],
-      ['G2', { demandIndex: 10, stations: [{ id: 's1' }, { id: 's2' }], dominantZone: '商服商圈' }],
+      ['G1', { estimatedChargingVehicles: 42, demandIndex: 42, stations: [], dominantZone: '居住社区' }],
+      ['G2', { estimatedChargingVehicles: 10, demandIndex: 10, stations: [{ id: 's1' }, { id: 's2' }], dominantZone: '商服商圈' }],
     ]),
   }
   const enriched = enrichCandidatesWithPlanningSignals({
@@ -507,4 +509,116 @@ test('estimateCandidateSitingResources 排队估算量纲合理且随站型规�
   assert.ok(microRes.estimatedQueueMinutes > stdRes.estimatedQueueMinutes)
   assert.ok(stdRes.estimatedQueueMinutes > hubRes.estimatedQueueMinutes)
   assert.ok(microRes.estimatedQueueMinutes <= 45)
+})
+
+test('CL-RFC-17 E-2/E-3 闭环：capacity_gap 破解 A/B 反例，五类 G 驱动候选标签与变电余量建议', () => {
+  const demandSnapshot = {
+    detailsByGridId: new Map([
+      ['A', { estimatedChargingVehicles: 100, stations: [{ id: 'S_small' }], dominantZone: '核心商圈' }],
+      ['B', { estimatedChargingVehicles: 10, stations: [], dominantZone: '远郊居住' }],
+      ['C', { estimatedChargingVehicles: 80, stations: [], dominantZone: '高需高供邻格' }],
+    ]),
+  }
+  const twoStepAccess = computeTwoStepAccess({
+    grids: demandSnapshot.detailsByGridId,
+    stations: [
+      { id: 'S_small', capacityVehicles: 20, powerLimitFactor: 0.72 },
+      { id: 'S_hub', capacityVehicles: 120, powerLimitFactor: 1.0 },
+    ],
+    stationMinutesByGrid: {
+      A: { S_small: 2.5 },
+      B: { S_small: 12.0 },
+      C: { S_hub: 2.0 },
+    },
+    decayMode: 'e2sfca',
+    highDemandPercentile: 0.5,
+  })
+  // A: G2（高需低供 Sat=0.2, Gap=80）；B: G3（低需纯盲区 Gap=10）；C: G4（高需高供 Sat=1.0, Gap=0，格内虽 0 站但邻格有大站）
+  assert.equal(twoStepAccess.gridById.get('A').gClass, 'G2')
+  assert.equal(twoStepAccess.gridById.get('B').gClass, 'G3')
+  assert.equal(twoStepAccess.gridById.get('C').gClass, 'G4')
+
+  const gridBaselines = {
+    A: { gridId: 'A', baselineMinutes: 2.5, baselineCovered: true },
+    B: { gridId: 'B', baselineMinutes: 12.0, baselineCovered: false },
+    C: { gridId: 'C', baselineMinutes: 2.0, baselineCovered: true },
+  }
+  const candidates = [
+    { id: 'C_A', code: 'A', gridId: 'A', coordinates: [113.82, 34.03], feasible: true },
+    { id: 'C_B', code: 'B', gridId: 'B', coordinates: [113.76, 34.01], feasible: true },
+    { id: 'C_C', code: 'C', gridId: 'C', coordinates: [113.84, 34.04], feasible: true },
+  ]
+  const candidateTravelMinutes = {
+    C_A: { A: 2.0 },
+    C_B: { B: 2.0 },
+    C_C: { C: 2.0 },
+  }
+  const demandByGridId = { A: 100, B: 10, C: 80 }
+
+  // E-3：C 格虽格内 0 站，但因邻格大站已满额保障（G4），绝不被误标为「高需求·低供给」；A 格属 G2 且周边站配变受限 → 建议新建分流站
+  const enriched = enrichCandidatesWithPlanningSignals({
+    candidates,
+    demandSnapshot,
+    gridBaselines,
+    zoneGridIds: ['A', 'B', 'C'],
+    twoStepAccess,
+  })
+  assert.equal(enriched[0].gClass, 'G2')
+  assert.equal(enriched[0].isHighDemandLowSupply, true)
+  assert.equal(enriched[0].signalSource, 'e2sfca_five_g')
+  assert.equal(enriched[0].substationAction.action, 'new_diversion_station')
+  assert.equal(enriched[1].gClass, 'G3')
+  assert.equal(enriched[1].isHighDemandLowSupply, false)
+  assert.equal(enriched[2].gClass, 'G4')
+  assert.equal(enriched[2].isHighDemandLowSupply, false)
+
+  // 配变有余量时 G2 建议先原地增容
+  const expandAdvice = buildSubstationActionRecommendation({
+    gClass: 'G2',
+    reachableStations: [{ powerLimitFactor: 1.0 }],
+  })
+  assert.equal(expandAdvice.action, 'expand_or_upgrade')
+
+  // E-2：capacity_gap 模式首轮必选 C_A（能力缺口收益 80），而旧 geometry_reliability 口径只看盲区会选 C_B
+  const capCmp = compareSitingSolvers({
+    zoneGridIds: ['A', 'B', 'C'],
+    candidates,
+    gridBaselines,
+    candidateTravelMinutes,
+    demandByGridId,
+    maxStations: 1,
+    sitingMode: 'capacity_gap',
+    twoStepAccess,
+  })
+  assert.deepEqual(capCmp.greedy.selectedIds, ['C_A'])
+  assert.deepEqual(capCmp.exact.selectedIds, ['C_A'])
+  assert.equal(capCmp.greedy.evaluation.coverage.capacityGapGain, 80)
+  assert.equal(capCmp.greedy.evaluation.coverage.blindGain, 0)
+  assert.equal(capCmp.greedy.evaluation.coverage.g2RelievedCount, 1)
+
+  const geoCmp = compareSitingSolvers({
+    zoneGridIds: ['A', 'B', 'C'],
+    candidates,
+    gridBaselines,
+    candidateTravelMinutes,
+    demandByGridId,
+    maxStations: 1,
+    sitingMode: 'geometry_reliability',
+    twoStepAccess,
+  })
+  assert.deepEqual(geoCmp.greedy.selectedIds, ['C_B'])
+
+  // buildDistrictDemandServiceGap 直接消费 twoStepAccess 的五类 G
+  const districtGap = buildDistrictDemandServiceGap({
+    gridIds: ['A', 'B', 'C'],
+    gridBaselines,
+    demandSnapshot,
+    twoStepAccess,
+  })
+  assert.equal(districtGap.source, 'e2sfca_five_g')
+  assert.equal(districtGap.gClassCounts.G2, 1)
+  assert.equal(districtGap.gClassCounts.G3, 1)
+  assert.equal(districtGap.gClassCounts.G4, 1)
+  assert.equal(districtGap.gridGapById.A.gClass, 'G2')
+  assert.equal(districtGap.gridGapById.A.gapVehicles, 80)
 })

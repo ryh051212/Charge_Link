@@ -27,7 +27,10 @@ test('computeGiniCoefficient 对极小样例满足手算解析值', () => {
 })
 
 test('组合分流每格只分给更快的一站，盲区与未提速需求不转移', () => {
-  const oldStation = { id: 'old', lng: 113.8, lat: 34, dcGuns: 8, publicAccess: true }
+  const oldStation = {
+    id: 'old', lng: 113.8, lat: 34, dcGuns: 8, acGuns: 0, publicAccess: true, dailyOpenHours: 24,
+    effectiveGuns: 8, simultaneousFactor: 1, installedPowerKw: 960, siteCapacityLimitKw: 960,
+  }
   const candidates = [
     { id: 'a', code: 'A', coordinates: [113.81, 34] },
     { id: 'b', code: 'B', coordinates: [113.82, 34] },
@@ -73,8 +76,13 @@ test('组合投资按各站配置相加，单站回本与组合回本使用各�
     { id: 'a', code: 'A', estimatedLandPricePerM2: 1400, stationConfig: { gunCount: 6 } },
     { id: 'b', code: 'B', estimatedLandPricePerM2: 2300, stationConfig: { gunCount: 12 } },
   ]
-  const first = computePlanInvestment({ candidates: candidates.slice(0, 1) })
-  const second = computePlanInvestment({ candidates: candidates.slice(1) })
+  const stations = [{
+    publicAccess: true, dailyOpenHours: 24, dcGuns: 20, acGuns: 0, effectiveGuns: 18,
+    simultaneousFactor: 0.6, installedPowerKw: 2400, siteCapacityLimitKw: 1440,
+  }]
+  const first = computePlanInvestment({ stations, candidates: candidates.slice(0, 1) })
+  const second = computePlanInvestment({ stations, candidates: candidates.slice(1) })
+  assert.equal(computePlanInvestment({ candidates: candidates.slice(0, 1) }).financeStatus, 'unavailable')
   const combined = computePlanInvestment({ candidates })
   assert.deepEqual(combined.sites.map(site => site.id), ['a', 'b'])
   assert.equal(combined.totalInvestWan, Number((first.totalInvestWan + second.totalInvestWan).toFixed(1)))
@@ -192,6 +200,7 @@ test('buildSitePostConstructionImpact 完整输出四维建后影响评估且严
       openingHours: '00:00-24:00',
       dcGuns: 6,
       acGuns: 0,
+      gunCount: 6, simultaneousFactor: 0.6, installedPowerKw: 720, siteCapacityLimitKw: 432,
       availabilityRate: 0.85,
     },
     {
@@ -204,6 +213,7 @@ test('buildSitePostConstructionImpact 完整输出四维建后影响评估且严
       openingHours: '00:00-24:00',
       dcGuns: 12,
       acGuns: 4,
+      gunCount: 16, simultaneousFactor: 0.6, installedPowerKw: 1468, siteCapacityLimitKw: 880,
       availabilityRate: 0.94,
     },
     {

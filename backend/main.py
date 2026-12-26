@@ -10,6 +10,7 @@
 from contextlib import asynccontextmanager
 import math
 import os
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
@@ -184,6 +185,19 @@ def handle_region_intake_error(_request: Request, exc: RegionIntakeError) -> JSO
 
 FRONTEND_DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
 _DIST_ASSETS_DIR = FRONTEND_DIST_DIR / "assets"
+# 静态资源扩展名：文件不存在时必须返回 404，严禁回退 index.html 导致浏览器把 HTML 当脚本/样式加载
+_STATIC_ASSET_EXTENSIONS = frozenset({
+    ".js", ".mjs", ".cjs", ".css", ".map", ".json", ".geojson",
+    ".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico",
+    ".woff", ".woff2", ".ttf", ".eot", ".wasm", ".glb", ".gltf",
+    ".mp3", ".mp4", ".pdf", ".txt", ".xml",
+})
+
+
+def _is_static_asset_path(req_path: str) -> bool:
+    if req_path == "/assets" or req_path.startswith("/assets/"):
+        return True
+    return Path(req_path).suffix.lower() in _STATIC_ASSET_EXTENSIONS
 
 
 def serve_frontend_index() -> Response:
@@ -198,7 +212,7 @@ def serve_frontend_index() -> Response:
 
 
 async def handle_http_exception(request: Request, exc: StarletteHTTPException) -> Response:
-    """生产静态托管兜底：非 /api/* 的 404 请求回退到 frontend/dist/index.html，同时严格保留 405 与 /api/* 404。"""
+    """生产静态托管兜底：仅 SPA 页面路径回退 index.html，/api/* 与缺失静态资源严格返回 404。"""
     if exc.status_code == 404:
         req_path = request.url.path
         if req_path == "/api" or req_path.startswith("/api/"):
@@ -209,6 +223,9 @@ async def handle_http_exception(request: Request, exc: StarletteHTTPException) -
             candidate = (FRONTEND_DIST_DIR / rel_path).resolve()
             if candidate.is_file() and candidate.is_relative_to(FRONTEND_DIST_DIR.resolve()):
                 return FileResponse(candidate)
+
+        if _is_static_asset_path(req_path):
+            return JSONResponse(status_code=404, content={"error": f"静态资源不存在：{req_path}"})
 
         index_file = FRONTEND_DIST_DIR / "index.html"
         if index_file.is_file():

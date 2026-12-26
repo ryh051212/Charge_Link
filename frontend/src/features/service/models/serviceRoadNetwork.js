@@ -44,10 +44,9 @@ export const ROAD_CONGESTION_STATUS = {
   },
 }
 
-// 地图快捷栏和图层面板共用名称，说明里保留路网泰森的专业口径。
+// 单站服务区口径说明（已按方案 3C 移除全区互斥服务分区）
 export const SERVICE_VORONOI_MODES = [
-  { key: 'single', label: '单站服务区', note: '优先显示本站的路网泰森分区，也可查看本站可达范围。' },
-  { key: 'voronoi', label: '全区服务分区', note: '路网泰森分区按情景车程将可达区域分配给更近的可用站。' },
+  { key: 'single', label: '单站服务区', note: '显示选中站点的 10 分钟路网可达与服务范围，可按需切至 S08 含排队能力对照。' },
 ]
 
 // 10 分钟可重叠覆盖深度图例（按同时可达可用站数分层，与光滑重叠面一致）
@@ -606,5 +605,115 @@ export function buildDistrictRoadCapabilitySummary(stationAnnotations, dayType =
     constrainedStationCount,
     smoothServiceStationCount,
     hexCoverage: raw.hexCoverage || null,
+  }
+}
+
+// 泰森服务区承载压力着色档位（与服务负荷率 75% / 85% / 100% 预警口径严格一致，单真源复用）
+export const VORONOI_LOAD_TIERS = [
+  { key: 'normal', label: '宽裕 <75%', color: '#a7f3d0', stroke: '#059669' },
+  { key: 'caution', label: '偏紧 75–85%', color: '#fde68a', stroke: '#d97706' },
+  { key: 'warning', label: '警戒 85–100%', color: '#fdba74', stroke: '#ea580c' },
+  { key: 'overload', label: '超载 >100%', color: '#fca5a5', stroke: '#dc2626' },
+  { key: 'unknown', label: '待核', color: '#e2e8f0', stroke: '#64748b' },
+]
+
+/**
+ * 将单站 6h 负荷率与运行影响等级映射为泰森分区样式。
+ * 无路网矩阵（hasNetworkSource=false）或 loadPct 缺失时返回中性「待核」，严禁把缺失当宽裕或零。
+ */
+export function resolveVoronoiLoadStyle({
+  loadPct = null,
+  serviceLevel = null,
+  hasNetworkSource = false,
+  isSingle = false,
+} = {}) {
+  const isOutage = serviceLevel === 'outage'
+  const isDegraded = serviceLevel === 'degraded'
+  if (isOutage) {
+    return {
+      tier: 'outage',
+      label: '停摆',
+      fillColor: '#fca5a5',
+      fillOpacity: isSingle ? 0.48 : 0.52,
+      strokeColor: '#dc2626',
+      strokeWeight: isSingle ? 2.6 : 2.2,
+      strokeOpacity: 0.96,
+      strokeStyle: 'dashed',
+      zIndex: isSingle ? 26 : 24,
+    }
+  }
+
+  const validLoad = hasNetworkSource && typeof loadPct === 'number' && Number.isFinite(loadPct)
+  if (!validLoad) {
+    if (isDegraded) {
+      return {
+        tier: 'degraded',
+        label: '降级待核',
+        fillColor: '#fde68a',
+        fillOpacity: isSingle ? 0.44 : 0.48,
+        strokeColor: '#d97706',
+        strokeWeight: isSingle ? 2.5 : 1.9,
+        strokeOpacity: 0.94,
+        strokeStyle: 'dashed',
+        zIndex: isSingle ? 24 : 21,
+      }
+    }
+    return {
+      tier: 'unknown',
+      label: '待核',
+      fillColor: '#e2e8f0',
+      fillOpacity: isSingle ? 0.36 : 0.32,
+      strokeColor: '#64748b',
+      strokeWeight: isSingle ? 2.0 : 1.1,
+      strokeOpacity: isSingle ? 0.88 : 0.65,
+      strokeStyle: 'dashed',
+      zIndex: isSingle ? 22 : 16,
+    }
+  }
+
+  let tier = 'normal'
+  let label = '宽裕'
+  let fillColor = '#a7f3d0'
+  let strokeColor = '#059669'
+  let baseOpacity = 0.38
+  let baseWeight = 1.2
+  let baseZIndex = 18
+
+  if (loadPct > 100) {
+    tier = 'overload'
+    label = '超载'
+    fillColor = '#fca5a5'
+    strokeColor = '#dc2626'
+    baseOpacity = 0.50
+    baseWeight = 1.6
+    baseZIndex = 22
+  } else if (loadPct >= 85) {
+    tier = 'warning'
+    label = '警戒'
+    fillColor = '#fdba74'
+    strokeColor = '#ea580c'
+    baseOpacity = 0.48
+    baseWeight = 1.45
+    baseZIndex = 20
+  } else if (loadPct >= 75) {
+    tier = 'caution'
+    label = '偏紧'
+    fillColor = '#fde68a'
+    strokeColor = '#d97706'
+    baseOpacity = 0.44
+    baseWeight = 1.35
+    baseZIndex = 19
+  }
+
+  return {
+    tier,
+    label,
+    fillColor,
+    fillOpacity: isSingle ? Math.min(0.56, baseOpacity + 0.08) : baseOpacity,
+    strokeColor: isDegraded ? '#d97706' : strokeColor,
+    strokeWeight: isSingle ? Math.max(2.2, baseWeight + 0.7) : (isDegraded ? Math.max(1.9, baseWeight) : baseWeight),
+    strokeOpacity: isSingle || isDegraded ? 0.94 : 0.78,
+    strokeStyle: isDegraded ? 'dashed' : 'solid',
+    zIndex: isSingle ? 24 : (isDegraded ? Math.max(21, baseZIndex) : baseZIndex),
   }
 }

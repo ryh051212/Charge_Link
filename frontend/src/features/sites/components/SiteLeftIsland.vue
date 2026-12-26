@@ -30,6 +30,7 @@ const props = defineProps({
   postImpact: { type: Object, default: null },
   spatialImpact: { type: Object, default: null },
   reliabilityNotice: { type: String, default: '' },
+  allPeriodJensen: { type: Object, default: null },
   epcQuickSurveys: { type: Array, default: () => [] },
   hasLongDiscount: Boolean,
   loading: { type: Boolean, default: false },
@@ -166,8 +167,8 @@ const filteredCandidates = computed(() => {
   return list.sort((a, b) => {
     if (a.id === props.bestCandidateId) return -1
     if (b.id === props.bestCandidateId) return 1
-    const gainA = a.gains ? a.gains.blindGain + a.gains.replacementGain : 0
-    const gainB = b.gains ? b.gains.blindGain + b.gains.replacementGain : 0
+    const gainA = a.gains ? a.gains.blindGain + (a.gains.capacityGapGain || 0) + a.gains.replacementGain : 0
+    const gainB = b.gains ? b.gains.blindGain + (b.gains.capacityGapGain || 0) + b.gains.replacementGain : 0
     return gainB - gainA || (b.score ?? b.compositeScore ?? 0) - (a.score ?? a.compositeScore ?? 0)
   })
 })
@@ -176,6 +177,9 @@ const replacementCandidates = computed(() => filteredCandidates.value.filter(c =
 
 function gainTitle(gains) {
   if (!gains) return ''
+  if (gains.mode === 'capacity_gap') {
+    return `纯盲区 +${gains.blindGain.toFixed(1)} · 能力缺口 +${(gains.capacityGapGain || 0).toFixed(1)}（${gains.unit}）`
+  }
   return `纯盲区 +${gains.blindGain.toFixed(2)} · 长期替代 +${gains.replacementGain.toFixed(2)}（${gains.unit}）`
 }
 
@@ -235,8 +239,18 @@ const displayItems = computed(() => {
       address: parts.join(' · ') || '魏都区候选点位',
       badgeText: badge.text,
       badgeTone: badge.tone,
-      opsTag: cand.gains?.replacementGain > 0 ? '长期替代' : '',
+      gTag: cand.gMeta
+        ? (cand.shortfallTag ? `${cand.gMeta.shortLabel}·${cand.shortfallTag}` : cand.gMeta.shortLabel)
+        : '',
+      gTagTone: cand.gMeta?.tone || 'neutral',
+      opsTag: cand.gains?.mode === 'capacity_gap'
+        ? (cand.gains.capacityGapGain > 0 ? '补能扩容' : '')
+        : (cand.gains?.replacementGain > 0 ? '长期替代' : ''),
       opsReason: gainTitle(cand.gains),
+      robustnessStatus: cand.robustnessStatus || null,
+      robustnessLabel: cand.robustnessLabel || '',
+      maxRegretPeakPct: cand.maxRegretPeakPct ?? null,
+      pRobustPass: cand.pRobustPass ?? null,
       isSelected: props.selectedCandidateId === cand.id,
       isInPlan: stagedIdSet.value.has(cand.id),
       raw: cand,
@@ -565,6 +579,34 @@ function goNextPage() {
         </div>
       </section>
 
+      <!-- 方案 1C：全时段综合 · 琴生偏差 / VSS 敏感性对照卡（路径 B 默认真源，路径 A 降格为敏感性对照） -->
+      <section v-if="props.allPeriodJensen?.jensenBias" class="jensen-card" aria-label="琴生偏差与 VSS 敏感性对照卡">
+        <div class="jc-head">
+          <span class="jc-title">全时段路径 B 真源 · 琴生/VSS 对照</span>
+          <span class="jc-count">
+            {{ props.allPeriodJensen.validScenarioCount }}/{{ props.allPeriodJensen.totalScenarioCount }} 情景
+          </span>
+        </div>
+        <div class="jc-metrics">
+          <span>路径 B 缺口 <strong>{{ props.allPeriodJensen.jensenBias.totalGapB }} 辆</strong></span>
+          <span>路径 A <strong>{{ props.allPeriodJensen.jensenBias.totalGapA }} 辆</strong></span>
+          <span class="jc-delta">
+            偏差 {{ props.allPeriodJensen.jensenBias.deltaGapBMinusA >= 0 ? '+' : '' }}{{ props.allPeriodJensen.jensenBias.deltaGapBMinusA }} 辆
+            ({{ props.allPeriodJensen.jensenBias.deltaPctOfGapB }}%)
+          </span>
+        </div>
+        <div v-if="props.allPeriodJensen.candidateRobustness" class="jc-sub">
+          <span>Top-5 Jaccard {{ props.allPeriodJensen.candidateRobustness.top5_jaccard }}</span>
+          <span v-if="props.allPeriodJensen.candidateRobustness.vss_summary?.k3">
+            · K=3 VSS {{ props.allPeriodJensen.candidateRobustness.vss_summary.k3.vssVehicles }} 辆
+          </span>
+          <span v-if="props.allPeriodJensen.candidateRobustness.p_robustness?.by_k?.k3">
+            · 高峰遗憾 {{ props.allPeriodJensen.candidateRobustness.p_robustness.by_k.k3.maxRegretPeakPct }}%
+            ({{ props.allPeriodJensen.candidateRobustness.p_robustness.by_k.k3.pRobustPass ? '≤10% 达标' : '>10% 超限' }})
+          </span>
+        </div>
+      </section>
+
       <!-- 候选站点卡片列表 -->
       <div v-if="props.loading" class="empty-stage">正在加载候选站点…</div>
       <div v-else-if="pagedItems.length === 0" class="empty-stage">
@@ -582,7 +624,18 @@ function goNextPage() {
             <div class="sic-left">
               <div class="sic-title-row">
                 <span class="sic-title">{{ item.title }}</span>
+                <span v-if="item.gTag" class="sic-ops-tag" :title="item.opsReason || item.gTag">
+                  {{ item.gTag }}
+                </span>
                 <span v-if="item.isInPlan" class="sic-staged-tag">✓ 已入方案</span>
+                <span
+                  v-if="item.robustnessLabel"
+                  class="sic-rob-tag"
+                  :class="item.robustnessStatus === 'robust' ? 'is-robust' : 'is-sensitive'"
+                  :title="item.maxRegretPeakPct != null ? `高峰最大相对遗憾 ${item.maxRegretPeakPct}%` : item.robustnessLabel"
+                >
+                  {{ item.robustnessLabel }}
+                </span>
                 <span
                   v-if="item.opsTag"
                   class="sic-ops-tag is-single"
@@ -1645,5 +1698,79 @@ function goNextPage() {
 .sic-ops-tag.is-single {
   background: rgba(217, 119, 6, 0.14);
   color: #b45309;
+}
+
+.sic-rob-tag {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.sic-rob-tag.is-robust {
+  background: rgba(16, 185, 129, 0.14);
+  color: #047857;
+}
+
+.sic-rob-tag.is-sensitive {
+  background: rgba(245, 158, 11, 0.16);
+  color: #b45309;
+}
+
+.jensen-card {
+  margin: 0 12px 10px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(37, 99, 235, 0.22);
+  background: rgba(37, 99, 235, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.jc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 700;
+  color: #1d4ed8;
+}
+
+.jc-count {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(37, 99, 235, 0.14);
+}
+
+.jc-metrics,
+.jc-sub {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+  color: #334155;
+  font-variant-numeric: tabular-nums;
+}
+
+.jc-delta {
+  color: #b45309;
+  font-weight: 600;
+}
+
+:global(:root[data-theme='dark']) .jensen-card {
+  background: rgba(59, 130, 246, 0.14);
+  border-color: rgba(96, 165, 250, 0.28);
+}
+
+:global(:root[data-theme='dark']) .jc-head {
+  color: #93c5fd;
+}
+
+:global(:root[data-theme='dark']) .jc-metrics,
+:global(:root[data-theme='dark']) .jc-sub {
+  color: #cbd5e1;
 }
 </style>

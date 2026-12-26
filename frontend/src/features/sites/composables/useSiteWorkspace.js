@@ -2,7 +2,9 @@ import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import { prepareSavedPlan } from '../models/restorePlan.js'
 import { evaluateSiteSelectionPoint, fetchDistrictBuildableOverview, fetchSiteSelectionScenario } from '../../map/api/mapData.js'
 import { applyLiveTrafficToSitingData, scaleTravelMinutesMap } from '../../service/models/liveClock.js'
+import { DEFAULT_HIGH_DEMAND_PERCENTILE } from '../../service/models/twoStepAccess.js'
 import { pointInPolygonRings } from '../../map/models/hexGrid.js'
+import { getGridChargingStartsByPeriod } from '../../map/models/gridDemand.js'
 import {
   buildCandidateImpactSummary,
   buildComparisonPlans,
@@ -12,19 +14,25 @@ import {
   buildSiteExportPayload,
   attachStationReliability,
   compareSitingSolvers,
+  computeGapReductionPer10kWan,
+  computeSiteTwoStepAccess,
   computeStationConfigMetrics,
   DEFAULT_SITE_STATION_CLEARANCE_M,
+  DEFAULT_SITING_MODE,
   DISTRICT_ALL_ZONE_ID,
   enrichCandidatesWithPlanningSignals,
   estimateCandidateCapexBreakdown,
   estimateCandidateSitingResources,
   evaluateCandidateVerification,
+  evaluateSitePlan,
+  findJumpTargetCandidate,
   findNearbyParkingCarriers,
   FIXED_SITE_TRAVEL_LIMIT_MIN,
   rankOptimalCandidates,
   STATION_TIER_OPTIONS,
 } from '../models/siteSelection.js'
 import {
+  abortStationTravel,
   buildOptimizeSitingPayload,
   fetchStationTravel,
   mergeRemoteOptimizeResult,
@@ -42,6 +50,7 @@ import {
   computePlanStationRelief,
   computeSpatialCoverageAndEquity,
   DEFAULT_FINANCE_ASSUMPTIONS,
+  evaluatePlanAcrossScenarios,
   PLAN_FINANCE_SCENARIOS,
 } from '../models/sitePostImpact.js'
 import {
@@ -60,12 +69,17 @@ export function useSiteWorkspace({
   availableRegions, activeRegionId, activeRegionMeta, regionEpoch, regionRevision,
   handleSelectRegion, loadAvailableRegions, serviceMapContext, gridPanelContext, demandMapRef,
   liveTrafficVisible, liveTrafficFactor, liveTrafficFactorInfo, reliability,
+  allPeriodBaseline = null,
 }) {
+  const isAllPeriodLocked = computed(() => Boolean(allPeriodBaseline?.allPeriodMode?.value))
+  const effectiveSiteTrafficFactor = computed(() => (isAllPeriodLocked.value ? 1 : liveTrafficFactor.value))
+  const allPeriodJensenSensitivity = computed(() => (
+    isAllPeriodLocked.value ? (allPeriodBaseline?.jensenSensitivity?.value ?? null) : null
+  ))
   // ==================== 新增选址模块状态（全区供需缺口诊断 → 空白地址发现 → 仿 Atlas 风电缓冲区扫查） ====================
   const siteLeftIslandOpen = ref(true)
   const siteLayerState = ref({
     showDemandHex: false,
-    showServiceVoronoi: false,
     showSubstations: true,
     stationsVisible: false,
     poiVisible: false,
@@ -79,7 +93,7 @@ export function useSiteWorkspace({
   const rawSiteScenarioData = shallowRef(null)
   const siteTrafficData = computed(() => applyLiveTrafficToSitingData(
     rawSiteScenarioData.value,
-    liveTrafficFactor.value,
+    effectiveSiteTrafficFactor.value,
     FIXED_SITE_TRAVEL_LIMIT_MIN,
   ))
   const siteLoading = ref(false)
@@ -154,6 +168,22 @@ export function useSiteWorkspace({
   const siteMaxBudgetWan = ref(null)
   const siteMaxTransformerKva = ref(null)
   const siteMaxQueueMinutes = ref(null)
+  // CL-RFC-17 供需闭环核心口径：默认采用 E2SFCA 供需能力缺口（capacity_gap），保留仅车程与可靠度对照；高需门槛默认 P75；快慢充视角默认综合
+  const siteSitingMode = ref(DEFAULT_SITING_MODE)
+  const siteHighDemandPercentile = ref(DEFAULT_HIGH_DEMAND_PERCENTILE)
+  const siteAccessChannel = ref('combined')
+  function handleChangeSiteSitingMode(nextMode) {
+    siteSitingMode.value = nextMode === 'geometry_reliability' ? 'geometry_reliability' : 'capacity_gap'
+  }
+  function handleChangeSiteHighDemandPercentile(nextPercentile) {
+    const val = Number(nextPercentile)
+    if (Number.isFinite(val) && val >= 0.25 && val <= 0.95) {
+      siteHighDemandPercentile.value = val
+    }
+  }
+  function handleChangeSiteAccessChannel(nextChannel) {
+    siteAccessChannel.value = nextChannel === 'dc' || nextChannel === 'ac' ? nextChannel : 'combined'
+  }
   // 新增选址用地商业模式（coop: 合作分成 | lease: 年租金 | buy: 自建购地）与主地图建前/建后卷帘对比开关
   const siteLandMode = ref('coop')
   // D3-A 可调财务投决假设（净服务费、折现率、利用率情景、增容附加、运维留存等）
@@ -171,6 +201,7 @@ export function useSiteWorkspace({
   let sitePanelsBeforeCurtain = { left: true, right: true }
   const siteActiveGapTierFilter = ref('all')
   const siteActiveBlankSpotGridId = ref('')
+  const pendingSitingJump = ref(null)
   const siteBufferFitKey = ref('')
   const sitePickOperation = ref('')
   const sitePickingLoading = computed(() => Boolean(sitePickOperation.value))
@@ -211,23 +242,37 @@ export function useSiteWorkspace({
     // 短期封锁不会改变规划系数，避免为此反复取消并重发求解请求。
     return JSON.stringify(factors) === JSON.stringify(previous) ? previous : factors
   })
+  const siteHasLongDiscount = computed(() => Object.keys(longReliabilityById.value).length > 0)
   const siteNeedsRoutes = computed(() => authState.value === 'authenticated'
-    && activeTab.value === 'sites' && Object.keys(longReliabilityById.value).length > 0)
+    && activeTab.value === 'sites'
+    && !isAllPeriodLocked.value
+    && (siteSitingMode.value === 'capacity_gap' || siteHasLongDiscount.value))
 
-  watch([siteNeedsRoutes, activeRegionId, regionEpoch, siteScenarioKey], async ([needed, region, , scenario], _, onCleanup) => {
+  watch([siteNeedsRoutes, activeRegionId, regionEpoch, siteScenarioKey], async ([needed, region, epoch, scenario], _, onCleanup) => {
     siteStationTravel.value = null
     siteTravelStatus.value = ''
     if (!needed) return
     const controller = new AbortController()
-    onCleanup(() => controller.abort())
-    siteTravelStatus.value = '核对备用站车程中'
+    onCleanup(() => {
+      controller.abort()
+      const sameContext = authState.value === 'authenticated'
+        && activeRegionId.value === region
+        && regionEpoch.value === epoch
+        && siteScenarioKey.value === scenario
+      if (!sameContext) abortStationTravel(region, scenario, { epoch })
+    })
+    siteTravelStatus.value = siteSitingMode.value === 'capacity_gap' ? '同步路网供需矩阵中' : '核对备用站车程中'
     try {
-      const routes = await fetchStationTravel(region, scenario, controller.signal)
+      const routes = await fetchStationTravel(region, scenario, controller.signal, { epoch })
       if (controller.signal.aborted) return
       siteStationTravel.value = routes
       siteTravelStatus.value = ''
     } catch {
-      if (!controller.signal.aborted) siteTravelStatus.value = '车程缺失，仅计盲区'
+      if (!controller.signal.aborted) {
+        siteTravelStatus.value = siteSitingMode.value === 'capacity_gap'
+          ? '路网矩阵缺失，暂按车程口径对照'
+          : '车程缺失，仅计盲区'
+      }
     }
   }, { immediate: true })
 
@@ -279,6 +324,24 @@ export function useSiteWorkspace({
 
   const siteAnalysis = computed(() => gridPanelContext.value?.siteAnalysis || null)
 
+  // 共享双通道 E2SFCA 供需对齐引擎快照（与需求页、服务页复用同一套真源）：全时段综合态下直接消费路径 B 预聚合真源
+  const siteTwoStepAccess = computed(() => {
+    if (isAllPeriodLocked.value && allPeriodBaseline?.twoStepAccess?.value) {
+      return allPeriodBaseline.twoStepAccess.value
+    }
+    return computeSiteTwoStepAccess({
+      demandSnapshot: siteAnalysis.value?.demandSnapshot || null,
+      stations: serviceMapContext.value?.stations || [],
+      stationMinutesByGrid: siteStationTravel.value,
+      dayType: dayType.value,
+      timePeriod: timePeriod.value,
+      reliabilityById: longReliabilityById.value,
+      trafficFactor: effectiveSiteTrafficFactor.value,
+      highDemandPercentile: siteHighDemandPercentile.value,
+      channel: siteAccessChannel.value,
+    })
+  })
+
   const siteGapAnalysis = computed(() => {
     const data = siteScenarioData.value
     const zone = siteActiveZone.value
@@ -294,6 +357,7 @@ export function useSiteWorkspace({
       gridBaselines: data.gridBaselines || {},
       demandSnapshot: siteAnalysis.value?.demandSnapshot || null,
       hexFeaturesById,
+      twoStepAccess: siteTwoStepAccess.value,
     })
   })
 
@@ -315,24 +379,73 @@ export function useSiteWorkspace({
       gridBaselines: data.gridBaselines || {},
       checklistByCandidateId: siteChecklistByCandidateId.value,
       zoneGridIds: zone.gridIds || [],
+      twoStepAccess: siteTwoStepAccess.value,
+      substations: serviceMapContext.value?.substationsGeojson || [],
     })
   })
 
   const siteHasSavedRange = computed(() => Boolean(siteBufferZone.value || siteCustomCandidates.value.length > 0))
 
-  const siteMergedTravelMinutes = computed(() => ({
-    ...(siteScenarioData.value?.candidateTravelMinutes || {}),
-    ...Object.fromEntries(
-      Object.entries(siteCustomTravelById.value)
-        .filter(([, result]) => result.scenarioKey === siteScenarioKey.value)
-        .map(([id, result]) => [id, scaleTravelMinutesMap(result.minutes, liveTrafficFactor.value)]),
-    ),
-  }))
+  const siteMergedTravelMinutes = computed(() => {
+    const baseTravel = (isAllPeriodLocked.value && allPeriodBaseline?.candidateTravelMinutes?.value)
+      ? allPeriodBaseline.candidateTravelMinutes.value
+      : (siteScenarioData.value?.candidateTravelMinutes || {})
+    return {
+      ...baseTravel,
+      ...Object.fromEntries(
+        Object.entries(siteCustomTravelById.value)
+          .filter(([, result]) => isAllPeriodLocked.value || result.scenarioKey === siteScenarioKey.value)
+          .map(([id, result]) => [id, scaleTravelMinutesMap(result.minutes, effectiveSiteTrafficFactor.value)]),
+      ),
+    }
+  })
 
   const siteDemandByGridId = computed(() => {
     const zone = siteActiveZone.value
     if (!zone) return {}
-    return buildGridDemandValueMap(zone.gridIds, siteAnalysis.value?.demandSnapshot || null)
+    if (isAllPeriodLocked.value && siteTwoStepAccess.value?.gridById instanceof Map) {
+      const lockedMap = {}
+      const channel = siteSitingMode.value === 'capacity_gap' ? siteAccessChannel.value : 'combined'
+      for (const gid of zone.gridIds || []) {
+        const g = siteTwoStepAccess.value.gridById.get(String(gid))
+        if (!g || g.gClass === 'G0') {
+          lockedMap[gid] = null
+        } else if (channel === 'dc') {
+          lockedMap[gid] = g.dcDemandVehicles ?? null
+        } else if (channel === 'ac') {
+          lockedMap[gid] = g.acDemandVehicles ?? null
+        } else {
+          lockedMap[gid] = g.demandVehicles ?? null
+        }
+      }
+      return lockedMap
+    }
+    const channel = siteSitingMode.value === 'capacity_gap' ? siteAccessChannel.value : 'combined'
+    return buildGridDemandValueMap(zone.gridIds, siteAnalysis.value?.demandSnapshot || null, { channel })
+  })
+
+  const siteCandidateResources = computed(() => {
+    const data = siteScenarioData.value
+    const zone = siteActiveZone.value
+    if (!data || !zone) return {}
+    const substations = serviceMapContext.value?.substationsGeojson || []
+    const map = {}
+    for (const cand of siteZoneCandidatesBase.value) {
+      map[cand.id] = estimateCandidateSitingResources({
+        candidate: cand,
+        stationConfig: siteStationConfig.value,
+        landMode: siteLandMode.value,
+        substations,
+        zoneGridIds: zone.gridIds,
+        gridBaselines: data.gridBaselines,
+        demandByGridId: siteDemandByGridId.value,
+        candidateTravelMinutes: siteMergedTravelMinutes.value,
+        travelLimitMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
+        dayType: dayType.value,
+        timePeriod: timePeriod.value,
+      })
+    }
+    return map
   })
 
   const siteOptimalRanking = computed(() => {
@@ -347,6 +460,9 @@ export function useSiteWorkspace({
       candidateTravelMinutes: siteMergedTravelMinutes.value,
       demandByGridId: siteDemandByGridId.value,
       travelLimitMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
+      sitingMode: siteSitingMode.value,
+      twoStepAccess: siteTwoStepAccess.value,
+      resourceByCandidateId: siteCandidateResources.value,
     })
   })
 
@@ -354,10 +470,35 @@ export function useSiteWorkspace({
     const gains = new Map()
     for (const { candidate, eligible, evaluation } of siteOptimalRanking.value.ranked) {
       if (!eligible || !siteMergedTravelMinutes.value[candidate.id]) continue
-      const { blindGain, replacementGain } = evaluation.coverage
-      gains.set(candidate.id, { blindGain, replacementGain, unit: evaluation.demandUnitLabel })
+      const { blindGain, capacityGapGain = 0, replacementGain } = evaluation.coverage
+      gains.set(candidate.id, {
+        mode: evaluation.sitingMode,
+        blindGain,
+        capacityGapGain,
+        replacementGain,
+        unit: evaluation.demandUnitLabel,
+      })
     }
-    return siteZoneCandidatesBase.value.map(candidate => ({ ...candidate, gains: gains.get(candidate.id) }))
+    const robustnessById = isAllPeriodLocked.value ? (allPeriodBaseline?.candidateRobustnessById?.value || {}) : {}
+    return siteZoneCandidatesBase.value.map(candidate => {
+      const res = siteCandidateResources.value[candidate.id]
+      const g = gains.get(candidate.id)
+      const totalGain = g ? (g.blindGain + (g.capacityGapGain || 0) + g.replacementGain) : null
+      const rob = robustnessById[candidate.id] || null
+      return {
+        ...candidate,
+        serviceCapacityVehicles: res?.serviceCapacityVehicles ?? null,
+        dcServiceCapacityVehicles: res?.dcServiceCapacityVehicles ?? null,
+        acServiceCapacityVehicles: res?.acServiceCapacityVehicles ?? null,
+        capacityPending: Boolean(res?.capacityPending),
+        gapPer10kWan: computeGapReductionPer10kWan(totalGain, res?.capexWan ?? null),
+        gains: g,
+        robustnessStatus: rob?.status ?? null,
+        robustnessLabel: rob?.label ?? '',
+        maxRegretPeakPct: rob?.maxRegretPeakPct ?? null,
+        pRobustPass: rob?.pRobustPass ?? null,
+      }
+    })
   })
 
   const siteSolverConstraints = computed(() => ({
@@ -365,28 +506,6 @@ export function useSiteWorkspace({
     maxTotalTransformerKva: siteMaxTransformerKva.value,
     maxQueueMinutes: siteMaxQueueMinutes.value,
   }))
-
-  const siteCandidateResources = computed(() => {
-    const data = siteScenarioData.value
-    const zone = siteActiveZone.value
-    if (!data || !zone) return {}
-    const substations = serviceMapContext.value?.substationsGeojson || []
-    const map = {}
-    for (const cand of siteZoneCandidates.value) {
-      map[cand.id] = estimateCandidateSitingResources({
-        candidate: cand,
-        stationConfig: siteStationConfig.value,
-        landMode: siteLandMode.value,
-        substations,
-        zoneGridIds: zone.gridIds,
-        gridBaselines: data.gridBaselines,
-        demandByGridId: siteDemandByGridId.value,
-        candidateTravelMinutes: siteMergedTravelMinutes.value,
-        travelLimitMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
-      })
-    }
-    return map
-  })
 
   const siteOptimizeLocalBundle = computed(() => {
     const data = siteScenarioData.value
@@ -404,6 +523,8 @@ export function useSiteWorkspace({
       constraints: siteSolverConstraints.value,
       resourceByCandidateId: siteCandidateResources.value,
       includeExact: true,
+      sitingMode: siteSitingMode.value,
+      twoStepAccess: siteTwoStepAccess.value,
     })
   })
 
@@ -437,10 +558,32 @@ export function useSiteWorkspace({
         constraints: siteSolverConstraints.value,
         resourceByCandidateId: siteCandidateResources.value,
         includeExactComparison: true,
+        sitingMode: siteSitingMode.value,
+        twoStepAccess: siteTwoStepAccess.value,
+        baselineMode: isAllPeriodLocked.value ? 'all_period_per_scenario' : 'single_scenario',
       })
       const remote = await solveOptimizeSitingRemote(payload, { signal: controller.signal })
       if (controller.signal.aborted) return
-      siteRemoteOptimizeBundle.value = mergeRemoteOptimizeResult(localSnapshot, remote)
+      const merged = mergeRemoteOptimizeResult(localSnapshot, remote)
+      // 用后端最终选中的候选集合按同一有限容量口径同步评估对象，确保页面结果与后端限额一致
+      if (merged?.greedy) {
+        merged.greedy = {
+          ...merged.greedy,
+          evaluation: evaluateSitePlan({
+            zoneGridIds: zone.gridIds,
+            gridBaselines: data.gridBaselines,
+            candidateTravelMinutes: siteMergedTravelMinutes.value,
+            demandByGridId: siteDemandByGridId.value,
+            selectedCandidateIds: merged.greedy.selectedIds,
+            travelLimitMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
+            sitingMode: siteSitingMode.value,
+            twoStepAccess: siteTwoStepAccess.value,
+            resourceByCandidateId: siteCandidateResources.value,
+            candidates: siteZoneCandidates.value,
+          }),
+        }
+      }
+      siteRemoteOptimizeBundle.value = merged
     } catch (error) {
       if (error?.name === 'AbortError') return
       // 后端离线时静默保留本地求解结果，不阻塞页面交互
@@ -477,6 +620,9 @@ export function useSiteWorkspace({
       stagedCandidateIds: siteStagedCandidateIds.value,
       maxStations: siteMaxStations.value,
       travelLimitMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
+      sitingMode: siteSitingMode.value,
+      twoStepAccess: siteTwoStepAccess.value,
+      resourceByCandidateId: siteCandidateResources.value,
     })
   })
 
@@ -511,11 +657,6 @@ export function useSiteWorkspace({
 
   function handleToggleSiteDemandHex() {
     demandMapRef.value?.toggleSiteDemandHex?.()
-    syncSiteLayerStateFromMap()
-  }
-
-  function handleToggleSiteServiceVoronoi() {
-    demandMapRef.value?.toggleSiteServiceVoronoi?.()
     syncSiteLayerStateFromMap()
   }
 
@@ -727,6 +868,9 @@ export function useSiteWorkspace({
       candidateTravelMinutes: siteMergedTravelMinutes.value,
       demandByGridId: siteDemandByGridId.value,
       travelLimitMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
+      sitingMode: siteSitingMode.value,
+      twoStepAccess: siteTwoStepAccess.value,
+      resourceByCandidateId: siteCandidateResources.value,
     })
   })
 
@@ -748,6 +892,9 @@ export function useSiteWorkspace({
       dayType: dayType.value,
       timePeriod: timePeriod.value,
       travelLimitMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
+      stationMinutesByGrid: siteStationTravel.value,
+      trafficFactor: liveTrafficFactor.value,
+      longReliabilityById: longReliabilityById.value,
     })
   }
 
@@ -782,6 +929,9 @@ export function useSiteWorkspace({
       stations: stationContext.stations,
       dayType: dayType.value,
       timePeriod: timePeriod.value,
+      stationMinutesByGrid: siteStationTravel.value,
+      trafficFactor: liveTrafficFactor.value,
+      longReliabilityById: longReliabilityById.value,
     })
   })
 
@@ -1010,6 +1160,14 @@ export function useSiteWorkspace({
       ? invest.paybackYears
       : (Number.isFinite(decision?.finance?.dynamicPaybackYears) ? decision.finance.dynamicPaybackYears : null)
 
+    const totalCapexWanVal = Number.isFinite(invest?.totalCapexWan)
+      ? invest.totalCapexWan
+      : (Number.isFinite(decision?.finance?.totalCapexWan) ? decision.finance.totalCapexWan : null)
+    const gainedDemandVal = Number.isFinite(siteActivePlan.value.evaluation.gainedDemand)
+      ? siteActivePlan.value.evaluation.gainedDemand
+      : null
+    const gapPer10kWanVal = computeGapReductionPer10kWan(gainedDemandVal, totalCapexWanVal)
+
     return {
       regionId: activeRegionId.value,
       scenario: `${dayType.value}_${timePeriod.value}`,
@@ -1022,6 +1180,13 @@ export function useSiteWorkspace({
         regionName: activeRegionMeta.value?.name || activeRegionId.value,
         coverage: {
           ...siteActivePlan.value.evaluation.coverage,
+          mode: siteActivePlan.value.evaluation.sitingMode || siteSitingMode.value,
+          boundedCapacity: Boolean(siteActivePlan.value.evaluation.boundedCapacity),
+          channel: siteAccessChannel.value,
+          channelMatched: Boolean(siteActivePlan.value.evaluation.channelMatched),
+          modelVersion: 'cl-rfc-27-v1',
+          highDemandPercentile: siteHighDemandPercentile.value,
+          gClassCounts: siteTwoStepAccess.value?.gClassCounts ? { ...siteTwoStepAccess.value.gClassCounts } : null,
           reliabilityPending: Boolean(siteReliabilityNotice.value),
           basis: siteActivePlan.value.evaluation.demandBasis,
           region: activeRegionId.value,
@@ -1031,6 +1196,16 @@ export function useSiteWorkspace({
           trafficSource: liveTrafficFactorInfo.value.basis,
           trafficFactor: liveTrafficFactor.value,
         },
+        substationRecommendations: sitePlanCandidates.value
+          .filter(cand => cand?.substationAction)
+          .map(cand => ({
+            candidateId: cand.id,
+            candidateName: cand.name || cand.shortName || cand.id,
+            gClass: cand.gClass || null,
+            action: cand.substationAction.action,
+            label: cand.substationAction.label,
+            detail: cand.substationAction.detail,
+          })),
         stationConfig: siteStationConfig.value,
         candidates: snapshotCandidates,
         constraints: {
@@ -1052,9 +1227,9 @@ export function useSiteWorkspace({
           afterGini: Number.isFinite(spatial?.afterGini) ? spatial.afterGini : null,
           giniDelta: Number.isFinite(spatial?.giniDelta) ? spatial.giniDelta : null,
           savedJourneyMin: Number.isFinite(decision?.journey?.savedTotalMin) ? decision.journey.savedTotalMin : null,
-          totalCapexWan: Number.isFinite(invest?.totalCapexWan)
-            ? invest.totalCapexWan
-            : (Number.isFinite(decision?.finance?.totalCapexWan) ? decision.finance.totalCapexWan : null),
+          totalCapexWan: totalCapexWanVal,
+          gainedDemand: gainedDemandVal,
+          gapPer10kWan: gapPer10kWanVal,
           totalTransformerKva: totalTransformerKva > 0 ? totalTransformerKva : null,
           dailyAddedKwh,
           annualNetRevenueWan,
@@ -1218,6 +1393,10 @@ export function useSiteWorkspace({
     error: siteError.value,
     scenarioTag: siteScenarioTag.value,
     scenarioSummary: siteScenarioSummary.value,
+    sitingMode: siteSitingMode.value,
+    highDemandPercentile: siteHighDemandPercentile.value,
+    accessChannel: siteAccessChannel.value,
+    twoStepAccess: siteTwoStepAccess.value,
     zone: siteActiveZone.value,
     gapAnalysis: siteGapAnalysis.value,
     activeGapTierFilter: siteActiveGapTierFilter.value,
@@ -1444,6 +1623,7 @@ export function useSiteWorkspace({
   }
 
   function handleResetSitePlan() {
+    pendingSitingJump.value = null
     savedPresetConfigs.value = new Map()
     siteStagedCandidateIds.value = []
     handleClearSiteBuffer()
@@ -2094,6 +2274,7 @@ export function useSiteWorkspace({
 
   function handleSelectSiteCandidate(candidateId) {
     if (!candidateId) return
+    pendingSitingJump.value = null
     siteSelectedCandidateId.value = candidateId
     siteSelectedContourRegion.value = null
     siteInspectedImpact.value = null
@@ -2107,6 +2288,7 @@ export function useSiteWorkspace({
 
   function handleFocusSiteCandidate(candidate) {
     if (!candidate) return
+    pendingSitingJump.value = null
     siteSelectedCandidateId.value = candidate.id
     siteSelectedContourRegion.value = null
     siteInspectedImpact.value = null
@@ -2240,8 +2422,248 @@ export function useSiteWorkspace({
     { immediate: true },
   )
 
+  // 同一组合 8 情景全时段校验（按需触发，复用 siteScenarioCache，自动取消旧请求）
+  const siteEightScenarioData = shallowRef(null)
+  const siteEightScenarioLoading = ref(false)
+  const siteEightScenarioError = ref('')
+  let eightScenarioController = null
+
+  function cancelEightScenarioCheck() {
+    eightScenarioController?.abort()
+    eightScenarioController = null
+    siteEightScenarioLoading.value = false
+  }
+
+  async function handleRunEightScenarioCheck() {
+    const candidates = sitePlanCandidates.value
+    const zone = siteActiveZone.value
+    if (!zone || candidates.length === 0) return
+    cancelEightScenarioCheck()
+    const controller = new AbortController()
+    eightScenarioController = controller
+    siteEightScenarioLoading.value = true
+    siteEightScenarioError.value = ''
+    const regionId = activeRegionId.value
+    const candidateKey = JSON.stringify(candidates.map(c => c.id))
+    try {
+      const entries = await Promise.all(PLAN_FINANCE_SCENARIOS.map(async ({ key }) => {
+        const cacheKey = `${regionId}::${key}`
+        let data = siteScenarioCache.get(cacheKey)
+        if (!data) {
+          data = await fetchSiteSelectionScenario(key, { region: regionId, signal: controller.signal })
+          if (!controller.signal.aborted && regionId === activeRegionId.value) {
+            siteScenarioCache.set(cacheKey, data)
+          }
+        }
+        const travelMinutes = { ...data.candidateTravelMinutes }
+        for (const cand of candidates) {
+          if (cand.sourceType !== 'custom_map_pick') continue
+          const cached = siteCustomTravelById.value[cand.id]
+          if (cached?.scenarioKey === key) {
+            travelMinutes[cand.id] = cached.minutes
+          }
+        }
+        return [key, { gridBaselines: data.gridBaselines, candidateTravelMinutes: travelMinutes }]
+      }))
+      if (controller.signal.aborted || regionId !== activeRegionId.value) return
+      siteEightScenarioData.value = {
+        regionId,
+        candidateKey,
+        scenariosByKey: Object.fromEntries(entries),
+      }
+    } catch (error) {
+      if (controller.signal.aborted) return
+      siteEightScenarioError.value = error?.message || '8 情景全时段校验拉取失败'
+    } finally {
+      if (eightScenarioController === controller) {
+        siteEightScenarioLoading.value = false
+        eightScenarioController = null
+      }
+    }
+  }
+
+  const siteEightScenarioCheck = computed(() => {
+    const zone = siteActiveZone.value
+    const candidates = sitePlanCandidates.value
+    if (!zone || candidates.length === 0) return null
+    const candidateKey = JSON.stringify(candidates.map(c => c.id))
+    let scenariosByKey = null
+    if (siteEightScenarioData.value?.regionId === activeRegionId.value && siteEightScenarioData.value?.candidateKey === candidateKey) {
+      scenariosByKey = siteEightScenarioData.value.scenariosByKey
+    } else if (planFinanceRoutes.value?.status === 'ready' && planFinanceRoutes.value?.candidateKey === planFinanceCandidateKey.value) {
+      scenariosByKey = planFinanceRoutes.value.scenarios
+    } else {
+      const partial = {}
+      for (const { key } of PLAN_FINANCE_SCENARIOS) {
+        const cached = siteScenarioCache.get(`${activeRegionId.value}::${key}`)
+        if (cached) {
+          partial[key] = {
+            gridBaselines: cached.gridBaselines,
+            candidateTravelMinutes: cached.candidateTravelMinutes,
+          }
+        }
+      }
+      if (Object.keys(partial).length > 0) scenariosByKey = partial
+    }
+    if (!scenariosByKey) return null
+
+    const demandSnapshot = siteAnalysis.value?.demandSnapshot || null
+    const details = demandSnapshot?.detailsByGridId instanceof Map ? demandSnapshot.detailsByGridId : null
+    const demandByScenario = {}
+    for (const { key, dayType: scDay, timePeriod: scPeriod } of PLAN_FINANCE_SCENARIOS) {
+      const map = {}
+      if (details) {
+        for (const gid of zone.gridIds || []) {
+          const detail = details.get(gid)
+          const starts = detail ? getGridChargingStartsByPeriod(detail, scDay, { vehicleScaleFactor: demandSnapshot.vehicleScaleFactor }) : null
+          const val = starts?.[scPeriod]
+          if (typeof val === 'number' && Number.isFinite(val)) {
+            map[gid] = val
+          } else if (scDay === dayType.value && scPeriod === timePeriod.value && Number.isFinite(siteDemandByGridId.value?.[gid])) {
+            map[gid] = siteDemandByGridId.value[gid]
+          }
+        }
+      }
+      demandByScenario[key] = map
+    }
+
+    return evaluatePlanAcrossScenarios({
+      selectedCandidateIds: candidates.map(c => c.id),
+      candidates: siteZoneCandidates.value,
+      zoneGridIds: zone.gridIds || [],
+      scenariosByKey,
+      demandByScenario,
+      twoStepAccessByScenario: { [siteScenarioKey.value]: siteTwoStepAccess.value },
+      resourceByCandidateId: siteCandidateResources.value,
+      sitingMode: siteSitingMode.value,
+      travelLimitMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
+    })
+  })
+
+  function resolvePendingSitingJump(pending, candidates) {
+    if (!pending) return
+    pendingSitingJump.value = null
+    const matched = findJumpTargetCandidate(candidates, {
+      focusGridId: pending.focusGridId,
+      coordinates: pending.coordinates,
+    })
+    if (matched?.candidate) {
+      siteSelectedCandidateId.value = matched.candidate.id
+      siteSelectedContourRegion.value = null
+      siteInspectedImpact.value = null
+      siteDrawerOpen.value = true
+      syncActivePlanToCandidate(matched.candidate)
+      if (matched.matchType === 'nearby') {
+        const candLabel = matched.candidate.name || matched.candidate.code || matched.candidate.id
+        sitePickHint.value = pending.presetLabel
+          ? `已定位 ${pending.targetName}，选中约 ${matched.distanceM}m 处候选「${candLabel}」 · 预置${pending.presetLabel}`
+          : `已定位 ${pending.targetName}，选中约 ${matched.distanceM}m 处候选「${candLabel}」`
+      }
+      demandMapRef.value?.focusSiteCandidate?.(matched.candidate)
+      return
+    }
+    if (pending.coordinates) {
+      demandMapRef.value?.focusSiteCandidate?.({ coordinates: pending.coordinates })
+    }
+  }
+
+  // 冷启动或切换时段从需求/服务页直达选址时，等情景候选加载完成后再精准选中并打开详情抽屉
+  watch(
+    [pendingSitingJump, siteLoading, siteError, siteZoneCandidates, activeTab],
+    ([pending, loading, error, candidates, tab]) => {
+      if (!pending) return
+      if (tab !== 'sites' || pending.regionEpoch !== regionEpoch.value) {
+        pendingSitingJump.value = null
+        return
+      }
+      if (loading) return
+      if (error && !rawSiteScenarioData.value) {
+        pendingSitingJump.value = null
+        return
+      }
+      if (!rawSiteScenarioData.value) return
+      resolvePendingSitingJump(pending, candidates)
+    },
+  )
+
+  // 跨模块带参数直达新增选址：同步日型/时段、预置推荐站型与快慢充通道、定位目标网格或过载老站周边
+  function handleJumpToSitingWithParams(params = {}) {
+    if (!params || typeof params !== 'object') {
+      selectTab('sites')
+      return
+    }
+    if (params.dayType === 'weekday' || params.dayType === 'weekend') {
+      dayType.value = params.dayType
+    }
+    if (typeof params.timePeriod === 'string' && params.timePeriod) {
+      changeTimePeriod(params.timePeriod)
+    }
+
+    const rec = params.recommendedChannel || params.recommendedStationType || ''
+    let presetLabel = ''
+    if (rec === 'dc_fast' || rec === 'dc') {
+      siteAccessChannel.value = 'dc'
+      siteStationConfig.value = computeStationConfigMetrics({ tier: 'standard', gunCount: 10, gunPowerKw: 120 })
+      presetLabel = '直流快充站（10 枪 120kW）'
+    } else if (rec === 'ac_slow' || rec === 'ac') {
+      siteAccessChannel.value = 'ac'
+      siteStationConfig.value = computeStationConfigMetrics({ tier: 'ac_community', gunCount: 12, gunPowerKw: 7 })
+      presetLabel = '交流慢充站（12 枪 7kW）'
+    } else if (rec === 'mixed') {
+      siteAccessChannel.value = 'combined'
+      siteStationConfig.value = computeStationConfigMetrics({ tier: 'mixed_standard', gunCount: 12, gunPowerKw: 120 })
+      presetLabel = '交直流混合站（6 快 + 6 慢）'
+    } else {
+      siteAccessChannel.value = 'combined'
+    }
+
+    const focusGridId = params.focusGridId ? String(params.focusGridId) : ''
+    siteActiveBlankSpotGridId.value = focusGridId
+    const targetName = focusGridId
+      ? `网格 ${focusGridId}`
+      : (params.focusStationName ? `过载站「${params.focusStationName}」周边` : '目标片区')
+    sitePickHint.value = presetLabel
+      ? `已定位 ${targetName} · 预置${presetLabel}`
+      : `已定位 ${targetName}，可查看周边候选或发起圈选`
+
+    const coords = Array.isArray(params.coordinates)
+      && params.coordinates.length >= 2
+      && Number.isFinite(Number(params.coordinates[0]))
+      && Number.isFinite(Number(params.coordinates[1]))
+      ? [Number(params.coordinates[0]), Number(params.coordinates[1])]
+      : null
+
+    const jumpTask = {
+      focusGridId,
+      focusStationId: params.focusStationId ? String(params.focusStationId) : '',
+      focusStationName: params.focusStationName || '',
+      coordinates: coords,
+      targetName,
+      presetLabel,
+      regionEpoch: regionEpoch.value,
+    }
+    pendingSitingJump.value = jumpTask
+
+    siteMapMode.value = 'demand_gap'
+    siteLeftIslandOpen.value = true
+    selectTab('sites')
+
+    nextTick(() => {
+      if (pendingSitingJump.value !== jumpTask || activeTab.value !== 'sites') return
+      if (!siteLoading.value && rawSiteScenarioData.value) {
+        resolvePendingSitingJump(jumpTask, siteZoneCandidates.value)
+        return
+      }
+      // 冷启动或情景切换加载中：先将相机飞往目标点，待候选就绪由 watcher 自动选中并打开详情抽屉
+      if (coords) {
+        demandMapRef.value?.focusSiteCandidate?.({ coordinates: coords })
+      }
+    })
+  }
+
   function cancelSiteRequests() {
     cancelPlanRestore()
+    cancelEightScenarioCheck()
     greedySitingController?.abort()
     greedySitingController = null
     siteFetchSeq += 1
@@ -2263,6 +2685,8 @@ export function useSiteWorkspace({
     cancelSuggestionRequests()
     if (reloadSuggestions) void loadSiteSuggestions()
     siteScenarioCache.clear()
+    siteEightScenarioData.value = null
+    siteEightScenarioError.value = ''
     sitePickError.value = ''
     sitePickHint.value = ''
     siteError.value = ''
@@ -2277,6 +2701,7 @@ export function useSiteWorkspace({
   }
 
   function resetForLogout() {
+    pendingSitingJump.value = null
     siteCurtainOpen.value = false
     site3dPreviewOpen.value = false
     sitePendingPickCoords.value = null
@@ -2297,19 +2722,24 @@ export function useSiteWorkspace({
     siteSuggestionSaveError, selectedSiteSuggestion, sitePlansInitialTab, openPlansOrImportModal,
     siteDrawerRef, siteSearchRadiusM, siteStationClearanceM, siteMaxLandPricePerM2, siteStationConfig,
     siteMaxBudgetWan, siteMaxTransformerKva, siteMaxQueueMinutes, siteLandMode, siteFinanceAssumptions,
+    siteSitingMode, siteHighDemandPercentile, siteAccessChannel, siteTwoStepAccess, siteHasLongDiscount,
+    isAllPeriodLocked, allPeriodJensenSensitivity,
+    handleChangeSiteSitingMode, handleChangeSiteHighDemandPercentile, handleChangeSiteAccessChannel,
     handleUpdateSiteFinanceAssumptions, handleResetSiteFinanceAssumptions, siteCurtainOpen,
     sitePickingLoading, sitePickError, sitePickHint, sitePendingPickCoords, siteSelectedContourRegion,
     siteContourViewMode, siteScenarioKey, siteReliabilityNotice, siteNeedsRoutes, planFinanceRetry,
     siteMapMode, siteScenarioSummary, siteAnalysis, siteBufferCandidate, siteHasSavedRange,
     siteOptimalRanking, siteZoneCandidates, siteExactResult, siteSolverComparison, siteRejectedCandidates,
     siteComparisonPlans, siteStagedLabels, siteActivePlan, sitePlanCandidates, handleToggleSiteDemandHex,
-    handleToggleSiteServiceVoronoi, handleToggleSiteSubstations, handleToggleSiteStations,
+    handleToggleSiteSubstations, handleToggleSiteStations,
     handleToggleSitePoiVisible, handleToggleSitePoiCategory, handleToggleSiteSuggestions,
     handleSelectSiteSuggestion, handleCloseSiteSuggestionDetail, handleSaveSiteSuggestionProgress,
     sitePlanStatus, siteSelectedCandidate, siteSelectedPlotSurvey, sitePendingEpcSurveys,
     siteSelectedCandidateImpact, sitePostImpact, sitePlanSingleImpact, sitePlanStationRelief,
     sitePlanInvestment, siteActivePlanSpatialImpact, profileWorkspaceSummary, siteCurrentPlanDraft,
     siteSensitivityInput, siteLocalHexImpact, siteCurtainEnabled, siteDecisionImpact,
+    siteEightScenarioCheck, siteEightScenarioLoading, siteEightScenarioError, handleRunEightScenarioCheck,
+    handleJumpToSitingWithParams,
     handleToggleSiteCurtain, siteShowRightDrawer, siteSelectedNearbyCarriers, siteMapPayload,
     handleSelectSiteZone, handleToggleSiteIndex, handleChangeSiteMaxStations, handleGenerateSitePlan,
     handleSelectSitePlan, restoreMessage, restoreController, cancelPlanRestore, handleApplySavedPlan,

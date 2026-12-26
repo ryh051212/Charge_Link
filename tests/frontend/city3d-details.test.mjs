@@ -127,3 +127,70 @@ test('魏都归档在西部、老城、北部、东部和南部街区均可生�
     assert.ok(features.some(f => f.properties.part === 'eave'))
   }
 })
+
+test('普通楼按用途细化，二层起设阳台，拉远、缺层数与过低层高不外挑', () => {
+  const kinds = [
+    ['residential', 'rail'], ['commercial', 'shopfront'], ['public_edu', 'shade'],
+    ['work_ind', 'louver'], ['parking_hub', 'louver'],
+  ]
+  for (const [fz, part] of kinds) {
+    const source = building(0, 0, { fz })
+    const { buildingIndex } = indexCityGeometry({ buildings: { features: [source] } })
+    const near = buildCityDetails(buildingIndex, center, bounds, 18).features
+    assert.ok(near.some(f => f.properties.part === part))
+    assert.equal(near.some(f => f.properties.part === 'balcony'), fz === 'residential')
+    assert.ok(near.every(({ properties: p }) => p.id === 0 && p.base >= 0 && p.height > p.base))
+    const rails = near.filter(f => f.properties.part === 'rail')
+    if (fz === 'residential') {
+      assert.equal(new Set(rails.map(f => f.properties.base)).size, 5)
+      assert.ok(rails.every(f => f.properties.base > 3.2 && f.properties.height < 19.2))
+    }
+    const far = buildCityDetails(buildingIndex, center, bounds, 17.99).features
+    assert.ok(!far.some(f => f.properties.part === part))
+  }
+  for (const props of [{ h: 12 }, { f: null }, { h: 0, height: 19.2 }]) {
+    const source = building(1, 0, { fz: 'residential', ...props })
+    const { buildingIndex } = indexCityGeometry({ buildings: { features: [source] } })
+    const near = buildCityDetails(buildingIndex, center, bounds, 19).features
+    assert.ok(!near.some(f => f.properties.part === 'balcony' || f.properties.part === 'canopy'))
+  }
+})
+
+test('正反绕向的阳台均朝外，视口外两米处有邻楼时整面退让', () => {
+  for (const reverse of [false, true]) {
+    const home = building(0, 0, { fz: 'residential' })
+    if (reverse) home.geometry.coordinates[0].reverse()
+    const neighbor = building(1, 0, { f: null })
+    for (const p of neighbor.geometry.coordinates[0]) p[1] += 17 / 111200
+    const view = [bounds[0], bounds[1], bounds[2], center[1] + 16 / 111200]
+    function railDepths(features) {
+      const { buildingIndex } = indexCityGeometry({ buildings: { features } })
+      const { features: details } = buildCityDetails(buildingIndex, center, view, 19)
+      const rails = details.filter(f => f.properties.part === 'rail')
+      return rails.flatMap(f => f.geometry.coordinates.map(([ring]) => (ring[0][1] - center[1]) * 111200))
+    }
+    const free = railDepths([home])
+    assert.ok(free.some(y => y > 16.2) && free.some(y => y < -1.2))
+    const blocked = railDepths([home, neighbor])
+    assert.ok(blocked.some(y => y < -1.2) && blocked.every(y => y <= 15))
+  }
+})
+
+test('密集住宅保留完整楼层或整栋降级，所有多边形合计不超限', () => {
+  const features = Array.from({ length: 72 }, (_, i) => {
+    const house = building(i, (i % 9 - 4) * 40, { fz: 'residential' })
+    for (const p of house.geometry.coordinates[0]) p[1] += (Math.floor(i / 9) - 4) * 26 / 111200
+    return house
+  })
+  const { buildingIndex } = indexCityGeometry({ buildings: { features } })
+  const { features: details } = buildCityDetails(buildingIndex, center, bounds, 19)
+  assert.ok(details.reduce((sum, f) => sum + f.geometry.coordinates.length, 0) <= 10000)
+  const levels = new Map()
+  for (const { properties: p } of details) {
+    if (p.part !== 'rail') continue
+    if (!levels.has(p.id)) levels.set(p.id, new Set())
+    levels.get(p.id).add(p.base)
+  }
+  assert.ok(levels.size > 0 && levels.size < features.length)
+  assert.ok([...levels.values()].every(floors => floors.size === 5))
+})

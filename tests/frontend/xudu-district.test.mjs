@@ -52,7 +52,12 @@ test('落入剧院的室外站退让，明确的室内站仍剖视，搜索无�
   assert.deepEqual(station.coordinates, district.center)
   const blocked = buildStationModelPlacements({ ...input, water: { features: [rectangle(0, 300, 300, {})] } })
   assert.equal(blocked.placements.has('out'), false)
-  assert.equal(buildStationModelPlacements({ ...input, district: null }).placements.get('out').indoor, true)
+  // 只剩原始地标时也须遵守室外类型，不能把压楼的站点转成地库。
+  const original = buildStationModelPlacements({ ...input, district: null })
+  assert.equal(original.placements.get('out').indoor, false)
+  assert.ok(original.placements.get('out').offsetM > 44)
+  assert.equal(original.placements.get('in').indoor, true)
+  assert.deepEqual(original.indoorHits.features.map(f => f.properties.stationId), ['in'])
 })
 
 test('样板枪位继承枪号，未启用全区细节时保留原模型', () => {

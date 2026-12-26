@@ -21,6 +21,71 @@ def _login_client(monkeypatch) -> TestClient:
     return client
 
 
+def test_ai_tools_prioritize_planning_and_enable_ops_on_demand():
+    planning_names = [tool["function"]["name"] for tool in ai_module.PLANNING_AI_TOOLS]
+    assert planning_names == [
+        "optimize_siting_plan", "generate_siting_plan", "inspect_grid_demand", "compare_regions",
+        "save_siting_plan", "locate_place", "query_nearby_stations",
+    ]
+    assert [tool["function"]["name"] for tool in ai_module.ALL_AI_TOOLS] == [*planning_names, "inspect_station_ops"]
+    for tab in (None, "sites", "demand", "monitoring"):
+        assert ai_module.select_ai_tools("工作日上午有哪些盲区", context_tab=tab) == ai_module.PLANNING_AI_TOOLS
+    for keyword in ("故障", "报错", "封枪", "锁桩", "运维", "坏桩", "异常站", "巡检", "维修", "工单", "承接"):
+        assert ai_module.select_ai_tools(f"查一下{keyword}情况", context_tab="sites") == ai_module.ALL_AI_TOOLS
+    assert ai_module.select_ai_tools("排查当前故障封枪站点", context_tab="sites") == ai_module.ALL_AI_TOOLS
+    assert ai_module.select_ai_tools("看看当前情况", context_tab="inbox") == ai_module.ALL_AI_TOOLS
+
+
+def test_ai_chat_uses_current_view_and_message_not_history(monkeypatch):
+    client = _login_client(monkeypatch)
+    monkeypatch.setattr(ai_module, "_load_ai_config", lambda: {"model": "test-model"})
+    calls = []
+
+    def fake_chat(config, messages, tools=None):
+        calls.append((messages[0]["content"], tools))
+        return {"choices": [{"message": {"role": "assistant", "content": "已分析"}}]}
+
+    monkeypatch.setattr(ai_module, "_call_chat_completions", fake_chat)
+    payload = {"message": "工作日上午有哪些盲区", "history": [{"role": "user", "content": "排查故障"}]}
+    for tab, label, expected in [
+        ("sites", "规划工作台 · 新增选址", ai_module.PLANNING_AI_TOOLS),
+        ("demand", "规划工作台 · 需求分析", ai_module.PLANNING_AI_TOOLS),
+        ("monitoring", "规划工作台 · 服务分析", ai_module.PLANNING_AI_TOOLS),
+        ("inbox", "运维协同台", ai_module.ALL_AI_TOOLS),
+    ]:
+        response = client.post("/api/ai/chat", json={**payload, "context_tab": tab})
+        assert response.status_code == 200
+        system, tools = calls[-1]
+        assert f"当前视图：{label}。" in system
+        assert tools == expected
+    assert client.post("/api/ai/chat", json={**payload, "context_tab": "other"}).status_code == 422
+    assert len(calls) == 4
+
+
+def test_planning_chat_rejects_unoffered_ops_and_forces_final_summary(monkeypatch):
+    monkeypatch.setattr(ai_module, "_load_ai_config", lambda: {"model": "test-model"})
+    calls = []
+
+    def unexpected_call(*args, **kwargs):
+        raise AssertionError("未向模型提供的运维工具不应执行")
+
+    def fake_chat(config, messages, tools=None):
+        calls.append(tools)
+        if tools is None:
+            return {"choices": [{"message": {"role": "assistant", "content": "汇总"}}]}
+        call = {
+            "id": str(len(calls)), "type": "function",
+            "function": {"name": "inspect_station_ops", "arguments": "{}"},
+        }
+        return {"choices": [{"message": {"role": "assistant", "tool_calls": [call]}}]}
+
+    monkeypatch.setattr(ai_module, "_call_chat_completions", fake_chat)
+    monkeypatch.setattr(ai_module, "_execute_tool_call", unexpected_call)
+    result = ai_module.run_ai_chat("对比研究区的覆盖与补盲效益")
+    assert result["reply"] == "汇总" and result["actions"] == []
+    assert calls == [ai_module.PLANNING_AI_TOOLS] * ai_module.MAX_TOOL_ROUNDS + [None]
+
+
 def test_ai_chat_requires_auth():
     """未登录调用 /api/ai/chat 必须返回 401。"""
     clear_all_sessions_for_test()
@@ -49,13 +114,14 @@ def test_search_local_places_finds_xuchang_university():
 
 
 def test_demand_snapshot_matches_frontend_model():
-    """后端 500m 需求快照应与前端 gridDemand.js 严格同口径（182 格、均值 7.1、H114 最高 31.0）。"""
+    """魏都区 500m 网格按 S04 车辆数归一化，工作日上午 H149 最高。"""
     snap = get_scenario_demand_snapshot("weekday_morning")
     assert snap["ok"] is True
     assert snap["total_grid_count"] == 182
-    assert snap["district_mean_index"] == 7.1
-    assert snap["details_by_grid_id"]["H114"]["demand_index"] == 31.0
-    assert snap["details_by_grid_id"]["H149"]["demand_index"] == 30.4
+    assert snap["district_mean_index"] == 6.3
+    assert round(snap["details_by_grid_id"]["H114"]["demand_index"], 1) == 26.4
+    assert round(snap["details_by_grid_id"]["H149"]["demand_index"], 1) == 55.2
+    assert snap["details_by_grid_id"]["H149"]["demand_rank"] == 1
 
 
 def test_ai_chat_fly_to_tool_call_flow(monkeypatch):
@@ -112,19 +178,19 @@ def test_ai_chat_fly_to_tool_call_flow(monkeypatch):
 
 
 def test_run_siting_plan_for_ai_real_scenario_uses_demand_weights():
-    """真实 L01 数据加权选址：应与前端工作台口径完全对齐（97.8527% -> 99.0543%，优先选中 zone_center_B）。"""
+    """真实 L01 按 S04 相对需求加权，优先选中 zone_center_B。"""
     plan = ai_module.run_siting_plan_for_ai(max_stations=2, scenario="weekday_morning")
     assert plan["ok"] is True
     assert plan["scenario"] == "weekday_morning"
     assert plan["demand_weighted"] is True
     assert plan["demand_basis"] == "estimated_demand"
-    assert plan["baseline_coverage_rate"] == 0.978527
-    assert plan["final_coverage_rate"] == 0.990543
+    assert plan["baseline_coverage_rate"] == 0.984979
+    assert plan["final_coverage_rate"] == 0.994124
     assert len(plan["sites"]) == 2
     assert plan["sites"][0]["id"] == "zone_center_B"
-    assert plan["sites"][0]["marginal_gain"] == 14.8
+    assert plan["sites"][0]["marginal_gain"] == 9.4781
     assert plan["sites"][1]["id"] == "zone_north_A"
-    assert plan["sites"][1]["marginal_gain"] == 0.7
+    assert plan["sites"][1]["marginal_gain"] == 0.9663
 
 
 def test_query_nearby_stations_for_ai_geojson_fallback(monkeypatch):
@@ -148,7 +214,7 @@ def test_inspect_grid_demand_for_ai_ranking_and_place():
     assert blind["ok"] is True
     assert blind["mode"] == "ranking"
     assert blind["grids"][0]["grid_id"] == "H118"
-    assert blind["grids"][0]["demand_index"] == 14.8
+    assert round(blind["grids"][0]["demand_index"], 4) == 9.4781
     assert blind["grids"][0]["baseline_covered"] is False
 
     single = ai_module.inspect_grid_demand_for_ai(scenario="weekday_morning", keyword="许昌学院")
@@ -240,7 +306,7 @@ def test_ai_chat_siting_plan_and_save_plan_flow(monkeypatch):
     assert saved_act["id"] == 88
     assert saved_act["name"] == "早高峰双站补盲"
     assert captured_create["selected_candidate_ids"] == ["zone_center_B", "zone_north_A"]
-    assert captured_create["coverage_rate"] == 0.990543
+    assert captured_create["coverage_rate"] == 0.994124
 
 
 def test_ai_chat_siting_plan_empty_second_reply_does_not_crash(monkeypatch):

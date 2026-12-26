@@ -22,12 +22,21 @@ class SitingGridInput:
 
     # 网格编号
     grid_id: str
-    # 网格需求指数；None 表示需求缺失
+    # 网格估算充电需求（辆/时段）；None 表示需求缺失
     demand: float | None
     # 既有充电站到该网格的最短道路耗时（分钟）；None 表示既有站不可达
     baseline_travel_minutes: float | None
     # 仅列阈值内的既有站，未达长期折减门槛的站取 1，缺省保留几何覆盖口径。
     reachable_reliability_by_station: dict[str, float] = field(default_factory=dict)
+    # 可选（capacity_gap 模式）：E2SFCA 既有保障率 Sat_i ∈ [0, 1]；None 表示未提供或缺失
+    baseline_satisfaction: float | None = None
+    # 可选（capacity_gap 模式）：是否 10 分钟无可达在服站（纯盲区）
+    is_blind: bool | None = None
+    # 可选（capacity_gap 双通道匹配）：快充 DC / 慢充 AC 独立缺口与通道盲区标记（辆/时段）
+    dc_gap: float | None = None
+    ac_gap: float | None = None
+    dc_is_blind: bool | None = None
+    ac_is_blind: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -46,6 +55,13 @@ class SitingCandidateInput:
     transformer_capacity_kva: float | None = None
     # 可选：单站估算高峰平均排队时长（分钟）
     estimated_queue_minutes: float | None = None
+    # 可选（capacity_gap 模式）：拟建单站有效服务能力 S_c（辆/时段）；None 表示容量待核（字段显式传入时）或未启用有限容量（字段省略时）
+    service_capacity_vehicles: float | None = None
+    # 可选（capacity_gap 双通道匹配）：拟建单站快充 DC / 慢充 AC 有效服务能力（辆/时段）
+    dc_service_capacity_vehicles: float | None = None
+    ac_service_capacity_vehicles: float | None = None
+    # 标记调用方是否显式声明了容量字段（用于区分「全员省略容量字段的兼容模式」与「全员容量缺失 None 的有限容量模式」）
+    capacity_field_provided: bool = False
 
 
 @dataclass(frozen=True)
@@ -68,14 +84,29 @@ def _validate_optional_non_negative(value: float | None, label: str) -> float | 
     return float(value)
 
 
+def _e2sfca_decay_weight(minutes: float, threshold_minutes: float) -> float:
+    """E2SFCA 三档距离衰减权重（0–30%: 1.00 / 30–60%: 0.70 / 60–100%: 0.35 / >100%: 0）。"""
+    if not math.isfinite(minutes) or minutes < 0 or minutes > threshold_minutes + 1e-9:
+        return 0.0
+    ratio = minutes / threshold_minutes
+    if ratio <= 0.3 + 1e-9:
+        return 1.0
+    if ratio <= 0.6 + 1e-9:
+        return 0.7
+    return 0.35
+
+
 def _prepare_siting_inputs(
     grids: list[SitingGridInput],
     candidates: list[SitingCandidateInput],
     max_stations: int,
     threshold_minutes: float,
     constraints: SitingConstraints | None = None,
+    mode: str = "geometry_reliability",
 ) -> dict:
     """校验选址输入，构建基线覆盖集合、位掩码与约束配置。"""
+    if mode not in ("geometry_reliability", "capacity_gap"):
+        raise ValueError(f"不支持的选址缺口口径 mode：{mode}")
     if not math.isfinite(threshold_minutes) or threshold_minutes <= 0:
         raise ValueError("车程阈值 threshold_minutes 必须为正有限数值")
     if max_stations <= 0:
@@ -87,7 +118,13 @@ def _prepare_siting_inputs(
     _validate_optional_non_negative(safe_constraints.max_queue_minutes, "排队上限 max_queue_minutes")
 
     gap_by_grid: dict[str, float] = {}
+    dc_gap_by_grid: dict[str, float] = {}
+    ac_gap_by_grid: dict[str, float] = {}
+    has_grid_channel_gaps = False
     blind_grid_ids: set[str] = set()
+    dc_blind_grid_ids: set[str] = set()
+    ac_blind_grid_ids: set[str] = set()
+    blind_share_by_grid: dict[str, float] = {}
     total_valid_demand = 0.0
     baseline_covered_demand = 0.0
     missing_demand_grid_ids: list[str] = []
@@ -106,6 +143,17 @@ def _prepare_siting_inputs(
             not math.isfinite(grid.baseline_travel_minutes) or grid.baseline_travel_minutes < 0
         ):
             raise ValueError(f"网格 {grid.grid_id} 的基线耗时必须为非负有限数值")
+        if grid.baseline_satisfaction is not None and (
+            isinstance(grid.baseline_satisfaction, bool)
+            or not isinstance(grid.baseline_satisfaction, (int, float))
+            or not math.isfinite(grid.baseline_satisfaction)
+            or not 0.0 <= grid.baseline_satisfaction <= 1.0
+        ):
+            raise ValueError(f"网格 {grid.grid_id} 的保障率 baseline_satisfaction 必须在 0 到 1 之间")
+        dc_gap_val = _validate_optional_non_negative(grid.dc_gap, f"网格 {grid.grid_id} 快充缺口 dc_gap")
+        ac_gap_val = _validate_optional_non_negative(grid.ac_gap, f"网格 {grid.grid_id} 慢充缺口 ac_gap")
+        if dc_gap_val is not None or ac_gap_val is not None:
+            has_grid_channel_gaps = True
 
         factors = grid.reachable_reliability_by_station.values()
         for factor in factors:
@@ -113,6 +161,68 @@ def _prepare_siting_inputs(
                 raise ValueError(f"网格 {grid.grid_id} 的长期可靠度必须在 0.2 到 1 之间")
 
         total_valid_demand += grid.demand
+
+        if mode == "capacity_gap" and (
+            grid.baseline_satisfaction is not None or dc_gap_val is not None or ac_gap_val is not None
+        ):
+            has_explicit_channel_gaps = dc_gap_val is not None and ac_gap_val is not None
+            raw_dc = float(dc_gap_val or 0.0)
+            raw_ac = float(ac_gap_val or 0.0)
+            raw_sum = raw_dc + raw_ac
+            if grid.baseline_satisfaction is not None:
+                sat = float(grid.baseline_satisfaction)
+                sat_gap = grid.demand * (1.0 - sat)
+                # 严禁把更小的显式单通道缺口（如 dc_gap=20, ac_gap=0）反向放大到总需求缺口
+                if has_explicit_channel_gaps and raw_sum < sat_gap - 1e-4:
+                    gap = min(grid.demand, raw_sum)
+                    sat = (1.0 - gap / grid.demand) if grid.demand > 1e-9 else 1.0
+                else:
+                    gap = sat_gap
+            else:
+                gap = min(grid.demand, raw_sum)
+                sat = (1.0 - gap / grid.demand) if grid.demand > 1e-9 else 1.0
+            is_blind = (
+                bool(grid.is_blind)
+                if grid.is_blind is not None
+                else (
+                    sat <= 1e-9
+                    and (
+                        grid.baseline_travel_minutes is None
+                        or grid.baseline_travel_minutes > threshold_minutes
+                    )
+                )
+            )
+            dc_is_blind = bool(grid.dc_is_blind) if grid.dc_is_blind is not None else is_blind
+            ac_is_blind = bool(grid.ac_is_blind) if grid.ac_is_blind is not None else is_blind
+            if is_blind:
+                blind_grid_ids.add(grid.grid_id)
+            if dc_is_blind:
+                dc_blind_grid_ids.add(grid.grid_id)
+            if ac_is_blind:
+                ac_blind_grid_ids.add(grid.grid_id)
+            baseline_covered_demand += grid.demand * sat
+            if gap > 1e-9 or is_blind:
+                gap_by_grid[grid.grid_id] = gap
+            if dc_gap_val is not None or ac_gap_val is not None:
+                if raw_sum > 1e-9 and raw_sum > gap + 1e-4 and gap > 1e-9:
+                    scale = gap / raw_sum
+                    dc_gap_by_grid[grid.grid_id] = raw_dc * scale
+                    ac_gap_by_grid[grid.grid_id] = raw_ac * scale
+                else:
+                    dc_gap_by_grid[grid.grid_id] = raw_dc
+                    ac_gap_by_grid[grid.grid_id] = raw_ac
+                eff_dc = dc_gap_by_grid[grid.grid_id]
+                eff_ac = ac_gap_by_grid[grid.grid_id]
+                eff_sum = eff_dc + eff_ac
+                if eff_sum > 1e-9:
+                    blind_part = (eff_dc if dc_is_blind else 0.0) + (eff_ac if ac_is_blind else 0.0)
+                    blind_share_by_grid[grid.grid_id] = max(0.0, min(1.0, blind_part / eff_sum))
+                else:
+                    blind_share_by_grid[grid.grid_id] = 1.0 if is_blind else 0.0
+            else:
+                blind_share_by_grid[grid.grid_id] = 1.0 if is_blind else 0.0
+            continue
+
         if grid.baseline_travel_minutes is None or grid.baseline_travel_minutes > threshold_minutes:
             blind_grid_ids.add(grid.grid_id)
             gap_by_grid[grid.grid_id] = grid.demand
@@ -130,13 +240,15 @@ def _prepare_siting_inputs(
         else None
     )
 
-    # 纯盲区和可靠性缺口共用位索引，确保两种求解器按同一缺口求并集。
+    # 纯盲区和能力/可靠性缺口共用位索引，确保两种求解器按同一缺口求并集。
     uncovered_grid_list = sorted(gap_by_grid)
     bit_by_grid = {gid: idx for idx, gid in enumerate(uncovered_grid_list)}
 
     candidate_cover_sets: dict[str, set[str]] = {}
     candidate_masks: dict[str, int] = {}
     candidate_by_id: dict[str, SitingCandidateInput] = {}
+    has_bounded_capacity = False
+    has_candidate_channel_caps = False
 
     for cand in candidates:
         if cand.candidate_id in candidate_cover_sets:
@@ -145,6 +257,19 @@ def _prepare_siting_inputs(
         _validate_optional_non_negative(cand.transformer_load_kva, f"候选点 {cand.candidate_id} 配变负荷")
         _validate_optional_non_negative(cand.transformer_capacity_kva, f"候选点 {cand.candidate_id} 配变上限")
         _validate_optional_non_negative(cand.estimated_queue_minutes, f"候选点 {cand.candidate_id} 排队时长")
+        cap_val = _validate_optional_non_negative(
+            cand.service_capacity_vehicles, f"候选点 {cand.candidate_id} 服务能力 service_capacity_vehicles"
+        )
+        dc_cap_val = _validate_optional_non_negative(
+            cand.dc_service_capacity_vehicles, f"候选点 {cand.candidate_id} 快充能力 dc_service_capacity_vehicles"
+        )
+        ac_cap_val = _validate_optional_non_negative(
+            cand.ac_service_capacity_vehicles, f"候选点 {cand.candidate_id} 慢充能力 ac_service_capacity_vehicles"
+        )
+        if cap_val is not None or dc_cap_val is not None or ac_cap_val is not None or cand.capacity_field_provided:
+            has_bounded_capacity = True
+        if dc_cap_val is not None or ac_cap_val is not None:
+            has_candidate_channel_caps = True
 
         coverable: set[str] = set()
         mask = 0
@@ -161,10 +286,21 @@ def _prepare_siting_inputs(
         candidate_masks[cand.candidate_id] = mask
         candidate_by_id[cand.candidate_id] = cand
 
+    bounded_active = has_bounded_capacity and mode == "capacity_gap"
+    channel_matching_active = bounded_active and has_grid_channel_gaps and has_candidate_channel_caps
+
     return {
+        "mode": mode,
+        "has_bounded_capacity": bounded_active,
+        "has_channel_matching": channel_matching_active,
         "constraints": safe_constraints,
         "gap_by_grid": gap_by_grid,
+        "dc_gap_by_grid": dc_gap_by_grid,
+        "ac_gap_by_grid": ac_gap_by_grid,
         "blind_grid_ids": blind_grid_ids,
+        "dc_blind_grid_ids": dc_blind_grid_ids,
+        "ac_blind_grid_ids": ac_blind_grid_ids,
+        "blind_share_by_grid": blind_share_by_grid,
         "missing_demand_grid_ids": missing_demand_grid_ids,
         "total_valid_demand": total_valid_demand,
         "baseline_covered_demand": baseline_covered_demand,
@@ -176,12 +312,23 @@ def _prepare_siting_inputs(
     }
 
 
+def _candidate_has_known_capacity(cand: SitingCandidateInput) -> bool:
+    return (
+        cand.service_capacity_vehicles is not None
+        or (cand.dc_service_capacity_vehicles is not None and cand.ac_service_capacity_vehicles is not None)
+    )
+
+
 def _check_single_candidate_feasibility(
     cand: SitingCandidateInput,
     constraints: SitingConstraints,
+    *,
+    require_service_capacity: bool = False,
 ) -> list[str]:
-    """检查单个候选站是否满足单站配变容量、排队时长及总预算/总配变单站上限。"""
+    """检查单个候选站是否满足单站配变容量、排队时长、有限容量完整度及总限额。"""
     reasons: list[str] = []
+    if require_service_capacity and not _candidate_has_known_capacity(cand):
+        reasons.append("missing_service_capacity")
     if (
         cand.transformer_load_kva is not None
         and cand.transformer_capacity_kva is not None
@@ -237,16 +384,174 @@ def _summarize_resource_usage(
     }
 
 
-def _split_gain(grid_ids: list[str], gap_by_grid: dict[str, float], blind_grid_ids: set[str]) -> dict[str, float]:
-    """按网格建前状态拆分补盲与替代，不对后续轮次重复计分。"""
+def _split_gain(
+    grid_ids: list[str],
+    gain_by_grid: dict[str, float],
+    blind_grid_ids: set[str],
+    mode: str = "geometry_reliability",
+    *,
+    dc_gain_by_grid: dict[str, float] | None = None,
+    ac_gain_by_grid: dict[str, float] | None = None,
+    dc_blind_grid_ids: set[str] | None = None,
+    ac_blind_grid_ids: set[str] | None = None,
+    blind_share_by_grid: dict[str, float] | None = None,
+) -> dict[str, float]:
+    """按网格建前状态（含双通道盲区归属）拆分纯盲区收益与能力缺口/长期替代收益，不对后续轮次重复计分。"""
     blind = 0.0
-    replacement = 0.0
+    non_blind = 0.0
+    use_channel_split = (
+        mode == "capacity_gap"
+        and dc_gain_by_grid is not None
+        and ac_gain_by_grid is not None
+        and (bool(dc_gain_by_grid) or bool(ac_gain_by_grid))
+    )
     for gid in grid_ids:
-        if gid in blind_grid_ids:
-            blind += gap_by_grid[gid]
+        val = gain_by_grid.get(gid, 0.0)
+        if use_channel_split:
+            dg = dc_gain_by_grid.get(gid, 0.0)
+            ag = ac_gain_by_grid.get(gid, 0.0)
+            dc_is_b = gid in (dc_blind_grid_ids if dc_blind_grid_ids is not None else blind_grid_ids)
+            ac_is_b = gid in (ac_blind_grid_ids if ac_blind_grid_ids is not None else blind_grid_ids)
+            b_part = (dg if dc_is_b else 0.0) + (ag if ac_is_b else 0.0)
+            b_part = min(val, max(0.0, b_part))
+            blind += b_part
+            non_blind += max(0.0, val - b_part)
+        elif mode == "capacity_gap" and blind_share_by_grid is not None and gid in blind_share_by_grid:
+            share = blind_share_by_grid[gid]
+            b_part = val * share
+            blind += b_part
+            non_blind += max(0.0, val - b_part)
+        elif gid in blind_grid_ids:
+            blind += val
         else:
-            replacement += gap_by_grid[gid]
-    return {"blind_gain": round(blind, 4), "replacement_gain": round(replacement, 4)}
+            non_blind += val
+    if mode == "capacity_gap":
+        return {
+            "blind_gain": round(blind, 4),
+            "capacity_gap_gain": round(non_blind, 4),
+            "replacement_gain": 0.0,
+        }
+    return {
+        "blind_gain": round(blind, 4),
+        "capacity_gap_gain": 0.0,
+        "replacement_gain": round(non_blind, 4),
+    }
+
+
+def _compute_single_channel_reduction(
+    cand: SitingCandidateInput,
+    active_ids: list[str],
+    remaining_channel_gap: dict[str, float],
+    cap: float | None,
+    threshold_minutes: float,
+) -> tuple[dict[str, float], float]:
+    """单通道 E2SFCA 边际消减：单站总消减严格 <= cap，每格消减严格 <= 剩余通道缺口。"""
+    if cap is None or cap <= 1e-9:
+        return {}, 0.0
+    weights: dict[str, float] = {}
+    weighted_gap_sum = 0.0
+    for gid in active_ids:
+        rem = remaining_channel_gap.get(gid, 0.0)
+        if rem <= 1e-9:
+            continue
+        minutes = cand.travel_minutes_by_grid.get(gid)
+        if minutes is None:
+            continue
+        w = _e2sfca_decay_weight(float(minutes), threshold_minutes)
+        if w <= 0.0:
+            continue
+        weights[gid] = w
+        weighted_gap_sum += rem * w
+
+    if weighted_gap_sum <= 1e-9:
+        return {}, 0.0
+
+    ratio = min(1.0, float(cap) / weighted_gap_sum)
+    gains: dict[str, float] = {}
+    total_gain = 0.0
+    for gid, w in weights.items():
+        delta = remaining_channel_gap[gid] * min(1.0, ratio * w)
+        if delta > 1e-9:
+            gains[gid] = delta
+            total_gain += delta
+    return gains, total_gain
+
+
+def _compute_candidate_marginal_reduction(
+    cand: SitingCandidateInput,
+    coverable_ids: set[str],
+    remaining_gap_by_grid: dict[str, float],
+    threshold_minutes: float,
+    mode: str,
+    *,
+    has_bounded_capacity: bool = False,
+    has_channel_matching: bool = False,
+    remaining_dc_gap_by_grid: dict[str, float] | None = None,
+    remaining_ac_gap_by_grid: dict[str, float] | None = None,
+) -> tuple[list[str], dict[str, float], float, dict[str, float], dict[str, float]]:
+    """计算单个候选站在当前剩余缺口上的边际消减明细，支持 capacity_gap 下的 S_c 容量守恒与快慢充双通道匹配。"""
+    active_ids = sorted(gid for gid in coverable_ids if remaining_gap_by_grid.get(gid, 0.0) > 1e-9)
+    if not active_ids:
+        return [], {}, 0.0, {}, {}
+
+    if mode == "capacity_gap" and has_bounded_capacity and not _candidate_has_known_capacity(cand):
+        # 有限容量模式下缺容量候选不得靠隐式无限容量获取收益
+        return [], {}, 0.0, {}, {}
+
+    if (
+        mode == "capacity_gap"
+        and has_channel_matching
+        and remaining_dc_gap_by_grid is not None
+        and remaining_ac_gap_by_grid is not None
+        and (cand.dc_service_capacity_vehicles is not None or cand.ac_service_capacity_vehicles is not None)
+    ):
+        dc_cap = float(cand.dc_service_capacity_vehicles or 0.0)
+        ac_cap = float(cand.ac_service_capacity_vehicles or 0.0)
+        dc_gains, _ = _compute_single_channel_reduction(
+            cand, active_ids, remaining_dc_gap_by_grid, dc_cap, threshold_minutes
+        )
+        ac_gains, _ = _compute_single_channel_reduction(
+            cand, active_ids, remaining_ac_gap_by_grid, ac_cap, threshold_minutes
+        )
+        gains: dict[str, float] = {}
+        clamped_dc: dict[str, float] = {}
+        clamped_ac: dict[str, float] = {}
+        improved_ids: list[str] = []
+        total_gain = 0.0
+        for gid in active_ids:
+            dg = dc_gains.get(gid, 0.0)
+            ag = ac_gains.get(gid, 0.0)
+            raw_sum = dg + ag
+            if raw_sum <= 1e-9:
+                continue
+            rem_total = remaining_gap_by_grid.get(gid, 0.0)
+            if raw_sum > rem_total and raw_sum > 1e-9:
+                scale = rem_total / raw_sum
+                dg *= scale
+                ag *= scale
+                raw_sum = dg + ag
+            if raw_sum > 1e-9:
+                gains[gid] = raw_sum
+                if dg > 1e-9:
+                    clamped_dc[gid] = dg
+                if ag > 1e-9:
+                    clamped_ac[gid] = ag
+                improved_ids.append(gid)
+                total_gain += raw_sum
+        return sorted(improved_ids), gains, total_gain, clamped_dc, clamped_ac
+
+    total_cap = cand.service_capacity_vehicles
+    if total_cap is None and cand.dc_service_capacity_vehicles is not None and cand.ac_service_capacity_vehicles is not None:
+        total_cap = float(cand.dc_service_capacity_vehicles) + float(cand.ac_service_capacity_vehicles)
+
+    if mode != "capacity_gap" or total_cap is None:
+        gains = {gid: remaining_gap_by_grid[gid] for gid in active_ids}
+        return active_ids, gains, sum(gains.values()), {}, {}
+
+    gains, total_gain = _compute_single_channel_reduction(
+        cand, active_ids, remaining_gap_by_grid, float(total_cap), threshold_minutes
+    )
+    return sorted(gains.keys()), gains, total_gain, {}, {}
 
 
 def _decode_mask_grids(mask: int, uncovered_grid_list: list[str], gap_by_grid: dict[str, float]) -> tuple[list[str], float]:
@@ -269,6 +574,7 @@ def solve_greedy_max_coverage(
     candidates: list[SitingCandidateInput],
     max_stations: int = 5,
     threshold_minutes: float = 10.0,
+    mode: str = "geometry_reliability",
 ) -> dict:
     """逐轮挑选边际新增覆盖需求最大的候选点（无预算/配变/排队约束基础版），输出前后覆盖对比与每轮贡献明细。"""
     return solve_constrained_greedy_max_coverage(
@@ -277,6 +583,7 @@ def solve_greedy_max_coverage(
         max_stations=max_stations,
         threshold_minutes=threshold_minutes,
         constraints=None,
+        mode=mode,
         _method_name="greedy_max_coverage_approx",
     )
 
@@ -287,6 +594,7 @@ def solve_constrained_greedy_max_coverage(
     max_stations: int = 5,
     threshold_minutes: float = 10.0,
     constraints: SitingConstraints | None = None,
+    mode: str = "geometry_reliability",
     *,
     _method_name: str = "constrained_greedy_max_coverage",
 ) -> dict:
@@ -297,10 +605,19 @@ def solve_constrained_greedy_max_coverage(
         max_stations=max_stations,
         threshold_minutes=threshold_minutes,
         constraints=constraints,
+        mode=mode,
     )
+    resolved_mode: str = prep["mode"]
+    has_bounded_capacity: bool = prep["has_bounded_capacity"]
+    has_channel_matching: bool = prep["has_channel_matching"]
     safe_constraints: SitingConstraints = prep["constraints"]
     gap_by_grid: dict[str, float] = prep["gap_by_grid"]
+    dc_gap_by_grid: dict[str, float] = prep["dc_gap_by_grid"]
+    ac_gap_by_grid: dict[str, float] = prep["ac_gap_by_grid"]
     blind_grid_ids: set[str] = prep["blind_grid_ids"]
+    dc_blind_grid_ids: set[str] = prep["dc_blind_grid_ids"]
+    ac_blind_grid_ids: set[str] = prep["ac_blind_grid_ids"]
+    blind_share_by_grid: dict[str, float] = prep["blind_share_by_grid"]
     missing_demand_grid_ids: list[str] = prep["missing_demand_grid_ids"]
     total_valid_demand: float = prep["total_valid_demand"]
     baseline_covered_demand: float = prep["baseline_covered_demand"]
@@ -308,11 +625,13 @@ def solve_constrained_greedy_max_coverage(
     candidate_cover_sets: dict[str, set[str]] = prep["candidate_cover_sets"]
     candidate_by_id: dict[str, SitingCandidateInput] = prep["candidate_by_id"]
 
-    # 第一步：筛除单站即违反配变容量/排队上限/总限额的候选点，保留淘汰原因用于前端与报告解释
+    # 第一步：筛除单站即违反配变容量/排队上限/有限容量缺失/总限额的候选点，保留淘汰原因用于前端与报告解释
     rejected_candidates: list[dict] = []
     remaining_candidate_ids: list[str] = []
     for cand in candidates:
-        reasons = _check_single_candidate_feasibility(cand, safe_constraints)
+        reasons = _check_single_candidate_feasibility(
+            cand, safe_constraints, require_service_capacity=has_bounded_capacity
+        )
         if reasons:
             rejected_candidates.append({"candidate_id": cand.candidate_id, "reasons": reasons})
         else:
@@ -325,6 +644,14 @@ def solve_constrained_greedy_max_coverage(
 
     def _run_greedy_pass(strategy: str) -> dict:
         covered_ids: set[str] = set()
+        remaining_gap: dict[str, float] = dict(gap_by_grid)
+        remaining_dc_gap: dict[str, float] = dict(dc_gap_by_grid)
+        remaining_ac_gap: dict[str, float] = dict(ac_gap_by_grid)
+        accumulated_gain_by_grid: dict[str, float] = {}
+        accumulated_dc_gain_by_grid: dict[str, float] = {}
+        accumulated_ac_gain_by_grid: dict[str, float] = {}
+        total_dc_gain = 0.0
+        total_ac_gain = 0.0
         remaining_ids = list(remaining_candidate_ids)
         selected_ids: list[str] = []
         rounds_log: list[dict] = []
@@ -361,17 +688,47 @@ def solve_constrained_greedy_max_coverage(
                 break
 
             round_scores: list[dict] = []
-            # (主评分, 绝对边际增益, 新增格数, 候选ID, 新增网格列表)
-            best_choice: tuple[float, float, int, str, list[str]] | None = None
+            # (主评分, 绝对边际增益, 新增格数, 候选ID, 新增网格列表, 网格增量映射, DC增量映射, AC增量映射)
+            best_choice: tuple[float, float, int, str, list[str], dict[str, float], dict[str, float], dict[str, float]] | None = None
 
             for cid in round_feasible_ids:
-                newly_covered_ids = sorted(candidate_cover_sets[cid] - covered_ids)
-                marginal_gain = sum(gap_by_grid[gid] for gid in newly_covered_ids)
+                cand = candidate_by_id[cid]
+                if has_bounded_capacity:
+                    newly_covered_ids, gains_map, marginal_gain, dc_gains_map, ac_gains_map = (
+                        _compute_candidate_marginal_reduction(
+                            cand,
+                            candidate_cover_sets[cid],
+                            remaining_gap,
+                            threshold_minutes,
+                            resolved_mode,
+                            has_bounded_capacity=True,
+                            has_channel_matching=has_channel_matching,
+                            remaining_dc_gap_by_grid=remaining_dc_gap if has_channel_matching else None,
+                            remaining_ac_gap_by_grid=remaining_ac_gap if has_channel_matching else None,
+                        )
+                    )
+                else:
+                    newly_covered_ids = sorted(candidate_cover_sets[cid] - covered_ids)
+                    gains_map = {gid: gap_by_grid[gid] for gid in newly_covered_ids}
+                    dc_gains_map = {}
+                    ac_gains_map = {}
+                    marginal_gain = sum(gains_map.values())
+
                 round_scores.append(
                     {
                         "candidate_id": cid,
                         "marginal_gain": round(marginal_gain, 4),
-                        **_split_gain(newly_covered_ids, gap_by_grid, blind_grid_ids),
+                        **_split_gain(
+                            newly_covered_ids,
+                            gains_map,
+                            blind_grid_ids,
+                            resolved_mode,
+                            dc_gain_by_grid=dc_gains_map if has_channel_matching else None,
+                            ac_gain_by_grid=ac_gains_map if has_channel_matching else None,
+                            dc_blind_grid_ids=dc_blind_grid_ids,
+                            ac_blind_grid_ids=ac_blind_grid_ids,
+                            blind_share_by_grid=blind_share_by_grid,
+                        ),
                         "newly_covered_grid_ids": newly_covered_ids,
                     }
                 )
@@ -379,7 +736,6 @@ def solve_constrained_greedy_max_coverage(
                     continue
 
                 if strategy == "density":
-                    cand = candidate_by_id[cid]
                     cost = float(cand.capex_wan or 0.0)
                     load_kva = float(cand.transformer_load_kva or 0.0)
                     cost_ratio = 0.0
@@ -395,9 +751,18 @@ def solve_constrained_greedy_max_coverage(
                     rank_score = marginal_gain
 
                 if best_choice is None:
-                    best_choice = (rank_score, marginal_gain, len(newly_covered_ids), cid, newly_covered_ids)
+                    best_choice = (
+                        rank_score,
+                        marginal_gain,
+                        len(newly_covered_ids),
+                        cid,
+                        newly_covered_ids,
+                        gains_map,
+                        dc_gains_map,
+                        ac_gains_map,
+                    )
                 else:
-                    best_score, best_gain, best_count, best_id, _ = best_choice
+                    best_score, best_gain, best_count, best_id, _, _, _, _ = best_choice
                     # 统一采用 1e-9 浮点容差破平，防止不同求和顺序导致并列比较失效
                     same_score = (
                         (math.isinf(rank_score) and math.isinf(best_score))
@@ -416,15 +781,39 @@ def solve_constrained_greedy_max_coverage(
                         )
                     )
                     if is_better:
-                        best_choice = (rank_score, marginal_gain, len(newly_covered_ids), cid, newly_covered_ids)
+                        best_choice = (
+                            rank_score,
+                            marginal_gain,
+                            len(newly_covered_ids),
+                            cid,
+                            newly_covered_ids,
+                            gains_map,
+                            dc_gains_map,
+                            ac_gains_map,
+                        )
 
             if best_choice is None or best_choice[1] <= 1e-9:
                 pass_stop_reason = "no_positive_gain"
                 break
 
-            _, chosen_gain, _, chosen_id, chosen_new_grids = best_choice
+            _, chosen_gain, _, chosen_id, chosen_new_grids, chosen_gains_map, chosen_dc_map, chosen_ac_map = best_choice
             chosen_cand = candidate_by_id[chosen_id]
-            covered_ids.update(chosen_new_grids)
+            for gid, delta in chosen_gains_map.items():
+                accumulated_gain_by_grid[gid] = accumulated_gain_by_grid.get(gid, 0.0) + delta
+                remaining_gap[gid] = max(0.0, remaining_gap.get(gid, 0.0) - delta)
+                if remaining_gap[gid] <= 1e-9:
+                    covered_ids.add(gid)
+            if has_channel_matching:
+                for gid, dg in chosen_dc_map.items():
+                    accumulated_dc_gain_by_grid[gid] = accumulated_dc_gain_by_grid.get(gid, 0.0) + dg
+                    remaining_dc_gap[gid] = max(0.0, remaining_dc_gap.get(gid, 0.0) - dg)
+                    total_dc_gain += dg
+                for gid, ag in chosen_ac_map.items():
+                    accumulated_ac_gain_by_grid[gid] = accumulated_ac_gain_by_grid.get(gid, 0.0) + ag
+                    remaining_ac_gap[gid] = max(0.0, remaining_ac_gap.get(gid, 0.0) - ag)
+                    total_ac_gain += ag
+            if not has_bounded_capacity:
+                covered_ids.update(chosen_new_grids)
             covered_demand += chosen_gain
             used_budget += float(chosen_cand.capex_wan or 0.0)
             used_kva += float(chosen_cand.transformer_load_kva or 0.0)
@@ -441,17 +830,33 @@ def solve_constrained_greedy_max_coverage(
                     "round": round_index,
                     "selected_candidate_id": chosen_id,
                     "marginal_gain": round(chosen_gain, 4),
-                    **_split_gain(chosen_new_grids, gap_by_grid, blind_grid_ids),
+                    **_split_gain(
+                        chosen_new_grids,
+                        chosen_gains_map,
+                        blind_grid_ids,
+                        resolved_mode,
+                        dc_gain_by_grid=chosen_dc_map if has_channel_matching else None,
+                        ac_gain_by_grid=chosen_ac_map if has_channel_matching else None,
+                        dc_blind_grid_ids=dc_blind_grid_ids,
+                        ac_blind_grid_ids=ac_blind_grid_ids,
+                        blind_share_by_grid=blind_share_by_grid,
+                    ),
                     "newly_covered_grid_ids": chosen_new_grids,
                     "cumulative_covered_demand": round(covered_demand, 4),
                     "cumulative_coverage_rate": cumulative_rate,
-                    "remaining_uncovered_demand": round(total_valid_demand - covered_demand, 4),
+                    "remaining_uncovered_demand": round(max(0.0, total_valid_demand - covered_demand), 4),
                     "candidate_scores": round_scores,
                 }
             )
 
         return {
             "covered_ids": covered_ids,
+            "remaining_gap": remaining_gap,
+            "accumulated_gain_by_grid": accumulated_gain_by_grid,
+            "accumulated_dc_gain_by_grid": accumulated_dc_gain_by_grid,
+            "accumulated_ac_gain_by_grid": accumulated_ac_gain_by_grid,
+            "total_dc_gain": total_dc_gain,
+            "total_ac_gain": total_ac_gain,
             "covered_demand": covered_demand,
             "selected_ids": selected_ids,
             "rounds": rounds_log,
@@ -479,6 +884,7 @@ def solve_constrained_greedy_max_coverage(
             chosen_pass = density_pass
 
     covered_grid_ids = chosen_pass["covered_ids"]
+    accumulated_gain_by_grid = chosen_pass["accumulated_gain_by_grid"]
     current_covered_demand = chosen_pass["covered_demand"]
     selected_candidate_ids = chosen_pass["selected_ids"]
     rounds = chosen_pass["rounds"]
@@ -490,10 +896,41 @@ def solve_constrained_greedy_max_coverage(
         else None
     )
     added_covered_demand = current_covered_demand - baseline_covered_demand
-    remaining_uncovered_grid_ids = sorted(gap_by_grid.keys() - covered_grid_ids)
+    remaining_uncovered_grid_ids = (
+        sorted(gid for gid, rem in chosen_pass["remaining_gap"].items() if rem > 1e-9)
+        if has_bounded_capacity
+        else sorted(gap_by_grid.keys() - covered_grid_ids)
+    )
+    split_total = (
+        _split_gain(
+            sorted(accumulated_gain_by_grid.keys()),
+            accumulated_gain_by_grid,
+            blind_grid_ids,
+            resolved_mode,
+            dc_gain_by_grid=chosen_pass["accumulated_dc_gain_by_grid"] if has_channel_matching else None,
+            ac_gain_by_grid=chosen_pass["accumulated_ac_gain_by_grid"] if has_channel_matching else None,
+            dc_blind_grid_ids=dc_blind_grid_ids,
+            ac_blind_grid_ids=ac_blind_grid_ids,
+            blind_share_by_grid=blind_share_by_grid,
+        )
+        if has_bounded_capacity
+        else _split_gain(
+            sorted(covered_grid_ids),
+            gap_by_grid,
+            blind_grid_ids,
+            resolved_mode,
+            dc_blind_grid_ids=dc_blind_grid_ids,
+            ac_blind_grid_ids=ac_blind_grid_ids,
+            blind_share_by_grid=blind_share_by_grid,
+        )
+    )
 
     return {
+        "mode": resolved_mode,
         "method": _method_name,
+        "channel_matched": has_channel_matching,
+        "dc_gain": round(chosen_pass["total_dc_gain"], 4),
+        "ac_gain": round(chosen_pass["total_ac_gain"], 4),
         "threshold_minutes": threshold_minutes,
         "max_stations": max_stations,
         "total_valid_demand": round(total_valid_demand, 4),
@@ -502,8 +939,8 @@ def solve_constrained_greedy_max_coverage(
         "final_covered_demand": round(current_covered_demand, 4),
         "final_coverage_rate": final_coverage_rate,
         "added_covered_demand": round(added_covered_demand, 4),
-        **_split_gain(sorted(covered_grid_ids), gap_by_grid, blind_grid_ids),
-        "remaining_uncovered_demand": round(total_valid_demand - current_covered_demand, 4),
+        **split_total,
+        "remaining_uncovered_demand": round(max(0.0, total_valid_demand - current_covered_demand), 4),
         "selected_candidate_ids": selected_candidate_ids,
         "stop_reason": stop_reason,
         "rounds": rounds,
@@ -521,6 +958,7 @@ def solve_exact_max_coverage(
     threshold_minutes: float = 10.0,
     constraints: SitingConstraints | None = None,
     node_limit: int = 250_000,
+    mode: str = "geometry_reliability",
 ) -> dict:
     """零依赖精确分支定界（Branch-and-Bound）全局求解器，在等价约束下与 MILP 同解。
 
@@ -534,7 +972,9 @@ def solve_exact_max_coverage(
         max_stations=max_stations,
         threshold_minutes=threshold_minutes,
         constraints=constraints,
+        mode=mode,
     )
+    resolved_mode: str = prep["mode"]
     safe_constraints: SitingConstraints = prep["constraints"]
     gap_by_grid: dict[str, float] = prep["gap_by_grid"]
     missing_demand_grid_ids: list[str] = prep["missing_demand_grid_ids"]
@@ -552,7 +992,39 @@ def solve_exact_max_coverage(
         max_stations=max_stations,
         threshold_minutes=threshold_minutes,
         constraints=safe_constraints,
+        mode=resolved_mode,
     )
+    if prep["has_bounded_capacity"]:
+        # 带单站容量上限的连续分配问题返回贪心可行解并显式标明 optimal=False，避免位掩码高估容量。
+        elapsed_ms = round((time.perf_counter() - started_at) * 1000, 2)
+        newly_covered_ids = sorted(
+            gid for r in greedy_seed["rounds"] for gid in r.get("newly_covered_grid_ids", [])
+        )
+        return {
+            "mode": resolved_mode,
+            "method": "bounded_capacity_greedy",
+            "optimal": False,
+            "nodes_explored": 0,
+            "solver_ms": elapsed_ms,
+            "threshold_minutes": threshold_minutes,
+            "max_stations": max_stations,
+            "total_valid_demand": greedy_seed["total_valid_demand"],
+            "baseline_covered_demand": greedy_seed["baseline_covered_demand"],
+            "baseline_coverage_rate": greedy_seed["baseline_coverage_rate"],
+            "final_covered_demand": greedy_seed["final_covered_demand"],
+            "final_coverage_rate": greedy_seed["final_coverage_rate"],
+            "added_covered_demand": greedy_seed["added_covered_demand"],
+            "blind_gain": greedy_seed["blind_gain"],
+            "capacity_gap_gain": greedy_seed["capacity_gap_gain"],
+            "replacement_gain": greedy_seed["replacement_gain"],
+            "remaining_uncovered_demand": greedy_seed["remaining_uncovered_demand"],
+            "selected_candidate_ids": list(greedy_seed["selected_candidate_ids"]),
+            "newly_covered_grid_ids": newly_covered_ids,
+            "remaining_uncovered_grid_ids": list(greedy_seed["remaining_uncovered_grid_ids"]),
+            "missing_demand_grid_ids": missing_demand_grid_ids,
+            "rejected_candidates": greedy_seed["rejected_candidates"],
+            "resource_usage": greedy_seed["resource_usage"],
+        }
     seed_ids = sorted(greedy_seed["selected_candidate_ids"])
     seed_mask = 0
     for cid in seed_ids:
@@ -693,6 +1165,7 @@ def solve_exact_max_coverage(
     elapsed_ms = round((time.perf_counter() - started_at) * 1000, 2)
 
     return {
+        "mode": resolved_mode,
         "method": "exact_branch_and_bound",
         "optimal": not truncated,
         "nodes_explored": nodes_explored,
@@ -705,8 +1178,16 @@ def solve_exact_max_coverage(
         "final_covered_demand": round(final_covered_demand, 4),
         "final_coverage_rate": final_coverage_rate,
         "added_covered_demand": round(added_demand, 4),
-        **_split_gain(newly_covered_grid_ids, gap_by_grid, prep["blind_grid_ids"]),
-        "remaining_uncovered_demand": round(total_valid_demand - final_covered_demand, 4),
+        **_split_gain(
+            newly_covered_grid_ids,
+            gap_by_grid,
+            prep["blind_grid_ids"],
+            resolved_mode,
+            dc_blind_grid_ids=prep["dc_blind_grid_ids"],
+            ac_blind_grid_ids=prep["ac_blind_grid_ids"],
+            blind_share_by_grid=prep["blind_share_by_grid"],
+        ),
+        "remaining_uncovered_demand": round(max(0.0, total_valid_demand - final_covered_demand), 4),
         "selected_candidate_ids": best_ids,
         "newly_covered_grid_ids": sorted(newly_covered_grid_ids),
         "remaining_uncovered_grid_ids": remaining_uncovered_grid_ids,
@@ -723,6 +1204,7 @@ def compare_greedy_and_exact_siting(
     threshold_minutes: float = 10.0,
     constraints: SitingConstraints | None = None,
     include_exact_comparison: bool = True,
+    mode: str = "geometry_reliability",
 ) -> dict:
     """在统一工程约束下运行贪心近似与全局精确对照，输出 Optimality Gap 与被淘汰候选说明。"""
     greedy_result = solve_constrained_greedy_max_coverage(
@@ -731,6 +1213,7 @@ def compare_greedy_and_exact_siting(
         max_stations=max_stations,
         threshold_minutes=threshold_minutes,
         constraints=constraints,
+        mode=mode,
     )
     exact_result = (
         solve_exact_max_coverage(
@@ -739,6 +1222,7 @@ def compare_greedy_and_exact_siting(
             max_stations=max_stations,
             threshold_minutes=threshold_minutes,
             constraints=constraints,
+            mode=mode,
         )
         if include_exact_comparison
         else None
@@ -764,7 +1248,7 @@ def compare_greedy_and_exact_siting(
             else 0.0
         )
         comparison = {
-            "is_greedy_optimal": gap_demand <= 1e-4,
+            "is_greedy_optimal": bool(exact_result["optimal"]) and gap_demand <= 1e-4,
             "optimality_gap_demand": gap_demand,
             "optimality_gap_rate_pct": gap_rate_pct,
             "optimality_gap_pct": optimality_gap_pct,

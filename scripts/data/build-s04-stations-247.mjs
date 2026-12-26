@@ -158,8 +158,9 @@ function simulateS04AttributesForStation(feature) {
   const maxGunPowerKw = Math.max(dcRatedKw, acRatedKw)
   const chargeType = dcGuns > 0 ? 'fast' : 'regular'
   const nominalTotalKw = roundTo(dcGuns * dcRatedKw + acGuns * acRatedKw, 1)
-  const capacityLimitKw = roundTo(nominalTotalKw * SIMULTANEOUS_FACTOR, 1)
-  const transformerKva = selectTransformerKva(capacityLimitKw)
+  // 场地配电上限保持独立装机上限，不预乘同时系数（避免下游服务能力公式二次连乘）；箱变仍按同时系数选型。
+  const capacityLimitKw = nominalTotalKw
+  const transformerKva = selectTransformerKva(roundTo(nominalTotalKw * SIMULTANEOUS_FACTOR, 1))
 
   // 2. 开放状态与营业时间（尊重已有 access_policy 与 opening_hours）
   let openStatus
@@ -289,7 +290,20 @@ function mapMatchedS04Attributes(feature, s04Row, distM, simScore) {
     ac_gun_rated_kw: acRatedKw,
     installed_power_kw: parseNum(s04Row.sim_nominal_total_kw),
     simultaneous_factor: parseNum(s04Row.sim_simultaneous_factor) ?? SIMULTANEOUS_FACTOR,
-    site_capacity_limit_kw: parseNum(s04Row.sim_site_capacity_limit_kw),
+    site_capacity_limit_kw: (() => {
+      const installedKw = parseNum(s04Row.sim_nominal_total_kw)
+      const simFactor = parseNum(s04Row.sim_simultaneous_factor) ?? SIMULTANEOUS_FACTOR
+      const rawLimitKw = parseNum(s04Row.sim_site_capacity_limit_kw)
+      // S04 源 CSV 的 sim_site_capacity_limit_kw 已预乘同时系数（用于箱变选型），
+      // 还原为独立配电上限，避免下游 computeStationServiceCapacity 重复连乘 simultaneousFactor。
+      const preMultipliedBySim = (
+        installedKw != null
+        && installedKw > 0
+        && rawLimitKw != null
+        && Math.abs(rawLimitKw / installedKw - simFactor) < 0.005
+      )
+      return preMultipliedBySim ? installedKw : rawLimitKw
+    })(),
     transformer_kva: parseNum(s04Row.sim_transformer_kva),
     opening_hours: openingHours,
     daily_open_hours: dailyOpenHours,
@@ -501,7 +515,7 @@ function main() {
     '二、无对应记录站点的 S04 口径模拟规则',
     '- 确定性哈希（SHA-256，按站点 source_id 播种）结合站点名称语义（超充/快充/重卡/小区/医院/商圈/内部专用）分配交直流类型、枪数、单枪功率与开放属性；',
     '- 原始 GeoJSON 中已有观测字段（如 charge_type / max_gun_power_kw / opening_hours / access_policy）优先保留不被覆盖；',
-    '- 配电上限按同时系数 0.60、箱变按功率因数 0.90 映射至国标标准序列（160 ~ 3000 kVA）；',
+    '- 配电上限保留为独立装机上限（不预乘同时系数，避免服务能力公式二次连乘）；箱变按同时系数 0.60、功率因数 0.90 映射至国标标准序列（160 ~ 3000 kVA）；',
     '- 可用率围绕河南奖补 90% 基准（0.86 ~ 0.95）生成，有效枪数 = 总枪数 × 可用率（非公开可用站点有效枪数计 0）；',
     '- 四时段电价按国网河南 2025-11 分时倍率（凌晨 0.45 / 上午 0.9083 / 下午 1.0567 / 傍晚夜间 1.72）叠加服务费生成。',
     '',

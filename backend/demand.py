@@ -24,6 +24,8 @@ from backend.paths import (
 
 EARTH_RADIUS_M = 6371008.8
 HEX_SIDE_M = 500.0
+# 13311.1 为地区保有量缩放基准，约 12906.96 为 S04 私人纯电车主分配总量。
+# 差额约 404.14 辆不另计为需求，未核实其车辆构成。
 DEFAULT_EV_TOTAL_VEHICLES = 13311.1
 DAY_TYPES: tuple[str, ...] = ("weekday", "weekend")
 TIME_PERIODS: tuple[str, ...] = ("early_morning", "morning", "afternoon", "night")
@@ -37,61 +39,28 @@ CATEGORY_LABELS: dict[str, str] = {
     "public_service": "公共服务",
 }
 
-# 与 gridDemand.js 完全一致的 S04 五类功能 × 日型 × 四时段活动强度权重 A(k, d, t)
-ACTIVITY_INTENSITY_WEIGHT: dict[str, dict[str, dict[str, float]]] = {
+# S04 公共充电需求（辆/时段）。前端 HOURLY_CHARGING_SHARE 只在时段内分配，不再二次加权。
+PERIOD_CHARGING_DEMAND_VEHICLES = {
     "residential": {
-        "weekday": {"early_morning": 1.0000, "morning": 0.4167, "afternoon": 0.3000, "night": 0.8833},
-        "weekend": {"early_morning": 1.0000, "morning": 0.6250, "afternoon": 0.5500, "night": 0.9250},
+        "weekday": {"early_morning": 42.42, "morning": 159.18, "afternoon": 320.25, "night": 346.58},
+        "weekend": {"early_morning": 70.31, "morning": 221.83, "afternoon": 450.93, "night": 414.62},
     },
     "work": {
-        "weekday": {"early_morning": 0.1500, "morning": 0.5750, "afternoon": 1.0000, "night": 0.1500},
-        "weekend": {"early_morning": 0.0675, "morning": 0.2587, "afternoon": 0.4500, "night": 0.0675},
+        "weekday": {"early_morning": 61.10, "morning": 226.59, "afternoon": 402.14, "night": 255.76},
+        "weekend": {"early_morning": 41.08, "morning": 118.85, "afternoon": 217.57, "night": 150.19},
     },
     "commercial": {
-        "weekday": {"early_morning": 0.1000, "morning": 0.4000, "afternoon": 1.0000, "night": 0.5500},
-        "weekend": {"early_morning": 0.1000, "morning": 0.4000, "afternoon": 1.0000, "night": 0.5500},
+        "weekday": {"early_morning": 52.61, "morning": 130.34, "afternoon": 263.28, "night": 228.52},
+        "weekend": {"early_morning": 64.30, "morning": 150.23, "afternoon": 315.44, "night": 283.84},
     },
     "leisure": {
-        "weekday": {"early_morning": 0.2000, "morning": 0.6000, "afternoon": 1.0000, "night": 0.6000},
-        "weekend": {"early_morning": 0.2000, "morning": 0.6000, "afternoon": 1.0000, "night": 0.6000},
+        "weekday": {"early_morning": 63.15, "morning": 147.87, "afternoon": 267.11, "night": 235.17},
+        "weekend": {"early_morning": 76.87, "morning": 172.12, "afternoon": 326.67, "night": 282.09},
     },
     "public_service": {
-        "weekday": {"early_morning": 0.2500, "morning": 0.6167, "afternoon": 0.8000, "night": 0.2500},
-        "weekend": {"early_morning": 0.2500, "morning": 0.6167, "afternoon": 0.8000, "night": 0.2500},
+        "weekday": {"early_morning": 37.08, "morning": 123.29, "afternoon": 203.59, "night": 174.15},
+        "weekend": {"early_morning": 51.23, "morning": 130.95, "afternoon": 246.06, "night": 210.06},
     },
-}
-
-# 与 gridDemand.js 一致的时段平均充电开始占比（%）
-PERIOD_CHARGING_START_PERCENT: dict[str, dict[str, dict[str, float]]] = {
-    "residential": {
-        "weekday": {"early_morning": 1.17, "morning": 2.50, "afternoon": 3.83, "night": 9.17},
-        "weekend": {"early_morning": 1.17, "morning": 2.17, "afternoon": 5.17, "night": 8.17},
-    },
-    "work": {
-        "weekday": {"early_morning": 0.17, "morning": 7.67, "afternoon": 7.33, "night": 1.50},
-        "weekend": {"early_morning": 0.17, "morning": 5.17, "afternoon": 8.67, "night": 2.67},
-    },
-    "commercial": {
-        "weekday": {"early_morning": 0.00, "morning": 2.33, "afternoon": 8.67, "night": 5.67},
-        "weekend": {"early_morning": 0.00, "morning": 2.33, "afternoon": 9.67, "night": 4.67},
-    },
-    "leisure": {
-        "weekday": {"early_morning": 0.00, "morning": 1.83, "afternoon": 8.50, "night": 6.33},
-        "weekend": {"early_morning": 0.00, "morning": 2.17, "afternoon": 9.33, "night": 5.17},
-    },
-    "public_service": {
-        "weekday": {"early_morning": 1.33, "morning": 6.17, "afternoon": 6.50, "night": 2.67},
-        "weekend": {"early_morning": 1.33, "morning": 5.50, "afternoon": 7.17, "night": 2.67},
-    },
-}
-
-# S04 公共充电倾向 Q(k)
-PUBLIC_CHARGING_FACTOR: dict[str, float] = {
-    "residential": 0.42,
-    "work": 0.62,
-    "commercial": 0.88,
-    "leisure": 0.85,
-    "public_service": 0.78,
 }
 
 # S04 五类功能区时段私人纯电车主规模参数（辆）
@@ -380,34 +349,30 @@ def generate_weidu_hex_grid(
     return grids
 
 
-def _percentile_95(values: list[float]) -> float | None:
-    valid = sorted(v for v in values if isinstance(v, (int, float)) and math.isfinite(v) and v >= 0)
-    if not valid:
+_SpatialBuckets = tuple[float, float, dict[tuple[int, int], list[dict[str, Any]]]]
+
+
+class _DemandSnapshot(dict[str, Any]):
+    """空间桶随情景快照一起缓存和淘汰，不进入序列化的业务字段。"""
+
+    spatial_buckets: _SpatialBuckets
+
+
+def _locate_grid(index: _SpatialBuckets, lng: float, lat: float) -> str | None:
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in (lng, lat)):
         return None
-    index = (len(valid) - 1) * 0.95
-    lower = math.floor(index)
-    upper = math.ceil(index)
-    return valid[lower] + (valid[upper] - valid[lower]) * (index - lower)
-
-
-def _compute_grid_raw_period_score(
-    intensity: dict[str, float],
-    day_type: str,
-    time_period: str,
-) -> float:
-    total = 0.0
-    n_cats = len(CATEGORY_IDS)
-    for cat_id in CATEGORY_IDS:
-        act = ACTIVITY_INTENSITY_WEIGHT[cat_id][day_type][time_period]
-        q_factor = PUBLIC_CHARGING_FACTOR[cat_id]
-        start_pct = PERIOD_CHARGING_START_PERCENT[cat_id][day_type][time_period]
-        total += (act / n_cats) * intensity[cat_id] * q_factor * (start_pct / 100.0)
-    return total
+    step_lng, step_lat, buckets = index
+    key = (math.floor(lng / step_lng), math.floor(lat / step_lat))
+    for grid in buckets.get(key, ()):
+        west, south, east, north = grid["bbox"]
+        if west <= lng <= east and south <= lat <= north and _point_in_ring((lng, lat), grid["ring"]):
+            return grid["grid_id"]
+    return None
 
 
 def _build_grid_spatial_buckets(
     grids: list[dict[str, Any]],
-) -> tuple[float, float, dict[tuple[int, int], list[dict[str, Any]]]]:
+) -> _SpatialBuckets:
     """为六边形网格构建经纬度空间哈希桶，将大城市 POI 落格从 O(P × G) 降为 O(P)。"""
     if not grids:
         return 0.01, 0.01, {}
@@ -469,20 +434,7 @@ def build_grid_demand_snapshot(
     stations_by_grid: dict[str, list[str]] = {g["grid_id"]: [] for g in grids}
     total_counts_by_cat: dict[str, int] = {cat: 0 for cat in CATEGORY_IDS}
 
-    step_lng, step_lat, grid_buckets = _build_grid_spatial_buckets(grids)
-
-    def locate_grid(lng: float, lat: float) -> str | None:
-        pt = (lng, lat)
-        candidates = grid_buckets.get((math.floor(lng / step_lng), math.floor(lat / step_lat)))
-        if not candidates:
-            return None
-        for g in candidates:
-            min_lng, min_lat, max_lng, max_lat = g["bbox"]
-            if lng < min_lng or lng > max_lng or lat < min_lat or lat > max_lat:
-                continue
-            if _point_in_ring(pt, g["ring"]):
-                return g["grid_id"]
-        return None
+    spatial_buckets = _build_grid_spatial_buckets(grids)
 
     pois_loaded = isinstance((pois_geojson or {}).get("features"), list)
     if pois_loaded:
@@ -493,12 +445,7 @@ def build_grid_demand_snapshot(
             coords = geom.get("coordinates") or []
             if len(coords) < 2:
                 continue
-            lng, lat = coords[0], coords[1]
-            if not isinstance(lng, (int, float)) or not isinstance(lat, (int, float)):
-                continue
-            if not (math.isfinite(lng) and math.isfinite(lat)):
-                continue
-            gid = locate_grid(float(lng), float(lat))
+            gid = _locate_grid(spatial_buckets, coords[0], coords[1])
             if not gid:
                 continue
             props = feat.get("properties") or {}
@@ -519,10 +466,7 @@ def build_grid_demand_snapshot(
             coords = geom.get("coordinates") or []
             if len(coords) < 2:
                 continue
-            lng, lat = coords[0], coords[1]
-            if not isinstance(lng, (int, float)) or not isinstance(lat, (int, float)):
-                continue
-            gid = locate_grid(float(lng), float(lat))
+            gid = _locate_grid(spatial_buckets, coords[0], coords[1])
             if not gid:
                 continue
             name = str((feat.get("properties") or {}).get("name") or "").strip()
@@ -536,57 +480,43 @@ def build_grid_demand_snapshot(
             "details_by_grid_id": {},
         }
 
-    benchmarks: dict[str, float | None] = {}
-    for cat_id in CATEGORY_IDS:
-        vals = [float(counts_by_grid[g["grid_id"]][cat_id]) for g in grids]
-        p95 = _percentile_95(vals)
-        non_zero = [v for v in vals if v > 0]
-        if p95 is not None and p95 > 0:
-            benchmarks[cat_id] = p95
-        elif non_zero:
-            benchmarks[cat_id] = _percentile_95(non_zero)
-        else:
-            benchmarks[cat_id] = None
-
-    intensity_by_grid: dict[str, dict[str, float]] = {}
-    for g in grids:
-        gid = g["grid_id"]
-        counts = counts_by_grid[gid]
-        intensity: dict[str, float] = {}
-        for cat_id in CATEGORY_IDS:
-            cnt = counts[cat_id]
-            ref = benchmarks[cat_id]
-            if cnt == 0 or not ref or ref <= 0:
-                intensity[cat_id] = 0.0
-            else:
-                intensity[cat_id] = min(1.0, cnt / ref)
-        intensity_by_grid[gid] = intensity
-
+    # 只在同类 POI 之间分摊；没有该类 POI 时不向其它类别转移需求。
+    period_totals = {
+        (day, period): {
+            cat: PERIOD_CHARGING_DEMAND_VEHICLES[cat][day][period] * scale_factor
+            for cat in CATEGORY_IDS
+        }
+        for day in DAY_TYPES for period in TIME_PERIODS
+    }
     global_peak = 0.0
-    for g in grids:
-        intensity = intensity_by_grid[g["grid_id"]]
-        for d in DAY_TYPES:
-            for t in TIME_PERIODS:
-                score = _compute_grid_raw_period_score(intensity, d, t)
-                if score > global_peak:
-                    global_peak = score
-
     details_by_grid_id: dict[str, dict[str, Any]] = {}
-    scores_list: list[float] = []
     for g in grids:
         gid = g["grid_id"]
         counts = counts_by_grid[gid]
         total_poi = poi_total_by_grid[gid]
-        raw_total = _compute_grid_raw_period_score(intensity_by_grid[gid], safe_day, safe_period)
-        demand_index = round((raw_total / global_peak) * 100.0, 1) if global_peak > 0 else 0.0
-        scores_list.append(demand_index)
+        shares = {
+            cat: counts[cat] / total if total else 0.0
+            for cat, total in total_counts_by_cat.items()
+        }
+        # 与前端固定同序累加，避免舍入导致近分网格排名合并。
+        demand_by_scenario = {}
+        for scenario, totals in period_totals.items():
+            total = 0.0
+            for cat in CATEGORY_IDS:
+                total += totals[cat] * shares[cat]
+            demand_by_scenario[scenario] = total
+            global_peak = max(global_peak, total)
+        demand = demand_by_scenario[safe_day, safe_period]
 
+        decomposition = []
         owner_scale = 0.0
-        for cat_id in CATEGORY_IDS:
-            cat_total = total_counts_by_cat[cat_id]
-            if cat_total > 0:
-                district_scale = PERIOD_EV_OWNER_SCALE[cat_id][safe_day][safe_period]
-                owner_scale += district_scale * (counts[cat_id] / cat_total)
+        for cat in CATEGORY_IDS:
+            vehicles = period_totals[safe_day, safe_period][cat] * shares[cat]
+            decomposition.append({
+                "id": cat, "label": CATEGORY_LABELS[cat], "vehicles": vehicles,
+                "share_percent": vehicles / demand * 100 if demand > 0 else 0.0,
+            })
+            owner_scale += PERIOD_EV_OWNER_SCALE[cat][safe_day][safe_period] * shares[cat]
         owner_scale *= scale_factor
 
         dominant_label = "无功能 POI"
@@ -603,8 +533,8 @@ def build_grid_demand_snapshot(
             "grid_id": gid,
             "lng": g["center_lng"],
             "lat": g["center_lat"],
-            "demand_index": demand_index,
-            "demand_rank": None,
+            "estimated_charging_vehicles": demand,
+            "demand_decomposition": decomposition,
             "poi_count": total_poi,
             "poi_counts": counts,
             "sample_pois": poi_names_by_grid[gid],
@@ -614,16 +544,21 @@ def build_grid_demand_snapshot(
             "estimated_owner_scale": round(owner_scale, 2),
         }
 
-    sorted_scores = sorted(scores_list, reverse=True)
-    district_mean = round(sum(scores_list) / len(scores_list), 1) if scores_list else None
-    rank_by_score: dict[float, int] = {}
-    for idx, val in enumerate(sorted_scores):
-        rank_by_score.setdefault(val, idx + 1)
-    for detail in details_by_grid_id.values():
-        detail["demand_rank"] = rank_by_score[detail["demand_index"]]
+    ranked = sorted(details_by_grid_id.values(), key=lambda item: -item["estimated_charging_vehicles"])
+    previous = None
+    rank = 0
+    for position, detail in enumerate(ranked, 1):
+        demand = detail["estimated_charging_vehicles"]
+        if demand != previous:
+            rank = position
+            previous = demand
+        detail["demand_rank"] = rank
+        detail["demand_index"] = demand / global_peak * 100 if global_peak else 0.0
+    district_mean = round(sum(item["demand_index"] for item in ranked) / len(ranked), 1)
 
-    return {
+    snapshot = _DemandSnapshot({
         "ok": True,
+        "global_peak": global_peak,
         "day_type": safe_day,
         "time_period": safe_period,
         "hex_side_length_m": safe_side_m,
@@ -631,7 +566,9 @@ def build_grid_demand_snapshot(
         "total_grid_count": len(grids),
         "district_mean_index": district_mean,
         "details_by_grid_id": details_by_grid_id,
-    }
+    })
+    snapshot.spatial_buckets = spatial_buckets
+    return snapshot
 
 
 _MAX_CACHED_SNAPSHOTS = 16
@@ -727,15 +664,7 @@ def find_grid_containing_point(
     region: str | None = None,
 ) -> str | None:
     """查找包含指定 WGS84 坐标点的六边形网格编号（对齐研究区 analysis_grid_side_m）。"""
-    effective_region, _, side_m, _ = _resolve_effective_region(region)
-    boundary = _read_json_asset("boundary", effective_region)
-    grids = generate_weidu_hex_grid(boundary, side_m)
-    pt = (lng, lat)
-    for g in grids:
-        min_lng, min_lat, max_lng, max_lat = g["bbox"]
-        if lng < min_lng or lng > max_lng or lat < min_lat or lat > max_lat:
-            continue
-        if _point_in_ring(pt, g["ring"]):
-            return g["grid_id"]
-    _ = scenario
-    return None
+    snapshot = get_scenario_demand_snapshot(scenario, region=region)
+    if not isinstance(snapshot, _DemandSnapshot):
+        return None
+    return _locate_grid(snapshot.spatial_buckets, lng, lat)

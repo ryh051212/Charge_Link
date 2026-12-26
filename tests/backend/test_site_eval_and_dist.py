@@ -72,3 +72,13 @@ def test_dist_static_hosting_and_api_404_isolation(tmp_path, monkeypatch):
     api_missing = client.get("/api/not-exists")
     assert api_missing.status_code == 404
     assert "接口不存在" in api_missing.json()["error"]
+
+    # 缺失的 /assets/*.js 与静态扩展名必须返回 404（禁止回退成 200 text/html）
+    missing_chunk = client.get("/assets/stale-chunk-abc123.js")
+    assert missing_chunk.status_code == 404
+    assert "text/html" not in missing_chunk.headers.get("content-type", "")
+    assert "静态资源不存在" in missing_chunk.json()["error"]
+
+    missing_css = client.get("/missing-style.css")
+    assert missing_css.status_code == 404
+    assert "text/html" not in missing_css.headers.get("content-type", "")

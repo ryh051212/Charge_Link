@@ -102,7 +102,6 @@ test('选址切入工作台并同步选站时，每个标记只更新一次，�
     isSitesTab: computed(() => tab.value === 'sites'),
     isInboxTab: computed(() => tab.value === 'inbox'),
     getSiteSelectionContext: () => ({ hasSavedRange: hasSavedRange.value }),
-    getSiteShowServiceVoronoi: () => false,
     dayType: () => 'weekday',
     timePeriod: () => 'morning',
     activeMeasureTool: () => '',

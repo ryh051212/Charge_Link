@@ -4,7 +4,7 @@ import math
 from typing import Any
 
 from fastapi import APIRouter, Query
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 from backend.ai import build_weighted_siting_inputs
 from backend.city3d_clip import clip_local_city3d_scene
@@ -407,11 +407,50 @@ def read_station_service_annotations(region: str | None = Query(default=None)) -
 @router.get("/api/service-voronoi")
 def read_service_voronoi(
     scenario: str = "weekday_morning",
+    mode: str = Query(default="travel_time", description="泰森口径：travel_time（S07 10分钟纯车程）或 capability（S08 15分钟含排队离线估算）"),
     region: str | None = Query(default=None),
 ) -> Response:
-    """按查询参数 ?scenario=...&region=... 读取 S07 10 分钟路网泰森分区 JSON。"""
-    asset_key = resolve_scenario_asset_key("serviceVoronoi", scenario, "weekday_morning")
-    return serve_region_asset(region, asset_key, JSON_MEDIA_TYPE)
+    """按查询参数 ?scenario=...&mode=...&region=... 读取 S07 纯车程或 S08 能力加权泰森分区 JSON。"""
+    cleaned_mode = (mode or "travel_time").strip().lower()
+    if cleaned_mode not in ("travel_time", "capability"):
+        return JSONResponse(status_code=400, content={"error": "不支持的泰森口径 mode，仅支持 travel_time 或 capability"})
+
+    if cleaned_mode == "travel_time":
+        asset_key = resolve_scenario_asset_key("serviceVoronoi", scenario, "weekday_morning")
+        return serve_region_asset(region, asset_key, JSON_MEDIA_TYPE)
+
+    asset_key = resolve_scenario_asset_key("serviceVoronoiCapability", scenario, "weekday_morning")
+    file_path, rel_path, error_msg = resolve_region_asset_info(region, asset_key)
+    if error_msg and file_path is None:
+        return JSONResponse(status_code=404, content={"error": error_msg})
+    if file_path is None or not file_path.is_file():
+        return JSONResponse(status_code=404, content={"error": f"当前研究区未配置能力加权泰森资产：{rel_path or asset_key}"})
+
+    try:
+        payload = json.loads(file_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return JSONResponse(status_code=500, content={"error": f"读取能力加权泰森资产失败：{exc}"})
+
+    if isinstance(payload, dict):
+        meta = dict(payload.get("metadata") or {})
+        # 核对并修正 S08 旧字段 coveredCells10Min（实际阈值为 15 分钟），避免下游误把 15 分钟结果当 10 分钟展示
+        legacy_cells = meta.pop("coveredCells10Min", None)
+        if legacy_cells is not None:
+            meta.setdefault("coveredCells15Min", legacy_cells)
+            meta["coveredCellsInThreshold"] = legacy_cells
+        meta["mode"] = "capability"
+        meta["basis"] = "capability"
+        meta["travelTimeLimitMin"] = int(meta.get("travelTimeLimitMin") or 15)
+        meta["queueTimeIncluded"] = True
+        meta["offlineEstimate"] = True
+        meta["thresholdLabel"] = "15 分钟、含排队、离线估算"
+        payload["metadata"] = meta
+
+    return Response(
+        content=json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+        status_code=200,
+        media_type=JSON_MEDIA_TYPE,
+    )
 
 
 @router.get("/api/site-selection")
@@ -425,6 +464,28 @@ def read_site_selection(
 
 
 _OPTIONAL_CITY3D_LAYERS = frozenset({"landmarks", "road_labels", "water_labels", "landuse", "mask"})
+
+
+def _serve_city_model(key: str, label: str) -> Response:
+    path = resolve_region_asset_file("weidu", key)
+    if path is None or not path.is_file():
+        return JSONResponse(status_code=404, content={"error": f"未找到{label}模型"})
+    return FileResponse(path, media_type="model/gltf-binary")
+
+
+@router.get("/api/city3d/weidu/xcu.glb")
+def read_xcu_campus() -> Response:
+    return _serve_city_model("xcuCampus", "许昌学院")
+
+
+@router.get("/api/city3d/weidu/streets.glb")
+def read_street_kit() -> Response:
+    return _serve_city_model("streetKit", "街景")
+
+
+@router.get("/api/city3d/weidu/ev-kit.glb")
+def read_ev_kit() -> Response:
+    return _serve_city_model("evKit", "车辆与充电桩")
 
 
 @router.get("/api/city3d/layer")

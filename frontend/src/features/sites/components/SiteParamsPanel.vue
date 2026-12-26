@@ -4,9 +4,11 @@ import {
   LAND_ACQUISITION_MODES,
   SITE_SEARCH_RADIUS_OPTIONS,
   SITE_STATION_CLEARANCE_OPTIONS,
+  SITING_MODE_OPTIONS,
   STATION_POWER_OPTIONS,
   STATION_TIER_OPTIONS,
 } from '../models/siteSelection.js'
+import { ACCESS_CHANNEL_OPTIONS, HIGH_DEMAND_PERCENTILE_OPTIONS } from '../../service/models/twoStepAccess.js'
 
 // 集成式选址与建站参数面板：
 // 将原 4 张分散彩色卡片收敛为两页签统一工作区，保持单一主色与清晰层次：
@@ -23,6 +25,9 @@ const props = defineProps({
   maxBudgetWan: { type: Number, default: null },
   maxTransformerKva: { type: Number, default: null },
   maxQueueMinutes: { type: Number, default: null },
+  sitingMode: { type: String, default: 'capacity_gap' },
+  highDemandPercentile: { type: Number, default: 0.75 },
+  accessChannel: { type: String, default: 'combined' },
   rejectedCandidates: { type: Array, default: () => [] },
   solverComparison: { type: Object, default: null },
   decisionImpact: { type: Object, default: null },
@@ -49,6 +54,9 @@ const emit = defineEmits([
   'change-max-transformer-kva',
   'change-max-queue-minutes',
   'reset-solver-constraints',
+  'change-siting-mode',
+  'change-high-demand-percentile',
+  'change-access-channel',
   'change-contour-view-mode',
 ])
 
@@ -56,6 +64,8 @@ const TIER_SUB_LABELS = {
   micro: '社区补盲',
   standard: '标准主力',
   hub: '商圈超充',
+  ac_community: '慢充刚需',
+  mixed_standard: '快慢兼顾',
 }
 
 const COOP_SUB_LABELS = {
@@ -79,12 +89,19 @@ const activeStationConfig = computed(() => (
   props.stationConfig || props.postImpact?.stationConfig || props.candidate?.stationConfig || {
     tier: 'standard',
     tierLabel: '标准中型站',
+    chargeMode: 'dc',
     gunCount: 10,
     gunPowerKw: 120,
     totalPowerKw: 1200,
     transformerKva: 800,
     requiredAreaM2: 380,
   }
+))
+
+const activePowerOptions = computed(() => (
+  activeStationConfig.value?.chargeMode === 'ac'
+    ? [7]
+    : STATION_POWER_OPTIONS.filter(kw => kw >= 60)
 ))
 
 function stepGunCount(delta) {
@@ -350,6 +367,15 @@ const constraintRows = computed(() => {
 const solverSummary = computed(() => {
   const rejected = props.rejectedCandidates?.length || 0
   const comp = props.solverComparison
+  if (comp?.boundedCapacity || comp?.exactProvenOptimal === false) {
+    return {
+      tone: 'is-neutral',
+      text: rejected > 0
+        ? `已拦截 ${rejected} 处 · 有限容量贪心可行解（未证明全局最优）`
+        : '有限容量贪心可行解（受单站能力限额，未证明全局最优）',
+      badge: '有限容量·贪心',
+    }
+  }
   if (comp?.isGreedyOptimal) {
     return {
       tone: 'is-optimal',
@@ -442,16 +468,21 @@ const solverSummary = computed(() => {
             <span>{{ activeStationConfig.gunCount }} 枪</span>
             <button type="button" class="sp-step-btn" :disabled="activeStationConfig.gunCount >= 32" @click="stepGunCount(2)">+</button>
           </div>
-          <div class="sp-kw-seg" role="group" aria-label="单枪功率">
+          <div
+            class="sp-kw-seg"
+            :style="{ gridTemplateColumns: `repeat(${activePowerOptions.length}, minmax(0, 1fr))` }"
+            role="group"
+            aria-label="单枪功率"
+          >
             <button
-              v-for="kw in STATION_POWER_OPTIONS"
+              v-for="kw in activePowerOptions"
               :key="kw"
               type="button"
               class="sp-kw-btn"
               :class="{ 'is-active': activeStationConfig.gunPowerKw === kw }"
               @click="selectGunPower(kw)"
             >
-              {{ kw }}kW
+              {{ kw === 7 ? '7kW 交流慢充' : `${kw}kW` }}
             </button>
           </div>
         </div>
@@ -667,6 +698,71 @@ const solverSummary = computed(() => {
           <span>默认红线</span>
           {{ exclusionSummary }}
         </p>
+      </section>
+
+      <!-- 2.15 供需闭环口径与高需分位门槛（CL-RFC-17：默认 E2SFCA 能力缺口 + P75，保留车程对照） -->
+      <section class="sp-group" aria-label="选址缺口口径与高需门槛">
+        <div class="sp-group-head">
+          <h4 class="sp-group-title">缺口口径与五类 G 门槛</h4>
+          <span class="sp-group-hint">{{ props.sitingMode === 'capacity_gap' ? 'E2SFCA' : '车程对照' }}</span>
+        </div>
+
+        <div class="sp-contour-seg" role="radiogroup" aria-label="选址缺口口径">
+          <button
+            v-for="opt in SITING_MODE_OPTIONS"
+            :key="opt.key"
+            type="button"
+            role="radio"
+            class="sp-contour-btn"
+            :class="{ 'is-active': props.sitingMode === opt.key }"
+            :aria-checked="props.sitingMode === opt.key"
+            @click="emit('change-siting-mode', opt.key)"
+          >
+            {{ opt.shortLabel }}
+          </button>
+        </div>
+
+        <div class="sp-field">
+          <div class="sp-field-head">
+            <span class="sp-label">快慢充五类 G 视角</span>
+            <span class="sp-val-text">{{ props.accessChannel === 'dc' ? '直流快充' : (props.accessChannel === 'ac' ? '交流慢充' : '快+慢综合') }}</span>
+          </div>
+          <div class="sp-contour-seg" role="radiogroup" aria-label="快慢充五类 G 视角">
+            <button
+              v-for="opt in ACCESS_CHANNEL_OPTIONS"
+              :key="opt.key"
+              type="button"
+              role="radio"
+              class="sp-contour-btn"
+              :class="{ 'is-active': props.accessChannel === opt.key }"
+              :aria-checked="props.accessChannel === opt.key"
+              @click="emit('change-access-channel', opt.key)"
+            >
+              {{ opt.shortLabel }}
+            </button>
+          </div>
+        </div>
+
+        <div class="sp-field">
+          <div class="sp-field-head">
+            <span class="sp-label">高需门槛分位（G1/G2）</span>
+            <span class="sp-val-text">P{{ Math.round(props.highDemandPercentile * 100) }}</span>
+          </div>
+          <div class="sp-ticks" role="radiogroup" aria-label="高需门槛分位选择">
+            <button
+              v-for="opt in HIGH_DEMAND_PERCENTILE_OPTIONS"
+              :key="opt.value"
+              type="button"
+              role="radio"
+              class="sp-tick"
+              :class="{ 'is-hit': Math.abs(props.highDemandPercentile - opt.value) < 1e-6 }"
+              :aria-checked="Math.abs(props.highDemandPercentile - opt.value) < 1e-6"
+              @click="emit('change-high-demand-percentile', opt.value)"
+            >
+              P{{ Math.round(opt.value * 100) }}
+            </button>
+          </div>
+        </div>
       </section>
 
       <!-- 2.2 求解硬约束（同行内联预设 + 单主色滑块 + 合并余量读数） -->

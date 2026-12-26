@@ -1,5 +1,13 @@
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { createDefault3DConfig } from '../models/map3dStyle.js'
+import { summarizeDemandServiceGaps } from '../models/gridDemand.js'
+import {
+  compareWhatIfAgainstBaseline,
+  DEFAULT_WHAT_IF_PARAMS,
+  isWhatIfActive,
+  normalizeWhatIfParams,
+} from '../models/demandScenario.js'
+import { resolve3DLeftIslandState, resolve3DStationFocusView } from '../models/scene3dWorkspaceState.js'
 import { fetchCollabSurveys } from '../../auth/api/errorReportsApi.js'
 import { getTimePeriodHourRange } from '../../service/models/serviceHourlyCurve.js'
 
@@ -16,7 +24,11 @@ export function createServiceMapContext() {
     stationVoronoiAnalysis: null,
     stationRoadAnnotations: null,
     serviceMapMode: 'partition',
-    voronoiMode: 'single',
+    roadLayerVisible: false,
+    serviceGridMetric: 'sat',
+    selectedServiceGridId: '',
+    voronoiBasis: 'travel_time',
+    capabilityVoronoiAvailable: false,
     voronoiMeta: null,
     visibleServiceStatusKeys: ['available', 'unavailable', 'review'],
     basemapStyle: 'whitesmoke',
@@ -25,10 +37,10 @@ export function createServiceMapContext() {
 }
 
 export function useMap3DAndView({
-  activeTab, selectTab, regionEpoch, authUser, opsActive, opsShell,
+  activeTab, selectTab, activeRegionId, regionEpoch, authUser, opsActive, opsShell,
   dayType, timePeriod, analysisHour, defaults, activeMeasureTool,
-  demandMapRef, serviceMapContext, gridPanelContext,
-  siteWorkspace: { siteDrawerOpen, siteInspectedImpact, siteShowRightDrawer, siteLayerState, runAtlasBufferScan },
+  demandMapRef, serviceMapContext, gridPanelContext, demandTwoStepAccess = null,
+  siteWorkspace: { siteDrawerOpen, siteInspectedImpact, siteShowRightDrawer, siteLayerState, runAtlasBufferScan, handleJumpToSitingWithParams },
 }) {
   // 服务监控专用：点击「刷新」按钮递增的序号，供后续 S1–S4 面板监听重算或重载数据
   const serviceRefreshCount = ref(0)
@@ -90,19 +102,35 @@ export function useMap3DAndView({
     demandMapRef.value?.focusServiceStation?.(station)
   }
 
-  // 点击「监控告警」中的拥堵路段项：切至「道路耗时」视图并飞往对应瓶颈路段
+  // 点击「监控告警」中的拥堵路段项：独立开启道路耗时图层并飞往对应瓶颈路段，不切走主视图
   function handleFocusServiceRoad(roadSummary) {
-    demandMapRef.value?.setServiceMapMode?.('travel_time')
+    demandMapRef.value?.setRoadLayerVisible?.(true)
     demandMapRef.value?.focusRoad?.(roadSummary)
   }
 
-  // 左侧悬浮岛「图层视图」联动控制地图模式、泰森分区、站点显隐、底图与 3D 建筑
+  // 左侧悬浮岛「图层视图」联动控制地图模式、道路叠加图层、网格保障指标、站点显隐、底图与 3D 建筑
   function handleChangeServiceMapMode(modeKey) {
     demandMapRef.value?.setServiceMapMode?.(modeKey)
   }
 
-  function handleChangeVoronoiMode(modeKey) {
-    demandMapRef.value?.setVoronoiMode?.(modeKey)
+  function handleToggleServiceRoadLayer(forceValue) {
+    if (typeof forceValue === 'boolean') {
+      demandMapRef.value?.setRoadLayerVisible?.(forceValue)
+    } else {
+      demandMapRef.value?.toggleRoadLayerVisibility?.()
+    }
+  }
+
+  function handleChangeServiceGridMetric(metricKey) {
+    demandMapRef.value?.setServiceGridMetric?.(metricKey)
+  }
+
+  function handleSelectServiceGrid(gridId) {
+    demandMapRef.value?.selectServiceGrid?.(gridId)
+  }
+
+  function handleChangeVoronoiBasis(basisKey) {
+    demandMapRef.value?.setVoronoiBasis?.(basisKey)
   }
 
   function handleToggleServiceStatusVisibility(statusKey) {
@@ -156,12 +184,213 @@ export function useMap3DAndView({
   const current3DPitch = ref(56)
   const demand3DDrawerOpen = ref(false)
 
+  // CL-RFC-19 & CL-RFC-24/27：统一双通道 E2SFCA 供需诊断真源（未就绪或非基准尺度自动降级格内快照）与 2D/3D 状态机
+  const baselineDemandGapSummary = computed(() => summarizeDemandServiceGaps(
+    gridPanelContext.value?.demandSnapshot,
+    { twoStepAccessResult: demandTwoStepAccess?.value || null },
+  ))
+  const whatIfParams = ref({ ...DEFAULT_WHAT_IF_PARAMS })
+  const whatIfActive = computed(() => activeTab.value === 'demand' && isWhatIfActive(whatIfParams.value))
+  const whatIfComparison = computed(() => {
+    if (!whatIfActive.value) return null
+    const baselineSnapshot = gridPanelContext.value?.demandSnapshot || null
+    if (!baselineSnapshot) return null
+    const accessBundle = demandTwoStepAccess?.value || null
+    return compareWhatIfAgainstBaseline({
+      baselineSnapshot,
+      baselineGapSummary: baselineDemandGapSummary.value,
+      baselineTwoStepAccess: accessBundle?.twoStepAccess || null,
+      whatIfParams: whatIfParams.value,
+      stations: accessBundle?.stations || serviceMapContext.value?.stations || [],
+      stationMinutesByGrid: accessBundle?.stationMinutesByGrid || null,
+      dayType: dayType.value,
+      timePeriod: timePeriod.value,
+      reliabilityById: accessBundle?.reliabilityById || null,
+      trafficFactor: accessBundle?.trafficFactor ?? 1,
+      isBaselineScale: gridPanelContext.value?.isBaselineScale !== false,
+    })
+  })
+  // What-If 推演结果仅用于需求页地图与左岛/右抽屉对照，绝不回写全局 siteDemand / 服务页 / 选址页基线
+  const demandGapSummary = computed(() => whatIfComparison.value?.whatIfGapSummary || baselineDemandGapSummary.value)
+  const demandWhatIfDegradedIds = computed(() => whatIfComparison.value?.degradedGridIds || [])
+  const demandMapMetric = ref('index')
+  const demandCurtainOpen = ref(false)
+  const demandActiveGapTier = ref('')
+
+  function handleChangeDemandMapMetric(nextMetric) {
+    demandMapMetric.value = nextMetric === 'gap' || nextMetric === 'charge_mix' ? nextMetric : 'index'
+  }
+
+  function handleUpdateWhatIfParams(patch) {
+    whatIfParams.value = normalizeWhatIfParams({
+      ...whatIfParams.value,
+      ...(patch && typeof patch === 'object' ? patch : {}),
+    })
+    if (isWhatIfActive(whatIfParams.value) && demandMapMetric.value === 'index') {
+      demandMapMetric.value = 'gap'
+    }
+  }
+
+  function handleResetWhatIfParams() {
+    whatIfParams.value = { ...DEFAULT_WHAT_IF_PARAMS }
+  }
+
+  // 切研究区时自动清零 What-If 推演沙盘，防止跨区串参
+  watch([activeRegionId, regionEpoch], () => {
+    whatIfParams.value = { ...DEFAULT_WHAT_IF_PARAMS }
+  })
+  const scene3DContext = shallowRef(null)
+  const is3DStationFocusView = ref(false)
+  const userPinnedLeftInStation = ref(false)
+  const last3DFocusedStationId = ref('')
+  const leftIslandAutoCollapsed = ref(false)
+
+  function reset3DStationWorkbenchState() {
+    scene3DContext.value = null
+    is3DStationFocusView.value = false
+    userPinnedLeftInStation.value = false
+    last3DFocusedStationId.value = ''
+    leftIslandAutoCollapsed.value = false
+  }
+
+  function sync3DLeftIslandState(focusedStationId = '') {
+    const next = resolve3DLeftIslandState({
+      is3DMode: Boolean(serviceMapContext.value?.is3DMode),
+      isStationFocusView: is3DStationFocusView.value,
+      focusedStationId,
+      prevStationId: last3DFocusedStationId.value,
+      userPinnedLeftInStation: userPinnedLeftInStation.value,
+    })
+    leftIslandAutoCollapsed.value = next.autoCollapsed
+    userPinnedLeftInStation.value = next.nextPinned
+    last3DFocusedStationId.value = next.nextStationId
+  }
+
+  function handleScene3DContextChange(ctx) {
+    if (!ctx || activeTab.value === 'inbox') return
+    scene3DContext.value = ctx
+    const focusedStation = ctx.focusedStation || null
+    const nextFocus = resolve3DStationFocusView({
+      is3DMode: Boolean(serviceMapContext.value?.is3DMode) && Boolean(ctx.active),
+      zoom: ctx.zoom,
+      hasFocusedStation: Boolean(focusedStation),
+      prevFocusView: is3DStationFocusView.value,
+    })
+    is3DStationFocusView.value = nextFocus
+    sync3DLeftIslandState(focusedStation?.stationId || '')
+    if (nextFocus && focusedStation && !demand3DDrawerOpen.value) {
+      demand3DDrawerOpen.value = true
+    }
+  }
+
+  function handleExpand3DLeftIsland() {
+    if (is3DStationFocusView.value) {
+      userPinnedLeftInStation.value = true
+      leftIslandAutoCollapsed.value = false
+    }
+  }
+
+  function handleToggleDemandCurtain(nextOpen) {
+    if (serviceMapContext.value?.is3DMode) {
+      demandCurtainOpen.value = false
+      return
+    }
+    const target = typeof nextOpen === 'boolean' ? nextOpen : !demandCurtainOpen.value
+    demandCurtainOpen.value = target
+    if (target) {
+      demandMapRef.value?.setDemandGridPoiCategory?.('')
+    }
+  }
+
+  function findGridSummaryById(gridId) {
+    const features = gridPanelContext.value?.rawHexGridWgs84?.features
+    if (!gridId || !Array.isArray(features)) return null
+    const hit = features.find(f => String(f?.properties?.gridId || '') === String(gridId))
+    if (!hit?.properties) return null
+    const p = hit.properties
+    return {
+      gridId: String(p.gridId),
+      sideLengthM: typeof p.sideLengthM === 'number' ? p.sideLengthM : null,
+      areaKm2: typeof p.areaKm2 === 'number' ? p.areaKm2 : null,
+      centerLng: typeof p.centerLng === 'number' ? p.centerLng : null,
+      centerLat: typeof p.centerLat === 'number' ? p.centerLat : null,
+    }
+  }
+
+  function handleSelectGapTier(tierId) {
+    const normalized = String(tierId || '')
+    if (!normalized || demandActiveGapTier.value === normalized) {
+      demandActiveGapTier.value = ''
+      return
+    }
+    demandActiveGapTier.value = normalized
+    if (demandMapMetric.value === 'index') {
+      demandMapMetric.value = 'gap'
+    }
+    if (!selectedGrid.value) {
+      const tier = demandGapSummary.value.tiers.find(t => t.id === normalized)
+      const firstSummary = tier?.firstGridId ? findGridSummaryById(tier.firstGridId) : null
+      if (firstSummary) void handleFocusGrid(firstSummary)
+    }
+  }
+
+  function handle3DSeekQueueTime(hour, minuteOfHour) {
+    demandMapRef.value?.seek3DQueueTime?.(hour, minuteOfHour)
+  }
+
+  function handle3DToggleQueuePlayback() {
+    demandMapRef.value?.toggle3DQueuePlayback?.()
+  }
+
+  function handle3DToggleTrafficPaused() {
+    demandMapRef.value?.toggle3DTrafficPaused?.()
+  }
+
+  function handle3DSetTopView() {
+    demandMapRef.value?.set3DTopView?.()
+  }
+
+  function handle3DReturnToDistrict() {
+    demandMapRef.value?.return3DToDistrict?.()
+  }
+
+  function handle3DCloseStationDetail() {
+    demandMapRef.value?.close3DStationDetail?.()
+  }
+
+  function handle3DSelectBay(stationId, bayNumber) {
+    demandMapRef.value?.select3DBay?.(stationId, bayNumber)
+  }
+
+  const show3DQueueBottomBar = computed(() => (
+    Boolean(serviceMapContext.value?.is3DMode)
+    && activeTab.value !== 'inbox'
+    && (activeRegionId?.value || 'weidu') === 'weidu'
+    && Boolean(scene3DContext.value?.simulationActive)
+  ))
+
+  // 2D ⇄ 3D 互斥守卫：进 3D 关闭 2D 卷帘（保留 selectedGrid / demandActiveGapTier 供退回 2D 恢复）
   watch(
     () => Boolean(serviceMapContext.value?.is3DMode),
     (in3D) => {
       demand3DDrawerOpen.value = in3D
+      if (in3D) {
+        demandCurtainOpen.value = false
+      } else {
+        reset3DStationWorkbenchState()
+      }
     },
   )
+
+  // 切研究区或切主导航自动重置临时状态并清理临时 POI 高亮（含 What-If 推演沙盘，防止切回需求页后隐身生效）
+  watch([activeTab, regionEpoch], () => {
+    demandCurtainOpen.value = false
+    demandActiveGapTier.value = ''
+    demandMapMetric.value = 'index'
+    whatIfParams.value = { ...DEFAULT_WHAT_IF_PARAMS }
+    reset3DStationWorkbenchState()
+    demandMapRef.value?.setDemandGridPoiCategory?.('')
+  })
 
   const showDemandRightDrawer = computed(() => (
     Boolean(selectedGrid.value) || (Boolean(serviceMapContext.value?.is3DMode) && demand3DDrawerOpen.value)
@@ -170,8 +399,7 @@ export function useMap3DAndView({
   const showStandalone3DDesignDrawer = computed(() => {
     if (activeTab.value === 'demand' || activeTab.value === 'inbox') return false
     if (!serviceMapContext.value?.is3DMode || !demand3DDrawerOpen.value) return false
-    if (activeTab.value === 'monitoring' && serviceMapContext.value?.selectedStation) return false
-    if (activeTab.value === 'sites' && siteShowRightDrawer.value) return false
+    if (activeTab.value === 'sites' && siteShowRightDrawer.value && !is3DStationFocusView.value) return false
     return true
   })
 
@@ -268,14 +496,35 @@ export function useMap3DAndView({
     selectedGrid.value = gridInfo || null
   }
 
-  function openDemandGridAnalysis(nextTab) {
+  function openDemandGridAnalysis(target) {
+    const nextTab = typeof target === 'string' ? target : target?.tab
     const grid = selectedGrid.value
     if (!Number.isFinite(grid?.centerLng) || !Number.isFinite(grid?.centerLat)) return
     if (nextTab !== 'monitoring' && nextTab !== 'sites') return
 
     demandGridOrigin.value = grid
+    if (nextTab === 'sites' && typeof handleJumpToSitingWithParams === 'function') {
+      const gridBalance = demandGapSummary.value?.byGridId instanceof Map
+        ? demandGapSummary.value.byGridId.get(grid.gridId)
+        : null
+      const recommendedChannel = (typeof target === 'object' && target?.recommendedChannel)
+        || gridBalance?.recommendedStationType
+        || ''
+      handleJumpToSitingWithParams({
+        focusGridId: (typeof target === 'object' && target?.focusGridId) || grid.gridId,
+        coordinates: [grid.centerLng, grid.centerLat],
+        recommendedChannel,
+        dayType: (typeof target === 'object' && target?.dayType) || dayType.value,
+        timePeriod: (typeof target === 'object' && target?.timePeriod) || timePeriod.value,
+      })
+      return
+    }
+
     selectTab(nextTab)
-    if (nextTab === 'monitoring') demandMapRef.value?.setVoronoiMode('voronoi')
+    if (nextTab === 'monitoring') {
+      demandMapRef.value?.setServiceMapMode?.('grid_coverage')
+      if (grid?.gridId) demandMapRef.value?.selectServiceGrid?.(grid.gridId)
+    }
   }
 
   function returnToDemandGrid() {
@@ -283,6 +532,12 @@ export function useMap3DAndView({
     if (!grid) return
     selectTab('demand')
     demandMapRef.value?.focusGrid(grid)
+  }
+
+  // 从服务监控跳转新增选址时先清掉此前残留的需求网格来源条，避免跨源串上下文
+  function handleJumpServiceToSiting(params) {
+    demandGridOrigin.value = null
+    handleJumpToSitingWithParams?.(params)
   }
 
   function scanAroundDemandGrid() {
@@ -299,6 +554,14 @@ export function useMap3DAndView({
   // 【步骤 C1：左侧电站「定位」→ 地图飞行】调用 DemandMapCard 暴露的 focusStation，把视角飞到指定充电站坐标
   function handleFocusStation(station) {
     demandMapRef.value?.focusStation(station)
+  }
+
+  function handleHoverStation(station) {
+    demandMapRef.value?.highlightDemandStation(station)
+  }
+
+  function handleSelectGridPoiCategory(categoryId) {
+    demandMapRef.value?.setDemandGridPoiCategory(categoryId)
   }
 
   // 热点定位恢复网格显示，选中后打开格内信息页。
@@ -339,16 +602,92 @@ export function useMap3DAndView({
     settingsOpen.value = false
     // 同步清空地图选中的网格高亮、POI 勾选筛选、边长与测量标注
     selectGrid(null)
+    demandActiveGapTier.value = ''
+    demandMapMetric.value = 'index'
+    whatIfParams.value = { ...DEFAULT_WHAT_IF_PARAMS }
     activeMeasureTool.value = ''
     demandMapRef.value?.clearMeasurements?.()
     demandMapRef.value?.resetDemandFilters?.()
   }
 
+  // 从网格保障抽屉点击某座可达站 → 切回单站服务区并聚焦该站
+  function handleJumpServiceGridToStation(item) {
+    const station = item?.station
+      || serviceMapContext.value?.stations?.find(st => String(st.id) === String(item?.stationId || ''))
+      || null
+    demandMapRef.value?.selectServiceGrid?.('')
+    demandMapRef.value?.setServiceMapMode?.('partition')
+    if (station) demandMapRef.value?.focusServiceStation?.(station)
+  }
+
+  function handleJumpServiceGridToDemand(detail) {
+    if (!detail?.gridId) return
+    const summary = findGridSummaryById(detail.gridId) || {
+      gridId: detail.gridId,
+      centerLng: detail.centerLng,
+      centerLat: detail.centerLat,
+    }
+    demandMapRef.value?.selectServiceGrid?.('')
+    selectTab('demand')
+    nextTick(() => {
+      demandMapRef.value?.focusGrid?.(summary, { showGrid: true })
+    })
+  }
+
+  function handleJumpServiceGridToSiting(detail) {
+    if (!detail?.gridId) return
+    demandMapRef.value?.selectServiceGrid?.('')
+    demandGridOrigin.value = null
+    handleJumpToSitingWithParams?.({
+      focusGridId: detail.gridId,
+      coordinates: (typeof detail.centerLng === 'number' && typeof detail.centerLat === 'number')
+        ? [detail.centerLng, detail.centerLat]
+        : null,
+      dayType: dayType.value,
+      timePeriod: timePeriod.value,
+    })
+  }
+
+  const workbench = {
+    demandGapSummary,
+    demandMapMetric,
+    demandCurtainOpen,
+    demandActiveGapTier,
+    whatIfParams,
+    whatIfActive,
+    whatIfComparison,
+    demandWhatIfDegradedIds,
+    scene3DContext,
+    is3DStationFocusView,
+    leftIslandAutoCollapsed,
+    show3DQueueBottomBar,
+    handleScene3DContextChange,
+    handleChangeDemandMapMetric,
+    handleUpdateWhatIfParams,
+    handleResetWhatIfParams,
+    handleToggleDemandCurtain,
+    handleSelectGapTier,
+    handleExpand3DLeftIsland,
+    handle3DSeekQueueTime,
+    handle3DToggleQueuePlayback,
+    handle3DToggleTrafficPaused,
+    handle3DSetTopView,
+    handle3DReturnToDistrict,
+    handle3DCloseStationDetail,
+    handle3DSelectBay,
+    handleJumpServiceToSiting,
+    handleJumpServiceGridToStation,
+    handleJumpServiceGridToDemand,
+    handleJumpServiceGridToSiting,
+  }
+
   return {
+    workbench,
     serviceRefreshCount, serviceRefreshing, settingsOpen, selectedGrid, demandGridOrigin,
     demandGridDrawerRef, demandCurveRef, serviceCurveRef, selectedStationSurvey, clearServiceStation,
     handleClickOutsideStudyArea, handleFocusServiceStation, handleFocusServiceRoad,
-    handleChangeServiceMapMode, handleChangeVoronoiMode, handleToggleServiceStatusVisibility,
+    handleChangeServiceMapMode, handleToggleServiceRoadLayer, handleChangeServiceGridMetric, handleSelectServiceGrid,
+    handleChangeVoronoiBasis, handleToggleServiceStatusVisibility,
     handleSelectServiceBasemap, handleToggleService3D, handleSelectSearchSuggestion,
     handleChangeHexSide, handleToggleBoundary, handleToggleHexGrid, handleToggleStations,
     handleTogglePoiAll, handleTogglePoiCategory, handleCloseDemandDrawer, map3DConfig, current3DPitch,
@@ -356,7 +695,8 @@ export function useMap3DAndView({
     handleUpdate3DPitch, handleApply3DCameraPreset, handleReset3DConfig, handleOpenFull24hGridView,
     handleOpenFull24hStationView, refreshServiceView, handleServiceMapContext, toggleSettings,
     selectGrid, openDemandGridAnalysis, returnToDemandGrid, scanAroundDemandGrid,
-    handlePanelContextChange, handleFocusStation, handleFocusGrid, handleRetryPois, handleRetryStations,
+    handlePanelContextChange, handleFocusStation, handleHoverStation, handleSelectGridPoiCategory,
+    handleFocusGrid, handleRetryPois, handleRetryStations,
     exportAnalysis, resetFilters,
   }
 }

@@ -1,14 +1,11 @@
-import {
-  buildServiceHourlySeries,
-  normalizeHourIndex,
-} from './serviceHourlyCurve.js'
+import { normalizeHourIndex } from './serviceHourlyCurve.js'
 import {
   estimateStationLoadPct,
   parseOpeningHoursMask,
 } from './serviceLiveStatus.js'
 
 // 单站逐枪 5 态监控与基于 S04 的轻量数字孪生仿真状态机（纯函数、无 DOM/Vue 副作用）：
-// 1. 复用 S02 分时负荷与 S04 交直流枪数、额定功率、容量上限、可用率与营业时段；
+// 1. 复用传入的分时负荷与 S04 交直流枪数、额定功率、容量上限、可用率与营业时段；
 // 2. 使用确定性伪随机种子推进状态机（在充 / 空闲 / 占位 / 故障 / 失联），保证同一情景与操作可复现；
 // 3. 严格区分缺失值 null（无在充车时的平均 SOC、未知枪数、异常枪功率）与已知零值 0（空闲/占位输出 0 kW）。
 
@@ -487,10 +484,8 @@ export function createStationTwinState({
   const isUnavailable = station?.statusKey === 'unavailable' || station?.publicAccess === false
   const stationOpen = !isUnavailable && currentOpen !== false
 
-  const baseSeries = buildServiceHourlySeries(safeDayType)
-  const baseLoadPct = typeof baseLoadPctOverride === 'number' && Number.isFinite(baseLoadPctOverride)
-    ? clamp(baseLoadPctOverride, 0, 100)
-    : (baseSeries.hours[safeHour]?.loadPct ?? 50)
+  // 单站独立演练没有全区站表，沿用孪生初始占用种子，不作为全区供需比。
+  const baseLoadPct = Number.isFinite(baseLoadPctOverride) ? clamp(baseLoadPctOverride, 0, 100) : 50
   const targetLoadPct = stationOpen
     ? estimateStationLoadPct(baseLoadPct, station?.availabilityRate)
     : null

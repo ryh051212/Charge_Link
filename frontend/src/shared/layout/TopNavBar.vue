@@ -110,12 +110,25 @@ const props = defineProps({
     type: String,
     default: 'weidu',
   },
+  allPeriodMode: {
+    type: Boolean,
+    default: false,
+  },
+  allPeriodLoading: {
+    type: Boolean,
+    default: false,
+  },
+  allPeriodStatusLabel: {
+    type: String,
+    default: '',
+  },
 })
 
 const emit = defineEmits([
   'select-tab',
   'change-day-type',
   'change-time-period',
+  'toggle-all-period',
   'toggle-settings',
   'export-analysis',
   'reset-filters',
@@ -334,12 +347,14 @@ const sliderProgressPercent = computed(() => {
 })
 
 function selectDayType(value) {
+  if (props.allPeriodMode) return
   if (value !== props.dayType) {
     emit('change-day-type', value)
   }
 }
 
 function handleTimeSliderInput(event) {
+  if (props.allPeriodMode) return
   const idx = Number(event.target.value)
   const matched = props.timePeriodOptions[idx]
   if (matched && matched.value !== props.timePeriod) {
@@ -348,6 +363,7 @@ function handleTimeSliderInput(event) {
 }
 
 function selectTimePeriod(value) {
+  if (props.allPeriodMode) return
   if (value !== props.timePeriod) {
     emit('change-time-period', value)
   }
@@ -589,9 +605,10 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="nav-center" aria-label="研究时段与空间测量工具">
-      <!-- 1. 左侧平铺时间条件：日型切换 + 4 节点拖拉时间滑轨 -->
+      <!-- 1. 左侧平铺时间条件：日型切换 + 4 节点拖拉时间滑轨（开启全时段综合时自动冻结） -->
       <RubberSegment
         class="day-capsule"
+        :class="{ 'is-period-locked': props.allPeriodMode }"
         role="radiogroup"
         aria-label="日型选择"
         equal-slots
@@ -602,7 +619,7 @@ onBeforeUnmount(() => {
 
       <div
         class="time-slider-control"
-        :class="{ 'is-monitoring': isMonitoringTab, 'is-sites': isSitesTab }"
+        :class="{ 'is-monitoring': isMonitoringTab, 'is-sites': isSitesTab, 'is-period-locked': props.allPeriodMode }"
         role="group"
         aria-label="一天时段拖拉滑动条"
       >
@@ -630,44 +647,61 @@ onBeforeUnmount(() => {
             type="range"
             class="time-range-input"
             aria-label="时段拖拉选择"
+            :disabled="props.allPeriodMode"
             :min="0"
             :max="Math.max(0, props.timePeriodOptions.length - 1)"
             :step="1"
             :value="activeTimeIndex"
             @input="handleTimeSliderInput"
           />
-  
         </div>
-        
-        
+
         <div class="time-nodes">
           <button
             v-for="option in props.timePeriodOptions"
             :key="option.value"
             type="button"
             class="time-node-btn"
+            :disabled="props.allPeriodMode"
             :class="{ 'is-active': props.timePeriod === option.value }"
             :aria-pressed="props.timePeriod === option.value"
             @click="selectTimePeriod(option.value)"
           >
             <span>{{ getTimeNodeLabel(option) }}</span>
           </button>
-
         </div>
-        
       </div>
-      
-      
+
+      <!-- 方案 1C：全时段综合冻结快照开关（隔离瞬时路况与短期封枪，三页共享路径 B 真源） -->
+      <button
+        type="button"
+        class="all-period-toggle-btn"
+        :class="{ 'is-active': props.allPeriodMode, 'is-loading': props.allPeriodLoading }"
+        :aria-pressed="props.allPeriodMode"
+        :title="props.allPeriodMode
+          ? (props.allPeriodStatusLabel || '已锁定全 8 情景综合基线（路径 B 真源），点击恢复单时段动态浏览')
+          : '开启全时段综合锁定：基于 8 个代表性时段（工作日 5/28、周末 2/28）固定规划基线，隔离瞬时路况与短期封枪'"
+        @click="emit('toggle-all-period')"
+      >
+        <span class="ap-dot" aria-hidden="true"></span>
+        <span>{{ props.allPeriodMode ? (props.allPeriodLoading ? '聚合中…' : '全时段综合 · 已锁') : '全时段综合' }}</span>
+      </button>
+
       <span
-      
-        v-if="isMonitoringTab && props.roadScenario"
+        v-if="props.allPeriodMode && props.allPeriodStatusLabel && !props.allPeriodLoading"
+        class="all-period-status-chip"
+        role="status"
+      >
+        {{ props.allPeriodStatusLabel }}
+      </span>
+      <span
+        v-else-if="isMonitoringTab && props.roadScenario"
         class="road-scenario-pill"
         :class="`is-${props.roadScenario.tone}`"
         :title="props.roadScenario.note"
       >
         <span class="road-scenario-dot" aria-hidden="true"></span>
         <span>{{ props.roadScenario.label }}</span>
-        
       </span>
     </div>
     
@@ -2047,5 +2081,73 @@ onBeforeUnmount(() => {
 
 :global(:root[data-theme="dark"]) .region-compare-entry {
   color: #60a5fa;
+}
+
+.is-period-locked {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.all-period-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(255, 255, 255, 0.72);
+  color: #334155;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+
+.all-period-toggle-btn:hover {
+  border-color: #2563eb;
+  color: #1d4ed8;
+}
+
+.all-period-toggle-btn.is-active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+}
+
+.all-period-toggle-btn .ap-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  opacity: 0.78;
+}
+
+.all-period-status-chip {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(37, 99, 235, 0.1);
+  color: #1d4ed8;
+  white-space: nowrap;
+}
+
+:global(:root[data-theme="dark"]) .all-period-toggle-btn {
+  background: rgba(39, 39, 42, 0.85);
+  border-color: rgba(255, 255, 255, 0.16);
+  color: #e4e4e7;
+}
+
+:global(:root[data-theme="dark"]) .all-period-toggle-btn.is-active {
+  background: #3b82f6;
+  border-color: #3b82f6;
+  color: #ffffff;
+}
+
+:global(:root[data-theme="dark"]) .all-period-status-chip {
+  background: rgba(59, 130, 246, 0.2);
+  color: #93c5fd;
 }
 </style>

@@ -14,10 +14,12 @@ import {
 } from './road-speed-model.mjs'
 import { buildSmoothIsochroneGeometry } from './voronoi-grid.mjs'
 import {
+  computeHexPoiWeightedCentroid,
   generateWeiduHexGrid,
   HEX_SIDE_DEFAULT_M,
   pointInPolygonRings,
 } from '../../frontend/src/features/map/models/hexGrid.js'
+import { PUBLIC_CHARGING_FACTOR } from '../../frontend/src/features/map/models/gridDemand.js'
 
 // 魏都区「新增选址」共享有向路网路由与实时可建性判别引擎：
 // 1. 统一定义魏都区 5 个互斥、全覆盖（182 格）的内部地理片区划分标准；
@@ -40,7 +42,9 @@ export const STATION_SNAP_MAX_M = 300
 export const CANDIDATE_SNAP_MAX_M = 350
 export const HEX_STRICT_SNAP_MAX_M = 450
 export const HEX_EXTENDED_SNAP_MAX_M = 1200
-export const ACCESS_CONNECTOR_SPEED_MPS = 10 / 3.6
+// 接入速度按小区/支路出车 15 km/h 标定（封顶 90s），替代此前偏失真的 10 km/h；仅作情景估算非实测遥测
+export const ACCESS_CONNECTOR_SPEED_MPS = 15 / 3.6
+export const MAX_CONNECTOR_SECONDS = 90
 export const MIN_EXISTING_STATION_CLEARANCE_M = 150
 export const DEFAULT_STATION_CLEARANCE_M = 200
 export const MAX_STATION_CLEARANCE_M = 500
@@ -907,18 +911,75 @@ export function buildSegmentIndex(edges, nodeCoordsMetric) {
   return segGrid
 }
 
-export function snapMetricPoint(px, py, maxDistM, segGrid, edges, { excludeMotorway = false } = {}) {
+// 无向 BFS 识别可通行路网的最大连通分量边集合，防止网格/站点吸附进断头路孤岛造成虚假盲区
+export function computeMainComponentEdgeSet(edges = []) {
+  const undir = new Map()
+  for (let i = 0; i < edges.length; i += 1) {
+    const e = edges[i]
+    if (!e) continue
+    let la = undir.get(e.aIdx)
+    if (!la) { la = []; undir.set(e.aIdx, la) }
+    la.push(e.bIdx)
+    let lb = undir.get(e.bIdx)
+    if (!lb) { lb = []; undir.set(e.bIdx, lb) }
+    lb.push(e.aIdx)
+  }
+  const compOf = new Map()
+  let bestComp = 0
+  let bestSize = 0
+  let cid = 0
+  for (const start of undir.keys()) {
+    if (compOf.has(start)) continue
+    cid += 1
+    const stack = [start]
+    compOf.set(start, cid)
+    let sz = 0
+    while (stack.length > 0) {
+      const u = stack.pop()
+      sz += 1
+      const nbrs = undir.get(u) || []
+      for (let k = 0; k < nbrs.length; k += 1) {
+        const v = nbrs[k]
+        if (!compOf.has(v)) {
+          compOf.set(v, cid)
+          stack.push(v)
+        }
+      }
+    }
+    if (sz > bestSize) {
+      bestSize = sz
+      bestComp = cid
+    }
+  }
+  const allowed = new Set()
+  for (let i = 0; i < edges.length; i += 1) {
+    const e = edges[i]
+    if (e && compOf.get(e.aIdx) === bestComp) allowed.add(i)
+  }
+  return allowed
+}
+
+export function snapMetricPoint(
+  px,
+  py,
+  maxDistM,
+  segGrid,
+  edges,
+  { excludeMotorway = false, allowedEdgeSet = null } = {},
+) {
   const candidates = segGrid.queryBoxRadius(px, py, maxDistM)
   let best = null
   for (const entry of candidates) {
     const seg = entry.item
-    if (excludeMotorway) {
-      const hasNonMotorway = seg.edgeIndices.some(idx => {
+    const hasValidEdge = seg.edgeIndices.some(idx => {
+      if (allowedEdgeSet && !allowedEdgeSet.has(idx)) return false
+      if (excludeMotorway) {
         const hw = edges[idx]?.highway || ''
-        return hw !== 'motorway' && hw !== 'motorway_link'
-      })
-      if (!hasNonMotorway) continue
-    }
+        if (hw === 'motorway' || hw === 'motorway_link') return false
+      }
+      return true
+    })
+    if (!hasValidEdge) continue
     const info = pointToSegmentInfo(px, py, seg.ax, seg.ay, seg.bx, seg.by)
     if (info.dist <= maxDistM && (!best || info.dist < best.distM)) {
       best = {
@@ -931,12 +992,14 @@ export function snapMetricPoint(px, py, maxDistM, segGrid, edges, { excludeMotor
     }
   }
   if (!best) return null
-  const validEdgeIndices = excludeMotorway
-    ? best.seg.edgeIndices.filter(idx => {
+  const validEdgeIndices = best.seg.edgeIndices.filter(idx => {
+    if (allowedEdgeSet && !allowedEdgeSet.has(idx)) return false
+    if (excludeMotorway) {
       const hw = edges[idx]?.highway || ''
-      return hw !== 'motorway' && hw !== 'motorway_link'
-    })
-    : best.seg.edgeIndices
+      if (hw === 'motorway' || hw === 'motorway_link') return false
+    }
+    return true
+  })
   const branches = validEdgeIndices.map(edgeIdx => {
     const edge = edges[edgeIdx]
     const f = edge.aIdx === best.seg.aIdx ? best.fraction : 1 - best.fraction
@@ -945,7 +1008,7 @@ export function snapMetricPoint(px, py, maxDistM, segGrid, edges, { excludeMotor
   const firstEdge = edges[validEdgeIndices[0]]
   return {
     distM: best.distM,
-    connectorSeconds: best.distM / ACCESS_CONNECTOR_SPEED_MPS,
+    connectorSeconds: Math.min(MAX_CONNECTOR_SECONDS, best.distM / ACCESS_CONNECTOR_SPEED_MPS),
     projectedWgs84: fromMeters([best.projX, best.projY]),
     wayId: firstEdge?.osmWayId ? String(firstEdge.osmWayId) : null,
     roadName: firstEdge?.roadName || null,
@@ -1019,6 +1082,104 @@ export function runReverseNodeCosts(targetSnap, router, scenarioKey, maxSec = MA
 
   reachedNodeCosts.byIncomingEdge = reachedIncomingEdgeCosts
   return reachedNodeCosts
+}
+
+/**
+ * 单源正向 Dijkstra：求从起点 originSnap 出发沿有向路网前往全图节点及各出边的最短车程，
+ * 严格遵守单行道方向与转向限制，用于「从本站出发前往备选站」3/6/9 分钟等时圈计算。
+ */
+export function runForwardNodeCosts(originSnap, router, scenarioKey, maxSec = MAX_EXPLORE_SEC) {
+  if (!originSnap) return null
+  const { routableEdges: edges, forwardAdj, nodeIdsStr, nodeCount, restrictions } = router
+  const keyStride = Math.max(65536, edges.length + 2)
+  const costs = new Map()
+  const heap = new MinHeap()
+  const reachedNodeCosts = new Float32Array(nodeCount)
+  reachedNodeCosts.fill(Infinity)
+  // 按「驶入出边」记录合法转向后的最短到达耗时，确保终点所在边严格遵守禁转约束
+  const reachedOutgoingEdgeCosts = new Float32Array(edges.length)
+  reachedOutgoingEdgeCosts.fill(Infinity)
+
+  for (const branch of originSnap.branches) {
+    const edge = edges[branch.edgeIdx]
+    const edgeTime = edge.secondsByScenario[scenarioKey]
+    const prevIdx = branch.fraction < 1 - 1e-6 ? branch.edgeIdx : -1
+    const key = edge.bIdx * keyStride + (prevIdx + 1)
+    const cost = (1 - branch.fraction) * edgeTime + originSnap.connectorSeconds
+    if (cost <= maxSec && cost < (costs.get(key) ?? Infinity)) {
+      costs.set(key, cost)
+      heap.push({ cost, nodeIdx: edge.bIdx, prevIdx })
+    }
+    // 起点正好吸附在有向边起点（fraction === 0）时，同步从起点 aIdx 无转向限制起播
+    if (branch.fraction <= 1e-6) {
+      const startKey = edge.aIdx * keyStride
+      const startCost = originSnap.connectorSeconds
+      if (startCost <= maxSec && startCost < (costs.get(startKey) ?? Infinity)) {
+        costs.set(startKey, startCost)
+        heap.push({ cost: startCost, nodeIdx: edge.aIdx, prevIdx: -1 })
+      }
+    }
+  }
+
+  while (heap.size > 0) {
+    const current = heap.pop()
+    const curKey = current.nodeIdx * keyStride + (current.prevIdx + 1)
+    if (current.cost !== costs.get(curKey)) continue
+
+    if (current.cost < reachedNodeCosts[current.nodeIdx]) {
+      reachedNodeCosts[current.nodeIdx] = current.cost
+    }
+
+    const outgoingIndices = forwardAdj?.[current.nodeIdx]
+    if (!outgoingIndices) continue
+    const nodeIdStr = nodeIdsStr[current.nodeIdx]
+    const inEdge = current.prevIdx >= 0 ? edges[current.prevIdx] : null
+    for (let i = 0; i < outgoingIndices.length; i += 1) {
+      const outIdx = outgoingIndices[i]
+      if (inEdge && !allowedTurn(restrictions, nodeIdStr, inEdge, outIdx, edges)) continue
+      if (current.cost < reachedOutgoingEdgeCosts[outIdx]) {
+        reachedOutgoingEdgeCosts[outIdx] = current.cost
+      }
+      const outEdge = edges[outIdx]
+      const total = current.cost + outEdge.secondsByScenario[scenarioKey]
+      if (total > maxSec) continue
+      const nextKey = outEdge.bIdx * keyStride + (outIdx + 1)
+      if (total < (costs.get(nextKey) ?? Infinity)) {
+        costs.set(nextKey, total)
+        heap.push({ cost: total, nodeIdx: outEdge.bIdx, prevIdx: outIdx })
+      }
+    }
+  }
+
+  reachedNodeCosts.byOutgoingEdge = reachedOutgoingEdgeCosts
+  return reachedNodeCosts
+}
+
+/** 配合 runForwardNodeCosts，计算从 originSnap 正向驾驶到 targetSnap 的最短秒数。 */
+export function computeForwardTravelSecondsToSnap(originSnap, targetSnap, reachedNodeCosts, edges, scenarioKey) {
+  if (!originSnap || !targetSnap || !reachedNodeCosts) return Infinity
+  let bestSec = Infinity
+
+  for (const oBr of originSnap.branches) {
+    for (const tBr of targetSnap.branches) {
+      if (oBr.edgeIdx === tBr.edgeIdx && tBr.fraction >= oBr.fraction) {
+        const edgeTime = edges[oBr.edgeIdx].secondsByScenario[scenarioKey]
+        const directSec = (tBr.fraction - oBr.fraction) * edgeTime + originSnap.connectorSeconds + targetSnap.connectorSeconds
+        if (directSec < bestSec) bestSec = directSec
+      }
+    }
+  }
+
+  const byOutgoingEdge = reachedNodeCosts.byOutgoingEdge || null
+  for (const br of targetSnap.branches) {
+    const edge = edges[br.edgeIdx]
+    const edgeEntryCost = byOutgoingEdge ? byOutgoingEdge[br.edgeIdx] : reachedNodeCosts[edge.aIdx]
+    if (!Number.isFinite(edgeEntryCost)) continue
+    const totalSec = edgeEntryCost + br.fraction * edge.secondsByScenario[scenarioKey] + targetSnap.connectorSeconds
+    if (totalSec < bestSec) bestSec = totalSec
+  }
+
+  return bestSec
 }
 
 /**
@@ -1295,6 +1456,7 @@ export function getSiteSelectionRouter(regionId = DEFAULT_REGION_ID) {
 
   const restrictions = buildTurnRestrictions(networkJSON.turnRestrictions || [])
   const routableEdges = []
+  const forwardAdj = new Array(nodeCount)
   const reverseAdj = new Array(nodeCount)
 
   for (const rawEdge of networkJSON.edges || []) {
@@ -1329,25 +1491,41 @@ export function getSiteSelectionRouter(regionId = DEFAULT_REGION_ID) {
       secondsByScenario,
       ttiByScenario,
     })
+    if (!forwardAdj[aIdx]) forwardAdj[aIdx] = []
+    forwardAdj[aIdx].push(edgeIdx)
     if (!reverseAdj[bIdx]) reverseAdj[bIdx] = []
     reverseAdj[bIdx].push(edgeIdx)
   }
 
   const segGrid = buildSegmentIndex(routableEdges, nodeCoordsMetric)
+  const mainComponentEdgeSet = computeMainComponentEdgeSet(routableEdges)
+  const poiFeatureList = Array.isArray(poisGeoJSON?.features) ? poisGeoJSON.features : []
 
   const hexGridGeo = generateWeiduHexGrid(boundaryGeoJSON, analysisGridSideM, { allowLargeScale: true })
   const hexItems = (hexGridGeo.features || []).map(feat => {
     const p = feat.properties || {}
     const centerWgs84 = [p.centerLng, p.centerLat]
-    const [mx, my] = toMeters(centerWgs84)
-    const strictSnap = snapMetricPoint(mx, my, HEX_STRICT_SNAP_MAX_M, segGrid, routableEdges)
-    const extendedSnap = strictSnap || snapMetricPoint(mx, my, HEX_EXTENDED_SNAP_MAX_M, segGrid, routableEdges)
-    const zoneId = classifyWeiduInternalZone(p.centerLng, p.centerLat)
+    const origin = computeHexPoiWeightedCentroid(feat, poiFeatureList, {
+      weightByCategory: PUBLIC_CHARGING_FACTOR,
+    })
+    const originWgs84 = [origin.originLng, origin.originLat]
+    const [mx, my] = toMeters(originWgs84)
+    const strictSnap = snapMetricPoint(mx, my, HEX_STRICT_SNAP_MAX_M, segGrid, routableEdges, {
+      allowedEdgeSet: mainComponentEdgeSet,
+    })
+    const extendedSnap = strictSnap || snapMetricPoint(mx, my, HEX_EXTENDED_SNAP_MAX_M, segGrid, routableEdges, {
+      allowedEdgeSet: mainComponentEdgeSet,
+    })
+    const zoneId = classifyWeiduInternalZone(origin.originLng, origin.originLat)
     return {
       gridId: String(p.gridId),
       numericId: Number(p.id),
       zoneId,
       centerWgs84,
+      originWgs84,
+      originMethod: origin.originMethod,
+      originPoiCount: origin.originPoiCount,
+      originShiftM: origin.originShiftM,
       strictSnap,
       extendedSnap,
       snapDistM: extendedSnap ? Math.round(extendedSnap.distM) : null,
@@ -1368,7 +1546,9 @@ export function getSiteSelectionRouter(regionId = DEFAULT_REGION_ID) {
       address: String(props.address || ''),
       coordsWgs84: [roundTo(coords[0], 6), roundTo(coords[1], 6)],
       props,
-      snap: snapMetricPoint(mx, my, STATION_SNAP_MAX_M, segGrid, routableEdges),
+      snap: snapMetricPoint(mx, my, STATION_SNAP_MAX_M, segGrid, routableEdges, {
+        allowedEdgeSet: mainComponentEdgeSet,
+      }),
       gridId: nearHex?.gridId || null,
       zoneId: nearHex?.zoneId || classifyWeiduInternalZone(coords[0], coords[1]),
     })
@@ -1425,11 +1605,14 @@ export function getSiteSelectionRouter(regionId = DEFAULT_REGION_ID) {
     osmParkingPoints,
     residentialPois,
     routableEdges,
+    forwardAdj,
     reverseAdj,
     nodeIdsStr,
+    nodeCoordsMetric,
     nodeCount,
     restrictions,
     segGrid,
+    mainComponentEdgeSet,
     hexItems,
     hexById: new Map(hexItems.map(h => [h.gridId, h])),
     stationItems,
@@ -1467,6 +1650,150 @@ function resolveLandUseContext(coordsWgs84, poiGrid) {
 }
 
 const VALID_SCENARIO_KEYS = new Set(SCENARIO_DEFINITIONS.map(s => s.key))
+
+const DEFAULT_STAGE_THRESHOLDS_MIN = [3, 6, 9]
+
+/**
+ * 基于已加载的 OSM 有向路网，以单次 9 分钟正向 Dijkstra（从本站出发前往周边备选站）同时生成某充电站的
+ * 3 / 6 / 9 分钟光滑等时圈（Marching Squares）及圈内全部充电站精确有向路网车程。
+ */
+export function evaluateStationIsochroneRings({
+  stationId = '',
+  scenario = 'weekday_morning',
+  region = DEFAULT_REGION_ID,
+  thresholds = DEFAULT_STAGE_THRESHOLDS_MIN,
+} = {}) {
+  const safeStationId = String(stationId || '').trim()
+  if (!safeStationId) throw new Error('缺少 station_id 参数')
+  const safeScenario = VALID_SCENARIO_KEYS.has(scenario) ? scenario : 'weekday_morning'
+  const cleanThresholds = (Array.isArray(thresholds) && thresholds.length ? thresholds : DEFAULT_STAGE_THRESHOLDS_MIN)
+    .map(v => Number(v))
+    .filter(v => Number.isFinite(v) && v > 0 && v <= 30)
+    .sort((a, b) => a - b)
+  const stageMins = cleanThresholds.length ? cleanThresholds : DEFAULT_STAGE_THRESHOLDS_MIN
+  const maxMin = stageMins[stageMins.length - 1]
+  const maxSec = maxMin * 60
+
+  const router = getSiteSelectionRouter(region)
+  setActiveRegionRouterContext(router.regionContext)
+  const origin = router.stationItems.find(st => st.id === safeStationId) || null
+  if (!origin) throw new Error(`未找到充电站：${safeStationId}`)
+
+  const [originMx, originMy] = toMeters(origin.coordsWgs84)
+  if (!origin.snap) {
+    return {
+      stationId: origin.id,
+      scenario: safeScenario,
+      region: router.regionId,
+      direction: 'from_station',
+      source: 'unconnected',
+      thresholds: stageMins,
+      rings: Object.fromEntries(stageMins.map(m => [String(m), null])),
+      stations: [{ stationId: origin.id, driveMinutes: 0 }],
+    }
+  }
+
+  const reachedNodeCosts = runForwardNodeCosts(origin.snap, router, safeScenario, maxSec + 45)
+  const stations = []
+  for (const st of router.stationItems) {
+    if (st.id === origin.id) {
+      stations.push({ stationId: st.id, driveMinutes: 0 })
+      continue
+    }
+    if (!st.snap) continue
+    const sec = computeForwardTravelSecondsToSnap(origin.snap, st.snap, reachedNodeCosts, router.routableEdges, safeScenario)
+    if (!Number.isFinite(sec) || sec < 0 || sec > maxSec) continue
+    stations.push({
+      stationId: st.id,
+      driveMinutes: roundTo(sec / 60, 1),
+    })
+  }
+  stations.sort((a, b) => a.driveMinutes - b.driveMinutes || a.stationId.localeCompare(b.stationId))
+
+  // 在可达节点外包框内构建局部 120m 连续耗时场，用既有 Marching Squares 提取 3 / 6 / 9 分钟光滑轮廓
+  let minX = originMx
+  let maxX = originMx
+  let minY = originMy
+  let maxY = originMy
+  const reachedSamples = [{ x: originMx, y: originMy, cost: 0 }]
+  for (let i = 0; i < router.nodeCount; i += 1) {
+    const cost = reachedNodeCosts[i]
+    if (!Number.isFinite(cost) || cost > maxSec + 30) continue
+    const coord = router.nodeCoordsMetric[i]
+    if (!coord) continue
+    const [nx, ny] = coord
+    if (nx < minX) minX = nx
+    if (nx > maxX) maxX = nx
+    if (ny < minY) minY = ny
+    if (ny > maxY) maxY = ny
+    reachedSamples.push({ x: nx, y: ny, cost })
+  }
+
+  const padM = 360
+  const spanM = Math.max(maxX - minX + padM * 2, maxY - minY + padM * 2)
+  const cellSizeM = Math.max(90, Math.min(180, Math.ceil(spanM / 96)))
+  const startX = minX - padM
+  const startY = minY - padM
+  const cols = Math.max(4, Math.ceil((maxX - minX + padM * 2) / cellSizeM))
+  const rows = Math.max(4, Math.ceil((maxY - minY + padM * 2) / cellSizeM))
+  const field = new Float32Array(cols * rows)
+  field.fill(Infinity)
+
+  const influenceM = Math.max(240, cellSizeM * 2.2)
+  const influenceCells = Math.ceil(influenceM / cellSizeM)
+  const connectorSpeedMps = 18 / 3.6 // 与路网吸附步速口径一致（18 km/h）
+
+  for (let s = 0; s < reachedSamples.length; s += 1) {
+    const sample = reachedSamples[s]
+    const cx = Math.floor((sample.x - startX) / cellSizeM)
+    const cy = Math.floor((sample.y - startY) / cellSizeM)
+    const c0 = Math.max(0, cx - influenceCells)
+    const c1 = Math.min(cols - 1, cx + influenceCells)
+    const r0 = Math.max(0, cy - influenceCells)
+    const r1 = Math.min(rows - 1, cy + influenceCells)
+    for (let r = r0; r <= r1; r += 1) {
+      const gy = startY + (r + 0.5) * cellSizeM
+      const dy = gy - sample.y
+      for (let c = c0; c <= c1; c += 1) {
+        const gx = startX + (c + 0.5) * cellSizeM
+        const dx = gx - sample.x
+        const dist = Math.hypot(dx, dy)
+        if (dist > influenceM) continue
+        const total = sample.cost + dist / connectorSpeedMps
+        const idx = r * cols + c
+        if (total < field[idx]) field[idx] = total
+      }
+    }
+  }
+
+  const cornerToLngLat = (gx, gy) => fromMeters([
+    startX + gx * cellSizeM,
+    startY + gy * cellSizeM,
+  ])
+
+  const rings = {}
+  for (const m of stageMins) {
+    rings[String(m)] = buildSmoothIsochroneGeometry(
+      field,
+      cols,
+      rows,
+      m * 60,
+      cornerToLngLat,
+      { outsideFallback: maxSec + 180, smoothIterations: 2, epsilon: 0.45, minRingArea: 0.08 },
+    )
+  }
+
+  return {
+    stationId: origin.id,
+    scenario: safeScenario,
+    region: router.regionId,
+    direction: 'from_station',
+    source: 'road_network',
+    thresholds: stageMins,
+    rings,
+    stations,
+  }
+}
 
 // 以用户点击点为圆心，结合遥感影像提取建筑与水体先去除不可建实体，再叠加魏都区边界、既有站避让、高速退让、
 // 地价上限、站型规模（面积/消防退距）、停车载体与路网拥堵等附加条件，通过 Marching Squares 动态勾勒实时变化的可建设空白区域。

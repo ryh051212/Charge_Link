@@ -52,16 +52,6 @@ function stationPath(stationId) {
   return encodeURIComponent(value)
 }
 
-// 近 7 日 / 30 日众包拥挤采样汇总；source 固定为 wechat_scan_crowd，不是真实订单数据。
-export async function fetchStationCrowdSummary(stationId, { signal } = {}) {
-  const data = await requestJson(`/api/stations/${stationPath(stationId)}/crowd-summary`, {
-    actionLabel: '加载众包拥挤汇总',
-    signal,
-  })
-  if (!data || typeof data !== 'object') throw new Error('众包拥挤汇总响应格式无效')
-  return data
-}
-
 // 单站入口导视资料（限高、免停、收费、闸口说明、微信短链）；缺失数值由后端严格返回 null。
 export async function fetchStationEntranceMeta(stationId, { signal } = {}) {
   const data = await requestJson(`/api/collab/stations/${stationPath(stationId)}/entrance-meta`, {

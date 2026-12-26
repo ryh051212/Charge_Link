@@ -126,7 +126,10 @@ test('applyLiveTrafficToRoadAnnotations 与 applyLiveTrafficToSitingData 不可�
 
 test('buildServiceLiveStatusSnapshot 在实时模式下按分钟插值并受实时路况系数联动且保持车枪 1:1', () => {
   const stations = [
-    { id: 'S1', name: '示例站', publicAccess: true, dcGuns: 10, acGuns: 2, availabilityRate: 0.9, statusKey: 'available' },
+    {
+      id: 'S1', name: '示例站', publicAccess: true, dcGuns: 10, acGuns: 2, availabilityRate: 0.9, statusKey: 'available',
+      gunCount: 12, simultaneousFactor: 0.6, installedPowerKw: 1200, siteCapacityLimitKw: 720, dailyOpenHours: 24,
+    },
   ]
   const staticSnap = buildServiceLiveStatusSnapshot({ dayType: 'weekday', activeHour: 17, selectedStation: null, stations })
   const liveSnap = buildServiceLiveStatusSnapshot({

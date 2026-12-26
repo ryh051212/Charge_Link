@@ -6,17 +6,17 @@ import {
   SERVICE_LOAD_WARNING_PCT,
 } from './serviceHourlyCurve.js'
 import {
-  estimateStationLoadPct,
   formatStationShortTitle,
   parseOpeningHoursMask,
 } from './serviceLiveStatus.js'
 import { DEFAULT_TRAVEL_TIME_MIN } from './serviceNav.js'
+import { computeStationServiceLoads, stationLoadAtHour } from './serviceStationLoad.js'
 import { buildDistrictRoadCapabilitySummary } from './serviceRoadNetwork.js'
 
 // 服务监控左侧三张卡（站点监控总览 / 时段服务效能 / 监控告警）共享纯数据模型：
-// 1. 全量基于真实 S04 247 座站点结构化列表与 S02 分时负荷曲线计算，无 DOM 副作用；
+// 1. 全量基于真实 S04 247 座站点结构化列表与 S04_20261122 分时需求曲线计算，无 DOM 副作用；
 // 2. 四类状态（在服 / 闭站 / 非公开 / 待核）互斥且穷尽全区站点，不伪造 S04 缺失的「维护」遥测；
-// 3. 尚未接入 S2 许昌有向路网的「10 分钟路网泰森区」「平均到站时长」「路网盲区」一律如实返回未接入状态（null / ready: false），绝不编造分钟数或虚假盲区网格。
+// 3. 未传入 S06 有向路网标注时，「10 分钟路网覆盖」「平均到站时长」「路网盲区」一律如实返回未接入状态（null / ready: false），绝不编造分钟数或虚假盲区网格。
 
 // 站点监控总览 4 分类视觉字典（对齐参考图色板并如实采用 S04 语义）
 export const OVERVIEW_SEGMENT_META = [
@@ -165,6 +165,7 @@ export function buildPeriodEfficiencySummary(
   let inServicePowerKw = 0
   let insideGunKnownCount = 0
   let inServiceGunKnownCount = 0
+  let inServiceEffectiveGunKnownCount = 0
   let inServicePowerKnownCount = 0
 
   for (const station of list) {
@@ -189,6 +190,7 @@ export function buildPeriodEfficiencySummary(
     }
     if (typeof station.effectiveGuns === 'number' && Number.isFinite(station.effectiveGuns)) {
       inServiceEffectiveGuns += station.effectiveGuns
+      inServiceEffectiveGunKnownCount += 1
     }
     if (typeof station.installedPowerKw === 'number' && Number.isFinite(station.installedPowerKw)) {
       inServicePowerKw += station.installedPowerKw
@@ -223,13 +225,13 @@ export function buildPeriodEfficiencySummary(
         statusText: hexCov?.covered10MinPct != null
           ? `${hexCov.covered10MinPct}% · ${roadSummary.avgSpeedKmh}km/h`
           : `均速 ${roadSummary.avgSpeedKmh}km/h`,
-        note: `OSM 有向路网 + 政府规范/治堵 + 高德 POI/TTI 情景（非实时遥测）：${hexCov?.covered10MinCount ?? '—'}/${hexCov?.totalGrids ?? '—'} 个网格在 ${coverageThresholdMin} 分钟内可达公开在服站，全区均速 ${roadSummary.avgSpeedKmh} km/h（TTI ${roadSummary.avgTti?.toFixed(2) ?? '--'}）；点击切换道路耗时视图。`,
+        note: `OSM 有向路网 + 政府规范/治堵 + 高德 POI/TTI 情景（非实时遥测）：${hexCov?.covered10MinCount ?? '—'}/${hexCov?.totalGrids ?? '—'} 个网格在 ${coverageThresholdMin} 分钟内可达公开在服站，全区均速 ${roadSummary.avgSpeedKmh} km/h（TTI ${roadSummary.avgTti?.toFixed(2) ?? '--'}）；点击叠加道路耗时图层。`,
       }
     : {
         ready: false,
-        label: `${travelTimeMinutes} 分钟路网泰森区`,
-        statusText: '待接 S2',
-        note: `S2 许昌有向路网与 ${travelTimeMinutes} 分钟泰森服务区尚未接入，当前展示 S04 真实供给效能，不绘制虚假服务域。`,
+        label: `${travelTimeMinutes} 分钟路网覆盖`,
+        statusText: '暂无路网矩阵',
+        note: `当前地区暂无有向路网与 ${travelTimeMinutes} 分钟服务域标注，当前展示 S04 真实供给效能（使用全区均值估算），不绘制虚假服务域。`,
       }
 
   const avgTravelStatus = avgReachableMin != null
@@ -240,8 +242,8 @@ export function buildPeriodEfficiencySummary(
       }
     : {
         ready: false,
-        displayValue: '待接 S2 路网',
-        note: '需接入 S2 许昌有向路网最短路径耗时模型后计算，当前如实标注未接入。',
+        displayValue: '暂无路网矩阵',
+        note: '当前地区暂无有向路网最短路径耗时矩阵（使用全区均值估算），当前如实标注未就绪。',
       }
 
   return {
@@ -254,9 +256,10 @@ export function buildPeriodEfficiencySummary(
     stationRatioPct,
     insideTotalGuns: insideGunKnownCount > 0 ? insideTotalGuns : null,
     inServiceGuns: inServiceGunKnownCount > 0 ? inServiceGuns : null,
-    inServiceEffectiveGuns: inServiceGunKnownCount > 0
+    inServiceEffectiveGuns: inServiceEffectiveGunKnownCount > 0
       ? Number(inServiceEffectiveGuns.toFixed(1))
       : null,
+    inServiceEffectiveGunKnownCount,
     inServicePowerKw: inServicePowerKnownCount > 0
       ? Math.round(inServicePowerKw)
       : null,
@@ -280,11 +283,12 @@ function compareStationsByScale(a, b) {
 }
 
 // 构造卡片 4「监控告警」3 项监测列表（负荷监测 / 闭站冲突与退出 / 路网盲区）：
-// - 负荷项与「情景实况」共享同一 S02×S04 可用率公式，仅在真实达到 75%/85% 阈值时计为高负荷告警；
+// - 负荷项与站点清单、单站抽屉共用同一份时段路网分配结果；
 // - 闭站项优先提示当前时刻非营业闭站的公开站，其次提示区内最大规模暂停开放站；
-// - 路网盲区在 S2 接入前如实标注「待接 S2 路网」，不计入已触发告警数，也不造假网格编号。
+// - 路网盲区在未传入 S06 有向路网标注时如实标注未接入，不计入已触发告警数，也不造假网格编号。
 export function buildMonitoringAlerts({
-  stations,
+  stations, evTotalVehicles, reliabilityById, hourlyCapacityVehicles, stationLoads,
+  demandSnapshot, stationMinutesByGrid,
   dayType = 'weekday',
   activeHour = 9,
   travelTimeMinutes = DEFAULT_TRAVEL_TIME_MIN,
@@ -292,7 +296,12 @@ export function buildMonitoringAlerts({
 } = {}) {
   const list = Array.isArray(stations) ? stations : []
   const safeHour = normalizeHourIndex(activeHour)
-  const series = buildServiceHourlySeries(dayType)
+  const loads = stationLoads ?? computeStationServiceLoads({
+    stations, dayType, timePeriod: hourToTimePeriod(safeHour), reliabilityById, demandSnapshot, stationMinutesByGrid,
+  })
+  const series = buildServiceHourlySeries(dayType, {
+    evTotalVehicles, hourlyCapacityVehicles: hourlyCapacityVehicles ?? loads.hourlyCapacityVehicles,
+  })
   const baseLoadPct = series.hours[safeHour]?.loadPct ?? null
 
   const inServiceCandidates = []
@@ -303,7 +312,7 @@ export function buildMonitoringAlerts({
     if (!station) continue
     const classified = classifyStationMonitoringBucket(station, safeHour)
     if (classified.bucket === 'in_service') {
-      const estimatedLoadPct = estimateStationLoadPct(baseLoadPct, station.availabilityRate)
+      const { loadPct: estimatedLoadPct } = stationLoadAtHour(loads, station.id, safeHour, baseLoadPct)
       inServiceCandidates.push({ station, estimatedLoadPct })
     } else if (classified.bucket === 'closed') {
       if (classified.subKind === 'off_hours') {
@@ -331,9 +340,9 @@ export function buildMonitoringAlerts({
       tone: 'muted',
       isActiveAlert: false,
       pendingS2: false,
-      title: '负荷监测 · 暂无在服站',
+      title: topLoadCandidate ? '负荷监测 · 供给能力待补' : '负荷监测 · 暂无在服站',
       statusText: '暂无数据',
-      detail: '当前时刻没有可用于负荷评估的区内公开在服站点。',
+      detail: topLoadCandidate ? '当前时段缺少可用供给，无法评估负荷。' : '当前时刻没有可用于负荷评估的区内公开在服站点。',
       station: null,
       actionType: 'none',
     }
@@ -384,6 +393,15 @@ export function buildMonitoringAlerts({
         actionType: 'focus_station',
       }
     }
+  }
+
+  if (loads.source === 'district' && topLoadCandidate?.estimatedLoadPct != null) {
+    // 未分配时只有一个全区读数，不能把任一站宣传为全区最高。
+    loadAlert.title = `${loadAlert.isActiveAlert ? '高负荷' : '负荷平稳'} · 全区均值`
+    loadAlert.statusText = loadAlert.statusText.replace('最高', '均值')
+    loadAlert.detail = `${loads.sourceLabel} · ${formatClockLabel(safeHour)} 负荷 ${baseLoadPct.toFixed(1)}%`
+    loadAlert.actionType = 'none'
+    loadAlert.station = null
   }
 
   // ② 闭站冲突/退出项：优先提示当前非营业闭站的公开站，否则提示区内规模最大的暂停开放站
@@ -437,7 +455,7 @@ export function buildMonitoringAlerts({
     }
   }
 
-  // ③ 路网拥堵与盲区监测项：未传入 S06 标注时保持「待接 S2 路网」；已传入时展示真实拥堵瓶颈路与 >10 分钟盲区格
+  // ③ 路网拥堵与盲区监测项：未传入有向路网标注时如实标明当前地区暂无路网矩阵；已传入时展示真实拥堵瓶颈路与 >10 分钟盲区格
   const roadSummary = stationRoadAnnotations
     ? buildDistrictRoadCapabilitySummary(stationRoadAnnotations, dayType, hourToTimePeriod(safeHour))
     : null
@@ -451,8 +469,8 @@ export function buildMonitoringAlerts({
       isActiveAlert: false,
       pendingS2: true,
       title: '路网盲区',
-      statusText: '待接 S2 路网',
-      detail: `车程 > ${travelTimeMinutes} 分钟的服务盲区需基于 S2 许昌有向路网与 S3 阈值覆盖计算，当前尚未接入，不生成估算盲区。`,
+      statusText: '暂无路网矩阵',
+      detail: `当前地区暂无有向路网矩阵，车程 > ${travelTimeMinutes} 分钟的服务盲区暂无法核算（使用全区均值估算），不生成估算盲区。`,
       station: null,
       roadSummary: null,
       actionType: 'open_travel_mode',
@@ -486,7 +504,7 @@ export function buildMonitoringAlerts({
         pendingS2: false,
         title: `路网畅通 · 边缘盲区`,
         statusText: `均速${roadSummary.avgSpeedKmh} · 盲区${uncoveredCount}格`,
-        detail: `当前时段全区路网整体畅通（均速 ${roadSummary.avgSpeedKmh} km/h，TTI ${roadSummary.avgTti?.toFixed(2) ?? '--'}），仅外缘 ${uncoveredCount} 个网格到在服充电站车程 > ${covThresholdMin} 分钟；点击切至道路耗时视图。`,
+        detail: `当前时段全区路网整体畅通（均速 ${roadSummary.avgSpeedKmh} km/h，TTI ${roadSummary.avgTti?.toFixed(2) ?? '--'}），仅外缘 ${uncoveredCount} 个网格到在服充电站车程 > ${covThresholdMin} 分钟；点击叠加道路耗时图层。`,
         station: null,
         roadSummary: null,
         actionType: 'open_travel_mode',

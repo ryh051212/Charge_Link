@@ -2,14 +2,14 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import RubberSegment from '../../../shared/components/RubberSegment.vue'
 import {
+  buildPriorityDemandGrids,
   buildSearchSuggestions,
   DAY_TYPE_LABELS,
-  getDistrictHourlyDemandCurve,
-  getGridHourlyDemandCurve,
-  getTimePeriodHourRange,
+  DEMAND_MAP_METRIC_OPTIONS,
   TIME_PERIOD_LABELS,
 } from '../models/gridDemand.js'
 import {
+  HEX_SIDE_LARGE_MAX_M,
   HEX_SIDE_MAX_M,
   HEX_SIDE_MIN_M,
   HEX_SIDE_STEP_M,
@@ -17,7 +17,7 @@ import {
 import { AMAP_BASEMAP_OPTIONS } from '../config/basemaps.js'
 
 // Felt × Atlas 风格「需求分析」左侧悬浮岛（316px，随内容自适应高度，全通透雾化玻璃画布）：
-// 1. Tab 1「需求概览」：去冗余 KPI 与长排行，直接呈现「精简检索 + 196px 圆头分段大圆环（Atlas 冷色调色板）+ Felt/Stripe 风 24h 柱线融合走势」；
+// 1. Tab 1「需求概览」：检索、高需求网格排行、地区数据背景与 24h 走势；
 // 2. Tab 2「图层参数」：六边形边长滑块、基础空间图层开关、五类 POI 与高德底图/3D 控制。
 
 const props = defineProps({
@@ -46,6 +46,38 @@ const props = defineProps({
     type: String,
     default: '魏都区',
   },
+  evTotalVehicles: {
+    type: Number,
+    default: null,
+  },
+  gapSummary: {
+    type: Object,
+    default: null,
+  },
+  mapMetric: {
+    type: String,
+    default: 'index',
+  },
+  activeGapTier: {
+    type: String,
+    default: '',
+  },
+  whatIfParams: {
+    type: Object,
+    default: null,
+  },
+  whatIfComparison: {
+    type: Object,
+    default: null,
+  },
+  autoCollapsed3d: {
+    type: Boolean,
+    default: false,
+  },
+  focusedStation3d: {
+    type: Object,
+    default: null,
+  },
 })
 
 const emit = defineEmits([
@@ -64,6 +96,11 @@ const emit = defineEmits([
   'retry-pois',
   'retry-stations',
   'focus-coords',
+  'select-gap-tier',
+  'change-map-metric',
+  'update-what-if',
+  'reset-what-if',
+  'expand-3d-left',
 ])
 
 // 统一的 Atlas × Felt 现代冷色编辑调色板（自动响应浅色/Atlas暗夜黑 CSS 变量切换）
@@ -77,16 +114,38 @@ const EDITORIAL_RING_PALETTE = {
 
 const panelTabs = [
   { value: 'overview', label: '需求概览' },
+  { value: 'balance', label: '供需对照' },
   { value: 'layers', label: '图层参数' },
 ]
 const activeTab = ref('overview')
 const collapsed = ref(false)
+const isCollapsed = computed(() => collapsed.value || Boolean(props.autoCollapsed3d))
+const hoveredGapTierId = ref('')
+const whatIfOpen = ref(false)
+const hotGridOpen = ref(false)
+const hotGridToggleRef = ref(null)
+const hotGridDrawerRef = ref(null)
 const searchQuery = ref('')
 const dropdownOpen = ref(false)
 const activeSuggestionIndex = ref(-1)
 const searchRootRef = ref(null)
 // 需求联动详情默认折叠收起，点击才展开固定需求口径
 const opsPanelOpen = ref(false)
+
+function focusGridById(gridId) {
+  const features = ctx.value?.rawHexGridWgs84?.features
+  if (!gridId || !Array.isArray(features)) return
+  const hit = features.find(f => String(f?.properties?.gridId || '') === String(gridId))
+  if (!hit?.properties) return
+  const p = hit.properties
+  emit('focus-grid', {
+    gridId: String(p.gridId),
+    sideLengthM: typeof p.sideLengthM === 'number' ? p.sideLengthM : null,
+    areaKm2: typeof p.areaKm2 === 'number' ? p.areaKm2 : null,
+    centerLng: typeof p.centerLng === 'number' ? p.centerLng : null,
+    centerLat: typeof p.centerLat === 'number' ? p.centerLat : null,
+  })
+}
 
 // 左侧悬浮岛右边缘调宽
 const customWidth = ref(null)
@@ -135,14 +194,60 @@ function handleDocumentClick(event) {
   }
 }
 
+// 只响应左岛内的点击，地图操作不打断逐项对照。保留事件传播给搜索框的外部点击监听。
+function handlePanelClick(event) {
+  if (!hotGridOpen.value) return
+  if (hotGridToggleRef.value?.contains(event.target) || hotGridDrawerRef.value?.contains(event.target)) return
+  hotGridOpen.value = false
+}
+
+function handleHotGridEscape(event) {
+  if (!hotGridOpen.value || event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return
+  if (document.querySelector('[role="dialog"][aria-modal="true"]')) return
+  if (hotGridDrawerRef.value?.contains(document.activeElement)) hotGridToggleRef.value?.focus()
+  hotGridOpen.value = false
+  event.preventDefault()
+}
+
+watch(activeTab, (nextTab) => {
+  if (nextTab === 'balance') {
+    // 保留用户在「供需对照」已选中的「快慢充错配」视图，避免往返「图层参数」时被冲回缺口视图
+    if (props.mapMetric !== 'gap' && props.mapMetric !== 'charge_mix') {
+      emit('change-map-metric', 'gap')
+    }
+  } else if (nextTab === 'overview') {
+    if (props.mapMetric !== 'index') {
+      emit('change-map-metric', 'index')
+    }
+  }
+})
+
+watch([activeTab, collapsed], () => {
+  hotGridOpen.value = false
+  priorityGridOpen.value = false
+})
+watch(() => props.autoCollapsed3d, (autoHide) => {
+  if (autoHide) {
+    hotGridOpen.value = false
+    priorityGridOpen.value = false
+  }
+})
+
+function handleExpandIsland() {
+  collapsed.value = false
+  if (props.autoCollapsed3d) emit('expand-3d-left')
+}
+
 onMounted(() => {
   document.addEventListener('click', handleDocumentClick)
+  document.addEventListener('keydown', handleHotGridEscape)
 })
 
 onBeforeUnmount(() => {
   activeResizeCleanup?.()
   activeResizeCleanup = null
   document.removeEventListener('click', handleDocumentClick)
+  document.removeEventListener('keydown', handleHotGridEscape)
 })
 
 const ctx = computed(() => props.panelContext || {})
@@ -150,7 +255,68 @@ const gridDetail = computed(() => ctx.value.gridDetail || null)
 const demandSnapshot = computed(() => ctx.value.demandSnapshot || null)
 const hexGridStats = computed(() => ctx.value.hexGridStats || null)
 
-const topDemandGrids = computed(() => (ctx.value.topDemandGrids || []).slice(0, 3))
+const topDemandGrids = computed(() => (ctx.value.topDemandGrids || []).slice(0, 10))
+const topDemandSummary = computed(() => topDemandGrids.value.slice(0, 3))
+const priorityDemandGrids = computed(() => buildPriorityDemandGrids(
+  ctx.value.rawHexGridWgs84 || null,
+  demandSnapshot.value,
+  props.gapSummary,
+  { limit: 10 },
+))
+const priorityGridOpen = ref(false)
+const prioritySummary = computed(() => priorityDemandGrids.value.slice(0, 3))
+const maxPriorityGap = computed(() => {
+  let max = 0
+  for (const item of priorityDemandGrids.value) {
+    if (Number.isFinite(item?.gapVehicles) && item.gapVehicles > max) {
+      max = item.gapVehicles
+    }
+  }
+  return max
+})
+
+function getPriorityGridBarStyle(item, index) {
+  const max = maxPriorityGap.value
+  const value = item?.gapVehicles
+  const ratio = max > 0 && Number.isFinite(value) ? Math.max(0, Math.min(1, value / max)) : 0
+  const alpha = Math.max(0.06, 0.16 - index * 0.009)
+  const fill = item?.tone === 'red'
+    ? `rgba(220, 38, 38, ${alpha.toFixed(3)})`
+    : `rgba(234, 88, 12, ${alpha.toFixed(3)})`
+  return {
+    '--bar-width': `${(ratio * 100).toFixed(1)}%`,
+    '--bar-fill': fill,
+  }
+}
+
+const maxDemandIndex = computed(() => {
+  let max = 0
+  for (const item of topDemandGrids.value) {
+    if (Number.isFinite(item?.demandIndex) && item.demandIndex > max) {
+      max = item.demandIndex
+    }
+  }
+  return max
+})
+
+// 以水平比例条长度区分前十名差距，辅以极浅雾蓝/灰阶，避免色块厚重与竖条抢眼
+function getHotGridBarStyle(item, index) {
+  const max = maxDemandIndex.value
+  const value = item?.demandIndex
+  const ratio = max > 0 && Number.isFinite(value) ? Math.max(0, Math.min(1, value / max)) : 0
+  const alpha = Math.max(0.055, 0.16 - index * 0.009)
+  const fill = index < 3
+    ? `rgba(104, 148, 196, ${alpha.toFixed(3)})`
+    : `rgba(140, 160, 184, ${(alpha * 0.85).toFixed(3)})`
+  return {
+    '--bar-width': `${(ratio * 100).toFixed(1)}%`,
+    '--bar-fill': fill,
+  }
+}
+
+function formatDemandIndex(value) {
+  return Number.isFinite(value) ? value.toFixed(1) : '—'
+}
 
 const dayTypeLabel = computed(() => DAY_TYPE_LABELS[props.dayType] || '工作日')
 const timePeriodLabel = computed(() => TIME_PERIOD_LABELS[props.timePeriod] || '上午')
@@ -340,155 +506,61 @@ const ringStationSubtext = computed(() => {
   return totalSt != null ? `${totalSt} 座在册站` : ''
 })
 
+// ==================== 供需对照 Tab：与图二「地区数据背景」同款 196px 圆头大圆环 ====================
+const gapTiers = computed(() => props.gapSummary?.tiers || [])
+const positiveGapTiers = computed(() => gapTiers.value.filter(tier => tier.count > 0))
+const singleFullGapTier = computed(() => (
+  props.gapSummary?.ready && positiveGapTiers.value.length === 1 ? positiveGapTiers.value[0] : null
+))
+const gapRingArcs = computed(() => {
+  if (!props.gapSummary?.ready || !props.gapSummary.totalGridCount) return []
+  const items = positiveGapTiers.value
+  if (items.length <= 1) return []
+  const total = props.gapSummary.totalGridCount
+  const gapDeg = items.length >= 4 ? 8.4 : 7.0
+  let cursor = -90
+  return items.map(item => {
+    const rawSweep = (item.count / total) * 360
+    const pad = Math.min(gapDeg / 2, rawSweep * 0.28)
+    const startDeg = cursor + pad
+    const endDeg = Math.max(startDeg + 1.2, cursor + rawSweep - pad)
+    cursor += rawSweep
+    return {
+      ...item,
+      path: buildRoundedArcPath(RING_CX, RING_CY, RING_R, startDeg, endDeg),
+    }
+  })
+})
+const highlightedGapTier = computed(() => {
+  const id = hoveredGapTierId.value || props.activeGapTier
+  return id ? gapTiers.value.find(tier => tier.id === id) || null : null
+})
+const defaultGapRingSummary = computed(() => {
+  if (!props.gapSummary?.ready) return null
+  const blind = props.gapSummary.counts?.blind ?? 0
+  const under = props.gapSummary.counts?.underserved ?? 0
+  const total = props.gapSummary.totalGridCount ?? 0
+  if (blind > 0 && under > 0) {
+    return { kicker: '待补强网格', num: blind + under, sub: `盲区 ${blind} · 低供 ${under} / 共 ${total} 格` }
+  }
+  if (blind > 0) {
+    return { kicker: '高需盲区', num: blind, sub: `格 · 共 ${total} 格` }
+  }
+  if (under > 0) {
+    return { kicker: '高需低供', num: under, sub: `格 · 共 ${total} 格` }
+  }
+  return { kicker: '全区分析网格', num: total, sub: '点击分片聚焦首格' }
+})
+
 function formatVehicles(val) {
   if (typeof val !== 'number' || !Number.isFinite(val)) return '—'
   if (val >= 1000) return val.toLocaleString('zh-CN', { maximumFractionDigits: 0 })
   return val.toFixed(1)
 }
 
-// ==================== 核心视觉模块 B：Felt × Stripe 24h 柱线融合走势 ====================
-const CURVE_W = 280
-const CURVE_H = 114
-const C_PAD_L = 6
-const C_PAD_R = 6
-const C_PAD_T = 14
-const C_PAD_B = 18
-const C_PLOT_W = CURVE_W - C_PAD_L - C_PAD_R
-const C_PLOT_H = CURVE_H - C_PAD_T - C_PAD_B
-
-const curveScope = ref(props.selectedGrid ? 'grid' : 'district')
-const hoveredHour = ref(null)
-
-watch(
-  () => props.selectedGrid?.gridId || '',
-  nextGridId => {
-    curveScope.value = nextGridId ? 'grid' : 'district'
-  },
-)
-
-const hasGridCurveData = computed(() => Boolean(props.selectedGrid && gridDetail.value?.poisLoaded))
-const isGridCurveMode = computed(() => curveScope.value === 'grid' && hasGridCurveData.value)
-
-const curveData = computed(() => (
-  isGridCurveMode.value
-    ? getGridHourlyDemandCurve(gridDetail.value, props.dayType)
-    : getDistrictHourlyDemandCurve(props.dayType)
+const hexSideMaxM = computed(() => (
+  ctx.value.allowLargeScale ? HEX_SIDE_LARGE_MAX_M : HEX_SIDE_MAX_M
 ))
-
-const activeHour = computed(() => (
-  hoveredHour.value != null
-    ? hoveredHour.value
-    : props.activeHour
-))
-
-const activeHourData = computed(() => (
-  curveData.value.hours?.[activeHour.value] || curveData.value.hours?.[0] || null
-))
-
-const activePeriodRange = computed(() => getTimePeriodHourRange(props.timePeriod))
-
-function curveX(hour) {
-  return C_PAD_L + (hour / 23) * C_PLOT_W
-}
-
-function curveY(val) {
-  const maxY = Math.max(0.01, curveData.value.yMaxHundreds || 1)
-  const clamped = Math.max(0, Math.min(maxY, val || 0))
-  return C_PAD_T + (1 - clamped / maxY) * C_PLOT_H
-}
-
-function buildSmoothCurvePath(points) {
-  if (points.length === 0) return ''
-  if (points.length === 1) return `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`
-  const minY = C_PAD_T
-  const maxY = C_PAD_T + C_PLOT_H
-  let d = `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`
-  for (let i = 0; i < points.length - 1; i += 1) {
-    const p0 = points[Math.max(0, i - 1)]
-    const p1 = points[i]
-    const p2 = points[i + 1]
-    const p3 = points[Math.min(points.length - 1, i + 2)]
-    const cp1x = p1.x + (p2.x - p0.x) / 6
-    const cp1y = Math.max(minY, Math.min(maxY, p1.y + (p2.y - p0.y) / 6))
-    const cp2x = p2.x - (p3.x - p1.x) / 6
-    const cp2y = Math.max(minY, Math.min(maxY, p2.y - (p3.y - p1.y) / 6))
-    d += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`
-  }
-  return d
-}
-
-const curvePoints = computed(() => {
-  const range = activePeriodRange.value
-  const baseY = C_PAD_T + C_PLOT_H
-  return (curveData.value.hours || []).map(h => {
-    const x = curveX(h.hour)
-    const y = curveY(h.totalHundreds || 0)
-    const inPeriod = h.hour >= range.startHour && h.hour <= range.endHour
-    return {
-      hour: h.hour,
-      label: h.label,
-      val: h.totalHundreds || 0,
-      x,
-      y,
-      barH: Math.max(2, baseY - y),
-      inPeriod,
-    }
-  })
-})
-
-const curveLinePath = computed(() => buildSmoothCurvePath(curvePoints.value))
-
-const curveAreaPath = computed(() => {
-  const pts = curvePoints.value
-  if (pts.length < 2) return ''
-  const baseY = (C_PAD_T + C_PLOT_H).toFixed(1)
-  return `${curveLinePath.value} L ${pts[pts.length - 1].x.toFixed(1)} ${baseY} L ${pts[0].x.toFixed(1)} ${baseY} Z`
-})
-
-const activePeriodCap = computed(() => {
-  const r = activePeriodRange.value
-  const x1 = curveX(r.startHour)
-  const x2 = curveX(Math.min(23, r.endHour))
-  return { x: x1, width: Math.max(12, x2 - x1) }
-})
-
-const peakPoint = computed(() => {
-  const pk = curveData.value.peakHour
-  if (!pk) return null
-  return {
-    hour: pk.hour,
-    label: pk.label,
-    val: pk.totalHundreds || 0,
-    x: curveX(pk.hour),
-    y: curveY(pk.totalHundreds || 0),
-  }
-})
-
-const activePoint = computed(() => curvePoints.value[activeHour.value] || null)
-
-function resolveHourFromPointer(event) {
-  const svg = event.currentTarget
-  if (!svg) return null
-  const rect = svg.getBoundingClientRect()
-  if (!rect.width) return null
-  const relX = ((event.clientX - rect.left) / rect.width) * CURVE_W
-  const ratio = Math.max(0, Math.min(1, (relX - C_PAD_L) / C_PLOT_W))
-  return Math.round(ratio * 23)
-}
-
-function handleCurveMove(event) {
-  const h = resolveHourFromPointer(event)
-  if (h != null) hoveredHour.value = h
-}
-
-function handleCurveLeave() {
-  hoveredHour.value = null
-}
-
-function handleCurveClick(event) {
-  const h = resolveHourFromPointer(event)
-  if (h != null) emit('change-hour', h)
-}
 
 function handleHexRangeInput(event) {
   const nextVal = Number(event.target.value)
@@ -499,17 +571,28 @@ function handleHexRangeInput(event) {
 </script>
 
 <template>
-  <!-- 收起态：左上角 Felt 雾化悬浮胶囊 -->
+  <!-- 收起态：左上角 Felt 雾化悬浮胶囊（3D 单站自动收起态展示当前站摘要，点击手动展开一次锁定） -->
   <button
-    v-if="collapsed"
+    v-if="isCollapsed"
     type="button"
     class="island-collapsed-pill"
-    aria-label="展开需求分析面板"
-    @click="collapsed = false"
+    :class="{ 'is-3d-station-pill': props.autoCollapsed3d && props.focusedStation3d }"
+    :aria-label="props.autoCollapsed3d && props.focusedStation3d ? '展开需求分析左栏（单站锁定）' : '展开需求分析面板'"
+    @click="handleExpandIsland"
   >
-    <span class="brand-dot" aria-hidden="true"></span>
-    <span class="pill-title">需求分析</span>
-    <span class="pill-meta">{{ hexGridStats?.cellCount ?? '—' }} 格 · {{ ctx.stationTotalCount ?? 0 }} 站</span>
+    <span
+      class="brand-dot"
+      :style="props.autoCollapsed3d && props.focusedStation3d ? { backgroundColor: props.focusedStation3d.color || '#10b981' } : undefined"
+      aria-hidden="true"
+    ></span>
+    <template v-if="props.autoCollapsed3d && props.focusedStation3d">
+      <span class="pill-title pill-station-name" :title="props.focusedStation3d.name">{{ props.focusedStation3d.name }}</span>
+      <span class="pill-meta">在充 {{ props.focusedStation3d.occupiedGuns }} / 空闲 {{ props.focusedStation3d.freeGuns }}</span>
+    </template>
+    <template v-else>
+      <span class="pill-title">需求分析</span>
+      <span class="pill-meta">{{ hexGridStats?.cellCount ?? '—' }} 格 · {{ ctx.stationTotalCount ?? 0 }} 站</span>
+    </template>
     <span class="pill-chevron" aria-hidden="true">›</span>
   </button>
 
@@ -520,6 +603,7 @@ function handleHexRangeInput(event) {
     :class="{ 'is-resizing': isResizing }"
     :style="islandStyle"
     aria-label="需求分析左侧悬浮面板"
+    @click.capture="handlePanelClick"
   >
     <header class="island-header">
       <div class="brand-row">
@@ -550,6 +634,9 @@ function handleHexRangeInput(event) {
             <circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.35" />
             <circle cx="7" cy="7" r="1.8" stroke="currentColor" stroke-width="1.2" />
           </svg>
+          <svg v-else-if="item.value === 'balance'" class="tab-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+            <path d="M7 2v10M2.2 5.2h9.6M3.4 9.5l1.6-4.3 1.6 4.3M7.4 9.5 9 5.2l1.6 4.3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
           <svg v-else class="tab-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
             <path d="M7 2.2 12 4.9 7 7.6 2 4.9 7 2.2Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
             <path d="M2.2 7.8 7 10.4l4.8-2.6" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
@@ -561,6 +648,10 @@ function handleHexRangeInput(event) {
 
     <!-- Tab 1: 需求概览（无框 Felt 流体结构：检索 + 196px 圆头大圆环 + 24h 柱线融合走势） -->
     <div v-if="activeTab === 'overview'" class="overview-flow">
+      <div v-if="ctx.is3DMode" class="mode3d-station-banner" role="status">
+        <span>3D 全区站点口径 · 在册 {{ ctx.stationTotalCount ?? '—' }} 站</span>
+        <small>放大至单站自动收起左栏</small>
+      </div>
       <section
         v-if="props.operationalImpact?.hasAnyImpact"
         class="demand-ops-fold"
@@ -656,23 +747,70 @@ function handleHexRangeInput(event) {
       </div>
 
       <section class="hot-grid-section" aria-labelledby="hot-grid-heading">
-        <h3 id="hot-grid-heading" class="block-title">高需求网格</h3>
-        <ol v-if="topDemandGrids.length" class="hot-grid-list">
-          <li v-for="item in topDemandGrids" :key="item.gridId">
+        <div class="block-head">
+          <h3 id="hot-grid-heading" class="block-title">高需求网格</h3>
+          <button
+            ref="hotGridToggleRef"
+            type="button"
+            class="hot-grid-toggle"
+            aria-controls="hot-grid-drawer"
+            :aria-expanded="hotGridOpen"
+            :aria-label="hotGridOpen ? '收起高需求网格排行' : '展开高需求网格前十名'"
+            @click="hotGridOpen = !hotGridOpen"
+          >
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M3 8h10M8 3v10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            </svg>
+          </button>
+        </div>
+        <ol v-if="topDemandSummary.length && !hotGridOpen" class="hot-grid-summary">
+          <li v-for="(item, index) in topDemandSummary" :key="item.gridId">
             <button
               type="button"
-              class="hot-grid-btn"
+              class="hot-grid-summary-btn"
               :aria-current="item.gridId === props.selectedGrid?.gridId ? 'true' : undefined"
-              :aria-label="`定位 ${item.gridId}，相对需求指数 ${item.demandIndex.toFixed(1)}`"
+              :aria-label="`第 ${index + 1} 名，定位 ${item.gridId}，相对需求指数 ${formatDemandIndex(item.demandIndex)}`"
               @click="emit('focus-grid', item.gridSummary)"
             >
-              <span>{{ item.gridId }}</span>
-              <strong>
-                {{ item.demandIndex.toFixed(1) }}
-              </strong>
+              <span class="hot-grid-summary-id" :title="item.gridId">{{ item.gridId }}</span>
+              <strong>{{ formatDemandIndex(item.demandIndex) }}</strong>
             </button>
           </li>
         </ol>
+        <div
+          v-if="topDemandGrids.length"
+          id="hot-grid-drawer"
+          ref="hotGridDrawerRef"
+          class="hot-grid-drawer"
+          :class="{ 'is-open': hotGridOpen }"
+          :inert="!hotGridOpen"
+          :aria-hidden="!hotGridOpen"
+        >
+          <div class="hot-grid-content">
+            <div class="hot-grid-columns hot-grid-labels" aria-hidden="true">
+              <span>排名</span><span>网格</span><span>主导功能</span><span>指数</span>
+            </div>
+            <ol class="hot-grid-list">
+              <li v-for="(item, index) in topDemandGrids" :key="item.gridId">
+                <button
+                  type="button"
+                  class="hot-grid-columns hot-grid-btn"
+                  :class="{ 'is-top3': index < 3 }"
+                  :style="getHotGridBarStyle(item, index)"
+                  :aria-current="item.gridId === props.selectedGrid?.gridId ? 'true' : undefined"
+                  :aria-label="`第 ${index + 1} 名，定位 ${item.gridId}，相对需求指数 ${formatDemandIndex(item.demandIndex)}，主导功能${item.dominantLabel || '未知'}`"
+                  @click="emit('focus-grid', item.gridSummary)"
+                >
+                  <span class="hot-grid-bar" aria-hidden="true"></span>
+                  <span class="hot-grid-rank">{{ index + 1 }}</span>
+                  <span class="hot-grid-id" :title="item.gridId">{{ item.gridId }}</span>
+                  <span class="hot-grid-zone" :title="item.dominantLabel">{{ item.dominantLabel || '—' }}</span>
+                  <strong class="hot-grid-val">{{ formatDemandIndex(item.demandIndex) }}</strong>
+                </button>
+              </li>
+            </ol>
+          </div>
+        </div>
         <div v-else-if="ctx.poiError" class="hot-grid-status">
           需求数据暂不可用
           <button type="button" class="hot-grid-retry" @click="emit('retry-pois')">重试</button>
@@ -722,7 +860,7 @@ function handleHexRangeInput(event) {
             class="hero-ring-svg"
             viewBox="0 0 216 216"
             role="img"
-            :aria-label="isGridRingMode ? `${props.selectedGrid?.gridId} 五类功能区车主分布圆环` : '魏都全区五类功能区车主分布圆环'"
+            :aria-label="isGridRingMode ? `${props.selectedGrid?.gridId} 五类功能区车主分布圆环` : `${props.regionName}全区五类功能区车主分布圆环`"
           >
             <!-- 外圈精密刻度细环 -->
             <circle
@@ -838,7 +976,349 @@ function handleHexRangeInput(event) {
       </section>
     </div>
 
-    <!-- Tab 2: 图层参数 -->
+    <!-- Tab 2: 供需对照（对齐图二「需求概览」同款设计语言：顶部视角栏 + 横向 3 列急需补强榜与 + 抽屉 + 196px 圆头大圆环与 5 行图例 + 底部双工具钮） -->
+    <div v-else-if="activeTab === 'balance'" class="overview-flow balance-flow">
+      <!-- 顶部视角切换 + 安静口径小字 -->
+      <section class="demand-metric-bar" aria-label="供需地图着色视角与口径">
+        <div class="metric-seg" role="tablist" aria-label="地图着色视角">
+          <button
+            v-for="opt in DEMAND_MAP_METRIC_OPTIONS"
+            :key="opt.key"
+            type="button"
+            role="tab"
+            class="metric-seg-btn"
+            :class="{ 'is-active': props.mapMetric === opt.key }"
+            :aria-selected="props.mapMetric === opt.key"
+            @click="emit('change-map-metric', opt.key)"
+          >
+            {{ opt.label }}
+          </button>
+        </div>
+        <p
+          class="metric-scope-caption"
+          :class="{ 'is-fallback': props.gapSummary?.scope !== 'e2sfca_10min' }"
+          :title="props.gapSummary?.fallbackReason || props.gapSummary?.scopeLabel || '10 分钟双通道 E2SFCA'"
+        >
+          口径：{{ props.gapSummary?.scope === 'e2sfca_10min' ? '10 分钟供需匹配' : '单格本地能力快照' }}
+        </p>
+      </section>
+
+      <!-- 板块 1：急需补强榜（对齐图二「高需求网格」：默认横向三列摘要卡 + 右上角 + 号展开 Top10） -->
+      <section class="hot-grid-section priority-grid-section" aria-labelledby="priority-grid-heading">
+        <div class="block-head">
+          <h3 id="priority-grid-heading" class="block-title">急需补强榜</h3>
+          <button
+            v-if="priorityDemandGrids.length > 0"
+            type="button"
+            class="hot-grid-toggle"
+            aria-controls="priority-grid-drawer"
+            :aria-expanded="priorityGridOpen"
+            :aria-label="priorityGridOpen ? '收起急需补强榜' : `展开急需补强榜全部 ${priorityDemandGrids.length} 格`"
+            @click="priorityGridOpen = !priorityGridOpen"
+          >
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M3 8h10M8 3v10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            </svg>
+          </button>
+        </div>
+
+        <ol v-if="prioritySummary.length && !priorityGridOpen" class="hot-grid-summary priority-grid-summary">
+          <li v-for="(item, index) in prioritySummary" :key="item.gridId">
+            <button
+              type="button"
+              class="hot-grid-summary-btn"
+              :aria-current="item.gridId === props.selectedGrid?.gridId ? 'true' : undefined"
+              :title="`${item.gridId}（${item.shortfallTag || item.tagLabel}）· 缺口 ${item.gapVehicles.toFixed(1)} 辆`"
+              :aria-label="`第 ${index + 1} 名，定位 ${item.gridId}，缺口 ${item.gapVehicles.toFixed(1)} 辆`"
+              @click="emit('focus-grid', item.gridSummary)"
+            >
+              <span class="hot-grid-summary-id" :title="item.gridId">{{ item.gridId }}</span>
+              <strong class="priority-summary-gap" :class="`is-${item.tone}`">{{ item.gapVehicles.toFixed(1) }}</strong>
+            </button>
+          </li>
+        </ol>
+
+        <div
+          v-if="priorityDemandGrids.length"
+          id="priority-grid-drawer"
+          class="hot-grid-drawer"
+          :class="{ 'is-open': priorityGridOpen }"
+          :inert="!priorityGridOpen"
+          :aria-hidden="!priorityGridOpen"
+        >
+          <div class="hot-grid-content">
+            <div class="hot-grid-columns hot-grid-labels" aria-hidden="true">
+              <span>排名</span><span>网格</span><span>短板</span><span>缺口</span>
+            </div>
+            <ol class="hot-grid-list">
+              <li v-for="(item, index) in priorityDemandGrids" :key="item.gridId">
+                <button
+                  type="button"
+                  class="hot-grid-columns hot-grid-btn"
+                  :class="{ 'is-top3': index < 3 }"
+                  :style="getPriorityGridBarStyle(item, index)"
+                  :aria-current="item.gridId === props.selectedGrid?.gridId ? 'true' : undefined"
+                  :title="`${item.gridId}（${item.gClass || item.tagLabel}）· 格内 ${item.stationCount ?? '—'} 站${item.reachableStationCount != null ? ` · 10分可达 ${item.reachableStationCount} 站` : ''}`"
+                  @click="emit('focus-grid', item.gridSummary)"
+                >
+                  <span class="hot-grid-bar" aria-hidden="true"></span>
+                  <span class="hot-grid-rank">{{ index + 1 }}</span>
+                  <span class="hot-grid-id" :title="item.gridId">{{ item.gridId }}</span>
+                  <span class="hot-grid-zone" :title="item.shortfallTag || item.tagLabel">{{ item.shortfallTag || item.tagLabel }}</span>
+                  <strong class="hot-grid-val priority-row-gap" :class="`is-${item.tone}`">{{ item.gapVehicles.toFixed(1) }}</strong>
+                </button>
+              </li>
+            </ol>
+          </div>
+        </div>
+        <p v-else class="hot-grid-status" role="status">
+          {{ props.gapSummary?.ready ? '当前情景暂无 G1/G2 急需补强网格（G0 缺失格已排除）' : '正在计算供需缺口…' }}
+        </p>
+      </section>
+
+      <!-- 板块 2：供需平衡分类（对齐图二「地区数据背景」：196px 圆头大圆环 + 下方极简 5 行图例） -->
+      <section class="editorial-block" aria-label="全区供需分类占比">
+        <div class="block-head">
+          <div class="block-title-group">
+            <h3 class="block-title">供需平衡分类</h3>
+            <span v-if="props.activeGapTier" class="context-pill is-grid">已筛选</span>
+          </div>
+          <button
+            v-if="props.activeGapTier"
+            type="button"
+            class="priority-toggle-btn"
+            @click="emit('select-gap-tier', props.activeGapTier)"
+          >
+            清除筛选
+          </button>
+          <span v-else class="block-subtle-meta">{{ dayTypeLabel }} · {{ timePeriodLabel }}</span>
+        </div>
+
+        <div class="hero-ring-stage">
+          <svg
+            class="hero-ring-svg"
+            viewBox="0 0 216 216"
+            role="img"
+            aria-label="全区网格供需对照分类占比圆环"
+          >
+            <circle
+              :cx="RING_CX"
+              :cy="RING_CY"
+              r="98"
+              fill="none"
+              stroke="rgba(15, 23, 42, 0.055)"
+              stroke-width="1"
+              stroke-dasharray="2 4"
+            />
+            <circle
+              :cx="RING_CX"
+              :cy="RING_CY"
+              :r="RING_R"
+              fill="none"
+              stroke="rgba(15, 23, 42, 0.055)"
+              stroke-width="13.5"
+            />
+            <circle
+              :cx="RING_CX"
+              :cy="RING_CY"
+              r="65"
+              fill="rgba(255, 255, 255, 0.34)"
+              stroke="rgba(255, 255, 255, 0.72)"
+              stroke-width="1"
+            />
+
+            <circle
+              v-if="singleFullGapTier"
+              :cx="RING_CX"
+              :cy="RING_CY"
+              :r="RING_R"
+              fill="none"
+              :stroke="singleFullGapTier.color"
+              stroke-width="13.5"
+              class="ring-arc is-clickable"
+              :class="{ 'is-hovered': highlightedGapTier?.id === singleFullGapTier.id }"
+              @mouseenter="hoveredGapTierId = singleFullGapTier.id"
+              @mouseleave="hoveredGapTierId = ''"
+              @click="emit('select-gap-tier', singleFullGapTier.id)"
+            />
+
+            <path
+              v-for="arc in gapRingArcs"
+              :key="`gap-${arc.id}`"
+              :d="arc.path"
+              fill="none"
+              :stroke="arc.color"
+              stroke-linecap="round"
+              class="ring-arc is-clickable"
+              :class="{
+                'is-hovered': highlightedGapTier?.id === arc.id,
+                'is-dimmed': highlightedGapTier && highlightedGapTier.id !== arc.id,
+              }"
+              @mouseenter="hoveredGapTierId = arc.id"
+              @mouseleave="hoveredGapTierId = ''"
+              @click="emit('select-gap-tier', arc.id)"
+            >
+              <title>{{ arc.label }}：{{ arc.count }} 格（{{ arc.sharePct.toFixed(1) }}%）</title>
+            </path>
+          </svg>
+
+          <div class="hero-ring-center">
+            <template v-if="!props.gapSummary?.ready">
+              <strong class="ring-num is-muted">待就绪</strong>
+              <span class="ring-sub">等待需求与站表</span>
+            </template>
+            <template v-else-if="highlightedGapTier">
+              <span class="ring-kicker">
+                <i class="kicker-dot" :style="{ backgroundColor: highlightedGapTier.color }"></i>
+                <span>{{ highlightedGapTier.label }}</span>
+              </span>
+              <strong class="ring-num">{{ highlightedGapTier.count }}<small>格</small></strong>
+              <span class="ring-sub">占 {{ highlightedGapTier.sharePct.toFixed(1) }}%</span>
+            </template>
+            <template v-else-if="defaultGapRingSummary">
+              <span class="ring-kicker">{{ defaultGapRingSummary.kicker }}</span>
+              <strong class="ring-num">{{ defaultGapRingSummary.num }}</strong>
+              <span class="ring-sub">{{ defaultGapRingSummary.sub }}</span>
+            </template>
+          </div>
+        </div>
+
+        <ul class="clean-legend" aria-label="供需对照五类网格计数">
+          <li
+            v-for="tier in gapTiers"
+            :key="tier.id"
+            class="clean-legend-row is-clickable"
+            :class="{
+              'is-hovered': highlightedGapTier?.id === tier.id,
+              'is-dimmed': highlightedGapTier && highlightedGapTier.id !== tier.id,
+              'is-selected-tier': props.activeGapTier === tier.id,
+            }"
+            @mouseenter="hoveredGapTierId = tier.id"
+            @mouseleave="hoveredGapTierId = ''"
+            @click="emit('select-gap-tier', tier.id)"
+          >
+            <span class="cl-left">
+              <span class="cl-swatch" :style="{ backgroundColor: tier.color }"></span>
+              <span class="cl-name">{{ tier.label }}</span>
+            </span>
+            <span class="cl-right">
+              <span class="cl-val">{{ props.gapSummary?.ready ? `${tier.count} 格` : '—' }}</span>
+              <strong class="cl-pct">{{ props.gapSummary?.ready ? `${tier.sharePct.toFixed(1)}%` : '' }}</strong>
+            </span>
+          </li>
+        </ul>
+      </section>
+
+      <!-- 底部辅助工具区：单行折叠 What-If 推演入口 -->
+      <section class="balance-block balance-tools-section" aria-label="情景推演工具">
+        <button
+          type="button"
+          class="whatif-fold-btn"
+          :class="{ 'is-active': whatIfOpen || Boolean(props.whatIfComparison) }"
+          :aria-expanded="whatIfOpen"
+          aria-label="What-If 情景推演"
+          @click="whatIfOpen = !whatIfOpen"
+        >
+          <span class="whatif-fold-left">
+            <i v-if="props.whatIfComparison" class="tool-active-dot is-warn" aria-hidden="true"></i>
+            <span>What-If 情景推演</span>
+          </span>
+          <span class="whatif-fold-right">
+            <span v-if="props.whatIfComparison && !whatIfOpen" class="whatif-status-text">推演中</span>
+            <span class="whatif-fold-action">{{ whatIfOpen ? '收起' : '展开' }}</span>
+          </span>
+        </button>
+
+        <div v-if="whatIfOpen" class="balance-tool-drawer" aria-label="What-If 情景推演沙盘">
+          <div class="whatif-drawer-head">
+            <strong>情景参数</strong>
+            <span v-if="props.whatIfComparison" class="whatif-status-text">推演中</span>
+          </div>
+          <p class="whatif-scope-note" title="使用固定基线 P75 门槛作为高需判定阈值">
+            隔离沙盘 · 固定基线高需门槛，不影响服务监控与新增选址基线。
+          </p>
+
+          <label class="whatif-slider-row">
+            <span class="ws-top">
+              <span>EV 保有量倍率</span>
+              <strong>{{ Number(props.whatIfParams?.evMultiplier ?? 1).toFixed(2) }}×</strong>
+            </span>
+            <input
+              type="range"
+              min="0.8"
+              max="2.5"
+              step="0.05"
+              :value="props.whatIfParams?.evMultiplier ?? 1"
+              @input="emit('update-what-if', { evMultiplier: Number($event.target.value) })"
+            />
+          </label>
+
+          <label class="whatif-slider-row">
+            <span class="ws-top">
+              <span>公共桩依赖系数</span>
+              <strong>{{ Number(props.whatIfParams?.publicChargeFactor ?? 1).toFixed(2) }}×</strong>
+            </span>
+            <input
+              type="range"
+              min="0.7"
+              max="1.3"
+              step="0.05"
+              :value="props.whatIfParams?.publicChargeFactor ?? 1"
+              @input="emit('update-what-if', { publicChargeFactor: Number($event.target.value) })"
+            />
+          </label>
+
+          <label class="whatif-slider-row">
+            <span class="ws-top">
+              <span title="对应模型快充需求占比偏移参数 Δα_DC">快充占比偏移（慢充兜底 ≥15%）</span>
+              <strong>{{ (props.whatIfParams?.dcShareDeltaPct ?? 0) > 0 ? `+${props.whatIfParams.dcShareDeltaPct}%` : `${props.whatIfParams?.dcShareDeltaPct ?? 0}%` }}</strong>
+            </span>
+            <input
+              type="range"
+              min="-20"
+              max="20"
+              step="5"
+              :value="props.whatIfParams?.dcShareDeltaPct ?? 0"
+              @input="emit('update-what-if', { dcShareDeltaPct: Number($event.target.value) })"
+            />
+          </label>
+
+          <div v-if="props.whatIfComparison" class="whatif-diff-box">
+            <div class="whatif-diff-row">
+              <span>新增总缺口</span>
+              <strong :class="(props.whatIfComparison.addedGapVehicles ?? 0) > 0 ? 'is-danger' : ''">
+                {{ props.whatIfComparison.addedGapVehicles != null
+                  ? `${props.whatIfComparison.addedGapVehicles > 0 ? '+' : ''}${props.whatIfComparison.addedGapVehicles.toFixed(1)} 辆`
+                  : '—' }}
+              </strong>
+            </div>
+            <div class="whatif-diff-row">
+              <span title="G4/G5（基本满足/富余）转为 G1/G2（盲区/高需缺口）">由达标转为紧张</span>
+              <strong :class="props.whatIfComparison.degradedGrids.length > 0 ? 'is-danger' : ''">
+                {{ props.whatIfComparison.degradedGrids.length }} 格
+              </strong>
+            </div>
+            <div v-if="props.whatIfComparison.degradedGrids.length > 0" class="whatif-degraded-chips">
+              <button
+                v-for="g in props.whatIfComparison.degradedGrids.slice(0, 6)"
+                :key="g.gridId"
+                type="button"
+                class="whatif-degraded-chip"
+                :title="`点击定位网格 ${g.gridId}（${g.baselineGClass} → ${g.whatIfGClass}）`"
+                @click="focusGridById(g.gridId)"
+              >
+                {{ g.gridId }} · {{ g.whatIfGClass }}
+              </button>
+            </div>
+            <button type="button" class="whatif-reset-btn" @click="emit('reset-what-if')">
+              一键重置回基线
+            </button>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Tab 3: 图层参数 -->
     <div v-else class="tab-panel is-scroll">
       <section class="island-section">
         <div class="section-head">
@@ -868,15 +1348,15 @@ function handleHexRangeInput(event) {
             class="hex-slider"
             aria-label="调整六边形网格边长"
             :min="HEX_SIDE_MIN_M"
-            :max="HEX_SIDE_MAX_M"
+            :max="hexSideMaxM"
             :step="HEX_SIDE_STEP_M"
             :value="ctx.hexSideLengthM ?? 500"
             @input="handleHexRangeInput"
           />
           <div class="slider-scale">
             <span>{{ HEX_SIDE_MIN_M }}m</span>
-            <span>{{ Math.round((HEX_SIDE_MIN_M + HEX_SIDE_MAX_M) / 2) }}m</span>
-            <span>{{ HEX_SIDE_MAX_M }}m</span>
+            <span>{{ Math.round((HEX_SIDE_MIN_M + hexSideMaxM) / 2) }}m</span>
+            <span>{{ hexSideMaxM }}m</span>
           </div>
         </div>
       </section>
@@ -1018,6 +1498,43 @@ function handleHexRangeInput(event) {
 .pill-chevron {
   font-size: 15px;
   color: #64748b;
+}
+
+.mode3d-station-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: rgba(37, 99, 235, 0.08);
+  border: 1px solid rgba(37, 99, 235, 0.18);
+  font-size: 11px;
+  font-weight: 600;
+  color: #1d4ed8;
+}
+
+.mode3d-station-banner small {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-secondary, #64748b);
+}
+
+.ring-arc.is-clickable,
+.clean-legend-row.is-clickable {
+  cursor: pointer;
+}
+
+.clean-legend-row.is-selected-tier {
+  background: rgba(37, 99, 235, 0.1);
+  border-radius: 6px;
+}
+
+.pill-station-name {
+  max-width: 148px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .left-island {
@@ -1171,7 +1688,7 @@ function handleHexRangeInput(event) {
   flex-shrink: 0;
 }
 
-.hot-grid-list {
+.hot-grid-summary {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
@@ -1180,28 +1697,207 @@ function handleHexRangeInput(event) {
   list-style: none;
 }
 
-.hot-grid-btn {
+.hot-grid-summary-btn {
   display: flex;
   width: 100%;
   min-height: 34px;
   align-items: center;
   justify-content: space-between;
   gap: 4px;
-  padding: 4px 6px;
-  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.10));
+  padding: 4px 7px;
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
   border-radius: 8px;
-  background: var(--felt-card, rgba(255, 255, 255, 0.6));
+  background: var(--felt-card, rgba(255, 255, 255, 0.65));
   color: var(--text-primary, #0f172a);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   cursor: pointer;
 }
 
-.hot-grid-btn strong { color: var(--accent, #2563eb); }
-.hot-grid-btn:hover,
-.hot-grid-btn[aria-current="true"] {
-  border-color: var(--accent, #2563eb);
+.hot-grid-summary-id {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hot-grid-summary-btn strong {
+  flex-shrink: 0;
+  color: #3d638c;
+}
+
+.hot-grid-summary-btn:hover,
+.hot-grid-summary-btn[aria-current="true"] {
+  border-color: rgba(72, 111, 153, 0.48);
+  background: rgba(104, 148, 196, 0.10);
+}
+
+.hot-grid-summary-btn[aria-current="true"] {
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px rgba(72, 111, 153, 0.48);
+}
+
+.hot-grid-summary-btn:focus-visible {
+  outline: 2px solid var(--accent, #2563eb);
+  outline-offset: -2px;
+}
+
+.hot-grid-section .block-title {
+  color: var(--text-primary, #0f172a);
+}
+
+.hot-grid-toggle {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary, #475569);
+  cursor: pointer;
+}
+
+.hot-grid-toggle svg {
+  width: 16px;
+  height: 16px;
+  transition: transform 180ms ease;
+}
+
+.hot-grid-toggle[aria-expanded="true"] svg {
+  transform: rotate(45deg);
+}
+
+.hot-grid-drawer {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 200ms ease;
+}
+
+.hot-grid-drawer.is-open {
+  grid-template-rows: 1fr;
+}
+
+.hot-grid-content {
+  min-height: 0;
+  overflow: hidden;
+}
+
+.hot-grid-list {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 4px 0 0;
+  list-style: none;
+}
+
+.hot-grid-columns {
+  display: grid;
+  grid-template-columns: 22px minmax(44px, auto) minmax(0, 1fr) 46px;
+  gap: 6px;
+  align-items: center;
+  padding: 0 8px;
+  text-align: left;
+}
+
+.hot-grid-columns > .hot-grid-rank,
+.hot-grid-labels > :first-child { text-align: center; }
+.hot-grid-columns > .hot-grid-val,
+.hot-grid-labels > :last-child { text-align: right; }
+
+.hot-grid-labels {
+  height: 24px;
+  font-size: 11px;
+  color: var(--text-muted, #64748b);
+  border-bottom: 1px solid var(--felt-border, rgba(15, 23, 42, 0.08));
+}
+
+.hot-grid-btn {
+  position: relative;
+  overflow: hidden;
+  width: 100%;
+  min-height: 28px;
+  border: 0;
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.025);
+  color: var(--text-primary, #0f172a);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.hot-grid-bar {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--bar-width, 0%);
+  border-radius: 7px;
+  background: var(--bar-fill, rgba(140, 160, 184, 0.08));
+  pointer-events: none;
+}
+
+.hot-grid-btn > :not(.hot-grid-bar) {
+  position: relative;
+  z-index: 1;
+}
+
+.hot-grid-rank {
+  color: var(--text-muted, #64748b);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.hot-grid-btn.is-top3 .hot-grid-rank {
+  color: #365d8a;
+  font-weight: 700;
+}
+
+.hot-grid-id {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 550;
+}
+
+.hot-grid-zone {
+  min-width: 0;
+  color: var(--text-secondary, #64748b);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hot-grid-val {
+  font-weight: 650;
+  color: var(--text-primary, #0f172a);
+}
+
+.hot-grid-toggle:hover,
+.hot-grid-toggle[aria-expanded="true"] {
+  color: var(--accent, #2563eb);
   background: var(--accent-soft, rgba(37, 99, 235, 0.10));
+}
+
+.hot-grid-btn:hover {
+  filter: brightness(0.975);
+}
+
+.hot-grid-btn[aria-current="true"] {
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px rgba(72, 111, 153, 0.48);
+}
+
+.hot-grid-toggle:focus-visible,
+.hot-grid-btn:focus-visible {
+  outline: 2px solid var(--accent, #2563eb);
+  outline-offset: -2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hot-grid-drawer,
+  .hot-grid-toggle svg { transition: none; }
 }
 
 .hot-grid-status {
@@ -1358,12 +2054,6 @@ function handleHexRangeInput(event) {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  flex-shrink: 0;
-}
-
-.editorial-divider {
-  height: 1px;
-  background: rgba(15, 23, 42, 0.07);
   flex-shrink: 0;
 }
 
@@ -1596,87 +2286,7 @@ function handleHexRangeInput(event) {
   color: #0f172a;
 }
 
-/* ===== 24h 需求走势（柱线融合） ===== */
-.curve-head-controls {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-}
-
-.expand-text-btn {
-  border: none;
-  background: transparent;
-  padding: 0;
-  font-size: 10.5px;
-  font-weight: 600;
-  color: #2563eb;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.expand-text-btn:hover {
-  text-decoration: underline;
-}
-
-.curve-stat-line {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-  margin-top: -4px;
-}
-
-.curve-now-group {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 4px;
-  font-variant-numeric: tabular-nums;
-}
-
-.curve-now-val {
-  font-size: 18px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  color: #2563eb;
-  line-height: 1.1;
-}
-
-.curve-now-unit {
-  font-size: 10.5px;
-  font-weight: 500;
-  color: #64748b;
-}
-
-.curve-now-clock {
-  font-size: 10.5px;
-  font-weight: 600;
-  color: #475569;
-  margin-left: 2px;
-}
-
-.curve-peak-badge {
-  font-size: 10px;
-  font-weight: 500;
-  color: #64748b;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.editorial-curve-svg {
-  width: 100%;
-  height: auto;
-  display: block;
-  cursor: crosshair;
-  overflow: visible;
-}
-
-.curve-axis-tick {
-  font-size: 9px;
-  fill: #64748b;
-  font-variant-numeric: tabular-nums;
-}
-
-/* Tab 2 图层参数面板 */
+/* Tab 3 图层参数面板 */
 .tab-panel {
   flex: 0 1 auto;
   min-height: 0;
@@ -1943,5 +2553,311 @@ function handleHexRangeInput(event) {
 
 :global(:root[data-theme='dark']) .demand-ops-fold.is-active .dob-summary {
   color: #f0abfc;
+}
+
+:global(:root[data-theme='dark']) .mode3d-station-banner {
+  background: rgba(59, 130, 246, 0.16);
+  border-color: rgba(96, 165, 250, 0.28);
+  color: #93c5fd;
+}
+
+/* 供需对照 Tab（对齐图二「需求概览」同款设计语言） */
+.balance-flow {
+  gap: 12px;
+}
+
+.demand-metric-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.metric-seg {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 3px;
+  padding: 2.5px;
+  border-radius: 9px;
+  background: rgba(15, 23, 42, 0.045);
+  border: 1px solid rgba(15, 23, 42, 0.06);
+}
+
+.metric-seg-btn {
+  padding: 4.5px 6px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: #64748b;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.metric-seg-btn:hover {
+  color: #0f172a;
+}
+
+.metric-seg-btn.is-active {
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.metric-scope-caption {
+  margin: 0;
+  font-size: 10.5px;
+  color: #64748b;
+  line-height: 1.35;
+}
+
+.metric-scope-caption.is-fallback {
+  color: #b45309;
+}
+
+.priority-summary-gap,
+.priority-row-gap {
+  color: #c2410c;
+}
+
+.priority-summary-gap.is-red,
+.priority-row-gap.is-red {
+  color: #dc2626;
+}
+
+.priority-toggle-btn {
+  border: none;
+  background: transparent;
+  color: var(--accent, #2563eb);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 1px 2px;
+}
+
+.priority-toggle-btn:hover {
+  text-decoration: underline;
+}
+
+.balance-block {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 10px;
+  border-top: 1px solid var(--felt-border-subtle, rgba(15, 23, 42, 0.07));
+}
+
+.whatif-fold-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  background: rgba(255, 255, 255, 0.52);
+  color: var(--text-primary, #334155);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+
+.whatif-fold-btn:hover {
+  background: rgba(255, 255, 255, 0.85);
+  border-color: rgba(15, 23, 42, 0.18);
+}
+
+.whatif-fold-btn.is-active {
+  border-color: rgba(37, 99, 235, 0.35);
+  background: rgba(37, 99, 235, 0.06);
+  color: #1d4ed8;
+}
+
+.whatif-fold-left,
+.whatif-fold-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.whatif-fold-action {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted, #64748b);
+}
+
+.tool-active-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #2563eb;
+  flex-shrink: 0;
+}
+
+.tool-active-dot.is-warn {
+  background: #dc2626;
+}
+
+.balance-tool-drawer {
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  background: rgba(248, 250, 252, 0.72);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.whatif-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-primary, #0f172a);
+}
+
+.whatif-status-text {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #dc2626;
+}
+
+.whatif-scope-note {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--text-secondary, #475569);
+}
+
+.whatif-slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--text-secondary, #334155);
+}
+
+.whatif-slider-row .ws-top {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.whatif-slider-row input[type='range'] {
+  width: 100%;
+  accent-color: #2563eb;
+}
+
+.whatif-diff-box {
+  border-top: 1px dashed rgba(148, 163, 184, 0.32);
+  padding-top: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.whatif-diff-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-secondary, #475569);
+}
+
+.whatif-diff-row strong.is-danger {
+  color: #dc2626;
+}
+
+.whatif-degraded-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.whatif-degraded-chip {
+  border: 1px dashed rgba(220, 38, 38, 0.55);
+  background: rgba(254, 226, 226, 0.72);
+  color: #b91c1c;
+  border-radius: 6px;
+  padding: 2px 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.whatif-reset-btn {
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: #ffffff;
+  color: #334155;
+  border-radius: 7px;
+  padding: 4px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+:global(:root[data-theme='dark']) .clean-legend-row.is-selected-tier {
+  background: rgba(59, 130, 246, 0.2);
+}
+
+:global(:root[data-theme='dark']) .metric-seg {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(255, 255, 255, 0.08);
+}
+
+:global(:root[data-theme='dark']) .metric-seg-btn {
+  color: #94a3b8;
+}
+
+:global(:root[data-theme='dark']) .metric-seg-btn:hover {
+  color: #f1f5f9;
+}
+
+:global(:root[data-theme='dark']) .metric-scope-caption {
+  color: #94a3b8;
+}
+
+:global(:root[data-theme='dark']) .metric-scope-caption.is-fallback {
+  color: #fbbf24;
+}
+
+:global(:root[data-theme='dark']) .priority-summary-gap,
+:global(:root[data-theme='dark']) .priority-row-gap {
+  color: #fb923c;
+}
+
+:global(:root[data-theme='dark']) .priority-summary-gap.is-red,
+:global(:root[data-theme='dark']) .priority-row-gap.is-red {
+  color: #f87171;
+}
+
+:global(:root[data-theme='dark']) .whatif-fold-btn {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.1);
+  color: #cbd5e1;
+}
+
+:global(:root[data-theme='dark']) .whatif-fold-btn.is-active {
+  background: rgba(59, 130, 246, 0.16);
+  border-color: rgba(96, 165, 250, 0.4);
+  color: #93c5fd;
+}
+
+:global(:root[data-theme='dark']) .balance-tool-drawer {
+  background: rgba(30, 41, 59, 0.65);
+  border-color: rgba(148, 163, 184, 0.18);
+  color: #cbd5e1;
+}
+
+:global(:root[data-theme='dark']) .whatif-drawer-head,
+:global(:root[data-theme='dark']) .whatif-slider-row {
+  color: #e2e8f0;
+}
+
+:global(:root[data-theme='dark']) .whatif-reset-btn {
+  background: rgba(30, 41, 59, 0.9);
+  color: #e2e8f0;
 }
 </style>

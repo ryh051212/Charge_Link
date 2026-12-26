@@ -160,10 +160,16 @@ export async function fetchLiveTrafficStatus({ region = null, force = false, sig
   return response.json()
 }
 
-// 请求指定日型×时段情景的纯道路耗时（不计排队）10 分钟路网泰森分区与可重叠影响范围 JSON
-export async function fetchServiceVoronoi(scenarioKey = 'weekday_morning', { region = null, signal } = {}) {
+// 请求指定日型×时段情景的路网泰森分区 JSON：
+// - mode='travel_time'（默认）：S07 10 分钟纯道路耗时（不计排队）
+// - mode='capability'：S08 15 分钟含排队离线能力加权对照（无文件时后端返回 404）
+export async function fetchServiceVoronoi(scenarioKey = 'weekday_morning', { region = null, mode = 'travel_time', signal } = {}) {
   const safeKey = encodeURIComponent(String(scenarioKey || 'weekday_morning'))
-  const response = await fetch(appendRegionQuery(`/api/service-voronoi?scenario=${safeKey}`, region), {
+  const safeMode = mode === 'capability' ? 'capability' : 'travel_time'
+  const queryPath = safeMode === 'capability'
+    ? `/api/service-voronoi?scenario=${safeKey}&mode=capability`
+    : `/api/service-voronoi?scenario=${safeKey}`
+  const response = await fetch(appendRegionQuery(queryPath, region), {
     method: 'GET',
     signal,
     headers: {
@@ -179,12 +185,51 @@ export async function fetchServiceVoronoi(scenarioKey = 'weekday_morning', { reg
     } catch {
       // 保留 HTTP 状态码提示
     }
-    throw new Error(`加载 10 分钟路网泰森分区失败（${detail}）`)
+    const err = new Error(`加载路网泰森分区失败（${detail}）`)
+    err.status = response.status
+    throw err
   }
 
   const data = await response.json()
   if (!data || !data.voronoi || !data.stationServiceAreas) {
     throw new Error('10 分钟路网泰森分区数据格式无效：缺少 voronoi 或 stationServiceAreas')
+  }
+  return data
+}
+
+// 请求服务分析单站 3 / 6 / 9 分钟有向路网等时圈与圈内站点精确车程
+export async function fetchServiceStationRings(
+  stationId,
+  scenarioKey = 'weekday_morning',
+  { region = null, signal } = {},
+) {
+  const sid = encodeURIComponent(String(stationId || '').trim())
+  const safeKey = encodeURIComponent(String(scenarioKey || 'weekday_morning'))
+  const response = await fetch(
+    appendRegionQuery(`/api/service/station-rings?station_id=${sid}&scenario=${safeKey}`, region),
+    {
+      method: 'GET',
+      signal,
+      headers: {
+        Accept: 'application/json',
+      },
+    },
+  )
+
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}`
+    try {
+      const payload = await response.json()
+      if (payload?.error) detail = payload.error
+    } catch {
+      // 保留 HTTP 状态码提示
+    }
+    throw new Error(`加载单站 3/6/9 分钟范围失败（${detail}）`)
+  }
+
+  const data = await response.json()
+  if (!data || typeof data !== 'object' || !Array.isArray(data.stations)) {
+    throw new Error('单站 3/6/9 分钟范围数据格式无效：缺少 stations 数组')
   }
   return data
 }

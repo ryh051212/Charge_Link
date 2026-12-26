@@ -1,5 +1,5 @@
 import { createStationTwinState } from '../../service/models/stationTwinSim.js'
-import { buildServiceHourlySeries, normalizeHourIndex } from '../../service/models/serviceHourlyCurve.js'
+import { normalizeHourIndex } from '../../service/models/serviceHourlyCurve.js'
 import {
   extractStationCoord,
   findStationInList,
@@ -417,9 +417,9 @@ function parseBayNoFallback(rawBayId, totalGuns = 0) {
 /**
  * 从真实单站数字孪生快照构建车位基线矩阵（无移动端叠加与人工修正）。
  */
-export function buildBaselineInboxBays(station, { dayType = 'weekday', activeHour = 9 } = {}) {
+export function buildBaselineInboxBays(station, { dayType = 'weekday', activeHour = 9, baseLoadPctOverride } = {}) {
   if (!station) return []
-  const twin = createStationTwinState({ station, dayType, activeHour })
+  const twin = createStationTwinState({ station, dayType, activeHour, baseLoadPctOverride })
   const guns = Array.isArray(twin.guns) ? twin.guns : []
   if (guns.length === 0) return []
 
@@ -1068,6 +1068,7 @@ export function resolveStationCover(station, { fieldSurveys = [], coverOverrides
  * 计算单座真实充电站的完整实时态势（含车位矩阵、回传集合、各态计数、排队估算、封面与待纠错数）。
  */
 export function computeInboxStationSnapshot(station, {
+  serviceSeries = null,
   dayType = 'weekday',
   activeHour = 9,
   records = [],
@@ -1076,9 +1077,9 @@ export function computeInboxStationSnapshot(station, {
   coverOverrides = {},
 } = {}) {
   const safeHour = normalizeHourIndex(activeHour)
-  const baseLoadPct = buildServiceHourlySeries(dayType).hours[safeHour]?.loadPct ?? 50
+  const baseLoadPct = serviceSeries?.hours[safeHour]?.loadPct ?? undefined
   const live = evaluateStationLiveChargingState(station, { baseLoadPct, hourIndex: safeHour })
-  const bays = buildBaselineInboxBays(station, { dayType, activeHour: safeHour })
+  const bays = buildBaselineInboxBays(station, { dayType, activeHour: safeHour, baseLoadPctOverride: baseLoadPct })
   const stationRecords = (records || []).filter(r => r.stationId === station.id)
 
   const sealedBays = new Map()
@@ -1185,6 +1186,7 @@ export function computeInboxStationSnapshot(station, {
   return {
     station,
     bays,
+    serviceSeries,
     reps: stationRecords,
     cover,
     loadPct: live.loadPct,
@@ -1564,7 +1566,7 @@ export function computeRoundedPercents(counts = []) {
 
 /**
  * 计算单座真实充电站「当前小时 + 前 4 小时 = 5 小时」来车充电滚动柱状图数据。
- * 复用项目分时服务曲线 buildServiceHourlySeries(dayType)，返回 Y 轴顶值与中值辅助刻度。
+ * 复用快照所属日型的全区分时供需比，返回 Y 轴顶值与中值辅助刻度。
  */
 export function computeFiveHourArrivals(snapshot, {
   dayType = 'weekday',
@@ -1572,8 +1574,8 @@ export function computeFiveHourArrivals(snapshot, {
   hourOffset = 0,
 } = {}) {
   const station = snapshot?.station
-  const series = buildServiceHourlySeries(dayType)
-  const hours = Array.isArray(series?.hours) ? series.hours : []
+  const series = snapshot?.serviceSeries
+  const hours = series?.dayType === dayType ? series.hours : []
   const seed = stableHash(station?.id || station?.name || 'station')
   const totalGuns = Math.max(2, Number(station?.totalGuns || snapshot?.bays?.length || 8))
   const kwFactor = station?.installedKw

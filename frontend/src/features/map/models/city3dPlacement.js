@@ -21,6 +21,18 @@ export const ROAD_HALF_WIDTH_BY_CLS = {
   standard_gauge: 7.5,
 }
 
+const PATH_CLASSES = new Set(['footway', 'cycleway', 'steps', 'pedestrian', 'path'])
+const GARDEN_KINDS = new Set(['park', 'forest', 'green', 'horticulture'])
+const EXCLUDED_KINDS = new Set([...GARDEN_KINDS, 'recreation', 'cemetery', 'military', 'pedestrian'])
+
+// 与近景道路外沿共用同一套米制宽度。步道和未分类线按 17 级的 6 和 19 像素估算。
+export function roadCasingHalfWidth(cls) {
+  if (PATH_CLASSES.has(cls)) return 1.5
+  const half = ROAD_HALF_WIDTH_BY_CLS[cls]
+  if (half == null) return 4.7
+  return half + (half >= 6.5 ? 4.3 : 1.4)
+}
+
 export function stationPadSize(totalGuns) {
   const count = Math.min(STATION_BAYS_PER_PAGE, Math.max(1, totalGuns))
   const rows = count > 6 ? 2 : 1
@@ -90,14 +102,13 @@ function wallHeading(ring) {
   return (angle + 1.5 * Math.PI) % Math.PI - Math.PI / 2
 }
 
-function indexLineSegments(data, { skipFootways = true, defaultHalfWidth = 5.0 } = {}) {
+function indexLineSegments(data, water = false) {
   const segments = []
   for (const f of data?.features || []) {
-    const cls = String(f.properties?.cls || '')
-    if (skipFootways && ['footway', 'cycleway', 'steps', 'pedestrian', 'path'].includes(cls)) continue
+    const cls = f.properties?.cls ?? f.properties?.highway ?? 'residential'
     const type = f.geometry?.type
     if (type !== 'LineString' && type !== 'MultiLineString') continue
-    const halfWidth = ROAD_HALF_WIDTH_BY_CLS[cls] ?? defaultHalfWidth
+    const halfWidth = water ? 6.5 : (ROAD_HALF_WIDTH_BY_CLS[cls] ?? roadCasingHalfWidth(cls))
     const lines = type === 'LineString' ? [f.geometry.coordinates] : f.geometry.coordinates
     for (const line of lines) {
       for (let i = 1; i < line.length; i += 1) {
@@ -105,7 +116,7 @@ function indexLineSegments(data, { skipFootways = true, defaultHalfWidth = 5.0 }
         const b = line[i]
         const [dx, dy] = localPoint(b, a)
         const length2 = dx ** 2 + dy ** 2
-        if (length2 < 4) continue
+        if (length2 === 0) continue
         const bounds = [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])]
         segments.push({ a, b, dx, dy, length2, bounds, halfWidth, cls })
       }
@@ -119,7 +130,7 @@ function nearestRoadHeading(segments, origin) {
   let nearest = 110 ** 2
   let angle = 0
   for (const road of segments) {
-    if (!overlaps(bounds, road.bounds)) continue
+    if (PATH_CLASSES.has(road.cls) || road.cls === 'standard_gauge' || !overlaps(bounds, road.bounds)) continue
     const [x, y] = localPoint(origin, road.a)
     const { dx, dy, length2 } = road
     const t = Math.max(0, Math.min(1, (x * dx + y * dy) / length2))
@@ -150,126 +161,123 @@ function segmentTouchesBox(a, b, w, h) {
   return true
 }
 
-function footprintFits({ center, angle, width, depth, nearby, host, roadSegments = [], waterPolygons = [], waterLines = [] }) {
-  const radius = Math.hypot(width, depth)
-  const bounds = bufferedPoint(center, radius)
+function crossesBoundary(entry, center, angle, width, depth, [w, s, e, n]) {
+  for (const ring of entry.rings) {
+    for (let i = 1; i < ring.length; i++) {
+      const a = ring[i - 1]
+      const b = ring[i]
+      if (Math.max(a[0], b[0]) < w || Math.min(a[0], b[0]) > e) continue
+      if (Math.max(a[1], b[1]) < s || Math.min(a[1], b[1]) > n) continue
+      if (segmentTouchesBox(localPoint(a, center, angle), localPoint(b, center, angle), width, depth)) return true
+    }
+  }
+  return false
+}
 
-  // 1. 校验建筑与地标轮廓：室内站须位于宿主轮廓内，露天站严禁侵入建筑
-  for (const entry of nearby) {
+// 从墙外少许开始检查，在两楼之间为对向外挑构件也预留同样的进深。
+export function facadeHasClearance(a, b, outward, projection, buildings) {
+  const [dx, dy] = localPoint(b, a)
+  const angle = Math.atan2(dy, dx)
+  const width = Math.hypot(dx, dy) / 2
+  const depth = projection + 0.05
+  const center = geoPoint(a, width, outward * (depth + 0.04), angle)
+  const bounds = bufferedPoint(center, Math.hypot(width, depth))
+  return clearOfBuildings(buildings, center, angle, width, depth, bounds)
+}
+
+function clearOfBuildings(buildings, center, angle, width, depth, bounds) {
+  for (const entry of buildings) {
     if (!overlaps(bounds, entry.bounds)) continue
-    const inside = contains(entry, center)
-    if (entry === host && !inside) return false
-    if (entry !== host && inside) return false
-    for (const ring of entry.rings) {
-      const localRing = ring.map(p => localPoint(p, center, angle))
-      for (let i = 1; i < localRing.length; i += 1) {
-        if (segmentTouchesBox(localRing[i - 1], localRing[i], width, depth)) return false
-      }
-    }
+    if (contains(entry, center) || crossesBoundary(entry, center, angle, width, depth, bounds)) return false
   }
-  if (host) return contains(host, center)
+  return true
+}
 
-  // 2. 露天站严禁落入机动车道、路口或铁路路基
-  if (roadSegments.length > 0) {
-    const roadBounds = bufferedPoint(center, radius + 16)
-    for (const seg of roadSegments) {
-      if (!overlaps(roadBounds, seg.bounds)) continue
-      const la = localPoint(seg.a, center, angle)
-      const lb = localPoint(seg.b, center, angle)
-      const padMargin = seg.halfWidth + 0.6
-      if (segmentTouchesBox(la, lb, width + padMargin, depth + padMargin)) return false
+function footprintFits({ center, angle, width, depth, nearby, host, roadSegments, waterPolygons, waterLines, station = false }) {
+  // 树可栽在人行道上，站坪需退到人行道外。斜向站坪按扩大后的对角线筛选路段。
+  for (const lines of [roadSegments, waterLines]) {
+    for (const seg of lines) {
+      let margin = seg.halfWidth
+      if (lines === roadSegments) margin = (station ? roadCasingHalfWidth(seg.cls) : seg.halfWidth) + 0.6
+      const reach = Math.hypot(width + margin, depth + margin)
+      if (!overlaps(bufferedPoint(center, reach), seg.bounds)) continue
+      const a = localPoint(seg.a, center, angle)
+      const b = localPoint(seg.b, center, angle)
+      if (segmentTouchesBox(a, b, width + margin, depth + margin)) return false
     }
   }
 
-  // 3. 露天站严禁落入河湖水体
-  if (waterPolygons.length > 0) {
-    for (const wPoly of waterPolygons) {
-      if (!overlaps(bounds, wPoly.bounds)) continue
-      if (contains(wPoly, center)) return false
-      for (const ring of wPoly.rings) {
-        // 长河道可跨越全区，先排除与局部矩形包围盒分离的岸线段。
-        const reach = Math.hypot(width + 1, depth + 1)
-        const [w, s, e, n] = bufferedPoint(center, reach)
-        for (let i = 1; i < ring.length; i++) {
-          const a = ring[i - 1]
-          const b = ring[i]
-          if (Math.max(a[0], b[0]) < w || Math.min(a[0], b[0]) > e) continue
-          if (Math.max(a[1], b[1]) < s || Math.min(a[1], b[1]) > n) continue
-          if (segmentTouchesBox(localPoint(a, center, angle), localPoint(b, center, angle), width + 1, depth + 1)) return false
+  const bounds = bufferedPoint(center, Math.hypot(width, depth))
+  if (host && (!contains(host, center) || crossesBoundary(host, center, angle, width, depth, bounds))) return false
+  if (!clearOfBuildings(nearby, center, angle, width, depth, bounds)) return false
+  const bank = bufferedPoint(center, Math.hypot(width + 1, depth + 1))
+  for (const entry of waterPolygons) {
+    if (!overlaps(bank, entry.bounds)) continue
+    if (contains(entry, center) || crossesBoundary(entry, center, angle, width + 1, depth + 1, bank)) return false
+  }
+  return true
+}
+
+// 只在有限范围内搜索。优先沿道路法线向同侧退让，比例每缩小 10% 相当于多移动 5 米。
+function placementCandidates(radius, step, scales) {
+  const candidates = []
+  for (let x = 0; x <= radius; x += step) {
+    for (let y = 0; y <= radius; y += step) {
+      const distance = Math.hypot(x, y)
+      if (distance > radius) continue
+      for (const scale of scales) {
+        const cost = distance + (1 - scale) * 50
+        for (const dx of x ? [x, -x] : [0]) {
+          for (const dy of y ? [y, -y] : [0]) candidates.push({ dx, dy, scale, cost })
         }
       }
     }
   }
-  if (waterLines.length > 0) {
-    const waterBounds = bufferedPoint(center, radius + 10)
-    for (const seg of waterLines) {
-      if (!overlaps(waterBounds, seg.bounds)) continue
-      const la = localPoint(seg.a, center, angle)
-      const lb = localPoint(seg.b, center, angle)
-      if (segmentTouchesBox(la, lb, width + 6.5, depth + 6.5)) return false
-    }
-  }
-
-  return true
+  return candidates.sort((a, b) => a.cost - b.cost || b.scale - a.scale)
 }
 
-// 按距原点由近及远生成退让偏移序列（优先沿道路法线方向移出路面进入侧翼空地）
-const OUTDOOR_CANDIDATE_OFFSETS = (() => {
-  const pts = []
-  const ys = [0, 6, -6, 11, -11, 16, -16, 22, -22, 28, -28, 35, -35]
-  const xs = [0, 6, -6, 12, -12, 18, -18, 25, -25]
-  for (const y of ys) {
-    for (const x of xs) {
-      if (Math.hypot(x, y) <= 42) pts.push([x, y])
-    }
-  }
-  pts.sort((a, b) => (a[0] ** 2 + a[1] ** 2) - (b[0] ** 2 + b[1] ** 2))
-  return pts
-})()
+const OUTDOOR = placementCandidates(42, 3, PLACEMENT_SCALES)
+const INDOOR = placementCandidates(10, 1, PLACEMENT_SCALES)
+// 剧院基座半深 45 米，需要比普通地块更大的搜索范围。
+const THEATER = placementCandidates(60, 3, PLACEMENT_SCALES)
 
-const INDOOR_CANDIDATE_OFFSETS = [[0, 0], [0, 5], [5, 0], [-5, 0], [0, -5], [0, 10], [-10, 0], [10, 0], [0, -10]]
-
-function fitPlacement(origin, angle, totalGuns, nearby, host, roadSegments, waterPolygons, waterLines, theaterConflict) {
-  const { halfWidth, halfDepth } = stationPadSize(totalGuns)
-  let offsets = host ? INDOOR_CANDIDATE_OFFSETS : OUTDOOR_CANDIDATE_OFFSETS
-  // 剧院半深 45 米，原有 42 米搜索范围可能无法将整块站坪移出建筑。
-  if (theaterConflict) {
-    offsets = [...offsets]
-    for (let radius = 42; radius <= 60; radius += 3) {
-      for (let i = 0; i < 24; i++) {
-        const theta = i * Math.PI / 12
-        offsets.push([radius * Math.cos(theta), radius * Math.sin(theta)])
+function fitPlacement(origin, heading, size, candidates, obstacles, manualAngle) {
+  // 手动旋转只改变站坪朝向，空地搜索仍沿道路方向，避免围绕点击点画圆。
+  const angles = Number.isFinite(manualAngle) ? [manualAngle] : [heading, heading + Math.PI / 2]
+  for (const { dx, dy, scale } of candidates) {
+    const center = geoPoint(origin, dx, dy, heading)
+    const width = size.halfWidth * scale + 0.15
+    const depth = size.halfDepth * scale + 0.15
+    for (const angle of angles) {
+      if (footprintFits({ center, angle, width, depth, ...obstacles, station: true })) {
+        return { center, headingRad: angle, scale }
       }
-    }
-  }
-  for (const scale of PLACEMENT_SCALES) {
-    for (const [x, y] of offsets) {
-      const center = geoPoint(origin, x, y, angle)
-      if (!footprintFits({
-        center,
-        angle,
-        width: halfWidth * scale + 0.15,
-        depth: halfDepth * scale + 0.15,
-        nearby,
-        host,
-        roadSegments: host ? [] : roadSegments,
-        waterPolygons: host ? [] : waterPolygons,
-        waterLines: host ? [] : waterLines,
-      })) continue
-      return { center, headingRad: angle, scale }
     }
   }
   return null
 }
 
+function occupiedPad({ center, headingRad, scale }, size) {
+  const w = size.halfWidth * scale + 0.5
+  const h = size.halfDepth * scale + 0.5
+  const ring = [[-w, -h], [w, -h], [w, h], [-w, h], [-w, -h]]
+    .map(([x, y]) => geoPoint(center, x, y, headingRad))
+  return { rings: [ring], bounds: bufferedPoint(center, Math.hypot(w, h)) }
+}
+
 // 同一区域内的站坪、窗带和行道树共用轮廓和线段索引。
-export function indexCityGeometry({ buildings, landmarks, roads, water }) {
+export function indexCityGeometry({ buildings, landmarks, roads, water, landuse }) {
+  // 排除跨省背景绿地，保留地块内环，避免把全城当作公园。
+  const excludedLand = indexPolygons(landuse).filter(({ properties, bounds: [w, s, e, n] }) =>
+    EXCLUDED_KINDS.has(properties.kind) && (properties.kind !== 'green' || (e - w < 0.1 && n - s < 0.1)))
   return {
     buildingIndex: indexPolygons(buildings),
+    excludedLand,
+    gardens: excludedLand.filter(entry => GARDEN_KINDS.has(entry.properties.kind)),
     landmarkParts: indexPolygons(landmarks),
     roadSegments: indexLineSegments(roads),
     waterPolygons: indexPolygons(water),
-    waterLines: indexLineSegments(water, { skipFootways: false, defaultHalfWidth: 6.5 }),
+    waterLines: indexLineSegments(water, true),
   }
 }
 
@@ -285,19 +293,41 @@ export function streetTreePositions(index, placements, view) {
   const lakes = waterPolygons.filter(poly => overlaps(margin, poly.bounds))
   const stations = Array.from(placements.values()).filter(p => overlaps(margin, [...p.center, ...p.center]))
   const trees = []
+  function canPlant(center, angle) {
+    if (stations.some(p => Math.hypot(...localPoint(center, p.center)) < 19)) return false
+    if (trees.some(p => Math.abs(p[0] - center[0]) * LNG_M < 6 && Math.abs(p[1] - center[1]) * LAT_M < 6)) return false
+    return footprintFits({
+      center, angle, width: 2.5, depth: 2.5, nearby, roadSegments: roads, waterPolygons: lakes, waterLines: rivers,
+    })
+  }
   for (const { a, dx, dy, length2, halfWidth, cls } of roads) {
     if (!['trunk', 'primary', 'secondary', 'tertiary'].includes(cls)) continue
     const length = Math.sqrt(length2)
     const angle = Math.atan2(dy, dx)
-    for (let along = 7; along < length - 4; along += 14) {
+    for (let along = 6; along < length - 4; along += 10) {
       for (const side of [-1, 1]) {
         const center = geoPoint(a, along, side * (halfWidth + 3.6), angle)
         if (!overlaps(view, [...center, ...center])) continue
-        if (stations.some(p => Math.hypot(...localPoint(center, p.center)) < 19)) continue
-        if (trees.some(p => Math.abs(p[0] - center[0]) * LNG_M < 6 && Math.abs(p[1] - center[1]) * LAT_M < 6)) continue
-        if (!footprintFits({
-          center, angle, width: 2.5, depth: 2.5, nearby, roadSegments: roads, waterPolygons: lakes, waterLines: rivers,
-        })) continue
+        if (!canPlant(center, angle)) continue
+        // 第三个值指向路面，供路灯的悬臂定向，坐标仍为经纬度。
+        trees.push([...center, angle - side * Math.PI / 2])
+        if (trees.length >= 240) return trees
+      }
+    }
+  }
+  // 林地和公园按固定米制网格错落采样，保留内环空地，和路边树共用上限。
+  for (const garden of index.gardens) {
+    const [x0, y0, x1, y1] = garden.bounds
+    if (!overlaps(view, garden.bounds)) continue
+    const spacing = garden.properties.kind === 'forest' ? 11 : 17
+    const startX = Math.floor(Math.max(w, x0) * LNG_M / spacing)
+    const startY = Math.floor(Math.max(s, y0) * LAT_M / spacing)
+    for (let i = startX; i * spacing < Math.min(e, x1) * LNG_M; i++) {
+      for (let j = startY; j * spacing < Math.min(n, y1) * LAT_M; j++) {
+        const x = (i * spacing + (i * 17 + j * 7) % 9) / LNG_M
+        const y = (j * spacing + (j * 23 + i * 13) % 11) / LAT_M
+        const center = [x, y]
+        if (x > e || y > n || x < w || y < s || !contains(garden, center) || !canPlant(center, 0)) continue
         trees.push(center)
         if (trees.length >= 240) return trees
       }
@@ -308,17 +338,24 @@ export function streetTreePositions(index, placements, view) {
 
 export function buildStationModelPlacements(input = {}) {
   const { stations = [], district } = input
-  const { buildingIndex, landmarkParts, roadSegments, waterPolygons, waterLines } = input.index || indexCityGeometry(input)
+  const { buildingIndex, landmarkParts, roadSegments, waterPolygons, waterLines, excludedLand } = input.index || indexCityGeometry(input)
   const theater = district && indexPolygons({ features: [district.footprint] })[0]
-  const placements = new Map()
-  const hitFeatures = []
+  const placements = new Map(input.base?.placements)
+  const hitFeatures = input.base ? [...input.base.indoorHits.features] : []
 
-  for (const station of stations) {
+  // 既有站优先占位，拟建站旋转时也要避开这些轮廓。
+  const occupied = input.base ? [...input.base.occupied] : []
+  const ordered = [...stations].sort((a, b) => {
+    if (Boolean(a.isProposed) !== Boolean(b.isProposed)) return a.isProposed ? 1 : -1
+    return String(a.id).localeCompare(String(b.id))
+  })
+  for (const station of ordered) {
     const origin = station.coordinates || [station.lng, station.lat]
     const id = String(station.id ?? '')
-    if (!id || !origin.every(Number.isFinite)) continue
+    if (!id || !Number.isFinite(origin[0]) || !Number.isFinite(origin[1])) continue
     const inDistrict = Boolean(district && district.distance(origin) <= DISTRICT_RADIUS_M)
-    const bounds = bufferedPoint(origin, inDistrict ? 100 : 72)
+    // 最远退让距离加上站坪半对角线和最宽道路外缘。
+    const bounds = bufferedPoint(origin, 100)
     const nearby = buildingIndex.filter(entry => overlaps(bounds, entry.bounds))
     const host = nearby.filter(entry => contains(entry, origin)).sort((a, b) => {
       const aMatches = a.properties.n === station.hostBuildingName || a.properties.cl === station.hostBuildingName
@@ -328,29 +365,32 @@ export function buildStationModelPlacements(input = {}) {
     const nearbyLandmarks = landmarkParts.filter(entry => overlaps(bounds, entry.bounds))
     const landmark = nearbyLandmarks.filter(entry => entry.properties.key && contains(entry, origin))
       .sort((a, b) => (a.properties.base || 0) - (b.properties.base || 0) || b.area - a.area)[0]
-    const theaterConflict = inDistrict && station.placementType === 'outdoor_canopy'
-      && (landmark?.properties.key === THEATER_KEY || contains(theater, origin))
-    const indoor = !station.isProposed && !theaterConflict && Boolean(host || landmark || station.placementType === 'underground_or_indoor')
-    if (inDistrict && !indoor) nearbyLandmarks.push(theater)
+    const indoor = !station.isProposed && (station.placementType === 'underground_or_indoor'
+      || (!station.placementType && Boolean(host || landmark)))
     const footprint = indoor ? (host || landmark) : null
+    const theaterConflict = !indoor && (landmark?.properties.key === THEATER_KEY || (inDistrict && contains(theater, origin)))
+    if (inDistrict && !indoor) nearbyLandmarks.push(theater)
+    const manualAngle = station.isProposed ? station.headingRad : null
     const heading = footprint ? wallHeading(footprint.rings[0]) : nearestRoadHeading(roadSegments, origin)
     const gunCount = (Number(station.dcGuns) || 0) + (Number(station.acGuns) || 0) || Number(station.gunCount) || 1
-    const nearbyRoads = footprint ? [] : roadSegments.filter(seg => overlaps(bounds, seg.bounds))
-    const nearbyWaterPolys = footprint ? [] : waterPolygons.filter(wp => overlaps(bounds, wp.bounds))
-    const nearbyWaterLines = footprint ? [] : waterLines.filter(wl => overlaps(bounds, wl.bounds))
-    const spot = fitPlacement(
-      origin,
-      heading,
-      gunCount,
-      footprint ? [footprint] : [...nearby, ...nearbyLandmarks],
-      footprint,
-      nearbyRoads,
-      nearbyWaterPolys,
-      nearbyWaterLines,
-      theaterConflict,
-    )
-    if (!spot && !indoor) continue
-    const model = spot || { center: origin, headingRad: heading, scale: 0.13 }
+    const size = stationPadSize(gunCount)
+    const inRange = entry => overlaps(bounds, entry.bounds)
+    // 具体建筑轮廓比整片公园、绿地分区更精确，剖视可用其内部空间。
+    const blocked = excludedLand.filter(entry => inRange(entry)
+      && !(footprint && GARDEN_KINDS.has(entry.properties.kind)))
+    const obstacles = {
+      host: footprint,
+      nearby: [...blocked, ...occupied.filter(inRange)],
+      roadSegments: roadSegments.filter(inRange),
+      waterPolygons: waterPolygons.filter(inRange),
+      waterLines: waterLines.filter(inRange),
+    }
+    if (!footprint) obstacles.nearby.push(...nearby, ...nearbyLandmarks)
+    let candidates = footprint ? INDOOR : OUTDOOR
+    if (theaterConflict) candidates = THEATER
+    const model = fitPlacement(origin, heading, size, candidates, obstacles, manualAngle)
+    if (!model) continue
+    occupied.push(occupiedPad(model, size))
     let roofHeight = Math.max(0, Number(station.hostBuildingHeightM) || 0)
     const hostIds = host && indoor && host.properties.id != null ? [host.properties.id] : []
     const landmarkKey = indoor ? landmark?.properties.key : null
@@ -369,9 +409,9 @@ export function buildStationModelPlacements(input = {}) {
       ...model, indoor, roofHeight, hostIds, landmarkKey,
       inDistrict,
       offsetM: Math.round(Math.hypot(...localPoint(model.center, origin))),
-      hostName: station.hostBuildingName || host?.properties.n || landmark?.properties.name || '',
+      hostName: indoor ? (station.hostBuildingName || host?.properties.n || landmark?.properties.name || '') : '',
       hasHost: occluders.length > 0,
     })
   }
-  return { placements, indoorHits: { type: 'FeatureCollection', features: hitFeatures } }
+  return { placements, occupied, indoorHits: { type: 'FeatureCollection', features: hitFeatures } }
 }

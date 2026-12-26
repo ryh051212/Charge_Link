@@ -1,0 +1,145 @@
+{
+  "description": "ChargeLink 前后端共享的有限容量选址（capacity_gap + S_c）边界测试样例",
+  "mode": "capacity_gap",
+  "threshold_minutes": 10.0,
+  "cases": [
+    {
+      "id": "single_station_cap_and_reject_missing",
+      "description": "80 缺口 / 50 容量单站上限为 50，0 容量增益为 0，缺失容量 null 淘汰且不误标全局最优",
+      "max_stations": 1,
+      "grids": [
+        {
+          "grid_id": "A",
+          "demand": 100.0,
+          "baseline_travel_minutes": 3.0,
+          "baseline_satisfaction": 0.2,
+          "is_blind": false
+        },
+        {
+          "grid_id": "B",
+          "demand": 10.0,
+          "baseline_travel_minutes": null,
+          "baseline_satisfaction": 0.0,
+          "is_blind": true
+        }
+      ],
+      "candidates": [
+        {
+          "candidate_id": "C_50_1",
+          "travel_minutes_by_grid": { "A": 2.0, "B": 12.0 },
+          "service_capacity_vehicles": 50.0
+        },
+        {
+          "candidate_id": "C_50_2",
+          "travel_minutes_by_grid": { "A": 2.5, "B": 12.0 },
+          "service_capacity_vehicles": 50.0
+        },
+        {
+          "candidate_id": "C_ZERO",
+          "travel_minutes_by_grid": { "A": 1.0, "B": 1.0 },
+          "service_capacity_vehicles": 0.0
+        },
+        {
+          "candidate_id": "C_PENDING",
+          "travel_minutes_by_grid": { "A": 1.0, "B": 1.0 },
+          "service_capacity_vehicles": null
+        }
+      ],
+      "expected": {
+        "selected_candidate_ids": ["C_50_1"],
+        "round_marginal_gains": [50.0],
+        "added_covered_demand": 50.0,
+        "remaining_uncovered_demand": 40.0,
+        "rejected_candidates": [
+          { "candidate_id": "C_PENDING", "reasons": ["missing_service_capacity"] }
+        ],
+        "exact_optimal": false,
+        "is_greedy_optimal": false
+      }
+    },
+    {
+      "id": "overlapping_two_stations_no_double_count",
+      "description": "两座容量各 50 的重叠候选覆盖同一 80 缺口格：第 1 站消减 50，第 2 站仅消减剩余 30，不重复消减",
+      "max_stations": 2,
+      "grids": [
+        {
+          "grid_id": "A",
+          "demand": 100.0,
+          "baseline_travel_minutes": 3.0,
+          "baseline_satisfaction": 0.2,
+          "is_blind": false
+        },
+        {
+          "grid_id": "B",
+          "demand": 10.0,
+          "baseline_travel_minutes": null,
+          "baseline_satisfaction": 0.0,
+          "is_blind": true
+        }
+      ],
+      "candidates": [
+        {
+          "candidate_id": "C_50_1",
+          "travel_minutes_by_grid": { "A": 2.0, "B": 12.0 },
+          "service_capacity_vehicles": 50.0
+        },
+        {
+          "candidate_id": "C_50_2",
+          "travel_minutes_by_grid": { "A": 2.5, "B": 12.0 },
+          "service_capacity_vehicles": 50.0
+        },
+        {
+          "candidate_id": "C_ZERO",
+          "travel_minutes_by_grid": { "A": 1.0, "B": 1.0 },
+          "service_capacity_vehicles": 0.0
+        },
+        {
+          "candidate_id": "C_PENDING",
+          "travel_minutes_by_grid": { "A": 1.0, "B": 1.0 },
+          "service_capacity_vehicles": null
+        }
+      ],
+      "expected": {
+        "selected_candidate_ids": ["C_50_1", "C_50_2"],
+        "round_marginal_gains": [50.0, 30.0],
+        "added_covered_demand": 80.0,
+        "remaining_uncovered_demand": 10.0,
+        "rejected_candidates": [
+          { "candidate_id": "C_PENDING", "reasons": ["missing_service_capacity"] }
+        ],
+        "exact_optimal": false,
+        "is_greedy_optimal": false
+      }
+    },
+    {
+      "id": "zero_capacity_only",
+      "description": "仅提交 0 容量候选时增益严格为 0，不选出无效站点",
+      "max_stations": 1,
+      "grids": [
+        {
+          "grid_id": "A",
+          "demand": 100.0,
+          "baseline_travel_minutes": 3.0,
+          "baseline_satisfaction": 0.2,
+          "is_blind": false
+        }
+      ],
+      "candidates": [
+        {
+          "candidate_id": "C_ZERO",
+          "travel_minutes_by_grid": { "A": 1.0 },
+          "service_capacity_vehicles": 0.0
+        }
+      ],
+      "expected": {
+        "selected_candidate_ids": [],
+        "round_marginal_gains": [],
+        "added_covered_demand": 0.0,
+        "remaining_uncovered_demand": 80.0,
+        "rejected_candidates": [],
+        "exact_optimal": false,
+        "is_greedy_optimal": false
+      }
+    }
+  ]
+}
