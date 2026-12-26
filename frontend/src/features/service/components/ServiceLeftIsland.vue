@@ -13,8 +13,8 @@ import {
 import {
   buildDistrictRoadCapabilitySummary,
   ROAD_CONGESTION_STATUS,
-  SERVICE_VORONOI_MODES,
 } from '../models/serviceRoadNetwork.js'
+import { SERVICE_GRID_COVERAGE_METRICS } from '../models/serviceGridCoverage.js'
 import { SERVICE_MAP_MODES, SERVICE_STATION_STATUS } from '../models/serviceMap.js'
 import { applyServiceRestrictions } from '../models/serviceCapacity.js'
 import { stationLoadAtHour } from '../models/serviceStationLoad.js'
@@ -66,9 +66,13 @@ const props = defineProps({
     type: String,
     default: 'partition',
   },
-  voronoiMode: {
+  roadLayerVisible: {
+    type: Boolean,
+    default: false,
+  },
+  serviceGridMetric: {
     type: String,
-    default: 'single',
+    default: 'sat',
   },
   voronoiBasis: {
     type: String,
@@ -129,7 +133,8 @@ const emit = defineEmits([
   'focus-road',
   'retry',
   'change-map-mode',
-  'change-voronoi-mode',
+  'toggle-road-layer',
+  'change-grid-metric',
   'change-voronoi-basis',
   'toggle-status-visibility',
   'select-basemap',
@@ -157,20 +162,17 @@ const searchQuery = ref('')
 const siteFilter = ref('all') // 'all' | 'high_load' | 'closed' | 'congested'
 const hoveredGaugeKey = ref(null)
 const hoveredRoadKey = ref(null)
-// 视图模式分工自动折叠：
-// - 道路耗时（travel_time）：展开「当前路网态势」，折叠「监控告警与瓶颈」（以 `!` 展示）
-// - 非道路耗时（单站/全区泰森）：展开「监控告警与瓶颈」，折叠「当前路网态势」（收拢为单行 TTI 条）
-const alertsCollapsed = ref(props.serviceMapMode === 'travel_time')
-const roadCollapsed = ref(props.serviceMapMode !== 'travel_time')
+// 道路耗时（S06 TTI）下沉为独立叠加图层：开启道路图层时自动展开「当前路网态势」
+const alertsCollapsed = ref(Boolean(props.roadLayerVisible))
+const roadCollapsed = ref(!props.roadLayerVisible)
 // 运营封锁覆盖联动详情：默认收起为单行，点击后展开受影响站点明细
 const opsPanelOpen = ref(false)
 
 watch(
-  () => props.serviceMapMode,
-  (mode) => {
-    const isRoadMode = mode === 'travel_time'
-    alertsCollapsed.value = isRoadMode
-    roadCollapsed.value = !isRoadMode
+  () => props.roadLayerVisible,
+  (visible) => {
+    alertsCollapsed.value = Boolean(visible)
+    roadCollapsed.value = !visible
   },
 )
 
@@ -602,7 +604,7 @@ function handleAlertClick(item) {
     return
   }
   if (item.actionType === 'open_travel_mode') {
-    emit('change-map-mode', 'travel_time')
+    emit('toggle-road-layer', true)
   }
 }
 
@@ -1048,12 +1050,12 @@ function openFilteredSites(filterKey) {
               <button
                 type="button"
                 class="road-mode-link"
-                title="切换至道路耗时视图查看全区拥堵路网"
-                @click="emit('change-map-mode', 'travel_time')"
+                :title="props.roadLayerVisible ? '隐藏道路耗时图层' : '叠加道路耗时图层'"
+                @click="emit('toggle-road-layer')"
               >
                 <span>TTI {{ roadSummary.avgTti ?? '—' }}</span>
                 <span class="road-link-sep" aria-hidden="true">·</span>
-                <span>路网</span>
+                <span>{{ props.roadLayerVisible ? '隐藏路网' : '叠路网' }}</span>
                 <span aria-hidden="true">↗</span>
               </button>
             </div>
@@ -1288,32 +1290,15 @@ function openFilteredSites(filterKey) {
         </div>
 
         <div v-if="props.serviceMapMode === 'partition'" class="layer-inline-box">
-          <div class="inline-row">
-            <span class="inline-label">显示范围</span>
-            <div class="mini-seg">
-              <button
-                v-for="item in SERVICE_VORONOI_MODES"
-                :key="item.key"
-                type="button"
-                class="mini-seg-btn"
-                :class="{ 'is-active': props.voronoiMode === item.key }"
-                :aria-pressed="props.voronoiMode === item.key"
-                :title="item.note"
-                @click="emit('change-voronoi-mode', item.key)"
-              >
-                {{ item.label }}
-              </button>
-            </div>
-          </div>
           <div v-if="props.capabilityVoronoiAvailable" class="inline-row">
-            <span class="inline-label">泰森口径</span>
+            <span class="inline-label">单站服务口径</span>
             <div class="mini-seg">
               <button
                 type="button"
                 class="mini-seg-btn"
                 :class="{ 'is-active': props.voronoiBasis !== 'capability' }"
                 :aria-pressed="props.voronoiBasis !== 'capability'"
-                title="S07 10 分钟纯车程路网泰森（不含排队）"
+                title="S07 10 分钟纯车程路网服务区（不含排队）"
                 @click="emit('change-voronoi-basis', 'travel_time')"
               >
                 纯车程
@@ -1323,31 +1308,61 @@ function openFilteredSites(filterKey) {
                 class="mini-seg-btn"
                 :class="{ 'is-active': props.voronoiBasis === 'capability' }"
                 :aria-pressed="props.voronoiBasis === 'capability'"
-                title="S08 15 分钟含排队能力加权泰森离线对照（非实时）"
+                title="S08 15 分钟含排队能力服务区离线对照（非实时）"
                 @click="emit('change-voronoi-basis', 'capability')"
               >
                 含排队能力
               </button>
             </div>
           </div>
-          <p v-if="!props.voronoiMeta" class="inline-note">当前情景服务区暂未就绪。</p>
+          <p v-if="!props.voronoiMeta" class="inline-note">当前情景单站服务区暂未就绪。</p>
           <p v-else-if="props.voronoiBasis === 'capability'" class="inline-note">
-            15 分钟、含排队、离线估算（覆盖 {{ Number(props.voronoiMeta.coveredAreaPct ?? 0).toFixed(1) }}% · 有效 {{ props.voronoiMeta.effectiveStationCount ?? props.voronoiMeta.availableStationCount }} 站）
+            15 分钟、含排队、离线估算（有效 {{ props.voronoiMeta.effectiveStationCount ?? props.voronoiMeta.availableStationCount }} 站）· 点站查看单站服务区。
           </p>
-          <p v-else-if="props.voronoiMode === 'voronoi'" class="inline-note">
-            {{ formatServiceAreaCoverage(props.voronoiMeta.coveredAreaPct) }} · {{ props.voronoiMeta.availableStationCount }} 座可用站
-          </p>
-          <p v-else class="inline-note">点击地图上的充电站查看本站服务区。</p>
+          <p v-else class="inline-note">点击地图上的充电站查看本站 10 分钟路网服务区。</p>
         </div>
 
-        <div v-else-if="roadSummary.loaded" class="layer-inline-box">
+        <div v-else-if="props.serviceMapMode === 'grid_coverage'" class="layer-inline-box">
           <div class="inline-row">
-            <span class="inline-label">拥堵分布（TTI {{ roadSummary.avgTti }}）</span>
-            <span class="inline-note">{{ roadSummary.avgSpeedKmh }} km/h</span>
+            <span class="inline-label">网格着色指标</span>
+            <div class="mini-seg">
+              <button
+                v-for="m in SERVICE_GRID_COVERAGE_METRICS"
+                :key="m.key"
+                type="button"
+                class="mini-seg-btn"
+                :class="{ 'is-active': props.serviceGridMetric === m.key }"
+                :aria-pressed="props.serviceGridMetric === m.key"
+                @click="emit('change-grid-metric', m.key)"
+              >
+                {{ m.shortLabel }}
+              </button>
+            </div>
           </div>
-          <div class="congestion-track is-compact">
-            <span
-              v-for="seg in roadCongestionBars"
+          <p class="inline-note">基于 E2SFCA 投影回六边形网格，点击任意网格反查 10 分钟实际可达站。</p>
+        </div>
+
+        <div class="layer-inline-box">
+          <div class="inline-row">
+            <span class="inline-label">道路耗时（S06 路网 TTI）</span>
+            <button
+              type="button"
+              class="mini-seg-btn"
+              :class="{ 'is-active': props.roadLayerVisible }"
+              :aria-pressed="props.roadLayerVisible"
+              @click="emit('toggle-road-layer')"
+            >
+              {{ props.roadLayerVisible ? '已叠加' : '点击叠加' }}
+            </button>
+          </div>
+          <template v-if="roadSummary.loaded">
+            <div class="inline-row">
+              <span class="inline-note">TTI {{ roadSummary.avgTti }} · 均速 {{ roadSummary.avgSpeedKmh }} km/h</span>
+              <span class="inline-note">可叠加于任意主视图</span>
+            </div>
+            <div class="congestion-track is-compact">
+              <span
+                v-for="seg in roadCongestionBars"
               :key="seg.key"
               class="congestion-seg"
               :style="{ width: `${seg.pct}%`, backgroundColor: seg.color }"
@@ -1365,6 +1380,7 @@ function openFilteredSites(filterKey) {
               <strong>TTI {{ Number.isFinite(Number(road.avgTti ?? road.tti)) ? Number(road.avgTti ?? road.tti).toFixed(2) : '—' }}</strong>
             </button>
           </div>
+          </template>
         </div>
       </section>
 

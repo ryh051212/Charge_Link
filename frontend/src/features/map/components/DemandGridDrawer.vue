@@ -303,8 +303,97 @@ const planningRecommendation = computed(() => {
     nearestSubstation: nearestSubstationInfo.value,
   })
 })
+const isAllPeriodLocked = computed(() => Boolean(
+  demandServiceBalance.value?.isAllPeriodLocked || props.demandGapSummary?.isAllPeriodLocked,
+))
+const isAllPeriodPending = computed(() => Boolean(
+  demandServiceBalance.value?.allPeriodPending || props.demandGapSummary?.allPeriodPending,
+))
+const activeAllPeriodMeta = computed(() => (
+  demandServiceBalance.value?.allPeriodMeta || props.demandGapSummary?.allPeriodMeta || null
+))
+const shortDayPeriodLabel = computed(() => (
+  `${DAY_TYPE_LABELS[props.dayType] || '工作日'}·${TIME_PERIOD_LABELS[props.timePeriod] || '上午'}`
+))
+const allPeriodShortText = computed(() => {
+  const meta = activeAllPeriodMeta.value
+  if (!meta) return '全时段综合'
+  const valid = Number(meta.validScenarioCount ?? 0)
+  const total = Number(meta.totalScenarioCount ?? 8)
+  return valid < total ? `${valid}/${total} 情景加权` : `全 ${total} 情景加权`
+})
+
+function formatScenarioKeyLabel(key) {
+  if (!key || typeof key !== 'string') return ''
+  const idx = key.indexOf('_')
+  if (idx <= 0) return key
+  const day = key.slice(0, idx)
+  const period = key.slice(idx + 1)
+  const dayText = DAY_TYPE_LABELS[day] || day
+  const periodText = TIME_PERIOD_LABELS[period] || period
+  return `${dayText}·${periodText}`
+}
+
+const demandCard = computed(() => {
+  const bal = demandServiceBalance.value
+  if (isAllPeriodLocked.value) {
+    if (isAllPeriodPending.value) {
+      return {
+        label: '全时段 6h 需求',
+        title: '全时段综合需求基线加载中',
+        value: '—',
+        unit: '',
+        sub: '正在加载全时段综合…',
+        tone: 'neutral',
+      }
+    }
+    const val = bal.demandVehicles != null ? bal.demandVehicles.toFixed(1) : '—'
+    return {
+      label: '全时段 6h 需求',
+      title: `${allPeriodShortText.value}需求量（辆/6h）`,
+      value: val,
+      unit: bal.demandVehicles != null ? '辆' : '',
+      sub: `${allPeriodShortText.value} · 辆/6h`,
+      tone: 'neutral',
+    }
+  }
+  const hasDemand = bal.demandVehicles != null
+  return {
+    label: `${shortDayPeriodLabel.value} 需求`,
+    title: `${periodLabel.value} · 6h 需求量`,
+    value: hasDemand ? bal.demandVehicles.toFixed(1) : '—',
+    unit: hasDemand ? '辆' : '',
+    sub: `热力 ${demandIndex.value != null ? demandIndex.value.toFixed(1) : '—'} · ${diffFromMeanText.value}`,
+    tone: diffFromMeanTone.value,
+  }
+})
+
 const supplyCard = computed(() => {
   const bal = demandServiceBalance.value
+  if (isAllPeriodLocked.value) {
+    if (isAllPeriodPending.value) {
+      return {
+        label: '全时段 10分承接',
+        title: '全时段综合承接量加载中',
+        value: '—',
+        unit: '',
+        sub: '正在加载全时段综合…',
+        isMissing: true,
+      }
+    }
+    const dcSat = bal.satDc != null ? `${Math.round(bal.satDc * 100)}%` : '—'
+    const acSat = bal.satAc != null ? `${Math.round(bal.satAc * 100)}%` : '—'
+    const hasServed = bal.servedVehicles != null
+    return {
+      label: '全时段 10分承接',
+      title: `${allPeriodShortText.value} · 10 分钟网络实际承接量`,
+      value: hasServed ? bal.servedVehicles.toFixed(1) : '待核',
+      unit: hasServed ? '辆' : '',
+      sub: `DC ${dcSat} · AC ${acSat}`,
+      isMissing: !hasServed,
+    }
+  }
+
   const dcText = bal.dc?.capacityVehicles != null
     ? `${bal.dc.capacityVehicles.toFixed(1)}`
     : (bal.dc?.guns != null ? `${formatGunCount(bal.dc.guns)}枪` : '—')
@@ -315,7 +404,8 @@ const supplyCard = computed(() => {
 
   if (bal.capacityVehicles != null && (bal.capacityVehicles > 0 || bal.scope !== 'e2sfca_10min')) {
     return {
-      label: bal.scope === 'e2sfca_10min' ? '格内 6h 供给' : '格内供给能力',
+      label: bal.scope === 'e2sfca_10min' ? `${shortDayPeriodLabel.value} 供给` : '格内供给能力',
+      title: `${periodLabel.value} · 格内 6h 供给能力`,
       value: bal.capacityVehicles.toFixed(1),
       unit: '辆',
       sub,
@@ -325,6 +415,7 @@ const supplyCard = computed(() => {
   if (bal.scope === 'e2sfca_10min' && bal.servedVehicles != null) {
     return {
       label: '10 分钟承接',
+      title: `${periodLabel.value} · 10 分钟路网承接`,
       value: bal.servedVehicles.toFixed(1),
       unit: '辆',
       sub,
@@ -334,6 +425,7 @@ const supplyCard = computed(() => {
   if (bal.guns != null) {
     return {
       label: '格内有效枪',
+      title: `${periodLabel.value} · 格内有效枪数`,
       value: formatGunCount(bal.guns),
       unit: '枪',
       sub,
@@ -342,6 +434,7 @@ const supplyCard = computed(() => {
   }
   return {
     label: '格内供给',
+    title: '格内供给字段缺失',
     value: '待核',
     unit: '',
     sub: '枪数缺失（null ≠ 0）',
@@ -349,6 +442,9 @@ const supplyCard = computed(() => {
   }
 })
 const summaryTrio = computed(() => {
+  if (isAllPeriodPending.value) {
+    return { satVal: '—', satLabel: '保障率', gapVal: '—', gapWarn: false, reachVal: '—', reachLabel: '可达站' }
+  }
   const bal = demandServiceBalance.value
   const hasSat = bal.satisfaction != null
   const satVal = hasSat
@@ -612,7 +708,8 @@ const periodLabel = computed(() => (
           </div>
           <p class="drawer-sub">
             {{ rankText }}
-            <template v-if="temporalArchetype">
+            <template v-if="isAllPeriodLocked"> · {{ allPeriodShortText }}</template>
+            <template v-else-if="temporalArchetype">
               · <span :title="`${temporalArchetype.label}（白昼 ${temporalArchetype.daySharePct}% / 夜间 ${temporalArchetype.nightSharePct}% · 峰值 ${String(temporalArchetype.peakHour).padStart(2, '0')}:00）：${temporalArchetype.advice}`">{{ temporalArchetype.label }}</span>
             </template>
             <template v-else> · {{ periodLabel }}</template>
@@ -985,16 +1082,16 @@ const periodLabel = computed(() => (
           @blur="scheduleTipClose"
           @click="toggleTip"
         >
-          <span class="kpi-card-label">
-            <span>6h 需求量</span>
+          <span class="kpi-card-label" :title="demandCard.title">
+            <span>{{ demandCard.label }}</span>
             <span class="tip-cue" aria-hidden="true">i</span>
           </span>
           <strong class="kpi-card-num">
-            {{ demandServiceBalance.demandVehicles != null ? demandServiceBalance.demandVehicles.toFixed(1) : '—' }}
-            <small>辆</small>
+            {{ demandCard.value }}
+            <small v-if="demandCard.unit">{{ demandCard.unit }}</small>
           </strong>
-          <span class="kpi-card-sub" :class="`is-${diffFromMeanTone}`">
-            热力 {{ demandIndex != null ? demandIndex.toFixed(1) : '—' }} · {{ diffFromMeanText }}
+          <span class="kpi-card-sub" :class="`is-${demandCard.tone}`">
+            {{ demandCard.sub }}
           </span>
         </div>
 
@@ -1009,7 +1106,7 @@ const periodLabel = computed(() => (
           @blur="scheduleTipClose"
           @click="toggleTip"
         >
-          <span class="kpi-card-label">
+          <span class="kpi-card-label" :title="supplyCard.title">
             <span>{{ supplyCard.label }}</span>
             <span class="tip-cue" aria-hidden="true">i</span>
           </span>
@@ -1044,7 +1141,7 @@ const periodLabel = computed(() => (
         </p>
         <div class="advice-meta-row">
           <span class="advice-scope-text" :title="demandServiceBalance.scopeLabel || '10 分钟双通道 E2SFCA'">
-            {{ demandServiceBalance.scope === 'e2sfca_10min' ? '10 分钟供需匹配' : '单格本地能力快照' }}
+            {{ isAllPeriodLocked ? `${allPeriodShortText} · 10 分钟供需匹配` : (demandServiceBalance.scope === 'e2sfca_10min' ? '10 分钟供需匹配' : '单格本地能力快照') }}
           </span>
           <span
             v-if="demandServiceBalance.shortfallTag || (demandServiceBalance.status === 'balanced' && demandServiceBalance.structuralGapLabel)"
@@ -1322,8 +1419,8 @@ const periodLabel = computed(() => (
           </template>
           <template v-else-if="activeTip === 'hero'">
             <div class="tip-head">
-              <strong>时段充电需求明细（6h）</strong>
-              <b>{{ rankText }}</b>
+              <strong>{{ isAllPeriodLocked ? '全时段加权需求明细（6h）' : '时段充电需求明细（6h）' }}</strong>
+              <b>{{ isAllPeriodLocked ? allPeriodShortText : `${shortDayPeriodLabel} · ${rankText}` }}</b>
             </div>
             <div>小时均值<strong>{{ formatMetric(demandServiceBalance.hourlyMeanVehicles, ' 辆/时') }}</strong></div>
             <div v-if="demandServiceBalance.dc.demandVehicles != null">
@@ -1332,46 +1429,85 @@ const periodLabel = computed(() => (
             <div v-if="demandServiceBalance.ac.demandVehicles != null">
               交流慢充 AC 需求<strong>~{{ demandServiceBalance.ac.demandVehicles.toFixed(1) }} 辆</strong>
             </div>
-            <p>等于底栏 24h 曲线该时段 6 小时之和；热力分按全区八情景峰值归一化为 0–100。</p>
+            <template v-if="isAllPeriodLocked">
+              <div v-if="demandServiceBalance.worstScenario">
+                最差保障情景<strong>{{ formatScenarioKeyLabel(demandServiceBalance.worstScenario) }}<template v-if="demandServiceBalance.worstSatisfaction != null"> · {{ Math.round(demandServiceBalance.worstSatisfaction * 100) }}%</template></strong>
+              </div>
+              <div v-if="demandServiceBalance.gapScenarioCount != null">
+                存在缺口情景数<strong>{{ demandServiceBalance.gapScenarioCount }} / {{ activeAllPeriodMeta?.totalScenarioCount ?? 8 }}</strong>
+              </div>
+              <p>按路径 B 逐情景运行 E2SFCA 后按权重聚合；缺数情景从分母剔除，绝不按 0 填补。</p>
+            </template>
+            <p v-else>等于底栏 24h 曲线该时段 6 小时之和；热力分按全区八情景峰值归一化为 0–100。</p>
           </template>
           <template v-else-if="activeTip === 'balance'">
-            <div class="tip-head">
-              <strong>本地供需能力明细（6h）</strong>
-              <b>
-                {{ demandServiceBalance.tagLabel }}<template v-if="demandServiceBalance.status === 'balanced' && demandServiceBalance.structuralGapLabel"> · {{ demandServiceBalance.structuralGapLabel }}</template>
-              </b>
-            </div>
-            <div v-if="demandServiceBalance.capacityLoadPct != null">
-              本地总负荷率（≥85% 判偏紧）
-              <strong>{{ demandServiceBalance.capacityLoadPct }}%</strong>
-            </div>
-            <div>
-              直流快充 DC
-              <strong>
-                需 {{ demandServiceBalance.dc.demandVehicles != null ? demandServiceBalance.dc.demandVehicles.toFixed(1) : '—' }}
-                / 能 {{ demandServiceBalance.dc.capacityVehicles != null ? `${demandServiceBalance.dc.capacityVehicles.toFixed(1)} 辆` : (demandServiceBalance.dc.guns != null ? `${formatGunCount(demandServiceBalance.dc.guns)} 枪` : '—') }}
-              </strong>
-            </div>
-            <div v-if="demandServiceBalance.dc.guns != null">
-              快充配置（{{ demandServiceBalance.dc.label }}）
-              <strong>{{ formatGunCount(demandServiceBalance.dc.guns) }} 枪<template v-if="demandServiceBalance.dc.powerKw"> · {{ demandServiceBalance.dc.powerKw }} kW</template></strong>
-            </div>
-            <div>
-              交流慢充 AC
-              <strong>
-                需 {{ demandServiceBalance.ac.demandVehicles != null ? demandServiceBalance.ac.demandVehicles.toFixed(1) : '—' }}
-                / 能 {{ demandServiceBalance.ac.capacityVehicles != null ? `${demandServiceBalance.ac.capacityVehicles.toFixed(1)} 辆` : (demandServiceBalance.ac.guns != null ? `${formatGunCount(demandServiceBalance.ac.guns)} 枪` : '—') }}
-              </strong>
-            </div>
-            <div v-if="demandServiceBalance.ac.guns != null">
-              慢充配置（{{ demandServiceBalance.ac.label }}）
-              <strong>{{ formatGunCount(demandServiceBalance.ac.guns) }} 枪<template v-if="demandServiceBalance.ac.powerKw"> · {{ demandServiceBalance.ac.powerKw }} kW</template></strong>
-            </div>
-            <div v-if="demandServiceBalance.guns != null">
-              格内有效枪数 / 装机
-              <strong>{{ formatGunCount(demandServiceBalance.guns) }} 枪<template v-if="demandServiceBalance.installedPowerKw != null"> · {{ demandServiceBalance.installedPowerKw }} kW</template></strong>
-            </div>
-            <p>{{ demandServiceBalance.scopeLabel }}</p>
+            <template v-if="isAllPeriodLocked">
+              <div class="tip-head">
+                <strong>全时段供需匹配明细（10 分钟）</strong>
+                <b>{{ demandServiceBalance.tagLabel }}</b>
+              </div>
+              <div>
+                加权承接 / 缺口
+                <strong>
+                  {{ demandServiceBalance.servedVehicles != null ? `${demandServiceBalance.servedVehicles.toFixed(1)} 辆` : '—' }}
+                  / {{ demandServiceBalance.gapVehicles != null ? `${demandServiceBalance.gapVehicles.toFixed(1)} 辆` : '—' }}
+                </strong>
+              </div>
+              <div>
+                直流快充 DC
+                <strong>
+                  保障 {{ demandServiceBalance.satDc != null ? `${Math.round(demandServiceBalance.satDc * 100)}%` : '—' }}
+                  · 缺 {{ demandServiceBalance.gapDc != null ? `${demandServiceBalance.gapDc.toFixed(1)} 辆` : '—' }}
+                </strong>
+              </div>
+              <div>
+                交流慢充 AC
+                <strong>
+                  保障 {{ demandServiceBalance.satAc != null ? `${Math.round(demandServiceBalance.satAc * 100)}%` : '—' }}
+                  · 缺 {{ demandServiceBalance.gapAc != null ? `${demandServiceBalance.gapAc.toFixed(1)} 辆` : '—' }}
+                </strong>
+              </div>
+              <p>{{ demandServiceBalance.scopeLabel }}</p>
+            </template>
+            <template v-else>
+              <div class="tip-head">
+                <strong>本地供需能力明细（6h）</strong>
+                <b>
+                  {{ shortDayPeriodLabel }} · {{ demandServiceBalance.tagLabel }}<template v-if="demandServiceBalance.status === 'balanced' && demandServiceBalance.structuralGapLabel"> · {{ demandServiceBalance.structuralGapLabel }}</template>
+                </b>
+              </div>
+              <div v-if="demandServiceBalance.capacityLoadPct != null">
+                本地总负荷率（≥85% 判偏紧）
+                <strong>{{ demandServiceBalance.capacityLoadPct }}%</strong>
+              </div>
+              <div>
+                直流快充 DC
+                <strong>
+                  需 {{ demandServiceBalance.dc.demandVehicles != null ? demandServiceBalance.dc.demandVehicles.toFixed(1) : '—' }}
+                  / 能 {{ demandServiceBalance.dc.capacityVehicles != null ? `${demandServiceBalance.dc.capacityVehicles.toFixed(1)} 辆` : (demandServiceBalance.dc.guns != null ? `${formatGunCount(demandServiceBalance.dc.guns)} 枪` : '—') }}
+                </strong>
+              </div>
+              <div v-if="demandServiceBalance.dc.guns != null">
+                快充配置（{{ demandServiceBalance.dc.label }}）
+                <strong>{{ formatGunCount(demandServiceBalance.dc.guns) }} 枪<template v-if="demandServiceBalance.dc.powerKw"> · {{ demandServiceBalance.dc.powerKw }} kW</template></strong>
+              </div>
+              <div>
+                交流慢充 AC
+                <strong>
+                  需 {{ demandServiceBalance.ac.demandVehicles != null ? demandServiceBalance.ac.demandVehicles.toFixed(1) : '—' }}
+                  / 能 {{ demandServiceBalance.ac.capacityVehicles != null ? `${demandServiceBalance.ac.capacityVehicles.toFixed(1)} 辆` : (demandServiceBalance.ac.guns != null ? `${formatGunCount(demandServiceBalance.ac.guns)} 枪` : '—') }}
+                </strong>
+              </div>
+              <div v-if="demandServiceBalance.ac.guns != null">
+                慢充配置（{{ demandServiceBalance.ac.label }}）
+                <strong>{{ formatGunCount(demandServiceBalance.ac.guns) }} 枪<template v-if="demandServiceBalance.ac.powerKw"> · {{ demandServiceBalance.ac.powerKw }} kW</template></strong>
+              </div>
+              <div v-if="demandServiceBalance.guns != null">
+                格内有效枪数 / 装机
+                <strong>{{ formatGunCount(demandServiceBalance.guns) }} 枪<template v-if="demandServiceBalance.installedPowerKw != null"> · {{ demandServiceBalance.installedPowerKw }} kW</template></strong>
+              </div>
+              <p>{{ demandServiceBalance.scopeLabel }}</p>
+            </template>
           </template>
           <template v-else>
             <strong>本格值 ÷ 全区均值</strong>

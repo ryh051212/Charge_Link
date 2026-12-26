@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import test from 'node:test'
 import {
   clampHexSideLength,
+  computeHexPoiWeightedCentroid,
   extractGridFeatureSummary,
   findHexGridSummaryAtLngLat,
   generateWeiduHexGrid,
@@ -94,4 +95,33 @@ test('isPointInsideBoundaryGeoJSON distinguishes inside study area from outside 
   assert.equal(isPointInsideBoundaryGeoJSON(boundary, [116.4, 39.9]), false)
   assert.equal(isPointInsideBoundaryGeoJSON(boundary, null), false)
   assert.equal(isPointInsideBoundaryGeoJSON(null, [113.852, 34.035]), false)
+})
+
+test('computeHexPoiWeightedCentroid shifts toward higher-weight POI inside hex and falls back when empty', () => {
+  const boundaryPath = 'D:/jstrae/项目学习/Cl资产整理/02_研究区基础数据/boundary/weidu_boundary.geojson'
+  const boundary = JSON.parse(fs.readFileSync(boundaryPath, 'utf8'))
+  const grid500 = generateWeiduHexGrid(boundary, 500)
+  const hex = grid500.features.find(f => f.properties.gridId === 'H150')
+  const { centerLng, centerLat } = hex.properties
+
+  // 无 POI 时诚实回退几何中心
+  const emptyRes = computeHexPoiWeightedCentroid(hex, [], { weightByCategory: { commercial: 0.88, residential: 0.42 } })
+  assert.equal(emptyRes.originMethod, 'geometric_centroid')
+  assert.equal(emptyRes.originLng, centerLng)
+  assert.equal(emptyRes.originLat, centerLat)
+  assert.equal(emptyRes.originShiftM, 0)
+
+  // 有 POI 时加权质心偏向权重更高的商业点且严格位于六边形内部
+  const weightedRes = computeHexPoiWeightedCentroid(
+    hex,
+    [
+      { geometry: { coordinates: [centerLng + 0.001, centerLat] }, properties: { category: 'commercial' } },
+      { geometry: { coordinates: [centerLng - 0.001, centerLat] }, properties: { category: 'residential' } },
+    ],
+    { weightByCategory: { commercial: 0.88, residential: 0.42 } },
+  )
+  assert.equal(weightedRes.originMethod, 'poi_weighted_centroid')
+  assert.equal(weightedRes.originPoiCount, 2)
+  assert.ok(weightedRes.originLng > centerLng, '质心应偏向高权重商业 POI 一侧')
+  assert.ok(weightedRes.originShiftM > 0 && weightedRes.originShiftM < 500)
 })

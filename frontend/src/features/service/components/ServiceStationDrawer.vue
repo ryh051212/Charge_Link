@@ -394,15 +394,8 @@ function formatBackupDistance(meters) {
   return `${Math.round(meters)} m`
 }
 
-// 切换至「道路耗时」模式时自动折叠「泰森服务区」，切回非道路耗时模式自动展开
-const voronoiCollapsed = ref(props.serviceMapMode === 'travel_time')
-
-watch(
-  () => props.serviceMapMode,
-  (mode) => {
-    voronoiCollapsed.value = mode === 'travel_time'
-  },
-)
+// 单站服务区默认展开，支持手动点击折叠/展开
+const voronoiCollapsed = ref(false)
 
 onBeforeUnmount(() => {
   activeResizeCleanup?.()
@@ -1188,7 +1181,7 @@ const entryPreviewRoadLabel = computed(() => (
         </div>
       </section>
 
-      <!-- 3. 泰森服务区（道路耗时模式自动折叠，非道路耗时自动展开，支持手动点击切换） -->
+      <!-- 3. 单站 10 分钟车程服务区（默认展开，支持手动点击切换） -->
       <section class="drawer-section" :class="{ 'is-section-collapsed': voronoiCollapsed }">
         <button
           type="button"

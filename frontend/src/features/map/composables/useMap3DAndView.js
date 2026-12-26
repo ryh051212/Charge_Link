@@ -24,7 +24,9 @@ export function createServiceMapContext() {
     stationVoronoiAnalysis: null,
     stationRoadAnnotations: null,
     serviceMapMode: 'partition',
-    voronoiMode: 'single',
+    roadLayerVisible: false,
+    serviceGridMetric: 'sat',
+    selectedServiceGridId: '',
     voronoiBasis: 'travel_time',
     capabilityVoronoiAvailable: false,
     voronoiMeta: null,
@@ -100,19 +102,31 @@ export function useMap3DAndView({
     demandMapRef.value?.focusServiceStation?.(station)
   }
 
-  // 点击「监控告警」中的拥堵路段项：切至「道路耗时」视图并飞往对应瓶颈路段
+  // 点击「监控告警」中的拥堵路段项：独立开启道路耗时图层并飞往对应瓶颈路段，不切走主视图
   function handleFocusServiceRoad(roadSummary) {
-    demandMapRef.value?.setServiceMapMode?.('travel_time')
+    demandMapRef.value?.setRoadLayerVisible?.(true)
     demandMapRef.value?.focusRoad?.(roadSummary)
   }
 
-  // 左侧悬浮岛「图层视图」联动控制地图模式、泰森分区、站点显隐、底图与 3D 建筑
+  // 左侧悬浮岛「图层视图」联动控制地图模式、道路叠加图层、网格保障指标、站点显隐、底图与 3D 建筑
   function handleChangeServiceMapMode(modeKey) {
     demandMapRef.value?.setServiceMapMode?.(modeKey)
   }
 
-  function handleChangeVoronoiMode(modeKey) {
-    demandMapRef.value?.setVoronoiMode?.(modeKey)
+  function handleToggleServiceRoadLayer(forceValue) {
+    if (typeof forceValue === 'boolean') {
+      demandMapRef.value?.setRoadLayerVisible?.(forceValue)
+    } else {
+      demandMapRef.value?.toggleRoadLayerVisibility?.()
+    }
+  }
+
+  function handleChangeServiceGridMetric(metricKey) {
+    demandMapRef.value?.setServiceGridMetric?.(metricKey)
+  }
+
+  function handleSelectServiceGrid(gridId) {
+    demandMapRef.value?.selectServiceGrid?.(gridId)
   }
 
   function handleChangeVoronoiBasis(basisKey) {
@@ -285,7 +299,6 @@ export function useMap3DAndView({
     demandCurtainOpen.value = target
     if (target) {
       demandMapRef.value?.setDemandGridPoiCategory?.('')
-      void demandMapRef.value?.ensureServiceVoronoiLoaded?.()
     }
   }
 
@@ -508,7 +521,10 @@ export function useMap3DAndView({
     }
 
     selectTab(nextTab)
-    if (nextTab === 'monitoring') demandMapRef.value?.setVoronoiMode('voronoi')
+    if (nextTab === 'monitoring') {
+      demandMapRef.value?.setServiceMapMode?.('grid_coverage')
+      if (grid?.gridId) demandMapRef.value?.selectServiceGrid?.(grid.gridId)
+    }
   }
 
   function returnToDemandGrid() {
@@ -594,6 +610,44 @@ export function useMap3DAndView({
     demandMapRef.value?.resetDemandFilters?.()
   }
 
+  // 从网格保障抽屉点击某座可达站 → 切回单站服务区并聚焦该站
+  function handleJumpServiceGridToStation(item) {
+    const station = item?.station
+      || serviceMapContext.value?.stations?.find(st => String(st.id) === String(item?.stationId || ''))
+      || null
+    demandMapRef.value?.selectServiceGrid?.('')
+    demandMapRef.value?.setServiceMapMode?.('partition')
+    if (station) demandMapRef.value?.focusServiceStation?.(station)
+  }
+
+  function handleJumpServiceGridToDemand(detail) {
+    if (!detail?.gridId) return
+    const summary = findGridSummaryById(detail.gridId) || {
+      gridId: detail.gridId,
+      centerLng: detail.centerLng,
+      centerLat: detail.centerLat,
+    }
+    demandMapRef.value?.selectServiceGrid?.('')
+    selectTab('demand')
+    nextTick(() => {
+      demandMapRef.value?.focusGrid?.(summary, { showGrid: true })
+    })
+  }
+
+  function handleJumpServiceGridToSiting(detail) {
+    if (!detail?.gridId) return
+    demandMapRef.value?.selectServiceGrid?.('')
+    demandGridOrigin.value = null
+    handleJumpToSitingWithParams?.({
+      focusGridId: detail.gridId,
+      coordinates: (typeof detail.centerLng === 'number' && typeof detail.centerLat === 'number')
+        ? [detail.centerLng, detail.centerLat]
+        : null,
+      dayType: dayType.value,
+      timePeriod: timePeriod.value,
+    })
+  }
+
   const workbench = {
     demandGapSummary,
     demandMapMetric,
@@ -622,6 +676,9 @@ export function useMap3DAndView({
     handle3DCloseStationDetail,
     handle3DSelectBay,
     handleJumpServiceToSiting,
+    handleJumpServiceGridToStation,
+    handleJumpServiceGridToDemand,
+    handleJumpServiceGridToSiting,
   }
 
   return {
@@ -629,7 +686,8 @@ export function useMap3DAndView({
     serviceRefreshCount, serviceRefreshing, settingsOpen, selectedGrid, demandGridOrigin,
     demandGridDrawerRef, demandCurveRef, serviceCurveRef, selectedStationSurvey, clearServiceStation,
     handleClickOutsideStudyArea, handleFocusServiceStation, handleFocusServiceRoad,
-    handleChangeServiceMapMode, handleChangeVoronoiMode, handleChangeVoronoiBasis, handleToggleServiceStatusVisibility,
+    handleChangeServiceMapMode, handleToggleServiceRoadLayer, handleChangeServiceGridMetric, handleSelectServiceGrid,
+    handleChangeVoronoiBasis, handleToggleServiceStatusVisibility,
     handleSelectServiceBasemap, handleToggleService3D, handleSelectSearchSuggestion,
     handleChangeHexSide, handleToggleBoundary, handleToggleHexGrid, handleToggleStations,
     handleTogglePoiAll, handleTogglePoiCategory, handleCloseDemandDrawer, map3DConfig, current3DPitch,

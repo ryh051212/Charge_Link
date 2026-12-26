@@ -120,13 +120,16 @@ export function useDemandTwoStepAccess({
   liveTrafficFactor = null,
   highDemandPercentile = null,
   channel = null,
+  allPeriodBaseline = null,
 }) {
   const routes = shallowRef(null)
   const isBaselineScale = computed(() => gridPanelContext.value?.isBaselineScale !== false)
+  const isAllPeriodLocked = computed(() => Boolean(allPeriodBaseline?.allPeriodMode?.value))
   const enabled = computed(() => (
     authState.value === 'authenticated'
     && activeTab.value === 'demand'
     && isBaselineScale.value
+    && !isAllPeriodLocked.value
   ))
 
   watch(
@@ -159,6 +162,25 @@ export function useDemandTwoStepAccess({
   )
 
   return computed(() => {
+    if (isAllPeriodLocked.value) {
+      const lockedAccess = allPeriodBaseline?.twoStepAccess?.value || null
+      return {
+        scope: lockedAccess ? NETWORK_SCOPE : LOCAL_SCOPE,
+        scopeLabel: lockedAccess
+          ? (lockedAccess.allPeriodMeta?.statusLabel || '全时段 8 情景综合 · 路径 B')
+          : '全时段综合基线加载中…',
+        fallbackReason: lockedAccess ? null : 'all_period_pending',
+        dayType: 'all',
+        timePeriod: 'all',
+        twoStepAccess: lockedAccess,
+        supply: null,
+        stationMinutesByGrid: null,
+        stations: networkStations.value,
+        reliabilityById: reliability?.longReliabilityFactors?.value?.factorsById ?? null,
+        trafficFactor: 1,
+        isAllPeriodLocked: true,
+      }
+    }
     const stations = applyServiceRestrictions(networkStations.value, operationalImpact?.value ?? null)
     const reliabilityById = reliability?.longReliabilityFactors?.value?.factorsById ?? null
     const trafficFactor = liveTrafficFactor?.value ?? 1

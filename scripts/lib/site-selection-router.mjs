@@ -14,10 +14,12 @@ import {
 } from './road-speed-model.mjs'
 import { buildSmoothIsochroneGeometry } from './voronoi-grid.mjs'
 import {
+  computeHexPoiWeightedCentroid,
   generateWeiduHexGrid,
   HEX_SIDE_DEFAULT_M,
   pointInPolygonRings,
 } from '../../frontend/src/features/map/models/hexGrid.js'
+import { PUBLIC_CHARGING_FACTOR } from '../../frontend/src/features/map/models/gridDemand.js'
 
 // 魏都区「新增选址」共享有向路网路由与实时可建性判别引擎：
 // 1. 统一定义魏都区 5 个互斥、全覆盖（182 格）的内部地理片区划分标准；
@@ -40,7 +42,9 @@ export const STATION_SNAP_MAX_M = 300
 export const CANDIDATE_SNAP_MAX_M = 350
 export const HEX_STRICT_SNAP_MAX_M = 450
 export const HEX_EXTENDED_SNAP_MAX_M = 1200
-export const ACCESS_CONNECTOR_SPEED_MPS = 10 / 3.6
+// 接入速度按小区/支路出车 15 km/h 标定（封顶 90s），替代此前偏失真的 10 km/h；仅作情景估算非实测遥测
+export const ACCESS_CONNECTOR_SPEED_MPS = 15 / 3.6
+export const MAX_CONNECTOR_SECONDS = 90
 export const MIN_EXISTING_STATION_CLEARANCE_M = 150
 export const DEFAULT_STATION_CLEARANCE_M = 200
 export const MAX_STATION_CLEARANCE_M = 500
@@ -907,18 +911,75 @@ export function buildSegmentIndex(edges, nodeCoordsMetric) {
   return segGrid
 }
 
-export function snapMetricPoint(px, py, maxDistM, segGrid, edges, { excludeMotorway = false } = {}) {
+// 无向 BFS 识别可通行路网的最大连通分量边集合，防止网格/站点吸附进断头路孤岛造成虚假盲区
+export function computeMainComponentEdgeSet(edges = []) {
+  const undir = new Map()
+  for (let i = 0; i < edges.length; i += 1) {
+    const e = edges[i]
+    if (!e) continue
+    let la = undir.get(e.aIdx)
+    if (!la) { la = []; undir.set(e.aIdx, la) }
+    la.push(e.bIdx)
+    let lb = undir.get(e.bIdx)
+    if (!lb) { lb = []; undir.set(e.bIdx, lb) }
+    lb.push(e.aIdx)
+  }
+  const compOf = new Map()
+  let bestComp = 0
+  let bestSize = 0
+  let cid = 0
+  for (const start of undir.keys()) {
+    if (compOf.has(start)) continue
+    cid += 1
+    const stack = [start]
+    compOf.set(start, cid)
+    let sz = 0
+    while (stack.length > 0) {
+      const u = stack.pop()
+      sz += 1
+      const nbrs = undir.get(u) || []
+      for (let k = 0; k < nbrs.length; k += 1) {
+        const v = nbrs[k]
+        if (!compOf.has(v)) {
+          compOf.set(v, cid)
+          stack.push(v)
+        }
+      }
+    }
+    if (sz > bestSize) {
+      bestSize = sz
+      bestComp = cid
+    }
+  }
+  const allowed = new Set()
+  for (let i = 0; i < edges.length; i += 1) {
+    const e = edges[i]
+    if (e && compOf.get(e.aIdx) === bestComp) allowed.add(i)
+  }
+  return allowed
+}
+
+export function snapMetricPoint(
+  px,
+  py,
+  maxDistM,
+  segGrid,
+  edges,
+  { excludeMotorway = false, allowedEdgeSet = null } = {},
+) {
   const candidates = segGrid.queryBoxRadius(px, py, maxDistM)
   let best = null
   for (const entry of candidates) {
     const seg = entry.item
-    if (excludeMotorway) {
-      const hasNonMotorway = seg.edgeIndices.some(idx => {
+    const hasValidEdge = seg.edgeIndices.some(idx => {
+      if (allowedEdgeSet && !allowedEdgeSet.has(idx)) return false
+      if (excludeMotorway) {
         const hw = edges[idx]?.highway || ''
-        return hw !== 'motorway' && hw !== 'motorway_link'
-      })
-      if (!hasNonMotorway) continue
-    }
+        if (hw === 'motorway' || hw === 'motorway_link') return false
+      }
+      return true
+    })
+    if (!hasValidEdge) continue
     const info = pointToSegmentInfo(px, py, seg.ax, seg.ay, seg.bx, seg.by)
     if (info.dist <= maxDistM && (!best || info.dist < best.distM)) {
       best = {
@@ -931,12 +992,14 @@ export function snapMetricPoint(px, py, maxDistM, segGrid, edges, { excludeMotor
     }
   }
   if (!best) return null
-  const validEdgeIndices = excludeMotorway
-    ? best.seg.edgeIndices.filter(idx => {
+  const validEdgeIndices = best.seg.edgeIndices.filter(idx => {
+    if (allowedEdgeSet && !allowedEdgeSet.has(idx)) return false
+    if (excludeMotorway) {
       const hw = edges[idx]?.highway || ''
-      return hw !== 'motorway' && hw !== 'motorway_link'
-    })
-    : best.seg.edgeIndices
+      if (hw === 'motorway' || hw === 'motorway_link') return false
+    }
+    return true
+  })
   const branches = validEdgeIndices.map(edgeIdx => {
     const edge = edges[edgeIdx]
     const f = edge.aIdx === best.seg.aIdx ? best.fraction : 1 - best.fraction
@@ -945,7 +1008,7 @@ export function snapMetricPoint(px, py, maxDistM, segGrid, edges, { excludeMotor
   const firstEdge = edges[validEdgeIndices[0]]
   return {
     distM: best.distM,
-    connectorSeconds: best.distM / ACCESS_CONNECTOR_SPEED_MPS,
+    connectorSeconds: Math.min(MAX_CONNECTOR_SECONDS, best.distM / ACCESS_CONNECTOR_SPEED_MPS),
     projectedWgs84: fromMeters([best.projX, best.projY]),
     wayId: firstEdge?.osmWayId ? String(firstEdge.osmWayId) : null,
     roadName: firstEdge?.roadName || null,
@@ -1435,20 +1498,34 @@ export function getSiteSelectionRouter(regionId = DEFAULT_REGION_ID) {
   }
 
   const segGrid = buildSegmentIndex(routableEdges, nodeCoordsMetric)
+  const mainComponentEdgeSet = computeMainComponentEdgeSet(routableEdges)
+  const poiFeatureList = Array.isArray(poisGeoJSON?.features) ? poisGeoJSON.features : []
 
   const hexGridGeo = generateWeiduHexGrid(boundaryGeoJSON, analysisGridSideM, { allowLargeScale: true })
   const hexItems = (hexGridGeo.features || []).map(feat => {
     const p = feat.properties || {}
     const centerWgs84 = [p.centerLng, p.centerLat]
-    const [mx, my] = toMeters(centerWgs84)
-    const strictSnap = snapMetricPoint(mx, my, HEX_STRICT_SNAP_MAX_M, segGrid, routableEdges)
-    const extendedSnap = strictSnap || snapMetricPoint(mx, my, HEX_EXTENDED_SNAP_MAX_M, segGrid, routableEdges)
-    const zoneId = classifyWeiduInternalZone(p.centerLng, p.centerLat)
+    const origin = computeHexPoiWeightedCentroid(feat, poiFeatureList, {
+      weightByCategory: PUBLIC_CHARGING_FACTOR,
+    })
+    const originWgs84 = [origin.originLng, origin.originLat]
+    const [mx, my] = toMeters(originWgs84)
+    const strictSnap = snapMetricPoint(mx, my, HEX_STRICT_SNAP_MAX_M, segGrid, routableEdges, {
+      allowedEdgeSet: mainComponentEdgeSet,
+    })
+    const extendedSnap = strictSnap || snapMetricPoint(mx, my, HEX_EXTENDED_SNAP_MAX_M, segGrid, routableEdges, {
+      allowedEdgeSet: mainComponentEdgeSet,
+    })
+    const zoneId = classifyWeiduInternalZone(origin.originLng, origin.originLat)
     return {
       gridId: String(p.gridId),
       numericId: Number(p.id),
       zoneId,
       centerWgs84,
+      originWgs84,
+      originMethod: origin.originMethod,
+      originPoiCount: origin.originPoiCount,
+      originShiftM: origin.originShiftM,
       strictSnap,
       extendedSnap,
       snapDistM: extendedSnap ? Math.round(extendedSnap.distM) : null,
@@ -1469,7 +1546,9 @@ export function getSiteSelectionRouter(regionId = DEFAULT_REGION_ID) {
       address: String(props.address || ''),
       coordsWgs84: [roundTo(coords[0], 6), roundTo(coords[1], 6)],
       props,
-      snap: snapMetricPoint(mx, my, STATION_SNAP_MAX_M, segGrid, routableEdges),
+      snap: snapMetricPoint(mx, my, STATION_SNAP_MAX_M, segGrid, routableEdges, {
+        allowedEdgeSet: mainComponentEdgeSet,
+      }),
       gridId: nearHex?.gridId || null,
       zoneId: nearHex?.zoneId || classifyWeiduInternalZone(coords[0], coords[1]),
     })
@@ -1533,6 +1612,7 @@ export function getSiteSelectionRouter(regionId = DEFAULT_REGION_ID) {
     nodeCount,
     restrictions,
     segGrid,
+    mainComponentEdgeSet,
     hexItems,
     hexById: new Map(hexItems.map(h => [h.gridId, h])),
     stationItems,

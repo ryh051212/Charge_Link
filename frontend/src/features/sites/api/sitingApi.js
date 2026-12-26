@@ -2,7 +2,95 @@
 import { evaluateCandidateVerification, FIXED_SITE_TRAVEL_LIMIT_MIN, reachableReliability } from '../models/siteSelection.js'
 
 const STATION_TRAVEL_CACHE_MAX = 16
+const ALL_PERIOD_CACHE_MAX = 8
 const stationTravelStoreByFetch = new WeakMap()
+const allPeriodStoreByFetch = new WeakMap()
+
+function getAllPeriodStore() {
+  const fetchFn = globalThis.fetch
+  if (typeof fetchFn !== 'function') return null
+  let store = allPeriodStoreByFetch.get(fetchFn)
+  if (!store) {
+    store = { resolved: new Map(), inflight: new Map() }
+    allPeriodStoreByFetch.set(fetchFn, store)
+  }
+  return store
+}
+
+function buildAllPeriodKey(region, stat, weightProfile, pThreshold, epoch = '') {
+  return `${region}:${epoch ?? ''}:${stat}:${weightProfile}:${pThreshold}`
+}
+
+export function abortAllPeriodBaseline(region, { stat = 'weighted_mean', weightProfile = 'standard', pThreshold = 0.1, epoch = '' } = {}) {
+  const store = getAllPeriodStore()
+  if (!store) return
+  const key = buildAllPeriodKey(region, stat, weightProfile, pThreshold, epoch)
+  const entry = store.inflight.get(key)
+  if (entry) {
+    store.inflight.delete(key)
+    entry.controller.abort()
+  }
+}
+
+export function clearAllPeriodBaselineCache() {
+  const store = getAllPeriodStore()
+  if (!store) return
+  for (const entry of store.inflight.values()) entry.controller.abort()
+  store.inflight.clear()
+  store.resolved.clear()
+}
+
+/** 单接口获取 8 情景预聚合双口径基线（路径 B 默认真源 + 路径 A 琴生/VSS 对照），同情景并发只发 1 次请求。 */
+export async function fetchAllPeriodBaseline(
+  region,
+  { stat = 'weighted_mean', weightProfile = 'standard', pThreshold = 0.1, signal = null, epoch = '' } = {},
+) {
+  if (signal?.aborted) throw createAbortError()
+  const store = getAllPeriodStore()
+  const key = buildAllPeriodKey(region, stat, weightProfile, pThreshold, epoch)
+
+  if (store?.resolved.has(key)) {
+    const cached = store.resolved.get(key)
+    store.resolved.delete(key)
+    store.resolved.set(key, cached)
+    return cached
+  }
+
+  let entry = store?.inflight.get(key)
+  if (!entry) {
+    const controller = new AbortController()
+    const query = new URLSearchParams({
+      region,
+      stat,
+      weight_profile: weightProfile,
+      p_threshold: String(pThreshold),
+    })
+    const promise = (async () => {
+      const response = await fetch(`/api/site-selection/all-period-baseline?${query}`, { signal: controller.signal })
+      if (!response.ok) throw new Error(`加载全时段综合基线失败（HTTP ${response.status}）`)
+      const data = await response.json()
+      if (!data || typeof data !== 'object' || !data.per_scenario || !data.per_scenario.grids) {
+        throw new Error('全时段综合基线格式无效')
+      }
+      if (store && !controller.signal.aborted) {
+        store.resolved.set(key, data)
+        while (store.resolved.size > ALL_PERIOD_CACHE_MAX) {
+          const oldestKey = store.resolved.keys().next().value
+          store.resolved.delete(oldestKey)
+        }
+      }
+      return data
+    })().finally(() => {
+      if (store && store.inflight.get(key) === entry) {
+        store.inflight.delete(key)
+      }
+    })
+    entry = { controller, promise }
+    store?.inflight.set(key, entry)
+  }
+
+  return bindCallerSignal(entry.promise, signal)
+}
 
 function getStationTravelStore() {
   const fetchFn = globalThis.fetch
@@ -333,6 +421,7 @@ export function buildOptimizeSitingPayload({
   includeExactComparison = true,
   sitingMode = 'geometry_reliability',
   twoStepAccess = null,
+  baselineMode = 'single_scenario',
 } = {}) {
   const base = buildGreedySitingPayload({
     zoneGridIds,
@@ -387,6 +476,9 @@ export function buildOptimizeSitingPayload({
       max_queue_minutes: constraints?.maxQueueMinutes ?? null,
     },
     include_exact_comparison: includeExactComparison !== false,
+    baseline_mode: baselineMode === 'all_period_per_scenario' || baselineMode === 'all_period_pre_aggregate'
+      ? baselineMode
+      : 'single_scenario',
   }
 }
 
@@ -464,6 +556,7 @@ export function mergeRemoteOptimizeResult(localBundle, remoteData) {
     : (greedyMerged.rejectedCandidates || [])
 
   return {
+    baselineMode: remoteData.baseline_mode || 'single_scenario',
     greedy: {
       ...greedyMerged,
       rejectedCandidates,

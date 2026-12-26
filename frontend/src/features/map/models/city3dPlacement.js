@@ -174,6 +174,25 @@ function crossesBoundary(entry, center, angle, width, depth, [w, s, e, n]) {
   return false
 }
 
+// 从墙外少许开始检查，在两楼之间为对向外挑构件也预留同样的进深。
+export function facadeHasClearance(a, b, outward, projection, buildings) {
+  const [dx, dy] = localPoint(b, a)
+  const angle = Math.atan2(dy, dx)
+  const width = Math.hypot(dx, dy) / 2
+  const depth = projection + 0.05
+  const center = geoPoint(a, width, outward * (depth + 0.04), angle)
+  const bounds = bufferedPoint(center, Math.hypot(width, depth))
+  return clearOfBuildings(buildings, center, angle, width, depth, bounds)
+}
+
+function clearOfBuildings(buildings, center, angle, width, depth, bounds) {
+  for (const entry of buildings) {
+    if (!overlaps(bounds, entry.bounds)) continue
+    if (contains(entry, center) || crossesBoundary(entry, center, angle, width, depth, bounds)) return false
+  }
+  return true
+}
+
 function footprintFits({ center, angle, width, depth, nearby, host, roadSegments, waterPolygons, waterLines, station = false }) {
   // 树可栽在人行道上，站坪需退到人行道外。斜向站坪按扩大后的对角线筛选路段。
   for (const lines of [roadSegments, waterLines]) {
@@ -190,10 +209,7 @@ function footprintFits({ center, angle, width, depth, nearby, host, roadSegments
 
   const bounds = bufferedPoint(center, Math.hypot(width, depth))
   if (host && (!contains(host, center) || crossesBoundary(host, center, angle, width, depth, bounds))) return false
-  for (const entry of nearby) {
-    if (!overlaps(bounds, entry.bounds)) continue
-    if (contains(entry, center) || crossesBoundary(entry, center, angle, width, depth, bounds)) return false
-  }
+  if (!clearOfBuildings(nearby, center, angle, width, depth, bounds)) return false
   const bank = bufferedPoint(center, Math.hypot(width + 1, depth + 1))
   for (const entry of waterPolygons) {
     if (!overlaps(bank, entry.bounds)) continue

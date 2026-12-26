@@ -1290,7 +1290,8 @@ function computeSingleChannelMarginalReduction({
     if (rem <= 1e-9) continue
     const m = times[gid]
     if (typeof m !== 'number' || !Number.isFinite(m) || m < 0 || m > limit) continue
-    const w = e2sfcaWeight(m, { thresholdMinutes: limit, decayMode: 'e2sfca' })
+    // 与 backend/siting.py:_e2sfca_decay_weight 严格同口径（暂保留三档分段，避免破坏共享契约样例 siting_bounded_capacity.json）
+    const w = e2sfcaWeight(m, { thresholdMinutes: limit, decayMode: 'step' })
     if (w <= 0) continue
     weights.push({ gid, rem, w })
     weightedGapSum += rem * w

@@ -43,9 +43,6 @@ export function useSiteMapLayers({
   stationsVisible,
   poiVisible,
   enabledPoiCategories,
-  serviceVoronoiPayload,
-  loadServiceVoronoiData,
-  syncVoronoiVisibility,
   setHexGridOverlayVisibility,
   flyToCoordinates,
   emitSelectSiteCandidate,
@@ -55,7 +52,6 @@ export function useSiteMapLayers({
 }) {
   const siteActiveMode = ref(siteSelectionContext()?.mapMode || 'demand_gap')
   const siteShowDemandHex = ref(false)
-  const siteShowServiceVoronoi = ref(false)
   const siteShowSubstations = ref(true)
 
   watch(
@@ -131,14 +127,6 @@ export function useSiteMapLayers({
   function toggleSiteDemandHex() {
     siteShowDemandHex.value = !siteShowDemandHex.value
     setHexGridOverlayVisibility(siteShowDemandHex.value)
-  }
-
-  function toggleSiteServiceVoronoi() {
-    siteShowServiceVoronoi.value = !siteShowServiceVoronoi.value
-    if (siteShowServiceVoronoi.value) {
-      void loadServiceVoronoiData()
-    }
-    syncVoronoiVisibility()
   }
 
   function syncSubstationsVisibility() {
@@ -338,7 +326,6 @@ export function useSiteMapLayers({
   function getSiteLayerState() {
     return {
       showDemandHex: siteShowDemandHex.value,
-      showServiceVoronoi: siteShowServiceVoronoi.value,
       showSubstations: siteShowSubstations.value,
       stationsVisible: stationsVisible.value,
       poiVisible: poiVisible.value,
@@ -982,7 +969,6 @@ export function useSiteMapLayers({
   return {
     siteActiveMode,
     siteShowDemandHex,
-    siteShowServiceVoronoi,
     siteShowSubstations,
     siteDisplayedMode,
     substationsPointsGeojson,
@@ -991,7 +977,6 @@ export function useSiteMapLayers({
     syncCurtainStageSize,
     projectWgs84ToContainer,
     toggleSiteDemandHex,
-    toggleSiteServiceVoronoi,
     syncSubstationsVisibility,
     loadWeiduSubstations,
     toggleSiteSubstations,

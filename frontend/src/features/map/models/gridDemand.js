@@ -1722,9 +1722,14 @@ export function evaluateGridDemandServiceBalance(gridDetail, demandSnapshot, opt
   }
 }
 
+function finiteNumberOrNull(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
 // 全区供需分类汇总（单一数据源入口，供左岛圆环、2D 卷帘图例与右抽屉共用）：
 // 将双通道 E2SFCA 单格结果合流进单格供需对象，保证地图、图例、榜单、右抽屉同读一个结果。
-function mergeTwoStepAccessIntoBalance(localBalance, acc, scopeLabel) {
+function mergeTwoStepAccessIntoBalance(localBalance, acc, scopeLabel, meta = {}) {
+  const isAllPeriodLocked = Boolean(meta.isAllPeriodLocked)
   const gClass = acc.gClass || 'G0'
   const mapped = E2SFCA_GCLASS_TIER_MAP[gClass] || E2SFCA_GCLASS_TIER_MAP.G0
   const satPct = typeof acc.satisfaction === 'number' && Number.isFinite(acc.satisfaction)
@@ -1742,6 +1747,20 @@ function mergeTwoStepAccessIntoBalance(localBalance, acc, scopeLabel) {
   const reachableCount = Number.isFinite(acc.reachableStationCount) ? acc.reachableStationCount : 0
   const shortfallTag = acc.shortfallTag || ''
   const localStations = localBalance.stationCount
+
+  // 全时段综合锁定态下，需求量必须来自路径 B 聚合真源，严禁用单时段 localBalance 冒充。
+  const effectiveDemand = isAllPeriodLocked
+    ? finiteNumberOrNull(acc.demandVehicles)
+    : localBalance.demandVehicles
+  const effectiveHourlyMean = isAllPeriodLocked
+    ? (effectiveDemand != null ? Number((effectiveDemand / 6).toFixed(2)) : null)
+    : localBalance.hourlyMeanVehicles
+  const effectiveDc = isAllPeriodLocked
+    ? { ...localBalance.dc, demandVehicles: finiteNumberOrNull(acc.dcDemandVehicles) }
+    : localBalance.dc
+  const effectiveAc = isAllPeriodLocked
+    ? { ...localBalance.ac, demandVehicles: finiteNumberOrNull(acc.acDemandVehicles) }
+    : localBalance.ac
 
   let verdict = localBalance.verdict
   if (gClass === 'G0') {
@@ -1765,7 +1784,7 @@ function mergeTwoStepAccessIntoBalance(localBalance, acc, scopeLabel) {
     const lowHint = acc.lowDemandGapHint ? `（${acc.lowDemandGapHint}）` : ''
     verdict = `${acc.gSubLabel || 'G4 高需高供'}：${neighborHint}保障率 ${satPct ?? '—'}%${lowHint}`
   } else if (gClass === 'G3') {
-    verdict = `G3 低需纯盲区：10 分钟路网 0 座可达在服站，当前需求 ${localBalance.demandVehicles?.toFixed(1) ?? '—'} 辆/6h`
+    verdict = `G3 低需纯盲区：10 分钟路网 0 座可达在服站，当前需求 ${effectiveDemand?.toFixed(1) ?? '—'} 辆/6h`
   } else {
     const neighborHint = localStations === 0 && reachableCount > 0
       ? `格内 0 站，10 分钟可达 ${reachableCount} 座邻站，`
@@ -1775,9 +1794,21 @@ function mergeTwoStepAccessIntoBalance(localBalance, acc, scopeLabel) {
 
   return {
     ...localBalance,
+    demandVehicles: effectiveDemand,
+    hourlyMeanVehicles: effectiveHourlyMean,
+    dc: effectiveDc,
+    ac: effectiveAc,
     scope: 'e2sfca_10min',
     scopeLabel: scopeLabel || '10 分钟双通道 E2SFCA',
     fallbackReason: null,
+    isAllPeriodLocked,
+    allPeriodPending: false,
+    baselineMode: isAllPeriodLocked ? 'all_period_per_scenario' : 'single_scenario',
+    allPeriodMeta: isAllPeriodLocked ? (meta.allPeriodMeta || null) : null,
+    worstScenario: isAllPeriodLocked ? (acc.worstScenario || null) : null,
+    worstSatisfaction: isAllPeriodLocked ? finiteNumberOrNull(acc.worstSatisfaction) : null,
+    gapScenarioCount: isAllPeriodLocked && Number.isFinite(acc.gapScenarioCount) ? acc.gapScenarioCount : null,
+    blindScenarioCount: isAllPeriodLocked && Number.isFinite(acc.blindScenarioCount) ? acc.blindScenarioCount : null,
     status: mapped.status,
     tagLabel: mapped.tagLabel,
     tone: mapped.tone,
@@ -1820,6 +1851,12 @@ export function summarizeDemandServiceGaps(demandSnapshot, options = {}) {
     && twoStepResult.twoStepAccess?.gridById instanceof Map
     && twoStepResult.twoStepAccess.gridById.size > 0,
   )
+  const isAllPeriodLocked = Boolean(
+    twoStepResult?.isAllPeriodLocked
+    || twoStepResult?.twoStepAccess?.baselineMode === 'all_period_per_scenario',
+  )
+  const allPeriodMeta = twoStepResult?.twoStepAccess?.allPeriodMeta || null
+  const allPeriodPending = Boolean(isAllPeriodLocked && !useNetworkE2sfca)
   const resolvedScope = useNetworkE2sfca ? 'e2sfca_10min' : 'local_grid_snapshot'
   const resolvedScopeLabel = useNetworkE2sfca
     ? (twoStepResult.scopeLabel || '10 分钟双通道 E2SFCA')
@@ -1841,6 +1878,9 @@ export function summarizeDemandServiceGaps(demandSnapshot, options = {}) {
       scope: resolvedScope,
       scopeLabel: resolvedScopeLabel,
       fallbackReason,
+      isAllPeriodLocked,
+      allPeriodPending,
+      allPeriodMeta,
       poisLoaded,
       stationsLoaded,
       totalGridCount: details instanceof Map ? details.size : 0,
@@ -1868,12 +1908,15 @@ export function summarizeDemandServiceGaps(demandSnapshot, options = {}) {
     })
     const acc = accessGridById ? accessGridById.get(gridId) : null
     const balance = acc
-      ? mergeTwoStepAccessIntoBalance(localBalance, acc, resolvedScopeLabel)
+      ? mergeTwoStepAccessIntoBalance(localBalance, acc, resolvedScopeLabel, { isAllPeriodLocked, allPeriodMeta })
       : {
           ...localBalance,
           scope: 'local_grid_snapshot',
           scopeLabel: resolvedScopeLabel,
           fallbackReason,
+          isAllPeriodLocked,
+          allPeriodPending,
+          allPeriodMeta,
           gClass: null,
           shortfallTag: localBalance.structuralGapLabel || '',
           recommendedStationType: null,
@@ -1932,6 +1975,9 @@ export function summarizeDemandServiceGaps(demandSnapshot, options = {}) {
     scope: resolvedScope,
     scopeLabel: resolvedScopeLabel,
     fallbackReason,
+    isAllPeriodLocked,
+    allPeriodPending,
+    allPeriodMeta,
     poisLoaded: true,
     stationsLoaded: true,
     totalGridCount,
@@ -2169,4 +2215,139 @@ export function buildSearchSuggestions(
   ))
 
   return matches.slice(0, limit)
+}
+
+/**
+ * 方案 2A：同网格供需反差卷帘右侧单源配色（保障率 Sat_i / 缺口量 Gap_i）。
+ * 严守 null ≠ 0：缺失矩阵、G0 或 null 一律灰态虚线，绝不伪造 G1 盲区。
+ */
+export function resolveCurtainSupplyFill({
+  twoStepEntry = null,
+  balance = null,
+  metric = 'sat',
+  activeGapTier = '',
+  darkTheme = false,
+  isSelected = false,
+} = {}) {
+  const gClass = twoStepEntry?.gClass || balance?.gClass || 'G0'
+  const isMissing = !twoStepEntry
+    || gClass === 'G0'
+    || Boolean(twoStepEntry.missingRoute)
+    || twoStepEntry.satisfaction == null
+
+  if (isMissing) {
+    return {
+      gClass: 'G0',
+      tier: 'missing',
+      fill: darkTheme ? 'rgba(71, 85, 105, 0.36)' : 'rgba(148, 163, 184, 0.30)',
+      stroke: isSelected ? (darkTheme ? '#f8fafc' : '#0f172a') : (darkTheme ? '#94a3b8' : '#64748b'),
+      strokeDasharray: '4 3',
+      opacity: isSelected ? 0.95 : 0.72,
+      dimmed: Boolean(activeGapTier && activeGapTier !== 'G0'),
+    }
+  }
+
+  const tierKey = balance?.tierId || gClass
+  const dimmed = Boolean(activeGapTier && activeGapTier !== gClass && activeGapTier !== tierKey)
+
+  let fill = darkTheme ? 'rgba(16, 185, 129, 0.44)' : 'rgba(16, 185, 129, 0.48)'
+  let stroke = darkTheme ? 'rgba(226, 232, 240, 0.35)' : 'rgba(15, 23, 42, 0.28)'
+
+  if (metric === 'gap') {
+    const gap = Number(twoStepEntry.gapVehicles)
+    if (!Number.isFinite(gap) || gap <= 0.05) {
+      fill = darkTheme ? 'rgba(16, 185, 129, 0.32)' : 'rgba(16, 185, 129, 0.36)'
+    } else if (gap < 2) {
+      fill = darkTheme ? 'rgba(56, 189, 248, 0.45)' : 'rgba(56, 189, 248, 0.48)'
+    } else if (gap < 6) {
+      fill = darkTheme ? 'rgba(245, 158, 11, 0.56)' : 'rgba(245, 158, 11, 0.58)'
+    } else {
+      fill = darkTheme ? 'rgba(220, 38, 38, 0.66)' : 'rgba(220, 38, 38, 0.64)'
+    }
+  } else if (gClass === 'G1') {
+    fill = darkTheme ? 'rgba(220, 38, 38, 0.68)' : 'rgba(220, 38, 38, 0.64)'
+  } else if (gClass === 'G2') {
+    fill = darkTheme ? 'rgba(245, 158, 11, 0.62)' : 'rgba(245, 158, 11, 0.60)'
+  } else if (gClass === 'G4') {
+    fill = darkTheme ? 'rgba(16, 185, 129, 0.56)' : 'rgba(16, 185, 129, 0.54)'
+  } else if (gClass === 'G3') {
+    fill = darkTheme ? 'rgba(148, 163, 184, 0.34)' : 'rgba(148, 163, 184, 0.38)'
+  } else {
+    fill = darkTheme ? 'rgba(52, 211, 153, 0.28)' : 'rgba(110, 231, 183, 0.36)'
+  }
+
+  if (isSelected) {
+    stroke = darkTheme ? '#f8fafc' : '#0f172a'
+  }
+
+  return {
+    gClass,
+    tier: gClass,
+    fill,
+    stroke,
+    strokeDasharray: '',
+    opacity: dimmed ? 0.22 : (isSelected ? 1 : 0.92),
+    dimmed,
+  }
+}
+
+/**
+ * 方案 2A：从双通道 E2SFCA 提取选中网格的 10 分钟实际可达站 OD 连线（彻底取代误导性 inGridStations）。
+ */
+export function extractCurtainReachableStationLinks({
+  gridId = '',
+  twoStepAccess = null,
+  stationsList = [],
+} = {}) {
+  const gid = String(gridId || '').trim()
+  const hasMatrix = Boolean(twoStepAccess?.gridById instanceof Map && twoStepAccess.gridById.size > 0)
+  if (!gid || !hasMatrix) {
+    return { hasMatrix, isMissing: true, isBlind: false, entry: null, links: [] }
+  }
+
+  const entry = twoStepAccess.gridById.get(gid) || null
+  if (!entry || entry.gClass === 'G0' || entry.missingRoute) {
+    return { hasMatrix: true, isMissing: true, isBlind: false, entry, links: [] }
+  }
+
+  const stationById = new Map()
+  for (const st of Array.isArray(stationsList) ? stationsList : []) {
+    if (st?.id != null) stationById.set(String(st.id), st)
+  }
+
+  const rawList = Array.isArray(entry.reachableStations) ? entry.reachableStations : []
+  const links = []
+  for (const item of rawList) {
+    const sid = String(item?.stationId ?? '')
+    if (!sid) continue
+    const meta = stationById.get(sid) || null
+    const lng = Number(meta?.lng ?? meta?.coordinates?.[0])
+    const lat = Number(meta?.lat ?? meta?.coordinates?.[1])
+    if (!Number.isFinite(lng) || !Number.isFinite(lat)) continue
+    const stAcc = twoStepAccess.stationById instanceof Map ? twoStepAccess.stationById.get(sid) || null : null
+    const travelMinutes = typeof item.travelMinutes === 'number' && Number.isFinite(item.travelMinutes)
+      ? item.travelMinutes
+      : null
+    const loadPct = typeof stAcc?.loadPct === 'number' && Number.isFinite(stAcc.loadPct)
+      ? stAcc.loadPct
+      : null
+    links.push({
+      stationId: sid,
+      name: meta?.name || sid,
+      lng,
+      lat,
+      travelMinutes,
+      loadPct,
+      supplyRatio: typeof item.supplyRatio === 'number' && Number.isFinite(item.supplyRatio) ? item.supplyRatio : null,
+    })
+  }
+  links.sort((a, b) => (a.travelMinutes ?? 999) - (b.travelMinutes ?? 999) || a.stationId.localeCompare(b.stationId))
+
+  return {
+    hasMatrix: true,
+    isMissing: false,
+    isBlind: Boolean(entry.isBlind || rawList.length === 0),
+    entry,
+    links,
+  }
 }

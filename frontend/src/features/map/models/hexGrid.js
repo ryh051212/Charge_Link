@@ -384,3 +384,76 @@ export function isPointInsideBoundaryGeoJSON(boundaryGeojson, lngLat) {
   }
   return false
 }
+
+// 为六边形网格计算静态 POI 需求加权质心（纯函数，无 Vue/DOM 依赖）：
+// - 按格内有效 POI 点的静态权重（默认对接 PUBLIC_CHARGING_FACTOR）计算加权平均坐标；
+// - 凸六边形内任意正权重 POI 的加权质心必落于六边形内部；
+// - 格内无有效 POI 时诚实回退到几何中心，并显式返回 originMethod 与偏移距离 originShiftM（米）。
+export function computeHexPoiWeightedCentroid(
+  hexFeature,
+  poiFeatures = [],
+  { weightByCategory = null, defaultWeight = 1 } = {},
+) {
+  const props = hexFeature?.properties || {}
+  const centerLng = toFiniteNumberOrNull(props.centerLng)
+  const centerLat = toFiniteNumberOrNull(props.centerLat)
+  const rings = hexFeature?.geometry?.type === 'Polygon' && Array.isArray(hexFeature.geometry.coordinates)
+    ? hexFeature.geometry.coordinates
+    : []
+
+  if (centerLng === null || centerLat === null || rings.length === 0) {
+    return {
+      originLng: centerLng,
+      originLat: centerLat,
+      originMethod: 'geometric_centroid',
+      originPoiCount: 0,
+      originShiftM: 0,
+    }
+  }
+
+  let wSum = 0
+  let lngSum = 0
+  let latSum = 0
+  let poiCount = 0
+
+  for (const poi of Array.isArray(poiFeatures) ? poiFeatures : []) {
+    const coords = poi?.geometry?.coordinates
+    if (!Array.isArray(coords) || coords.length < 2) continue
+    const lng = Number(coords[0])
+    const lat = Number(coords[1])
+    if (!Number.isFinite(lng) || !Number.isFinite(lat)) continue
+    if (!pointInPolygonRings([lng, lat], rings)) continue
+    const cat = poi?.properties?.category || poi?.properties?.categoryId || ''
+    const rawWeight = weightByCategory && typeof weightByCategory[cat] === 'number'
+      ? weightByCategory[cat]
+      : defaultWeight
+    if (!Number.isFinite(rawWeight) || rawWeight <= 0) continue
+    wSum += rawWeight
+    lngSum += lng * rawWeight
+    latSum += lat * rawWeight
+    poiCount += 1
+  }
+
+  if (wSum <= 0 || poiCount === 0) {
+    return {
+      originLng: centerLng,
+      originLat: centerLat,
+      originMethod: 'geometric_centroid',
+      originPoiCount: 0,
+      originShiftM: 0,
+    }
+  }
+
+  const originLng = Number((lngSum / wSum).toFixed(6))
+  const originLat = Number((latSum / wSum).toFixed(6))
+  const projection = createLocalProjection(centerLng, centerLat)
+  const [dx, dy] = projection.toMeters([originLng, originLat])
+
+  return {
+    originLng,
+    originLat,
+    originMethod: 'poi_weighted_centroid',
+    originPoiCount: poiCount,
+    originShiftM: Number(Math.hypot(dx, dy).toFixed(1)),
+  }
+}

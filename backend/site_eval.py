@@ -11,12 +11,14 @@ import atexit
 import json
 import logging
 import os
+from pathlib import Path
 import queue
+import re
 import subprocess
 import threading
 from typing import Any
 
-from backend.paths import PROJECT_ROOT
+from backend.paths import PROJECT_ROOT, asset_root
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +36,11 @@ _STATION_TRAVEL_CACHE_MAX = 32
 _station_travel_cache_lock = threading.Lock()
 _station_travel_cache: OrderedDict[tuple[int, str, str, str], dict[str, Any]] = OrderedDict()
 _station_travel_inflight: dict[tuple[int, str, str, str], dict[str, Any]] = {}
+_ALL_PERIOD_CACHE_MAX = 16
+_all_period_cache_lock = threading.Lock()
+_all_period_cache: OrderedDict[tuple[int, str, str, str, str, str, int], dict[str, Any]] = OrderedDict()
+_all_period_inflight: dict[tuple[int, str, str, str, str, str, int], dict[str, Any]] = {}
+_SAFE_CACHE_TOKEN_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 
 
 class SiteEvaluationError(Exception):
@@ -179,6 +186,9 @@ def _call_worker(payload_obj: dict[str, Any]) -> dict[str, Any]:
     raise SiteEvaluationUnavailableError("选点评估服务不可用")
 
 
+_DEFAULT_CALL_WORKER = _call_worker
+
+
 def evaluate_site_point(params: dict[str, Any]) -> dict[str, Any]:
     """向常驻选址评估工作进程发送单点评估请求并返回计算结果。"""
     return _call_worker({"params": params})
@@ -190,9 +200,117 @@ def evaluate_district_buildable(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def clear_station_travel_cache() -> None:
-    """清空路网矩阵后端缓存（资产更新或测试隔离时调用）。"""
+    """清空路网矩阵与全时段预聚合后端内存缓存（资产更新或测试隔离时调用）。"""
     with _station_travel_cache_lock:
         _station_travel_cache.clear()
+    with _all_period_cache_lock:
+        _all_period_cache.clear()
+
+
+def _all_period_disk_cache_path(
+    region: str,
+    asset_version: str,
+    stat: str,
+    weight_profile: str,
+    p_bps: int,
+) -> Path:
+    def clean(val: str) -> str:
+        return _SAFE_CACHE_TOKEN_RE.sub("_", str(val or "default")).strip("_") or "default"
+
+    cache_dir = asset_root() / "01_业务数据" / "managed" / "cache"
+    filename = (
+        f"all_period_baseline_{clean(region)}_{clean(asset_version)}"
+        f"_{clean(stat)}_{clean(weight_profile)}_p{p_bps}.json"
+    )
+    return cache_dir / filename
+
+
+def evaluate_all_period_baseline(
+    region: str,
+    asset_version: str = "baseline",
+    stat: str = "weighted_mean",
+    weight_profile: str = "standard",
+    p_threshold: float = 0.10,
+) -> dict[str, Any]:
+    """返回研究区全 8 情景预聚合双口径基线（内存 LRU + 磁盘快照 + 并发在途合并）。"""
+    asset_key = os.environ.get("CHARGELINK_ASSET_ROOT", "")
+    worker_fn = _call_worker
+    p_bps = int(round(max(0.0, min(1.0, float(p_threshold))) * 10000))
+    cache_key = (id(worker_fn), asset_key, region, asset_version, stat, weight_profile, p_bps)
+    disk_path = _all_period_disk_cache_path(region, asset_version, stat, weight_profile, p_bps)
+
+    with _all_period_cache_lock:
+        cached = _all_period_cache.get(cache_key)
+        if cached is not None:
+            _all_period_cache.move_to_end(cache_key)
+            return cached
+        inflight = _all_period_inflight.get(cache_key)
+        if inflight is None:
+            inflight = {"event": threading.Event(), "result": None, "error": None}
+            _all_period_inflight[cache_key] = inflight
+            is_owner = True
+        else:
+            is_owner = False
+
+    if not is_owner:
+        inflight["event"].wait(timeout=_WORKER_TIMEOUT_SECONDS + 15.0)
+        if inflight["error"] is not None:
+            raise inflight["error"]
+        if inflight["result"] is not None:
+            return inflight["result"]
+        raise SiteEvaluationUnavailableError("全时段基线计算超时，请稍后重试")
+
+    try:
+        # 优先命中同地区、同 asset_version 的磁盘快照缓存（仅在真实默认 worker 下读取，防止测试 mock 污染）
+        result: dict[str, Any] | None = None
+        is_default_worker = worker_fn is _DEFAULT_CALL_WORKER
+        if is_default_worker and disk_path.is_file():
+            try:
+                loaded = json.loads(disk_path.read_text(encoding="utf-8"))
+                if (
+                    isinstance(loaded, dict)
+                    and loaded.get("region_id") == region
+                    and str(loaded.get("asset_version", "")) == str(asset_version)
+                    and isinstance(loaded.get("per_scenario"), dict)
+                ):
+                    result = loaded
+            except Exception as exc:
+                logger.warning("[all-period disk cache read skipped] %s", exc)
+
+        if result is None:
+            result = worker_fn({
+                "action": "all_period_baseline",
+                "params": {
+                    "region": region,
+                    "stat": stat,
+                    "weightProfile": weight_profile,
+                    "pThreshold": p_bps / 10000.0,
+                },
+            })
+            if is_default_worker and isinstance(result, dict):
+                try:
+                    disk_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_path = disk_path.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
+                    tmp_path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+                    os.replace(tmp_path, disk_path)
+                except Exception as exc:
+                    logger.warning("[all-period disk cache write skipped] %s", exc)
+
+        with _all_period_cache_lock:
+            _all_period_cache[cache_key] = result
+            _all_period_cache.move_to_end(cache_key)
+            while len(_all_period_cache) > _ALL_PERIOD_CACHE_MAX:
+                _all_period_cache.popitem(last=False)
+            inflight["result"] = result
+            _all_period_inflight.pop(cache_key, None)
+            inflight["event"].set()
+        return result
+    except Exception as exc:
+        with _all_period_cache_lock:
+            inflight["error"] = exc
+            _all_period_inflight.pop(cache_key, None)
+            inflight["event"].set()
+        raise
 
 
 def evaluate_station_travel(scenario: str, region: str) -> dict[str, Any]:

@@ -12,6 +12,7 @@ import {
   MAX_EXPLORE_SEC,
   runReverseNodeCosts,
 } from '../lib/site-selection-router.mjs'
+import { buildRegionAllPeriodBaseline } from '../lib/all-period-baseline.mjs'
 
 const stationTravelCache = new Map()
 
@@ -76,6 +77,8 @@ rl.on('line', (line) => {
       result = stationTravel(msg.params || {})
     } else if (msg.action === 'station_isochrone_rings') {
       result = evaluateStationIsochroneRings(msg.params || {})
+    } else if (msg.action === 'all_period_baseline') {
+      result = buildRegionAllPeriodBaseline(msg.params || {})
     } else {
       result = evaluateCustomSitePoint(msg.params || {})
     }

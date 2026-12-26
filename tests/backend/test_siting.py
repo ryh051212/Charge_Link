@@ -798,3 +798,52 @@ def test_station_travel_backend_caches_same_region_and_scenario(monkeypatch):
     site_eval.clear_station_travel_cache()
 
 
+def test_all_period_baseline_endpoint_caches_and_validates(monkeypatch):
+    """方案 1C：GET /api/site-selection/all-period-baseline 单接口预聚合、内存 LRU 缓存与 400/503 防护。"""
+    site_eval.clear_station_travel_cache()
+    calls = []
+
+    def fake_worker(payload):
+        calls.append(payload)
+        assert payload["action"] == "all_period_baseline"
+        return {
+            "region_id": "weidu",
+            "asset_version": "baseline",
+            "valid_scenario_count": 8,
+            "total_scenario_count": 8,
+            "missing_scenarios": [],
+            "per_scenario": {"grids": {"H001": {"gClass": "G4", "satisfaction": 0.9}}, "summary": {"totalGapDemand": 12.0}},
+            "pre_aggregate": {"grids": {"H001": {"gClass": "G4", "satisfaction": 0.95}}, "summary": {"totalGapDemand": 8.0}},
+            "jensen_bias": {"deltaGapBMinusA": 4.0},
+            "station_summary": {},
+        }
+
+    monkeypatch.setattr(site_eval, "_call_worker", fake_worker)
+    r1 = client.get("/api/site-selection/all-period-baseline", params={"region": "weidu", "stat": "weighted_mean"})
+    r2 = client.get("/api/site-selection/all-period-baseline", params={"region": "weidu", "stat": "weighted_mean"})
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    assert r1.json()["per_scenario"]["summary"]["totalGapDemand"] == 12.0
+    assert len(calls) == 1
+    assert client.get("/api/site-selection/all-period-baseline", params={"region": "../bad"}).status_code == 400
+
+    # optimize 透传 baseline_mode 快照标记
+    opt_resp = client.post(
+        "/api/siting/optimize",
+        json={
+            "mode": "capacity_gap",
+            "baseline_mode": "all_period_per_scenario",
+            "max_stations": 1,
+            "grids": [
+                {"grid_id": "H1", "demand": 50.0, "baseline_travel_minutes": None, "baseline_satisfaction": 0.0, "is_blind": True}
+            ],
+            "candidates": [
+                {"candidate_id": "C1", "travel_minutes_by_grid": {"H1": 3.0}, "service_capacity_vehicles": 30.0}
+            ],
+        },
+    )
+    assert opt_resp.status_code == 200
+    assert opt_resp.json()["baseline_mode"] == "all_period_per_scenario"
+    site_eval.clear_station_travel_cache()
+
+

@@ -11,6 +11,7 @@ from backend.paths import SCENARIO_KEYS, load_regions_registry
 from backend.site_eval import (
     SiteEvaluationError,
     SiteEvaluationUnavailableError,
+    evaluate_all_period_baseline,
     evaluate_district_buildable,
     evaluate_site_point,
     evaluate_station_rings,
@@ -280,10 +281,14 @@ class SitingConstraintsInput(BaseModel):
 
 
 class OptimizeSitingRequest(GreedySitingRequest):
-    """POST /api/siting/optimize 请求体：带预算/配变/排队约束与精确最优对照。"""
+    """POST /api/siting/optimize 请求体：带预算/配变/排队约束、精确最优对照与全时段基线模式标记。"""
 
     constraints: SitingConstraintsInput = Field(default_factory=SitingConstraintsInput)
     include_exact_comparison: bool = Field(default=True, description="是否同步运行分支定界全局精确求解对照")
+    baseline_mode: Literal["single_scenario", "all_period_per_scenario", "all_period_pre_aggregate"] = Field(
+        default="single_scenario",
+        description="选址基线模式：single_scenario（单时段）或 all_period_per_scenario（全 8 情景路径 B 真源）",
+    )
 
 
 class RejectedCandidateDetail(BaseModel):
@@ -341,6 +346,7 @@ class SitingComparisonSummary(BaseModel):
 class OptimizeSitingResponse(BaseModel):
     """POST /api/siting/optimize 响应体模型。"""
 
+    baseline_mode: str = "single_scenario"
     greedy: ConstrainedGreedyResponse
     exact: ExactSitingResponse | None
     comparison: SitingComparisonSummary | None
@@ -371,7 +377,7 @@ def compute_constrained_optimize_siting(payload: OptimizeSitingRequest) -> Optim
         include_exact_comparison=payload.include_exact_comparison,
         mode=payload.mode,
     )
-    return OptimizeSitingResponse(**result)
+    return OptimizeSitingResponse(baseline_mode=payload.baseline_mode, **result)
 
 
 def _parse_bool_flag(raw: str | None, default: bool) -> bool:
@@ -383,6 +389,35 @@ def _parse_bool_flag(raw: str | None, default: bool) -> bool:
     if cleaned in ("0", "false"):
         return False
     return default
+
+
+@router.get("/api/site-selection/all-period-baseline")
+def get_all_period_baseline(
+    region: str | None = Query(default=None, description="研究区 ID"),
+    stat: Literal["weighted_mean", "p90", "max"] = Query(default="weighted_mean", description="聚合统计口径"),
+    weight_profile: Literal["standard", "peak"] = Query(default="standard", description="情景权重配置（默认 standard：工作日 5/28、周末 2/28）"),
+    p_threshold: float = Query(default=0.10, ge=0.0, le=1.0, allow_inf_nan=False, description="高峰最大相对遗憾阈值 p"),
+) -> JSONResponse:
+    """一次性返回 8 情景预聚合双口径基线（路径 B 默认真源 + 路径 A 琴生/VSS 对照），杜绝前端并发拉 8 次路网矩阵。"""
+    default_region, registry = load_regions_registry()
+    region_id = (region or "").strip() or default_region
+    if region_id not in registry:
+        return JSONResponse(status_code=400, content={"error": "研究区未登记"})
+    region_meta = registry.get(region_id) or {}
+    asset_version = str(region_meta.get("asset_version") or "baseline")
+    try:
+        data = evaluate_all_period_baseline(
+            region=region_id,
+            asset_version=asset_version,
+            stat=stat,
+            weight_profile=weight_profile,
+            p_threshold=p_threshold,
+        )
+        return JSONResponse(content=data)
+    except SiteEvaluationUnavailableError as exc:
+        return JSONResponse(status_code=503, content={"error": str(exc)})
+    except SiteEvaluationError as exc:
+        return JSONResponse(status_code=400, content={"error": str(exc)})
 
 
 @router.get("/api/site-selection/station-travel")

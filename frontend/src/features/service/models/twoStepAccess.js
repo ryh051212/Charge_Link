@@ -7,7 +7,11 @@
 export const DEFAULT_ACCESS_THRESHOLD_MIN = 10
 export const DEFAULT_HIGH_DEMAND_PERCENTILE = 0.75
 
-// E2SFCA 三档距离衰减权重（Sun 拍板正式口径：0–3 分 1.00 / 3–6 分 0.70 / 6–10 分 0.35 / >10 分 0）
+// 截断高斯衰减分母常数（1 - exp(-0.5)），保证 G(0) = 1、G(T) = 0 且全程连续无台阶跳变
+const GAUSSIAN_EDGE = Math.exp(-0.5)
+const GAUSSIAN_DENOM = 1 - GAUSSIAN_EDGE
+
+// E2SFCA 三档参考圈层标签（兼容 'step' 手算对照模式与地图 3/6/10 渐变圈层展示）
 export const E2SFCA_DECAY_BANDS = [
   { maxRatio: 0.3, maxMinutesAt10: 3, weight: 1.0, label: '0–3 分钟' },
   { maxRatio: 0.6, maxMinutesAt10: 6, weight: 0.7, label: '3–6 分钟' },
@@ -159,12 +163,13 @@ export function hasMatchingGridRoutes(grids, stationMinutesByGrid) {
 /**
  * 计算 E2SFCA / 标准 2SFCA 距离衰减权重 G(t_eff)。
  * - effectiveMinutes = t_ij(d,t) + q_j(d,t)
- * - decayMode = 'e2sfca'：0–3 分 1.00 / 3–6 分 0.70 / 6–10 分 0.35 / >10 分 0（非 10 分阈值按同比例缩放）
- * - decayMode = 'uniform'：0–threshold 均为 1.00，>threshold 为 0（用于标准 2SFCA 手算对照）
+ * - decayMode = 'gaussian'（或默认别名 'e2sfca'）：截断高斯连续衰减，G(0)=1、G(T)=0，消除分段台阶跳变；
+ * - decayMode = 'step'：旧版三档分段 0–3 分 1.00 / 3–6 分 0.70 / 6–10 分 0.35 / >10 分 0（对照验证用）；
+ * - decayMode = 'uniform'：0–threshold 均为 1.00，>threshold 为 0（用于标准 2SFCA 手算对照）。
  */
 export function e2sfcaWeight(
   effectiveMinutes,
-  { thresholdMinutes = DEFAULT_ACCESS_THRESHOLD_MIN, decayMode = 'e2sfca' } = {},
+  { thresholdMinutes = DEFAULT_ACCESS_THRESHOLD_MIN, decayMode = 'gaussian' } = {},
 ) {
   if (typeof effectiveMinutes !== 'number' || !Number.isFinite(effectiveMinutes) || effectiveMinutes < 0) {
     return 0
@@ -176,9 +181,14 @@ export function e2sfcaWeight(
   if (decayMode === 'uniform') return 1
 
   const ratio = effectiveMinutes / limit
-  if (ratio <= 0.3 + 1e-9) return 1.0
-  if (ratio <= 0.6 + 1e-9) return 0.7
-  return 0.35
+  if (decayMode === 'step') {
+    if (ratio <= 0.3 + 1e-9) return 1.0
+    if (ratio <= 0.6 + 1e-9) return 0.7
+    return 0.35
+  }
+
+  if (ratio >= 1 - 1e-12) return 0
+  return Math.max(0, (Math.exp(-0.5 * ratio * ratio) - GAUSSIAN_EDGE) / GAUSSIAN_DENOM)
 }
 
 /**
@@ -371,7 +381,9 @@ export function computeTwoStepAccess({
   const limit = Number.isFinite(thresholdMinutes) && thresholdMinutes > 0
     ? thresholdMinutes
     : DEFAULT_ACCESS_THRESHOLD_MIN
-  const resolvedDecayMode = decayMode === 'uniform' ? 'uniform' : 'e2sfca'
+  const resolvedDecayMode = decayMode === 'uniform'
+    ? 'uniform'
+    : (decayMode === 'step' ? 'step' : 'gaussian')
   const reweightReachableOnly = queueFeedbackMode === 'reweight_reachable'
   const damping = Number.isFinite(queueDamping) && queueDamping > 0 ? queueDamping : 0.5
   const gridEntries = normalizeGridDemandEntries(grids)

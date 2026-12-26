@@ -27,8 +27,8 @@ const options = {
   stationMinutesByGrid: { H1: { A: 2, B: 3, C: 2, D: 0 }, H2: { A: 10.01, B: null, C: -1 } },
 }
 
-test('同档 0–3 分按容量加权分流（4/20 枪分别承接 10/50 辆，同负荷 41.7%），跨档按容量×距离衰减并保持守恒', () => {
-  const stationLoads = computeStationServiceLoads(options)
+test('同档 0–3 分按容量加权分流（旧三档对照：4/20 枪分别承接 10/50 辆，同负荷 41.7%），跨档按容量×距离衰减并保持守恒', () => {
+  const stationLoads = computeStationServiceLoads({ ...options, decayMode: 'step' })
   assert.equal(stationLoads.source, 'network')
   assert.equal(stationLoads.unassignedVehicles, 12)
   assert.equal(stationLoads.twoStepAccess.summary.conserved, true)
@@ -49,6 +49,7 @@ test('同档 0–3 分按容量加权分流（4/20 枪分别承接 10/50 辆，�
   // 真实超载样例（H1=180 超过两站合计容量 144 → 125%）：验证预警榜单与曲线 yMax 上限
   const overloadedOptions = {
     ...options,
+    decayMode: 'step',
     demandSnapshot: {
       dayType: 'weekday', timePeriod: 'morning', poisLoaded: true,
       detailsByGridId: new Map([
@@ -88,6 +89,7 @@ test('同档 0–3 分按容量加权分流（4/20 枪分别承接 10/50 辆，�
   // 跨档验证（E-4）：A 距 10 分（G=0.35, S=24）vs B 距 3 分（G=1.00, S=120），按 S×G 分流且总量守恒 = 60
   const decayed = computeStationServiceLoads({
     ...options,
+    decayMode: 'step',
     stationMinutesByGrid: { H1: { A: 10, B: 3, C: 2, D: 0 }, H2: { A: 10.01 } },
   })
   const dA = decayed.byId.get('A')
@@ -160,7 +162,11 @@ test('基准分析网格与分区路网同情景；切区取消旧请求，迟�
   await new Promise(resolve => setImmediate(resolve))
   requests[0].send({ H1: { B: 1 } })
   await new Promise(resolve => setImmediate(resolve))
-  assert.ok(Math.abs(loads.value.byId.get('A').allocatedVehicles - (60 * 12) / 132) < 1e-6)
+  // 高斯衰减下近站 A（2 min，G≈0.950）比远站 B（3 min，G≈0.888）承接略多：60*(0.950*12)/(0.950*12+0.888*120)
+  const wA = (Math.exp(-0.5 * 0.2 * 0.2) - Math.exp(-0.5)) / (1 - Math.exp(-0.5))
+  const wB = (Math.exp(-0.5 * 0.3 * 0.3) - Math.exp(-0.5)) / (1 - Math.exp(-0.5))
+  const expectedA = (60 * wA * 12) / (wA * 12 + wB * 120)
+  assert.ok(Math.abs(loads.value.byId.get('A').allocatedVehicles - expectedA) < 1e-6)
   assert.equal(loads.value.byId.get('A').capacityBreakdown.reliabilityFactor, 0.5)
   activeTab.value = 'demand'
   await nextTick()
@@ -222,6 +228,7 @@ test('抽屉标注全区降级来源和估算枪数，已知闭站显示零能�
 test('有效服务能力明细默认单行，展开/折叠、超载数值与进度条、切站复位和缺失降级', async t => {
   const overloadData = {
     ...options,
+    decayMode: 'step',
     demandSnapshot: {
       dayType: 'weekday', timePeriod: 'morning', poisLoaded: true,
       detailsByGridId: new Map([

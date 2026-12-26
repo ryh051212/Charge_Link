@@ -442,6 +442,7 @@ test('审计回归 I.1/I.3/I.6：单通道选址按同通道需求求解、单�
     stations: [{ stationId: 'S_AC_ONLY', dcCapacityVehicles: 0, acCapacityVehicles: 60 }],
     stationMinutesByGrid: { H_BLIND_DC: { S_AC_ONLY: 2 } },
     channel: 'combined',
+    decayMode: 'step',
   })
   assert.equal(singleBlindDual.gridById.get('H_BLIND_DC').gClass, 'G1')
   assert.equal(singleBlindDual.summary.blindGapDemand, 40)

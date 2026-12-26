@@ -1,5 +1,39 @@
 # Charge_Link
 
+**2026-12-26 · 多情景 p-鲁棒选址与双变量错配诊断工作台升级（B0 基线止血 + 方案 1C 全时段综合 × 方案 2A 双变量卷帘 × 方案 3C 网格保障与清理，分支 `correct2`）**
+
+```text
+① 顶栏开启「全时段综合」冻结开关 → TopNavBar.vue + useAllPeriodBaseline.js + GET /api/site-selection/all-period-baseline
+   ├─ 锁定日型/时段控件，隔离瞬时 liveTrafficFactor 与短期封枪（保留长期可靠度 longReliabilityById）
+   ├─ 后端通过 eval-site-point.mjs(all_period_baseline) + all-period-baseline.mjs 一次性预聚合 8 个 SCENARIO_KEYS（默认工作日 5/28、周末 2/28，预留 weight_profile='peak' 参数位）
+   ├─ backend/site_eval.py 提供「内存 LRU + 磁盘快照（随 asset_version 失效）+ 并发在途合并」，杜绝前端并发拉 8 次 station-travel
+   ├─ 默认以路径 B（per_scenario：逐情景双通道 E2SFCA 后聚合）为三页唯一真源；路径 A（pre_aggregate）降格为「琴生偏差 / VSS 敏感性对照卡」+ 候选站「跨口径稳健 / 高峰/拥堵敏感」角标 + 高峰 p ≤ 10% 相对遗憾达标诊断
+   └─ POST /api/siting/optimize 透传 baseline_mode='all_period_per_scenario' 写入方案快照；缺失情景从分母剔除并显式报 N/8 有效（null ≠ 0）
+② 需求分析同网格双变量反差卷帘（方案 2A）→ DemandServiceCurtainOverlay.vue + DemandMapCard.vue + gridDemand.js
+   ├─ 左半屏需求强度六边形 ⇄ 右半屏同六边形 E2SFCA 保障率 Sat_i / 缺口量 Gap_i（GPU clip-path 零重排，消除 MAUP）
+   ├─ 点选网格读取 E2SFCA reachableStations 绘制 10 分钟实际可达站 OD 期望连线（标注车程与负荷），彻底移除误导性格内站判词，打开卷帘触发 /api/service-voronoi 次数 = 0
+   └─ G1 深橙红真盲区 / G2 琥珀低供 / G4 翠绿高保障 / G0 浅灰虚线（严守 null ≠ 0），自动联动 1C 全时段锁定态
+③ 服务分析去全区 Voronoi、新增「网格保障」主视图与 S06 道路耗时下沉（方案 3C）→ serviceMap.js + serviceGridCoverage.js + useServiceMapLayers.js + useDemandMapLayers.js + ServiceLeftIsland.vue + ServiceGridCoverageDrawer.vue + DemandMapCard.vue + SiteLeftToolRail.vue
+   ├─ 彻底删除「全区服务分区」（voronoiMode / voronoiOverlayGroup）与新增选址页复用的 siteShowServiceVoronoi，全局零残留；保留后端 /api/service-voronoi 与单站服务区
+   ├─ 主视图仅保留「单站服务区 / 网格保障」并列两项；「网格保障」支持 Sat_i / 可达站数 / 平均排队着色与点格反查 10 分钟可达站、一键切回单站服务区或跳转需求/选址
+   └─ S06 道路耗时下沉为独立可任意叠加图层开关 roadLayerVisible（点击拥堵告警自动叠加路网并定位，不切走主视图）
+```
+
+验证：在 `D:\jstrae\项目学习\ChargeLink`（`correct2`）完成 B0 检查点归档（`243aaa9`）、基于魏都区真实原始资产的 8 情景原型实证、B1–B3 实施与 B4 全量验收；`npm run quality` 4/4 全绿（项目结构、Vite 生产构建、前端测试含 2 格×2 站×2 时段手算反例 / 缺情景 7/8 / 三页同格误差 <1e-6 / 单次请求断言 / 2A 与 3C 回归、后端 pytest）；真实接口 `GET /api/site-selection/all-period-baseline?region=weidu` 实测通过并生成磁盘快照缓存，未遗留任何常驻后台服务。
+
+**2026-12-26 · [魏都区普通楼近景](docs/learning/2026-12-26-魏都普通楼近景.md)**
+
+```text
+① 魏都区 3D 主图移动结束或进入选址踏勘 → syncCityDetails() / syncLocalCityDetails()
+   ↓ 复用已有建筑索引和视口，city3dDetails.js 的 buildCityDetails() 先保留整栋窗带
+② 18 级起且楼中心距镜头中心不超过 145 m → facadeAccents() 按功能区区分外挑构件
+   ├─ 外侧净空、层高、墙长或剩余预算不足 → 保留基础立面，跳过不合适的外挑件
+   └─ 条件满足 → 追加阳台、门厅、商业雨棚、遮阳板或百叶 → 复用 facades 数据源和日夜配色
+③ 关闭建筑或缩放至 16 级以下 → 清空立面。退出页面随地图释放，无额外模型请求。
+```
+
+资产根目录下的 99_新数据待整理/魏都普通楼3D_20261226/ 收录离线对照、两栋 Blender 样楼和验收记录。桌面 Chrome 七组同机位对照通过，16.3 级远景图像一致。独立挂载踏勘组件检查模拟站与立面共存。质量检查通过 698 处引用、生产构建、前端 413 项及后端 258 项，零跳过。
+
 **2026-12-25 · 2026-12-25 问题审计逐项修复（算法口径、路网矩阵共享缓存、静态资源 404 与抽屉回归，分支 `correct2`）**
 
 ```text
@@ -884,7 +918,7 @@ L01 v3 的八组资产位于 `Cl资产整理/99_新数据待整理/魏都区新�
 
 2026-12-12 近景更新。剧院与选中站点共用一个 Three.js 0.180.0 图层和 MapLibre 的 WebGL 上下文。`theaterCloseup.js` 生成石材、玻璃与屋面细节，`districtDetailLayer.js` 在投影矩阵中转换南北轴，保留模型正面，按画布实际像素同步视口。切换时段或翻页时更新枪线与车辆。加载或绘制失败时回退到地图基础模型，恢复车辆点选。未新增接口。
 
-2026-12-12 全域更新。原有 37,071 栋楼保留归档轮廓、楼高和业务着色。按视口生成的示意几何每次最多细化 360 栋、10,000 个构件面和 240 棵行道树及园林树。主路宽度随缩放变化，水岸描边，绿地按地块类型排序。楼窗、屋顶设备、树位和标线为示意。普通站点同样支持近景车辆与枪线，不改变业务坐标。
+2026-12-12 全域更新。原有 37,071 栋楼保留归档轮廓、楼高和业务着色。按视口生成的示意几何每次最多细化 360 栋、10,000 个构件面和 240 棵行道树及园林树。主路宽度随缩放变化，水岸描边，绿地按地块类型排序。楼窗、屋顶设备、树位和标线为示意。2026-12-26 新增的近景阳台、入口、遮阳和百叶也属于展示几何，沿用每视口 10,000 个构件面的总限额，不改写原建筑、站点或业务分析。普通站点同样支持近景车辆与枪线，不改变业务坐标。
 
 本机分区取景并逐栋补查，累计 37,041 栋可生成近景，另外 30 栋外墙边长均不足 2.8 米，保留基础模型。216 个去重站点均可生成首组枪位。结构检查（344 处引用）、生产构建、前端 168 项、后端 85 项分项通过。保留构建大分包提示。模拟地图检查了平移、显隐、楼高、点选和切区清理。统一检查启动 Git 时遇到 EPERM，未生成新报告。桌面浏览器启动受限，实际帧率、遮挡及点击边缘待验收。
 

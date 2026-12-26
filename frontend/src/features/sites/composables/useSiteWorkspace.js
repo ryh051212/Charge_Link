@@ -69,12 +69,17 @@ export function useSiteWorkspace({
   availableRegions, activeRegionId, activeRegionMeta, regionEpoch, regionRevision,
   handleSelectRegion, loadAvailableRegions, serviceMapContext, gridPanelContext, demandMapRef,
   liveTrafficVisible, liveTrafficFactor, liveTrafficFactorInfo, reliability,
+  allPeriodBaseline = null,
 }) {
+  const isAllPeriodLocked = computed(() => Boolean(allPeriodBaseline?.allPeriodMode?.value))
+  const effectiveSiteTrafficFactor = computed(() => (isAllPeriodLocked.value ? 1 : liveTrafficFactor.value))
+  const allPeriodJensenSensitivity = computed(() => (
+    isAllPeriodLocked.value ? (allPeriodBaseline?.jensenSensitivity?.value ?? null) : null
+  ))
   // ==================== 新增选址模块状态（全区供需缺口诊断 → 空白地址发现 → 仿 Atlas 风电缓冲区扫查） ====================
   const siteLeftIslandOpen = ref(true)
   const siteLayerState = ref({
     showDemandHex: false,
-    showServiceVoronoi: false,
     showSubstations: true,
     stationsVisible: false,
     poiVisible: false,
@@ -88,7 +93,7 @@ export function useSiteWorkspace({
   const rawSiteScenarioData = shallowRef(null)
   const siteTrafficData = computed(() => applyLiveTrafficToSitingData(
     rawSiteScenarioData.value,
-    liveTrafficFactor.value,
+    effectiveSiteTrafficFactor.value,
     FIXED_SITE_TRAVEL_LIMIT_MIN,
   ))
   const siteLoading = ref(false)
@@ -240,6 +245,7 @@ export function useSiteWorkspace({
   const siteHasLongDiscount = computed(() => Object.keys(longReliabilityById.value).length > 0)
   const siteNeedsRoutes = computed(() => authState.value === 'authenticated'
     && activeTab.value === 'sites'
+    && !isAllPeriodLocked.value
     && (siteSitingMode.value === 'capacity_gap' || siteHasLongDiscount.value))
 
   watch([siteNeedsRoutes, activeRegionId, regionEpoch, siteScenarioKey], async ([needed, region, epoch, scenario], _, onCleanup) => {
@@ -318,18 +324,23 @@ export function useSiteWorkspace({
 
   const siteAnalysis = computed(() => gridPanelContext.value?.siteAnalysis || null)
 
-  // 共享双通道 E2SFCA 供需对齐引擎快照（与需求页、服务页复用同一套真源）：锁定时段、交通修正与 P75 门槛
-  const siteTwoStepAccess = computed(() => computeSiteTwoStepAccess({
-    demandSnapshot: siteAnalysis.value?.demandSnapshot || null,
-    stations: serviceMapContext.value?.stations || [],
-    stationMinutesByGrid: siteStationTravel.value,
-    dayType: dayType.value,
-    timePeriod: timePeriod.value,
-    reliabilityById: longReliabilityById.value,
-    trafficFactor: liveTrafficFactor.value,
-    highDemandPercentile: siteHighDemandPercentile.value,
-    channel: siteAccessChannel.value,
-  }))
+  // 共享双通道 E2SFCA 供需对齐引擎快照（与需求页、服务页复用同一套真源）：全时段综合态下直接消费路径 B 预聚合真源
+  const siteTwoStepAccess = computed(() => {
+    if (isAllPeriodLocked.value && allPeriodBaseline?.twoStepAccess?.value) {
+      return allPeriodBaseline.twoStepAccess.value
+    }
+    return computeSiteTwoStepAccess({
+      demandSnapshot: siteAnalysis.value?.demandSnapshot || null,
+      stations: serviceMapContext.value?.stations || [],
+      stationMinutesByGrid: siteStationTravel.value,
+      dayType: dayType.value,
+      timePeriod: timePeriod.value,
+      reliabilityById: longReliabilityById.value,
+      trafficFactor: effectiveSiteTrafficFactor.value,
+      highDemandPercentile: siteHighDemandPercentile.value,
+      channel: siteAccessChannel.value,
+    })
+  })
 
   const siteGapAnalysis = computed(() => {
     const data = siteScenarioData.value
@@ -375,18 +386,40 @@ export function useSiteWorkspace({
 
   const siteHasSavedRange = computed(() => Boolean(siteBufferZone.value || siteCustomCandidates.value.length > 0))
 
-  const siteMergedTravelMinutes = computed(() => ({
-    ...(siteScenarioData.value?.candidateTravelMinutes || {}),
-    ...Object.fromEntries(
-      Object.entries(siteCustomTravelById.value)
-        .filter(([, result]) => result.scenarioKey === siteScenarioKey.value)
-        .map(([id, result]) => [id, scaleTravelMinutesMap(result.minutes, liveTrafficFactor.value)]),
-    ),
-  }))
+  const siteMergedTravelMinutes = computed(() => {
+    const baseTravel = (isAllPeriodLocked.value && allPeriodBaseline?.candidateTravelMinutes?.value)
+      ? allPeriodBaseline.candidateTravelMinutes.value
+      : (siteScenarioData.value?.candidateTravelMinutes || {})
+    return {
+      ...baseTravel,
+      ...Object.fromEntries(
+        Object.entries(siteCustomTravelById.value)
+          .filter(([, result]) => isAllPeriodLocked.value || result.scenarioKey === siteScenarioKey.value)
+          .map(([id, result]) => [id, scaleTravelMinutesMap(result.minutes, effectiveSiteTrafficFactor.value)]),
+      ),
+    }
+  })
 
   const siteDemandByGridId = computed(() => {
     const zone = siteActiveZone.value
     if (!zone) return {}
+    if (isAllPeriodLocked.value && siteTwoStepAccess.value?.gridById instanceof Map) {
+      const lockedMap = {}
+      const channel = siteSitingMode.value === 'capacity_gap' ? siteAccessChannel.value : 'combined'
+      for (const gid of zone.gridIds || []) {
+        const g = siteTwoStepAccess.value.gridById.get(String(gid))
+        if (!g || g.gClass === 'G0') {
+          lockedMap[gid] = null
+        } else if (channel === 'dc') {
+          lockedMap[gid] = g.dcDemandVehicles ?? null
+        } else if (channel === 'ac') {
+          lockedMap[gid] = g.acDemandVehicles ?? null
+        } else {
+          lockedMap[gid] = g.demandVehicles ?? null
+        }
+      }
+      return lockedMap
+    }
     const channel = siteSitingMode.value === 'capacity_gap' ? siteAccessChannel.value : 'combined'
     return buildGridDemandValueMap(zone.gridIds, siteAnalysis.value?.demandSnapshot || null, { channel })
   })
@@ -446,10 +479,12 @@ export function useSiteWorkspace({
         unit: evaluation.demandUnitLabel,
       })
     }
+    const robustnessById = isAllPeriodLocked.value ? (allPeriodBaseline?.candidateRobustnessById?.value || {}) : {}
     return siteZoneCandidatesBase.value.map(candidate => {
       const res = siteCandidateResources.value[candidate.id]
       const g = gains.get(candidate.id)
       const totalGain = g ? (g.blindGain + (g.capacityGapGain || 0) + g.replacementGain) : null
+      const rob = robustnessById[candidate.id] || null
       return {
         ...candidate,
         serviceCapacityVehicles: res?.serviceCapacityVehicles ?? null,
@@ -458,6 +493,10 @@ export function useSiteWorkspace({
         capacityPending: Boolean(res?.capacityPending),
         gapPer10kWan: computeGapReductionPer10kWan(totalGain, res?.capexWan ?? null),
         gains: g,
+        robustnessStatus: rob?.status ?? null,
+        robustnessLabel: rob?.label ?? '',
+        maxRegretPeakPct: rob?.maxRegretPeakPct ?? null,
+        pRobustPass: rob?.pRobustPass ?? null,
       }
     })
   })
@@ -521,6 +560,7 @@ export function useSiteWorkspace({
         includeExactComparison: true,
         sitingMode: siteSitingMode.value,
         twoStepAccess: siteTwoStepAccess.value,
+        baselineMode: isAllPeriodLocked.value ? 'all_period_per_scenario' : 'single_scenario',
       })
       const remote = await solveOptimizeSitingRemote(payload, { signal: controller.signal })
       if (controller.signal.aborted) return
@@ -617,11 +657,6 @@ export function useSiteWorkspace({
 
   function handleToggleSiteDemandHex() {
     demandMapRef.value?.toggleSiteDemandHex?.()
-    syncSiteLayerStateFromMap()
-  }
-
-  function handleToggleSiteServiceVoronoi() {
-    demandMapRef.value?.toggleSiteServiceVoronoi?.()
     syncSiteLayerStateFromMap()
   }
 
@@ -2688,6 +2723,7 @@ export function useSiteWorkspace({
     siteDrawerRef, siteSearchRadiusM, siteStationClearanceM, siteMaxLandPricePerM2, siteStationConfig,
     siteMaxBudgetWan, siteMaxTransformerKva, siteMaxQueueMinutes, siteLandMode, siteFinanceAssumptions,
     siteSitingMode, siteHighDemandPercentile, siteAccessChannel, siteTwoStepAccess, siteHasLongDiscount,
+    isAllPeriodLocked, allPeriodJensenSensitivity,
     handleChangeSiteSitingMode, handleChangeSiteHighDemandPercentile, handleChangeSiteAccessChannel,
     handleUpdateSiteFinanceAssumptions, handleResetSiteFinanceAssumptions, siteCurtainOpen,
     sitePickingLoading, sitePickError, sitePickHint, sitePendingPickCoords, siteSelectedContourRegion,
@@ -2695,7 +2731,7 @@ export function useSiteWorkspace({
     siteMapMode, siteScenarioSummary, siteAnalysis, siteBufferCandidate, siteHasSavedRange,
     siteOptimalRanking, siteZoneCandidates, siteExactResult, siteSolverComparison, siteRejectedCandidates,
     siteComparisonPlans, siteStagedLabels, siteActivePlan, sitePlanCandidates, handleToggleSiteDemandHex,
-    handleToggleSiteServiceVoronoi, handleToggleSiteSubstations, handleToggleSiteStations,
+    handleToggleSiteSubstations, handleToggleSiteStations,
     handleToggleSitePoiVisible, handleToggleSitePoiCategory, handleToggleSiteSuggestions,
     handleSelectSiteSuggestion, handleCloseSiteSuggestionDetail, handleSaveSiteSuggestionProgress,
     sitePlanStatus, siteSelectedCandidate, siteSelectedPlotSurvey, sitePendingEpcSurveys,

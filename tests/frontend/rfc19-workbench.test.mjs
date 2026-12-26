@@ -101,61 +101,100 @@ test('summarizeDemandServiceGaps 覆盖 5 类供需分类并严守 null ≠ 0 �
   assert.equal(summary.tiers.find(t => t.id === 'missing_guns').firstGridId, 'H04')
 })
 
-test('2D 泰森卷帘：未选格展示淡轮廓，0 站格诚实标注，有站格双层绘制独占块并标注面积', async () => {
+test('2D 方案 2A 双变量卷帘：右侧按同网格 Sat_i/Gap_i 着色，选格画 10 分钟可达站 OD 连线且真盲区诚实标注', async () => {
   const { Component: Curtain } = await compileAndLoadSfc(
     'features/map/components/DemandServiceCurtainOverlay.vue',
     'rfc19-curtain',
   )
-  const voronoiPayload = {
-    voronoi: {
-      type: 'FeatureCollection',
-      features: [
-        {
-          type: 'Feature',
-          properties: { stationId: 'st-1', stationName: '站1', areaKm2: 1.45 },
-          geometry: { type: 'Polygon', coordinates: [[[113.8, 34.0], [113.81, 34.0], [113.81, 34.01], [113.8, 34.0]]] },
-        },
-        {
-          type: 'Feature',
-          properties: { stationId: 'st-2', stationName: '站2', areaKm2: 2.1 },
-          geometry: { type: 'Polygon', coordinates: [[[113.82, 34.0], [113.83, 34.0], [113.83, 34.01], [113.82, 34.0]]] },
-        },
-      ],
-    },
+  const hexGridGeojson = {
+    type: 'FeatureCollection',
+    features: [
+      {
+        type: 'Feature',
+        properties: { gridId: 'H01', centerLng: 113.805, centerLat: 34.005 },
+        geometry: { type: 'Polygon', coordinates: [[[113.8, 34.0], [113.81, 34.0], [113.81, 34.01], [113.8, 34.0]]] },
+      },
+      {
+        type: 'Feature',
+        properties: { gridId: 'H02', centerLng: 113.825, centerLat: 34.005 },
+        geometry: { type: 'Polygon', coordinates: [[[113.82, 34.0], [113.83, 34.0], [113.83, 34.01], [113.82, 34.0]]] },
+      },
+      {
+        type: 'Feature',
+        properties: { gridId: 'H03', centerLng: 113.845, centerLat: 34.005 },
+        geometry: { type: 'Polygon', coordinates: [[[113.84, 34.0], [113.85, 34.0], [113.85, 34.01], [113.84, 34.0]]] },
+      },
+    ],
   }
+  const twoStepAccess = {
+    gridById: new Map([
+      ['H01', {
+        gridId: 'H01',
+        gClass: 'G2',
+        demandVehicles: 20,
+        satisfaction: 0.45,
+        gapVehicles: 11,
+        isBlind: false,
+        reachableStations: [{ stationId: 'st-1', travelMinutes: 4.2, supplyRatio: 0.6 }],
+      }],
+      ['H02', {
+        gridId: 'H02',
+        gClass: 'G1',
+        demandVehicles: 18,
+        satisfaction: 0,
+        gapVehicles: 18,
+        isBlind: true,
+        reachableStations: [],
+      }],
+      ['H03', {
+        gridId: 'H03',
+        gClass: 'G0',
+        demandVehicles: null,
+        satisfaction: null,
+        gapVehicles: null,
+        missingRoute: true,
+        reachableStations: [],
+      }],
+    ]),
+    stationById: new Map([['st-1', { loadPct: 78 }]]),
+  }
+  const stationsList = [{ id: 'st-1', name: '站1', lng: 113.812, lat: 34.008 }]
   const selectedGrid = ref(null)
   const gridDetail = ref(null)
   const { root, renderer, flatten, allText } = createVirtualDom()
   const app = renderer.createApp(() => h(Curtain, {
     active: true,
     projectPoint: ([lng, lat]) => ({ x: (lng - 113.79) * 10000, y: (34.02 - lat) * 10000 }),
-    voronoiPayload,
+    hexGridGeojson,
+    twoStepAccess,
+    stationsList,
     selectedGrid: selectedGrid.value,
     gridDetail: gridDetail.value,
   }))
   app.mount(root)
   await nextTick()
 
-  // 1. 未选格：全区淡轮廓
-  const pathsUnselected = flatten(root).filter(n => n.tag === 'path')
-  assert.equal(pathsUnselected.length, 2)
-  assert.ok(pathsUnselected.every(p => String(p.props.class).includes('is-district-outline')))
-  assert.match(allText(root), /全区 S07 泰森淡轮廓/)
+  // 1. 未选格：渲染同网格六边形，无 OD 连线
+  const hexPaths = flatten(root).filter(n => n.tag === 'path' && String(n.props.class).includes('curtain-hex-cell'))
+  assert.equal(hexPaths.length, 3)
+  assert.match(allText(root), /同网格 E2SFCA 保障率 Sat_i/)
 
-  // 2. 选中 0 站格：诚实标注
-  selectedGrid.value = { gridId: 'H02' }
-  gridDetail.value = { gridId: 'H02', stations: [] }
+  // 2. 选中 G1 真盲区格：0 条 OD 连线 + 明确标注 10 分钟内无可达在服站
+  selectedGrid.value = { gridId: 'H02', centerLng: 113.825, centerLat: 34.005 }
   await nextTick()
-  assert.match(allText(root), /格内 0 站 · 无格内泰森范围/)
-  assert.equal(flatten(root).filter(n => n.tag === 'path' && String(n.props.class).includes('voronoi-poly-exclusive')).length, 0)
+  assert.match(allText(root), /10 分钟内无可达在服站/)
+  assert.equal(flatten(root).filter(n => n.tag === 'line' && String(n.props.class).includes('curtain-od-line')).length, 0)
 
-  // 3. 选中含站格：双层绘制（1 个独占块实线 + 1 个邻站虚线），并标注 S07 独占面积
-  selectedGrid.value = { gridId: 'H01' }
-  gridDetail.value = { gridId: 'H01', stations: [{ id: 'st-1', name: '站1', lng: 113.805, lat: 34.005 }] }
+  // 3. 选中 G2 格（即便格内 0 站，但 4.2 分钟内有 1 座可达站）：画出 1 条 OD 期望连线并标车程/负荷
+  selectedGrid.value = { gridId: 'H01', centerLng: 113.805, centerLat: 34.005 }
   await nextTick()
-  assert.equal(flatten(root).filter(n => n.tag === 'path' && String(n.props.class).includes('voronoi-poly-exclusive')).length, 1)
-  assert.equal(flatten(root).filter(n => n.tag === 'path' && String(n.props.class).includes('voronoi-poly-neighbor')).length, 1)
-  assert.match(allText(root), /S07 10 分钟路网泰森独占范围 1\.45 km²/)
+  assert.equal(flatten(root).filter(n => n.tag === 'line' && String(n.props.class).includes('curtain-od-line')).length, 1)
+  assert.match(allText(root), /4\.2分 · 78%/)
+
+  // 4. 选中 G0 缺失格：诚实标注数据待核（null ≠ 0）
+  selectedGrid.value = { gridId: 'H03', centerLng: 113.845, centerLat: 34.005 }
+  await nextTick()
+  assert.match(allText(root), /G0 数据待核/)
 
   app.unmount()
 })

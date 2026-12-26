@@ -84,38 +84,57 @@ test('A/B 反例验证：A 格高需(100)+小站(20) 真实缺口 80，远高于
   assert.equal(res.summary.conserved, true)
 })
 
-test('E2SFCA 三档距离衰减与排队广义耗时 t_eff = t_ij + q_j（不二次扣减 S_j 且守恒）', () => {
+test('E2SFCA 截断高斯连续衰减与旧三档对照（排队广义耗时 t_eff = t_ij + q_j 且守恒）', () => {
+  // 1) 默认截断高斯连续衰减：G(0)=1、G(10)=0、单调递减且消除 3.0→3.1 / 6.0→6.1 台阶跳变
   assert.equal(e2sfcaWeight(0), 1.0)
-  assert.equal(e2sfcaWeight(3), 1.0)
-  assert.equal(e2sfcaWeight(3.1), 0.7)
-  assert.equal(e2sfcaWeight(6), 0.7)
-  assert.equal(e2sfcaWeight(6.1), 0.35)
-  assert.equal(e2sfcaWeight(10), 0.35)
+  assert.ok(Math.abs(e2sfcaWeight(3) - 0.888) < 0.002)
+  assert.ok(Math.abs(e2sfcaWeight(3.1) - 0.881) < 0.002)
+  assert.ok(Math.abs(e2sfcaWeight(5) - 0.701) < 0.002)
+  assert.ok(Math.abs(e2sfcaWeight(6) - 0.581) < 0.002)
+  assert.ok(Math.abs(e2sfcaWeight(9) - 0.154) < 0.002)
+  assert.equal(e2sfcaWeight(10), 0)
   assert.equal(e2sfcaWeight(10.01), 0)
   assert.equal(e2sfcaWeight(-1), 0)
   assert.equal(e2sfcaWeight(null), 0)
+  assert.ok(e2sfcaWeight(3) > e2sfcaWeight(3.1) && e2sfcaWeight(3) - e2sfcaWeight(3.1) < 0.02)
 
-  // S1 原车程 2 分（G=1.0），加上排队 q=3 分后 t_eff=5 分（落入 3–6 分档 G=0.7）
+  // 2) 显式 decayMode: 'step' 保留旧三档分段对照
+  assert.equal(e2sfcaWeight(0, { decayMode: 'step' }), 1.0)
+  assert.equal(e2sfcaWeight(3, { decayMode: 'step' }), 1.0)
+  assert.equal(e2sfcaWeight(3.1, { decayMode: 'step' }), 0.7)
+  assert.equal(e2sfcaWeight(6, { decayMode: 'step' }), 0.7)
+  assert.equal(e2sfcaWeight(6.1, { decayMode: 'step' }), 0.35)
+  assert.equal(e2sfcaWeight(10, { decayMode: 'step' }), 0.35)
+
+  // S1 原车程 2 分，加上排队 q=3 分后 t_eff=5 分（旧三档对照下落入 3–6 分档 G=0.7）
   // S1 自身能力仍保持 35（绝不二次折减 S_j）
   const res = computeTwoStepAccess({
     grids: { G1: 100 },
     stations: [{ id: 'S1', capacityVehicles: 35 }],
     stationMinutesByGrid: { G1: { S1: 2 } },
     queueMinutesByStationId: { S1: 3 },
-    decayMode: 'e2sfca',
+    decayMode: 'step',
   })
 
   const s1 = res.stationById.get('S1')
   const g1 = res.gridById.get('G1')
   assert.equal(s1.capacityVehicles, 35)
-  // W_1 = 100 * 0.7 = 70, R_1 = 35 / 70 = 0.5
   assert.ok(Math.abs(s1.weightedDemand - 70) < 1e-9)
   assert.ok(Math.abs(s1.supplyRatio - 0.5) < 1e-9)
-  // Sat_1 = 0.5 * 0.7 = 0.35, Served_1 = 35 = S1（严格守恒）
   assert.ok(Math.abs(g1.satisfaction - 0.35) < 1e-9)
   assert.ok(Math.abs(g1.servedVehicles - 35) < 1e-9)
   assert.ok(Math.abs(g1.gapVehicles - 65) < 1e-9)
   assert.equal(res.summary.conserved, true)
+
+  // 默认高斯模式下同样严格守恒
+  const gaussRes = computeTwoStepAccess({
+    grids: { G1: 100 },
+    stations: [{ id: 'S1', capacityVehicles: 35 }],
+    stationMinutesByGrid: { G1: { S1: 2 } },
+    queueMinutesByStationId: { S1: 3 },
+  })
+  assert.equal(gaussRes.summary.conserved, true)
+  assert.ok(gaussRes.gridById.get('G1').servedVehicles <= 35 + 1e-9)
 
   // 若排队 9 分 → t_eff = 11 > 10 → 该站进入不可达
   const blocked = computeTwoStepAccess({
@@ -235,7 +254,7 @@ test('快充 DC × 慢充 AC 双通道 E2SFCA：互不虚抵、功率折算严�
       COM: { DC_HUB: 2.0 },
       RES: { DC_HUB: 2.0 },
     },
-    decayMode: 'e2sfca',
+    decayMode: 'step',
     highDemandPercentile: 0.75,
   })
 

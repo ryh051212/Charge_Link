@@ -70,6 +70,7 @@ function handleExpand3DSiteLeft() {
     :spatial-impact="state.siteActivePlanSpatialImpact"
     :reliability-notice="state.siteReliabilityNotice"
     :has-long-discount="state.siteHasLongDiscount"
+    :all-period-jensen="state.allPeriodJensenSensitivity"
     :epc-quick-surveys="state.sitePendingEpcSurveys"
     :loading="state.siteLoading"
     :region-label="activeRegionMeta ? `${String(activeRegionMeta.city || '').replace(/市$/, '')}${activeRegionMeta.city ? ' · ' : ''}${activeRegionMeta.name}` : '许昌 · 魏都区'"

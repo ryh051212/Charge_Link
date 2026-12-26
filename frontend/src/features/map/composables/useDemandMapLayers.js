@@ -22,6 +22,7 @@ import {
   TIME_PERIOD_LABELS,
 } from '../models/gridDemand.js'
 import { buildHexZoneSectorsGeoJSON, enrichHexGridFor3D } from '../models/map3dStyle.js'
+import { resolveServiceGridCoverageStyle } from '../../service/models/serviceGridCoverage.js'
 import { useDemandGrids } from './useDemandGrids.js'
 
 const POI_COLOR_BY_CATEGORY = Object.fromEntries(POI_CATEGORIES.map(cat => [cat.id, cat.color]))
@@ -93,6 +94,12 @@ export function useDemandMapLayers({
   demandActiveGapTier = () => '',
   demandGapSummary = () => null,
   demandWhatIfDegradedIds = () => [],
+  isServiceGridCoverageActive = () => false,
+  getServiceGridCoverageAccess = () => null,
+  getServiceGridAvgQueueById = () => null,
+  getServiceGridMetric = () => 'sat',
+  getSelectedServiceGridId = () => '',
+  onSelectServiceGrid = null,
   fitDistrictBounds,
   emitSelectGrid,
   updateSelectedGridProjection,
@@ -375,6 +382,31 @@ export function useDemandMapLayers({
 
     const isDark = Boolean(darkTheme())
     const isDarkBasemap = getIsDarkBasemapActive()
+    if (isServiceGridCoverageActive?.()) {
+      const access = getServiceGridCoverageAccess?.() || null
+      const entry = access?.gridById instanceof Map && gridId ? access.gridById.get(gridId) || null : null
+      const queueMap = getServiceGridAvgQueueById?.() || null
+      const avgQueue = queueMap instanceof Map && gridId ? (queueMap.get(gridId) ?? null) : null
+      const selected = Boolean(gridId && getSelectedServiceGridId?.() === gridId)
+      const hovered = hoverGridId === gridId
+      const style = resolveServiceGridCoverageStyle({
+        gridEntry: entry,
+        metric: getServiceGridMetric?.() || 'sat',
+        avgQueueMinutes: avgQueue,
+        darkTheme: isDark,
+        selected,
+        hovered,
+      })
+      return {
+        fillColor: style.fillColor,
+        fillOpacity: style.fillOpacity,
+        strokeColor: style.strokeColor,
+        strokeWeight: style.strokeWeight,
+        strokeOpacity: selected ? 0.98 : (hovered ? 0.92 : 0.78),
+        strokeStyle: style.strokeStyle,
+        zIndex: selected ? 35 : (hovered ? 30 : 22),
+      }
+    }
     const indexFill = getHexDemandFillStyle(demandIndex, { darkTheme: isDark })
     const metric = isDemandTab.value ? (demandMapMetric?.() || 'index') : 'index'
     const activeTier = isDemandTab.value ? (demandActiveGapTier?.() || '') : ''
@@ -564,6 +596,13 @@ export function useDemandMapLayers({
 
   function handleHexPolygonClick(gridId) {
     if (activeMeasureTool()) return
+    if (isServiceGridCoverageActive?.()) {
+      const summary = hexSummariesById.get(gridId)
+      if (!summary) return
+      lastHexClickTimestamp = typeof performance !== 'undefined' ? performance.now() : Date.now()
+      onSelectServiceGrid?.(summary.gridId === getSelectedServiceGridId?.() ? '' : summary.gridId)
+      return
+    }
     if (!isDemandTab.value) return
     const summary = hexSummariesById.get(gridId)
     if (!summary) return
@@ -600,7 +639,9 @@ export function useDemandMapLayers({
 
     const hexGridGcj02 = toMapGeoJSON(hexGridWgs84, 'street')
     const polygonsToAdd = []
-    const shouldShowHex = isSitesTab.value ? getSiteShowDemandHex() : (isDemandTab.value && hexGridVisible.value)
+    const shouldShowHex = isSitesTab.value
+      ? getSiteShowDemandHex()
+      : (isServiceGridCoverageActive?.() ? true : (isDemandTab.value && hexGridVisible.value))
 
     for (const feature of hexGridGcj02.features) {
       const summary = extractGridFeatureSummary(feature)

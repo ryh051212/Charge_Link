@@ -6,9 +6,15 @@ import { computeStationServiceLoads } from '../models/serviceStationLoad.js'
 export function useServiceStationLoads({
   authState, activeTab, activeRegionId, regionEpoch, dayType, timePeriod,
   networkStations, gridPanelContext, operationalImpact, reliability, liveTrafficFactor = null,
+  allPeriodBaseline = null,
 }) {
   const routes = shallowRef(null)
-  const enabled = computed(() => authState.value === 'authenticated' && activeTab.value === 'monitoring')
+  const isAllPeriodLocked = computed(() => Boolean(allPeriodBaseline?.allPeriodMode?.value))
+  const enabled = computed(() => (
+    authState.value === 'authenticated'
+    && activeTab.value === 'monitoring'
+    && !isAllPeriodLocked.value
+  ))
   watch([enabled, activeRegionId, regionEpoch, dayType, timePeriod], async ([active, region, epoch, day, period], _, onCleanup) => {
     routes.value = null
     if (!active || !region) return
@@ -31,13 +37,18 @@ export function useServiceStationLoads({
     }
   }, { immediate: true })
 
-  return computed(() => computeStationServiceLoads({
-    stations: applyServiceRestrictions(networkStations.value, operationalImpact.value),
-    dayType: dayType.value,
-    timePeriod: timePeriod.value,
-    stationMinutesByGrid: routes.value,
-    demandSnapshot: gridPanelContext.value?.siteAnalysis?.demandSnapshot,
-    reliabilityById: reliability.longReliabilityFactors.value.factorsById,
-    trafficFactor: liveTrafficFactor?.value ?? 1,
-  }))
+  return computed(() => {
+    if (isAllPeriodLocked.value && allPeriodBaseline?.stationLoads?.value) {
+      return allPeriodBaseline.stationLoads.value
+    }
+    return computeStationServiceLoads({
+      stations: applyServiceRestrictions(networkStations.value, operationalImpact.value),
+      dayType: dayType.value,
+      timePeriod: timePeriod.value,
+      stationMinutesByGrid: routes.value,
+      demandSnapshot: gridPanelContext.value?.siteAnalysis?.demandSnapshot,
+      reliabilityById: reliability.longReliabilityFactors.value.factorsById,
+      trafficFactor: liveTrafficFactor?.value ?? 1,
+    })
+  })
 }

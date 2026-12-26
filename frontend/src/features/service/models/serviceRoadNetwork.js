@@ -44,10 +44,9 @@ export const ROAD_CONGESTION_STATUS = {
   },
 }
 
-// 地图快捷栏和图层面板共用名称，说明里保留路网泰森的专业口径。
+// 单站服务区口径说明（已按方案 3C 移除全区互斥服务分区）
 export const SERVICE_VORONOI_MODES = [
-  { key: 'single', label: '单站服务区', note: '优先显示本站的路网泰森分区，也可查看本站可达范围。' },
-  { key: 'voronoi', label: '全区服务分区', note: '路网泰森分区按情景车程将可达区域分配给更近的可用站。' },
+  { key: 'single', label: '单站服务区', note: '显示选中站点的 10 分钟路网可达与服务范围，可按需切至 S08 含排队能力对照。' },
 ]
 
 // 10 分钟可重叠覆盖深度图例（按同时可达可用站数分层，与光滑重叠面一致）

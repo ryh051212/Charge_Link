@@ -225,7 +225,7 @@ export function buildPeriodEfficiencySummary(
         statusText: hexCov?.covered10MinPct != null
           ? `${hexCov.covered10MinPct}% · ${roadSummary.avgSpeedKmh}km/h`
           : `均速 ${roadSummary.avgSpeedKmh}km/h`,
-        note: `OSM 有向路网 + 政府规范/治堵 + 高德 POI/TTI 情景（非实时遥测）：${hexCov?.covered10MinCount ?? '—'}/${hexCov?.totalGrids ?? '—'} 个网格在 ${coverageThresholdMin} 分钟内可达公开在服站，全区均速 ${roadSummary.avgSpeedKmh} km/h（TTI ${roadSummary.avgTti?.toFixed(2) ?? '--'}）；点击切换道路耗时视图。`,
+        note: `OSM 有向路网 + 政府规范/治堵 + 高德 POI/TTI 情景（非实时遥测）：${hexCov?.covered10MinCount ?? '—'}/${hexCov?.totalGrids ?? '—'} 个网格在 ${coverageThresholdMin} 分钟内可达公开在服站，全区均速 ${roadSummary.avgSpeedKmh} km/h（TTI ${roadSummary.avgTti?.toFixed(2) ?? '--'}）；点击叠加道路耗时图层。`,
       }
     : {
         ready: false,
@@ -504,7 +504,7 @@ export function buildMonitoringAlerts({
         pendingS2: false,
         title: `路网畅通 · 边缘盲区`,
         statusText: `均速${roadSummary.avgSpeedKmh} · 盲区${uncoveredCount}格`,
-        detail: `当前时段全区路网整体畅通（均速 ${roadSummary.avgSpeedKmh} km/h，TTI ${roadSummary.avgTti?.toFixed(2) ?? '--'}），仅外缘 ${uncoveredCount} 个网格到在服充电站车程 > ${covThresholdMin} 分钟；点击切至道路耗时视图。`,
+        detail: `当前时段全区路网整体畅通（均速 ${roadSummary.avgSpeedKmh} km/h，TTI ${roadSummary.avgTti?.toFixed(2) ?? '--'}），仅外缘 ${uncoveredCount} 个网格到在服充电站车程 > ${covThresholdMin} 分钟；点击叠加道路耗时图层。`,
         station: null,
         roadSummary: null,
         actionType: 'open_travel_mode',

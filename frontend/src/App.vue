@@ -5,6 +5,7 @@ import { useAppAuthSession } from './features/auth/composables/useAppAuthSession
 import { createServiceMapContext, useMap3DAndView } from './features/map/composables/useMap3DAndView.js'
 import { useLiveTraffic } from './features/service/composables/useLiveTraffic.js'
 import { useSiteWorkspace } from './features/sites/composables/useSiteWorkspace.js'
+import { useAllPeriodBaseline } from './features/sites/composables/useAllPeriodBaseline.js'
 import { useStationReliability } from './features/inbox/composables/useStationReliability.js'
 import { fetchRegions, fetchWeiduBoundary, fetchWeiduStations } from './features/map/api/mapData.js'
 import { summarizeServiceStations } from './features/service/models/serviceMap.js'
@@ -27,6 +28,7 @@ const OpsCollabShell = defineAsyncComponent(() => import('./features/inbox/compo
 const RegionCompareModal = createAsyncPanel(() => import('./features/map/components/RegionCompareModal.vue'), { title: '跨地区对比弹窗', variant: 'overlay' })
 const SitePlansModal = createAsyncPanel(() => import('./features/sites/components/SitePlansModal.vue'), { title: '方案库与导入弹窗', variant: 'overlay' })
 const ServiceStationDrawer = createAsyncPanel(() => import('./features/service/components/ServiceStationDrawer.vue'), { title: '服务站详情抽屉', variant: 'overlay' })
+const ServiceGridCoverageDrawer = createAsyncPanel(() => import('./features/service/components/ServiceGridCoverageDrawer.vue'), { title: '网格保障详情抽屉', variant: 'overlay' })
 const Queue3DBottomBar = defineAsyncComponent(createAsyncPanelOptions(() => import('./features/map/components/Queue3DBottomBar.vue'), { title: '3D 排队推演条', variant: 'overlay' }))
 
 const pagePreloads = []
@@ -265,13 +267,15 @@ const {
 const networkStations = computed(() => serviceMapContext.value.stations || [])
 const reliability = useStationReliability(networkStations, authUser, regionEpoch, collabSyncedAt)
 provide('stationReliability', reliability)
+const allPeriodBaseline = useAllPeriodBaseline({ authState, activeRegionId, regionEpoch })
+provide('allPeriodBaseline', allPeriodBaseline)
 const stationLoads = useServiceStationLoads({
   authState, activeTab, activeRegionId, regionEpoch, dayType, timePeriod,
-  networkStations, gridPanelContext, operationalImpact, reliability, liveTrafficFactor,
+  networkStations, gridPanelContext, operationalImpact, reliability, liveTrafficFactor, allPeriodBaseline,
 })
 const demandTwoStepAccess = useDemandTwoStepAccess({
   authState, activeTab, activeRegionId, regionEpoch, dayType, timePeriod,
-  networkStations, gridPanelContext, operationalImpact, reliability, liveTrafficFactor,
+  networkStations, gridPanelContext, operationalImpact, reliability, liveTrafficFactor, allPeriodBaseline,
 })
 provide('demandTwoStepAccess', demandTwoStepAccess)
 
@@ -348,7 +352,7 @@ const siteWorkspace = useSiteWorkspace({
   activeTab, authState, dayType, timePeriod, changeTimePeriod, selectTab,
   availableRegions, activeRegionId, activeRegionMeta, regionEpoch, regionRevision,
   handleSelectRegion, loadAvailableRegions, serviceMapContext, gridPanelContext, demandMapRef,
-  liveTrafficVisible, liveTrafficFactor, liveTrafficFactorInfo, reliability,
+  liveTrafficVisible, liveTrafficFactor, liveTrafficFactorInfo, reliability, allPeriodBaseline,
 })
 const site = proxyRefs(siteWorkspace)
 const {
@@ -356,7 +360,8 @@ const {
   serviceRefreshCount, serviceRefreshing, settingsOpen, selectedGrid, demandGridOrigin,
   demandGridDrawerRef, demandCurveRef, serviceCurveRef, selectedStationSurvey, clearServiceStation,
   handleClickOutsideStudyArea, handleFocusServiceStation, handleFocusServiceRoad,
-  handleChangeServiceMapMode, handleChangeVoronoiMode, handleChangeVoronoiBasis, handleToggleServiceStatusVisibility,
+  handleChangeServiceMapMode, handleToggleServiceRoadLayer, handleChangeServiceGridMetric, handleSelectServiceGrid,
+  handleChangeVoronoiBasis, handleToggleServiceStatusVisibility,
   handleSelectServiceBasemap, handleToggleService3D, handleSelectSearchSuggestion,
   handleChangeHexSide, handleToggleBoundary, handleToggleHexGrid, handleToggleStations,
   handleTogglePoiAll, handleTogglePoiCategory, handleCloseDemandDrawer, map3DConfig, current3DPitch,
@@ -410,7 +415,9 @@ onBeforeUnmount(() => {
       :auth-user="authUser" :logging-out="loggingOut"
       :profile-workspace="site.profileWorkspaceSummary"
       :regions="availableRegions" :active-region-id="activeRegionId"
-      @select-tab="selectTab" @select-region="handleSelectRegion"
+      :all-period-mode="allPeriodBaseline.allPeriodMode.value" :all-period-loading="allPeriodBaseline.loading.value"
+      :all-period-status-label="allPeriodBaseline.statusLabel.value"
+      @select-tab="selectTab" @select-region="handleSelectRegion" @toggle-all-period="allPeriodBaseline.toggleAllPeriodMode"
       @open-region-compare="regionCompareOpen = true"
       @open-region-import="site.openPlansOrImportModal('region-import')"
       @change-day-type="changeDayType" @change-time-period="changeTimePeriod"
@@ -445,6 +452,7 @@ onBeforeUnmount(() => {
           :live-traffic-summary="liveTrafficSummary" :live-traffic-factor="liveTrafficFactor"
           :site-suggestions="site.siteSuggestionsPayload" :show-site-suggestions="site.siteSuggestionsVisible"
           :demand-curtain-open="wb.demandCurtainOpen" :demand-map-metric="wb.demandMapMetric" :demand-active-gap-tier="wb.demandActiveGapTier" :demand-gap-summary="wb.demandGapSummary" :demand-what-if-degraded-ids="wb.demandWhatIfDegradedIds"
+          :demand-two-step-access="demandTwoStepAccess.twoStepAccess" :all-period-meta="allPeriodBaseline.twoStepAccess.value?.allPeriodMeta || null"
           @select-site-suggestion="site.handleSelectSiteSuggestion" @toggle-live-traffic="toggleLiveTraffic"
           @exit-demand-curtain="wb.handleToggleDemandCurtain(false)" @select-gap-tier="wb.handleSelectGapTier"
           @change-hour="changeAnalysisHour" @select-grid="selectGrid"
@@ -483,7 +491,7 @@ onBeforeUnmount(() => {
           @change-map-mode="mode => { site.siteMapMode = mode }"
           @change-contour-view-mode="site.handleChangeSiteContourViewMode"
           @toggle-demand-hex="site.handleToggleSiteDemandHex"
-          @toggle-service-voronoi="site.handleToggleSiteServiceVoronoi" @toggle-roads="toggleLiveTraffic"
+          @toggle-roads="toggleLiveTraffic"
           @toggle-substations="site.handleToggleSiteSubstations"
           @toggle-stations="site.handleToggleSiteStations"
           @toggle-site-suggestions="site.handleToggleSiteSuggestions"
@@ -499,28 +507,22 @@ onBeforeUnmount(() => {
         <template v-if="activeTab === 'monitoring'">
           <ServiceLeftIsland
             :ev-total-vehicles="activeRegionEvTotal" :station-loads="stationLoads"
-            :stations="serviceMapContext.stations"
-            :selected-station-id="serviceMapContext.selectedStation?.id || ''"
+            :stations="serviceMapContext.stations" :selected-station-id="serviceMapContext.selectedStation?.id || ''"
             v-bind="{ dayType, timePeriod, activeHour: analysisHour }"
             :loading="serviceMapContext.loading" :error="serviceMapContext.error"
             :station-road-annotations="effectiveStationRoadAnnotations"
-            :service-map-mode="serviceMapContext.serviceMapMode"
-            :voronoi-mode="serviceMapContext.voronoiMode" :voronoi-basis="serviceMapContext.voronoiBasis"
+            :service-map-mode="serviceMapContext.serviceMapMode" :road-layer-visible="Boolean(serviceMapContext.roadLayerVisible)"
+            :service-grid-metric="serviceMapContext.serviceGridMetric || 'sat'" :voronoi-basis="serviceMapContext.voronoiBasis"
             :capability-voronoi-available="Boolean(serviceMapContext.capabilityVoronoiAvailable && activeRegionMeta?.capabilities?.has_capability_voronoi !== false)"
-            :voronoi-meta="serviceMapContext.voronoiMeta"
-            :visible-status-keys="serviceMapContext.visibleServiceStatusKeys"
+            :voronoi-meta="serviceMapContext.voronoiMeta" :visible-status-keys="serviceMapContext.visibleServiceStatusKeys"
             :basemap-style="serviceMapContext.basemapStyle" :is3d-mode="serviceMapContext.is3DMode"
             :region-name="activeRegionMeta?.name || '魏都区'" :live-traffic-factor="liveTrafficFactor"
-            :operational-impact="operationalImpact"
-            :auto-collapsed-3d="wb.leftIslandAutoCollapsed" :focused-station-3d="wb.scene3DContext?.focusedStation || null"
-            @select-station="handleFocusServiceStation" @focus-road="handleFocusServiceRoad"
-            @retry="handleRetryStations" @change-map-mode="handleChangeServiceMapMode"
-            @change-voronoi-mode="handleChangeVoronoiMode"
-            @change-voronoi-basis="handleChangeVoronoiBasis"
-            @toggle-status-visibility="handleToggleServiceStatusVisibility"
-            @select-basemap="handleSelectServiceBasemap" @toggle-3d="handleToggleService3D"
-            @open-inbox="selectTab('inbox')" @expand-3d-left="wb.handleExpand3DLeftIsland"
-            @jump-to-siting="wb.handleJumpServiceToSiting"
+            :operational-impact="operationalImpact" :auto-collapsed-3d="wb.leftIslandAutoCollapsed" :focused-station-3d="wb.scene3DContext?.focusedStation || null"
+            @select-station="handleFocusServiceStation" @focus-road="handleFocusServiceRoad" @retry="handleRetryStations"
+            @change-map-mode="handleChangeServiceMapMode" @toggle-road-layer="handleToggleServiceRoadLayer"
+            @change-grid-metric="handleChangeServiceGridMetric" @change-voronoi-basis="handleChangeVoronoiBasis"
+            @toggle-status-visibility="handleToggleServiceStatusVisibility" @select-basemap="handleSelectServiceBasemap"
+            @toggle-3d="handleToggleService3D" @open-inbox="selectTab('inbox')" @expand-3d-left="wb.handleExpand3DLeftIsland" @jump-to-siting="wb.handleJumpServiceToSiting"
           />
 
           <ServiceStationDrawer
@@ -528,18 +530,20 @@ onBeforeUnmount(() => {
             :station="serviceMapContext.selectedStation" :stations="serviceMapContext.stations"
             :ev-total-vehicles="activeRegionEvTotal" :station-loads="stationLoads"
             v-bind="{ dayType, timePeriod, activeHour: analysisHour }"
-            :service-map-mode="serviceMapContext.serviceMapMode"
-            :voronoi-analysis="serviceMapContext.stationVoronoiAnalysis"
-            :station-road-annotations="effectiveStationRoadAnnotations"
-            :station-survey="serviceMapContext.selectedStation.stationSurvey ?? selectedStationSurvey"
-            :locked-bays="serviceMapContext.selectedStation.lockedBays ?? []"
-            :operational-impact="operationalImpact" :live-traffic-factor="liveTrafficFactor"
-            :active-region-id="activeRegionId"
-            @close="clearServiceStation" @change-hour="changeAnalysisHour"
-            @open-full-24h="handleOpenFull24hStationView" @open-report="openInboxReport"
-            @select-stage-ring="payload => demandMapRef?.setServiceStageRing?.(payload)"
-            @select-station="handleFocusServiceStation"
-            @jump-to-siting="wb.handleJumpServiceToSiting"
+            :service-map-mode="serviceMapContext.serviceMapMode" :voronoi-analysis="serviceMapContext.stationVoronoiAnalysis"
+            :station-road-annotations="effectiveStationRoadAnnotations" :station-survey="serviceMapContext.selectedStation.stationSurvey ?? selectedStationSurvey"
+            :locked-bays="serviceMapContext.selectedStation.lockedBays ?? []" :operational-impact="operationalImpact"
+            :live-traffic-factor="liveTrafficFactor" :active-region-id="activeRegionId"
+            @close="clearServiceStation" @change-hour="changeAnalysisHour" @open-full-24h="handleOpenFull24hStationView"
+            @open-report="openInboxReport" @select-stage-ring="payload => demandMapRef?.setServiceStageRing?.(payload)"
+            @select-station="handleFocusServiceStation" @jump-to-siting="wb.handleJumpServiceToSiting"
+          />
+
+          <ServiceGridCoverageDrawer
+            v-else-if="serviceMapContext.serviceMapMode === 'grid_coverage' && serviceMapContext.selectedServiceGridDetail && !serviceMapContext.is3DMode"
+            :detail="serviceMapContext.selectedServiceGridDetail" :all-period-locked="allPeriodBaseline.allPeriodMode.value" :dark-theme="isDarkTheme"
+            @close="handleSelectServiceGrid('')" @focus-station="wb.handleJumpServiceGridToStation"
+            @jump-to-demand="wb.handleJumpServiceGridToDemand" @jump-to-siting="wb.handleJumpServiceGridToSiting"
           />
 
           <ServiceHourlyCurveCard
@@ -574,37 +578,27 @@ onBeforeUnmount(() => {
             :region-name="activeRegionMeta?.name || '魏都区'" :ev-total-vehicles="activeRegionEvTotal" :operational-impact="operationalImpact"
             :gap-summary="wb.demandGapSummary" :map-metric="wb.demandMapMetric" :active-gap-tier="wb.demandActiveGapTier" :what-if-params="wb.whatIfParams" :what-if-comparison="wb.whatIfComparison"
             :auto-collapsed-3d="wb.leftIslandAutoCollapsed" :focused-station-3d="wb.scene3DContext?.focusedStation || null"
-            @change-hour="changeAnalysisHour" @focus-grid="handleFocusGrid"
-            @select-search-suggestion="handleSelectSearchSuggestion" @open-full-24h="handleOpenFull24hGridView"
-            @change-hex-side="handleChangeHexSide" @toggle-boundary="handleToggleBoundary"
-            @toggle-hex-grid="handleToggleHexGrid" @toggle-stations="handleToggleStations"
-            @toggle-poi-all="handleTogglePoiAll" @toggle-poi-category="handleTogglePoiCategory"
-            @select-basemap="handleSelectServiceBasemap" @toggle-3d="handleToggleService3D"
-            @retry-pois="handleRetryPois" @retry-stations="handleRetryStations"
-            @focus-coords="coords => demandMapRef?.flyToCoordinates?.(coords)"
-            @select-gap-tier="wb.handleSelectGapTier"
-            @change-map-metric="wb.handleChangeDemandMapMetric"
-            @update-what-if="wb.handleUpdateWhatIfParams"
-            @reset-what-if="wb.handleResetWhatIfParams"
-            @expand-3d-left="wb.handleExpand3DLeftIsland"
+            @change-hour="changeAnalysisHour" @focus-grid="handleFocusGrid" @select-search-suggestion="handleSelectSearchSuggestion"
+            @open-full-24h="handleOpenFull24hGridView" @change-hex-side="handleChangeHexSide" @toggle-boundary="handleToggleBoundary"
+            @toggle-hex-grid="handleToggleHexGrid" @toggle-stations="handleToggleStations" @toggle-poi-all="handleTogglePoiAll"
+            @toggle-poi-category="handleTogglePoiCategory" @select-basemap="handleSelectServiceBasemap" @toggle-3d="handleToggleService3D"
+            @retry-pois="handleRetryPois" @retry-stations="handleRetryStations" @focus-coords="coords => demandMapRef?.flyToCoordinates?.(coords)"
+            @select-gap-tier="wb.handleSelectGapTier" @change-map-metric="wb.handleChangeDemandMapMetric"
+            @update-what-if="wb.handleUpdateWhatIfParams" @reset-what-if="wb.handleResetWhatIfParams" @expand-3d-left="wb.handleExpand3DLeftIsland"
           />
 
           <DemandGridDrawer
             v-if="showDemandRightDrawer" ref="demandGridDrawerRef"
             :selected-grid="selectedGrid" :grid-detail="gridPanelContext.gridDetail || null"
-            :demand-snapshot="gridPanelContext.demandSnapshot || null" :day-type="dayType"
-            :time-period="timePeriod" :is3d-mode="Boolean(serviceMapContext.is3DMode)"
-            :active-tab="activeTab" :map3d-config="map3DConfig" :pitch3d="current3DPitch"
+            :demand-snapshot="gridPanelContext.demandSnapshot || null" :day-type="dayType" :time-period="timePeriod"
+            :is3d-mode="Boolean(serviceMapContext.is3DMode)" :active-tab="activeTab" :map3d-config="map3DConfig" :pitch3d="current3DPitch"
             :demand-curtain-open="wb.demandCurtainOpen" :demand-gap-summary="wb.demandGapSummary"
-            :substations-geojson="serviceMapContext.substationsGeojson || null"
-            :scene3d-context="wb.scene3DContext"
+            :substations-geojson="serviceMapContext.substationsGeojson || null" :scene3d-context="wb.scene3DContext"
             @close="handleCloseDemandDrawer" @focus-station="handleFocusStation" @hover-station="handleHoverStation"
             @select-grid-poi-category="handleSelectGridPoiCategory" @open-grid-analysis="openDemandGridAnalysis"
-            @update-3d-config="handleUpdate3DConfig" @update-3d-pitch="handleUpdate3DPitch"
-            @apply-3d-preset="handleApply3DCameraPreset" @reset-3d-config="handleReset3DConfig"
-            @select-3d-bay="p => wb.handle3DSelectBay(p.stationId, p.bayNumber)"
-            @set-3d-top-view="wb.handle3DSetTopView" @close-3d-station="wb.handle3DCloseStationDetail"
-            @return-3d-district="wb.handle3DReturnToDistrict"
+            @update-3d-config="handleUpdate3DConfig" @update-3d-pitch="handleUpdate3DPitch" @apply-3d-preset="handleApply3DCameraPreset"
+            @reset-3d-config="handleReset3DConfig" @select-3d-bay="p => wb.handle3DSelectBay(p.stationId, p.bayNumber)"
+            @set-3d-top-view="wb.handle3DSetTopView" @close-3d-station="wb.handle3DCloseStationDetail" @return-3d-district="wb.handle3DReturnToDistrict"
           />
 
           <HourlyDemandCurveCard

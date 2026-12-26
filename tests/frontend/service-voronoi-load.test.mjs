@@ -56,7 +56,7 @@ test('泰森承载压力数据链路已接通且移除随机哈希马卡龙色',
   assert.ok(!layers.includes('pickVoronoiPastelFill'), '应移除随机哈希马卡龙着色')
   assert.ok(!layers.includes('VORONOI_PASTEL_PALETTE'), '应移除无意义调色板常量')
   assert.ok(!layers.includes('#ddd6fe'), '单站态不应再硬编码紫色填充')
-  assert.ok(layers.includes('syncVoronoiPolygonStyles'), '应支持原地更新 Polygon 样式')
+  assert.ok(layers.includes('syncSingleVoronoiPolygons'), '单站服务区应支持按负荷率更新多边形样式')
 
   const mapCard = readFrontend('features/map/components/DemandMapCard.vue')
   assert.ok(mapCard.includes('VORONOI_LOAD_TIERS'), '图例应复用统一承载压力分档常量')
