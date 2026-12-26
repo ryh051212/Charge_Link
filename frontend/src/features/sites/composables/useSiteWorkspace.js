@@ -25,12 +25,14 @@ import {
   estimateCandidateSitingResources,
   evaluateCandidateVerification,
   evaluateSitePlan,
+  findJumpTargetCandidate,
   findNearbyParkingCarriers,
   FIXED_SITE_TRAVEL_LIMIT_MIN,
   rankOptimalCandidates,
   STATION_TIER_OPTIONS,
 } from '../models/siteSelection.js'
 import {
+  abortStationTravel,
   buildOptimizeSitingPayload,
   fetchStationTravel,
   mergeRemoteOptimizeResult,
@@ -194,6 +196,7 @@ export function useSiteWorkspace({
   let sitePanelsBeforeCurtain = { left: true, right: true }
   const siteActiveGapTierFilter = ref('all')
   const siteActiveBlankSpotGridId = ref('')
+  const pendingSitingJump = ref(null)
   const siteBufferFitKey = ref('')
   const sitePickOperation = ref('')
   const sitePickingLoading = computed(() => Boolean(sitePickOperation.value))
@@ -239,15 +242,22 @@ export function useSiteWorkspace({
     && activeTab.value === 'sites'
     && (siteSitingMode.value === 'capacity_gap' || siteHasLongDiscount.value))
 
-  watch([siteNeedsRoutes, activeRegionId, regionEpoch, siteScenarioKey], async ([needed, region, , scenario], _, onCleanup) => {
+  watch([siteNeedsRoutes, activeRegionId, regionEpoch, siteScenarioKey], async ([needed, region, epoch, scenario], _, onCleanup) => {
     siteStationTravel.value = null
     siteTravelStatus.value = ''
     if (!needed) return
     const controller = new AbortController()
-    onCleanup(() => controller.abort())
+    onCleanup(() => {
+      controller.abort()
+      const sameContext = authState.value === 'authenticated'
+        && activeRegionId.value === region
+        && regionEpoch.value === epoch
+        && siteScenarioKey.value === scenario
+      if (!sameContext) abortStationTravel(region, scenario, { epoch })
+    })
     siteTravelStatus.value = siteSitingMode.value === 'capacity_gap' ? '同步路网供需矩阵中' : '核对备用站车程中'
     try {
-      const routes = await fetchStationTravel(region, scenario, controller.signal)
+      const routes = await fetchStationTravel(region, scenario, controller.signal, { epoch })
       if (controller.signal.aborted) return
       siteStationTravel.value = routes
       siteTravelStatus.value = ''
@@ -377,7 +387,8 @@ export function useSiteWorkspace({
   const siteDemandByGridId = computed(() => {
     const zone = siteActiveZone.value
     if (!zone) return {}
-    return buildGridDemandValueMap(zone.gridIds, siteAnalysis.value?.demandSnapshot || null)
+    const channel = siteSitingMode.value === 'capacity_gap' ? siteAccessChannel.value : 'combined'
+    return buildGridDemandValueMap(zone.gridIds, siteAnalysis.value?.demandSnapshot || null, { channel })
   })
 
   const siteCandidateResources = computed(() => {
@@ -1577,6 +1588,7 @@ export function useSiteWorkspace({
   }
 
   function handleResetSitePlan() {
+    pendingSitingJump.value = null
     savedPresetConfigs.value = new Map()
     siteStagedCandidateIds.value = []
     handleClearSiteBuffer()
@@ -2227,6 +2239,7 @@ export function useSiteWorkspace({
 
   function handleSelectSiteCandidate(candidateId) {
     if (!candidateId) return
+    pendingSitingJump.value = null
     siteSelectedCandidateId.value = candidateId
     siteSelectedContourRegion.value = null
     siteInspectedImpact.value = null
@@ -2240,6 +2253,7 @@ export function useSiteWorkspace({
 
   function handleFocusSiteCandidate(candidate) {
     if (!candidate) return
+    pendingSitingJump.value = null
     siteSelectedCandidateId.value = candidate.id
     siteSelectedContourRegion.value = null
     siteInspectedImpact.value = null
@@ -2491,6 +2505,52 @@ export function useSiteWorkspace({
     })
   })
 
+  function resolvePendingSitingJump(pending, candidates) {
+    if (!pending) return
+    pendingSitingJump.value = null
+    const matched = findJumpTargetCandidate(candidates, {
+      focusGridId: pending.focusGridId,
+      coordinates: pending.coordinates,
+    })
+    if (matched?.candidate) {
+      siteSelectedCandidateId.value = matched.candidate.id
+      siteSelectedContourRegion.value = null
+      siteInspectedImpact.value = null
+      siteDrawerOpen.value = true
+      syncActivePlanToCandidate(matched.candidate)
+      if (matched.matchType === 'nearby') {
+        const candLabel = matched.candidate.name || matched.candidate.code || matched.candidate.id
+        sitePickHint.value = pending.presetLabel
+          ? `已定位 ${pending.targetName}，选中约 ${matched.distanceM}m 处候选「${candLabel}」 · 预置${pending.presetLabel}`
+          : `已定位 ${pending.targetName}，选中约 ${matched.distanceM}m 处候选「${candLabel}」`
+      }
+      demandMapRef.value?.focusSiteCandidate?.(matched.candidate)
+      return
+    }
+    if (pending.coordinates) {
+      demandMapRef.value?.focusSiteCandidate?.({ coordinates: pending.coordinates })
+    }
+  }
+
+  // 冷启动或切换时段从需求/服务页直达选址时，等情景候选加载完成后再精准选中并打开详情抽屉
+  watch(
+    [pendingSitingJump, siteLoading, siteError, siteZoneCandidates, activeTab],
+    ([pending, loading, error, candidates, tab]) => {
+      if (!pending) return
+      if (tab !== 'sites' || pending.regionEpoch !== regionEpoch.value) {
+        pendingSitingJump.value = null
+        return
+      }
+      if (loading) return
+      if (error && !rawSiteScenarioData.value) {
+        pendingSitingJump.value = null
+        return
+      }
+      if (!rawSiteScenarioData.value) return
+      resolvePendingSitingJump(pending, candidates)
+    },
+  )
+
   // 跨模块带参数直达新增选址：同步日型/时段、预置推荐站型与快慢充通道、定位目标网格或过载老站周边
   function handleJumpToSitingWithParams(params = {}) {
     if (!params || typeof params !== 'object') {
@@ -2522,32 +2582,44 @@ export function useSiteWorkspace({
       siteAccessChannel.value = 'combined'
     }
 
-    if (params.focusGridId) {
-      siteActiveBlankSpotGridId.value = String(params.focusGridId)
-    }
-    const targetName = params.focusGridId
-      ? `网格 ${params.focusGridId}`
+    const focusGridId = params.focusGridId ? String(params.focusGridId) : ''
+    siteActiveBlankSpotGridId.value = focusGridId
+    const targetName = focusGridId
+      ? `网格 ${focusGridId}`
       : (params.focusStationName ? `过载站「${params.focusStationName}」周边` : '目标片区')
     sitePickHint.value = presetLabel
       ? `已定位 ${targetName} · 预置${presetLabel}`
       : `已定位 ${targetName}，可查看周边候选或发起圈选`
 
+    const coords = Array.isArray(params.coordinates)
+      && params.coordinates.length >= 2
+      && Number.isFinite(Number(params.coordinates[0]))
+      && Number.isFinite(Number(params.coordinates[1]))
+      ? [Number(params.coordinates[0]), Number(params.coordinates[1])]
+      : null
+
+    const jumpTask = {
+      focusGridId,
+      focusStationId: params.focusStationId ? String(params.focusStationId) : '',
+      focusStationName: params.focusStationName || '',
+      coordinates: coords,
+      targetName,
+      presetLabel,
+      regionEpoch: regionEpoch.value,
+    }
+    pendingSitingJump.value = jumpTask
+
     siteMapMode.value = 'demand_gap'
     siteLeftIslandOpen.value = true
     selectTab('sites')
 
-    const coords = Array.isArray(params.coordinates) && params.coordinates.length >= 2 ? params.coordinates : null
     nextTick(() => {
-      // 若已有匹配该网格或距目标点最近的候选站，优先选中并聚焦
-      const matched = params.focusGridId
-        ? siteZoneCandidates.value.find(c => String(c.gridId) === String(params.focusGridId) && c.feasible !== false)
-        : null
-      if (matched) {
-        siteSelectedCandidateId.value = matched.id
-        siteDrawerOpen.value = true
-        demandMapRef.value?.focusSiteCandidate?.(matched)
+      if (pendingSitingJump.value !== jumpTask || activeTab.value !== 'sites') return
+      if (!siteLoading.value && rawSiteScenarioData.value) {
+        resolvePendingSitingJump(jumpTask, siteZoneCandidates.value)
         return
       }
+      // 冷启动或情景切换加载中：先将相机飞往目标点，待候选就绪由 watcher 自动选中并打开详情抽屉
       if (coords) {
         demandMapRef.value?.focusSiteCandidate?.({ coordinates: coords })
       }
@@ -2594,6 +2666,7 @@ export function useSiteWorkspace({
   }
 
   function resetForLogout() {
+    pendingSitingJump.value = null
     siteCurtainOpen.value = false
     site3dPreviewOpen.value = false
     sitePendingPickCoords.value = null

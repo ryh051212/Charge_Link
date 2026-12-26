@@ -13,12 +13,32 @@ import {
   runReverseNodeCosts,
 } from '../lib/site-selection-router.mjs'
 
-// L01 仅存最近站。按同一情景重算各营业站的有向车程，供长期可靠性取可达站最大值。
+const stationTravelCache = new Map()
+
+// L01 仅存最近站。按同一情景重算各营业站的有向车程，显式为全部已吸附网格输出行（无可达站为空对象 {}），
+// 未吸附网格列入 unsnappedGridIds，供前端区分「真实不可达盲区」与「未吸附/版本不匹配」。
 function stationTravel({ scenario, region }) {
   const slot = SCENARIO_DEFINITIONS.find(item => item.key === scenario)
   if (!slot) throw new Error('选址情景无效')
   const router = getSiteSelectionRouter(region)
+  const cacheKey = `${region || ''}:${scenario}`
+  const cached = stationTravelCache.get(cacheKey)
+  if (cached && cached.router === router) {
+    return cached.result
+  }
+
   const stationMinutesByGrid = {}
+  const knownGridIds = []
+  const unsnappedGridIds = []
+  for (const grid of router.hexItems) {
+    knownGridIds.push(grid.gridId)
+    if (grid.isStrictSnapped && grid.extendedSnap) {
+      stationMinutesByGrid[grid.gridId] = {}
+    } else {
+      unsnappedGridIds.push(grid.gridId)
+    }
+  }
+
   for (const station of router.availableBaseStations) {
     if (!station.snap || !isStationAvailableAtScenario(station.props, slot.timePeriod)) continue
     const costs = runReverseNodeCosts(station.snap, router, scenario)
@@ -31,7 +51,9 @@ function stationTravel({ scenario, region }) {
       minutes[station.id] = seconds / 60
     }
   }
-  return { stationMinutesByGrid }
+  const result = { stationMinutesByGrid, knownGridIds, unsnappedGridIds }
+  stationTravelCache.set(cacheKey, { router, result })
+  return result
 }
 
 const rl = readline.createInterface({

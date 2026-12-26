@@ -131,7 +131,7 @@ export function computeStationServiceLoads({
   return {
     ...result,
     source: 'network',
-    sourceLabel: decayMode === 'uniform' ? '10 分钟路网分配 · 时段负荷' : '10 分钟 E2SFCA 路网分配 · 时段负荷',
+    sourceLabel: '10 分钟路网分配 · 时段负荷',
     unassignedVehicles: twoStepAccess.unassignedVehicles ?? null,
     twoStepAccess,
     queueFeedbackApplied,

@@ -136,6 +136,9 @@ test('界面契约守护：服务抽屉 3/6/9 符号条与清单、需求卷帘�
   assert.match(serviceDrawer, /class="stage-list-btn"/)
   assert.match(serviceDrawer, /emit\('select-stage-ring'/)
   assert.match(serviceDrawer, /emit\('select-station'/)
+  // 图四与图三 UI 精简守护：阶段按钮仅靠色点+下方图例示意，不渲染重复 stage-wait 文本；阶段模式不重复等时圈底部长句
+  assert.doesNotMatch(serviceDrawer, /class="stage-wait"/)
+  assert.doesNotMatch(serviceDrawer, /从本站出发.*分钟内最短等候/)
 
   const toolRail = readFileSync(
     new URL('../../frontend/src/features/sites/components/SiteLeftToolRail.vue', import.meta.url),
@@ -149,5 +152,5 @@ test('界面契约守护：服务抽屉 3/6/9 符号条与清单、需求卷帘�
     'utf8',
   )
   assert.match(demandDrawer, /class="balance-sub-tag"/)
-  assert.match(demandDrawer, /class="balance-curtain-btn"/)
+  assert.doesNotMatch(demandDrawer, /class="balance-curtain-btn"/)
 })

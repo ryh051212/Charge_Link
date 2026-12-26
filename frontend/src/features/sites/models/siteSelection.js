@@ -694,12 +694,15 @@ function roundTo(value, digits = 1) {
 }
 
 // 将模块一需求快照（detailsByGridId Map 或 byGridId 字典）映射到目标网格 ID；
-// 未知网格返回 null（不伪造需求），已知零需求保持 0。
-export function buildGridDemandValueMap(gridIds = [], demandSnapshot = null) {
+// 未知网格返回 null（不伪造需求），已知零需求保持 0；支持按 combined / dc / ac 通道提取对应需求量。
+export function buildGridDemandValueMap(gridIds = [], demandSnapshot = null, { channel = 'combined' } = {}) {
   const detailsMap = demandSnapshot?.detailsByGridId instanceof Map
     ? demandSnapshot.detailsByGridId
     : null
   const byGridId = demandSnapshot?.byGridId || null
+  const field = channel === 'dc'
+    ? 'dcDemandVehicles'
+    : (channel === 'ac' ? 'acDemandVehicles' : 'estimatedChargingVehicles')
   const result = {}
   for (const gid of gridIds) {
     const entry = detailsMap ? detailsMap.get(gid) : byGridId?.[gid]
@@ -707,7 +710,7 @@ export function buildGridDemandValueMap(gridIds = [], demandSnapshot = null) {
       result[gid] = null
       continue
     }
-    const raw = entry.estimatedChargingVehicles
+    const raw = entry[field]
     result[gid] = typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, raw) : null
   }
   return result
@@ -876,6 +879,82 @@ function bestSupply(base, limit) {
   return factors.length ? Math.max(...factors) : 1
 }
 
+function resolveGridDemandInput(gid, acc, demandByGridId, useCapacityGap, accessChannel) {
+  if (useCapacityGap && acc?.gClass === 'G0') return null
+  // 单通道（dc / ac）下优先消费 E2SFCA 同通道需求量，防止调用方误传总需求导致缺口被放大
+  if (
+    useCapacityGap
+    && acc
+    && (accessChannel === 'dc' || accessChannel === 'ac')
+    && typeof acc.demandVehicles === 'number'
+    && Number.isFinite(acc.demandVehicles)
+  ) {
+    return Math.max(0, acc.demandVehicles)
+  }
+  return demandByGridId?.[gid]
+}
+
+function resolveGridBlindFlags(acc, baselineCovered, useCapacityGap, accessChannel) {
+  if (!useCapacityGap || !acc || acc.gClass === 'G0') {
+    const blind = !baselineCovered
+    return { isBlind: blind, dcIsBlind: blind, acIsBlind: blind }
+  }
+  if (accessChannel === 'dc') {
+    const dcBlind = typeof acc.isBlind === 'boolean' ? acc.isBlind : !baselineCovered
+    return { isBlind: dcBlind, dcIsBlind: dcBlind, acIsBlind: false }
+  }
+  if (accessChannel === 'ac') {
+    const acBlind = typeof acc.isBlind === 'boolean' ? acc.isBlind : !baselineCovered
+    return { isBlind: acBlind, dcIsBlind: false, acIsBlind: acBlind }
+  }
+  if (typeof acc.hasReachableDc === 'boolean' || typeof acc.hasReachableAc === 'boolean') {
+    const dcBlind = typeof acc.hasReachableDc === 'boolean' ? !acc.hasReachableDc : Boolean(acc.isBlind)
+    const acBlind = typeof acc.hasReachableAc === 'boolean' ? !acc.hasReachableAc : Boolean(acc.isBlind)
+    const hasBlindDcGap = dcBlind && (acc.gapDc ?? 0) > 1e-9
+    const hasCapDcGap = !dcBlind && (acc.gapDc ?? 0) > 1e-9
+    const hasBlindAcGap = acBlind && (acc.gapAc ?? 0) > 1e-9
+    const hasCapAcGap = !acBlind && (acc.gapAc ?? 0) > 1e-9
+    const isBlind = !baselineCovered || ((hasBlindDcGap || hasBlindAcGap) && !hasCapDcGap && !hasCapAcGap)
+    return { isBlind, dcIsBlind: dcBlind, acIsBlind: acBlind }
+  }
+  const blind = typeof acc.isBlind === 'boolean' ? acc.isBlind : !baselineCovered
+  return { isBlind: blind, dcIsBlind: blind, acIsBlind: blind }
+}
+
+function splitGridGainByBlindness({
+  gid,
+  totalDelta,
+  dcDelta = 0,
+  acDelta = 0,
+  useChannelMatching = false,
+  resolvedMode = 'geometry_reliability',
+  zoneCtx,
+}) {
+  if (!(totalDelta > 1e-9)) return { blind: 0, capacityGap: 0, replacement: 0 }
+  if (resolvedMode !== 'capacity_gap') {
+    const covered = Boolean(zoneCtx.baselineCoveredByGrid.get(gid))
+    return covered
+      ? { blind: 0, capacityGap: 0, replacement: totalDelta }
+      : { blind: totalDelta, capacityGap: 0, replacement: 0 }
+  }
+  let blind = 0
+  if (useChannelMatching) {
+    const dcIsBlind = Boolean(zoneCtx.dcBlindByGrid.get(gid))
+    const acIsBlind = Boolean(zoneCtx.acBlindByGrid.get(gid))
+    blind = Math.min(totalDelta, Math.max(0, (dcIsBlind ? dcDelta : 0) + (acIsBlind ? acDelta : 0)))
+  } else {
+    const share = zoneCtx.blindShareByGrid.get(gid)
+    blind = Number.isFinite(share)
+      ? Math.min(totalDelta, Math.max(0, totalDelta * share))
+      : (zoneCtx.baselineCoveredByGrid.get(gid) ? 0 : totalDelta)
+  }
+  return {
+    blind,
+    capacityGap: Math.max(0, totalDelta - blind),
+    replacement: 0,
+  }
+}
+
 // 需求分母固定。贪心、精确求解与 L5 仅对既有供给未满足的部分计一次收益。
 // 支持双口径：capacity_gap（E2SFCA 真实供给保障率 Sat_i）与 geometry_reliability（既有车程与长期可靠度对照）。
 export function buildZoneDemandContext(
@@ -890,6 +969,7 @@ export function buildZoneDemandContext(
     : null
   const useCapacityGap = Boolean(accessGridMap && zoneGridIds.some(gid => accessGridMap.has(gid)))
   const resolvedMode = useCapacityGap ? 'capacity_gap' : 'geometry_reliability'
+  const accessChannel = twoStepAccess?.channel || 'combined'
 
   let totalEstimatedDemand = 0
   let gapDemand = 0
@@ -897,6 +977,10 @@ export function buildZoneDemandContext(
   const baselineCoveredByGrid = new Map()
   const supplyByGrid = new Map()
   const gClassByGrid = new Map()
+  const dcBlindByGrid = new Map()
+  const acBlindByGrid = new Map()
+  const blindShareByGrid = new Map()
+  const effectiveDemandByGrid = new Map()
 
   for (const gid of zoneGridIds) {
     const acc = useCapacityGap ? accessGridMap.get(gid) : null
@@ -916,8 +1000,13 @@ export function buildZoneDemandContext(
     }
     baselineCoveredByGrid.set(gid, covered)
     supplyByGrid.set(gid, supply)
+    const blindFlags = resolveGridBlindFlags(acc, covered, useCapacityGap, accessChannel)
+    dcBlindByGrid.set(gid, blindFlags.dcIsBlind)
+    acBlindByGrid.set(gid, blindFlags.acIsBlind)
+    blindShareByGrid.set(gid, blindFlags.isBlind ? 1 : 0)
     if (supply < 1 - 1e-9) hasGap = true
-    const rawVal = acc && acc.gClass === 'G0' ? null : demandByGridId?.[gid]
+    const rawVal = resolveGridDemandInput(gid, acc, demandByGridId, useCapacityGap, accessChannel)
+    effectiveDemandByGrid.set(gid, rawVal)
     if (typeof rawVal === 'number' && Number.isFinite(rawVal) && rawVal > 0) {
       totalEstimatedDemand += rawVal
       gapDemand += rawVal * (1 - supply)
@@ -932,10 +1021,9 @@ export function buildZoneDemandContext(
   const gapGridIds = []
   let totalWeight = 0
   let baselineCoveredWeight = 0
-  const accessChannel = twoStepAccess?.channel || 'combined'
   for (const gid of zoneGridIds) {
     const isMissingG0 = useCapacityGap && gClassByGrid.get(gid) === 'G0'
-    const rawDemand = isMissingG0 ? null : demandByGridId?.[gid]
+    const rawDemand = isMissingG0 ? null : effectiveDemandByGrid.get(gid)
     const gridDemand = typeof rawDemand === 'number' && Number.isFinite(rawDemand) ? Math.max(0, rawDemand) : 0
     const weight = useDemandWeight ? gridDemand : (isMissingG0 ? 0 : 1)
     totalWeight += weight
@@ -953,21 +1041,29 @@ export function buildZoneDemandContext(
           dcGapByGrid.set(gid, gap)
           acGapByGrid.set(gid, 0)
           hasChannelGaps = true
+          blindShareByGrid.set(gid, dcBlindByGrid.get(gid) ? 1 : 0)
         } else if (accessChannel === 'ac') {
           dcGapByGrid.set(gid, 0)
           acGapByGrid.set(gid, gap)
           hasChannelGaps = true
+          blindShareByGrid.set(gid, acBlindByGrid.get(gid) ? 1 : 0)
         } else if (typeof acc.gapDc === 'number' && Number.isFinite(acc.gapDc) && typeof acc.gapAc === 'number' && Number.isFinite(acc.gapAc)) {
           const rawDc = Math.max(0, acc.gapDc)
           const rawAc = Math.max(0, acc.gapAc)
           const rawSum = rawDc + rawAc
+          let effDc = rawDc
+          let effAc = rawAc
           if (rawSum > 1e-9 && Math.abs(rawSum - gap) > 1e-4 && gap > 1e-9) {
             const scale = gap / rawSum
-            dcGapByGrid.set(gid, rawDc * scale)
-            acGapByGrid.set(gid, rawAc * scale)
-          } else {
-            dcGapByGrid.set(gid, rawDc)
-            acGapByGrid.set(gid, rawAc)
+            effDc = rawDc * scale
+            effAc = rawAc * scale
+          }
+          dcGapByGrid.set(gid, effDc)
+          acGapByGrid.set(gid, effAc)
+          const effSum = effDc + effAc
+          if (effSum > 1e-9) {
+            const blindPart = (dcBlindByGrid.get(gid) ? effDc : 0) + (acBlindByGrid.get(gid) ? effAc : 0)
+            blindShareByGrid.set(gid, Math.max(0, Math.min(1, blindPart / effSum)))
           }
           hasChannelGaps = true
         }
@@ -980,10 +1076,15 @@ export function buildZoneDemandContext(
 
   return {
     sitingMode: resolvedMode,
+    accessChannel,
     useDemandWeight,
     totalWeight,
     baselineCoveredWeight,
     baselineCoveredByGrid,
+    effectiveDemandByGrid,
+    dcBlindByGrid,
+    acBlindByGrid,
+    blindShareByGrid,
     supplyByGrid,
     gapByGrid,
     dcGapByGrid,
@@ -1155,7 +1256,8 @@ function hasBoundedCapacityContext(resolvedMode, candidateIds, candidateById, re
   if (resolvedMode !== 'capacity_gap') return false
   for (const cid of candidateIds) {
     const info = resolveCandidateServiceCapacity(cid, candidateById.get(cid), resourceByCandidateId)
-    if (info.hasField && info.capacity !== null) return true
+    // 只要候选集显式声明了容量字段（即使全员为 null 待核），即启用有限容量口径，避免全缺容量时退回无限消减
+    if (info.hasField) return true
   }
   return false
 }
@@ -1325,11 +1427,13 @@ export function evaluateSitePlan({
     ? travelLimitMinutes
     : FIXED_SITE_TRAVEL_LIMIT_MIN
 
+  const zoneCtx = buildZoneDemandContext(zoneGridIds, gridBaselines, demandByGridId, limit, { sitingMode, twoStepAccess })
   const {
     sitingMode: resolvedMode,
     useDemandWeight,
     totalWeight,
     baselineCoveredByGrid,
+    effectiveDemandByGrid,
     baselineCoveredWeight,
     supplyByGrid,
     gapByGrid,
@@ -1337,7 +1441,7 @@ export function evaluateSitePlan({
     acGapByGrid,
     hasChannelGaps,
     gClassByGrid,
-  } = buildZoneDemandContext(zoneGridIds, gridBaselines, demandByGridId, limit, { sitingMode, twoStepAccess })
+  } = zoneCtx
 
   const candidateById = new Map((Array.isArray(candidates) ? candidates : []).filter(Boolean).map(c => [c.id, c]))
   const allCandidateIds = [...new Set([
@@ -1355,6 +1459,8 @@ export function evaluateSitePlan({
   )
 
   const boundedGainByGrid = new Map()
+  const boundedDcGainByGrid = new Map()
+  const boundedAcGainByGrid = new Map()
   let hasPendingCapacity = false
   let totalDcGain = 0
   let totalAcGain = 0
@@ -1387,10 +1493,12 @@ export function evaluateSitePlan({
       }
       if (useChannelMatching) {
         for (const [gid, dg] of reduced.dcGainsByGrid) {
+          boundedDcGainByGrid.set(gid, (boundedDcGainByGrid.get(gid) || 0) + dg)
           remainingDcGap.set(gid, Math.max(0, (remainingDcGap.get(gid) || 0) - dg))
           totalDcGain += dg
         }
         for (const [gid, ag] of reduced.acGainsByGrid) {
+          boundedAcGainByGrid.set(gid, (boundedAcGainByGrid.get(gid) || 0) + ag)
           remainingAcGap.set(gid, Math.max(0, (remainingAcGap.get(gid) || 0) - ag))
           totalAcGain += ag
         }
@@ -1417,7 +1525,7 @@ export function evaluateSitePlan({
       routeStatus: 'unreachable',
     }
     const gClass = gClassByGrid.get(gid) || null
-    const rawDemand = gClass === 'G0' ? null : demandByGridId[gid]
+    const rawDemand = gClass === 'G0' ? null : effectiveDemandByGrid.get(gid)
     const gridDemand = typeof rawDemand === 'number' && Number.isFinite(rawDemand) ? Math.max(0, rawDemand) : 0
 
     const baselineMinutes = typeof base.baselineMinutes === 'number' && Number.isFinite(base.baselineMinutes)
@@ -1452,21 +1560,29 @@ export function evaluateSitePlan({
     if (baselineCovered) {
       status = 'existing_covered'
       existingCoveredGridCount += 1
-      if (gainedOnGrid > 1e-9) {
-        if (resolvedMode === 'capacity_gap') {
-          capacityGapGain += gainedOnGrid
-          if (gClass === 'G2') g2RelievedCount += 1
-        } else {
-          replacementGain += gainedOnGrid
-        }
-      }
     } else if (effectiveReaches) {
       status = 'newly_covered'
       newlyCoveredGridIds.push(gid)
-      blindGain += gainedOnGrid
-      if (gClass === 'G1') g1RelievedCount += 1
     } else {
       uncoveredGridIds.push(gid)
+    }
+    if (gainedOnGrid > 1e-9) {
+      const split = splitGridGainByBlindness({
+        gid,
+        totalDelta: gainedOnGrid,
+        dcDelta: useChannelMatching ? (boundedDcGainByGrid.get(gid) || 0) : 0,
+        acDelta: useChannelMatching ? (boundedAcGainByGrid.get(gid) || 0) : 0,
+        useChannelMatching,
+        resolvedMode,
+        zoneCtx,
+      })
+      blindGain += split.blind
+      capacityGapGain += split.capacityGap
+      replacementGain += split.replacement
+      if (resolvedMode === 'capacity_gap') {
+        if (gClass === 'G1') g1RelievedCount += 1
+        else if (gClass === 'G2') g2RelievedCount += 1
+      }
     }
 
     let effectiveMinutes = baselineMinutes
@@ -2025,10 +2141,26 @@ export function solveConstrainedGreedyMaxCoverage({
 
       const nextPct = totalWeight > 0 ? roundTo((passCoveredWeight / totalWeight) * 100, 1) : 0
       const blind = bestPick.newGrids.filter(gid => !baselineCoveredByGrid.get(gid))
-      const blindGain = hasBoundedCapacity && bestPick.gainsByGrid
-        ? blind.reduce((sum, gid) => sum + (bestPick.gainsByGrid.get(gid) || 0), 0)
-        : blind.reduce((sum, gid) => sum + gapByGrid.get(gid), 0)
-      const nonBlindGain = Math.max(0, bestPick.marginalDemand - blindGain)
+      let blindGain = 0
+      let capacityGapGain = 0
+      let replacementGain = 0
+      for (const gid of bestPick.newGrids) {
+        const delta = hasBoundedCapacity && bestPick.gainsByGrid
+          ? (bestPick.gainsByGrid.get(gid) || 0)
+          : (gapByGrid.get(gid) || 0)
+        const split = splitGridGainByBlindness({
+          gid,
+          totalDelta: delta,
+          dcDelta: hasChannelMatching && bestPick.dcGainsByGrid ? (bestPick.dcGainsByGrid.get(gid) || 0) : 0,
+          acDelta: hasChannelMatching && bestPick.acGainsByGrid ? (bestPick.acGainsByGrid.get(gid) || 0) : 0,
+          useChannelMatching: hasChannelMatching,
+          resolvedMode,
+          zoneCtx,
+        })
+        blindGain += split.blind
+        capacityGapGain += split.capacityGap
+        replacementGain += split.replacement
+      }
       passRounds.push({
         round: roundIdx,
         candidateId: bestPick.candidate.id,
@@ -2039,8 +2171,8 @@ export function solveConstrainedGreedyMaxCoverage({
         marginalGrids: bestPick.newGrids.length,
         newlyCoveredGridIds: blind,
         blindGain: roundTo(blindGain, 6),
-        capacityGapGain: resolvedMode === 'capacity_gap' ? roundTo(nonBlindGain, 6) : 0,
-        replacementGain: resolvedMode === 'capacity_gap' ? 0 : roundTo(nonBlindGain, 6),
+        capacityGapGain: resolvedMode === 'capacity_gap' ? roundTo(capacityGapGain, 6) : 0,
+        replacementGain: resolvedMode === 'capacity_gap' ? 0 : roundTo(replacementGain, 6),
         cumulativeCoveragePct: nextPct,
         remainingGapDemand: roundTo(Math.max(0, totalWeight - passCoveredWeight), 1),
       })
@@ -3165,4 +3297,48 @@ export function buildDistrictDemandServiceGap({
       highDemandThreshold: roundTo(highDemandThreshold, 1),
     },
   }
+}
+
+/**
+ * 跨模块直达新增选址时匹配目标候选点：
+ * - 来自需求分析（携带 focusGridId）：严格匹配该网格内的可行候选点，避免跨格误选中远处站点；
+ * - 来自服务分析（仅携带过载站坐标，无 focusGridId）：在距离阈值内匹配最近的可行候选点。
+ */
+export function findJumpTargetCandidate(
+  candidates = [],
+  { focusGridId = '', coordinates = null, maxDistanceM = 1200 } = {},
+) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return null
+  const feasible = candidates.filter(c => c && c.feasible !== false)
+  if (feasible.length === 0) return null
+
+  const normalizedGridId = String(focusGridId || '').trim()
+  if (normalizedGridId) {
+    const exact = feasible.find(c => String(c.gridId || '') === normalizedGridId)
+    return exact ? { candidate: exact, matchType: 'grid', distanceM: 0 } : null
+  }
+
+  const hasCoords = Array.isArray(coordinates)
+    && coordinates.length >= 2
+    && Number.isFinite(Number(coordinates[0]))
+    && Number.isFinite(Number(coordinates[1]))
+  if (!hasCoords) return null
+
+  const origin = [Number(coordinates[0]), Number(coordinates[1])]
+  const limitM = Number.isFinite(maxDistanceM) && maxDistanceM > 0 ? maxDistanceM : 1200
+  let best = null
+  let minDist = Infinity
+  for (const cand of feasible) {
+    const c = cand.coordinates
+    if (!Array.isArray(c) || c.length < 2) continue
+    const lng = Number(c[0])
+    const lat = Number(c[1])
+    if (!Number.isFinite(lng) || !Number.isFinite(lat)) continue
+    const dist = approxMetersBetween(origin, [lng, lat])
+    if (dist <= limitM && dist < minDist) {
+      minDist = dist
+      best = cand
+    }
+  }
+  return best ? { candidate: best, matchType: 'nearby', distanceM: Math.round(minDist) } : null
 }

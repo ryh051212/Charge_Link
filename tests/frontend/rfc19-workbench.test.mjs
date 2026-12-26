@@ -189,7 +189,11 @@ test('2D 卷帘开启时 DemandGridDrawer 隐藏五类功能构成并清理 acti
   app.mount(root)
   await nextTick()
 
-  // 开启前存在五类功能胶囊，点击激活
+  // 开启前展开「五类功能构成」并点击功能胶囊激活格内 POI
+  const mixFold = flatten(root).find(n => n.tag === 'button' && n.props['data-fold'] === 'mix')
+  assert.ok(mixFold)
+  mixFold.props.onClick()
+  await nextTick()
   const mixChip = flatten(root).find(n => n.tag === 'button' && String(n.props.class).includes('mix-chip'))
   assert.ok(mixChip)
   mixChip.props.onClick()

@@ -398,6 +398,10 @@ export function buildServiceLiveStatusSnapshot({
     dcGuns: selectedStation.dcGuns,
     acGuns: selectedStation.acGuns,
     effectiveGuns: selectedStation.effectiveGuns,
+    dcGunRatedKw: selectedStation.dcGunRatedKw,
+    acGunRatedKw: selectedStation.acGunRatedKw,
+    allocatedVehicles: loads.source === 'network' ? (capacity?.allocatedVehicles ?? null) : null,
+    capacityVehicles: capacity?.capacityVehicles ?? null,
   })
 
   return {

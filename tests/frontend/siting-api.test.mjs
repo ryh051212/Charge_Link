@@ -2,8 +2,11 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
+  abortStationTravel,
   buildGreedySitingPayload,
   buildOptimizeSitingPayload,
+  clearStationTravelCache,
+  fetchStationTravel,
   mergeRemoteGreedyResult,
   mergeRemoteOptimizeResult,
   solveGreedySitingRemote,
@@ -214,4 +217,50 @@ test('buildOptimizeSitingPayload 透传 service_capacity_vehicles（保留 0 与
   assert.equal(merged.comparison.isGreedyOptimal, false)
   assert.equal(merged.comparison.boundedCapacity, true)
   assert.deepEqual(merged.rejectedCandidates, [{ candidateId: 'CN', reasons: ['missing_service_capacity'] }])
+})
+
+test('审计回归 II.1：fetchStationTravel 跨模块共享在途请求与结果缓存，切页不误杀且切区立即取消', async () => {
+  const originalFetch = globalThis.fetch
+  const calls = []
+  globalThis.fetch = (url, { signal }) => new Promise((resolve, reject) => {
+    const entry = {
+      url,
+      signal,
+      send: data => resolve(new Response(JSON.stringify({ stationMinutesByGrid: data }), { status: 200 })),
+    }
+    signal.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })), { once: true })
+    calls.push(entry)
+  })
+
+  try {
+    // 1) 同区同情景并发拉取（模拟快速切页）只触发 1 次底层请求；先离开的页签 abort 自己不影响后进入页签
+    const tabA = new AbortController()
+    const tabB = new AbortController()
+    const pA = fetchStationTravel('weidu', 'weekday_morning', tabA.signal, { epoch: 1 })
+    const pB = fetchStationTravel('weidu', 'weekday_morning', tabB.signal, { epoch: 1 })
+    assert.equal(calls.length, 1)
+
+    tabA.abort()
+    await assert.rejects(pA, err => err?.name === 'AbortError')
+    assert.equal(calls[0].signal.aborted, false)
+
+    calls[0].send({ H1: { S1: 2.5 } })
+    const resB = await pB
+    assert.deepEqual(resB, { H1: { S1: 2.5 } })
+
+    // 2) 再次进入直接命中缓存，不发新请求
+    const resC = await fetchStationTravel('weidu', 'weekday_morning', undefined, { epoch: 1 })
+    assert.deepEqual(resC, { H1: { S1: 2.5 } })
+    assert.equal(calls.length, 1)
+
+    // 3) 切换地区/情景调用 abortStationTravel 立即中止旧在途请求
+    const pOther = fetchStationTravel('other', 'weekday_afternoon', undefined, { epoch: 1 })
+    assert.equal(calls.length, 2)
+    abortStationTravel('other', 'weekday_afternoon', { epoch: 1 })
+    assert.equal(calls[1].signal.aborted, true)
+    await assert.rejects(pOther, err => err?.name === 'AbortError')
+    clearStationTravelCache()
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 })

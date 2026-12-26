@@ -146,9 +146,15 @@ test('图形与胶囊同步选中、切换、反向关闭；空类禁用、切�
   await nextTick()
   const flatten = el => [el, ...el.children.flatMap(flatten)]
   const buttons = name => flatten(root).filter(n => n.tag === 'button' && n.props.class?.split(' ').includes(name))
+  const foldBtn = key => flatten(root).find(n => n.tag === 'button' && n.props['data-fold'] === key)
   const segments = () => buttons('mix-stack-seg')
   const chips = () => buttons('mix-chip')
   const pressed = el => el.props['aria-pressed']
+  // 方案 C 默认折叠「五类功能构成」，点击展开后再联动格内 POI，收起时自动清空高亮
+  assert.equal(segments().length, 0)
+  assert.equal(chips().length, 0)
+  foldBtn('mix').props.onClick()
+  await nextTick()
   assert.equal(segments().length, 2)
   assert.equal(chips().length, 5)
   assert.equal(chips().filter(c => c.props.disabled).length, 3)
@@ -171,6 +177,10 @@ test('图形与胶囊同步选中、切换、反向关闭；空类禁用、切�
   assert.ok(!chips().some(pressed))
   segments()[0].props.onClick()
   assert.equal(pins.size, 1)
+  foldBtn('mix').props.onClick()
+  await nextTick()
+  assert.equal(pins.size, 0)
+  assert.equal(segments().length, 0)
   app.unmount()
   assert.equal(pins.size, 0)
   layers.dispose()

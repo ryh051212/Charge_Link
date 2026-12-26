@@ -671,3 +671,130 @@ def test_capacity_gap_dc_ac_channel_matching_and_conservation():
     assert dc_only_resp.json()["greedy"]["added_covered_demand"] == 0.0
 
 
+def test_audit_single_channel_demand_blind_split_and_all_missing_capacity():
+    """审计回归 I.1 / I.3 / I.6：单通道选址不放大缺口、单通道盲区归因一致、全缺容量排除、有限容量方法名诚实。"""
+    # I.1：G1 快充需求 40、保障率 0.5 → 缺口 20；G2 快充缺口 30；即使误传总需求 100 也不得把 dc_gap=20 放大到 50
+    for g1_demand in (40.0, 100.0):
+        resp = client.post(
+            "/api/siting/optimize",
+            json={
+                "mode": "capacity_gap",
+                "max_stations": 1,
+                "grids": [
+                    {
+                        "grid_id": "G1",
+                        "demand": g1_demand,
+                        "baseline_travel_minutes": 2.0,
+                        "baseline_satisfaction": 0.5,
+                        "is_blind": False,
+                        "dc_gap": 20.0,
+                        "ac_gap": 0.0,
+                    },
+                    {
+                        "grid_id": "G2",
+                        "demand": 30.0,
+                        "baseline_travel_minutes": None,
+                        "baseline_satisfaction": 0.0,
+                        "is_blind": True,
+                        "dc_gap": 30.0,
+                        "ac_gap": 0.0,
+                    },
+                ],
+                "candidates": [
+                    {"candidate_id": "A", "travel_minutes_by_grid": {"G1": 2.0}},
+                    {"candidate_id": "B", "travel_minutes_by_grid": {"G2": 2.0}},
+                ],
+            },
+        )
+        assert resp.status_code == 200
+        greedy = resp.json()["greedy"]
+        assert greedy["selected_candidate_ids"] == ["B"]
+        assert greedy["added_covered_demand"] == 30.0
+
+    # I.3：混合单通道盲区（快充盲区缺 40 + 慢充可达能力缺 20）按通道拆分补盲 40 与能力缺口 20
+    mixed_resp = client.post(
+        "/api/siting/optimize",
+        json={
+            "mode": "capacity_gap",
+            "max_stations": 1,
+            "grids": [
+                {
+                    "grid_id": "H_MIX",
+                    "demand": 100.0,
+                    "baseline_travel_minutes": 2.0,
+                    "baseline_satisfaction": 0.4,
+                    "is_blind": False,
+                    "dc_is_blind": True,
+                    "ac_is_blind": False,
+                    "dc_gap": 40.0,
+                    "ac_gap": 20.0,
+                }
+            ],
+            "candidates": [
+                {
+                    "candidate_id": "C_MIX",
+                    "travel_minutes_by_grid": {"H_MIX": 2.0},
+                    "service_capacity_vehicles": 80.0,
+                    "dc_service_capacity_vehicles": 50.0,
+                    "ac_service_capacity_vehicles": 30.0,
+                }
+            ],
+        },
+    )
+    assert mixed_resp.status_code == 200
+    mixed_data = mixed_resp.json()
+    assert mixed_data["greedy"]["blind_gain"] == 40.0
+    assert mixed_data["greedy"]["capacity_gap_gain"] == 20.0
+    assert mixed_data["exact"]["method"] == "bounded_capacity_greedy"
+    assert mixed_data["exact"]["optimal"] is False
+
+    # I.6：全部候选显式传入 service_capacity_vehicles=None 时全部剔除，不得退回无限容量获益 80
+    all_null_resp = client.post(
+        "/api/siting/optimize",
+        json={
+            "mode": "capacity_gap",
+            "max_stations": 1,
+            "grids": [
+                {
+                    "grid_id": "A",
+                    "demand": 100.0,
+                    "baseline_travel_minutes": 3.0,
+                    "baseline_satisfaction": 0.2,
+                    "is_blind": False,
+                }
+            ],
+            "candidates": [
+                {
+                    "candidate_id": "C_UNK",
+                    "travel_minutes_by_grid": {"A": 2.0},
+                    "service_capacity_vehicles": None,
+                }
+            ],
+        },
+    )
+    assert all_null_resp.status_code == 200
+    all_null = all_null_resp.json()
+    assert all_null["greedy"]["selected_candidate_ids"] == []
+    assert all_null["greedy"]["added_covered_demand"] == 0.0
+    assert all_null["rejected_candidates"] == [{"candidate_id": "C_UNK", "reasons": ["missing_service_capacity"]}]
+
+
+def test_station_travel_backend_caches_same_region_and_scenario(monkeypatch):
+    """审计回归 II.1：同研究区同情景的 /api/site-selection/station-travel 命中后端缓存，不重复跑工作进程。"""
+    site_eval.clear_station_travel_cache()
+    calls = []
+
+    def counting_worker(payload):
+        calls.append(payload)
+        return {"stationMinutesByGrid": {"H001": {"S1": 3.0}}}
+
+    monkeypatch.setattr(site_eval, "_call_worker", counting_worker)
+    r1 = client.get("/api/site-selection/station-travel", params={"region": "weidu", "scenario": "weekday_morning"})
+    r2 = client.get("/api/site-selection/station-travel", params={"region": "weidu", "scenario": "weekday_morning"})
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    assert r1.json() == r2.json()
+    assert len(calls) == 1
+    site_eval.clear_station_travel_cache()
+
+

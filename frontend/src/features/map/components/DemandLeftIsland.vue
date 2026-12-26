@@ -62,9 +62,13 @@ const props = defineProps({
     type: String,
     default: '',
   },
-  curtainOpen: {
-    type: Boolean,
-    default: false,
+  whatIfParams: {
+    type: Object,
+    default: null,
+  },
+  whatIfComparison: {
+    type: Object,
+    default: null,
   },
   autoCollapsed3d: {
     type: Boolean,
@@ -92,9 +96,10 @@ const emit = defineEmits([
   'retry-pois',
   'retry-stations',
   'focus-coords',
-  'toggle-curtain',
   'select-gap-tier',
   'change-map-metric',
+  'update-what-if',
+  'reset-what-if',
   'expand-3d-left',
 ])
 
@@ -116,6 +121,7 @@ const activeTab = ref('overview')
 const collapsed = ref(false)
 const isCollapsed = computed(() => collapsed.value || Boolean(props.autoCollapsed3d))
 const hoveredGapTierId = ref('')
+const whatIfOpen = ref(false)
 const hotGridOpen = ref(false)
 const hotGridToggleRef = ref(null)
 const hotGridDrawerRef = ref(null)
@@ -125,6 +131,21 @@ const activeSuggestionIndex = ref(-1)
 const searchRootRef = ref(null)
 // 需求联动详情默认折叠收起，点击才展开固定需求口径
 const opsPanelOpen = ref(false)
+
+function focusGridById(gridId) {
+  const features = ctx.value?.rawHexGridWgs84?.features
+  if (!gridId || !Array.isArray(features)) return
+  const hit = features.find(f => String(f?.properties?.gridId || '') === String(gridId))
+  if (!hit?.properties) return
+  const p = hit.properties
+  emit('focus-grid', {
+    gridId: String(p.gridId),
+    sideLengthM: typeof p.sideLengthM === 'number' ? p.sideLengthM : null,
+    areaKm2: typeof p.areaKm2 === 'number' ? p.areaKm2 : null,
+    centerLng: typeof p.centerLng === 'number' ? p.centerLng : null,
+    centerLat: typeof p.centerLat === 'number' ? p.centerLat : null,
+  })
+}
 
 // 左侧悬浮岛右边缘调宽
 const customWidth = ref(null)
@@ -190,17 +211,26 @@ function handleHotGridEscape(event) {
 
 watch(activeTab, (nextTab) => {
   if (nextTab === 'balance') {
-    emit('change-map-metric', 'gap')
+    // 保留用户在「供需对照」已选中的「快慢充错配」视图，避免往返「图层参数」时被冲回缺口视图
+    if (props.mapMetric !== 'gap' && props.mapMetric !== 'charge_mix') {
+      emit('change-map-metric', 'gap')
+    }
   } else if (nextTab === 'overview') {
-    emit('change-map-metric', 'index')
+    if (props.mapMetric !== 'index') {
+      emit('change-map-metric', 'index')
+    }
   }
 })
 
 watch([activeTab, collapsed], () => {
   hotGridOpen.value = false
+  priorityGridOpen.value = false
 })
 watch(() => props.autoCollapsed3d, (autoHide) => {
-  if (autoHide) hotGridOpen.value = false
+  if (autoHide) {
+    hotGridOpen.value = false
+    priorityGridOpen.value = false
+  }
 })
 
 function handleExpandIsland() {
@@ -234,7 +264,30 @@ const priorityDemandGrids = computed(() => buildPriorityDemandGrids(
   { limit: 10 },
 ))
 const priorityGridOpen = ref(false)
-const prioritySummary = computed(() => priorityDemandGrids.value.slice(0, 4))
+const prioritySummary = computed(() => priorityDemandGrids.value.slice(0, 3))
+const maxPriorityGap = computed(() => {
+  let max = 0
+  for (const item of priorityDemandGrids.value) {
+    if (Number.isFinite(item?.gapVehicles) && item.gapVehicles > max) {
+      max = item.gapVehicles
+    }
+  }
+  return max
+})
+
+function getPriorityGridBarStyle(item, index) {
+  const max = maxPriorityGap.value
+  const value = item?.gapVehicles
+  const ratio = max > 0 && Number.isFinite(value) ? Math.max(0, Math.min(1, value / max)) : 0
+  const alpha = Math.max(0.06, 0.16 - index * 0.009)
+  const fill = item?.tone === 'red'
+    ? `rgba(220, 38, 38, ${alpha.toFixed(3)})`
+    : `rgba(234, 88, 12, ${alpha.toFixed(3)})`
+  return {
+    '--bar-width': `${(ratio * 100).toFixed(1)}%`,
+    '--bar-fill': fill,
+  }
+}
 
 const maxDemandIndex = computed(() => {
   let max = 0
@@ -453,7 +506,7 @@ const ringStationSubtext = computed(() => {
   return totalSt != null ? `${totalSt} 座在册站` : ''
 })
 
-// ==================== 供需对照 Tab：原位 196px 分段圆环（与 2D 泰森卷帘共用单一数据源） ====================
+// ==================== 供需对照 Tab：与图二「地区数据背景」同款 196px 圆头大圆环 ====================
 const gapTiers = computed(() => props.gapSummary?.tiers || [])
 const positiveGapTiers = computed(() => gapTiers.value.filter(tier => tier.count > 0))
 const singleFullGapTier = computed(() => (
@@ -481,6 +534,22 @@ const gapRingArcs = computed(() => {
 const highlightedGapTier = computed(() => {
   const id = hoveredGapTierId.value || props.activeGapTier
   return id ? gapTiers.value.find(tier => tier.id === id) || null : null
+})
+const defaultGapRingSummary = computed(() => {
+  if (!props.gapSummary?.ready) return null
+  const blind = props.gapSummary.counts?.blind ?? 0
+  const under = props.gapSummary.counts?.underserved ?? 0
+  const total = props.gapSummary.totalGridCount ?? 0
+  if (blind > 0 && under > 0) {
+    return { kicker: '待补强网格', num: blind + under, sub: `盲区 ${blind} · 低供 ${under} / 共 ${total} 格` }
+  }
+  if (blind > 0) {
+    return { kicker: '高需盲区', num: blind, sub: `格 · 共 ${total} 格` }
+  }
+  if (under > 0) {
+    return { kicker: '高需低供', num: under, sub: `格 · 共 ${total} 格` }
+  }
+  return { kicker: '全区分析网格', num: total, sub: '点击分片聚焦首格' }
 })
 
 function formatVehicles(val) {
@@ -907,18 +976,10 @@ function handleHexRangeInput(event) {
       </section>
     </div>
 
-    <!-- Tab 2: 供需对照（统一 E2SFCA/本地快照口径 + 三视角地图着色 + 急需补强榜 + 196px 供需分类大圆环） -->
-    <div v-else-if="activeTab === 'balance'" class="overview-flow">
+    <!-- Tab 2: 供需对照（对齐图二「需求概览」同款设计语言：顶部视角栏 + 横向 3 列急需补强榜与 + 抽屉 + 196px 圆头大圆环与 5 行图例 + 底部双工具钮） -->
+    <div v-else-if="activeTab === 'balance'" class="overview-flow balance-flow">
+      <!-- 顶部视角切换 + 安静口径小字 -->
       <section class="demand-metric-bar" aria-label="供需地图着色视角与口径">
-        <div class="metric-scope-row">
-          <span
-            class="scope-badge"
-            :class="props.gapSummary?.scope === 'e2sfca_10min' ? 'is-network' : 'is-fallback'"
-            :title="props.gapSummary?.scopeLabel || '格内供需快照'"
-          >
-            {{ props.gapSummary?.scope === 'e2sfca_10min' ? '10 分钟双通道 E2SFCA' : (props.gapSummary?.scopeLabel || '格内供需快照') }}
-          </span>
-        </div>
         <div class="metric-seg" role="tablist" aria-label="地图着色视角">
           <button
             v-for="opt in DEMAND_MAP_METRIC_OPTIONS"
@@ -933,81 +994,104 @@ function handleHexRangeInput(event) {
             {{ opt.label }}
           </button>
         </div>
+        <p
+          class="metric-scope-caption"
+          :class="{ 'is-fallback': props.gapSummary?.scope !== 'e2sfca_10min' }"
+          :title="props.gapSummary?.fallbackReason || props.gapSummary?.scopeLabel || '10 分钟双通道 E2SFCA'"
+        >
+          口径：{{ props.gapSummary?.scope === 'e2sfca_10min' ? '10 分钟供需匹配' : '单格本地能力快照' }}
+        </p>
       </section>
 
-      <section class="priority-grid-section" aria-label="急需补强网格 Top10">
+      <!-- 板块 1：急需补强榜（对齐图二「高需求网格」：默认横向三列摘要卡 + 右上角 + 号展开 Top10） -->
+      <section class="hot-grid-section priority-grid-section" aria-labelledby="priority-grid-heading">
         <div class="block-head">
-          <div class="block-title-group">
-            <h3 class="block-title">急需补强榜</h3>
-            <span class="context-pill is-grid">G1→G2</span>
-          </div>
+          <h3 id="priority-grid-heading" class="block-title">急需补强榜</h3>
           <button
-            v-if="priorityDemandGrids.length > 4"
+            v-if="priorityDemandGrids.length > 0"
             type="button"
-            class="priority-toggle-btn"
+            class="hot-grid-toggle"
+            aria-controls="priority-grid-drawer"
             :aria-expanded="priorityGridOpen"
+            :aria-label="priorityGridOpen ? '收起急需补强榜' : `展开急需补强榜全部 ${priorityDemandGrids.length} 格`"
             @click="priorityGridOpen = !priorityGridOpen"
           >
-            {{ priorityGridOpen ? '收起' : `展开 ${priorityDemandGrids.length}` }}
+            <svg viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M3 8h10M8 3v10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            </svg>
           </button>
         </div>
-        <ol v-if="priorityDemandGrids.length" class="priority-grid-list">
-          <li v-for="(item, idx) in (priorityGridOpen ? priorityDemandGrids : prioritySummary)" :key="item.gridId">
+
+        <ol v-if="prioritySummary.length && !priorityGridOpen" class="hot-grid-summary priority-grid-summary">
+          <li v-for="(item, index) in prioritySummary" :key="item.gridId">
             <button
               type="button"
-              class="priority-grid-row"
+              class="hot-grid-summary-btn"
               :aria-current="item.gridId === props.selectedGrid?.gridId ? 'true' : undefined"
+              :title="`${item.gridId}（${item.shortfallTag || item.tagLabel}）· 缺口 ${item.gapVehicles.toFixed(1)} 辆`"
+              :aria-label="`第 ${index + 1} 名，定位 ${item.gridId}，缺口 ${item.gapVehicles.toFixed(1)} 辆`"
               @click="emit('focus-grid', item.gridSummary)"
             >
-              <span class="pg-rank">{{ idx + 1 }}</span>
-              <span class="pg-main">
-                <span class="pg-top">
-                  <strong class="pg-id">{{ item.gridId }}</strong>
-                  <span class="pg-badge" :class="`is-${item.tone}`">{{ item.gClass || item.tagLabel }}</span>
-                  <span v-if="item.shortfallTag" class="pg-shortfall">{{ item.shortfallTag }}</span>
-                </span>
-                <span class="pg-meta">
-                  格内 {{ item.stationCount ?? '—' }} 站
-                  <template v-if="item.reachableStationCount != null"> · 10分可达 {{ item.reachableStationCount }} 站</template>
-                </span>
-              </span>
-              <strong class="pg-gap">缺 {{ item.gapVehicles.toFixed(1) }}<small>辆</small></strong>
+              <span class="hot-grid-summary-id" :title="item.gridId">{{ item.gridId }}</span>
+              <strong class="priority-summary-gap" :class="`is-${item.tone}`">{{ item.gapVehicles.toFixed(1) }}</strong>
             </button>
           </li>
         </ol>
+
+        <div
+          v-if="priorityDemandGrids.length"
+          id="priority-grid-drawer"
+          class="hot-grid-drawer"
+          :class="{ 'is-open': priorityGridOpen }"
+          :inert="!priorityGridOpen"
+          :aria-hidden="!priorityGridOpen"
+        >
+          <div class="hot-grid-content">
+            <div class="hot-grid-columns hot-grid-labels" aria-hidden="true">
+              <span>排名</span><span>网格</span><span>短板</span><span>缺口</span>
+            </div>
+            <ol class="hot-grid-list">
+              <li v-for="(item, index) in priorityDemandGrids" :key="item.gridId">
+                <button
+                  type="button"
+                  class="hot-grid-columns hot-grid-btn"
+                  :class="{ 'is-top3': index < 3 }"
+                  :style="getPriorityGridBarStyle(item, index)"
+                  :aria-current="item.gridId === props.selectedGrid?.gridId ? 'true' : undefined"
+                  :title="`${item.gridId}（${item.gClass || item.tagLabel}）· 格内 ${item.stationCount ?? '—'} 站${item.reachableStationCount != null ? ` · 10分可达 ${item.reachableStationCount} 站` : ''}`"
+                  @click="emit('focus-grid', item.gridSummary)"
+                >
+                  <span class="hot-grid-bar" aria-hidden="true"></span>
+                  <span class="hot-grid-rank">{{ index + 1 }}</span>
+                  <span class="hot-grid-id" :title="item.gridId">{{ item.gridId }}</span>
+                  <span class="hot-grid-zone" :title="item.shortfallTag || item.tagLabel">{{ item.shortfallTag || item.tagLabel }}</span>
+                  <strong class="hot-grid-val priority-row-gap" :class="`is-${item.tone}`">{{ item.gapVehicles.toFixed(1) }}</strong>
+                </button>
+              </li>
+            </ol>
+          </div>
+        </div>
         <p v-else class="hot-grid-status" role="status">
           {{ props.gapSummary?.ready ? '当前情景暂无 G1/G2 急需补强网格（G0 缺失格已排除）' : '正在计算供需缺口…' }}
         </p>
       </section>
 
-      <section class="gap-curtain-card" aria-label="2D 泰森卷帘对照控制">
-        <div class="gap-curtain-head">
-          <strong>S07 10 分钟路网泰森卷帘</strong>
-          <span class="gap-curtain-tag">{{ props.curtainOpen ? '对照中' : '2D 专属' }}</span>
-        </div>
-        <p class="gap-curtain-desc">
-          {{ ctx.is3DMode
-            ? '3D 模式下暂不支持 2D 泰森卷帘，请先切回 2D 平面地图。'
-            : '左屏保留需求热力，右屏对照 S07 10 分钟路网泰森独占块与邻站边界。' }}
-        </p>
-        <button
-          type="button"
-          class="gap-curtain-btn"
-          :class="{ 'is-active': props.curtainOpen }"
-          :disabled="Boolean(ctx.is3DMode)"
-          @click="emit('toggle-curtain')"
-        >
-          {{ props.curtainOpen ? '退出 S07 泰森卷帘' : '开启 S07 泰森卷帘对照' }}
-        </button>
-      </section>
-
+      <!-- 板块 2：供需平衡分类（对齐图二「地区数据背景」：196px 圆头大圆环 + 下方极简 5 行图例） -->
       <section class="editorial-block" aria-label="全区供需分类占比">
         <div class="block-head">
           <div class="block-title-group">
             <h3 class="block-title">供需平衡分类</h3>
             <span v-if="props.activeGapTier" class="context-pill is-grid">已筛选</span>
           </div>
-          <span class="block-subtle-meta">{{ dayTypeLabel }} · {{ timePeriodLabel }}</span>
+          <button
+            v-if="props.activeGapTier"
+            type="button"
+            class="priority-toggle-btn"
+            @click="emit('select-gap-tier', props.activeGapTier)"
+          >
+            清除筛选
+          </button>
+          <span v-else class="block-subtle-meta">{{ dayTypeLabel }} · {{ timePeriodLabel }}</span>
         </div>
 
         <div class="hero-ring-stage">
@@ -1015,11 +1099,33 @@ function handleHexRangeInput(event) {
             class="hero-ring-svg"
             viewBox="0 0 216 216"
             role="img"
-            aria-label="全区网格供需对照五类占比圆环"
+            aria-label="全区网格供需对照分类占比圆环"
           >
-            <circle :cx="RING_CX" :cy="RING_CY" r="98" fill="none" stroke="rgba(15, 23, 42, 0.055)" stroke-width="1" stroke-dasharray="2 4" />
-            <circle :cx="RING_CX" :cy="RING_CY" :r="RING_R" fill="none" stroke="rgba(15, 23, 42, 0.055)" stroke-width="13.5" />
-            <circle :cx="RING_CX" :cy="RING_CY" r="65" fill="rgba(255, 255, 255, 0.34)" stroke="rgba(255, 255, 255, 0.72)" stroke-width="1" />
+            <circle
+              :cx="RING_CX"
+              :cy="RING_CY"
+              r="98"
+              fill="none"
+              stroke="rgba(15, 23, 42, 0.055)"
+              stroke-width="1"
+              stroke-dasharray="2 4"
+            />
+            <circle
+              :cx="RING_CX"
+              :cy="RING_CY"
+              :r="RING_R"
+              fill="none"
+              stroke="rgba(15, 23, 42, 0.055)"
+              stroke-width="13.5"
+            />
+            <circle
+              :cx="RING_CX"
+              :cy="RING_CY"
+              r="65"
+              fill="rgba(255, 255, 255, 0.34)"
+              stroke="rgba(255, 255, 255, 0.72)"
+              stroke-width="1"
+            />
 
             <circle
               v-if="singleFullGapTier"
@@ -1069,10 +1175,10 @@ function handleHexRangeInput(event) {
               <strong class="ring-num">{{ highlightedGapTier.count }}<small>格</small></strong>
               <span class="ring-sub">占 {{ highlightedGapTier.sharePct.toFixed(1) }}%</span>
             </template>
-            <template v-else>
-              <span class="ring-kicker">全区分析网格</span>
-              <strong class="ring-num">{{ props.gapSummary.totalGridCount }}</strong>
-              <span class="ring-sub">点击分片聚焦首格</span>
+            <template v-else-if="defaultGapRingSummary">
+              <span class="ring-kicker">{{ defaultGapRingSummary.kicker }}</span>
+              <strong class="ring-num">{{ defaultGapRingSummary.num }}</strong>
+              <span class="ring-sub">{{ defaultGapRingSummary.sub }}</span>
             </template>
           </div>
         </div>
@@ -1101,6 +1207,114 @@ function handleHexRangeInput(event) {
             </span>
           </li>
         </ul>
+      </section>
+
+      <!-- 底部辅助工具区：单行折叠 What-If 推演入口 -->
+      <section class="balance-block balance-tools-section" aria-label="情景推演工具">
+        <button
+          type="button"
+          class="whatif-fold-btn"
+          :class="{ 'is-active': whatIfOpen || Boolean(props.whatIfComparison) }"
+          :aria-expanded="whatIfOpen"
+          aria-label="What-If 情景推演"
+          @click="whatIfOpen = !whatIfOpen"
+        >
+          <span class="whatif-fold-left">
+            <i v-if="props.whatIfComparison" class="tool-active-dot is-warn" aria-hidden="true"></i>
+            <span>What-If 情景推演</span>
+          </span>
+          <span class="whatif-fold-right">
+            <span v-if="props.whatIfComparison && !whatIfOpen" class="whatif-status-text">推演中</span>
+            <span class="whatif-fold-action">{{ whatIfOpen ? '收起' : '展开' }}</span>
+          </span>
+        </button>
+
+        <div v-if="whatIfOpen" class="balance-tool-drawer" aria-label="What-If 情景推演沙盘">
+          <div class="whatif-drawer-head">
+            <strong>情景参数</strong>
+            <span v-if="props.whatIfComparison" class="whatif-status-text">推演中</span>
+          </div>
+          <p class="whatif-scope-note" title="使用固定基线 P75 门槛作为高需判定阈值">
+            隔离沙盘 · 固定基线高需门槛，不影响服务监控与新增选址基线。
+          </p>
+
+          <label class="whatif-slider-row">
+            <span class="ws-top">
+              <span>EV 保有量倍率</span>
+              <strong>{{ Number(props.whatIfParams?.evMultiplier ?? 1).toFixed(2) }}×</strong>
+            </span>
+            <input
+              type="range"
+              min="0.8"
+              max="2.5"
+              step="0.05"
+              :value="props.whatIfParams?.evMultiplier ?? 1"
+              @input="emit('update-what-if', { evMultiplier: Number($event.target.value) })"
+            />
+          </label>
+
+          <label class="whatif-slider-row">
+            <span class="ws-top">
+              <span>公共桩依赖系数</span>
+              <strong>{{ Number(props.whatIfParams?.publicChargeFactor ?? 1).toFixed(2) }}×</strong>
+            </span>
+            <input
+              type="range"
+              min="0.7"
+              max="1.3"
+              step="0.05"
+              :value="props.whatIfParams?.publicChargeFactor ?? 1"
+              @input="emit('update-what-if', { publicChargeFactor: Number($event.target.value) })"
+            />
+          </label>
+
+          <label class="whatif-slider-row">
+            <span class="ws-top">
+              <span title="对应模型快充需求占比偏移参数 Δα_DC">快充占比偏移（慢充兜底 ≥15%）</span>
+              <strong>{{ (props.whatIfParams?.dcShareDeltaPct ?? 0) > 0 ? `+${props.whatIfParams.dcShareDeltaPct}%` : `${props.whatIfParams?.dcShareDeltaPct ?? 0}%` }}</strong>
+            </span>
+            <input
+              type="range"
+              min="-20"
+              max="20"
+              step="5"
+              :value="props.whatIfParams?.dcShareDeltaPct ?? 0"
+              @input="emit('update-what-if', { dcShareDeltaPct: Number($event.target.value) })"
+            />
+          </label>
+
+          <div v-if="props.whatIfComparison" class="whatif-diff-box">
+            <div class="whatif-diff-row">
+              <span>新增总缺口</span>
+              <strong :class="(props.whatIfComparison.addedGapVehicles ?? 0) > 0 ? 'is-danger' : ''">
+                {{ props.whatIfComparison.addedGapVehicles != null
+                  ? `${props.whatIfComparison.addedGapVehicles > 0 ? '+' : ''}${props.whatIfComparison.addedGapVehicles.toFixed(1)} 辆`
+                  : '—' }}
+              </strong>
+            </div>
+            <div class="whatif-diff-row">
+              <span title="G4/G5（基本满足/富余）转为 G1/G2（盲区/高需缺口）">由达标转为紧张</span>
+              <strong :class="props.whatIfComparison.degradedGrids.length > 0 ? 'is-danger' : ''">
+                {{ props.whatIfComparison.degradedGrids.length }} 格
+              </strong>
+            </div>
+            <div v-if="props.whatIfComparison.degradedGrids.length > 0" class="whatif-degraded-chips">
+              <button
+                v-for="g in props.whatIfComparison.degradedGrids.slice(0, 6)"
+                :key="g.gridId"
+                type="button"
+                class="whatif-degraded-chip"
+                :title="`点击定位网格 ${g.gridId}（${g.baselineGClass} → ${g.whatIfGClass}）`"
+                @click="focusGridById(g.gridId)"
+              >
+                {{ g.gridId }} · {{ g.whatIfGClass }}
+              </button>
+            </div>
+            <button type="button" class="whatif-reset-btn" @click="emit('reset-what-if')">
+              一键重置回基线
+            </button>
+          </div>
+        </div>
       </section>
     </div>
 
@@ -1306,70 +1520,13 @@ function handleHexRangeInput(event) {
   color: var(--text-secondary, #64748b);
 }
 
-.gap-curtain-card {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 10px 11px;
-  border-radius: 10px;
-  border: 1px solid rgba(109, 40, 217, 0.2);
-  background: rgba(109, 40, 217, 0.05);
-}
-
-.gap-curtain-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--text-primary, #0f172a);
-}
-
-.gap-curtain-tag {
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: rgba(109, 40, 217, 0.12);
-  color: #6d28d9;
-  font-size: 10px;
-  font-weight: 700;
-}
-
-.gap-curtain-desc {
-  margin: 0;
-  font-size: 10.8px;
-  line-height: 1.45;
-  color: var(--text-secondary, #64748b);
-}
-
-.gap-curtain-btn {
-  height: 30px;
-  border-radius: 8px;
-  border: 1px solid rgba(109, 40, 217, 0.34);
-  background: #6d28d9;
-  color: #ffffff;
-  font-size: 11.5px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background-color 200ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease;
-}
-
-.gap-curtain-btn.is-active {
-  background: rgba(109, 40, 217, 0.14);
-  color: #6d28d9;
-}
-
-.gap-curtain-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
 .ring-arc.is-clickable,
 .clean-legend-row.is-clickable {
   cursor: pointer;
 }
 
 .clean-legend-row.is-selected-tier {
-  background: rgba(109, 40, 217, 0.08);
+  background: rgba(37, 99, 235, 0.1);
   border-radius: 6px;
 }
 
@@ -2404,81 +2561,41 @@ function handleHexRangeInput(event) {
   color: #93c5fd;
 }
 
-:global(:root[data-theme='dark']) .gap-curtain-card {
-  background: rgba(139, 92, 246, 0.12);
-  border-color: rgba(167, 139, 250, 0.28);
-}
-
-:global(:root[data-theme='dark']) .gap-curtain-head {
-  color: #f1f5f9;
-}
-
-:global(:root[data-theme='dark']) .gap-curtain-tag {
-  background: rgba(167, 139, 250, 0.22);
-  color: #ddd6fe;
-}
-
-:global(:root[data-theme='dark']) .gap-curtain-btn.is-active {
-  background: rgba(167, 139, 250, 0.24);
-  color: #ddd6fe;
-}
-
-:global(:root[data-theme='dark']) .clean-legend-row.is-selected-tier {
-  background: rgba(167, 139, 250, 0.16);
+/* 供需对照 Tab（对齐图二「需求概览」同款设计语言） */
+.balance-flow {
+  gap: 12px;
 }
 
 .demand-metric-bar {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 8px 10px;
-  border-radius: 10px;
-  background: rgba(15, 23, 42, 0.03);
-  border: 1px solid rgba(15, 23, 42, 0.06);
-}
-
-.metric-scope-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-
-.scope-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 7px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 600;
-  line-height: 1.4;
-}
-
-.scope-badge.is-network {
-  background: rgba(37, 99, 235, 0.12);
-  color: #1d4ed8;
-}
-
-.scope-badge.is-fallback {
-  background: rgba(217, 119, 6, 0.14);
-  color: #b45309;
+  gap: 5px;
 }
 
 .metric-seg {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
-  gap: 4px;
+  gap: 3px;
+  padding: 2.5px;
+  border-radius: 9px;
+  background: rgba(15, 23, 42, 0.045);
+  border: 1px solid rgba(15, 23, 42, 0.06);
 }
 
 .metric-seg-btn {
-  padding: 4px 6px;
-  border: 1px solid transparent;
+  padding: 4.5px 6px;
+  border: none;
   border-radius: 7px;
-  background: rgba(255, 255, 255, 0.65);
-  color: #475569;
+  background: transparent;
+  color: #64748b;
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.metric-seg-btn:hover {
+  color: #0f172a;
 }
 
 .metric-seg-btn.is-active {
@@ -2486,145 +2603,261 @@ function handleHexRangeInput(event) {
   color: #ffffff;
 }
 
-.priority-grid-section {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+.metric-scope-caption {
+  margin: 0;
+  font-size: 10.5px;
+  color: #64748b;
+  line-height: 1.35;
+}
+
+.metric-scope-caption.is-fallback {
+  color: #b45309;
+}
+
+.priority-summary-gap,
+.priority-row-gap {
+  color: #c2410c;
+}
+
+.priority-summary-gap.is-red,
+.priority-row-gap.is-red {
+  color: #dc2626;
 }
 
 .priority-toggle-btn {
   border: none;
   background: transparent;
-  color: #2563eb;
+  color: var(--accent, #2563eb);
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
-  padding: 2px 4px;
+  padding: 1px 2px;
 }
 
-.priority-grid-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
+.priority-toggle-btn:hover {
+  text-decoration: underline;
+}
+
+.balance-block {
   display: flex;
   flex-direction: column;
+  gap: 7px;
+  padding-top: 10px;
+  border-top: 1px solid var(--felt-border-subtle, rgba(15, 23, 42, 0.07));
+}
+
+.whatif-fold-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  background: rgba(255, 255, 255, 0.52);
+  color: var(--text-primary, #334155);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+
+.whatif-fold-btn:hover {
+  background: rgba(255, 255, 255, 0.85);
+  border-color: rgba(15, 23, 42, 0.18);
+}
+
+.whatif-fold-btn.is-active {
+  border-color: rgba(37, 99, 235, 0.35);
+  background: rgba(37, 99, 235, 0.06);
+  color: #1d4ed8;
+}
+
+.whatif-fold-left,
+.whatif-fold-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.whatif-fold-action {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted, #64748b);
+}
+
+.tool-active-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #2563eb;
+  flex-shrink: 0;
+}
+
+.tool-active-dot.is-warn {
+  background: #dc2626;
+}
+
+.balance-tool-drawer {
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  background: rgba(248, 250, 252, 0.72);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.whatif-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-primary, #0f172a);
+}
+
+.whatif-status-text {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #dc2626;
+}
+
+.whatif-scope-note {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--text-secondary, #475569);
+}
+
+.whatif-slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--text-secondary, #334155);
+}
+
+.whatif-slider-row .ws-top {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.whatif-slider-row input[type='range'] {
+  width: 100%;
+  accent-color: #2563eb;
+}
+
+.whatif-diff-box {
+  border-top: 1px dashed rgba(148, 163, 184, 0.32);
+  padding-top: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.whatif-diff-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-secondary, #475569);
+}
+
+.whatif-diff-row strong.is-danger {
+  color: #dc2626;
+}
+
+.whatif-degraded-chips {
+  display: flex;
+  flex-wrap: wrap;
   gap: 4px;
 }
 
-.priority-grid-row {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 8px;
-  border: 1px solid rgba(15, 23, 42, 0.06);
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.6);
-  text-align: left;
+.whatif-degraded-chip {
+  border: 1px dashed rgba(220, 38, 38, 0.55);
+  background: rgba(254, 226, 226, 0.72);
+  color: #b91c1c;
+  border-radius: 6px;
+  padding: 2px 6px;
+  font-size: 10.5px;
+  font-weight: 600;
   cursor: pointer;
 }
 
-.priority-grid-row:hover,
-.priority-grid-row[aria-current='true'] {
-  border-color: rgba(37, 99, 235, 0.35);
-  background: rgba(37, 99, 235, 0.06);
-}
-
-.pg-rank {
-  width: 16px;
+.whatif-reset-btn {
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: #ffffff;
+  color: #334155;
+  border-radius: 7px;
+  padding: 4px 8px;
   font-size: 11px;
-  font-weight: 700;
-  color: #64748b;
-  text-align: center;
-  flex: none;
-}
-
-.pg-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.pg-top {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex-wrap: wrap;
-}
-
-.pg-id {
-  font-size: 12px;
-  color: #0f172a;
-}
-
-.pg-badge {
-  padding: 1px 5px;
-  border-radius: 4px;
-  font-size: 10px;
   font-weight: 600;
+  cursor: pointer;
 }
 
-.pg-badge.is-orange {
-  background: rgba(234, 88, 12, 0.14);
-  color: #c2410c;
+:global(:root[data-theme='dark']) .clean-legend-row.is-selected-tier {
+  background: rgba(59, 130, 246, 0.2);
 }
 
-.pg-badge.is-red {
-  background: rgba(220, 38, 38, 0.14);
-  color: #b91c1c;
-}
-
-.pg-shortfall {
-  font-size: 10px;
-  color: #4f46e5;
-  font-weight: 600;
-}
-
-.pg-meta {
-  font-size: 10.5px;
-  color: #64748b;
-}
-
-.pg-gap {
-  font-size: 12px;
-  color: #b91c1c;
-  white-space: nowrap;
-}
-
-.pg-gap small {
-  font-size: 10px;
-  font-weight: 500;
-  margin-left: 1px;
-}
-
-:global(:root[data-theme='dark']) .demand-metric-bar {
-  background: rgba(255, 255, 255, 0.04);
+:global(:root[data-theme='dark']) .metric-seg {
+  background: rgba(255, 255, 255, 0.05);
   border-color: rgba(255, 255, 255, 0.08);
 }
 
 :global(:root[data-theme='dark']) .metric-seg-btn {
-  background: rgba(255, 255, 255, 0.06);
-  color: #cbd5e1;
+  color: #94a3b8;
 }
 
-:global(:root[data-theme='dark']) .priority-grid-row {
-  background: rgba(255, 255, 255, 0.04);
-  border-color: rgba(255, 255, 255, 0.08);
-}
-
-:global(:root[data-theme='dark']) .pg-id {
+:global(:root[data-theme='dark']) .metric-seg-btn:hover {
   color: #f1f5f9;
 }
 
-:global(:root[data-theme='dark']) .scope-badge.is-network {
-  background: rgba(59, 130, 246, 0.22);
+:global(:root[data-theme='dark']) .metric-scope-caption {
+  color: #94a3b8;
+}
+
+:global(:root[data-theme='dark']) .metric-scope-caption.is-fallback {
+  color: #fbbf24;
+}
+
+:global(:root[data-theme='dark']) .priority-summary-gap,
+:global(:root[data-theme='dark']) .priority-row-gap {
+  color: #fb923c;
+}
+
+:global(:root[data-theme='dark']) .priority-summary-gap.is-red,
+:global(:root[data-theme='dark']) .priority-row-gap.is-red {
+  color: #f87171;
+}
+
+:global(:root[data-theme='dark']) .whatif-fold-btn {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.1);
+  color: #cbd5e1;
+}
+
+:global(:root[data-theme='dark']) .whatif-fold-btn.is-active {
+  background: rgba(59, 130, 246, 0.16);
+  border-color: rgba(96, 165, 250, 0.4);
   color: #93c5fd;
 }
 
-:global(:root[data-theme='dark']) .scope-badge.is-fallback {
-  background: rgba(245, 158, 11, 0.22);
-  color: #fcd34d;
+:global(:root[data-theme='dark']) .balance-tool-drawer {
+  background: rgba(30, 41, 59, 0.65);
+  border-color: rgba(148, 163, 184, 0.18);
+  color: #cbd5e1;
+}
+
+:global(:root[data-theme='dark']) .whatif-drawer-head,
+:global(:root[data-theme='dark']) .whatif-slider-row {
+  color: #e2e8f0;
+}
+
+:global(:root[data-theme='dark']) .whatif-reset-btn {
+  background: rgba(30, 41, 59, 0.9);
+  color: #e2e8f0;
 }
 </style>

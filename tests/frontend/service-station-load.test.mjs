@@ -27,36 +27,74 @@ const options = {
   stationMinutesByGrid: { H1: { A: 2, B: 3, C: 2, D: 0 }, H2: { A: 10.01, B: null, C: -1 } },
 }
 
-test('同档 0–3 分等权分配不重算（4/20 枪各分 30 辆，负荷 125%/25%），跨档按 E2SFCA 距离衰减并输出 Sat/Gap', () => {
+test('同档 0–3 分按容量加权分流（4/20 枪分别承接 10/50 辆，同负荷 41.7%），跨档按容量×距离衰减并保持守恒', () => {
   const stationLoads = computeStationServiceLoads(options)
   assert.equal(stationLoads.source, 'network')
   assert.equal(stationLoads.unassignedVehicles, 12)
   assert.equal(stationLoads.twoStepAccess.summary.conserved, true)
   const [a, b, c, d] = stationLoads.byId.values()
-  assert.deepEqual([a.allocatedVehicles, b.allocatedVehicles], [30, 30])
+  assert.ok(Math.abs(a.allocatedVehicles - 10) < 1e-6)
+  assert.ok(Math.abs(b.allocatedVehicles - 50) < 1e-6)
   assert.deepEqual([a.capacityVehicles, b.capacityVehicles], [24, 120])
-  assert.deepEqual([a.loadPct, b.loadPct], [125, 25])
+  assert.ok(Math.abs(a.loadPct - (10 / 24) * 100) < 1e-6)
+  assert.ok(Math.abs(b.loadPct - (50 / 120) * 100) < 1e-6)
   assert.deepEqual([c.capacityVehicles, d.capacityVehicles], [0, null])
   for (const selectedStation of options.stations) {
     const snapshot = buildServiceLiveStatusSnapshot({ ...options, stationLoads, selectedStation })
     const curve = buildService24hAnalytics({ ...options, stationLoads, selectedStation, scope: 'station' })
     assert.equal(snapshot.currentLoadPct, stationLoads.byId.get(selectedStation.id).loadPct)
     assert.equal(curve.hours[9].loadPct, snapshot.currentLoadPct)
-    if (selectedStation === small) assert.ok(curve.yMax >= 125)
   }
-  const alert = buildMonitoringAlerts({ ...options, stationLoads }).items[0]
+
+  // 真实超载样例（H1=180 超过两站合计容量 144 → 125%）：验证预警榜单与曲线 yMax 上限
+  const overloadedOptions = {
+    ...options,
+    demandSnapshot: {
+      dayType: 'weekday', timePeriod: 'morning', poisLoaded: true,
+      detailsByGridId: new Map([
+        ['H1', { estimatedChargingVehicles: 180, dcDemandVehicles: 180, acDemandVehicles: 0 }],
+        ['H2', { estimatedChargingVehicles: 12, dcDemandVehicles: 12, acDemandVehicles: 0 }],
+      ]),
+    },
+  }
+  const overloadedLoads = computeStationServiceLoads(overloadedOptions)
+  assert.ok(Math.abs(overloadedLoads.byId.get('A').allocatedVehicles - 30) < 1e-6)
+  assert.ok(Math.abs(overloadedLoads.byId.get('A').loadPct - 125) < 1e-6)
+  const curveOver = buildService24hAnalytics({ ...overloadedOptions, stationLoads: overloadedLoads, selectedStation: small, scope: 'station' })
+  assert.ok(curveOver.yMax >= 125)
+  const alert = buildMonitoringAlerts({ ...overloadedOptions, stationLoads: overloadedLoads }).items[0]
   assert.equal(alert.station.id, 'A')
   assert.match(alert.statusText, /125%/)
 
-  // 跨档验证（E-4）：A 距 10 分（G=0.35）vs B 距 3 分（G=1.00），总权重 1.35，近站 B 分担更多且总量守恒 = 60
+  // 审计双站反例：100 辆快充到两站均 2 分，大站 100 辆 vs 小站 10 辆 → 负荷均 90.9%（不放大小站到 500%），网格已服务 100 辆
+  const bigStation = { ...small, id: 'BIG', name: '百辆大站', dcGuns: 100, effectiveGuns: 100, installedPowerKw: 10000, siteCapacityLimitKw: 10000 }
+  const tinyStation = { ...small, id: 'TINY', name: '十辆小站', dcGuns: 10, effectiveGuns: 10, installedPowerKw: 1000, siteCapacityLimitKw: 1000 }
+  const auditPair = computeStationServiceLoads({
+    stations: [bigStation, tinyStation],
+    utilizationFactor: 35 / 360, // 使每枪单时段容量 = 1 辆，BIG=100, TINY=10
+    demandSnapshot: {
+      dayType: 'weekday', timePeriod: 'morning', poisLoaded: true,
+      detailsByGridId: new Map([['H1', { estimatedChargingVehicles: 100, dcDemandVehicles: 100, acDemandVehicles: 0 }]]),
+    },
+    stationMinutesByGrid: { H1: { BIG: 2, TINY: 2 } },
+  })
+  const bigLoad = auditPair.byId.get('BIG')
+  const tinyLoad = auditPair.byId.get('TINY')
+  assert.ok(Math.abs(bigLoad.loadPct - (100 / 110) * 100) < 1e-4)
+  assert.ok(Math.abs(tinyLoad.loadPct - (100 / 110) * 100) < 1e-4)
+  assert.ok(tinyLoad.loadPct < 100, '小站不应被放大为 500% 极端过载')
+  assert.ok(Math.abs(auditPair.twoStepAccess.gridById.get('H1').servedVehicles - 100) < 1e-6)
+
+  // 跨档验证（E-4）：A 距 10 分（G=0.35, S=24）vs B 距 3 分（G=1.00, S=120），按 S×G 分流且总量守恒 = 60
   const decayed = computeStationServiceLoads({
     ...options,
     stationMinutesByGrid: { H1: { A: 10, B: 3, C: 2, D: 0 }, H2: { A: 10.01 } },
   })
   const dA = decayed.byId.get('A')
   const dB = decayed.byId.get('B')
-  assert.ok(Math.abs(dA.allocatedVehicles - (60 * 0.35) / 1.35) < 1e-6)
-  assert.ok(Math.abs(dB.allocatedVehicles - (60 * 1.0) / 1.35) < 1e-6)
+  const totalAttr = 24 * 0.35 + 120 * 1.0
+  assert.ok(Math.abs(dA.allocatedVehicles - (60 * 24 * 0.35) / totalAttr) < 1e-6)
+  assert.ok(Math.abs(dB.allocatedVehicles - (60 * 120 * 1.0) / totalAttr) < 1e-6)
   assert.ok(Math.abs(dA.allocatedVehicles + dB.allocatedVehicles - 60) < 1e-6)
   assert.equal(decayed.twoStepAccess.gridById.get('H2').isBlind, true)
   assert.equal(decayed.twoStepAccess.summary.conserved, true)
@@ -72,7 +110,7 @@ test('同档 0–3 分等权分配不重算（4/20 枪各分 30 辆，负荷 125
     },
     stationMinutesByGrid: { H1: { A: 2, B: 2 } },
   })
-  assert.equal(dualMix.byId.get('A').dcAllocatedVehicles, 20)
+  assert.ok(Math.abs(dualMix.byId.get('A').dcAllocatedVehicles - (40 * 24) / 144) < 1e-6)
   assert.equal(dualMix.byId.get('A').acAllocatedVehicles, null)
   assert.equal(dualMix.twoStepAccess.gridById.get('H1').gapAc, 20)
 })
@@ -122,7 +160,7 @@ test('基准分析网格与分区路网同情景；切区取消旧请求，迟�
   await new Promise(resolve => setImmediate(resolve))
   requests[0].send({ H1: { B: 1 } })
   await new Promise(resolve => setImmediate(resolve))
-  assert.equal(loads.value.byId.get('A').allocatedVehicles, 30)
+  assert.ok(Math.abs(loads.value.byId.get('A').allocatedVehicles - (60 * 12) / 132) < 1e-6)
   assert.equal(loads.value.byId.get('A').capacityBreakdown.reliabilityFactor, 0.5)
   activeTab.value = 'demand'
   await nextTick()
@@ -137,7 +175,7 @@ async function mountDrawer(t, current, data = options) {
   const code = content.replace(/from ['"]([^'"]+)['"]/g, (_, path) => {
     if (/\.(vue|jpg)$/.test(path)) return "from 'data:text/javascript,export default null'"
     if (path.endsWith('/publicReflowApi.js')) {
-      return "from 'data:text/javascript,export const fetchStationCrowdSummary=async()=>null,fetchStationEntranceMeta=null,updateStationEntranceMeta=null'"
+      return "from 'data:text/javascript,export const fetchStationEntranceMeta=null,updateStationEntranceMeta=null'"
     }
     return `from '${path.startsWith('.') ? new URL(path, file).href : import.meta.resolve(path)}'`
   })
@@ -182,8 +220,18 @@ test('抽屉标注全区降级来源和估算枪数，已知闭站显示零能�
 })
 
 test('有效服务能力明细默认单行，展开/折叠、超载数值与进度条、切站复位和缺失降级', async t => {
+  const overloadData = {
+    ...options,
+    demandSnapshot: {
+      dayType: 'weekday', timePeriod: 'morning', poisLoaded: true,
+      detailsByGridId: new Map([
+        ['H1', { estimatedChargingVehicles: 180, dcDemandVehicles: 180, acDemandVehicles: 0 }],
+        ['H2', { estimatedChargingVehicles: 12, dcDemandVehicles: 12, acDemandVehicles: 0 }],
+      ]),
+    },
+  }
   const current = ref(small)
-  const find = await mountDrawer(t, current)
+  const find = await mountDrawer(t, current, overloadData)
   const summary = () => find('capacity-summary')
   const toggle = async () => { summary().props.onClick(); await nextTick() }
   assert.equal(summary().props['aria-expanded'], false)

@@ -5,6 +5,7 @@ import {
   computeDualChannelTwoStepAccess,
   computeTwoStepAccess,
   e2sfcaWeight,
+  hasMatchingGridRoutes,
   percentileThreshold,
 } from '../../frontend/src/features/service/models/twoStepAccess.js'
 import { computeStationServiceCapacity } from '../../frontend/src/features/service/models/serviceCapacity.js'
@@ -272,4 +273,35 @@ test('快充 DC × 慢充 AC 双通道 E2SFCA：互不虚抵、功率折算严�
   assert.equal(mixedStation.chargeMode, 'mixed')
   assert.equal(mixedStation.dcGunCount, 6)
   assert.equal(mixedStation.acGunCount, 6)
+})
+
+test('审计回归 I.4：区分合法稀疏矩阵、真实空行盲区与跨版本错配，未匹配网格归 G0 不误判盲区', () => {
+  const grids = new Map([
+    ['H1', { estimatedChargingVehicles: 50, dcDemandVehicles: 30, acDemandVehicles: 20 }],
+    ['H2', { estimatedChargingVehicles: 100, dcDemandVehicles: 60, acDemandVehicles: 40 }],
+  ])
+  const stations = [{ stationId: 'S1', dcCapacityVehicles: 50, acCapacityVehicles: 50 }]
+
+  // 1) 合法稀疏矩阵（仅含 H1，无外来脏 ID）：匹配校验通过，但缺少矩阵行的 H2 归 G0（路网未匹配），不误判 G1 盲区
+  const sparseRoutes = { H1: { S1: 2.0 } }
+  assert.equal(hasMatchingGridRoutes(grids, sparseRoutes), true)
+  const sparseRes = computeDualChannelTwoStepAccess({ grids, stations, stationMinutesByGrid: sparseRoutes })
+  assert.equal(sparseRes.gridById.get('H1').gClass, 'G4')
+  const h2Sparse = sparseRes.gridById.get('H2')
+  assert.equal(h2Sparse.gClass, 'G0')
+  assert.equal(h2Sparse.missingRoute, true)
+  assert.equal(h2Sparse.isBlind, false)
+  assert.equal(h2Sparse.gapVehicles, null)
+
+  // 2) 显式空行（H2: {} 表示已吸附且真实无可达站）：H2 正确识别为 G1 盲区
+  const explicitEmpty = { H1: { S1: 2.0 }, H2: {} }
+  assert.equal(hasMatchingGridRoutes(grids, explicitEmpty), true)
+  const emptyRes = computeDualChannelTwoStepAccess({ grids, stations, stationMinutesByGrid: explicitEmpty })
+  assert.equal(emptyRes.gridById.get('H2').gClass, 'G1')
+  assert.equal(emptyRes.gridById.get('H2').isBlind, true)
+  assert.equal(emptyRes.gridById.get('H2').missingRoute, false)
+
+  // 3) 混入其他版本网格 ID 的矩阵：校验必须拒绝（返回 false）
+  const foreignMixed = { H1: { S1: 2.0 }, OTHER_V2_GRID: { S1: 2.0 } }
+  assert.equal(hasMatchingGridRoutes(grids, foreignMixed), false)
 })

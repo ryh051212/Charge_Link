@@ -103,12 +103,14 @@ test('第二批 · 排队反馈默认关闭；开启后保持纯车程 10 分钟
   const demandSnapshot = {
     dayType: 'weekday', timePeriod: 'morning', poisLoaded: true,
     detailsByGridId: new Map([
+      // H0 仅能到达小站 A 使其形成真实高负荷，H1 同时可达 A 与空闲大站 B 用于验证排队分流
+      ['H0', { estimatedChargingVehicles: 30, dcDemandVehicles: 30, acDemandVehicles: 0 }],
       ['H1', { estimatedChargingVehicles: 80, dcDemandVehicles: 80, acDemandVehicles: 0 }],
     ]),
   }
-  const routes = { H1: { A: 3.0, B: 3.0 } }
+  const routes = { H0: { A: 2.0 }, H1: { A: 3.0, B: 3.0 } }
 
-  // 默认关闭排队反馈
+  // 默认关闭排队反馈：H1 按容量加权分流（24:120 = 1:5），A 合计 30 + 80/6，B 合计 80*5/6
   const off = computeStationServiceLoads({
     stations: [stBusy, stFree],
     utilizationFactor: 35 / 60,
@@ -116,10 +118,10 @@ test('第二批 · 排队反馈默认关闭；开启后保持纯车程 10 分钟
     stationMinutesByGrid: routes,
   })
   assert.equal(off.queueFeedbackApplied, false)
-  assert.equal(off.byId.get('A').allocatedVehicles, 40)
-  assert.equal(off.byId.get('B').allocatedVehicles, 40)
+  assert.ok(Math.abs(off.byId.get('A').allocatedVehicles - (30 + 80 / 6)) < 1e-6)
+  assert.ok(Math.abs(off.byId.get('B').allocatedVehicles - (80 * 5) / 6) < 1e-6)
 
-  // 开启可选单轮排队反馈：A 高负荷触发排队，部分需求向 B 分流，且即使 A 排队 > 7 分（3+8=11>10）仍保持路网可达
+  // 开启可选单轮排队反馈：A 高负荷触发排队，H1 部分需求向 B 分流，且总量 110 严格守恒
   const on = computeStationServiceLoads({
     stations: [stBusy, stFree],
     utilizationFactor: 35 / 60,
@@ -130,7 +132,7 @@ test('第二批 · 排队反馈默认关闭；开启后保持纯车程 10 分钟
   assert.equal(on.queueFeedbackApplied, true)
   assert.ok(on.byId.get('A').allocatedVehicles < off.byId.get('A').allocatedVehicles)
   assert.ok(on.byId.get('B').allocatedVehicles > off.byId.get('B').allocatedVehicles)
-  assert.ok(Math.abs(on.byId.get('A').allocatedVehicles + on.byId.get('B').allocatedVehicles - 80) < 1e-6)
+  assert.ok(Math.abs(on.byId.get('A').allocatedVehicles + on.byId.get('B').allocatedVehicles - 110) < 1e-6)
   assert.equal(on.twoStepAccess.summary.conserved, true)
 
   // 车程 3 分钟 + 等候 8 分钟（t_eff = 11 > 10）：开启排队反馈后纯车程判定仍路网可达（不会退化为盲区）
@@ -218,4 +220,27 @@ test('第二批回归 · 闭站或数据待补站遭遇部分封枪时不得虚�
   })
   assert.equal(effMode.twoStepAccess.gridById.get('H1').hasReachableStation, false)
   assert.equal(effMode.twoStepAccess.gridById.get('H1').isBlind, true)
+})
+
+test('回归 · 2 枪小站高负荷不再被 Math.max(2) 放大到高于时段总需求（守恒封顶）', () => {
+  const withoutDemandCap = estimateQueueWaitMinutes({
+    isOpen: true, statusKey: 'available', currentLoadPct: 212.1,
+    dcGuns: 2, acGuns: 0, effectiveGuns: 1.72, dcGunRatedKw: 60, acGunRatedKw: 0,
+  })
+  assert.ok(withoutDemandCap.queueVehicles <= 4, `不应再算出 13 车，实际：${withoutDemandCap.queueVehicles}`)
+
+  const withDemandCap = estimateQueueWaitMinutes({
+    isOpen: true, statusKey: 'available', currentLoadPct: 127.2,
+    dcGuns: 2, acGuns: 0, effectiveGuns: 1.72, dcGunRatedKw: 60, acGunRatedKw: 0,
+    allocatedVehicles: 6.83, capacityVehicles: 5.37,
+  })
+  assert.ok(withDemandCap.queueVehicles <= 2, `排队车数不得超过超额需求 ceil(6.83-5.37)=2，实际：${withDemandCap.queueVehicles}`)
+  assert.ok(withDemandCap.queueVehicles >= 1)
+
+  const tinyDemand = estimateQueueWaitMinutes({
+    isOpen: true, statusKey: 'available', currentLoadPct: 90,
+    dcGuns: 2, acGuns: 0, effectiveGuns: 1.72,
+    allocatedVehicles: 0.5, capacityVehicles: 0.55,
+  })
+  assert.equal(tinyDemand.queueVehicles, 0)
 })

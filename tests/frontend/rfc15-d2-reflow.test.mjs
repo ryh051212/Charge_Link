@@ -59,10 +59,10 @@ test('SiteSuggestionDetailCard 接收约定 props，展示画像/坐标口径并
   expectMatch(detailCardSource, /var\(--panel-plain-bg/, '应使用 --panel-plain-bg 主题变量')
 })
 
-test('ServiceStationDrawer 标注众包拥挤采样口径，明确非真实订单', () => {
-  expectMatch(serviceDrawerSource, /扫码众包采样/, '应标注「扫码众包采样」')
-  expectMatch(serviceDrawerSource, /非真实订单/, '应明确「非真实订单」')
-  expectMatch(serviceDrawerSource, /wechat_scan_crowd|fetchStationCrowdSummary/, '应接入众包采样来源或汇总接口')
+test('ServiceStationDrawer 已彻底移除拥挤分布前端组件与众包汇总请求', () => {
+  expectNoMatch(serviceDrawerSource, /拥挤分布|crowd-summary|fetchStationCrowdSummary/, '服务抽屉不应再保留拥挤分布区块或众包请求')
+  const reflowApiSource = readSource('frontend/src/features/sites/api/publicReflowApi.js')
+  expectNoMatch(reflowApiSource, /fetchStationCrowdSummary/, 'publicReflowApi 不应再保留已移除的拥挤汇总前端封装')
 })
 
 test('StationInboxWorkspace 懒加载 StationQrExportModal，不静态引入导出弹窗', () => {

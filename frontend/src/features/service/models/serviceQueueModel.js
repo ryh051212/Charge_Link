@@ -46,6 +46,8 @@ export function estimateQueueWaitMinutes({
   effectiveGuns = null,
   dcGunRatedKw = null,
   acGunRatedKw = null,
+  allocatedVehicles = null,
+  capacityVehicles = null,
 } = {}) {
   if (statusKey === 'unavailable') {
     return {
@@ -148,9 +150,27 @@ export function estimateQueueWaitMinutes({
 
   let queueVehicles = 0
   if (resolvedLoadPct >= SERVICE_LOAD_WARNING_PCT) {
-    queueVehicles = Math.max(1, Math.round(((resolvedLoadPct - 80) / 20) * Math.max(2, serviceChannels * 0.35)))
+    // 去掉对小站的 Math.max(2, ...) 硬保底，避免 2 枪站被线性放大出高于总需求的虚假排队车数。
+    const channelFactor = Math.max(0.5, serviceChannels * 0.35)
+    const rawQueueEst = Math.max(1, Math.round(((resolvedLoadPct - 80) / 20) * channelFactor))
+    if (typeof allocatedVehicles === 'number' && Number.isFinite(allocatedVehicles) && allocatedVehicles >= 0) {
+      const maxByDemand = Math.floor(allocatedVehicles)
+      if (maxByDemand <= 0) {
+        queueVehicles = 0
+      } else {
+        const hasCapacity = typeof capacityVehicles === 'number' && Number.isFinite(capacityVehicles) && capacityVehicles >= 0
+        const maxByExcess = hasCapacity && allocatedVehicles > capacityVehicles
+          ? Math.max(1, Math.ceil(allocatedVehicles - capacityVehicles))
+          : maxByDemand
+        queueVehicles = Math.min(rawQueueEst, maxByExcess, maxByDemand)
+      }
+    } else {
+      queueVehicles = rawQueueEst
+    }
   } else if (resolvedLoadPct >= 72) {
-    queueVehicles = 1
+    queueVehicles = (typeof allocatedVehicles === 'number' && Number.isFinite(allocatedVehicles) && allocatedVehicles < 1)
+      ? 0
+      : 1
   }
 
   let level = 'mild'

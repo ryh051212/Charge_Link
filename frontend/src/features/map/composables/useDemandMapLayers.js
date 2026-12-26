@@ -92,6 +92,7 @@ export function useDemandMapLayers({
   demandMapMetric = () => 'index',
   demandActiveGapTier = () => '',
   demandGapSummary = () => null,
+  demandWhatIfDegradedIds = () => [],
   fitDistrictBounds,
   emitSelectGrid,
   updateSelectedGridProjection,
@@ -379,12 +380,15 @@ export function useDemandMapLayers({
     const activeTier = isDemandTab.value ? (demandActiveGapTier?.() || '') : ''
     const gapSummary = demandGapSummary?.() || null
     const balance = gapSummary?.byGridId instanceof Map && gridId ? gapSummary.byGridId.get(gridId) : null
+    const degradedList = isDemandTab.value ? (demandWhatIfDegradedIds?.() || []) : []
+    const isWhatIfDegraded = Boolean(gridId && Array.isArray(degradedList) && degradedList.includes(gridId))
     const resolvedFill = resolveDemandHexFillStyle({
       indexFill,
       balance,
       metric,
       activeGapTier: activeTier,
       darkTheme: isDark,
+      isWhatIfDegraded,
     })
     const isSelected = selectedGrid()?.gridId === gridId
     const isHovered = hoverGridId === gridId
@@ -417,13 +421,16 @@ export function useDemandMapLayers({
     return {
       fillColor: resolvedFill.fillColor,
       fillOpacity: resolvedFill.fillOpacity,
-      strokeColor: resolvedFill.isDimmed ? defaultStroke : (resolvedFill.strokeColor || defaultStroke),
-      strokeWeight: resolvedFill.isHighlighted ? 1.55 : 1,
-      strokeOpacity: resolvedFill.isDimmed
-        ? 0.18
-        : (resolvedFill.isHighlighted ? 0.88 : (isDark ? 0.52 : (isDarkBasemap ? 0.45 : 0.28))),
+      strokeColor: resolvedFill.isDimmed && !resolvedFill.isWhatIfDegraded ? defaultStroke : (resolvedFill.strokeColor || defaultStroke),
+      strokeWeight: resolvedFill.strokeWeight ?? (resolvedFill.isHighlighted ? 1.55 : 1),
+      strokeOpacity: resolvedFill.isWhatIfDegraded
+        ? 0.95
+        : (resolvedFill.isDimmed
+            ? 0.18
+            : (resolvedFill.isHighlighted ? 0.88 : (isDark ? 0.52 : (isDarkBasemap ? 0.45 : 0.28)))),
       strokeStyle: resolvedFill.strokeStyle,
-      zIndex: resolvedFill.isHighlighted ? 26 : 20,
+      ...(resolvedFill.strokeDasharray ? { strokeDasharray: resolvedFill.strokeDasharray } : {}),
+      zIndex: resolvedFill.isWhatIfDegraded ? 28 : (resolvedFill.isHighlighted ? 26 : 20),
     }
   }
 
@@ -949,7 +956,7 @@ export function useDemandMapLayers({
     calloutOpen.value = false
   }
 
-  watch([demandSnapshot, () => demandMapMetric?.(), () => demandActiveGapTier?.(), () => demandGapSummary?.()], () => {
+  watch([demandSnapshot, () => demandMapMetric?.(), () => demandActiveGapTier?.(), () => demandGapSummary?.(), () => demandWhatIfDegradedIds?.()], () => {
     syncHexDemandColors()
   })
 

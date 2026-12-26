@@ -1332,6 +1332,7 @@ export function resolveDemandHexFillStyle({
   metric = 'index',
   activeGapTier = '',
   darkTheme = false,
+  isWhatIfDegraded = false,
 } = {}) {
   let fillColor = indexFill.fillColor
   let fillOpacity = indexFill.fillOpacity
@@ -1398,13 +1399,26 @@ export function resolveDemandHexFillStyle({
     }
   }
 
+  let strokeDasharray = null
+  let strokeWeight = null
+  if (isWhatIfDegraded) {
+    // What-If 推演下「由达标转红（G4/G5 → G1/G2）」网格显性叠加红虚线告警描边
+    strokeColor = '#dc2626'
+    strokeStyle = 'dashed'
+    strokeDasharray = [6, 4]
+    strokeWeight = 2.2
+  }
+
   return {
     fillColor,
     fillOpacity,
     strokeColor,
     strokeStyle,
+    strokeDasharray,
+    strokeWeight,
     isDimmed,
     isHighlighted,
+    isWhatIfDegraded: Boolean(isWhatIfDegraded),
   }
 }
 

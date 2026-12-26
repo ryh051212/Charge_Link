@@ -103,6 +103,12 @@ class SitingGridItem(BaseModel):
     ac_gap: float | None = Field(
         default=None, ge=0, allow_inf_nan=False, description="慢充 AC 通道缺口（辆/时段，capacity_gap 双通道匹配可选）"
     )
+    dc_is_blind: bool | None = Field(
+        default=None, description="快充 DC 通道在 10 分钟内是否无可达在服站（用于快慢充双通道盲区归因）"
+    )
+    ac_is_blind: bool | None = Field(
+        default=None, description="慢充 AC 通道在 10 分钟内是否无可达在服站（用于快慢充双通道盲区归因）"
+    )
 
 
 class SitingCandidateItem(BaseModel):
@@ -228,6 +234,13 @@ class GreedySitingResponse(CoverageGain):
     missing_demand_grid_ids: list[str]
 
 
+_CAPACITY_FIELDS = ("service_capacity_vehicles", "dc_service_capacity_vehicles", "ac_service_capacity_vehicles")
+
+
+def _candidate_has_explicit_capacity_field(item: SitingCandidateItem) -> bool:
+    return any(field in item.model_fields_set for field in _CAPACITY_FIELDS)
+
+
 @router.post("/api/siting/greedy", response_model=GreedySitingResponse)
 def compute_greedy_siting(payload: GreedySitingRequest) -> GreedySitingResponse:
     """执行最大覆盖贪心近似选址，计算过程委托给纯算法模块 backend/siting.py。"""
@@ -242,6 +255,7 @@ def compute_greedy_siting(payload: GreedySitingRequest) -> GreedySitingResponse:
             service_capacity_vehicles=item.service_capacity_vehicles,
             dc_service_capacity_vehicles=item.dc_service_capacity_vehicles,
             ac_service_capacity_vehicles=item.ac_service_capacity_vehicles,
+            capacity_field_provided=_candidate_has_explicit_capacity_field(item),
         )
         for item in payload.candidates
     ]
@@ -341,7 +355,10 @@ def compute_constrained_optimize_siting(payload: OptimizeSitingRequest) -> Optim
         for item in payload.grids
     ]
     candidate_inputs = [
-        SitingCandidateInput(**item.model_dump())
+        SitingCandidateInput(
+            **item.model_dump(),
+            capacity_field_provided=_candidate_has_explicit_capacity_field(item),
+        )
         for item in payload.candidates
     ]
     constraints = SitingConstraints(**payload.constraints.model_dump())

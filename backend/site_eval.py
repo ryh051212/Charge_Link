@@ -30,6 +30,10 @@ _stdout_queue: queue.Queue[str | None] | None = None
 _req_seq = 0
 _STATION_RINGS_CACHE_MAX = 256
 _station_rings_cache: OrderedDict[tuple[str, str, str, str], dict[str, Any]] = OrderedDict()
+_STATION_TRAVEL_CACHE_MAX = 32
+_station_travel_cache_lock = threading.Lock()
+_station_travel_cache: OrderedDict[tuple[int, str, str, str], dict[str, Any]] = OrderedDict()
+_station_travel_inflight: dict[tuple[int, str, str, str], dict[str, Any]] = {}
 
 
 class SiteEvaluationError(Exception):
@@ -185,9 +189,56 @@ def evaluate_district_buildable(params: dict[str, Any]) -> dict[str, Any]:
     return _call_worker({"action": "district_buildable", "params": params})
 
 
+def clear_station_travel_cache() -> None:
+    """清空路网矩阵后端缓存（资产更新或测试隔离时调用）。"""
+    with _station_travel_cache_lock:
+        _station_travel_cache.clear()
+
+
 def evaluate_station_travel(scenario: str, region: str) -> dict[str, Any]:
-    """复用选址路网，返回按网格和既有站索引的车程分钟数。"""
-    return _call_worker({"action": "station_travel", "params": {"scenario": scenario, "region": region}})
+    """复用选址路网，返回按网格和既有站索引的车程分钟数（带 LRU 缓存与并发在途合并）。"""
+    asset_key = os.environ.get("CHARGELINK_ASSET_ROOT", "")
+    worker_fn = _call_worker
+    cache_key = (id(worker_fn), asset_key, region, scenario)
+
+    with _station_travel_cache_lock:
+        cached = _station_travel_cache.get(cache_key)
+        if cached is not None:
+            _station_travel_cache.move_to_end(cache_key)
+            return cached
+        inflight = _station_travel_inflight.get(cache_key)
+        if inflight is None:
+            inflight = {"event": threading.Event(), "result": None, "error": None}
+            _station_travel_inflight[cache_key] = inflight
+            is_owner = True
+        else:
+            is_owner = False
+
+    if not is_owner:
+        inflight["event"].wait(timeout=_WORKER_TIMEOUT_SECONDS + 5.0)
+        if inflight["error"] is not None:
+            raise inflight["error"]
+        if inflight["result"] is not None:
+            return inflight["result"]
+        raise SiteEvaluationUnavailableError("选点评估服务响应超时，请稍后重试")
+
+    try:
+        result = worker_fn({"action": "station_travel", "params": {"scenario": scenario, "region": region}})
+        with _station_travel_cache_lock:
+            _station_travel_cache[cache_key] = result
+            _station_travel_cache.move_to_end(cache_key)
+            while len(_station_travel_cache) > _STATION_TRAVEL_CACHE_MAX:
+                _station_travel_cache.popitem(last=False)
+            inflight["result"] = result
+            _station_travel_inflight.pop(cache_key, None)
+            inflight["event"].set()
+        return result
+    except Exception as exc:
+        with _station_travel_cache_lock:
+            inflight["error"] = exc
+            _station_travel_inflight.pop(cache_key, None)
+            inflight["event"].set()
+        raise
 
 
 def evaluate_station_rings(station_id: str, scenario: str, region: str) -> dict[str, Any]:

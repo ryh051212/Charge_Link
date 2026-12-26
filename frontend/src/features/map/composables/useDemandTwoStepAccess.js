@@ -1,5 +1,5 @@
 import { computed, shallowRef, watch } from 'vue'
-import { fetchStationTravel } from '../../sites/api/sitingApi.js'
+import { abortStationTravel, fetchStationTravel } from '../../sites/api/sitingApi.js'
 import { applyServiceRestrictions, computeDistrictServiceCapacity } from '../../service/models/serviceCapacity.js'
 import {
   computeDualChannelTwoStepAccess,
@@ -122,7 +122,6 @@ export function useDemandTwoStepAccess({
   channel = null,
 }) {
   const routes = shallowRef(null)
-  const cache = new Map()
   const isBaselineScale = computed(() => gridPanelContext.value?.isBaselineScale !== false)
   const enabled = computed(() => (
     authState.value === 'authenticated'
@@ -136,17 +135,18 @@ export function useDemandTwoStepAccess({
       routes.value = null
       if (!active || !region) return
       const scenario = `${day}_${period}`
-      const cacheKey = `${region}:${epoch}:${scenario}`
-      if (cache.has(cacheKey)) {
-        routes.value = cache.get(cacheKey)
-        return
-      }
       const controller = new AbortController()
-      onCleanup(() => controller.abort())
+      onCleanup(() => {
+        controller.abort()
+        const sameContext = authState.value === 'authenticated'
+          && activeRegionId.value === region
+          && regionEpoch.value === epoch
+          && `${dayType.value}_${timePeriod.value}` === scenario
+        if (!sameContext) abortStationTravel(region, scenario, { epoch })
+      })
       try {
-        const data = await fetchStationTravel(region, scenario, controller.signal)
+        const data = await fetchStationTravel(region, scenario, controller.signal, { epoch })
         if (!controller.signal.aborted) {
-          cache.set(cacheKey, data)
           routes.value = data
         }
       } catch (error) {
@@ -158,17 +158,29 @@ export function useDemandTwoStepAccess({
     { immediate: true },
   )
 
-  return computed(() => computeDemandTwoStepAccess({
-    demandSnapshot: gridPanelContext.value?.demandSnapshot ?? gridPanelContext.value?.siteAnalysis?.demandSnapshot ?? null,
-    stations: applyServiceRestrictions(networkStations.value, operationalImpact?.value ?? null),
-    stationMinutesByGrid: routes.value,
-    dayType: dayType.value,
-    timePeriod: timePeriod.value,
-    displaySideM: gridPanelContext.value?.hexSideLengthM ?? null,
-    analysisSideM: gridPanelContext.value?.analysisSideM ?? gridPanelContext.value?.siteAnalysis?.analysisSideM ?? null,
-    reliabilityById: reliability?.longReliabilityFactors?.value?.factorsById ?? null,
-    trafficFactor: liveTrafficFactor?.value ?? 1,
-    highDemandPercentile: highDemandPercentile?.value ?? DEFAULT_HIGH_DEMAND_PERCENTILE,
-    channel: channel?.value ?? 'combined',
-  }))
+  return computed(() => {
+    const stations = applyServiceRestrictions(networkStations.value, operationalImpact?.value ?? null)
+    const reliabilityById = reliability?.longReliabilityFactors?.value?.factorsById ?? null
+    const trafficFactor = liveTrafficFactor?.value ?? 1
+    const base = computeDemandTwoStepAccess({
+      demandSnapshot: gridPanelContext.value?.demandSnapshot ?? gridPanelContext.value?.siteAnalysis?.demandSnapshot ?? null,
+      stations,
+      stationMinutesByGrid: routes.value,
+      dayType: dayType.value,
+      timePeriod: timePeriod.value,
+      displaySideM: gridPanelContext.value?.hexSideLengthM ?? null,
+      analysisSideM: gridPanelContext.value?.analysisSideM ?? gridPanelContext.value?.siteAnalysis?.analysisSideM ?? null,
+      reliabilityById,
+      trafficFactor,
+      highDemandPercentile: highDemandPercentile?.value ?? DEFAULT_HIGH_DEMAND_PERCENTILE,
+      channel: channel?.value ?? 'combined',
+    })
+    return {
+      ...base,
+      stationMinutesByGrid: routes.value,
+      stations,
+      reliabilityById,
+      trafficFactor,
+    }
+  })
 }

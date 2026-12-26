@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
+import { createRenderer, h, markRaw } from 'vue'
 import { babelParse, compileScript, parse } from 'vue/compiler-sfc'
+import { createAsyncErrorFallback } from '../../frontend/src/shared/layout/asyncPanel.js'
 
 const read = path => readFileSync(new URL(`../../frontend/src/${path}`, import.meta.url), 'utf8')
 const app = read('App.vue')
@@ -58,4 +60,42 @@ test('根壳、选址浮层与四个组合函数均不静态引入协同业务�
     }
   }
   assert.ok(/await import\(['"][^'"]*\/useMobileCollabState\.js['"]\)/.test(scripts.useMap3DAndView))
+})
+
+test('审计回归 II.2：异步页面脚本失败时渲染可见错误提示与重试按钮', () => {
+  let retried = false
+  const Fallback = createAsyncErrorFallback({
+    title: '需求分析侧栏',
+    variant: 'island',
+    onRetry: () => { retried = true },
+  })
+  const node = tag => markRaw({ tag, props: {}, children: [] })
+  const root = node('root')
+  const renderer = createRenderer({
+    createElement: node,
+    createComment: node,
+    createText: text => ({ ...node('#text'), text }),
+    patchProp(el, key, _prev, val) { el.props[key] = val },
+    insert(el, parent, anchor) {
+      el.parent = parent
+      const idx = parent.children.indexOf(anchor)
+      parent.children.splice(idx < 0 ? parent.children.length : idx, 0, el)
+    },
+    remove(el) { el.parent.children = el.parent.children.filter(c => c !== el) },
+    setText(el, val) { el.text = val },
+    setElementText(el, val) { el.text = val },
+    parentNode: el => el.parent,
+    nextSibling: el => el.parent.children[el.parent.children.indexOf(el) + 1],
+  })
+  const app = renderer.createApp(() => h(Fallback))
+  app.mount(root)
+  const flatten = el => [el, ...el.children.flatMap(flatten)]
+  const allText = flatten(root).map(n => n.text || '').join('')
+  assert.match(allText, /需求分析侧栏加载失败/)
+  assert.match(allText, /重试加载/)
+  const retryBtn = flatten(root).find(n => n.props.class === 'async-panel-retry-btn')
+  assert.ok(retryBtn)
+  retryBtn.props.onClick()
+  assert.equal(retried, true)
+  app.unmount()
 })

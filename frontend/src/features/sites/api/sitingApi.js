@@ -1,15 +1,109 @@
 // 新增选址贪心计算前端请求层（对接 FastAPI POST /api/siting/greedy）
 import { evaluateCandidateVerification, FIXED_SITE_TRAVEL_LIMIT_MIN, reachableReliability } from '../models/siteSelection.js'
 
-export async function fetchStationTravel(region, scenario, signal) {
-  const query = new URLSearchParams({ region, scenario })
-  const response = await fetch(`/api/site-selection/station-travel?${query}`, { signal })
-  if (!response.ok) throw new Error(`加载既有站路网车程失败（HTTP ${response.status}）`)
-  const { stationMinutesByGrid } = await response.json()
-  if (!stationMinutesByGrid || typeof stationMinutesByGrid !== 'object' || Array.isArray(stationMinutesByGrid)) {
-    throw new Error('既有站路网车程格式无效')
+const STATION_TRAVEL_CACHE_MAX = 16
+const stationTravelStoreByFetch = new WeakMap()
+
+function getStationTravelStore() {
+  const fetchFn = globalThis.fetch
+  if (typeof fetchFn !== 'function') return null
+  let store = stationTravelStoreByFetch.get(fetchFn)
+  if (!store) {
+    store = { resolved: new Map(), inflight: new Map() }
+    stationTravelStoreByFetch.set(fetchFn, store)
   }
-  return stationMinutesByGrid
+  return store
+}
+
+function buildStationTravelKey(region, scenario, epoch = '') {
+  return `${region}:${epoch ?? ''}:${scenario}`
+}
+
+function createAbortError() {
+  const err = new Error('The operation was aborted.')
+  err.name = 'AbortError'
+  return err
+}
+
+function bindCallerSignal(promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(createAbortError())
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(createAbortError())
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      },
+    )
+  })
+}
+
+export function abortStationTravel(region, scenario, { epoch = '' } = {}) {
+  const store = getStationTravelStore()
+  if (!store) return
+  const key = buildStationTravelKey(region, scenario, epoch)
+  const entry = store.inflight.get(key)
+  if (entry) {
+    store.inflight.delete(key)
+    entry.controller.abort()
+  }
+}
+
+export function clearStationTravelCache() {
+  const store = getStationTravelStore()
+  if (!store) return
+  for (const entry of store.inflight.values()) entry.controller.abort()
+  store.inflight.clear()
+  store.resolved.clear()
+}
+
+export async function fetchStationTravel(region, scenario, signal, { epoch = '' } = {}) {
+  if (signal?.aborted) throw createAbortError()
+  const store = getStationTravelStore()
+  const key = buildStationTravelKey(region, scenario, epoch)
+
+  if (store?.resolved.has(key)) {
+    const cached = store.resolved.get(key)
+    store.resolved.delete(key)
+    store.resolved.set(key, cached)
+    return cached
+  }
+
+  let entry = store?.inflight.get(key)
+  if (!entry) {
+    const controller = new AbortController()
+    const query = new URLSearchParams({ region, scenario })
+    const promise = (async () => {
+      const response = await fetch(`/api/site-selection/station-travel?${query}`, { signal: controller.signal })
+      if (!response.ok) throw new Error(`加载既有站路网车程失败（HTTP ${response.status}）`)
+      const { stationMinutesByGrid } = await response.json()
+      if (!stationMinutesByGrid || typeof stationMinutesByGrid !== 'object' || Array.isArray(stationMinutesByGrid)) {
+        throw new Error('既有站路网车程格式无效')
+      }
+      if (store && !controller.signal.aborted) {
+        store.resolved.set(key, stationMinutesByGrid)
+        while (store.resolved.size > STATION_TRAVEL_CACHE_MAX) {
+          const oldestKey = store.resolved.keys().next().value
+          store.resolved.delete(oldestKey)
+        }
+      }
+      return stationMinutesByGrid
+    })().finally(() => {
+      if (store && store.inflight.get(key) === entry) {
+        store.inflight.delete(key)
+      }
+    })
+    entry = { controller, promise }
+    store?.inflight.set(key, entry)
+  }
+
+  return bindCallerSignal(entry.promise, signal)
 }
 
 // 仅转换真实非负有限数字，严格拦截 null / undefined / 空串 / 布尔值，防止 Number(null) 静默变 0
@@ -44,7 +138,18 @@ export function buildGreedySitingPayload({
 
   const grids = (zoneGridIds || []).map((gid) => {
     const acc = useCapacityGap ? accessGridMap.get(gid) : null
-    const rawDemand = acc?.gClass === 'G0' ? null : demandByGridId?.[gid]
+    const channel = twoStepAccess?.channel || 'combined'
+    const rawDemand = acc?.gClass === 'G0'
+      ? null
+      : (
+          useCapacityGap
+          && acc
+          && (channel === 'dc' || channel === 'ac')
+          && typeof acc.demandVehicles === 'number'
+          && Number.isFinite(acc.demandVehicles)
+            ? Math.max(0, acc.demandVehicles)
+            : demandByGridId?.[gid]
+        )
     const baseline = gridBaselines?.[gid]
     const baselineMinutes = toNonNegativeOrNull(baseline?.baselineMinutes)
     // 10 分钟标准严格沿用 L01 baselineCovered（已含严格吸附判定）；其余阈值剔除 distant_snap 后保留真实车程
@@ -59,18 +164,46 @@ export function buildGreedySitingPayload({
     }
     if (useCapacityGap && acc && acc.gClass !== 'G0' && typeof acc.satisfaction === 'number' && Number.isFinite(acc.satisfaction)) {
       item.baseline_satisfaction = Math.max(0, Math.min(1, acc.satisfaction))
-      item.is_blind = Boolean(acc.isBlind)
-      const channel = twoStepAccess?.channel || 'combined'
       const rawGap = typeof acc.gapVehicles === 'number' && Number.isFinite(acc.gapVehicles) ? Math.max(0, acc.gapVehicles) : null
-      if (channel === 'dc' && rawGap !== null) {
-        item.dc_gap = rawGap
-        item.ac_gap = 0
-      } else if (channel === 'ac' && rawGap !== null) {
-        item.dc_gap = 0
-        item.ac_gap = rawGap
-      } else if (typeof acc.gapDc === 'number' && Number.isFinite(acc.gapDc) && typeof acc.gapAc === 'number' && Number.isFinite(acc.gapAc)) {
-        item.dc_gap = Math.max(0, acc.gapDc)
-        item.ac_gap = Math.max(0, acc.gapAc)
+      if (channel === 'dc') {
+        const dcBlind = typeof acc.isBlind === 'boolean' ? acc.isBlind : !acc.hasReachableStation
+        item.is_blind = dcBlind
+        item.dc_is_blind = dcBlind
+        item.ac_is_blind = false
+        if (rawGap !== null) {
+          item.dc_gap = rawGap
+          item.ac_gap = 0
+        }
+      } else if (channel === 'ac') {
+        const acBlind = typeof acc.isBlind === 'boolean' ? acc.isBlind : !acc.hasReachableStation
+        item.is_blind = acBlind
+        item.dc_is_blind = false
+        item.ac_is_blind = acBlind
+        if (rawGap !== null) {
+          item.dc_gap = 0
+          item.ac_gap = rawGap
+        }
+      } else {
+        if (typeof acc.hasReachableDc === 'boolean' || typeof acc.hasReachableAc === 'boolean') {
+          const dcBlind = typeof acc.hasReachableDc === 'boolean' ? !acc.hasReachableDc : Boolean(acc.isBlind)
+          const acBlind = typeof acc.hasReachableAc === 'boolean' ? !acc.hasReachableAc : Boolean(acc.isBlind)
+          item.dc_is_blind = dcBlind
+          item.ac_is_blind = acBlind
+          const hasBlindDcGap = dcBlind && (acc.gapDc ?? 0) > 1e-9
+          const hasCapDcGap = !dcBlind && (acc.gapDc ?? 0) > 1e-9
+          const hasBlindAcGap = acBlind && (acc.gapAc ?? 0) > 1e-9
+          const hasCapAcGap = !acBlind && (acc.gapAc ?? 0) > 1e-9
+          item.is_blind = Boolean(
+            !acc.hasReachableStation
+            || ((hasBlindDcGap || hasBlindAcGap) && !hasCapDcGap && !hasCapAcGap),
+          )
+        } else {
+          item.is_blind = Boolean(acc.isBlind)
+        }
+        if (typeof acc.gapDc === 'number' && Number.isFinite(acc.gapDc) && typeof acc.gapAc === 'number' && Number.isFinite(acc.gapAc)) {
+          item.dc_gap = Math.max(0, acc.gapDc)
+          item.ac_gap = Math.max(0, acc.gapAc)
+        }
       }
     }
     return item
@@ -292,6 +425,7 @@ export function mergeRemoteOptimizeResult(localBundle, remoteData) {
   const exactMerged = exactRemote
     ? {
         ...(localExact || {}),
+        method: exactRemote.method || localExact?.method || null,
         selectedIds: Array.isArray(exactRemote.selected_candidate_ids)
           ? exactRemote.selected_candidate_ids.map(String)
           : (localExact?.selectedIds || []),

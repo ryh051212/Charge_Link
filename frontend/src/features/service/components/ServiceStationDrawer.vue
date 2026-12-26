@@ -10,7 +10,6 @@ import { applyOperationalImpactToQueue, formatQueueShortText } from '../models/s
 import { fetchServiceStationRings } from '../../map/api/mapData.js'
 import { simulateStationOutageBackup } from '../../inbox/models/arrivalDecision.js'
 import {
-  fetchStationCrowdSummary,
   fetchStationEntranceMeta,
   updateStationEntranceMeta,
 } from '../../sites/api/publicReflowApi.js'
@@ -103,18 +102,18 @@ const emit = defineEmits(['close', 'change-hour', 'open-full-24h', 'open-report'
 const stationOpsImpact = computed(() => (
   props.operationalImpact?.stationImpactsById?.[props.station?.id] || null
 ))
-// 单站封锁联动详情默认收起，点击才展开完整联动明细；单站高峰容量推演、周边替补站与拥挤分布默认折叠
+// 单站封锁联动详情默认收起，点击才展开完整联动明细；单站高峰容量推演、周边替补站默认折叠
 const opsDetailOpen = ref(false)
 const capacityOpen = ref(false)
 const twinPanelOpen = ref(false)
 const backupPanelOpen = ref(false)
-const crowdPanelOpen = ref(false)
+const placesOpen = ref(false)
 watch(() => props.station?.id, () => {
   opsDetailOpen.value = false
   capacityOpen.value = false
   twinPanelOpen.value = false
   backupPanelOpen.value = false
-  crowdPanelOpen.value = false
+  placesOpen.value = false
   activeStageMin.value = null
   stageListOpen.value = false
   closeEntryPreview()
@@ -185,35 +184,6 @@ onMounted(() => {
     document.addEventListener('keydown', handleStageListKeydown)
   }
 })
-
-const crowdSummary = ref(null)
-const crowdError = ref(false)
-const crowdLevels = [
-  { key: 'none', label: '无需排队' },
-  { key: 'short_1_2', label: '1–2 辆' },
-  { key: 'long_3_plus', label: '3 辆以上' },
-]
-const crowdPeriods = computed(() => [
-  { days: 7, total: crowdSummary.value?.total_7d, counts: crowdSummary.value?.counts_7d },
-  { days: 30, total: crowdSummary.value?.total_30d, counts: crowdSummary.value?.counts_30d },
-])
-
-watch(() => props.station.id, async (id, _, onCleanup) => {
-  const controller = new AbortController()
-  const { signal } = controller
-  onCleanup(() => controller.abort())
-  crowdSummary.value = null
-  crowdError.value = false
-  if (!id) return
-  try {
-    const summary = await fetchStationCrowdSummary(id, { signal })
-    if (signal.aborted) return
-    if (summary?.source === 'wechat_scan_crowd') crowdSummary.value = summary
-    else crowdError.value = true
-  } catch {
-    if (!signal.aborted) crowdError.value = true
-  }
-}, { immediate: true })
 
 // 抽屉左边缘调宽
 const customWidth = ref(null)
@@ -566,14 +536,6 @@ const showBackupSection = computed(() => Boolean(
   || (typeof queueInfo.value.estimatedMinutes === 'number' && queueInfo.value.estimatedMinutes > 0)
 ))
 
-// 拥挤分布折叠态摘要
-const crowdSummaryTag = computed(() => {
-  if (crowdError.value || !props.station.id) return '暂不可用'
-  if (!crowdSummary.value) return '读取中'
-  if (crowdSummary.value.total_7d === 0 && crowdSummary.value.total_30d === 0) return '暂无样本'
-  return `近7日 ${crowdSummary.value.total_7d ?? 0} 条`
-})
-
 const effectiveAvailabilityRate = computed(() => {
   const base = props.station.availabilityRate
   const ops = stationOpsImpact.value
@@ -651,13 +613,14 @@ const heroQueueView = computed(() => {
       isStageMode: true,
       level: 'unknown',
       accentColor: '#64748b',
-      caption: `${stage.minutes} 分钟内最短排队 · ${snapshot.value.currentLabel}`,
+      caption: `${stage.minutes} 分钟内最短等候`,
       pillLabel: '暂无可用',
       displayValue: '暂无可用站',
       loadPct: null,
       loadBarWidth: '0%',
-      detail: `${stage.minutes} 分钟累计范围内暂无营业且可用的充电站`,
-      subline: `${stageQueueSummary.value.sourceLabel} · 共 ${stage.totalCount} 站`,
+      detail: `${stage.minutes} 分钟范围内暂无可用充电站`,
+      detailTitle: `${stage.minutes} 分钟累计范围内暂无营业且可用的充电站`,
+      subline: '',
       bestStation: null,
       isSelfBest: false,
     }
@@ -670,16 +633,17 @@ const heroQueueView = computed(() => {
     level: best.level,
     accentColor: resolveLevelAccent(best.level),
     caption: stage.isSelfBest
-      ? `从本站出发 ${stage.minutes} 分钟内最短等候 · 本站最优`
-      : `从本站出发 ${stage.minutes} 分钟内最短等候 · 车程 ${best.driveMinutes.toFixed(1)} 分`,
+      ? `${stage.minutes} 分钟内最优 · 本站`
+      : `${stage.minutes} 分钟内最优 · 车程 ${best.driveMinutes.toFixed(1)} 分`,
     pillLabel: stage.isSelfBest ? '本站最优' : best.label,
     displayValue: best.displayValue,
     loadPct,
     loadBarWidth: loadPct != null ? `${Math.max(0, Math.min(100, loadPct))}%` : '0%',
-    detail: stage.isSelfBest
-      ? `${best.name}（本站）· 到站等候：${best.displayValue} · ${best.detail}`
-      : `推荐站：${best.name} · 车程 ${best.driveMinutes.toFixed(1)} 分 / 等候 ${best.displayValue}`,
-    subline: `${stageQueueSummary.value.sourceLabel}（从本站出发） · ${stage.minutes} 分钟内共 ${stage.totalCount} 站（可参选 ${stage.eligibleCount} 站）`,
+    detail: stage.isSelfBest ? `${best.name}（本站）` : best.name,
+    detailTitle: stage.isSelfBest
+      ? `${best.name}（本站）· 等候 ${best.displayValue}`
+      : `推荐站：${best.name} · 车程 ${best.driveMinutes.toFixed(1)} 分 · 等候 ${best.displayValue}（${stageQueueSummary.value.sourceLabel}，${stage.minutes} 分钟内共 ${stage.totalCount} 站，可参选 ${stage.eligibleCount} 站）`,
+    subline: '',
     bestStation: best,
     isSelfBest: stage.isSelfBest,
   }
@@ -897,7 +861,6 @@ const entryPreviewRoadLabel = computed(() => (
               <strong>{{ stage.shortLabel }}</strong>
               <span class="stage-count">{{ stage.totalCount }}站</span>
             </span>
-            <span class="stage-wait">{{ stage.shortWaitText }}</span>
           </button>
         </div>
         <div class="stage-legend-line">
@@ -963,7 +926,7 @@ const entryPreviewRoadLabel = computed(() => (
         </div>
 
         <div class="queue-sub-row">
-          <p class="queue-subline">{{ heroQueueView.detail }}</p>
+          <p class="queue-subline" :class="{ 'is-single-line': heroQueueView.isStageMode }" :title="heroQueueView.detailTitle || heroQueueView.detail">{{ heroQueueView.detail }}</p>
           <button
             v-if="heroQueueView.isStageMode && heroQueueView.bestStation && !heroQueueView.isSelfBest"
             type="button"
@@ -973,7 +936,9 @@ const entryPreviewRoadLabel = computed(() => (
             切至该站
           </button>
         </div>
-        <p v-if="heroQueueView.subline" class="queue-subline">{{ heroQueueView.subline }}</p>
+        <p v-if="heroQueueView.subline" class="queue-source" :title="heroQueueView.subline">
+          {{ heroQueueView.subline }}
+        </p>
 
         <!-- 右上角清单展开面板：展示当前对应范围内的其余站点 -->
         <div v-if="stageListOpen && listStageData" class="stage-stations-panel" role="region" :aria-label="`${listStageData.minutes} 分钟范围内其他站点清单`">
@@ -1018,7 +983,9 @@ const entryPreviewRoadLabel = computed(() => (
           :aria-expanded="capacityOpen" @click="capacityOpen = !capacityOpen">
           <span class="section-title">有效服务能力明细</span>
           <span class="section-head-right">
-            <span class="section-meta">{{ capacity?.estimated ? '估算 · ' : '' }}可承接 {{ capacityValue(capacity?.capacityVehicles, ' 辆/时段') }}</span>
+            <span class="section-meta">
+              {{ capacity?.estimated ? '估算 · ' : '' }}可承接 {{ capacityValue(capacity?.capacityVehicles, ' 辆/时段') }}<template v-if="snapshot.loadSource === 'network' && capacity?.allocatedVehicles != null"> · 分摊 {{ capacityValue(capacity.allocatedVehicles, ' 辆') }}</template>
+            </span>
             <svg class="section-chevron" :class="{ 'is-open': capacityOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
               <path d="M2 4l4 4 4-4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
             </svg>
@@ -1140,58 +1107,6 @@ const entryPreviewRoadLabel = computed(() => (
             </li>
           </ul>
           <div v-else class="empty-note">周边暂无可用替补站</div>
-        </template>
-      </section>
-
-      <section
-        class="drawer-section crowd-summary"
-        :class="{ 'is-section-collapsed': !crowdPanelOpen }"
-        aria-label="扫码拥挤分布"
-      >
-        <button
-          type="button"
-          class="section-head section-head-toggle"
-          :aria-expanded="crowdPanelOpen"
-          :title="crowdPanelOpen ? '折叠拥挤分布' : '展开拥挤分布'"
-          @click="crowdPanelOpen = !crowdPanelOpen"
-        >
-          <h3 class="section-title">
-            <svg class="sec-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-              <path d="M2 10.5V8.2M5.2 10.5V5.4M8.4 10.5V6.8M11.6 10.5V3.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
-            </svg>
-            <span>拥挤分布</span>
-          </h3>
-          <span class="section-head-right">
-            <span class="section-meta">{{ crowdSummaryTag }}</span>
-            <svg class="section-chevron" :class="{ 'is-open': crowdPanelOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-              <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-          </span>
-        </button>
-        <template v-if="crowdPanelOpen">
-          <span class="crowd-caliber">扫码众包采样（非真实订单）</span>
-          <span v-if="crowdError || !props.station.id" role="status">暂时无法读取采样</span>
-          <span v-else-if="!crowdSummary" role="status">正在读取采样…</span>
-          <div v-for="period in crowdPeriods" v-else :key="period.days">
-            <div class="section-head">
-              <strong>近 {{ period.days }} 日</strong>
-              <span v-if="period.total == null">样本数未知</span>
-              <span v-else-if="period.total === 0">暂无样本</span>
-              <span v-else>{{ period.total }} 条 · 燃油车占位 {{ period.counts?.ice_occupied ?? '—' }} 条</span>
-            </div>
-            <template v-if="period.total > 0">
-              <!-- 油车占位可与排队同时发生，不计入三个互斥分段。 -->
-              <div v-if="crowdLevels.every(level => period.counts?.[level.key] != null)" class="crowd-bar" aria-hidden="true">
-                <i v-for="level in crowdLevels" :key="level.key" :class="level.key"
-                  :style="{ width: `${100 * period.counts[level.key] / period.total}%` }"></i>
-              </div>
-              <div class="section-head">
-                <span v-for="level in crowdLevels" :key="level.key">
-                  <i class="crowd-dot" :class="level.key"></i>{{ level.label }} {{ period.counts?.[level.key] ?? '—' }}
-                </span>
-              </div>
-            </template>
-          </div>
         </template>
       </section>
 
@@ -1328,7 +1243,6 @@ const entryPreviewRoadLabel = computed(() => (
                 <strong>{{ effectiveVoronoiAreaKm2 ?? '—' }}</strong>
                 <span v-if="effectiveVoronoiAreaKm2 != null">km²</span>
               </div>
-              <div class="v-bar"><span :style="{ width: voronoiBarWidth }"></span></div>
               <span class="v-sub">
                 <template v-if="stationOpsImpact?.serviceAffected && props.voronoiAnalysis.voronoiAreaKm2 != null">
                   原 {{ props.voronoiAnalysis.voronoiAreaKm2 }} km² · {{ stationOpsImpact.fullStationSealed ? '封锁归零' : `-${stationOpsImpact.coverageLossPct}%` }}
@@ -1351,7 +1265,6 @@ const entryPreviewRoadLabel = computed(() => (
                 <strong>{{ effectiveServiceAreaKm2 ?? '—' }}</strong>
                 <span v-if="effectiveServiceAreaKm2 != null">km²</span>
               </div>
-              <div class="v-bar"><span :style="{ width: coverageBarWidth }"></span></div>
               <span class="v-sub">
                 <template v-if="stationOpsImpact?.serviceAffected && props.voronoiAnalysis.serviceAreaKm2 != null">
                   原 {{ props.voronoiAnalysis.serviceAreaKm2 }} km² · {{ stationOpsImpact.fullStationSealed ? '封锁归零' : `-${stationOpsImpact.coverageLossPct}%` }}
@@ -1374,27 +1287,39 @@ const entryPreviewRoadLabel = computed(() => (
                 <strong>{{ props.voronoiAnalysis.avgTravelMin ?? '—' }}</strong>
                 <span v-if="props.voronoiAnalysis.avgTravelMin != null">分</span>
               </div>
-              <div class="v-bar"><span :style="{ width: travelBarWidth }"></span></div>
               <span class="v-sub">仅计车程</span>
             </div>
           </div>
 
-          <ul v-if="displayedPlaces.length > 0" class="place-grid" role="list">
-            <li
-              v-for="place in displayedPlaces"
-              :key="place.name"
-              class="place-chip"
-              :title="`${place.fullName}（${place.categoryLabel}）`"
+          <div v-if="displayedPlaces.length > 0" class="places-fold-wrap">
+            <button
+              type="button"
+              class="places-fold-btn"
+              :aria-expanded="placesOpen"
+              @click="placesOpen = !placesOpen"
             >
-              <span class="place-pin-badge" aria-hidden="true">
-                <svg viewBox="0 0 14 14" fill="none">
-                  <path d="M7 1.7a3.6 3.6 0 0 0-3.6 3.6c0 2.5 3.6 6.4 3.6 6.4s3.6-3.9 3.6-6.4A3.6 3.6 0 0 0 7 1.7Z" stroke="currentColor" stroke-width="1.3" />
-                  <circle cx="7" cy="5.3" r="1.15" fill="currentColor" />
-                </svg>
-              </span>
-              <span class="place-name">{{ place.name }}</span>
-            </li>
-          </ul>
+              <span>{{ placesOpen ? '收起代表地标' : `查看代表地标（${displayedPlaces.length} 处）` }}</span>
+              <svg class="section-chevron" :class="{ 'is-open': placesOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+            <ul v-if="placesOpen" class="place-grid" role="list">
+              <li
+                v-for="place in displayedPlaces"
+                :key="place.name"
+                class="place-chip"
+                :title="`${place.fullName}（${place.categoryLabel}）`"
+              >
+                <span class="place-pin-badge" aria-hidden="true">
+                  <svg viewBox="0 0 14 14" fill="none">
+                    <path d="M7 1.7a3.6 3.6 0 0 0-3.6 3.6c0 2.5 3.6 6.4 3.6 6.4s3.6-3.9 3.6-6.4A3.6 3.6 0 0 0 7 1.7Z" stroke="currentColor" stroke-width="1.3" />
+                    <circle cx="7" cy="5.3" r="1.15" fill="currentColor" />
+                  </svg>
+                </span>
+                <span class="place-name">{{ place.name }}</span>
+              </li>
+            </ul>
+          </div>
         </template>
         </template>
       </section>
@@ -1813,10 +1738,14 @@ const entryPreviewRoadLabel = computed(() => (
   background: rgba(15, 23, 42, 0.34);
 }
 
-.queue-subline {
+.queue-subline,
+.queue-source {
   margin: 0;
   font-size: 10px;
   color: var(--text-muted, #6b7487);
+}
+.queue-source {
+  opacity: 0.88;
 }
 
 .capacity-summary { white-space: nowrap; }
@@ -2050,6 +1979,39 @@ const entryPreviewRoadLabel = computed(() => (
   color: var(--text-muted, #6b7487);
 }
 
+.places-fold-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.places-fold-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 5px 2px 2px;
+  border: none;
+  background: transparent;
+  color: #64748b;
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 0.14s ease;
+}
+
+.places-fold-btn:hover {
+  color: #2563eb;
+}
+
+:global(:root[data-theme='dark']) .places-fold-btn {
+  color: #94a3b8;
+}
+
+:global(:root[data-theme='dark']) .places-fold-btn:hover {
+  color: #93c5fd;
+}
+
 /* 去掉嵌套三列杂色小卡与地标重框，改素净发丝线网格直读数据 */
 .voronoi-tiles {
   display: grid;
@@ -2188,38 +2150,6 @@ const entryPreviewRoadLabel = computed(() => (
   overflow: hidden;
   text-overflow: ellipsis;
 }
-
-.crowd-summary {
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-  color: var(--text-secondary);
-  border-color: var(--border-hairline);
-}
-
-.crowd-caliber {
-  font-size: 10px;
-  color: var(--text-muted, #6b7487);
-}
-
-.crowd-bar {
-  display: flex;
-  height: 7px;
-  margin: 5px 0;
-  overflow: hidden;
-  border-radius: 4px;
-}
-
-.crowd-dot {
-  display: inline-block;
-  width: 7px;
-  height: 7px;
-  margin-right: 3px;
-  border-radius: 50%;
-}
-
-.crowd-summary .none { background: var(--status-ok); }
-.crowd-summary .short_1_2 { background: var(--status-warn); }
-.crowd-summary .long_3_plus { background: var(--status-danger); }
 
 .entry-modal-card::backdrop {
   background: rgba(15, 23, 42, 0.48);
@@ -2676,9 +2606,7 @@ const entryPreviewRoadLabel = computed(() => (
 
 .stage-chip {
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
+  align-items: center;
   padding: 6px 8px;
   border-radius: 9px;
   border: 1px solid rgba(15, 23, 42, 0.1);
@@ -2713,19 +2641,6 @@ const entryPreviewRoadLabel = computed(() => (
   font-size: 10px;
   color: var(--text-muted, #64748b);
 }
-
-.stage-wait {
-  font-size: 11.5px;
-  font-weight: 700;
-  color: var(--text-primary, #0f172a);
-  font-variant-numeric: tabular-nums;
-}
-
-.stage-chip.is-smooth .stage-wait { color: #047857; }
-.stage-chip.is-mild .stage-wait,
-.stage-chip.is-busy .stage-wait { color: #b45309; }
-.stage-chip.is-congested .stage-wait { color: #dc2626; }
-.stage-chip.is-unknown .stage-wait { color: #64748b; }
 
 .stage-dot {
   display: inline-block;
@@ -2810,6 +2725,14 @@ const entryPreviewRoadLabel = computed(() => (
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.queue-subline.is-single-line {
+  min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .stage-jump-btn {
@@ -2958,13 +2881,9 @@ const entryPreviewRoadLabel = computed(() => (
   border-color: #60a5fa;
   background: rgba(37, 99, 235, 0.24);
 }
-:global(:root[data-theme='dark']) .stage-chip.is-smooth .stage-wait,
 :global(:root[data-theme='dark']) .stage-st-wait.is-smooth { color: #34d399; }
-:global(:root[data-theme='dark']) .stage-chip.is-mild .stage-wait,
-:global(:root[data-theme='dark']) .stage-chip.is-busy .stage-wait,
 :global(:root[data-theme='dark']) .stage-st-wait.is-mild,
 :global(:root[data-theme='dark']) .stage-st-wait.is-busy { color: #fbbf24; }
-:global(:root[data-theme='dark']) .stage-chip.is-congested .stage-wait,
 :global(:root[data-theme='dark']) .stage-st-wait.is-congested { color: #f87171; }
 :global(:root[data-theme='dark']) .stage-list-btn,
 :global(:root[data-theme='dark']) .stage-jump-btn {

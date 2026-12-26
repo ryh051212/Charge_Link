@@ -6,6 +6,7 @@ import { computeDualChannelTwoStepAccess } from '../../frontend/src/features/ser
 import {
   computeGapReductionPer10kWan,
   evaluateSitePlan,
+  findJumpTargetCandidate,
   solveConstrainedGreedyMaxCoverage,
 } from '../../frontend/src/features/sites/models/siteSelection.js'
 import {
@@ -295,6 +296,193 @@ test('第四批：需求与服务页带参数直达新增选址链路接线完�
   assert.ok(mapView.includes('handleJumpToSitingWithParams'))
   const siteWs = readFrontend('features/sites/composables/useSiteWorkspace.js')
   assert.ok(siteWs.includes('handleJumpToSitingWithParams'))
+  assert.ok(siteWs.includes('pendingSitingJump'))
+  assert.ok(siteWs.includes('findJumpTargetCandidate'))
   assert.ok(siteWs.includes('ac_community'))
   assert.ok(siteWs.includes('mixed_standard'))
+  const appSource = readFrontend('App.vue')
+  assert.ok(appSource.includes('@jump-to-siting="wb.handleJumpServiceToSiting"'))
+})
+
+test('跨模块直达新增选址候选匹配：需求格严格同格匹配、服务过载站按半径匹配最近可行候选', () => {
+  const candidates = [
+    { id: 'c_bad_grid', gridId: 'H101', feasible: false, coordinates: [113.85, 34.03] },
+    { id: 'c_ok_grid', gridId: 'H101', feasible: true, coordinates: [113.851, 34.031] },
+    { id: 'c_near_bad', gridId: 'H202', feasible: false, coordinates: [113.8602, 34.0402] },
+    { id: 'c_near_ok', gridId: 'H203', feasible: true, coordinates: [113.862, 34.041] },
+    { id: 'c_far_ok', gridId: 'H299', feasible: true, coordinates: [113.92, 34.09] },
+  ]
+
+  // 1) 来自需求网格 H101：跳过不可行候选，精准命中 H101 的可行候选
+  const hitGrid = findJumpTargetCandidate(candidates, {
+    focusGridId: 'H101',
+    coordinates: [113.85, 34.03],
+  })
+  assert.equal(hitGrid?.matchType, 'grid')
+  assert.equal(hitGrid?.candidate?.id, 'c_ok_grid')
+
+  // 2) 来自需求空白格 H999（格内无候选）：绝不跨格误选中其他网格候选
+  const missGrid = findJumpTargetCandidate(candidates, {
+    focusGridId: 'H999',
+    coordinates: [113.862, 34.041],
+  })
+  assert.equal(missGrid, null)
+
+  // 3) 来自服务过载站（无 focusGridId）：跳过更近的不可行候选，在 1200m 内命中最近可行候选
+  const hitNearby = findJumpTargetCandidate(candidates, {
+    coordinates: [113.86, 34.04],
+    maxDistanceM: 1200,
+  })
+  assert.equal(hitNearby?.matchType, 'nearby')
+  assert.equal(hitNearby?.candidate?.id, 'c_near_ok')
+  assert.ok(hitNearby.distanceM > 0 && hitNearby.distanceM < 1200)
+
+  // 4) 超出距离阈值不强行选中远处候选
+  const missFar = findJumpTargetCandidate(candidates, {
+    coordinates: [113.7, 33.9],
+    maxDistanceM: 1200,
+  })
+  assert.equal(missFar, null)
+})
+
+test('审计回归 I.1/I.3/I.6：单通道选址按同通道需求求解、单通道盲区归因一致且全缺容量不退回无限消减', () => {
+  // I.1 快充单通道双候选反例：G1 总需求 100（快充 40、慢充 60），既有快充服务 20 → 快充保障率 50%、快充缺口应为 20；
+  // G2 快充需求 30 且无快充站 → 快充缺口 30；最多建 1 站必须选 B（补 30）而非 A（旧 bug 放大至 50）
+  const grids = new Map([
+    ['G1', { estimatedChargingVehicles: 100, dcDemandVehicles: 40, acDemandVehicles: 60 }],
+    ['G2', { estimatedChargingVehicles: 30, dcDemandVehicles: 30, acDemandVehicles: 0 }],
+  ])
+  const dcAccess = computeDualChannelTwoStepAccess({
+    grids,
+    stations: [{ stationId: 'S_DC20', dcCapacityVehicles: 20, acCapacityVehicles: 60 }],
+    stationMinutesByGrid: { G1: { S_DC20: 2 }, G2: {} },
+    channel: 'dc',
+  })
+  const gridBaselines = {
+    G1: { gridId: 'G1', baselineMinutes: 2, baselineCovered: true },
+    G2: { gridId: 'G2', baselineMinutes: null, baselineCovered: false },
+  }
+  const candidates = [
+    { id: 'A', code: 'A', name: '候选A', feasible: true },
+    { id: 'B', code: 'B', name: '候选B', feasible: true },
+  ]
+  const candidateTravelMinutes = {
+    A: { G1: 2, G2: 20 },
+    B: { G1: 20, G2: 2 },
+  }
+  // 即使调用方传入了总需求 { G1: 100, G2: 30 }，单通道 capacity_gap 也必须锁定通道需求 { G1: 40, G2: 30 }
+  const totalDemandMap = { G1: 100, G2: 30 }
+  const evalA = evaluateSitePlan({
+    zoneGridIds: ['G1', 'G2'],
+    gridBaselines,
+    candidateTravelMinutes,
+    demandByGridId: totalDemandMap,
+    selectedCandidateIds: ['A'],
+    sitingMode: 'capacity_gap',
+    twoStepAccess: dcAccess,
+  })
+  assert.equal(evalA.gainedDemand, 20)
+
+  const greedyDc = solveConstrainedGreedyMaxCoverage({
+    zoneGridIds: ['G1', 'G2'],
+    candidates,
+    gridBaselines,
+    candidateTravelMinutes,
+    demandByGridId: totalDemandMap,
+    maxStations: 1,
+    sitingMode: 'capacity_gap',
+    twoStepAccess: dcAccess,
+  })
+  assert.deepEqual(greedyDc.selectedIds, ['B'])
+  assert.equal(greedyDc.evaluation.gainedDemand, 30)
+
+  const payloadDc = buildOptimizeSitingPayload({
+    zoneGridIds: ['G1', 'G2'],
+    candidates,
+    gridBaselines,
+    candidateTravelMinutes,
+    demandByGridId: totalDemandMap,
+    maxStations: 1,
+    sitingMode: 'capacity_gap',
+    twoStepAccess: dcAccess,
+  })
+  const g1Payload = payloadDc.grids.find(g => g.grid_id === 'G1')
+  assert.equal(g1Payload.demand, 40)
+  assert.equal(g1Payload.baseline_satisfaction, 0.5)
+  assert.equal(g1Payload.dc_gap, 20)
+  assert.equal(g1Payload.ac_gap, 0)
+
+  // I.1 对称复验：交流慢充单通道（G1 总需求 100、慢充 40、已有慢充 20 → 缺口 20 vs G2 慢充缺口 30 → 选 B 补 30）
+  const acGrids = new Map([
+    ['G1', { estimatedChargingVehicles: 100, dcDemandVehicles: 60, acDemandVehicles: 40 }],
+    ['G2', { estimatedChargingVehicles: 30, dcDemandVehicles: 0, acDemandVehicles: 30 }],
+  ])
+  const acAccess = computeDualChannelTwoStepAccess({
+    grids: acGrids,
+    stations: [{ stationId: 'S_AC20', dcCapacityVehicles: 60, acCapacityVehicles: 20 }],
+    stationMinutesByGrid: { G1: { S_AC20: 2 }, G2: {} },
+    channel: 'ac',
+  })
+  const greedyAc = solveConstrainedGreedyMaxCoverage({
+    zoneGridIds: ['G1', 'G2'],
+    candidates,
+    gridBaselines,
+    candidateTravelMinutes,
+    demandByGridId: { G1: 100, G2: 30 },
+    maxStations: 1,
+    sitingMode: 'capacity_gap',
+    twoStepAccess: acAccess,
+  })
+  assert.deepEqual(greedyAc.selectedIds, ['B'])
+  assert.equal(greedyAc.evaluation.gainedDemand, 30)
+
+  // I.3 快充缺 40（无快充站）、慢充全满足（可达慢充站）：分区汇总与前端选址、API 载荷一致归为补盲 40、能力缺口 0
+  const singleBlindDual = computeDualChannelTwoStepAccess({
+    grids: new Map([['H_BLIND_DC', { estimatedChargingVehicles: 100, dcDemandVehicles: 40, acDemandVehicles: 60 }]]),
+    stations: [{ stationId: 'S_AC_ONLY', dcCapacityVehicles: 0, acCapacityVehicles: 60 }],
+    stationMinutesByGrid: { H_BLIND_DC: { S_AC_ONLY: 2 } },
+    channel: 'combined',
+  })
+  assert.equal(singleBlindDual.gridById.get('H_BLIND_DC').gClass, 'G1')
+  assert.equal(singleBlindDual.summary.blindGapDemand, 40)
+  assert.equal(singleBlindDual.summary.capacityGapDemand, 0)
+  const blindEval = evaluateSitePlan({
+    zoneGridIds: ['H_BLIND_DC'],
+    gridBaselines: { H_BLIND_DC: { gridId: 'H_BLIND_DC', baselineMinutes: 2, baselineCovered: true } },
+    candidateTravelMinutes: { C_DC: { H_BLIND_DC: 2 } },
+    demandByGridId: { H_BLIND_DC: 100 },
+    selectedCandidateIds: ['C_DC'],
+    sitingMode: 'capacity_gap',
+    twoStepAccess: singleBlindDual,
+  })
+  assert.equal(blindEval.coverage.blindGain, 40)
+  assert.equal(blindEval.coverage.capacityGapGain, 0)
+  const blindPayload = buildOptimizeSitingPayload({
+    zoneGridIds: ['H_BLIND_DC'],
+    candidates: [{ id: 'C_DC', feasible: true }],
+    gridBaselines: { H_BLIND_DC: { gridId: 'H_BLIND_DC', baselineMinutes: 2, baselineCovered: true } },
+    candidateTravelMinutes: { C_DC: { H_BLIND_DC: 2 } },
+    demandByGridId: { H_BLIND_DC: 100 },
+    sitingMode: 'capacity_gap',
+    twoStepAccess: singleBlindDual,
+  })
+  assert.equal(blindPayload.grids[0].is_blind, true)
+  assert.equal(blindPayload.grids[0].dc_is_blind, true)
+  assert.equal(blindPayload.grids[0].ac_is_blind, false)
+
+  // I.6 全部候选容量均为 null（显式缺失）时不得退回无限容量获益
+  const allMissing = solveConstrainedGreedyMaxCoverage({
+    zoneGridIds: ['H_BLIND_DC'],
+    candidates: [{ id: 'C_UNK', feasible: true }],
+    gridBaselines: { H_BLIND_DC: { gridId: 'H_BLIND_DC', baselineMinutes: 2, baselineCovered: true } },
+    candidateTravelMinutes: { C_UNK: { H_BLIND_DC: 2 } },
+    demandByGridId: { H_BLIND_DC: 100 },
+    maxStations: 1,
+    sitingMode: 'capacity_gap',
+    twoStepAccess: singleBlindDual,
+    resourceByCandidateId: { C_UNK: { serviceCapacityVehicles: null } },
+  })
+  assert.deepEqual(allMissing.selectedIds, [])
+  assert.equal(allMissing.evaluation.gainedDemand, 0)
+  assert.deepEqual(allMissing.rejectedCandidates, [{ candidateId: 'C_UNK', reasons: ['missing_service_capacity'] }])
 })

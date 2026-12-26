@@ -1,5 +1,84 @@
 # Charge_Link
 
+**2026-12-25 · 2026-12-25 问题审计逐项修复（算法口径、路网矩阵共享缓存、静态资源 404 与抽屉回归，分支 `correct2`）**
+
+```text
+① 单通道选址口径、单通道盲区归因与有限容量边界 → useSiteWorkspace.js + siteSelection.js + sitingApi.js + twoStepAccess.js + backend/siting.py + backend/routers/siting.py
+   ├─ 单通道需求对齐：buildGridDemandValueMap() 支持 combined / dc / ac 分轨提取；useSiteWorkspace 传同通道需求，siteSelection 与 sitingApi 在单通道 capacity_gap 下锁定 acc.demandVehicles，backend/siting.py 严禁把显式 dc_gap/ac_gap 反向放大到总需求缺口
+   ├─ 盲区归因统一：computeDualChannelTwoStepAccess() 按通道无可达在服站累计 blindGapDemand 与 capacityGapDemand，并向下游透传 isDcBlind / isAcBlind；前端 evaluateSitePlan / 贪心与后端 _split_gain 统一按通道盲区拆分 blind_gain 与 capacity_gap_gain
+   └─ 有限容量边界：候选集显式声明容量字段但全员为 null 时，前后端一致走有限容量剔除分支（missing_service_capacity，0 增益），不再退回无限消减；后端有限容量 exact 入口诚实返回 method='bounded_capacity_greedy' 与 optimal=False
+② E2SFCA 站点分流、路网矩阵匹配与 What-If 推演修正 → twoStepAccess.js + eval-site-point.mjs + demandScenario.js
+   ├─ 容量加权分流：computeTwoStepAccess() 改按 S_j × G(t_eff)（Huff 引力）分流站点负荷，与 E2SFCA 保障率同口径，避免大容量差异放大小站过载
+   ├─ 矩阵匹配区分：eval-site-point.mjs 为全部已吸附网格输出显式行（无可达站为空对象 {}），未吸附网格列入 unsnappedGridIds；hasMatchingGridRoutes() 拒收混入外来版本 ID 的矩阵，缺失行网格归 G0（路网未匹配）而不误判 G1 盲区
+   └─ What-If 锁定与车主口径：computeDualChannelTwoStepAccess() 与 compareWhatIfAgainstBaseline() 同步固定总量/DC/AC 三条基线 P75 门槛；deriveScenarioDemandSnapshot() 中 estimatedOwnerScale 仅乘 evMultiplier，不受 publicChargeFactor 虚增
+③ 路网矩阵缓存共享、静态资源 404 与抽屉/异步页兜底 → backend/site_eval.py + backend/main.py + sitingApi.js + useServiceStationLoads.js + useDemandTwoStepAccess.js + useSiteWorkspace.js + asyncPanel.js + App.vue + ServiceStationDrawer.vue
+   ├─ 矩阵共享与缓存：sitingApi.js 提供基于当前 fetch 实例的跨模块在途请求合并与结果 LRU 缓存（同区同情景切页复用不取消，切区/切时段/登出立即 abortStationTravel）；backend/site_eval.py 新增并发在途合并与 LRU 缓存，eval-site-point.mjs 同步进程内情景缓存
+   ├─ 静态资源与异步脚本降级：backend/main.py 拦截缺失的 /assets/* 与常见静态文件扩展名直接返回 404 JSON（禁止回退 200 text/html）；新增 shared/layout/asyncPanel.js 为异步侧栏与浮层提供可见加载失败提示与原位重试/刷新按钮
+   └─ 服务抽屉回归：ServiceStationDrawer.vue 在排队主卡补回 heroQueueView.subline 估算来源展示并清理行尾空白
+```
+
+验证：在 `D:\jstrae\项目学习\ChargeLink` 执行 `npm run quality` 4/4 全绿——**项目结构 PASS（698 处引用）**、**生产构建 PASS（Vite 8.3.8）**、**前端测试 410/410 PASS**（修复 `service-station-load.test.mjs` 原失败用例并新增审计 I.1–I.6、II.1–II.2 回归断言）、**后端测试 248 passed / 10 skipped / 0 failed**（10 项跳过为未接本地 PostGIS 时的既有环境行为）；`git diff --check` 零空白告警；实测魏都区 `station_travel` 首次 5.31s（168 已吸附 / 1 空行盲格 / 14 未吸附）、进程内缓存命中 28ms；未启动常驻后台服务，桌面浏览器实景交互待 Sun 实机核验。
+
+**2026-12-25 · 跨模块串联体验修复（What-If 切页复位、选址冷启动/服务直达匹配与需求视图保活，纯前端，分支 `correct2`）**
+
+```text
+① What-If 推演沙盘切页清零 → useMap3DAndView.js
+   └─ watch([activeTab, regionEpoch]) 同步重置 whatIfParams 为 DEFAULT_WHAT_IF_PARAMS，避免离开需求页再返回「需求概览」时推演参数在后台隐身生效
+② 跨模块带参直达「新增选址」全链路补齐 → siteSelection.js + useSiteWorkspace.js + useMap3DAndView.js + App.vue
+   ├─ siteSelection.js 新增 findJumpTargetCandidate()：来自需求格（含 focusGridId）严格同格匹配可行候选、不跨格误选；来自服务过载站（仅 coordinates）在 1200m 内匹配最近可行候选
+   ├─ useSiteWorkspace.js 引入 pendingSitingJump 一次性队列：冷启动或切换时段加载中先飞抵目标坐标，待 siteLoading 结束且情景候选就绪后自动选中候选并展开抽屉；用户手动选站、重置、切页、切区或退出自动清理；从服务跳转时同步清空残留 siteActiveBlankSpotGridId
+   └─ useMap3DAndView.js 新增 handleJumpServiceToSiting() 并由 App.vue 接入 ServiceLeftIsland / ServiceStationDrawer 的 @jump-to-siting，跳选址前先清空此前残留的 demandGridOrigin 来源浮条
+③ 需求分析左栏「快慢充错配」视图保活 → DemandLeftIsland.vue
+   └─ watch(activeTab) 仅在非 gap / charge_mix 态切回供需对照时补切 gap，往返「供需对照 ↔ 图层参数」保留已选快慢充错配视角；切回「需求概览」仍还原需求热度（index）
+```
+
+验证：在 `D:\jstrae\项目学习\ChargeLink` 执行 `npm run quality` 4/4 全绿——**项目结构 PASS（694 处引用）**、**生产构建 PASS（Vite 8.3.8）**、**前端测试 403/403 PASS**（新增 `demand-whatif-and-s08.test.mjs` 与 `siting-closed-loop.test.mjs` 回归用例）、**后端测试 246 passed / 10 skipped / 0 failed**（未修改任何后端代码）；未遗留后台常驻进程，桌面浏览器实景交互待 Sun 实机核验。
+
+**2026-12-24 · 需求分析与服务抽屉界面精简（纯前端改造，分支 `correct2`）**
+
+```text
+① 左栏「供需对照」页签对齐「需求概览」同款设计语言 → DemandLeftIsland.vue
+   ├─ 顶部：三视角分段条（热度 / 缺口 / 快慢充错配）+ 安静口径说明行
+   ├─ 急需补强榜：对齐「高需求网格」采用默认横向 3 列摘要卡（网格 ID + 缺口量）与右上角「+」按钮展开 Top10 比例条抽屉
+   ├─ 供需平衡分类：对齐「地区数据背景」采用 196px 居中圆头大圆环（外圈刻度 + 中心实时汇总/悬停联动）+ 下方 5 行极简图例
+   └─ 底部工具区：单行折叠「What-If 情景推演」入口与按需展开沙盘（卷帘开关统一收归左侧工具轨 SiteLeftToolRail 唯一入口）
+② 右栏「格内信息」抽屉方案 C 重构 → DemandGridDrawer.vue
+   ├─ 头部与主操作去重：网格 ID + 主导功能 + 排名/潮汐节律 + 单一语义描边状态标签；顶部双按钮「查看本格服务」「以此格选址」（直接带 focusGridId / recommendedChannel / 时段参数跳选址，移除中部重复选址按钮）
+   ├─ 核心扫数区：双数字对比卡（6h 需求量 vs 格内 6h 供给/10 分钟承接，Hover/Click 保留完整明细浮层）+ 三格核心摘要（保障率/负荷率 · 缺口辆 · 可达站/格内站）+ 单句去重建议框（附安静口径与短板标签）
+   └─ 简洁分隔行列表：变电约束单行常显；「五类功能构成」「相对全区」「格内充电站」默认折叠按需展开，收起时自动清空地图 POI 高亮、已固定浮层与站点悬停态
+③ 服务分析单站抽屉精简与「拥挤分布」清理（不修改任何后端代码）→ ServiceStationDrawer.vue + publicReflowApi.js
+   ├─ 3/6/9 分钟阶段按钮：去除卡片内重复状态文字，仅保留色点 + 时长 + 站数，由下方色点图例统一释义
+   ├─ 阶段排队卡片：精简重复的车程/等候提示与底部等时圈长句，推荐站单行截断并悬停显示完整信息
+   └─ 移除「拥挤分布」前端区块、状态、请求与样式，并清理 publicReflowApi.js 中未再使用的 fetchStationCrowdSummary()
+```
+
+验证：在 `D:\jstrae\项目学习\ChargeLink` 执行 `npm run quality` 4/4 全绿——**项目结构 PASS（693 处引用）**、**生产构建 PASS（Vite 8.3.8）**、**前端测试 401/401 PASS**（同步 `demand-ux-grid-pois.test.mjs`、`demand-ux-symbols.test.mjs`、`rfc19-workbench.test.mjs`、`demand-whatif-and-s08.test.mjs`、`service-stage-queue.test.mjs`、`service-station-load.test.mjs`、`rfc15-d2-reflow.test.mjs`）、**后端测试 246 passed / 10 skipped / 0 failed**（本轮未修改任何后端代码）；未遗留后台常驻服务，桌面浏览器亮暗双主题实景效果待 Sun 实机核验。
+
+**2026-12-24 · CL-RFC-27 三模块统一口径与闭环契约（第一批至第五批，分支 `correct2`）**
+
+```text
+① 第一批 · 统一供需基线与候选站有效容量透传 → twoStepAccess.js + serviceStationLoad.js + useDemandTwoStepAccess.js + siteSelection.js + sitingApi.js + backend/siting.py + App.vue
+   ├─ 三页同源双通道 E2SFCA：需求（useDemandTwoStepAccess）、服务（computeStationServiceLoads）、选址（computeSiteTwoStepAccess）复用同一套 computeDualChannelTwoStepAccess()、实时交通倍率 liveTrafficFactor 与五类 G 分型；非基准尺度或矩阵不匹配时显式降级为「格内供需快照」
+   └─ 候选站有限容量 S_c：estimateCandidateSitingResources() 复用 computeStationServiceCapacity() 输出 serviceCapacityVehicles / dcServiceCapacityVehicles / acServiceCapacityVehicles，前后端按 E2SFCA 衰减权重守恒消减缺口、拒绝缺容量候选（missing_service_capacity），未证明全局最优时不误标「✓ 全局最优」
+② 第二批 · 服务排队统一模型、超 100% 过载单调增长与 3/6/9 正向等时圈 → serviceQueueModel.js + serviceLiveStatus.js + serviceStageQueue.js + siteSelection.js + scripts/lib/site-selection-router.mjs + ServiceStationDrawer.vue
+   ├─ serviceQueueModel.js 统一排队公式：移除 >100% 截断使 rawEstimatedMinutes 在 100% < 120% < 250% 严格递增，展示封顶「≥ 45 分钟 / ≥ 45 分」，闭站/封锁/缺枪数严守 null ≠ 0
+   ├─ 可选排队反馈（默认关闭）：queueFeedbackMode='reweight_reachable' 仅在 10 分钟纯车程可达站之间阻尼调整分流权重，不把可达站踢成盲区
+   └─ evaluateStationIsochroneRings() 改正向有向 Dijkstra（direction='from_station'，从本站出发前往备用站），抽屉清晰区分「出发车程 X 分」与「等候 Y 分」；清理 serviceMonitoringSummary.js 过时「待接 S2」文案
+③ 第三批 · 需求规划诊断、三视角着色与急需补强榜 → gridDemand.js + useDemandMapLayers.js + useMap3DAndView.js + DemandLeftIsland.vue + DemandMapCard.vue + DemandGridDrawer.vue
+   ├─ summarizeDemandServiceGaps() 优先消费 10 分钟双通道 E2SFCA（含可达站数、单通道 G1 短板标签、格内 0 站但周边可达判词），非基准尺度显性降级格内快照；buildPriorityDemandGrids() 按 G1→G2 缺口降序排榜并严格排除 G0
+   ├─ 地图三视角着色（需求热度 / 供需缺口 / 快慢充错配）+ 选中缺口分层淡化非匹配格至 0.10 透明度；网格抽屉升级规划诊断卡（含可折叠五类功能贡献拆解与最近变电站供电建议），移除 DemandLeftIsland 废弃死代码
+④ 第四批 · 选址闭环：快慢充通道匹配、双通道建后重算、方案快照隔离与跨页带参直达 → backend/siting.py + backend/routers/siting.py + siteSelection.js + sitingApi.js + sitePostImpact.js + planCoverage.js + siteSensitivity.js + useSiteWorkspace.js + SiteBottomDock.vue + DemandGridDrawer.vue + ServiceStationDrawer.vue + ServiceLeftIsland.vue
+   ├─ 求解器双通道独立守恒：支持可选 dc_gap / ac_gap 与 dc_service_capacity_vehicles / ac_service_capacity_vehicles，纯快充站不消减纯慢充缺口，重叠候选不超原格各通道剩余缺口
+   ├─ 建后老站分流重算：computePlanStationRelief() 有 OD 矩阵时将拟建站并入同一 computeStationServiceLoads() 重算建前/建后负荷与排队（reliefBasis='e2sfca_recompute'），无矩阵时显性回退 diversion_fallback
+   ├─ 方案快照与 8 情景校验：planCoverage.js 隔离模式/容量/通道/模型版本，方案库与底栏补充「每万元消减缺口量（辅助）」（缺成本标「待核」），底栏新增「8 情景」页签标出最薄弱时段
+   └─ 需求与服务页带参数直达选址：携带 focusGridId / focusStationId、recommendedChannel（自动预置 dc_fast / ac_slow / mixed 站型与通道）、dayType 与 timePeriod
+⑤ 第五批 · S08 能力加权泰森离线对照、24h 潮汐标签与隔离 What-If 沙盘 → backend/paths.py + backend/routers/data.py + mapData.js + useServiceMapLayers.js + ServiceLeftIsland.vue + demandScenario.js + useMap3DAndView.js + DemandLeftIsland.vue + DemandGridDrawer.vue
+   ├─ 后端登记 8 个 S08 资产并暴露 GET /api/service-voronoi?mode=capability&scenario=...&region=...（缺文件返 404，前端自动隐藏并回退 S07）；接口审计移除误导性 coveredCells10Min 字段，显性标注「15 分钟、含排队、离线估算」
+   ├─ demandScenario.js：classifyGridTemporalArchetype() 确定性识别 24h 四类潮汐节律（全天高需/白昼通勤/夜间归家/潮汐波动）；deriveScenarioDemandSnapshot() 与 compareWhatIfAgainstBaseline() 提供独立可折叠 What-If 沙盘（EV 0.8×–2.5×、公共桩 0.7×–1.3×、Δα_DC ±20% 且慢充兜底 ≥15%），使用固定基线 P75 门槛追踪由达标转红（G4/G5→G1/G2）网格并以红虚线告警描边，严格与服务/选址基线隔离且切区自动清零
+```
+
+验证：在 `D:\jstrae\项目学习\ChargeLink` 执行 `npm run quality` 4/4 全绿——**项目结构 PASS**、**生产构建 PASS**、**前端测试 PASS**（新增 `cross-module-parity.test.mjs`、`service-queue-model.test.mjs`、`demand-priority-and-map.test.mjs`、`siting-closed-loop.test.mjs`、`demand-whatif-and-s08.test.mjs`）、**后端测试 PASS**（扩展 `test_siting.py`、`test_service_station_rings.py`，新增 `test_service_voronoi_capability.py`）；未启动常驻后台服务，桌面浏览器亮暗双主题实景待实机复核。
+
 **2026-12-24 · [魏都区道路、绿化和周边建筑近景](docs/learning/2026-12-24-魏都街景.md)**
 
 ```text

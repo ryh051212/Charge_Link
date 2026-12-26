@@ -70,6 +70,14 @@ const props = defineProps({
     type: String,
     default: 'single',
   },
+  voronoiBasis: {
+    type: String,
+    default: 'travel_time',
+  },
+  capabilityVoronoiAvailable: {
+    type: Boolean,
+    default: false,
+  },
   voronoiMeta: {
     type: Object,
     default: null,
@@ -122,6 +130,7 @@ const emit = defineEmits([
   'retry',
   'change-map-mode',
   'change-voronoi-mode',
+  'change-voronoi-basis',
   'toggle-status-visibility',
   'select-basemap',
   'toggle-3d',
@@ -1296,7 +1305,35 @@ function openFilteredSites(filterKey) {
               </button>
             </div>
           </div>
+          <div v-if="props.capabilityVoronoiAvailable" class="inline-row">
+            <span class="inline-label">泰森口径</span>
+            <div class="mini-seg">
+              <button
+                type="button"
+                class="mini-seg-btn"
+                :class="{ 'is-active': props.voronoiBasis !== 'capability' }"
+                :aria-pressed="props.voronoiBasis !== 'capability'"
+                title="S07 10 分钟纯车程路网泰森（不含排队）"
+                @click="emit('change-voronoi-basis', 'travel_time')"
+              >
+                纯车程
+              </button>
+              <button
+                type="button"
+                class="mini-seg-btn"
+                :class="{ 'is-active': props.voronoiBasis === 'capability' }"
+                :aria-pressed="props.voronoiBasis === 'capability'"
+                title="S08 15 分钟含排队能力加权泰森离线对照（非实时）"
+                @click="emit('change-voronoi-basis', 'capability')"
+              >
+                含排队能力
+              </button>
+            </div>
+          </div>
           <p v-if="!props.voronoiMeta" class="inline-note">当前情景服务区暂未就绪。</p>
+          <p v-else-if="props.voronoiBasis === 'capability'" class="inline-note">
+            15 分钟、含排队、离线估算（覆盖 {{ Number(props.voronoiMeta.coveredAreaPct ?? 0).toFixed(1) }}% · 有效 {{ props.voronoiMeta.effectiveStationCount ?? props.voronoiMeta.availableStationCount }} 站）
+          </p>
           <p v-else-if="props.voronoiMode === 'voronoi'" class="inline-note">
             {{ formatServiceAreaCoverage(props.voronoiMeta.coveredAreaPct) }} · {{ props.voronoiMeta.availableStationCount }} 座可用站
           </p>

@@ -326,7 +326,7 @@ export function convertStationsCsvToGeoJSON(csvText, boundaryGeoJSON = null) {
         ac_gun_rated_kw: acKw,
         max_gun_power_kw: maxKw,
         installed_power_kw: installedKw > 0 ? installedKw : null,
-        site_capacity_limit_kw: installedKw > 0 ? Math.round(installedKw * 0.65) : null,
+        site_capacity_limit_kw: installedKw > 0 ? installedKw : null,
         simultaneous_factor: 0.6,
         availability_rate: 0.92,
         opening_hours: openHours,

@@ -1,6 +1,12 @@
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { createDefault3DConfig } from '../models/map3dStyle.js'
 import { summarizeDemandServiceGaps } from '../models/gridDemand.js'
+import {
+  compareWhatIfAgainstBaseline,
+  DEFAULT_WHAT_IF_PARAMS,
+  isWhatIfActive,
+  normalizeWhatIfParams,
+} from '../models/demandScenario.js'
 import { resolve3DLeftIslandState, resolve3DStationFocusView } from '../models/scene3dWorkspaceState.js'
 import { fetchCollabSurveys } from '../../auth/api/errorReportsApi.js'
 import { getTimePeriodHourRange } from '../../service/models/serviceHourlyCurve.js'
@@ -19,6 +25,8 @@ export function createServiceMapContext() {
     stationRoadAnnotations: null,
     serviceMapMode: 'partition',
     voronoiMode: 'single',
+    voronoiBasis: 'travel_time',
+    capabilityVoronoiAvailable: false,
     voronoiMeta: null,
     visibleServiceStatusKeys: ['available', 'unavailable', 'review'],
     basemapStyle: 'whitesmoke',
@@ -30,7 +38,7 @@ export function useMap3DAndView({
   activeTab, selectTab, activeRegionId, regionEpoch, authUser, opsActive, opsShell,
   dayType, timePeriod, analysisHour, defaults, activeMeasureTool,
   demandMapRef, serviceMapContext, gridPanelContext, demandTwoStepAccess = null,
-  siteWorkspace: { siteDrawerOpen, siteInspectedImpact, siteShowRightDrawer, siteLayerState, runAtlasBufferScan },
+  siteWorkspace: { siteDrawerOpen, siteInspectedImpact, siteShowRightDrawer, siteLayerState, runAtlasBufferScan, handleJumpToSitingWithParams },
 }) {
   // 服务监控专用：点击「刷新」按钮递增的序号，供后续 S1–S4 面板监听重算或重载数据
   const serviceRefreshCount = ref(0)
@@ -107,6 +115,10 @@ export function useMap3DAndView({
     demandMapRef.value?.setVoronoiMode?.(modeKey)
   }
 
+  function handleChangeVoronoiBasis(basisKey) {
+    demandMapRef.value?.setVoronoiBasis?.(basisKey)
+  }
+
   function handleToggleServiceStatusVisibility(statusKey) {
     demandMapRef.value?.toggleServiceStatusVisibility?.(statusKey)
   }
@@ -159,10 +171,34 @@ export function useMap3DAndView({
   const demand3DDrawerOpen = ref(false)
 
   // CL-RFC-19 & CL-RFC-24/27：统一双通道 E2SFCA 供需诊断真源（未就绪或非基准尺度自动降级格内快照）与 2D/3D 状态机
-  const demandGapSummary = computed(() => summarizeDemandServiceGaps(
+  const baselineDemandGapSummary = computed(() => summarizeDemandServiceGaps(
     gridPanelContext.value?.demandSnapshot,
     { twoStepAccessResult: demandTwoStepAccess?.value || null },
   ))
+  const whatIfParams = ref({ ...DEFAULT_WHAT_IF_PARAMS })
+  const whatIfActive = computed(() => activeTab.value === 'demand' && isWhatIfActive(whatIfParams.value))
+  const whatIfComparison = computed(() => {
+    if (!whatIfActive.value) return null
+    const baselineSnapshot = gridPanelContext.value?.demandSnapshot || null
+    if (!baselineSnapshot) return null
+    const accessBundle = demandTwoStepAccess?.value || null
+    return compareWhatIfAgainstBaseline({
+      baselineSnapshot,
+      baselineGapSummary: baselineDemandGapSummary.value,
+      baselineTwoStepAccess: accessBundle?.twoStepAccess || null,
+      whatIfParams: whatIfParams.value,
+      stations: accessBundle?.stations || serviceMapContext.value?.stations || [],
+      stationMinutesByGrid: accessBundle?.stationMinutesByGrid || null,
+      dayType: dayType.value,
+      timePeriod: timePeriod.value,
+      reliabilityById: accessBundle?.reliabilityById || null,
+      trafficFactor: accessBundle?.trafficFactor ?? 1,
+      isBaselineScale: gridPanelContext.value?.isBaselineScale !== false,
+    })
+  })
+  // What-If 推演结果仅用于需求页地图与左岛/右抽屉对照，绝不回写全局 siteDemand / 服务页 / 选址页基线
+  const demandGapSummary = computed(() => whatIfComparison.value?.whatIfGapSummary || baselineDemandGapSummary.value)
+  const demandWhatIfDegradedIds = computed(() => whatIfComparison.value?.degradedGridIds || [])
   const demandMapMetric = ref('index')
   const demandCurtainOpen = ref(false)
   const demandActiveGapTier = ref('')
@@ -170,6 +206,25 @@ export function useMap3DAndView({
   function handleChangeDemandMapMetric(nextMetric) {
     demandMapMetric.value = nextMetric === 'gap' || nextMetric === 'charge_mix' ? nextMetric : 'index'
   }
+
+  function handleUpdateWhatIfParams(patch) {
+    whatIfParams.value = normalizeWhatIfParams({
+      ...whatIfParams.value,
+      ...(patch && typeof patch === 'object' ? patch : {}),
+    })
+    if (isWhatIfActive(whatIfParams.value) && demandMapMetric.value === 'index') {
+      demandMapMetric.value = 'gap'
+    }
+  }
+
+  function handleResetWhatIfParams() {
+    whatIfParams.value = { ...DEFAULT_WHAT_IF_PARAMS }
+  }
+
+  // 切研究区时自动清零 What-If 推演沙盘，防止跨区串参
+  watch([activeRegionId, regionEpoch], () => {
+    whatIfParams.value = { ...DEFAULT_WHAT_IF_PARAMS }
+  })
   const scene3DContext = shallowRef(null)
   const is3DStationFocusView = ref(false)
   const userPinnedLeftInStation = ref(false)
@@ -314,11 +369,12 @@ export function useMap3DAndView({
     },
   )
 
-  // 切研究区或切主导航自动重置临时状态并清理临时 POI 高亮
+  // 切研究区或切主导航自动重置临时状态并清理临时 POI 高亮（含 What-If 推演沙盘，防止切回需求页后隐身生效）
   watch([activeTab, regionEpoch], () => {
     demandCurtainOpen.value = false
     demandActiveGapTier.value = ''
     demandMapMetric.value = 'index'
+    whatIfParams.value = { ...DEFAULT_WHAT_IF_PARAMS }
     reset3DStationWorkbenchState()
     demandMapRef.value?.setDemandGridPoiCategory?.('')
   })
@@ -434,14 +490,14 @@ export function useMap3DAndView({
     if (nextTab !== 'monitoring' && nextTab !== 'sites') return
 
     demandGridOrigin.value = grid
-    if (nextTab === 'sites' && typeof siteWorkspace?.handleJumpToSitingWithParams === 'function') {
+    if (nextTab === 'sites' && typeof handleJumpToSitingWithParams === 'function') {
       const gridBalance = demandGapSummary.value?.byGridId instanceof Map
         ? demandGapSummary.value.byGridId.get(grid.gridId)
         : null
       const recommendedChannel = (typeof target === 'object' && target?.recommendedChannel)
         || gridBalance?.recommendedStationType
         || ''
-      siteWorkspace.handleJumpToSitingWithParams({
+      handleJumpToSitingWithParams({
         focusGridId: (typeof target === 'object' && target?.focusGridId) || grid.gridId,
         coordinates: [grid.centerLng, grid.centerLat],
         recommendedChannel,
@@ -460,6 +516,12 @@ export function useMap3DAndView({
     if (!grid) return
     selectTab('demand')
     demandMapRef.value?.focusGrid(grid)
+  }
+
+  // 从服务监控跳转新增选址时先清掉此前残留的需求网格来源条，避免跨源串上下文
+  function handleJumpServiceToSiting(params) {
+    demandGridOrigin.value = null
+    handleJumpToSitingWithParams?.(params)
   }
 
   function scanAroundDemandGrid() {
@@ -526,6 +588,7 @@ export function useMap3DAndView({
     selectGrid(null)
     demandActiveGapTier.value = ''
     demandMapMetric.value = 'index'
+    whatIfParams.value = { ...DEFAULT_WHAT_IF_PARAMS }
     activeMeasureTool.value = ''
     demandMapRef.value?.clearMeasurements?.()
     demandMapRef.value?.resetDemandFilters?.()
@@ -536,12 +599,18 @@ export function useMap3DAndView({
     demandMapMetric,
     demandCurtainOpen,
     demandActiveGapTier,
+    whatIfParams,
+    whatIfActive,
+    whatIfComparison,
+    demandWhatIfDegradedIds,
     scene3DContext,
     is3DStationFocusView,
     leftIslandAutoCollapsed,
     show3DQueueBottomBar,
     handleScene3DContextChange,
     handleChangeDemandMapMetric,
+    handleUpdateWhatIfParams,
+    handleResetWhatIfParams,
     handleToggleDemandCurtain,
     handleSelectGapTier,
     handleExpand3DLeftIsland,
@@ -552,6 +621,7 @@ export function useMap3DAndView({
     handle3DReturnToDistrict,
     handle3DCloseStationDetail,
     handle3DSelectBay,
+    handleJumpServiceToSiting,
   }
 
   return {
@@ -559,7 +629,7 @@ export function useMap3DAndView({
     serviceRefreshCount, serviceRefreshing, settingsOpen, selectedGrid, demandGridOrigin,
     demandGridDrawerRef, demandCurveRef, serviceCurveRef, selectedStationSurvey, clearServiceStation,
     handleClickOutsideStudyArea, handleFocusServiceStation, handleFocusServiceRoad,
-    handleChangeServiceMapMode, handleChangeVoronoiMode, handleToggleServiceStatusVisibility,
+    handleChangeServiceMapMode, handleChangeVoronoiMode, handleChangeVoronoiBasis, handleToggleServiceStatusVisibility,
     handleSelectServiceBasemap, handleToggleService3D, handleSelectSearchSuggestion,
     handleChangeHexSide, handleToggleBoundary, handleToggleHexGrid, handleToggleStations,
     handleTogglePoiAll, handleTogglePoiCategory, handleCloseDemandDrawer, map3DConfig, current3DPitch,

@@ -6,6 +6,7 @@ import {
   evaluateGridDistrictRelativeMetrics,
   TIME_PERIOD_LABELS,
 } from '../models/gridDemand.js'
+import { classifyGridTemporalArchetype } from '../models/demandScenario.js'
 import {
   buildSubstationActionRecommendation,
   findNearestSubstationInfo,
@@ -86,7 +87,6 @@ const emit = defineEmits([
   'hover-station',
   'select-grid-poi-category',
   'open-grid-analysis',
-  'toggle-curtain',
   'update-3d-config',
   'update-3d-pitch',
   'apply-3d-preset',
@@ -259,6 +259,10 @@ const rankText = computed(() => {
 })
 
 const relativeMetrics = computed(() => evaluateGridDistrictRelativeMetrics(props.gridDetail, props.demandSnapshot))
+const temporalArchetype = computed(() => classifyGridTemporalArchetype(props.gridDetail, {
+  dayType: props.dayType,
+  vehicleScaleFactor: props.demandSnapshot?.vehicleScaleFactor ?? null,
+}))
 const demandServiceBalance = computed(() => {
   const gid = props.gridDetail?.gridId
   const cached = gid && props.demandGapSummary?.byGridId instanceof Map
@@ -266,7 +270,16 @@ const demandServiceBalance = computed(() => {
     : null
   return cached || evaluateGridDemandServiceBalance(props.gridDetail, props.demandSnapshot)
 })
-const whyHighOpen = ref(false)
+const openRows = ref({ mix: false, relative: false, stations: false })
+function toggleRow(key) {
+  const next = !openRows.value[key]
+  openRows.value = { ...openRows.value, [key]: next }
+  if (!next) {
+    if (key === 'relative') closeTip()
+    if (key === 'stations') clearStationHover()
+    if (key === 'mix') resetGridPoiCategory()
+  }
+}
 const demandDecompositionRows = computed(() => {
   const rows = Array.isArray(props.gridDetail?.demandDecomposition) ? props.gridDetail.demandDecomposition : []
   return rows
@@ -289,6 +302,84 @@ const planningRecommendation = computed(() => {
     reachableStations: bal.reachableStations || [],
     nearestSubstation: nearestSubstationInfo.value,
   })
+})
+const supplyCard = computed(() => {
+  const bal = demandServiceBalance.value
+  const dcText = bal.dc?.capacityVehicles != null
+    ? `${bal.dc.capacityVehicles.toFixed(1)}`
+    : (bal.dc?.guns != null ? `${formatGunCount(bal.dc.guns)}枪` : '—')
+  const acText = bal.ac?.capacityVehicles != null
+    ? `${bal.ac.capacityVehicles.toFixed(1)}`
+    : (bal.ac?.guns != null ? `${formatGunCount(bal.ac.guns)}枪` : '—')
+  const sub = `DC ${dcText} · AC ${acText}`
+
+  if (bal.capacityVehicles != null && (bal.capacityVehicles > 0 || bal.scope !== 'e2sfca_10min')) {
+    return {
+      label: bal.scope === 'e2sfca_10min' ? '格内 6h 供给' : '格内供给能力',
+      value: bal.capacityVehicles.toFixed(1),
+      unit: '辆',
+      sub,
+      isMissing: false,
+    }
+  }
+  if (bal.scope === 'e2sfca_10min' && bal.servedVehicles != null) {
+    return {
+      label: '10 分钟承接',
+      value: bal.servedVehicles.toFixed(1),
+      unit: '辆',
+      sub,
+      isMissing: false,
+    }
+  }
+  if (bal.guns != null) {
+    return {
+      label: '格内有效枪',
+      value: formatGunCount(bal.guns),
+      unit: '枪',
+      sub,
+      isMissing: false,
+    }
+  }
+  return {
+    label: '格内供给',
+    value: '待核',
+    unit: '',
+    sub: '枪数缺失（null ≠ 0）',
+    isMissing: true,
+  }
+})
+const summaryTrio = computed(() => {
+  const bal = demandServiceBalance.value
+  const hasSat = bal.satisfaction != null
+  const satVal = hasSat
+    ? `${Math.round(bal.satisfaction * 100)}%`
+    : (bal.capacityLoadPct != null ? `${bal.capacityLoadPct}%` : '—')
+  const satLabel = hasSat ? '保障率' : '负荷率'
+  const gapVal = bal.gapVehicles != null ? bal.gapVehicles.toFixed(1) : '—'
+  const gapWarn = typeof bal.gapVehicles === 'number' && bal.gapVehicles > 0
+  const useReachable = bal.scope === 'e2sfca_10min' && bal.reachableStationCount != null
+  const reachVal = useReachable
+    ? String(bal.reachableStationCount)
+    : (stationCount.value != null ? String(stationCount.value) : '—')
+  const reachLabel = useReachable ? '可达站' : '格内站'
+  return { satVal, satLabel, gapVal, gapWarn, reachVal, reachLabel }
+})
+const conciseAdvice = computed(() => {
+  const rec = planningRecommendation.value
+  if (rec?.detail) return rec.detail
+  return demandServiceBalance.value.verdict || ''
+})
+const substationRowText = computed(() => {
+  const info = nearestSubstationInfo.value
+  if (!info) return '暂无变电站数据'
+  return `距 ${info.name} 约 ${info.distKm} km`
+})
+const relativeRowSummary = computed(() => {
+  const ownersVal = relativeMetrics.value.owners.value
+  const ownersStr = Number.isFinite(ownersVal) ? `${ownersVal.toFixed(1)} 车主` : '车主待算'
+  const poiVal = props.gridDetail?.poiCount
+  const poiStr = poiVal != null ? `${poiVal} POI` : 'POI 待算'
+  return `${ownersStr} · ${poiStr}`
 })
 const stationCount = computed(() => relativeMetrics.value.pressure.stationCount)
 const stationsReady = computed(() => stationCount.value != null)
@@ -517,10 +608,14 @@ const periodLabel = computed(() => (
               </svg>
               <span>{{ props.selectedGrid.gridId }}</span>
             </span>
-            <span class="dom-badge">{{ props.gridDetail?.dominantZone?.label || '功能均衡区' }}</span>
+            <span class="dom-text">{{ props.gridDetail?.dominantZone?.label || '功能均衡区' }}</span>
           </div>
           <p class="drawer-sub">
-            {{ periodLabel }} · {{ rankText }}
+            {{ rankText }}
+            <template v-if="temporalArchetype">
+              · <span :title="`${temporalArchetype.label}（白昼 ${temporalArchetype.daySharePct}% / 夜间 ${temporalArchetype.nightSharePct}% · 峰值 ${String(temporalArchetype.peakHour).padStart(2, '0')}:00）：${temporalArchetype.advice}`">{{ temporalArchetype.label }}</span>
+            </template>
+            <template v-else> · {{ periodLabel }}</template>
           </p>
         </template>
         <template v-else>
@@ -530,15 +625,24 @@ const periodLabel = computed(() => (
           <p class="drawer-sub">未选中六边形网格</p>
         </template>
       </div>
-      <button
-        type="button"
-        class="drawer-close-btn"
-        aria-label="关闭右侧侧边栏"
-        title="关闭"
-        @click="emit('close')"
-      >
-        ×
-      </button>
+      <div class="drawer-head-right">
+        <span
+          v-if="!isShowing3DStationTab && !isShowing3DTab && props.selectedGrid"
+          class="balance-tag"
+          :class="`is-${demandServiceBalance.tone}`"
+        >
+          {{ demandServiceBalance.tagLabel }}
+        </span>
+        <button
+          type="button"
+          class="drawer-close-btn"
+          aria-label="关闭右侧侧边栏"
+          title="关闭"
+          @click="emit('close')"
+        >
+          ×
+        </button>
+      </div>
     </header>
 
     <!-- 进入 3D 界面时，在同一个侧边栏顶部提供极简 Tab 切换：3D 设计 | 站内信息（或格内信息） -->
@@ -842,105 +946,60 @@ const periodLabel = computed(() => (
       <p>点击地图上的六边形或需求柱，即可查看该网格的详细需求与功能构成。</p>
     </div>
 
-    <div v-else class="drawer-scroll">
+    <div v-else class="drawer-scroll scheme-c-scroll" :class="{ 'is-curtain-focus': props.demandCurtainOpen }">
+      <!-- 1. 主操作双按钮（去重后仅保留此处，直接带参跳选址） -->
       <div
         v-if="Number.isFinite(props.selectedGrid.centerLng) && Number.isFinite(props.selectedGrid.centerLat)"
         class="grid-analysis-links"
         role="group"
         aria-label="沿用此需求网格的位置"
       >
-        <button type="button" @click="emit('open-grid-analysis', 'monitoring')">查看本格服务</button>
-        <button type="button" @click="emit('open-grid-analysis', 'sites')">以此格为中心选址</button>
+        <button type="button" class="link-btn-secondary" @click="emit('open-grid-analysis', 'monitoring')">
+          查看本格服务
+        </button>
+        <button
+          type="button"
+          class="link-btn-primary"
+          @click="emit('open-grid-analysis', {
+            tab: 'sites',
+            focusGridId: props.selectedGrid?.gridId || '',
+            recommendedChannel: demandServiceBalance.recommendedStationType || '',
+            dayType: props.dayType,
+            timePeriod: props.timePeriod,
+          })"
+        >
+          以此格选址
+        </button>
       </div>
 
-      <!-- 1. 时段充电需求主卡（主读数 = 6 小时时段真实充电车辆；小时均值与快慢充拆分 Hover 浮层按需展示） -->
-      <section
-        class="demand-hero is-hoverable"
-        data-tip="hero"
-        tabindex="0"
-        :aria-describedby="activeTip === 'hero' ? tipId : undefined"
-        @mouseenter="showTip"
-        @mouseleave="scheduleTipClose"
-        @focus="showTip"
-        @blur="scheduleTipClose"
-        @click="toggleTip"
-      >
-        <div class="hero-top">
-          <span class="hero-caption">
-            <svg class="mini-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-              <path d="M2.2 10.6V6.8M5.4 10.6V3.4M8.6 10.6V5.2M11.8 10.6V2.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
-            </svg>
-            <span>时段充电需求（6h）</span>
+      <!-- 2. 方案 C 核心双数字对比卡（Hover/Click 保留完整 6h 需求与 DC/AC 供给明细浮层） -->
+      <section class="kpi-compare-grid" aria-label="格内需求与供给核心对比">
+        <div
+          class="kpi-compare-card is-hoverable"
+          data-tip="hero"
+          tabindex="0"
+          :aria-describedby="activeTip === 'hero' ? tipId : undefined"
+          @mouseenter="showTip"
+          @mouseleave="scheduleTipClose"
+          @focus="showTip"
+          @blur="scheduleTipClose"
+          @click="toggleTip"
+        >
+          <span class="kpi-card-label">
+            <span>6h 需求量</span>
             <span class="tip-cue" aria-hidden="true">i</span>
           </span>
-          <span class="rank-pill">{{ rankText }}</span>
-        </div>
-
-        <div class="hero-main">
-          <strong class="hero-score">
+          <strong class="kpi-card-num">
             {{ demandServiceBalance.demandVehicles != null ? demandServiceBalance.demandVehicles.toFixed(1) : '—' }}
-            <small>辆 / 6h</small>
+            <small>辆</small>
           </strong>
-          <span class="hero-diff" :class="`is-${diffFromMeanTone}`">
-            热力分 {{ demandIndex != null ? demandIndex.toFixed(1) : '—' }}/100 · {{ diffFromMeanText }}
-          </span>
-        </div>
-
-        <div class="hero-bar" aria-hidden="true">
-          <span class="hero-bar-fill" :style="{ width: `${Math.min(100, Math.max(0, demandIndex || 0))}%` }"></span>
-          <span
-            v-if="districtMean != null"
-            class="hero-mean-mark"
-            :style="{ left: `${Math.min(100, Math.max(0, districtMean))}%` }"
-            :title="`全区热力均值 ${districtMean.toFixed(1)}`"
-          ></span>
-        </div>
-      </section>
-
-      <!-- 1.5 规划诊断卡（优先 10 分钟双通道 E2SFCA，非基准边长或无矩阵时诚实降级格内供需快照） -->
-      <section class="drawer-section balance-section" :class="{ 'is-curtain-focus': props.demandCurtainOpen }" aria-label="网格规划诊断卡">
-        <div class="section-head">
-          <h3 class="section-title" :title="demandServiceBalance.scopeLabel">
-            {{ demandServiceBalance.scope === 'e2sfca_10min' ? '规划诊断 · 10分路网' : '供需对照 · 格内快照' }}
-          </h3>
-          <div class="balance-head-actions">
-            <span class="balance-tag" :class="`is-${demandServiceBalance.tone}`">
-              {{ demandServiceBalance.tagLabel }}
-            </span>
-            <span
-              v-if="demandServiceBalance.shortfallTag || (demandServiceBalance.status === 'balanced' && demandServiceBalance.structuralGapLabel)"
-              class="balance-sub-tag"
-              :title="`结构短板：${demandServiceBalance.shortfallTag || demandServiceBalance.structuralGapLabel}`"
-            >
-              {{ demandServiceBalance.shortfallTag || demandServiceBalance.structuralGapLabel }}
-            </span>
-            <button
-              v-if="props.activeTab === 'demand'"
-              type="button"
-              class="balance-curtain-btn"
-              :class="{ 'is-active': props.demandCurtainOpen }"
-              :disabled="props.is3dMode"
-              :title="props.is3dMode ? '3D 模式暂不支持 2D 泰森卷帘，请先切回 2D' : (props.demandCurtainOpen ? '退出 S07 泰森卷帘对照' : '开启 S07 10 分钟泰森卷帘对照')"
-              @click="emit('toggle-curtain')"
-            >
-              {{ props.demandCurtainOpen ? '退卷帘' : '卷帘' }}
-            </button>
-          </div>
-        </div>
-
-        <div class="diag-scope-strip">
-          <span class="diag-scope-pill" :class="demandServiceBalance.scope === 'e2sfca_10min' ? 'is-network' : 'is-fallback'">
-            {{ demandServiceBalance.scope === 'e2sfca_10min' ? '10 分钟双通道 E2SFCA' : (demandServiceBalance.scopeLabel || '格内供需快照') }}
-          </span>
-          <span v-if="demandServiceBalance.scope === 'e2sfca_10min' && demandServiceBalance.reachableStationCount != null" class="diag-reach-text">
-            10分可达 {{ demandServiceBalance.reachableStationCount }} 站
-            <template v-if="demandServiceBalance.satisfaction != null"> · 保障 {{ Math.round(demandServiceBalance.satisfaction * 100) }}%</template>
-            <template v-if="demandServiceBalance.gapVehicles != null"> · 缺口 {{ demandServiceBalance.gapVehicles.toFixed(1) }} 辆</template>
+          <span class="kpi-card-sub" :class="`is-${diffFromMeanTone}`">
+            热力 {{ demandIndex != null ? demandIndex.toFixed(1) : '—' }} · {{ diffFromMeanText }}
           </span>
         </div>
 
         <div
-          class="balance-box is-hoverable"
+          class="kpi-compare-card is-hoverable"
           data-tip="balance"
           tabindex="0"
           :aria-describedby="activeTip === 'balance' ? tipId : undefined"
@@ -950,407 +1009,381 @@ const periodLabel = computed(() => (
           @blur="scheduleTipClose"
           @click="toggleTip"
         >
-          <div class="balance-labels">
-            <span class="is-demand">需求（辆/6h）</span>
-            <span class="is-supply">{{ demandServiceBalance.useCapacityBar ? '格内能力（辆/6h）' : '格内有效枪数' }}</span>
-          </div>
-          <div class="balance-track" aria-hidden="true">
-            <div class="balance-half is-left">
-              <span
-                class="balance-fill is-demand"
-                :style="{ width: `${demandServiceBalance.demandPct ?? 0}%` }"
-              ></span>
-            </div>
-            <span class="balance-mid"></span>
-            <div class="balance-half is-right">
-              <template v-if="demandServiceBalance.dcSupplyPct != null && demandServiceBalance.acSupplyPct != null">
-                <span
-                  v-if="demandServiceBalance.dcSupplyPct > 0"
-                  class="balance-fill is-supply-dc"
-                  :style="{ width: `${demandServiceBalance.dcSupplyPct}%` }"
-                ></span>
-                <span
-                  v-if="demandServiceBalance.acSupplyPct > 0"
-                  class="balance-fill is-supply-ac"
-                  :style="{ width: `${demandServiceBalance.acSupplyPct}%` }"
-                ></span>
-              </template>
-              <span
-                v-else
-                class="balance-fill is-supply"
-                :class="{ 'is-missing': demandServiceBalance.supplyPct == null }"
-                :style="{ width: `${demandServiceBalance.supplyPct ?? 0}%` }"
-              ></span>
-            </div>
-          </div>
-          <div class="balance-nums">
-            <span>
-              <strong>{{ demandServiceBalance.demandVehicles != null ? `${demandServiceBalance.demandVehicles.toFixed(1)} 辆` : '—' }}</strong>
-              <template v-if="demandServiceBalance.meanDemand != null"> · 全区均 {{ demandServiceBalance.meanDemand.toFixed(1) }}</template>
-            </span>
-            <span>
-              <strong v-if="demandServiceBalance.capacityVehicles != null">
-                {{ demandServiceBalance.capacityVehicles.toFixed(1) }} 辆/6h
-              </strong>
-              <strong v-else-if="demandServiceBalance.guns != null">{{ formatGunCount(demandServiceBalance.guns) }} 枪</strong>
-              <strong v-else>枪数缺失</strong>
-            </span>
-          </div>
-          <div class="balance-legend" aria-label="供需条图例">
-            <span class="balance-legend-item">
-              <i class="balance-sw is-demand" aria-hidden="true"></i>
-              <span>需求</span>
-            </span>
-            <span
-              class="balance-legend-item"
-              :class="{ 'is-warn': demandServiceBalance.dc.status === 'shortage' || demandServiceBalance.dc.status === 'blind' }"
-            >
-              <i class="balance-sw is-dc" aria-hidden="true"></i>
-              <span>快充 DC</span>
-              <strong v-if="demandServiceBalance.dc.capacityVehicles != null">{{ demandServiceBalance.dc.capacityVehicles.toFixed(1) }}</strong>
-              <strong v-else-if="demandServiceBalance.dc.guns != null">{{ formatGunCount(demandServiceBalance.dc.guns) }}枪</strong>
-            </span>
-            <span
-              class="balance-legend-item"
-              :class="{ 'is-warn': demandServiceBalance.ac.status === 'shortage' || demandServiceBalance.ac.status === 'blind' }"
-            >
-              <i class="balance-sw is-ac" aria-hidden="true"></i>
-              <span>慢充 AC</span>
-              <strong v-if="demandServiceBalance.ac.capacityVehicles != null">{{ demandServiceBalance.ac.capacityVehicles.toFixed(1) }}</strong>
-              <strong v-else-if="demandServiceBalance.ac.guns != null">{{ formatGunCount(demandServiceBalance.ac.guns) }}枪</strong>
-            </span>
-          </div>
-        </div>
-
-        <div class="balance-verdict-row">
-          <span class="balance-verdict-text">{{ demandServiceBalance.verdict }}</span>
-          <button
-            type="button"
-            class="balance-siting-btn"
-            :class="{ 'is-primary': demandServiceBalance.suggestSiting }"
-            @click="emit('open-grid-analysis', {
-              tab: 'sites',
-              focusGridId: props.selectedGrid?.gridId || '',
-              recommendedChannel: demandServiceBalance.recommendedStationType || '',
-              dayType: props.dayType,
-              timePeriod: props.timePeriod,
-            })"
-          >
-            {{ demandServiceBalance.suggestSiting ? '去此格选址' : '查看选址' }}
-          </button>
-        </div>
-
-        <div v-if="planningRecommendation || nearestSubstationInfo" class="diag-action-note">
-          <strong v-if="planningRecommendation" class="diag-action-label">{{ planningRecommendation.label }}</strong>
-          <span v-if="planningRecommendation">{{ planningRecommendation.detail }}</span>
-          <span v-else-if="nearestSubstationInfo">最近变电站：{{ nearestSubstationInfo.name }}（直线约 {{ nearestSubstationInfo.distKm }} km）</span>
-        </div>
-
-        <div v-if="demandDecompositionRows.length" class="diag-why-box">
-          <button
-            type="button"
-            class="diag-why-toggle"
-            :aria-expanded="whyHighOpen"
-            @click="whyHighOpen = !whyHighOpen"
-          >
-            <span>为什么高 · 五类功能贡献拆解</span>
-            <span>{{ whyHighOpen ? '收起' : '展开' }}</span>
-          </button>
-          <ul v-if="whyHighOpen" class="diag-why-list">
-            <li v-for="row in demandDecompositionRows" :key="row.id" class="diag-why-row">
-              <span class="diag-why-name">
-                <i :style="{ backgroundColor: row.color }"></i>
-                <span>{{ row.label }}</span>
-              </span>
-              <strong>{{ row.vehicles.toFixed(1) }} 辆 ({{ row.sharePercent.toFixed(0) }}%)</strong>
-            </li>
-          </ul>
+          <span class="kpi-card-label">
+            <span>{{ supplyCard.label }}</span>
+            <span class="tip-cue" aria-hidden="true">i</span>
+          </span>
+          <strong class="kpi-card-num is-supply" :class="{ 'is-missing': supplyCard.isMissing }">
+            {{ supplyCard.value }}
+            <small v-if="supplyCard.unit">{{ supplyCard.unit }}</small>
+          </strong>
+          <span class="kpi-card-sub">{{ supplyCard.sub }}</span>
         </div>
       </section>
 
-      <!-- 2. 2×2 符号化核心指标 -->
-      <section class="drawer-section">
-        <button
-          type="button" class="scale-legend" data-tip="legend"
-          :aria-describedby="activeTip === 'legend' ? tipId : undefined"
-          :aria-pressed="pinned && activeTip === 'legend'"
-          @mouseenter="showTip" @mouseleave="scheduleTipClose"
-          @focus="showTip" @blur="scheduleTipClose" @click="toggleTip"
-        >
-          <strong>相对全区</strong>
-          <span>低</span>
-          <span class="energy-bars" aria-hidden="true">
-            <i v-for="n in 4" :key="n" :class="`s${n} lv-${n}`"></i>
+      <!-- 3. 方案 C 三格核心摘要（保障率/负荷率 · 缺口辆 · 可达站/格内站） -->
+      <section class="summary-trio" aria-label="保障率与缺口摘要">
+        <div class="summary-trio-cell">
+          <strong>{{ summaryTrio.satVal }}</strong>
+          <span>{{ summaryTrio.satLabel }}</span>
+        </div>
+        <div class="summary-trio-cell">
+          <strong :class="{ 'is-warn': summaryTrio.gapWarn }">{{ summaryTrio.gapVal }}</strong>
+          <span>缺口辆</span>
+        </div>
+        <div class="summary-trio-cell">
+          <strong>{{ summaryTrio.reachVal }}</strong>
+          <span>{{ summaryTrio.reachLabel }}</span>
+        </div>
+      </section>
+
+      <!-- 4. 单句精炼建议 + 安静口径脚注 -->
+      <section class="advice-box" aria-label="规划建议">
+        <p class="advice-text">
+          <strong>建议：</strong>{{ conciseAdvice }}
+        </p>
+        <div class="advice-meta-row">
+          <span class="advice-scope-text" :title="demandServiceBalance.scopeLabel || '10 分钟双通道 E2SFCA'">
+            {{ demandServiceBalance.scope === 'e2sfca_10min' ? '10 分钟供需匹配' : '单格本地能力快照' }}
           </span>
-          <span>高</span> · <i class="legend-dash" aria-hidden="true"></i> 无站
-        </button>
-        <div class="grid-metrics">
-          <template v-for="(metric, key) in relativeMetrics" :key="key">
+          <span
+            v-if="demandServiceBalance.shortfallTag || (demandServiceBalance.status === 'balanced' && demandServiceBalance.structuralGapLabel)"
+            class="balance-sub-tag"
+            :title="`结构短板：${demandServiceBalance.shortfallTag || demandServiceBalance.structuralGapLabel}`"
+          >
+            {{ demandServiceBalance.shortfallTag || demandServiceBalance.structuralGapLabel }}
+          </span>
+        </div>
+      </section>
+
+      <!-- 5. 方案 C 简洁分隔行列表（变电约束常显，其余 3 项默认折叠按需展开） -->
+      <div class="divider-list">
+        <!-- 5.1 变电约束 -->
+        <div class="divider-static-row">
+          <span class="divider-row-label">变电约束</span>
+          <span class="divider-row-val" :title="substationRowText">{{ substationRowText }}</span>
+        </div>
+
+        <!-- 5.2 五类功能构成（开启 2D 泰森卷帘时隐藏并清空 POI 高亮） -->
+        <div
+          v-if="categoryBreakdown.length > 0 && !props.demandCurtainOpen"
+          class="divider-fold-item"
+          :class="{ 'has-grid-pois': activePoiCategoryId }"
+        >
+          <button
+            type="button"
+            class="divider-fold-btn"
+            data-fold="mix"
+            :aria-expanded="openRows.mix"
+            @click="toggleRow('mix')"
+          >
+            <span class="divider-row-label">
+              五类功能构成
+              <small v-if="previewCategory" class="divider-row-hint">
+                （{{ previewCategory.label }} {{ previewCategory.poiCount }}）
+              </small>
+              <small v-else-if="totalPoiInBreakdown != null" class="divider-row-hint">
+                （{{ totalPoiInBreakdown }} 处）
+              </small>
+            </span>
+            <span class="divider-row-action">{{ openRows.mix ? '收起' : '查看' }}</span>
+          </button>
+
+          <div v-if="openRows.mix" class="divider-fold-body">
+            <div
+              v-if="activeCategorySegments.length > 0"
+              class="mix-stack-bar"
+              role="group"
+              aria-label="按功能占比切换格内 POI"
+            >
+              <button
+                v-for="seg in activeCategorySegments"
+                :key="seg.id"
+                type="button"
+                class="mix-stack-seg"
+                :class="{ 'is-hovered': hoveredCatId === seg.id }"
+                :style="{ flexGrow: seg.poiCount, backgroundColor: seg.color }"
+                :disabled="!canSelectGridPoi"
+                :aria-pressed="activePoiCategoryId === seg.id"
+                :aria-label="`${seg.label}：${seg.poiCount} 处 POI`"
+                :title="`${seg.label}：${seg.poiCount} 处（${formatMetric(seg.poiSharePct, '%')}）`"
+                @click="toggleGridPoiCategory(seg)"
+                @mouseenter="hoveredCatId = seg.id"
+                @mouseleave="hoveredCatId = ''"
+              ></button>
+            </div>
+            <div v-else class="mix-stack-empty" aria-hidden="true"></div>
+
+            <div class="mix-chip-grid" role="group" aria-label="按功能类别切换格内 POI">
+              <button
+                v-for="cat in categoryBreakdown"
+                :key="cat.id"
+                type="button"
+                class="mix-chip"
+                :class="{ 'is-hovered': hoveredCatId === cat.id }"
+                :style="{ '--poi-color': cat.color }"
+                :disabled="cat.poiCount === 0 || cat.poiCount == null || !canSelectGridPoi"
+                :aria-pressed="activePoiCategoryId === cat.id"
+                @click="toggleGridPoiCategory(cat)"
+                @mouseenter="hoveredCatId = cat.poiCount > 0 ? cat.id : ''"
+                @mouseleave="hoveredCatId = ''"
+              >
+                <span class="mix-chip-swatch"></span>
+                <span class="mix-chip-name">{{ cat.label }}</span>
+                <strong class="mix-chip-val">{{ cat.poiCount ?? '—' }}</strong>
+                <span v-if="cat.poiCount > 0 && cat.poiSharePct != null" class="mix-chip-pct">{{ Math.round(cat.poiSharePct) }}%</span>
+              </button>
+            </div>
+
+            <ul v-if="demandDecompositionRows.length" class="diag-why-list" aria-label="五类功能需求贡献拆解">
+              <li v-for="row in demandDecompositionRows" :key="row.id" class="diag-why-row">
+                <span class="diag-why-name">
+                  <i :style="{ backgroundColor: row.color }"></i>
+                  <span>{{ row.label }}需求</span>
+                </span>
+                <strong>{{ row.vehicles.toFixed(1) }} 辆 ({{ row.sharePercent.toFixed(0) }}%)</strong>
+              </li>
+            </ul>
+          </div>
+        </div>
+
+        <!-- 5.3 相对全区（默认折叠，展开保留完整 2×2 符号化指标与全区对照图例） -->
+        <div class="divider-fold-item">
+          <button
+            type="button"
+            class="divider-fold-btn"
+            data-fold="relative"
+            :aria-expanded="openRows.relative"
+            @click="toggleRow('relative')"
+          >
+            <span class="divider-row-label">
+              相对全区<small class="divider-row-hint">（{{ relativeRowSummary }}）</small>
+            </span>
+            <span class="divider-row-action">{{ openRows.relative ? '收起' : '查看' }}</span>
+          </button>
+
+          <div v-if="openRows.relative" class="divider-fold-body">
             <button
-              type="button" class="metric-item" :data-tip="key"
-              :aria-label="`${metricNames[key]}，${metric.label}，点击固定明细`"
-              :aria-describedby="activeTip === key ? tipId : undefined"
-              :aria-pressed="pinned && activeTip === key"
+              type="button" class="scale-legend" data-tip="legend"
+              :aria-describedby="activeTip === 'legend' ? tipId : undefined"
+              :aria-pressed="pinned && activeTip === 'legend'"
               @mouseenter="showTip" @mouseleave="scheduleTipClose"
               @focus="showTip" @blur="scheduleTipClose" @click="toggleTip"
             >
-              <span class="metric-sym" aria-hidden="true">
-                <svg v-if="key === 'owners'" viewBox="0 0 16 16" fill="none">
-                  <circle cx="8" cy="5.5" r="2.6" stroke="currentColor" stroke-width="1.3" />
-                  <path d="M3 13a5 5 0 0 1 10 0" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
-                </svg>
-                <svg v-else viewBox="0 0 16 16" fill="none">
-                  <path d="M2.6 11a5.8 5.8 0 1 1 10.8 0M8 10.6 10.8 7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
-                </svg>
+              <strong>相对全区</strong>
+              <span>低</span>
+              <span class="energy-bars" aria-hidden="true">
+                <i v-for="n in 4" :key="n" :class="`s${n} lv-${n}`"></i>
               </span>
-              <span class="metric-content">
-                <span>{{ metricNames[key] }}</span>
-                <span v-if="metric.level" class="metric-val-row">
-                  <span class="energy-bars" :class="`lv-${metric.level}`" aria-hidden="true">
-                    <i v-for="n in 4" :key="n" :class="[`s${n}`, { 'is-on': n <= metric.level }]"></i>
-                    <i class="tier-dot"></i>
+              <span>高</span> · <i class="legend-dash" aria-hidden="true"></i> 无站
+            </button>
+            <div class="grid-metrics">
+              <template v-for="(metric, key) in relativeMetrics" :key="key">
+                <button
+                  type="button" class="metric-item" :data-tip="key"
+                  :aria-label="`${metricNames[key]}，${metric.label}，点击固定明细`"
+                  :aria-describedby="activeTip === key ? tipId : undefined"
+                  :aria-pressed="pinned && activeTip === key"
+                  @mouseenter="showTip" @mouseleave="scheduleTipClose"
+                  @focus="showTip" @blur="scheduleTipClose" @click="toggleTip"
+                >
+                  <span class="metric-sym" aria-hidden="true">
+                    <svg v-if="key === 'owners'" viewBox="0 0 16 16" fill="none">
+                      <circle cx="8" cy="5.5" r="2.6" stroke="currentColor" stroke-width="1.3" />
+                      <path d="M3 13a5 5 0 0 1 10 0" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+                    </svg>
+                    <svg v-else viewBox="0 0 16 16" fill="none">
+                      <path d="M2.6 11a5.8 5.8 0 1 1 10.8 0M8 10.6 10.8 7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+                    </svg>
                   </span>
-                  <strong class="metric-direct-num">
-                    {{ key === 'owners' ? formatMetric(metric.value, '辆') : formatMetric(metric.value, '辆/站') }}
-                  </strong>
-                </span>
-                <span v-else-if="metric.status === 'zero_station'" class="zero-station-symbol">无站空白</span>
-                <strong v-else>—</strong>
-              </span>
-            </button>
-            <div class="metric-item">
-              <span class="metric-sym" aria-hidden="true">
-                <svg v-if="key === 'owners'" viewBox="0 0 16 16" fill="none">
-                  <path d="M9.1 2.2 4.2 9h3.5l-.8 4.8L11.8 7H8.3l.8-4.8Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
-                </svg>
-                <svg v-else viewBox="0 0 16 16" fill="none">
-                  <path d="M8 2a4.3 4.3 0 0 0-4.3 4.3c0 3 4.3 7.5 4.3 7.5s4.3-4.5 4.3-7.5A4.3 4.3 0 0 0 8 2Z" stroke="currentColor" stroke-width="1.3" />
-                  <circle cx="8" cy="6.3" r="1.4" stroke="currentColor" stroke-width="1.2" />
-                </svg>
-              </span>
-              <div v-if="key === 'owners'" class="metric-content">
-                <span>格内充电站</span>
-                <strong>{{ stationCount != null ? `${stationCount} 处` : '—' }}</strong>
-              </div>
-              <div v-else class="metric-content">
-                <span>活跃 POI</span>
-                <strong>{{ props.gridDetail?.poiCount != null ? `${props.gridDetail.poiCount} 处` : '—' }}</strong>
-              </div>
+                  <span class="metric-content">
+                    <span>{{ metricNames[key] }}</span>
+                    <span v-if="metric.level" class="metric-val-row">
+                      <span class="energy-bars" :class="`lv-${metric.level}`" aria-hidden="true">
+                        <i v-for="n in 4" :key="n" :class="[`s${n}`, { 'is-on': n <= metric.level }]"></i>
+                        <i class="tier-dot"></i>
+                      </span>
+                      <strong class="metric-direct-num">
+                        {{ key === 'owners' ? formatMetric(metric.value, '辆') : formatMetric(metric.value, '辆/站') }}
+                      </strong>
+                    </span>
+                    <span v-else-if="metric.status === 'zero_station'" class="zero-station-symbol">无站空白</span>
+                    <strong v-else>—</strong>
+                  </span>
+                </button>
+                <div class="metric-item">
+                  <span class="metric-sym" aria-hidden="true">
+                    <svg v-if="key === 'owners'" viewBox="0 0 16 16" fill="none">
+                      <path d="M9.1 2.2 4.2 9h3.5l-.8 4.8L11.8 7H8.3l.8-4.8Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+                    </svg>
+                    <svg v-else viewBox="0 0 16 16" fill="none">
+                      <path d="M8 2a4.3 4.3 0 0 0-4.3 4.3c0 3 4.3 7.5 4.3 7.5s4.3-4.5 4.3-7.5A4.3 4.3 0 0 0 8 2Z" stroke="currentColor" stroke-width="1.3" />
+                      <circle cx="8" cy="6.3" r="1.4" stroke="currentColor" stroke-width="1.2" />
+                    </svg>
+                  </span>
+                  <div v-if="key === 'owners'" class="metric-content">
+                    <span>格内充电站</span>
+                    <strong>{{ stationCount != null ? `${stationCount} 处` : '—' }}</strong>
+                  </div>
+                  <div v-else class="metric-content">
+                    <span>活跃 POI</span>
+                    <strong>{{ props.gridDetail?.poiCount != null ? `${props.gridDetail.poiCount} 处` : '—' }}</strong>
+                  </div>
+                </div>
+              </template>
             </div>
-          </template>
-        </div>
-
-        <Teleport to="body">
-          <div
-            v-if="activeTip" :id="tipId" ref="tipRef" class="metric-tip" role="tooltip"
-            @mouseenter="keepTipOpen" @mouseleave="scheduleTipClose"
-          >
-            <template v-if="tipMetric">
-              <div class="tip-head">
-                <strong>{{ metricNames[activeTip] }} · 相对全区</strong>
-                <b :class="`lv-${tipMetric.level ?? tipMetric.status}`">{{ tipMetric.label }}</b>
-              </div>
-              <template v-if="activeTip === 'owners'">
-                <div>本格估算车主<strong>{{ formatMetric(tipMetric.value, ' 辆') }}</strong></div>
-                <div>全区网格均值<strong>{{ formatMetric(tipMetric.districtMeanOwners, ' 辆') }}</strong></div>
-                <div>占全区比重<strong>{{ formatMetric(tipMetric.sharePct, '%', 2) }}</strong></div>
-                <div v-if="tipMetric.rank">车主规模排名<strong>第 {{ tipMetric.rank }} / {{ tipMetric.validGridCount }} 格</strong></div>
-              </template>
-              <template v-else>
-                <div>本格站均压力<strong>{{ formatMetric(tipMetric.value, ' 辆/站') }}</strong></div>
-                <div>全区有站格均值<strong>{{ formatMetric(tipMetric.districtMeanPressure, ' 辆/站') }}</strong></div>
-                <p v-if="tipMetric.status === 'zero_station'">
-                  本格估算车主 {{ formatMetric(relativeMetrics.owners.value, ' 辆') }}，无登记站点，不按零压力计算。
-                </p>
-                <p v-else-if="tipMetric.value != null">格内 {{ stationCount }} 座充电站共同承接，基准取全区 {{ tipMetric.stationedGridCount }} 个有站有效格。</p>
-              </template>
-              <div v-if="tipMetric.ratio != null">相对均值<strong>{{ formatMetric(tipMetric.ratio, '×', 2) }}</strong></div>
-            </template>
-            <template v-else-if="activeTip === 'hero'">
-              <div class="tip-head">
-                <strong>时段充电需求明细（6h）</strong>
-                <b>{{ rankText }}</b>
-              </div>
-              <div>小时均值<strong>{{ formatMetric(demandServiceBalance.hourlyMeanVehicles, ' 辆/时') }}</strong></div>
-              <div v-if="demandServiceBalance.dc.demandVehicles != null">
-                直流快充 DC 需求<strong>~{{ demandServiceBalance.dc.demandVehicles.toFixed(1) }} 辆</strong>
-              </div>
-              <div v-if="demandServiceBalance.ac.demandVehicles != null">
-                交流慢充 AC 需求<strong>~{{ demandServiceBalance.ac.demandVehicles.toFixed(1) }} 辆</strong>
-              </div>
-              <p>等于底栏 24h 曲线该时段 6 小时之和；热力分按全区八情景峰值归一化为 0–100。</p>
-            </template>
-            <template v-else-if="activeTip === 'balance'">
-              <div class="tip-head">
-                <strong>本地供需能力明细（6h）</strong>
-                <b>
-                  {{ demandServiceBalance.tagLabel }}<template v-if="demandServiceBalance.status === 'balanced' && demandServiceBalance.structuralGapLabel"> · {{ demandServiceBalance.structuralGapLabel }}</template>
-                </b>
-              </div>
-              <div v-if="demandServiceBalance.capacityLoadPct != null">
-                本地总负荷率（≥85% 判偏紧）
-                <strong>{{ demandServiceBalance.capacityLoadPct }}%</strong>
-              </div>
-              <div>
-                直流快充 DC
-                <strong>
-                  需 {{ demandServiceBalance.dc.demandVehicles != null ? demandServiceBalance.dc.demandVehicles.toFixed(1) : '—' }}
-                  / 能 {{ demandServiceBalance.dc.capacityVehicles != null ? `${demandServiceBalance.dc.capacityVehicles.toFixed(1)} 辆` : (demandServiceBalance.dc.guns != null ? `${formatGunCount(demandServiceBalance.dc.guns)} 枪` : '—') }}
-                </strong>
-              </div>
-              <div v-if="demandServiceBalance.dc.guns != null">
-                快充配置（{{ demandServiceBalance.dc.label }}）
-                <strong>{{ formatGunCount(demandServiceBalance.dc.guns) }} 枪<template v-if="demandServiceBalance.dc.powerKw"> · {{ demandServiceBalance.dc.powerKw }} kW</template></strong>
-              </div>
-              <div>
-                交流慢充 AC
-                <strong>
-                  需 {{ demandServiceBalance.ac.demandVehicles != null ? demandServiceBalance.ac.demandVehicles.toFixed(1) : '—' }}
-                  / 能 {{ demandServiceBalance.ac.capacityVehicles != null ? `${demandServiceBalance.ac.capacityVehicles.toFixed(1)} 辆` : (demandServiceBalance.ac.guns != null ? `${formatGunCount(demandServiceBalance.ac.guns)} 枪` : '—') }}
-                </strong>
-              </div>
-              <div v-if="demandServiceBalance.ac.guns != null">
-                慢充配置（{{ demandServiceBalance.ac.label }}）
-                <strong>{{ formatGunCount(demandServiceBalance.ac.guns) }} 枪<template v-if="demandServiceBalance.ac.powerKw"> · {{ demandServiceBalance.ac.powerKw }} kW</template></strong>
-              </div>
-              <div v-if="demandServiceBalance.guns != null">
-                格内有效枪数 / 装机
-                <strong>{{ formatGunCount(demandServiceBalance.guns) }} 枪<template v-if="demandServiceBalance.installedPowerKw != null"> · {{ demandServiceBalance.installedPowerKw }} kW</template></strong>
-              </div>
-              <p>{{ demandServiceBalance.scopeLabel }}</p>
-            </template>
-            <template v-else>
-              <strong>本格值 ÷ 全区均值</strong>
-              <p>估算车主对比全区有效格，站均压力只对比有站有效格。虚线表示无站，横线表示暂无可比数据。</p>
-            </template>
-            <footer v-if="tipMetric || activeTip === 'legend'">
-              <span v-for="(range, i) in scaleRanges" :key="range" :class="`lv-${i + 1}`">
-                <b>{{ i + 1 }}格</b> {{ range }}
-              </span>
-            </footer>
           </div>
-        </Teleport>
-      </section>
-
-      <!-- 3. 格内充电站清单（支持一键十字准星定位） -->
-      <section class="drawer-section">
-        <div class="section-head">
-          <h3 class="section-title">
-            <svg class="sec-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-              <path d="M7.8 1.6 3.6 7.5h3.1l-.5 4.9 4.2-5.9H7.3l.5-4.9Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
-            </svg>
-            <span>格内充电站</span>
-          </h3>
-          <span class="section-meta">{{ stationsReady ? `共 ${stationList.length} 处` : '数据加载中' }}</span>
         </div>
 
-        <div v-if="!stationsReady" class="empty-note">
-          正在读取格内充电站登记信息…
-        </div>
-        <div v-else-if="stationList.length === 0" class="empty-note">
-          当前六边形内暂无已登记充电站（需求供给空白格）。
-        </div>
-        <ul v-else class="station-list" role="list">
-          <li
-            v-for="st in stationList"
-            :key="st.id || st.name"
-            class="station-row"
-            @mouseenter="emit('hover-station', st)"
-            @mouseleave="clearStationHover"
-            @focusin="emit('hover-station', st)"
-            @focusout="clearStationHover"
-          >
-            <div class="st-info">
-              <strong class="st-name" :title="st.name">{{ st.name }}</strong>
-              <span class="st-sub">
-                {{ st.installedPowerKw != null ? `${Math.round(st.installedPowerKw)} kW` : '功率待补' }}
-                · {{ st.gunCount != null ? `${st.gunCount} 枪` : (((st.dcGuns ?? 0) + (st.acGuns ?? 0)) > 0 ? `${(st.dcGuns ?? 0) + (st.acGuns ?? 0)} 枪` : (st.chargeType || '充电站')) }}
-              </span>
-            </div>
-            <button
-              type="button"
-              class="locate-btn"
-              title="在地图中定位该充电站"
-              :aria-label="`定位${st.name || '该充电站'}`"
-              @click="emit('focus-station', st)"
-            >
-              <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <circle cx="8" cy="8" r="4.5" stroke="currentColor" stroke-width="1.3" />
-                <circle cx="8" cy="8" r="1.4" fill="currentColor" />
-                <path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
-              </svg>
-            </button>
-          </li>
-        </ul>
-      </section>
-
-      <!-- 4. 五类功能构成：100% 胶囊分段占比条 + 交互式标签矩阵（开启 2D 泰森卷帘时隐藏并清空 POI 高亮） -->
-      <section v-if="categoryBreakdown.length > 0 && !props.demandCurtainOpen" class="drawer-section" :class="{ 'has-grid-pois': activePoiCategoryId }">
-        <div class="section-head">
-          <h3 class="section-title">
-            <svg class="sec-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-              <path d="M7 2.2 12 4.9 7 7.6 2 4.9 7 2.2Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" />
-              <path d="M2.2 7.8 7 10.4l4.8-2.6" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
-            </svg>
-            <span>五类功能构成</span>
-          </h3>
-          <span class="section-meta">
-            <template v-if="previewCategory">
-              {{ previewCategory.label }} · {{ previewCategory.poiCount }} 处
-              <template v-if="previewCategory.poiSharePct != null">（{{ previewCategory.poiSharePct.toFixed(0) }}%）</template>
-            </template>
-            <template v-else-if="totalPoiInBreakdown == null">POI 数据未就绪</template>
-            <template v-else>
-              {{ totalPoiInBreakdown > 0 ? `共 ${totalPoiInBreakdown} 处 POI` : '暂无 POI' }}
-            </template>
-          </span>
-        </div>
-
-        <div
-          v-if="activeCategorySegments.length > 0"
-          class="mix-stack-bar"
-          role="group"
-          aria-label="按功能占比切换格内 POI"
-        >
+        <!-- 5.4 格内充电站清单（默认折叠，展开支持悬停联动与十字准星定位） -->
+        <div class="divider-fold-item">
           <button
-            v-for="seg in activeCategorySegments"
-            :key="seg.id"
             type="button"
-            class="mix-stack-seg"
-            :class="{ 'is-hovered': hoveredCatId === seg.id }"
-            :style="{ flexGrow: seg.poiCount, backgroundColor: seg.color }"
-            :disabled="!canSelectGridPoi"
-            :aria-pressed="activePoiCategoryId === seg.id"
-            :aria-label="`${seg.label}：${seg.poiCount} 处 POI`"
-            :title="`${seg.label}：${seg.poiCount} 处（${formatMetric(seg.poiSharePct, '%')}）`"
-            @click="toggleGridPoiCategory(seg)"
-            @mouseenter="hoveredCatId = seg.id"
-            @mouseleave="hoveredCatId = ''"
-          ></button>
-        </div>
-        <div v-else class="mix-stack-empty" aria-hidden="true"></div>
-
-        <div class="mix-chip-grid" role="group" aria-label="按功能类别切换格内 POI">
-          <button
-            v-for="cat in categoryBreakdown"
-            :key="cat.id"
-            type="button"
-            class="mix-chip"
-            :class="{ 'is-hovered': hoveredCatId === cat.id }"
-            :style="{ '--poi-color': cat.color }"
-            :disabled="cat.poiCount === 0 || cat.poiCount == null || !canSelectGridPoi"
-            :aria-pressed="activePoiCategoryId === cat.id"
-            @click="toggleGridPoiCategory(cat)"
-            @mouseenter="hoveredCatId = cat.poiCount > 0 ? cat.id : ''"
-            @mouseleave="hoveredCatId = ''"
+            class="divider-fold-btn"
+            data-fold="stations"
+            :aria-expanded="openRows.stations"
+            @click="toggleRow('stations')"
           >
-            <span class="mix-chip-swatch"></span>
-            <span class="mix-chip-name">{{ cat.label }}</span>
-            <strong class="mix-chip-val">{{ cat.poiCount ?? '—' }}</strong>
-            <span v-if="cat.poiCount > 0 && cat.poiSharePct != null" class="mix-chip-pct">{{ Math.round(cat.poiSharePct) }}%</span>
+            <span class="divider-row-label">格内充电站</span>
+            <span class="divider-row-action">
+              {{ stationsReady ? `${stationList.length} 站` : '加载中' }} {{ openRows.stations ? '收起' : '›' }}
+            </span>
           </button>
+
+          <div v-if="openRows.stations" class="divider-fold-body">
+            <div v-if="!stationsReady" class="empty-note">
+              正在读取格内充电站登记信息…
+            </div>
+            <div v-else-if="stationList.length === 0" class="empty-note">
+              当前六边形内暂无已登记充电站（{{ demandServiceBalance.reachableStationCount > 0 ? `10 分钟可达周边 ${demandServiceBalance.reachableStationCount} 站` : '需求供给空白格' }}）。
+            </div>
+            <ul v-else class="station-list" role="list">
+              <li
+                v-for="st in stationList"
+                :key="st.id || st.name"
+                class="station-row"
+                @mouseenter="emit('hover-station', st)"
+                @mouseleave="clearStationHover"
+                @focusin="emit('hover-station', st)"
+                @focusout="clearStationHover"
+              >
+                <div class="st-info">
+                  <strong class="st-name" :title="st.name">{{ st.name }}</strong>
+                  <span class="st-sub">
+                    {{ st.installedPowerKw != null ? `${Math.round(st.installedPowerKw)} kW` : '功率待补' }}
+                    · {{ st.gunCount != null ? `${st.gunCount} 枪` : (((st.dcGuns ?? 0) + (st.acGuns ?? 0)) > 0 ? `${(st.dcGuns ?? 0) + (st.acGuns ?? 0)} 枪` : (st.chargeType || '充电站')) }}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  class="locate-btn"
+                  title="在地图中定位该充电站"
+                  :aria-label="`定位${st.name || '该充电站'}`"
+                  @click="emit('focus-station', st)"
+                >
+                  <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <circle cx="8" cy="8" r="4.5" stroke="currentColor" stroke-width="1.3" />
+                    <circle cx="8" cy="8" r="1.4" fill="currentColor" />
+                    <path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+                  </svg>
+                </button>
+              </li>
+            </ul>
+          </div>
         </div>
-      </section>
+      </div>
+
+      <!-- 公共明细浮层（挂到 body，支持顶部双数字卡与相对全区所有触发器） -->
+      <Teleport to="body">
+        <div
+          v-if="activeTip" :id="tipId" ref="tipRef" class="metric-tip" role="tooltip"
+          @mouseenter="keepTipOpen" @mouseleave="scheduleTipClose"
+        >
+          <template v-if="tipMetric">
+            <div class="tip-head">
+              <strong>{{ metricNames[activeTip] }} · 相对全区</strong>
+              <b :class="`lv-${tipMetric.level ?? tipMetric.status}`">{{ tipMetric.label }}</b>
+            </div>
+            <template v-if="activeTip === 'owners'">
+              <div>本格估算车主<strong>{{ formatMetric(tipMetric.value, ' 辆') }}</strong></div>
+              <div>全区网格均值<strong>{{ formatMetric(tipMetric.districtMeanOwners, ' 辆') }}</strong></div>
+              <div>占全区比重<strong>{{ formatMetric(tipMetric.sharePct, '%', 2) }}</strong></div>
+              <div v-if="tipMetric.rank">车主规模排名<strong>第 {{ tipMetric.rank }} / {{ tipMetric.validGridCount }} 格</strong></div>
+            </template>
+            <template v-else>
+              <div>本格站均压力<strong>{{ formatMetric(tipMetric.value, ' 辆/站') }}</strong></div>
+              <div>全区有站格均值<strong>{{ formatMetric(tipMetric.districtMeanPressure, ' 辆/站') }}</strong></div>
+              <p v-if="tipMetric.status === 'zero_station'">
+                本格估算车主 {{ formatMetric(relativeMetrics.owners.value, ' 辆') }}，无登记站点，不按零压力计算。
+              </p>
+              <p v-else-if="tipMetric.value != null">格内 {{ stationCount }} 座充电站共同承接，基准取全区 {{ tipMetric.stationedGridCount }} 个有站有效格。</p>
+            </template>
+            <div v-if="tipMetric.ratio != null">相对均值<strong>{{ formatMetric(tipMetric.ratio, '×', 2) }}</strong></div>
+          </template>
+          <template v-else-if="activeTip === 'hero'">
+            <div class="tip-head">
+              <strong>时段充电需求明细（6h）</strong>
+              <b>{{ rankText }}</b>
+            </div>
+            <div>小时均值<strong>{{ formatMetric(demandServiceBalance.hourlyMeanVehicles, ' 辆/时') }}</strong></div>
+            <div v-if="demandServiceBalance.dc.demandVehicles != null">
+              直流快充 DC 需求<strong>~{{ demandServiceBalance.dc.demandVehicles.toFixed(1) }} 辆</strong>
+            </div>
+            <div v-if="demandServiceBalance.ac.demandVehicles != null">
+              交流慢充 AC 需求<strong>~{{ demandServiceBalance.ac.demandVehicles.toFixed(1) }} 辆</strong>
+            </div>
+            <p>等于底栏 24h 曲线该时段 6 小时之和；热力分按全区八情景峰值归一化为 0–100。</p>
+          </template>
+          <template v-else-if="activeTip === 'balance'">
+            <div class="tip-head">
+              <strong>本地供需能力明细（6h）</strong>
+              <b>
+                {{ demandServiceBalance.tagLabel }}<template v-if="demandServiceBalance.status === 'balanced' && demandServiceBalance.structuralGapLabel"> · {{ demandServiceBalance.structuralGapLabel }}</template>
+              </b>
+            </div>
+            <div v-if="demandServiceBalance.capacityLoadPct != null">
+              本地总负荷率（≥85% 判偏紧）
+              <strong>{{ demandServiceBalance.capacityLoadPct }}%</strong>
+            </div>
+            <div>
+              直流快充 DC
+              <strong>
+                需 {{ demandServiceBalance.dc.demandVehicles != null ? demandServiceBalance.dc.demandVehicles.toFixed(1) : '—' }}
+                / 能 {{ demandServiceBalance.dc.capacityVehicles != null ? `${demandServiceBalance.dc.capacityVehicles.toFixed(1)} 辆` : (demandServiceBalance.dc.guns != null ? `${formatGunCount(demandServiceBalance.dc.guns)} 枪` : '—') }}
+              </strong>
+            </div>
+            <div v-if="demandServiceBalance.dc.guns != null">
+              快充配置（{{ demandServiceBalance.dc.label }}）
+              <strong>{{ formatGunCount(demandServiceBalance.dc.guns) }} 枪<template v-if="demandServiceBalance.dc.powerKw"> · {{ demandServiceBalance.dc.powerKw }} kW</template></strong>
+            </div>
+            <div>
+              交流慢充 AC
+              <strong>
+                需 {{ demandServiceBalance.ac.demandVehicles != null ? demandServiceBalance.ac.demandVehicles.toFixed(1) : '—' }}
+                / 能 {{ demandServiceBalance.ac.capacityVehicles != null ? `${demandServiceBalance.ac.capacityVehicles.toFixed(1)} 辆` : (demandServiceBalance.ac.guns != null ? `${formatGunCount(demandServiceBalance.ac.guns)} 枪` : '—') }}
+              </strong>
+            </div>
+            <div v-if="demandServiceBalance.ac.guns != null">
+              慢充配置（{{ demandServiceBalance.ac.label }}）
+              <strong>{{ formatGunCount(demandServiceBalance.ac.guns) }} 枪<template v-if="demandServiceBalance.ac.powerKw"> · {{ demandServiceBalance.ac.powerKw }} kW</template></strong>
+            </div>
+            <div v-if="demandServiceBalance.guns != null">
+              格内有效枪数 / 装机
+              <strong>{{ formatGunCount(demandServiceBalance.guns) }} 枪<template v-if="demandServiceBalance.installedPowerKw != null"> · {{ demandServiceBalance.installedPowerKw }} kW</template></strong>
+            </div>
+            <p>{{ demandServiceBalance.scopeLabel }}</p>
+          </template>
+          <template v-else>
+            <strong>本格值 ÷ 全区均值</strong>
+            <p>估算车主对比全区有效格，站均压力只对比有站有效格。虚线表示无站，横线表示暂无可比数据。</p>
+          </template>
+          <footer v-if="tipMetric || activeTip === 'legend'">
+            <span v-for="(range, i) in scaleRanges" :key="range" :class="`lv-${i + 1}`">
+              <b>{{ i + 1 }}格</b> {{ range }}
+            </span>
+          </footer>
+        </div>
+      </Teleport>
     </div>
   </aside>
 </template>
@@ -1359,28 +1392,54 @@ const periodLabel = computed(() => (
 .grid-analysis-links {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 6px;
+  gap: 7px;
 }
 
 .grid-analysis-links button {
   min-height: 30px;
-  padding: 4px 6px;
-  color: var(--accent, #2563eb);
-  border: 1px solid var(--felt-border, rgba(37, 99, 235, 0.2));
-  border-radius: 7px;
-  background: var(--felt-surface, #eff6ff);
-  font-size: 11px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
 }
 
-.grid-analysis-links button:hover {
-  background: rgba(37, 99, 235, 0.14);
+.link-btn-secondary {
+  color: var(--text-primary, #1e293b);
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.12));
+  background: var(--felt-card, rgba(255, 255, 255, 0.65));
 }
-.balance-section.is-curtain-focus {
-  border-color: rgba(109, 40, 217, 0.34);
-  box-shadow: 0 0 0 2px rgba(109, 40, 217, 0.1);
-  transition: border-color 200ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1);
+
+.link-btn-secondary:hover {
+  background: color-mix(in srgb, var(--text-primary, #0f172a) 6%, transparent);
+}
+
+.link-btn-primary {
+  color: #ffffff;
+  border: 1px solid var(--accent, #2563eb);
+  background: var(--accent, #2563eb);
+}
+
+.link-btn-primary:hover {
+  opacity: 0.92;
+}
+
+.scheme-c-scroll.is-curtain-focus {
+  box-shadow: inset 0 0 0 1.5px rgba(37, 99, 235, 0.22);
+}
+
+.drawer-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.dom-text {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted, #64748b);
 }
 
 .metric-val-row {
@@ -1531,29 +1590,41 @@ const periodLabel = computed(() => (
   gap: 11px;
 }
 
-.demand-hero {
-  padding: 5px 6px 6px;
-  margin: -3px -6px 0;
-  border-radius: 9px;
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  transition: background-color 140ms ease;
-}
-
 .is-hoverable {
   cursor: help;
 }
 
-.demand-hero.is-hoverable:hover,
-.demand-hero.is-hoverable:focus-visible {
+.kpi-compare-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.kpi-compare-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.085));
   background: var(--felt-card, rgba(255, 255, 255, 0.56));
+  font-variant-numeric: tabular-nums;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.kpi-compare-card.is-hoverable:hover,
+.kpi-compare-card.is-hoverable:focus-visible {
+  border-color: color-mix(in srgb, var(--accent, #2563eb) 45%, transparent);
   outline: none;
 }
 
-.demand-hero.is-hoverable:focus-visible,
-.balance-box.is-hoverable:focus-visible {
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent, #2563eb) 45%, transparent);
+.kpi-card-label {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  font-size: 10.5px;
+  color: var(--text-muted, #64748b);
 }
 
 .tip-cue {
@@ -1569,339 +1640,223 @@ const periodLabel = computed(() => (
   font-style: normal;
   line-height: 1;
   color: var(--text-muted, #71717a);
-}
-
-.hero-top,
-.hero-main {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.hero-caption {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--text-secondary, #52525b);
-}
-
-.mini-sym {
-  width: 11px;
-  height: 11px;
-  color: var(--text-muted, #71717a);
-}
-
-.rank-pill {
-  padding: 1.5px 6px;
-  border-radius: 5px;
-  background: rgba(24, 24, 27, 0.055);
-  color: var(--text-secondary, #52525b);
-  font-size: 10px;
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-}
-
-.hero-score {
-  font-size: 24px;
-  font-weight: 700;
-  letter-spacing: -0.03em;
-  color: var(--text-primary, #18181b);
-  font-variant-numeric: tabular-nums;
-  line-height: 1.05;
-}
-
-.hero-score small {
-  margin-left: 2px;
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--text-muted, #71717a);
-}
-
-.hero-diff {
-  font-size: 10.5px;
-  font-weight: 500;
-  color: var(--text-secondary, #52525b);
-  font-variant-numeric: tabular-nums;
-}
-
-.hero-diff.is-above {
-  color: var(--accent, #2563eb);
-}
-
-.hero-bar {
-  position: relative;
-  height: 4px;
-  border-radius: 999px;
-  background: rgba(24, 24, 27, 0.085);
-}
-
-.hero-bar-fill {
-  display: block;
-  height: 100%;
-  border-radius: 999px;
-  background: var(--accent, #2563eb);
-  transition: width 0.22s ease;
-}
-
-.hero-mean-mark {
-  position: absolute;
-  top: -2.5px;
-  width: 1.5px;
-  height: 9px;
-  border-radius: 1px;
-  background: rgba(24, 24, 27, 0.42);
-}
-
-.drawer-section {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding-top: 10px;
-  border-top: 1px solid var(--felt-border-subtle, rgba(24, 24, 27, 0.065));
-}
-
-.balance-head-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
   flex-shrink: 0;
 }
 
-.balance-tag {
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 600;
-  white-space: nowrap;
-  background: rgba(100, 116, 139, 0.14);
-  color: var(--text-secondary, #475569);
-}
-.balance-tag.is-red { background: color-mix(in srgb, var(--tier-red) 16%, transparent); color: var(--tier-red); }
-.balance-tag.is-orange { background: color-mix(in srgb, #ea580c 16%, transparent); color: #c2410c; }
-.balance-tag.is-amber { background: color-mix(in srgb, var(--tier-amber) 18%, transparent); color: #b45309; }
-.balance-tag.is-green { background: color-mix(in srgb, var(--tier-green) 16%, transparent); color: var(--tier-green); }
-
-.balance-sub-tag {
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-size: 10px;
-  font-weight: 600;
-  white-space: nowrap;
-  background: color-mix(in srgb, var(--tier-amber, #d97706) 16%, transparent);
-  color: #b45309;
-}
-
-.balance-curtain-btn {
-  padding: 1px 7px;
-  border-radius: 999px;
-  border: 1px solid rgba(109, 40, 217, 0.28);
-  background: rgba(109, 40, 217, 0.08);
-  color: #6d28d9;
-  font-size: 10.5px;
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 160ms ease, color 160ms ease;
-}
-.balance-curtain-btn:hover:not(:disabled) { background: rgba(109, 40, 217, 0.16); }
-.balance-curtain-btn.is-active {
-  background: #6d28d9;
-  border-color: #6d28d9;
-  color: #ffffff;
-}
-.balance-curtain-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-[data-theme="dark"] .balance-tag.is-orange { color: #fb923c; }
-[data-theme="dark"] .balance-tag.is-amber,
-[data-theme="dark"] .balance-sub-tag { color: #fbbf24; }
-[data-theme="dark"] .balance-curtain-btn {
-  border-color: rgba(167, 139, 250, 0.36);
-  background: rgba(167, 139, 250, 0.14);
-  color: #ddd6fe;
-}
-[data-theme="dark"] .balance-curtain-btn.is-active {
-  background: #7c3aed;
-  border-color: #a78bfa;
-  color: #ffffff;
-}
-
-.balance-box {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 9px 10px;
-  border-radius: 9px;
-  border: 1px solid var(--felt-border-subtle, rgba(15, 23, 42, 0.08));
-  background: var(--felt-card, rgba(255, 255, 255, 0.54));
-  transition: border-color 140ms ease;
-}
-
-.balance-box.is-hoverable:hover {
-  border-color: color-mix(in srgb, var(--accent, #2563eb) 45%, transparent);
-}
-
-.balance-labels {
-  display: flex;
-  justify-content: space-between;
-  font-size: 10.5px;
-  font-weight: 600;
-}
-.balance-labels .is-demand { color: #c2410c; }
-.balance-labels .is-supply { color: #0369a1; }
-[data-theme="dark"] .balance-labels .is-demand { color: #fb923c; }
-[data-theme="dark"] .balance-labels .is-supply { color: #38bdf8; }
-
-.balance-track {
-  display: grid;
-  grid-template-columns: 1fr 2px 1fr;
-  align-items: center;
-  height: 14px;
-  border-radius: 999px;
-  overflow: hidden;
-  background: var(--tier-track);
-}
-
-.balance-half {
-  display: flex;
-  height: 100%;
-}
-.balance-half.is-left { justify-content: flex-end; }
-.balance-half.is-right { justify-content: flex-start; }
-
-.balance-fill {
-  display: block;
-  height: 100%;
-  transition: width 180ms ease;
-}
-.balance-fill.is-demand {
-  background: #ea580c;
-  border-radius: 999px 0 0 999px;
-}
-.balance-fill.is-supply {
-  background: #0284c7;
-  border-radius: 0 999px 999px 0;
-}
-.balance-fill.is-supply-dc {
-  background: #2563eb;
-}
-.balance-fill.is-supply-ac {
-  background: #14b8a6;
-}
-.balance-fill.is-supply-ac:not(:first-child) {
-  box-shadow: inset 1px 0 0 rgba(255, 255, 255, 0.72);
-}
-.balance-half.is-right > .balance-fill:last-child {
-  border-radius: 0 999px 999px 0;
-}
-.balance-fill.is-supply.is-missing {
-  background: var(--tier-amber);
-}
-.balance-mid {
-  display: block;
-  height: 100%;
-  background: var(--text-primary, #0f172a);
-  opacity: 0.7;
-}
-
-.balance-nums {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 10.5px;
-  color: var(--text-muted, #64748b);
-  font-variant-numeric: tabular-nums;
-}
-.balance-nums strong {
-  font-size: 12px;
+.kpi-card-num {
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  line-height: 1.15;
   color: var(--text-primary, #0f172a);
 }
 
-.balance-legend {
+.kpi-card-num.is-supply {
+  color: var(--accent, #2563eb);
+}
+
+.kpi-card-num.is-missing {
+  font-size: 16px;
+  color: var(--tier-amber, #d97706);
+}
+
+.kpi-card-num small {
+  margin-left: 2px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted, #64748b);
+}
+
+.kpi-card-sub {
+  font-size: 10px;
+  color: var(--text-muted, #64748b);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kpi-card-sub.is-above {
+  color: var(--accent, #2563eb);
+}
+
+.summary-trio {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.summary-trio-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  padding: 6px 4px;
+  border-radius: 8px;
+  background: var(--felt-card, rgba(255, 255, 255, 0.5));
+  border: 1px solid var(--felt-border-subtle, rgba(15, 23, 42, 0.06));
+}
+
+.summary-trio-cell strong {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary, #0f172a);
+}
+
+.summary-trio-cell strong.is-warn {
+  color: #c2410c;
+}
+
+.summary-trio-cell span {
+  font-size: 10px;
+  color: var(--text-muted, #64748b);
+}
+
+.advice-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.08));
+  background: var(--felt-card, rgba(255, 255, 255, 0.52));
+}
+
+.advice-text {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-secondary, #334155);
+}
+
+.advice-text strong {
+  color: var(--text-primary, #0f172a);
+  font-weight: 600;
+}
+
+.advice-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 5px;
+  border-top: 1px solid var(--felt-border-subtle, rgba(15, 23, 42, 0.06));
+}
+
+.advice-scope-text {
+  font-size: 10px;
+  color: var(--text-muted, #64748b);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.balance-tag {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(100, 116, 139, 0.3);
+  background: transparent;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: var(--text-secondary, #475569);
+}
+.balance-tag.is-red { border-color: color-mix(in srgb, var(--tier-red) 55%, transparent); color: var(--tier-red); }
+.balance-tag.is-orange { border-color: rgba(234, 88, 12, 0.5); color: #c2410c; }
+.balance-tag.is-amber { border-color: color-mix(in srgb, var(--tier-amber) 55%, transparent); color: #b45309; }
+.balance-tag.is-green { border-color: color-mix(in srgb, var(--tier-green) 55%, transparent); color: var(--tier-green); }
+
+.balance-sub-tag {
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  color: #b45309;
+}
+
+[data-theme="dark"] .balance-tag.is-orange,
+[data-theme="dark"] .summary-trio-cell strong.is-warn { color: #fb923c; }
+[data-theme="dark"] .balance-tag.is-amber,
+[data-theme="dark"] .balance-sub-tag { color: #fbbf24; }
+
+.divider-list {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--felt-border-subtle, rgba(15, 23, 42, 0.08));
+}
+
+.divider-static-row,
+.divider-fold-item {
+  border-bottom: 1px solid var(--felt-border-subtle, rgba(15, 23, 42, 0.08));
+}
+
+.divider-static-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding-top: 5px;
-  border-top: 1px dashed var(--felt-border-subtle, rgba(15, 23, 42, 0.08));
-  font-size: 10px;
+  padding: 8px 2px;
+  font-size: 11px;
+}
+
+.divider-fold-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 2px;
+  border: none;
+  background: transparent;
+  font: inherit;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+  color: var(--text-primary, #0f172a);
+}
+
+.divider-fold-btn:hover .divider-row-label {
+  color: var(--text-primary, #0f172a);
+}
+
+.divider-row-label {
+  color: var(--text-muted, #64748b);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.divider-row-hint {
+  font-size: 10.5px;
   color: var(--text-muted, #64748b);
   font-variant-numeric: tabular-nums;
 }
 
-.balance-legend-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+.divider-row-val {
+  color: var(--text-primary, #0f172a);
+  font-weight: 500;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.balance-legend-item strong {
-  font-weight: 700;
-  color: var(--text-primary, #18181b);
-}
-
-.balance-legend-item.is-warn strong {
-  color: var(--tier-red, #dc2626);
-}
-
-.balance-sw {
-  display: inline-block;
-  width: 8px;
-  height: 8px;
-  border-radius: 2px;
-  flex-shrink: 0;
-}
-
-.balance-sw.is-demand { background: #ea580c; }
-.balance-sw.is-dc { background: #2563eb; }
-.balance-sw.is-ac { background: #14b8a6; }
-
-[data-theme="dark"] .balance-fill.is-supply-dc,
-[data-theme="dark"] .balance-sw.is-dc { background: #3b82f6; }
-[data-theme="dark"] .balance-fill.is-supply-ac,
-[data-theme="dark"] .balance-sw.is-ac { background: #2dd4bf; }
-
-.balance-verdict-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 8px;
-  border-radius: 8px;
-  border: 1px solid var(--felt-border-subtle, rgba(15, 23, 42, 0.08));
-  background: color-mix(in srgb, var(--text-muted, #64748b) 8%, transparent);
-}
-.balance-verdict-text {
-  font-size: 10.5px;
-  line-height: 1.35;
-  color: var(--text-secondary, #475569);
-}
-
-.balance-siting-btn {
-  padding: 3px 9px;
-  border-radius: 6px;
-  border: 1px solid rgba(37, 99, 235, 0.28);
-  background: rgba(239, 246, 255, 0.9);
-  color: #1d4ed8;
-  font-size: 10.5px;
+.divider-row-action {
+  color: var(--accent, #2563eb);
+  font-size: 11px;
   font-weight: 600;
-  cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
 }
-.balance-siting-btn:hover { background: #dbeafe; }
-.balance-siting-btn.is-primary {
-  background: #2563eb;
-  border-color: #2563eb;
-  color: #ffffff;
+
+.divider-fold-body {
+  padding: 2px 0 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
-.balance-siting-btn.is-primary:hover { opacity: 0.92; }
 
 .section-head {
   display: flex;
@@ -2766,80 +2721,11 @@ button.metric-item:focus-visible,
   color: #64748b;
 }
 
-.diag-scope-strip {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 6px;
-}
-
-.diag-scope-pill {
-  padding: 2px 7px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 600;
-}
-
-.diag-scope-pill.is-network {
-  background: rgba(37, 99, 235, 0.12);
-  color: #1d4ed8;
-}
-
-.diag-scope-pill.is-fallback {
-  background: rgba(217, 119, 6, 0.14);
-  color: #b45309;
-}
-
-.diag-reach-text {
-  font-size: 11px;
-  color: #475569;
-  font-weight: 600;
-}
-
-.diag-action-note {
-  margin-top: 6px;
-  padding: 6px 8px;
-  border-radius: 7px;
-  background: rgba(15, 23, 42, 0.035);
-  font-size: 11px;
-  line-height: 1.45;
-  color: #475569;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.diag-action-label {
-  color: #0f172a;
-  font-size: 11.5px;
-}
-
-.diag-why-box {
-  margin-top: 6px;
-  border-top: 1px dashed rgba(15, 23, 42, 0.08);
-  padding-top: 6px;
-}
-
-.diag-why-toggle {
-  width: 100%;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  border: none;
-  background: transparent;
-  padding: 2px 0;
-  font-size: 11px;
-  font-weight: 600;
-  color: #475569;
-  cursor: pointer;
-}
-
 .diag-why-list {
   list-style: none;
-  margin: 4px 0 0;
-  padding: 0;
+  margin: 2px 0 0;
+  padding: 6px 0 0;
+  border-top: 1px dashed var(--felt-border-subtle, rgba(15, 23, 42, 0.08));
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -2849,8 +2735,9 @@ button.metric-item:focus-visible,
   display: flex;
   justify-content: space-between;
   align-items: center;
-  font-size: 11px;
-  color: #334155;
+  font-size: 10.5px;
+  color: var(--text-secondary, #334155);
+  font-variant-numeric: tabular-nums;
 }
 
 .diag-why-name {
@@ -2866,29 +2753,8 @@ button.metric-item:focus-visible,
   display: inline-block;
 }
 
-:global(:root[data-theme='dark']) .diag-scope-pill.is-network {
-  background: rgba(59, 130, 246, 0.22);
-  color: #93c5fd;
-}
-
-:global(:root[data-theme='dark']) .diag-scope-pill.is-fallback {
-  background: rgba(245, 158, 11, 0.22);
-  color: #fcd34d;
-}
-
-:global(:root[data-theme='dark']) .diag-reach-text,
-:global(:root[data-theme='dark']) .diag-action-note,
-:global(:root[data-theme='dark']) .diag-why-toggle,
 :global(:root[data-theme='dark']) .diag-why-row {
   color: #cbd5e1;
-}
-
-:global(:root[data-theme='dark']) .diag-action-note {
-  background: rgba(255, 255, 255, 0.05);
-}
-
-:global(:root[data-theme='dark']) .diag-action-label {
-  color: #f1f5f9;
 }
 
 </style>

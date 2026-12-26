@@ -47,6 +47,7 @@ import {
   pointInGeoJSONGeometry,
   ROAD_CONGESTION_STATUS,
   SERVICE_VORONOI_MODES,
+  VORONOI_LOAD_TIERS,
 } from '../../service/models/serviceRoadNetwork.js'
 import { formatServiceAreaCoverage } from '../../service/models/serviceNav.js'
 import { SITE_MAP_MODES } from '../../sites/models/siteSelection.js'
@@ -123,6 +124,11 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  // 站级 6h 供给能力与路网分摊负荷（用于泰森服务区承载压力着色，与左岛/右抽屉同源）
+  stationLoads: {
+    type: Object,
+    default: null,
+  },
   // 多城市研究区切换（默认 weidu 许昌魏都区）
   activeRegionId: {
     type: String,
@@ -170,6 +176,10 @@ const props = defineProps({
   demandGapSummary: {
     type: Object,
     default: null,
+  },
+  demandWhatIfDegradedIds: {
+    type: Array,
+    default: () => [],
   },
 })
 
@@ -413,6 +423,7 @@ demandLayers = useDemandMapLayers({
   demandMapMetric: () => props.demandMapMetric,
   demandActiveGapTier: () => props.demandActiveGapTier,
   demandGapSummary: () => props.demandGapSummary,
+  demandWhatIfDegradedIds: () => props.demandWhatIfDegradedIds,
   fitDistrictBounds,
   emitSelectGrid: summary => emit('select-grid', summary),
   updateSelectedGridProjection,
@@ -552,6 +563,7 @@ serviceLayers = useServiceMapLayers({
   getSiteShowRoads: () => false,
   getSiteShowServiceVoronoi: () => siteLayers?.siteShowServiceVoronoi.value ?? false,
   getOperationalImpact: () => props.operationalImpact,
+  getStationLoads: () => props.stationLoads,
   rawStationsWgs84,
   rawPoisWgs84,
   regionId: () => props.activeRegionId,
@@ -568,6 +580,8 @@ serviceLayers = useServiceMapLayers({
 const {
   serviceActiveMode,
   voronoiMode,
+  voronoiBasis,
+  capabilityVoronoiAvailable,
   activeSingleVoronoiId,
   visibleServiceStatusKeys,
   selectedRoadOsmId,
@@ -609,6 +623,7 @@ const {
   focusRoad,
   setServiceMapMode,
   setVoronoiMode,
+  setVoronoiBasis,
   setServiceStageRing,
 } = serviceLayers
 
@@ -937,6 +952,8 @@ watch(
     stationRoadAnnotations,
     serviceActiveMode,
     voronoiMode,
+    voronoiBasis,
+    capabilityVoronoiAvailable,
     voronoiMeta,
     visibleServiceStatusKeys,
     basemapStyle,
@@ -968,6 +985,8 @@ watch(
       stationRoadAnnotations: stationRoadAnnotations.value,
       serviceMapMode: serviceActiveMode.value,
       voronoiMode: voronoiMode.value,
+      voronoiBasis: voronoiBasis.value,
+      capabilityVoronoiAvailable: capabilityVoronoiAvailable.value,
       voronoiMeta: voronoiMeta.value,
       voronoiPayload: serviceVoronoiPayload.value,
       visibleServiceStatusKeys: visibleServiceStatusKeys.value,
@@ -1841,6 +1860,7 @@ defineExpose({
   handleSelectSearchSuggestion,
   setServiceMapMode,
   setVoronoiMode,
+  setVoronoiBasis,
   setServiceStageRing,
   toggleServiceStatusVisibility,
   selectBasemapStyle,
@@ -2181,9 +2201,11 @@ onBeforeUnmount(() => {
           <span
             v-else-if="voronoiMode === 'voronoi'"
             class="voronoi-meta-stat"
-            title="以研究区面积为分母。统计在车程阈值内可到达任一可用站的区域。"
+            :title="voronoiBasis === 'capability' ? 'S08 离线能力加权对照：15 分钟综合阈值（含排队、情景估算，与 10 分钟纯车程区分）' : '以研究区面积为分母。统计在 10 分钟纯车程阈值内可到达任一可用站的区域。'"
           >
-            {{ formatServiceAreaCoverage(voronoiMeta.coveredAreaPct, props.travelTimeMinutes) }}
+            {{ voronoiBasis === 'capability'
+              ? `15 分含排队（离线估算）覆盖 ${Number(voronoiMeta.coveredAreaPct ?? 0).toFixed(1)}%`
+              : formatServiceAreaCoverage(voronoiMeta.coveredAreaPct, props.travelTimeMinutes) }}
           </span>
           <span v-else-if="!activeSingleVoronoiStationId" class="voronoi-meta-stat">点击站点查看服务区</span>
         </template>
@@ -2555,19 +2577,20 @@ onBeforeUnmount(() => {
 
           <span class="service-legend-divider" aria-hidden="true"></span>
 
-          <div v-if="serviceActiveMode === 'partition' && voronoiMode === 'single'" class="service-legend-section">
-            <span class="service-legend-title">{{ props.travelTimeMinutes }} 分钟 · 仅计车程</span>
-            <span class="service-legend-entry">
-              <span class="service-legend-swatch is-voronoi-single"></span>
-              <span>单站服务区</span>
+          <div v-if="serviceActiveMode === 'partition'" class="service-legend-section">
+            <span class="service-legend-title">
+              {{ voronoiBasis === 'capability' ? '15 分钟含排队（离线）· 承载压力' : `${props.travelTimeMinutes} 分钟纯车程 · 承载压力` }}
             </span>
-          </div>
-
-          <div v-else-if="serviceActiveMode === 'partition' && voronoiMode === 'voronoi'" class="service-legend-section">
-            <span class="service-legend-title">{{ props.travelTimeMinutes }} 分钟 · 仅计车程</span>
-            <span class="service-legend-entry">
-              <span class="service-legend-swatch is-voronoi"></span>
-              <span>全区服务分区</span>
+            <span v-for="tier in VORONOI_LOAD_TIERS" :key="tier.key" class="service-legend-entry">
+              <span
+                class="service-legend-swatch"
+                :style="{
+                  backgroundColor: tier.color,
+                  borderColor: tier.stroke,
+                  borderStyle: tier.key === 'unknown' ? 'dashed' : 'solid',
+                }"
+              ></span>
+              <span>{{ tier.label }}</span>
             </span>
           </div>
 
@@ -2687,9 +2710,9 @@ onBeforeUnmount(() => {
               <span>{{ tier.label }} ({{ tier.count }})</span>
             </button>
             <span class="service-legend-divider" aria-hidden="true"></span>
-            <span class="service-legend-entry">
+            <span class="service-legend-entry" title="基于 S07 10 分钟路网泰森独占分区">
               <span class="service-legend-swatch is-voronoi-single"></span>
-              <span>S07 格内独占泰森</span>
+              <span>格内独占泰森</span>
             </span>
           </div>
           <div v-else class="service-legend-section">

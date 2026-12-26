@@ -131,22 +131,29 @@ export function scaleStationMinutesByGrid(stationMinutesByGrid, trafficFactor = 
   return scaled
 }
 
-/** 校验路网耗时矩阵与网格需求集合是否存在有效网格 ID 配对，防止跨版本/跨尺度误算。 */
+/** 校验路网耗时矩阵与网格需求集合的网格 ID 版本一致性，区分合法稀疏矩阵与跨版本错配。 */
 export function hasMatchingGridRoutes(grids, stationMinutesByGrid) {
   if (!stationMinutesByGrid || typeof stationMinutesByGrid !== 'object') return false
   const routeKeys = Object.keys(stationMinutesByGrid)
   if (!routeKeys.length) return false
+
+  let gridIdSet = null
   if (grids instanceof Map) {
-    return routeKeys.some(id => grids.has(id))
+    gridIdSet = new Set([...grids.keys()].map(String))
+  } else if (Array.isArray(grids)) {
+    gridIdSet = new Set(grids.filter(g => g && g.gridId != null).map(g => String(g.gridId)))
+  } else if (grids && typeof grids === 'object') {
+    gridIdSet = new Set(Object.keys(grids))
   }
-  if (Array.isArray(grids)) {
-    const idSet = new Set(grids.filter(g => g && g.gridId != null).map(g => String(g.gridId)))
-    return routeKeys.some(id => idSet.has(id))
+  if (!gridIdSet || !gridIdSet.size) return false
+
+  let matched = 0
+  for (const id of routeKeys) {
+    if (gridIdSet.has(id)) matched += 1
   }
-  if (grids && typeof grids === 'object') {
-    return routeKeys.some(id => Object.hasOwn(grids, id))
-  }
-  return false
+  if (matched === 0) return false
+  // 合法矩阵满足：全部矩阵行均属于当前网格集（含未吸附格省略的稀疏矩阵），或当前子片区全部被全区矩阵覆盖
+  return matched === routeKeys.length || matched === gridIdSet.size
 }
 
 /**
@@ -204,12 +211,19 @@ export function classifyFiveG({
   satisfaction = null,
   highDemandThreshold = null,
   missingSupply = false,
+  missingRoute = false,
 }) {
-  if (demandVehicles === null || !Number.isFinite(demandVehicles) || missingSupply) {
+  if (demandVehicles === null || !Number.isFinite(demandVehicles) || missingSupply || missingRoute) {
+    const subClass = demandVehicles === null
+      ? 'missing_demand'
+      : (missingRoute ? 'missing_route' : 'missing_supply')
+    const subLabel = demandVehicles === null
+      ? '需求缺失'
+      : (missingRoute ? '路网未匹配' : '供给字段缺失')
     return {
       gClass: 'G0',
-      subClass: demandVehicles === null ? 'missing_demand' : 'missing_supply',
-      subLabel: demandVehicles === null ? '需求缺失' : '供给字段缺失',
+      subClass,
+      subLabel,
       isBalancedTransition: false,
       isOverSupplied: false,
       meta: FIVE_G_META.G0,
@@ -352,6 +366,7 @@ export function computeTwoStepAccess({
   thresholdMinutes = DEFAULT_ACCESS_THRESHOLD_MIN,
   decayMode = 'e2sfca',
   highDemandPercentile = DEFAULT_HIGH_DEMAND_PERCENTILE,
+  fixedHighDemandThreshold = null,
 } = {}) {
   const limit = Number.isFinite(thresholdMinutes) && thresholdMinutes > 0
     ? thresholdMinutes
@@ -388,12 +403,20 @@ export function computeTwoStepAccess({
   const positiveDemands = []
 
   for (const [gridId, demandVehicles] of gridEntries) {
-    const rawTimes = stationMinutesByGrid?.[gridId] ?? {}
+    const hasRouteRow = Boolean(
+      stationMinutesByGrid
+      && Object.hasOwn(stationMinutesByGrid, gridId)
+      && stationMinutesByGrid[gridId] !== null
+      && typeof stationMinutesByGrid[gridId] === 'object',
+    )
+    const missingRoute = !hasRouteRow
+    const rawTimes = hasRouteRow ? stationMinutesByGrid[gridId] : {}
     const reachableInService = []
     const missingSupplyStationIds = []
     let minTravelMinutes = null
     let minEffectiveMinutes = null
     let totalWeight = 0
+    let totalAttraction = 0
 
     for (const [rawStationId, rawMinutes] of Object.entries(rawTimes)) {
       const travelMinutes = toNonNegativeFiniteOrNull(rawMinutes)
@@ -420,13 +443,16 @@ export function computeTwoStepAccess({
       }
       if (st.capacityVehicles <= 0) continue
 
+      const attraction = weight * st.capacityVehicles
       reachableInService.push({
         station: st,
         travelMinutes,
         effectiveMinutes,
         weight,
+        attraction,
       })
       totalWeight += weight
+      totalAttraction += attraction
       if (minTravelMinutes === null || travelMinutes < minTravelMinutes) minTravelMinutes = travelMinutes
       if (minEffectiveMinutes === null || effectiveMinutes < minEffectiveMinutes) {
         minEffectiveMinutes = effectiveMinutes
@@ -435,12 +461,16 @@ export function computeTwoStepAccess({
 
     gridLinks.set(gridId, {
       demandVehicles,
+      missingRoute,
       reachableInService,
       missingSupplyStationIds,
       minTravelMinutes,
       minEffectiveMinutes,
       totalWeight,
+      totalAttraction,
     })
+
+    if (missingRoute) continue
 
     if (demandVehicles === null) {
       // 严守 null ≠ 0：缺数网格污染它能抵达的在服站负荷（不能把漏算需求当成 0）
@@ -465,8 +495,9 @@ export function computeTwoStepAccess({
       const st = link.station
       st.reachableGridCount += 1
       st.weightedDemand += demandVehicles * link.weight
-      if (st.allocatedVehicles !== null && totalWeight > 0) {
-        st.allocatedVehicles += demandVehicles * (link.weight / totalWeight)
+      // 按站点有效服务能力 × 距离衰减权重（Huff 引力）分流负荷，与 E2SFCA 保障率同口径，避免大容量差异放大小站过载
+      if (st.allocatedVehicles !== null && totalAttraction > 0) {
+        st.allocatedVehicles += demandVehicles * (link.attraction / totalAttraction)
       }
     }
   }
@@ -482,8 +513,14 @@ export function computeTwoStepAccess({
     }
   }
 
-  // 计算高需分位门槛 D_high（默认 P75）
-  const highDemandThreshold = percentileThreshold(positiveDemands, highDemandPercentile)
+  // 计算高需分位门槛 D_high（默认 P75；What-If 可固定基线门槛防止漂移）
+  const highDemandThreshold = (
+    typeof fixedHighDemandThreshold === 'number'
+    && Number.isFinite(fixedHighDemandThreshold)
+    && fixedHighDemandThreshold > 0
+  )
+    ? fixedHighDemandThreshold
+    : percentileThreshold(positiveDemands, highDemandPercentile)
 
   // Step 2：计算每个网格保障率 Sat_i、已满足量 Served_i、真实缺口 Gap_i 与五类 G 分型
   const gridById = new Map()
@@ -495,24 +532,26 @@ export function computeTwoStepAccess({
   let capacityGapDemand = 0
   let validGridCount = 0
   let missingGridCount = 0
+  let missingRouteGridCount = 0
 
   for (const [gridId, link] of gridLinks) {
     const {
       demandVehicles,
+      missingRoute,
       reachableInService,
       missingSupplyStationIds,
       minTravelMinutes,
       minEffectiveMinutes,
     } = link
-    const hasReachableStation = reachableInService.length > 0
-    const missingSupply = !hasReachableStation && missingSupplyStationIds.length > 0
+    const hasReachableStation = !missingRoute && reachableInService.length > 0
+    const missingSupply = !missingRoute && !hasReachableStation && missingSupplyStationIds.length > 0
 
     let rawAccessibility = null
     let satisfaction = null
     let servedVehicles = null
     let gapVehicles = null
 
-    if (demandVehicles !== null && !missingSupply) {
+    if (demandVehicles !== null && !missingSupply && !missingRoute) {
       let sumWeightedRatio = 0
       for (const item of reachableInService) {
         sumWeightedRatio += (item.station.supplyRatio ?? 0) * item.weight
@@ -533,6 +572,7 @@ export function computeTwoStepAccess({
       }
     } else {
       missingGridCount += 1
+      if (missingRoute) missingRouteGridCount += 1
     }
 
     const classified = classifyFiveG({
@@ -541,6 +581,7 @@ export function computeTwoStepAccess({
       satisfaction,
       highDemandThreshold,
       missingSupply,
+      missingRoute,
     })
     gClassCounts[classified.gClass] += 1
 
@@ -557,8 +598,9 @@ export function computeTwoStepAccess({
     gridById.set(gridId, {
       gridId,
       demandVehicles,
+      missingRoute,
       hasReachableStation,
-      isBlind: !hasReachableStation && !missingSupply,
+      isBlind: !hasReachableStation && !missingSupply && !missingRoute,
       reachableStationCount: reachableInService.length,
       reachableStations,
       missingSupplyStationIds,
@@ -591,6 +633,7 @@ export function computeTwoStepAccess({
       totalGridCount: gridLinks.size,
       validGridCount,
       missingGridCount,
+      missingRouteGridCount,
       totalValidDemand,
       totalServedDemand,
       totalGapDemand,
@@ -770,6 +813,9 @@ export function computeDualChannelTwoStepAccess({
   thresholdMinutes = DEFAULT_ACCESS_THRESHOLD_MIN,
   decayMode = 'e2sfca',
   highDemandPercentile = DEFAULT_HIGH_DEMAND_PERCENTILE,
+  fixedHighDemandThreshold = null,
+  fixedDcHighDemandThreshold = null,
+  fixedAcHighDemandThreshold = null,
   channel = 'combined',
 } = {}) {
   const dcGridMap = new Map()
@@ -796,7 +842,15 @@ export function computeDualChannelTwoStepAccess({
     dcGridMap.set(gid, dcD)
     acGridMap.set(gid, acD)
     totalDemandByGrid.set(gid, total)
-    if (total !== null && total > 0) positiveTotalDemands.push(total)
+    if (total !== null && total > 0) {
+      const hasRouteRow = Boolean(
+        stationMinutesByGrid
+        && Object.hasOwn(stationMinutesByGrid, gid)
+        && stationMinutesByGrid[gid] !== null
+        && typeof stationMinutesByGrid[gid] === 'object',
+      )
+      if (hasRouteRow) positiveTotalDemands.push(total)
+    }
   }
 
   const dcStations = []
@@ -828,6 +882,7 @@ export function computeDualChannelTwoStepAccess({
     thresholdMinutes,
     decayMode,
     highDemandPercentile,
+    fixedHighDemandThreshold: fixedDcHighDemandThreshold,
   })
   const acAccess = computeTwoStepAccess({
     grids: acGridMap,
@@ -839,9 +894,16 @@ export function computeDualChannelTwoStepAccess({
     thresholdMinutes,
     decayMode,
     highDemandPercentile,
+    fixedHighDemandThreshold: fixedAcHighDemandThreshold,
   })
 
-  const totalHighThreshold = percentileThreshold(positiveTotalDemands, highDemandPercentile)
+  const totalHighThreshold = (
+    typeof fixedHighDemandThreshold === 'number'
+    && Number.isFinite(fixedHighDemandThreshold)
+    && fixedHighDemandThreshold > 0
+  )
+    ? fixedHighDemandThreshold
+    : percentileThreshold(positiveTotalDemands, highDemandPercentile)
   const combinedGridById = new Map()
   const gClassCounts = { G1: 0, G2: 0, G3: 0, G4: 0, G5: 0, G0: 0 }
   let totalValidDemand = 0
@@ -864,14 +926,23 @@ export function computeDualChannelTwoStepAccess({
     gClassCounts[classified.gClass] += 1
 
     const isMissing = classified.gClass === 'G0'
-    const hasReachableAny = Boolean(dcGrid?.hasReachableStation || acGrid?.hasReachableStation)
-    const isBlind = !isMissing && (classified.gClass === 'G1' || classified.gClass === 'G3')
+    const missingRoute = Boolean(dcGrid?.missingRoute || acGrid?.missingRoute)
+    const hasReachableAny = !missingRoute && Boolean(dcGrid?.hasReachableStation || acGrid?.hasReachableStation)
+    const isDcBlind = !isMissing && !dcGrid?.hasReachableStation
+    const isAcBlind = !isMissing && !acGrid?.hasReachableStation
     const servedDc = isMissing ? null : (dcGrid.servedVehicles ?? 0)
     const servedAc = isMissing ? null : (acGrid.servedVehicles ?? 0)
     const gapDc = isMissing ? null : (dcGrid.gapVehicles ?? 0)
     const gapAc = isMissing ? null : (acGrid.gapVehicles ?? 0)
     const servedVehicles = isMissing ? null : servedDc + servedAc
     const gapVehicles = isMissing ? null : gapDc + gapAc
+    // 与各通道汇总及选址归因保持同一口径：单通道无可达在服站的缺口归入补盲缺口，可达但容量不足归入能力缺口
+    const blindGapVehicles = isMissing ? null : ((isDcBlind ? gapDc : 0) + (isAcBlind ? gapAc : 0))
+    const capacityGapVehicles = isMissing ? null : Math.max(0, gapVehicles - blindGapVehicles)
+    const isBlind = !isMissing && (
+      !hasReachableAny
+      || (blindGapVehicles > 1e-9 && capacityGapVehicles <= 1e-9)
+    )
     const satisfaction = isMissing
       ? null
       : (totalDemand > 0 ? Math.min(1, servedVehicles / totalDemand) : 1)
@@ -881,8 +952,8 @@ export function computeDualChannelTwoStepAccess({
       totalValidDemand += totalDemand
       totalServedDemand += servedVehicles
       totalGapDemand += gapVehicles
-      if (!hasReachableAny) blindGapDemand += gapVehicles
-      else capacityGapDemand += gapVehicles
+      blindGapDemand += blindGapVehicles
+      capacityGapDemand += capacityGapVehicles
     } else {
       missingGridCount += 1
     }
@@ -905,10 +976,15 @@ export function computeDualChannelTwoStepAccess({
       demandVehicles: totalDemand,
       dcDemandVehicles: dcGrid?.demandVehicles ?? null,
       acDemandVehicles: acGrid?.demandVehicles ?? null,
+      missingRoute,
       hasReachableStation: hasReachableAny,
       hasReachableDc: Boolean(dcGrid?.hasReachableStation),
       hasReachableAc: Boolean(acGrid?.hasReachableStation),
       isBlind,
+      isDcBlind,
+      isAcBlind,
+      blindGapVehicles,
+      capacityGapVehicles,
       reachableStationCount: reachableStations.length,
       reachableStations,
       minTravelMinutes,
@@ -924,8 +1000,8 @@ export function computeDualChannelTwoStepAccess({
       gClass: classified.gClass,
       gClassDc: dcGrid?.gClass ?? 'G0',
       gClassAc: acGrid?.gClass ?? 'G0',
-      gSubClass: classified.subClass,
-      gSubLabel: classified.subLabel,
+      gSubClass: missingRoute ? 'missing_route' : classified.subClass,
+      gSubLabel: missingRoute ? '路网未匹配' : classified.subLabel,
       shortfallTag: classified.shortfallTag,
       lowDemandGapHint: classified.lowDemandGapHint,
       recommendedStationType: classified.recommendedStationType,
