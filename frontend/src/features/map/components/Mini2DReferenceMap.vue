@@ -8,6 +8,7 @@ import {
   WEIDU_CENTER_WGS84,
 } from '../config/basemaps.js'
 import { filterStationsInViewport } from '../models/map3dStyle.js'
+import { escapeHtml } from '../../../shared/utils/html.js'
 
 const props = defineProps({
   camera: {
@@ -82,14 +83,6 @@ const viewportStationState = computed(() => (
 
 const inViewCount = computed(() => viewportStationState.value.inViewStations.length)
 const selectedStationInfo = computed(() => viewportStationState.value.selectedStation)
-
-function escapeHtml(raw) {
-  return String(raw || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-}
 
 function getShortStationName(station) {
   const raw = String(station?.name || station?.title || '选中充电站').trim()

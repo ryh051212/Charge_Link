@@ -1,12 +1,6 @@
 <script setup>
-import ReliabilitySensitivity from './ReliabilitySensitivity.vue'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { DAY_TYPE_LABELS } from '../../map/models/gridDemand.js'
-import {
-  buildBudgetSensitivity,
-  buildStationCountSensitivity,
-  buildThresholdSensitivity,
-} from '../models/siteSensitivity.js'
 import { DEFAULT_FINANCE_ASSUMPTIONS } from '../models/sitePostImpact.js'
 
 const FINANCE_UTILIZATION_OPTIONS = [
@@ -32,7 +26,7 @@ const FINANCE_TUNE_FALLBACK_HEIGHT = 352
 // 极简浅灰蓝（Minimalism & Swiss Style）底部建后对比看板：
 // - 默认紧凑居中窄版，支持顶边、左右边及左上/右上对角自由调节整个面板宽高（双击恢复默认），内部微型图随之自适应放大；
 // - 统一使用浅冷灰（建前/基线/容器）+ 清透浅蓝（建后/强调/当前态）双色阶；
-// - 提供「片区提效 / 成本回本 / L5 敏感性」三页，L5 锚定当前所选站点或组合方案实时重算。
+// - 提供「片区提效 / 成本回本 / 8 情景」三页。
 
 const props = defineProps({
   planStatus: { type: Object, required: true },
@@ -56,7 +50,6 @@ const props = defineProps({
   solverComparison: { type: Object, default: null },
   exactResult: { type: Object, default: null },
   rejectedCandidates: { type: Array, default: () => [] },
-  sensitivityInput: { type: Object, default: null },
   selectedCandidate: { type: Object, default: null },
   financeAssumptions: { type: Object, default: null },
   eightScenarioCheck: { type: Object, default: null },
@@ -85,281 +78,6 @@ const financeTuneBtnRef = ref(null)
 const financeTunePanelRef = ref(null)
 const financeTuneStyle = ref({})
 const activeViewTab = ref('area')
-const sensitivityDimension = ref('stations') // 'stations' | 'threshold' | 'budget'
-const hoveredSensitivityIdx = ref(null)
-
-// 锚定当前所选站点或方案：点击不同候选站/方案时，L5 三个维度立即围绕该目标重算
-const sensitivityAnchor = computed(() => {
-  const planIds = Array.isArray(props.activePlan?.selectedIds)
-    ? props.activePlan.selectedIds.filter(Boolean)
-    : []
-  const fallbackId = props.selectedCandidate?.id && props.selectedCandidate?.feasible !== false
-    ? String(props.selectedCandidate.id)
-    : ''
-  const ids = planIds.length > 0 ? planIds : (fallbackId ? [fallbackId] : [])
-
-  const candById = new Map((props.candidates || []).map(c => [String(c.id), c]))
-  const names = ids
-    .map(id => {
-      const c = candById.get(String(id))
-      return c?.shortName || c?.name || String(id)
-    })
-    .filter(Boolean)
-  const shortCodes = ids
-    .map(id => {
-      const c = candById.get(String(id))
-      return c?.code || c?.shortName || String(id)
-    })
-    .filter(Boolean)
-
-  let label = '全区寻优'
-  let compactLabel = '全区'
-  if (names.length === 1) {
-    label = names[0]
-    compactLabel = shortCodes[0]
-  } else if (names.length > 1) {
-    label = `${names.slice(0, 2).join(' + ')}${names.length > 2 ? ` 等${names.length}站` : ''}`
-    compactLabel = `${shortCodes.slice(0, 2).join('+')}${shortCodes.length > 2 ? `等${shortCodes.length}站` : ''}`
-  }
-
-  return {
-    ids,
-    label,
-    compactLabel,
-    isAnchored: ids.length > 0,
-  }
-})
-
-// L5 敏感性三维度实时计算（锚定当前选中站点/方案）
-const stationSensitivity = computed(() => {
-  if (!props.sensitivityInput) return null
-  return buildStationCountSensitivity({
-    ...props.sensitivityInput,
-    maxK: 5,
-    thresholdMinutes: props.sensitivityInput.thresholdMinutes ?? 10,
-    anchoredCandidateIds: sensitivityAnchor.value.ids,
-    anchoredLabel: sensitivityAnchor.value.label,
-  })
-})
-
-const thresholdSensitivity = computed(() => {
-  if (!props.sensitivityInput) return null
-  return buildThresholdSensitivity({
-    ...props.sensitivityInput,
-    maxStations: Math.max(1, Math.min(5, props.maxStations || 3)),
-    anchoredCandidateIds: sensitivityAnchor.value.ids,
-    anchoredLabel: sensitivityAnchor.value.label,
-  })
-})
-
-const budgetSensitivity = computed(() => {
-  if (!props.sensitivityInput) return null
-  return buildBudgetSensitivity({
-    ...props.sensitivityInput,
-    maxStations: 5,
-    thresholdMinutes: props.sensitivityInput.thresholdMinutes ?? 10,
-    anchoredCandidateIds: sensitivityAnchor.value.ids,
-    anchoredLabel: sensitivityAnchor.value.label,
-  })
-})
-
-const activeSensitivity = computed(() => {
-  if (sensitivityDimension.value === 'threshold') return thresholdSensitivity.value
-  if (sensitivityDimension.value === 'budget') return budgetSensitivity.value
-  return stationSensitivity.value
-})
-
-const sensitivityTargetMeta = computed(() => {
-  const shortTag = sensitivityAnchor.value.compactLabel
-  const fullLabel = sensitivityAnchor.value.label
-  if (sensitivityDimension.value === 'threshold') {
-    return {
-      title: sensitivityAnchor.value.isAnchored ? `${shortTag} · 车程敏感性` : '车程敏感性',
-      fullTitle: sensitivityAnchor.value.isAnchored ? `当前所选：${fullLabel}` : '全区寻优',
-    }
-  }
-  if (sensitivityDimension.value === 'budget') {
-    return {
-      title: sensitivityAnchor.value.isAnchored ? `${shortTag} · 预算敏感性` : '预算敏感性',
-      fullTitle: sensitivityAnchor.value.isAnchored ? `锚定：${fullLabel}` : '全区寻优',
-    }
-  }
-  return {
-    title: sensitivityAnchor.value.isAnchored ? `${shortTag} · 站数敏感性` : '站数敏感性',
-    fullTitle: sensitivityAnchor.value.isAnchored ? `锚定：${fullLabel}` : '全区寻优',
-  }
-})
-
-// L5 右侧只呈现 3 项最关键的决策读数（克制信息密度、留白清晰）
-const sensitivitySummaryRows = computed(() => {
-  const model = activeSensitivity.value
-  if (!model) return []
-
-  if (model.dimension === 'stations') {
-    const cur = model.currentPoint || model.points?.[1] || null
-    const knee = model.kneePoint || null
-    return [
-      {
-        label: '当前覆盖',
-        value: cur?.coveragePct != null ? `${cur.coveragePct}%` : '—',
-        delta: cur?.cumulativeGainPct > 0 ? `+${cur.cumulativeGainPct} 百分点` : '无净增',
-        accent: true,
-      },
-      {
-        label: '建议建站',
-        value: model.kneeK != null ? `${model.kneeK} 站` : '—',
-        delta: knee?.coveragePct != null ? `可达 ${knee.coveragePct}%` : '已饱和',
-        accent: false,
-      },
-      {
-        label: '预计投入',
-        value: knee?.cumulativeCapexWan != null ? `${knee.cumulativeCapexWan} 万` : '—',
-        delta: knee?.blindClearedCount != null ? `清盲 ${knee.blindClearedCount} 格` : '—',
-        accent: false,
-      },
-    ]
-  }
-
-  if (model.dimension === 'threshold') {
-    const t10 = model.defaultPoint
-    const peak = model.peakPoint
-    return [
-      {
-        label: '10 分覆盖',
-        value: t10?.coveragePct != null ? `${t10.coveragePct}%` : '—',
-        delta: t10?.marginalGainPct > 0 ? `+${t10.marginalGainPct} 百分点` : '无净增',
-        accent: true,
-      },
-      {
-        label: '最敏感标准',
-        value: peak ? `${peak.thresholdMinutes} 分钟` : '—',
-        delta: peak?.marginalGainPct > 0 ? `净增 +${peak.marginalGainPct} 百分点` : '增益平稳',
-        accent: false,
-      },
-      {
-        label: '峰值清盲',
-        value: peak ? `${peak.blindClearedCount} 格` : '—',
-        delta: peak?.baselineCoveragePct != null ? `建前 ${peak.baselineCoveragePct}%` : '—',
-        accent: false,
-      },
-    ]
-  }
-
-  const best = model.bestEffPoint
-  return [
-    {
-      label: '推荐预算',
-      value: best ? `${best.budgetWan} 万` : '—',
-      delta: best ? `可建 ${best.selectedCount} 站` : '—',
-      accent: true,
-    },
-    {
-      label: '建后覆盖',
-      value: best?.coveragePct != null ? `${best.coveragePct}%` : '—',
-      delta: best ? `清盲 ${best.blindClearedCount} 格` : '—',
-      accent: false,
-    },
-    {
-      label: '资金效率',
-      value: best?.gainPer100Wan != null ? `+${best.gainPer100Wan} pp` : '—',
-      delta: '每百万元百分点',
-      accent: false,
-    },
-  ]
-})
-
-// 精炼的一句话结论（避免过长折行堆砌）
-const sensitivityShortConclusion = computed(() => {
-  const model = activeSensitivity.value
-  if (!model) return ''
-  if (model.dimension === 'stations') {
-    const cur = model.currentPoint || model.points?.[1]
-    const knee = model.kneePoint
-    if (!cur || !knee) return '当前片区覆盖已基本饱和。'
-    if (knee.k > cur.k) {
-      return `继续补建至 ${knee.k} 站可达拐点 ${knee.coveragePct}%，后续收益趋缓`
-    }
-    return `当前所选已达性价比拐点（${cur.coveragePct}%），无需盲目加站`
-  }
-  if (model.dimension === 'threshold') {
-    const peak = model.peakPoint
-    return peak
-      ? `${peak.thresholdMinutes} 分钟标准下补盲拉动最大（+${peak.marginalGainPct} 个百分点）`
-      : '不同车程标准下覆盖变化平稳'
-  }
-  const best = model.bestEffPoint
-  return best
-    ? `预算 ${best.budgetWan} 万时投入产出比最高（可建 ${best.selectedCount} 站）`
-    : '当前预算区间暂无更优增补方案'
-})
-
-const sensitivityChart = computed(() => {
-  const model = activeSensitivity.value
-  const pts = model?.points || []
-  if (pts.length < 2) return null
-  const W = 280
-  const H = 116
-  const padL = 32
-  const padR = 14
-  const padT = 18
-  const padB = 22
-  const plotW = W - padL - padR
-  const plotH = H - padT - padB
-
-  const covVals = pts
-    .flatMap(p => [p.coveragePct, p.baselineCoveragePct])
-    .filter(v => typeof v === 'number' && Number.isFinite(v))
-  const rawMin = covVals.length ? Math.min(...covVals) : 0
-  const rawMax = covVals.length ? Math.max(...covVals) : 100
-  const minCov = Math.max(0, Math.floor((rawMin - 4) / 5) * 5)
-  const maxCov = Math.min(100, Math.max(minCov + 10, Math.ceil((rawMax + 4) / 5) * 5))
-  const midCov = Math.round((minCov + maxCov) / 2)
-
-  const xAt = idx => padL + (pts.length === 1 ? plotW / 2 : (idx / (pts.length - 1)) * plotW)
-  const yCov = val => padT + plotH - ((val - minCov) / (maxCov - minCov)) * plotH
-
-  const nodes = pts.map((p, idx) => {
-    const covVal = typeof p.coveragePct === 'number' ? p.coveragePct : minCov
-    const baseVal = typeof p.baselineCoveragePct === 'number' ? p.baselineCoveragePct : null
-    const cx = Number(xAt(idx).toFixed(1))
-    const cy = Number(yCov(covVal).toFixed(1))
-    const baseCy = baseVal !== null ? Number(yCov(baseVal).toFixed(1)) : null
-    return {
-      ...p,
-      idx,
-      cx,
-      cy,
-      baseCy,
-    }
-  })
-
-  const linePath = nodes.map((n, idx) => `${idx === 0 ? 'M' : 'L'}${n.cx} ${n.cy}`).join(' ')
-  const bottomY = Number((padT + plotH).toFixed(1))
-  const areaPath = `${linePath} L${nodes[nodes.length - 1].cx} ${bottomY} L${nodes[0].cx} ${bottomY} Z`
-  const hasBaselineLine = model.dimension === 'threshold' && nodes.every(n => n.baseCy !== null)
-  const baselinePath = hasBaselineLine
-    ? nodes.map((n, idx) => `${idx === 0 ? 'M' : 'L'}${n.cx} ${n.baseCy}`).join(' ')
-    : ''
-
-  return {
-    W,
-    H,
-    padL,
-    padT,
-    plotW,
-    plotH,
-    bottomY,
-    midY: Number(yCov(midCov).toFixed(1)),
-    minCov,
-    midCov,
-    maxCov,
-    linePath,
-    areaPath,
-    baselinePath,
-    hasBaselineLine,
-    nodes,
-  }
-})
 
 // 整个面板自由调节宽与高（支持顶边调高、左右边调宽、左上/右上角对角同步调宽高，双击还原默认）
 const customWidth = ref(null)
@@ -655,7 +373,7 @@ watch(activeViewTab, () => {
 })
 
 function expandDock(tab = 'area') {
-  activeViewTab.value = ['area', 'econ', 'sensitivity', 'reliability', 'scenarios'].includes(tab) ? tab : 'area'
+  activeViewTab.value = ['area', 'econ'].includes(tab) ? tab : 'area'
   expanded.value = true
 }
 
@@ -923,12 +641,13 @@ const CAPEX_TONES = {
     <span class="dock-tag">{{ props.activePlan?.shortLabel || props.planStatus.label }}</span>
 
     <div v-if="decision" class="dock-summary-strip">
-      <span class="ds-item is-accent">省 -{{ decision.journey.savedTotalMin }}分</span>
+      <span class="ds-item is-accent">缩短 {{ decision.journey.savedTotalMin }}分</span>
       <span class="ds-sep" aria-hidden="true">·</span>
       <span class="ds-item">
         <template v-if="decision.neighbors.cannibalCount > 0">存量分流 {{ decision.flows.cannibalPct }}%</template>
-        <template v-else-if="decision.neighbors.revivedCount > 0">解压 {{ decision.neighbors.revivedCount }} 过载站</template>
-        <template v-else>健康占比 {{ decision.flows.healthyTotalPct }}%</template>
+        <template v-else-if="decision.neighbors.revivedCount > 0">减压 {{ decision.neighbors.revivedCount }} 过载站</template>
+        <template v-else-if="stationRows.length > 0">影响 {{ stationRows.length }} 邻站</template>
+        <template v-else>补盲为主</template>
       </span>
       <span class="ds-sep" aria-hidden="true">·</span>
       <span class="ds-item">
@@ -1024,7 +743,7 @@ const CAPEX_TONES = {
           :aria-selected="activeViewTab === 'area'"
           @click="activeViewTab = 'area'"
         >
-          片区提效
+          建后与分流
         </button>
         <button
           type="button"
@@ -1035,28 +754,6 @@ const CAPEX_TONES = {
           @click="activeViewTab = 'econ'"
         >
           成本回本
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="view-tab-btn"
-          :class="{ 'is-active': activeViewTab === 'sensitivity' }"
-          :aria-selected="activeViewTab === 'sensitivity'"
-          @click="activeViewTab = 'sensitivity'"
-        >
-          L5 敏感性
-        </button>
-        <button type="button" role="tab" class="view-tab-btn"
-          :class="{ 'is-active': activeViewTab === 'reliability' }"
-          :aria-selected="activeViewTab === 'reliability'"
-          @click="activeViewTab = 'reliability'">
-          L5 可靠度
-        </button>
-        <button type="button" role="tab" class="view-tab-btn"
-          :class="{ 'is-active': activeViewTab === 'scenarios' }"
-          :aria-selected="activeViewTab === 'scenarios'"
-          @click="activeViewTab = 'scenarios'; if (!props.eightScenarioCheck?.isComplete && !props.eightScenarioLoading) emit('run-eight-scenario-check')">
-          8 情景
         </button>
       </div>
 
@@ -1148,7 +845,7 @@ const CAPEX_TONES = {
           <div class="surface-box">
             <div class="box-head">
               <span>寻桩与等待耗时</span>
-              <strong class="accent-val">省 -{{ decision.journey.savedTotalMin }} 分</strong>
+              <strong class="accent-val">缩短 {{ decision.journey.savedTotalMin }} 分</strong>
             </div>
 
             <div class="journey-line">
@@ -1189,123 +886,47 @@ const CAPEX_TONES = {
 
         <div class="col-side surface-box">
           <div class="box-head">
-            <span>周边站点分流影响</span>
+            <span>对其他站的影响</span>
             <span class="box-meta">
-              <template v-if="hoveredMiniStation">
-                {{ hoveredMiniStation.name }} · {{ hoveredMiniStation.beforeLoadPct?.toFixed(0) }}→{{ hoveredMiniStation.afterLoadPct?.toFixed(0) }}%
-              </template>
-              <template v-else-if="reliefMiniMap?.relievedNodes?.length">
-                分流 {{ reliefMiniMap.relievedNodes.length }} 站 · 点击定位
+              <template v-if="stationRows.length > 0">
+                {{ stationRows.length }} 座 · 点击定位
               </template>
               <template v-else>
-                以本区补盲提速为主
+                无显著老站分流
               </template>
             </span>
           </div>
 
-          <div class="mini-map-wrap" @mouseleave="hoveredMiniStation = null">
-            <svg
-              v-if="reliefMiniMap"
-              class="mini-map-svg"
-              :viewBox="`0 0 ${MINI_W} ${MINI_H}`"
-              preserveAspectRatio="xMidYMid meet"
-              role="img"
-              aria-label="新增站点对周边既有站分流影响微型图"
+          <div v-if="stationRows.length > 0" class="relief-impact-list">
+            <button
+              v-for="st in stationRows.slice(0, 4)"
+              :key="`ri-${st.id}`"
+              type="button"
+              class="relief-impact-row"
+              :class="{ 'is-cannibal': st.outcome?.key === 'cannibal' }"
+              @mouseenter="hoveredMiniStation = st"
+              @mouseleave="hoveredMiniStation = null"
+              @click="focusRelievedStation(st)"
             >
-              <!-- 局域六边形底格（浅冷灰 + 淡蓝提速格，点击 flyTo 该网格） -->
-              <path
-                v-for="cell in reliefMiniMap.cells"
-                :key="`mc-${cell.gridId}`"
-                :d="cell.d"
-                :fill="cell.fill"
-                :stroke="cell.isAnchor ? '#3b82f6' : '#e2e8f0'"
-                :stroke-width="cell.isAnchor ? 1.3 : 0.7"
-                class="mm-hex"
-                @click.stop="flyToCoords(cell.centroid, 15.8)"
-              >
-                <title>网格 {{ cell.gridId }}（点击定位）</title>
-              </path>
-
-              <!-- 未受分流既有站极淡灰点（点击也可直接 flyTo 定位） -->
-              <circle
-                v-for="bs in reliefMiniMap.bgStations"
-                :key="`mb-${bs.id}`"
-                :cx="bs.x"
-                :cy="bs.y"
-                r="2.1"
-                fill="#cbd5e1"
-                class="mm-station-node"
-                @click.stop="flyToCoords(bs.coordinates, 16.5)"
-              >
-                <title>{{ bs.name }}（点击飞往定位）</title>
-              </circle>
-
-              <!-- 拟建站 → 受分流老站连线与节点（点击直接 flyTo 并联动右抽屉） -->
-              <g
-                v-for="node in reliefMiniMap.relievedNodes"
-                :key="`mn-${node.id}`"
-                class="mm-station-node"
-                @mouseenter="hoveredMiniStation = node.station"
-                @click.stop="focusRelievedStation(node.station)"
-              >
-                <line
-                  v-if="node.fromX !== null && node.fromY !== null"
-                  :x1="node.fromX"
-                  :y1="node.fromY"
-                  :x2="node.x"
-                  :y2="node.y"
-                  :stroke="node.isWarn ? '#64748b' : '#60a5fa'"
-                  stroke-width="1.35"
-                  stroke-dasharray="3 2.5"
-                  stroke-linecap="round"
-                />
-                <circle
-                  :cx="node.x"
-                  :cy="node.y"
-                  :r="node.r + 2.6"
-                  :fill="node.isWarn ? 'rgba(100,116,139,0.16)' : 'rgba(59,130,246,0.16)'"
-                />
-                <circle
-                  :cx="node.x"
-                  :cy="node.y"
-                  :r="node.r"
-                  :fill="node.isWarn ? '#64748b' : '#3b82f6'"
-                  stroke="#ffffff"
-                  stroke-width="1.2"
-                >
-                  <title>{{ node.name }}（负荷 {{ node.station.beforeLoadPct }}% → {{ node.station.afterLoadPct }}%，点击飞往定位）</title>
-                </circle>
-                <text
-                  :x="node.x"
-                  :y="node.y - node.r - 3"
-                  text-anchor="middle"
-                  class="mm-drop-label"
-                  :class="{ 'is-warn': node.isWarn }"
-                >
-                  {{ node.dropLabel }}
-                </text>
-              </g>
-
-              <!-- 拟建新站脉冲中心点（点击直接 flyTo 定位拟建站） -->
-              <g
-                v-for="pin in reliefMiniMap.pins"
-                :key="`mp-${pin.id}`"
-                class="mm-station-node"
-                @click.stop="flyToCoords(pin.coordinates, 16.6)"
-              >
-                <circle :cx="pin.x" :cy="pin.y" r="14" fill="none" stroke="rgba(37,99,235,0.28)" stroke-width="0.9" stroke-dasharray="2.5 2.5" />
-                <circle :cx="pin.x" :cy="pin.y" r="4.8" fill="#1d4ed8" stroke="#ffffff" stroke-width="1.4" />
-                <title>拟建新站 {{ pin.code }} · {{ pin.name }}（点击飞往定位）</title>
-                <text :x="pin.x" :y="pin.y + 12" text-anchor="middle" class="mm-pin-label">{{ pin.code }}</text>
-              </g>
-            </svg>
+              <span class="ri-main">
+                <span class="ri-name">{{ st.name }}</span>
+                <span class="ri-sub">
+                  负荷 {{ st.beforeLoadPct != null ? `${Math.round(st.beforeLoadPct)}%` : '—' }} → {{ st.afterLoadPct != null ? `${Math.round(st.afterLoadPct)}%` : '—' }}
+                </span>
+              </span>
+              <span class="ri-delta">
+                <strong class="ri-drop" :class="{ 'is-warn': st.outcome?.key === 'cannibal' }">
+                  {{ st.loadDropPct != null ? `-${Math.round(st.loadDropPct)}%` : '—' }}
+                </strong>
+                <span class="ri-queue">
+                  {{ st.queueDropMin > 0 ? `排队 -${st.queueDropMin}分` : (st.outcome?.key === 'cannibal' ? '低负荷分流' : '免排队') }}
+                </span>
+              </span>
+            </button>
           </div>
-
-          <div class="subtle-legend">
-            <span><i class="dot is-b1"></i>拟建新站</span>
-            <span><i class="dot is-b2"></i>受分流站 (-%)</span>
-            <span><i class="dot is-hex-gain"></i>减压格 ({{ localSummary?.affectedGridCount ?? 0 }})</span>
-          </div>
+          <p v-else class="relief-impact-empty">
+            以本区补盲提速为主，无直接 10 分钟共享需求格的老站分流。
+          </p>
         </div>
       </div>
       <p v-else class="dock-empty-state" role="status">当前为现状基线，请在上方下拉或左侧选站查看建后对比。</p>
@@ -1451,196 +1072,6 @@ const CAPEX_TONES = {
       </div>
       </template>
       <p v-else class="dock-empty-state" role="status">选择新增方案后查看投资构成与 10 年折现回本测算。</p>
-    </div>
-
-    <ReliabilitySensitivity v-else-if="activeViewTab === 'reliability'" />
-
-    <!-- Tab 4：8 情景全时段校验（同组合在工作日/周末 × 4 时段的覆盖与最薄弱时段提示） -->
-    <div v-else-if="activeViewTab === 'scenarios'" class="dock-tab-body">
-      <div v-if="hasAddedStations" class="scenarios-check-wrap">
-        <div class="scenarios-check-head">
-          <span class="scenarios-check-summary">
-            <template v-if="props.eightScenarioCheck?.weakestScenario">
-              最薄弱时段：<strong>{{ props.eightScenarioCheck.weakestScenario.label }}</strong>
-              （建后 {{ props.eightScenarioCheck.weakestScenario.afterCoveragePct }}%，余缺 {{ props.eightScenarioCheck.weakestScenario.remainingGapDemand }}）
-            </template>
-            <template v-else>
-              同组合 8 情景校验（工作日/周末 × 4 时段）
-            </template>
-          </span>
-          <button
-            type="button"
-            class="mini-action"
-            :disabled="props.eightScenarioLoading"
-            @click="emit('run-eight-scenario-check')"
-          >
-            {{ props.eightScenarioLoading ? '校验中…' : (props.eightScenarioCheck?.isComplete ? '重新校验' : '拉取全 8 情景') }}
-          </button>
-        </div>
-        <p v-if="props.eightScenarioError" class="dock-empty-state" role="alert">{{ props.eightScenarioError }}</p>
-        <div v-else-if="props.eightScenarioCheck?.scenarios?.length" class="scenarios-grid">
-          <div
-            v-for="row in props.eightScenarioCheck.scenarios"
-            :key="row.key"
-            class="scenario-cell"
-            :class="{ 'is-weakest': row.isWeakest, 'is-pending': !row.ready }"
-          >
-            <div class="sc-top">
-              <span class="sc-label">{{ row.label }}</span>
-              <span v-if="row.isWeakest" class="sc-weak-tag">最弱</span>
-            </div>
-            <div v-if="row.ready" class="sc-metrics">
-              <strong>{{ row.afterCoveragePct }}%</strong>
-              <span class="sc-gain">+{{ row.gainPctPoints }}pp</span>
-              <span class="sc-gap">余缺 {{ row.remainingGapDemand }}</span>
-            </div>
-            <div v-else class="sc-metrics is-muted">待拉取</div>
-          </div>
-        </div>
-        <p v-else class="dock-empty-state">点击「拉取全 8 情景」核验当前组合在工作日/周末全时段表现。</p>
-      </div>
-      <p v-else class="dock-empty-state" role="status">请先选择新增建设方案后再执行 8 情景校验。</p>
-    </div>
-
-    <!-- Tab 3：L5 参数敏感性分析（极简左图 + 右三项核心决策数，随选站实时变化） -->
-    <div v-else-if="activeViewTab === 'sensitivity'" class="dock-tab-body">
-      <div v-if="activeSensitivity && sensitivityChart" class="l5-clean-grid">
-        <div class="surface-box l5-chart-card">
-          <div class="box-head">
-            <span class="l5-target-title" :title="sensitivityTargetMeta.fullTitle">{{ sensitivityTargetMeta.title }}</span>
-            <div class="l5-seg" role="tablist" aria-label="L5 敏感性维度">
-              <button
-                type="button"
-                role="tab"
-                class="l5-seg-btn"
-                :class="{ 'is-active': sensitivityDimension === 'stations' }"
-                :aria-selected="sensitivityDimension === 'stations'"
-                @click="sensitivityDimension = 'stations'"
-              >
-                站数
-              </button>
-              <button
-                type="button"
-                role="tab"
-                class="l5-seg-btn"
-                :class="{ 'is-active': sensitivityDimension === 'threshold' }"
-                :aria-selected="sensitivityDimension === 'threshold'"
-                @click="sensitivityDimension = 'threshold'"
-              >
-                车程
-              </button>
-              <button
-                type="button"
-                role="tab"
-                class="l5-seg-btn"
-                :class="{ 'is-active': sensitivityDimension === 'budget' }"
-                :aria-selected="sensitivityDimension === 'budget'"
-                @click="sensitivityDimension = 'budget'"
-              >
-                预算
-              </button>
-            </div>
-          </div>
-
-          <svg
-            class="l5-svg"
-            :viewBox="`0 0 ${sensitivityChart.W} ${sensitivityChart.H}`"
-            preserveAspectRatio="xMidYMid meet"
-            role="img"
-            :aria-label="`${sensitivityTargetMeta.title}曲线`"
-          >
-            <defs>
-              <linearGradient id="l5-area-grad" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stop-color="#3b82f6" stop-opacity="0.18" />
-                <stop offset="100%" stop-color="#3b82f6" stop-opacity="0.01" />
-              </linearGradient>
-            </defs>
-
-            <line
-              :x1="sensitivityChart.padL"
-              :y1="sensitivityChart.bottomY"
-              :x2="sensitivityChart.padL + sensitivityChart.plotW"
-              :y2="sensitivityChart.bottomY"
-              stroke="rgba(148,163,184,0.35)"
-              stroke-width="1"
-            />
-            <text :x="sensitivityChart.padL - 5" :y="sensitivityChart.padT + 4" text-anchor="end" class="l5-axis-txt">{{ sensitivityChart.maxCov }}%</text>
-            <text :x="sensitivityChart.padL - 5" :y="sensitivityChart.bottomY + 3" text-anchor="end" class="l5-axis-txt">{{ sensitivityChart.minCov }}%</text>
-
-            <path :d="sensitivityChart.areaPath" fill="url(#l5-area-grad)" />
-            <path
-              v-if="sensitivityChart.hasBaselineLine"
-              :d="sensitivityChart.baselinePath"
-              fill="none"
-              stroke="#94a3b8"
-              stroke-width="1.2"
-              stroke-dasharray="3 2.5"
-            />
-            <path :d="sensitivityChart.linePath" fill="none" stroke="#2563eb" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-
-            <g
-              v-for="node in sensitivityChart.nodes"
-              :key="`pt-${node.idx}-${node.label}`"
-              :class="{ 'is-node-click': sensitivityDimension === 'stations' && node.k >= 1 }"
-              @mouseenter="hoveredSensitivityIdx = node.idx"
-              @mouseleave="hoveredSensitivityIdx = null"
-              @click="sensitivityDimension === 'stations' && node.k >= 1 && emit('change-max-stations', node.k)"
-            >
-              <circle
-                :cx="node.cx"
-                :cy="node.cy"
-                :r="node.isKnee || hoveredSensitivityIdx === node.idx ? 4.2 : 3"
-                :fill="node.isKnee ? '#2563eb' : '#ffffff'"
-                stroke="#2563eb"
-                stroke-width="1.7"
-              />
-              <text
-                v-if="node.isKnee || hoveredSensitivityIdx === node.idx"
-                :x="node.cx"
-                :y="Math.max(11, node.cy - 8)"
-                text-anchor="middle"
-                class="l5-val-tag"
-              >
-                {{ node.coveragePct != null ? `${node.coveragePct}%` : '' }}
-              </text>
-              <text :x="node.cx" :y="sensitivityChart.H - 5" text-anchor="middle" class="l5-axis-txt">
-                {{ node.label }}
-              </text>
-            </g>
-          </svg>
-
-          <div class="box-foot" :title="activeSensitivity.insightText">
-            {{ sensitivityShortConclusion }}
-          </div>
-        </div>
-
-        <div class="surface-box l5-summary-card">
-          <div
-            v-for="row in sensitivitySummaryRows"
-            :key="row.label"
-            class="l5-metric-row"
-          >
-            <span class="l5-metric-label">{{ row.label }}</span>
-            <span class="l5-metric-right">
-              <strong class="l5-metric-val" :class="{ 'is-accent': row.accent }">{{ row.value }}</strong>
-              <small class="l5-metric-sub">{{ row.delta }}</small>
-            </span>
-          </div>
-
-          <button
-            v-if="sensitivityDimension === 'stations' && activeSensitivity.kneeK && activeSensitivity.kneeK !== props.maxStations"
-            type="button"
-            class="l5-apply-btn"
-            @click="emit('change-max-stations', activeSensitivity.kneeK)"
-          >
-            设为拐点规模（{{ activeSensitivity.kneeK }} 站）
-          </button>
-          <span v-else class="l5-status-note">
-            {{ sensitivityDimension === 'stations' ? '点击图中圆点可切站数' : '点击地图站点实时联动' }}
-          </span>
-        </div>
-      </div>
-      <p v-else class="dock-empty-state" role="status">等待 L01 路网与需求快照就绪后自动计算 L5 敏感性。</p>
     </div>
   </section>
 
@@ -2347,6 +1778,127 @@ const CAPEX_TONES = {
   text-decoration: underline dotted #94a3b8;
 }
 
+/* 对其他站的影响：精简老站负荷与排队前后列表 */
+.relief-impact-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.relief-impact-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid #e2e8f0;
+  background: #ffffff;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.relief-impact-row:hover {
+  border-color: #10b981;
+  background: #ecfdf5;
+}
+
+.relief-impact-row.is-cannibal:hover {
+  border-color: #94a3b8;
+  background: #f8fafc;
+}
+
+.ri-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.ri-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #0f172a;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ri-sub {
+  font-size: 10.5px;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+}
+
+.ri-delta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  gap: 1px;
+}
+
+.ri-drop {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #047857;
+}
+
+.ri-drop.is-warn {
+  color: #64748b;
+}
+
+.ri-queue {
+  font-size: 10px;
+  color: #64748b;
+  white-space: nowrap;
+}
+
+.relief-impact-empty {
+  margin: 0;
+  padding: 12px 10px;
+  border-radius: 7px;
+  border: 1px dashed #cbd5e1;
+  background: #f8fafc;
+  font-size: 11px;
+  color: #64748b;
+  line-height: 1.5;
+}
+
+:global(:root[data-theme="dark"]) .relief-impact-row {
+  background: rgba(15, 23, 42, 0.5);
+  border-color: rgba(148, 163, 184, 0.22);
+}
+
+:global(:root[data-theme="dark"]) .relief-impact-row:hover {
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(52, 211, 153, 0.45);
+}
+
+:global(:root[data-theme="dark"]) .ri-name {
+  color: #e2e8f0;
+}
+
+:global(:root[data-theme="dark"]) .ri-sub,
+:global(:root[data-theme="dark"]) .ri-queue,
+:global(:root[data-theme="dark"]) .relief-impact-empty {
+  color: #94a3b8;
+}
+
+:global(:root[data-theme="dark"]) .ri-drop {
+  color: #34d399;
+}
+
+:global(:root[data-theme="dark"]) .relief-impact-empty {
+  background: rgba(15, 23, 42, 0.35);
+  border-color: rgba(148, 163, 184, 0.24);
+}
+
 /* 周边站点分流微型图（浅灰蓝单色阶，随面板自由调节宽高同步放大） */
 .mini-map-wrap {
   flex: 1;
@@ -2529,194 +2081,6 @@ const CAPEX_TONES = {
   background: rgba(245, 158, 11, 0.18);
   color: #fcd34d;
   border-color: rgba(245, 158, 11, 0.32);
-}
-
-/* L5 参数敏感性视图（极简两栏：左宽松折线图 + 右 3 项核心读数） */
-.l5-clean-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1.48fr) minmax(0, 1fr);
-  gap: 8px;
-  height: 100%;
-  min-height: 0;
-}
-
-.l5-chart-card {
-  min-height: 0;
-  overflow: hidden;
-  justify-content: space-between;
-  gap: 4px;
-}
-
-.l5-target-title {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: #1e293b;
-  font-weight: 700;
-}
-
-.l5-seg {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border-radius: 7px;
-  background: rgba(226, 232, 240, 0.72);
-  flex-shrink: 0;
-}
-
-.l5-seg-btn {
-  border: none;
-  background: transparent;
-  color: #64748b;
-  font-size: 10.5px;
-  font-weight: 600;
-  padding: 2px 7px;
-  border-radius: 5px;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 0.14s ease, color 0.14s ease;
-}
-
-.l5-seg-btn.is-active {
-  background: #ffffff;
-  color: #1d4ed8;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
-}
-
-.l5-svg {
-  width: 100%;
-  flex: 1;
-  min-height: 82px;
-  display: block;
-}
-
-.l5-svg .is-node-click {
-  cursor: pointer;
-}
-
-.l5-axis-txt {
-  fill: #64748b;
-  font-size: 8.5px;
-  font-variant-numeric: tabular-nums;
-}
-
-.l5-val-tag {
-  fill: #1d4ed8;
-  font-size: 8.8px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-}
-
-.l5-summary-card {
-  min-height: 0;
-  justify-content: space-between;
-  padding: 10px 12px;
-  gap: 0;
-}
-
-.l5-metric-row {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 5px 0;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
-}
-
-.l5-metric-row:last-of-type {
-  border-bottom: none;
-}
-
-.l5-metric-label {
-  font-size: 11px;
-  color: #64748b;
-  white-space: nowrap;
-}
-
-.l5-metric-right {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 5px;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.l5-metric-val {
-  font-size: 13px;
-  font-weight: 700;
-  color: #0f172a;
-}
-
-.l5-metric-val.is-accent {
-  color: #2563eb;
-}
-
-.l5-metric-sub {
-  font-size: 10px;
-  color: #64748b;
-}
-
-.l5-apply-btn {
-  margin-top: 4px;
-  height: 24px;
-  border-radius: 6px;
-  border: 1px solid rgba(37, 99, 235, 0.28);
-  background: rgba(37, 99, 235, 0.08);
-  color: #1d4ed8;
-  font-size: 10.5px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background-color 0.14s ease;
-}
-
-.l5-apply-btn:hover {
-  background: rgba(37, 99, 235, 0.16);
-}
-
-.l5-status-note {
-  margin-top: 4px;
-  font-size: 10px;
-  color: #94a3b8;
-  text-align: center;
-}
-
-:global(:root[data-theme="dark"]) .l5-target-title,
-:global(:root[data-theme="dark"]) .l5-metric-val {
-  color: #e2e8f0;
-}
-
-:global(:root[data-theme="dark"]) .l5-seg {
-  background: rgba(15, 23, 42, 0.56);
-}
-
-:global(:root[data-theme="dark"]) .l5-seg-btn {
-  color: #94a3b8;
-}
-
-:global(:root[data-theme="dark"]) .l5-seg-btn.is-active {
-  background: rgba(51, 65, 85, 0.95);
-  color: #93c5fd;
-}
-
-:global(:root[data-theme="dark"]) .l5-axis-txt,
-:global(:root[data-theme="dark"]) .l5-metric-label,
-:global(:root[data-theme="dark"]) .l5-metric-sub {
-  color: #94a3b8;
-  fill: #94a3b8;
-}
-
-:global(:root[data-theme="dark"]) .l5-val-tag,
-:global(:root[data-theme="dark"]) .l5-metric-val.is-accent {
-  color: #93c5fd;
-  fill: #93c5fd;
-}
-
-:global(:root[data-theme="dark"]) .l5-apply-btn {
-  background: rgba(59, 130, 246, 0.18);
-  border-color: rgba(96, 165, 250, 0.34);
-  color: #93c5fd;
 }
 
 /* ===== D3-A 成本回本页财务调参（默认折叠，展开为紧凑浮层） ===== */

@@ -1,19 +1,24 @@
 <script setup>
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { usePanelWidthResize } from '../../../shared/composables/usePanelWidthResize.js'
 import {
   buildServiceLiveStatusSnapshot,
 } from '../models/serviceLiveStatus.js'
 import { DEFAULT_TRAVEL_TIME_MIN } from '../models/serviceNav.js'
 import { resolveStationRoadAnnotation } from '../models/serviceRoadNetwork.js'
 import { buildServiceStageQueueSummary } from '../models/serviceStageQueue.js'
-import { applyOperationalImpactToQueue, formatQueueShortText } from '../models/serviceQueueModel.js'
+import { applyOperationalImpactToQueue, formatQueueShortText, POLICY_THRESHOLDS, QUEUE_LOAD_THRESHOLD_PCT } from '../models/serviceQueueModel.js'
+import { SERVICE_LOAD_WARNING_PCT } from '../models/serviceHourlyCurve.js'
+import { hourToTimePeriod } from '../../map/models/gridDemand.js'
+import { estimateAcServiceMinutes, estimateDcServiceMinutes } from '../models/serviceStationProfile.js'
+import { modulateStationHourlyLoadPct } from '../models/serviceStationLoad.js'
+import { normalizeBayCode } from '../models/bayCode.js'
 import { fetchServiceStationRings } from '../../map/api/mapData.js'
 import { simulateStationOutageBackup } from '../../inbox/models/arrivalDecision.js'
 import {
   fetchStationEntranceMeta,
   updateStationEntranceMeta,
 } from '../../sites/api/publicReflowApi.js'
-import StationGunTwinPanel from './StationGunTwinPanel.vue'
 import stationEntranceGuideImg from '../../../assets/station-entrance-guide.jpg'
 
 // Atlas × Felt 右侧按需滑出「单站详情抽屉」：
@@ -102,18 +107,22 @@ const emit = defineEmits(['close', 'change-hour', 'open-full-24h', 'open-report'
 const stationOpsImpact = computed(() => (
   props.operationalImpact?.stationImpactsById?.[props.station?.id] || null
 ))
-// 单站封锁联动详情默认收起，点击才展开完整联动明细；单站高峰容量推演、周边替补站默认折叠
+// 单站封锁联动详情、有效服务能力明细、周边替补站默认折叠；枪位圆环默认展开（超 12 枪支持按需展开全部）
 const opsDetailOpen = ref(false)
 const capacityOpen = ref(false)
-const twinPanelOpen = ref(false)
 const backupPanelOpen = ref(false)
 const placesOpen = ref(false)
+const gunRingsExpanded = ref(false)
+const hoveredGun = ref(null)
+const gunTooltipStyle = ref(null)
 watch(() => props.station?.id, () => {
   opsDetailOpen.value = false
   capacityOpen.value = false
-  twinPanelOpen.value = false
   backupPanelOpen.value = false
   placesOpen.value = false
+  gunRingsExpanded.value = false
+  hoveredGun.value = null
+  gunTooltipStyle.value = null
   activeStageMin.value = null
   stageListOpen.value = false
   closeEntryPreview()
@@ -179,51 +188,47 @@ function handleSelectNearbyStation(entry) {
   emit('select-station', entry.station)
 }
 
+function clearHoveredGun() {
+  hoveredGun.value = null
+  gunTooltipStyle.value = null
+}
+
+function handleEnterGun(gun, event) {
+  hoveredGun.value = gun
+  const rect = event?.currentTarget?.getBoundingClientRect?.()
+  if (!rect) return
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+  const rawLeft = rect.left + rect.width / 2
+  const clampedLeft = Math.max(136, Math.min(vw - 136, rawLeft))
+  const clampedTop = Math.max(44, rect.top - 8)
+  gunTooltipStyle.value = {
+    left: `${Math.round(clampedLeft)}px`,
+    top: `${Math.round(clampedTop)}px`,
+  }
+}
+
 onMounted(() => {
   if (typeof document !== 'undefined') {
     document.addEventListener('keydown', handleStageListKeydown)
   }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('scroll', clearHoveredGun, true)
+    window.addEventListener('resize', clearHoveredGun)
+  }
 })
 
 // 抽屉左边缘调宽
-const customWidth = ref(null)
-const isResizing = ref(false)
-let activeResizeCleanup = null
-
-const drawerStyle = computed(() => (
-  customWidth.value != null ? { width: `${customWidth.value}px` } : undefined
-))
-
-function startWidthResize(event) {
-  if (event.button !== 0) return
-  event.preventDefault()
-  activeResizeCleanup?.()
-  isResizing.value = true
-  const startX = event.clientX
-  const startW = customWidth.value ?? 336
-
-  function onMove(moveEvent) {
-    const nextW = Math.round(Math.max(304, Math.min(448, startW - (moveEvent.clientX - startX))))
-    customWidth.value = nextW
-  }
-
-  function onStop() {
-    isResizing.value = false
-    window.removeEventListener('pointermove', onMove)
-    window.removeEventListener('pointerup', onStop)
-    window.removeEventListener('pointercancel', onStop)
-    activeResizeCleanup = null
-  }
-
-  window.addEventListener('pointermove', onMove)
-  window.addEventListener('pointerup', onStop)
-  window.addEventListener('pointercancel', onStop)
-  activeResizeCleanup = onStop
-}
-
-function resetWidth() {
-  customWidth.value = null
-}
+const {
+  isResizing,
+  panelStyle: drawerStyle,
+  startWidthResize,
+  resetWidth,
+} = usePanelWidthResize({
+  defaultWidth: 336,
+  minWidth: 304,
+  maxWidth: 448,
+  edge: 'left',
+})
 
 // 入口位置导视弹窗
 const entryDialog = ref(null)
@@ -366,11 +371,12 @@ async function copyWechatShortLink() {
   }
 }
 
-// N-1 单站失效应急承接推演：只读估算，复用邻站实时情景模型、历史可靠度与路网车速，不触发任何调度或推送
+// N-1 单站失效应急承接推演：只读估算，复用邻站真实路网负荷、历史可靠度与路网车速，不触发任何调度或推送
 const reliability = inject('stationReliability', null)
 const outageBackupCandidates = computed(() => simulateStationOutageBackup(props.station, props.stations, {
   dayType: props.dayType,
   activeHour: props.activeHour,
+  stationLoads: props.stationLoads,
   traffic: { factor: props.liveTrafficFactor },
   scores: reliability?.scores?.value || {},
   speedFor: id => resolveStationRoadAnnotation(id, props.stationRoadAnnotations, props.dayType, props.timePeriod)?.nearbyAvgSpeedKmh,
@@ -398,10 +404,14 @@ function formatBackupDistance(meters) {
 const voronoiCollapsed = ref(false)
 
 onBeforeUnmount(() => {
-  activeResizeCleanup?.()
   closeEntryPreview()
+  clearHoveredGun()
   if (typeof document !== 'undefined') {
     document.removeEventListener('keydown', handleStageListKeydown)
+  }
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('scroll', clearHoveredGun, true)
+    window.removeEventListener('resize', clearHoveredGun)
   }
   emit('select-stage-ring', null)
 })
@@ -430,6 +440,10 @@ const effectiveBadge = computed(() => {
 
 // 共享供给已折算封枪和可靠度，展示层不能二次折减。
 const effectiveLoadPct = computed(() => snapshot.value.currentLoadPct)
+const effectivePhysLoadPct = computed(() => snapshot.value.currentPhysLoadPct ?? null)
+const policyState = computed(() => snapshot.value.policyState || null)
+const isStationAcOnly = computed(() => Boolean(snapshot.value.isAcOnly))
+const blockingRisk = computed(() => snapshot.value.blockingRisk || null)
 const capacity = computed(() => snapshot.value.capacity)
 const capacityFields = {
   effectiveGuns: '有效枪数', gunCount: '总枪数', availabilityRate: '可用率',
@@ -446,18 +460,26 @@ const capacityRows = computed(() => {
   const b = row.capacityBreakdown
   const percent = value => Number.isFinite(value) ? capacityValue(value * 100, '%') : '—'
   const rows = [
-    ['有效枪数', capacityValue(b.effectiveGuns, ' 把')],
-    ['直流 / 交流占比', `${percent(b.dcShare)} / ${percent(b.acShare)}`],
-    ['单车时长（直 / 交）', `${b.dcServiceMinutes} / ${b.acServiceMinutes} 分钟`],
-    ['利用率 / 同时使用', `${percent(b.utilizationFactor)} / ${percent(b.simultaneousFactor)}`],
-    ['配变封顶后保留', percent(b.powerLimitFactor)],
-    ['单枪折算', capacityValue(b.vehiclesPerGun, ' 辆/时段')],
-    [b.isWindowInferred ? '营业时长（推断）' : '营业时长', capacityValue(b.openHours, ' 小时')],
-    ['可靠度折减后保留', percent(b.reliabilityFactor)],
-    ['估算可承接', capacityValue(row.capacityVehicles, ' 辆/时段')],
+    ['规划稳妥能力', capacityValue(row.capacityVehicles, ' 辆/时段')],
+    ['真实上限（含配变）', capacityValue(row.maxCapacityVehicles, ' 辆/时段')],
   ]
-  if (snapshot.value.loadSource === 'network') rows.push(['分配需求', capacityValue(row.allocatedVehicles, ' 辆/时段')])
-  if (row.missingFields.length) rows.push(['缺失字段', row.missingFields.map(key => capacityFields[key]).join('、')])
+  if (snapshot.value.loadSource === 'network') {
+    rows.push(['分摊需求', capacityValue(row.allocatedVehicles, ' 辆/时段')])
+    rows.push(['规划负荷', capacityValue(effectiveLoadPct.value, '%')])
+    rows.push(['运行占用', capacityValue(effectivePhysLoadPct.value, '%')])
+  }
+  rows.push(
+    ['有效枪数', capacityValue(b?.effectiveGuns, ' 把')],
+    ['直流 / 交流占比', `${percent(b?.dcShare)} / ${percent(b?.acShare)}`],
+    ['单车时长（直 / 交）', `${b?.dcServiceMinutes ?? '—'} / ${b?.acServiceMinutes ?? '—'} 分钟`],
+    ['利用率 / 同时使用', `${percent(b?.utilizationFactor)} / ${percent(b?.simultaneousFactor)}`],
+    ['配变封顶后保留', percent(b?.powerLimitFactor)],
+    ['单枪折算', capacityValue(b?.vehiclesPerGun, ' 辆/时段')],
+    [b?.isWindowInferred ? '营业时长（推断）' : '营业时长', capacityValue(b?.openHours, ' 小时')],
+    ['可靠度折减后保留', percent(b?.reliabilityFactor)],
+    ['数据来源', props.station?.isSimulated ? '情景补全 · 待接实时流' : '基础资料 · 待接实时流'],
+  )
+  if (row.missingFields?.length) rows.push(['缺失字段', row.missingFields.map(key => capacityFields[key]).join('、')])
   return rows
 })
 
@@ -482,9 +504,9 @@ const queueInfo = computed(() => {
   })
 })
 
-// 过载（≥85%）或配变功率受限或全站封锁时，提供带参数直达新增选址的缓解入口
+// 规划负荷超调控线（≥90%）或配变功率受限或全站封锁时，提供带参数直达新增选址的缓解入口
 const needsSitingRelief = computed(() => Boolean(
-  (typeof effectiveLoadPct.value === 'number' && Number.isFinite(effectiveLoadPct.value) && effectiveLoadPct.value >= 85)
+  (typeof effectiveLoadPct.value === 'number' && Number.isFinite(effectiveLoadPct.value) && effectiveLoadPct.value >= 90)
   || (typeof capacity.value?.capacityBreakdown?.powerLimitFactor === 'number' && capacity.value.capacityBreakdown.powerLimitFactor < 0.999)
   || stationOpsImpact.value?.fullStationSealed,
 ))
@@ -517,6 +539,344 @@ function handleJumpStationToSiting() {
     dayType: props.dayType,
     timePeriod: props.timePeriod,
   })
+}
+
+// 真实负荷驱动的单站枪位分段圆环（无伪随机模拟、无虚构 SOC/功率/剩余时长，严守排队与空闲状态一致）
+const RING_SEGMENTS = 5
+const RING_RADIUS = 12.5
+const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
+const RING_GAP = 3.8
+const RING_SEG_LEN = RING_CIRCUMFERENCE / RING_SEGMENTS - RING_GAP
+const GUN_RING_COLLAPSE_LIMIT = 12
+
+const GUN_RING_COLORS = {
+  full: '#dc2626',
+  charging: '#2563eb',
+  busy: '#d97706',
+  idle: '#16a34a',
+  locked: '#991b1b',
+  closed: '#9ca3af',
+  unknown: '#94a3b8',
+}
+
+const GUN_RING_LABELS = {
+  full: '满载',
+  charging: '在充',
+  busy: '繁忙',
+  idle: '空闲',
+  locked: '实况封锁',
+  closed: '已闭站',
+  unknown: '待评估',
+}
+
+function formatApproxDuration(minutes) {
+  if (typeof minutes !== 'number' || !Number.isFinite(minutes) || minutes <= 0) return ''
+  if (minutes < 60) return `约 ${Math.round(minutes)} 分`
+  const hours = Number((minutes / 60).toFixed(1))
+  return `约 ${Number.isInteger(hours) ? hours : hours.toFixed(1)} 小时`
+}
+
+function toNonNegativeGunInt(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.round(value) : null
+}
+
+function toPositiveKw(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : null
+}
+
+function buildGunRingSegments(gun) {
+  const color = GUN_RING_COLORS[gun.state] || '#94a3b8'
+  const lit = gun.litSegments ?? 0
+  const segments = []
+  for (let i = 0; i < RING_SEGMENTS; i += 1) {
+    const angle = -90 + i * (360 / RING_SEGMENTS) + 8
+    segments.push({
+      index: i,
+      stroke: i < lit ? color : 'var(--gun-ring-track, #e5e7eb)',
+      transform: `rotate(${angle} 16 16)`,
+      dasharray: `${RING_SEG_LEN.toFixed(2)} ${(RING_CIRCUMFERENCE - RING_SEG_LEN).toFixed(2)}`,
+    })
+  }
+  return segments
+}
+
+function buildChannelGuns({
+  prefix, count, ratedKw, durationLabel,
+  isOpen, fullStationSealed, loadPct, lockedMap,
+}) {
+  const guns = []
+  const operableIndices = []
+  const specSuffix = [ratedKw != null ? `${ratedKw} kW` : '', durationLabel].filter(Boolean).join(' · ')
+  const specPart = specSuffix ? ` · ${specSuffix}` : ''
+  const ratedPart = ratedKw != null ? ` · ${ratedKw} kW` : ''
+  for (let i = 0; i < count; i += 1) {
+    const num = i + 1
+    const code = `${prefix}-${String(num).padStart(2, '0')}`
+    const lock = lockedMap.get(code) || null
+    if (fullStationSealed || lock) {
+      guns.push({
+        id: code,
+        num: String(num),
+        code,
+        state: 'locked',
+        litSegments: 1,
+        liveLocked: true,
+        tooltipText: lock
+          ? `[${lock.ticketCode || '实况工单'}] ${code} · ${(lock.faultLabels || []).join('、') || '移动端实况封锁'}`
+          : `${code} · 全站封锁停服`,
+      })
+    } else if (!isOpen) {
+      guns.push({
+        id: code,
+        num: String(num),
+        code,
+        state: 'closed',
+        litSegments: 0,
+        liveLocked: false,
+        tooltipText: `${code} · 当前闭站`,
+      })
+    } else {
+      operableIndices.push(guns.length)
+      guns.push({
+        id: code,
+        num: String(num),
+        code,
+        state: 'unknown',
+        litSegments: 0,
+        liveLocked: false,
+        tooltipText: `${code} · 负荷待评估${ratedPart}`,
+      })
+    }
+  }
+
+  const operableCount = operableIndices.length
+  if (operableCount === 0 || typeof loadPct !== 'number' || !Number.isFinite(loadPct)) {
+    return guns
+  }
+
+  if (loadPct >= SERVICE_LOAD_WARNING_PCT) {
+    // 高峰拥堵（≥85%）：全部可用枪位呈红色满载，不画绿色空闲枪以免与排队结论冲突
+    for (const idx of operableIndices) {
+      const gun = guns[idx]
+      gun.state = 'full'
+      gun.litSegments = RING_SEGMENTS
+      gun.tooltipText = `${gun.code} · 满载${specPart}`
+    }
+    return guns
+  }
+
+  if (loadPct >= QUEUE_LOAD_THRESHOLD_PCT) {
+    // 排队临界（65%–85%）：按负荷比例标记在充，余下可用枪标为繁忙而非绿色空闲
+    const chargingCount = Math.min(operableCount, Math.max(1, Math.round((loadPct / 100) * operableCount)))
+    const litByLoad = Math.max(3, Math.min(RING_SEGMENTS, Math.round((loadPct / 100) * RING_SEGMENTS)))
+    operableIndices.forEach((idx, order) => {
+      const gun = guns[idx]
+      const isCharging = order < chargingCount
+      gun.state = isCharging ? 'charging' : 'busy'
+      gun.litSegments = isCharging ? litByLoad : 4
+      gun.tooltipText = `${gun.code} · ${isCharging ? '在充' : '繁忙'}${specPart}`
+    })
+    return guns
+  }
+
+  // 顺畅免排队（<65%）：按真实负荷比例分配在充与空闲，且在有可用枪时至少保留 1 把空闲枪
+  const maxBusy = Math.max(0, operableCount - 1)
+  const chargingCount = loadPct <= 0
+    ? 0
+    : Math.min(maxBusy, Math.max(0, Math.round((loadPct / 100) * operableCount)))
+  const litByLoad = Math.max(2, Math.min(RING_SEGMENTS - 1, Math.round((loadPct / 100) * RING_SEGMENTS)))
+  operableIndices.forEach((idx, order) => {
+    const gun = guns[idx]
+    const isCharging = order < chargingCount
+    if (isCharging) {
+      gun.state = 'charging'
+      gun.litSegments = litByLoad
+      gun.tooltipText = `${gun.code} · 在充${specPart}`
+    } else {
+      gun.state = 'idle'
+      gun.litSegments = RING_SEGMENTS
+      gun.tooltipText = `${gun.code} · 空闲${ratedPart}`
+    }
+  })
+  return guns
+}
+
+function summarizeGroupGuns(guns, { isOpen, fullStationSealed }) {
+  if (fullStationSealed) return `全站封锁 · ${guns.length} 枪`
+  if (!isOpen) return `已闭站 · ${guns.length} 枪`
+  const full = guns.filter(g => g.state === 'full').length
+  const charging = guns.filter(g => g.state === 'charging').length
+  const busy = guns.filter(g => g.state === 'busy').length
+  const idle = guns.filter(g => g.state === 'idle').length
+  const locked = guns.filter(g => g.state === 'locked').length
+  const unknown = guns.filter(g => g.state === 'unknown').length
+  const lockedSuffix = locked > 0 ? ` · 封锁 ${locked}` : ''
+  if (unknown === guns.length - locked && unknown > 0) return `待评估 ${unknown} / ${guns.length}${lockedSuffix}`
+  if (full > 0) return `满载 ${full} / ${guns.length}${lockedSuffix}`
+  if (busy > 0) return `在充 ${charging} · 繁忙 ${busy} / ${guns.length}${lockedSuffix}`
+  return `在充 ${charging} · 空闲 ${idle} / ${guns.length}${lockedSuffix}`
+}
+
+const gunStatusOverview = computed(() => {
+  const st = props.station
+  const dcGuns = toNonNegativeGunInt(st?.dcGuns)
+  const acGuns = toNonNegativeGunInt(st?.acGuns)
+  const fallbackTotal = toNonNegativeGunInt(st?.gunCount)
+  const hasSplit = dcGuns !== null || acGuns !== null
+  const totalGuns = hasSplit ? (dcGuns ?? 0) + (acGuns ?? 0) : fallbackTotal
+
+  const lockedMap = new Map()
+  for (const item of (props.lockedBays || [])) {
+    const code = normalizeBayCode(item?.bayCode || item?.rawBayId || '')
+    if (code) lockedMap.set(code, item)
+  }
+
+  const fullStationSealed = Boolean(stationOpsImpact.value?.fullStationSealed)
+  const isOpen = !fullStationSealed && queueInfo.value.level !== 'closed'
+  const isAllPeriodLocked = Boolean(props.stationLoads?.isAllPeriodLocked || props.stationLoads?.timePeriod === 'all')
+  const activePeriod = hourToTimePeriod(props.activeHour)
+  const activePeriodLoads = props.stationLoads?.timePeriod === activePeriod
+    ? props.stationLoads
+    : (props.stationLoads?.periodLoadsByPeriod?.[activePeriod] || props.stationLoads)
+  const loadRow = activePeriodLoads?.byId?.get(String(st?.id ?? '')) || null
+  const hourlyDemandVehicles = props.stationLoads?.hourlyDemandVehicles || activePeriodLoads?.hourlyDemandVehicles || null
+  // 枪位圆环展示物理运行占用率（剥离 0.65 规划缓冲，保留配变限容、同时系数、可靠度与封枪折减）
+  const stationLoadPct = isOpen && typeof effectivePhysLoadPct.value === 'number' && Number.isFinite(effectivePhysLoadPct.value)
+    ? effectivePhysLoadPct.value
+    : (isOpen && typeof effectiveLoadPct.value === 'number' && Number.isFinite(effectiveLoadPct.value)
+      ? effectiveLoadPct.value
+      : null)
+  const toPhysChannelLoad = (rawPlanLoad, planCap, maxCap) => {
+    if (typeof rawPlanLoad !== 'number' || !Number.isFinite(rawPlanLoad)) return null
+    if (typeof planCap === 'number' && planCap > 0 && typeof maxCap === 'number' && maxCap > 0) {
+      return rawPlanLoad * (planCap / maxCap)
+    }
+    return rawPlanLoad * 0.65
+  }
+  const resolveChannelHourLoad = (rawChannelLoad, planCap, maxCap, periodField) => {
+    if (snapshot.value.loadSource !== 'network') return stationLoadPct
+    if (isAllPeriodLocked) {
+      const pRow = loadRow?.periodSummary?.[activePeriod]
+      if (typeof pRow?.physLoadPct === 'number' && Number.isFinite(pRow.physLoadPct)) {
+        return pRow.physLoadPct
+      }
+      const pPlan = pRow?.[periodField] ?? rawChannelLoad
+      return toPhysChannelLoad(pPlan, planCap, maxCap)
+    }
+    if (typeof rawChannelLoad !== 'number' || !Number.isFinite(rawChannelLoad)) {
+      return stationLoadPct
+    }
+    if (Array.isArray(hourlyDemandVehicles) && hourlyDemandVehicles.length >= 24 && Array.isArray(loadRow?.hourlyCapacityVehicles)) {
+      const mod = modulateStationHourlyLoadPct(rawChannelLoad, loadRow.hourlyCapacityVehicles, props.activeHour, hourlyDemandVehicles)
+      return toPhysChannelLoad(mod, planCap, maxCap)
+    }
+    return toPhysChannelLoad(rawChannelLoad, planCap, maxCap)
+  }
+  const dcLoadPct = resolveChannelHourLoad(loadRow?.dcLoadPct, loadRow?.dcCapacityVehicles, loadRow?.dcMaxCapacityVehicles, 'dcLoadPct')
+  const acLoadPct = resolveChannelHourLoad(loadRow?.acLoadPct, loadRow?.acCapacityVehicles, loadRow?.acMaxCapacityVehicles, 'acLoadPct')
+
+  const groups = []
+  if (hasSplit) {
+    if ((dcGuns ?? 0) > 0) {
+      const ratedKw = toPositiveKw(st?.dcGunRatedKw) ?? toPositiveKw(st?.maxGunPowerKw)
+      const durationLabel = formatApproxDuration(estimateDcServiceMinutes(ratedKw))
+      const guns = buildChannelGuns({
+        prefix: 'DC',
+        count: dcGuns,
+        ratedKw,
+        durationLabel,
+        isOpen,
+        fullStationSealed,
+        loadPct: dcLoadPct,
+        lockedMap,
+      })
+      groups.push({
+        key: 'dc',
+        title: '快充 DC',
+        spec: [ratedKw != null ? `${ratedKw} kW` : '', durationLabel].filter(Boolean).join(' · '),
+        guns,
+        summaryText: summarizeGroupGuns(guns, { isOpen, fullStationSealed }),
+        lockedCount: guns.filter(g => g.liveLocked).length,
+      })
+    }
+    if ((acGuns ?? 0) > 0) {
+      const ratedKw = toPositiveKw(st?.acGunRatedKw) ?? (!(dcGuns > 0) ? toPositiveKw(st?.maxGunPowerKw) : null)
+      const durationLabel = formatApproxDuration(estimateAcServiceMinutes(ratedKw))
+      const guns = buildChannelGuns({
+        prefix: 'AC',
+        count: acGuns,
+        ratedKw,
+        durationLabel,
+        isOpen,
+        fullStationSealed,
+        loadPct: acLoadPct,
+        lockedMap,
+      })
+      groups.push({
+        key: 'ac',
+        title: '慢充 AC',
+        spec: [ratedKw != null ? `${ratedKw} kW` : '', durationLabel].filter(Boolean).join(' · '),
+        guns,
+        summaryText: summarizeGroupGuns(guns, { isOpen, fullStationSealed }),
+        lockedCount: guns.filter(g => g.liveLocked).length,
+      })
+    }
+  } else if (totalGuns != null && totalGuns > 0) {
+    const ratedKw = toPositiveKw(st?.maxGunPowerKw)
+    const durationLabel = formatApproxDuration(estimateDcServiceMinutes(ratedKw))
+    const guns = buildChannelGuns({
+      prefix: 'G',
+      count: totalGuns,
+      ratedKw,
+      durationLabel,
+      isOpen,
+      fullStationSealed,
+      loadPct: stationLoadPct,
+      lockedMap,
+    })
+    groups.push({
+      key: 'all',
+      title: '充电枪位',
+      spec: [ratedKw != null ? `${ratedKw} kW` : '', durationLabel].filter(Boolean).join(' · '),
+      guns,
+      summaryText: summarizeGroupGuns(guns, { isOpen, fullStationSealed }),
+      lockedCount: guns.filter(g => g.liveLocked).length,
+    })
+  }
+
+  const allGuns = groups.flatMap(g => g.guns)
+  let headerMeta = '枪数待补'
+  if (totalGuns != null && totalGuns > 0) {
+    if (fullStationSealed) headerMeta = `全站封锁 · ${totalGuns} 枪`
+    else if (!isOpen) headerMeta = `已闭站 · ${totalGuns} 枪`
+    else {
+      const idleCount = allGuns.filter(g => g.state === 'idle').length
+      const fullCount = allGuns.filter(g => g.state === 'full').length
+      const busyCount = allGuns.filter(g => g.state === 'busy').length
+      if (idleCount > 0) headerMeta = `共 ${totalGuns} 枪 · 空闲 ${idleCount}`
+      else if (fullCount > 0) headerMeta = `共 ${totalGuns} 枪 · 满载`
+      else if (busyCount > 0) headerMeta = `共 ${totalGuns} 枪 · 高峰繁忙`
+      else headerMeta = `共 ${totalGuns} 枪`
+    }
+  }
+
+  const physOccupancyNote = isOpen && !fullStationSealed && typeof effectivePhysLoadPct.value === 'number' && Number.isFinite(effectivePhysLoadPct.value)
+    ? `物理占用约 ${Math.round(effectivePhysLoadPct.value)}%`
+    : ''
+
+  return {
+    hasKnownGuns: totalGuns !== null && totalGuns > 0,
+    totalGuns,
+    groups,
+    headerMeta,
+    physOccupancyNote,
+    hasOverflow: groups.some(g => g.guns.length > GUN_RING_COLLAPSE_LIMIT),
+  }
+})
+
+function visibleGroupGuns(group) {
+  if (gunRingsExpanded.value || group.guns.length <= GUN_RING_COLLAPSE_LIMIT) return group.guns
+  return group.guns.slice(0, GUN_RING_COLLAPSE_LIMIT)
 }
 
 // 仅当本站需要排队或受异常影响时才展示周边替补站
@@ -582,20 +942,96 @@ function resolveLevelAccent(level) {
   return '#64748b'
 }
 
+function formatPlainSourceLabel(rawLabel) {
+  const text = String(rawLabel || '').trim()
+  if (!text) return ''
+  if (text.includes('全时段')) return '全时段推算'
+  return text
+}
+
+function formatGunsInUseShort(physPct, isPowerLimited) {
+  if (isPowerLimited && typeof physPct === 'number' && physPct >= 100) return '电已顶满'
+  if (typeof physPct !== 'number' || !Number.isFinite(physPct)) return '枪位待估'
+  if (physPct >= 98) return '枪位快满'
+  const cheng = Math.max(0, Math.min(10, Math.round(physPct / 10)))
+  return cheng === 0 ? '基本全空' : `枪位约占 ${cheng} 成`
+}
+
 const heroQueueView = computed(() => {
   const stage = activeStageData.value
   if (!stage) {
+    const rawSource = String(snapshot.value.loadSourceLabel || '')
+    const isAllPeriod = rawSource.includes('全时段')
+    const isDegraded = snapshot.value.loadSource !== 'network'
+    const plainSource = formatPlainSourceLabel(rawSource)
+    const capVal = capacity.value?.capacityVehicles
+    const allocVal = capacity.value?.allocatedVehicles
+    const maxCapVal = capacity.value?.maxCapacityVehicles
+    const pf = capacity.value?.capacityBreakdown?.powerLimitFactor
+    const isPowerLimited = typeof pf === 'number' && Number.isFinite(pf) && pf < 0.999
+    if (isStationAcOnly.value && blockingRisk.value && !stationOpsImpact.value?.fullStationSealed && queueInfo.value.level !== 'closed') {
+      const blk = blockingRisk.value
+      const policy = policyState.value
+      const toneLevel = policy?.tier === 'protect' ? 'congested' : (policy?.tier === 'manage' ? 'busy' : 'smooth')
+      const planPct = effectiveLoadPct.value
+      const physPct = effectivePhysLoadPct.value
+      const outOf10 = Number.isFinite(blk.blockingPct) ? Math.max(0, Math.min(10, Math.round(blk.blockingPct / 10))) : null
+      const diff = Number.isFinite(allocVal) && Number.isFinite(capVal) ? allocVal - capVal : null
+      return {
+        isStageMode: false,
+        level: toneLevel,
+        accentColor: resolveLevelAccent(toneLevel),
+        caption: `${snapshot.value.currentLabel} · ${isAllPeriod ? '全时段推算' : (isDegraded ? '全区均值' : '路网推算')}`,
+        captionTitle: isAllPeriod
+          ? '根据历史和周边需求算出来的平均情况，还没接实时桩数据。'
+          : (isDegraded ? rawSource : '按 10 分钟路网分摊估算，还没接实时桩数据。'),
+        pillLabel: policy?.label || blk.label,
+        pillTitle: `${policy?.bottleneckLabel || ''}${policy?.actionText ? `；${policy.actionText}` : ''}`,
+        displayValue: planPct != null ? `${Math.round(planPct)}%` : '—',
+        mainPrefix: '规划负荷',
+        mainTitle: diff != null && diff > 0
+          ? `分摊了约 ${allocVal.toFixed(2)} 辆车，平时稳妥能接 ${capVal.toFixed(2)} 辆，多出约 ${diff.toFixed(2)} 辆。`
+          : (Number.isFinite(allocVal) && Number.isFinite(capVal)
+            ? `分摊了约 ${allocVal.toFixed(2)} 辆车，平时稳妥能接 ${capVal.toFixed(2)} 辆。`
+            : '暂无分摊需求数据'),
+        rightMetaText: formatGunsInUseShort(physPct, isPowerLimited),
+        rightMetaTitle: isPowerLimited && physPct >= 100
+          ? `配电上限先卡住了（保留 ${Math.round(pf * 100)}%），再加枪也没用，建议限流或分流到邻站。`
+          : (physPct != null
+            ? `实际大约用了 ${Math.round(physPct)}% 的枪位${Number.isFinite(blk.blockingPct) ? `；慢充 10 辆里差不多 ${outOf10} 辆会碰上没空位` : ''}。`
+            : '缺少枪位占用数据'),
+        barTitle: physPct != null
+          ? (physPct >= 100 ? '已经顶到真实上限（100%）。' : `按实际枪位占比画：还有约 ${Math.max(0, 100 - Math.round(physPct))}% 空余，没完全满。`)
+          : '',
+        loadPct: planPct,
+        isPhysBar: physPct != null,
+        loadBarWidth: physPct != null ? `${Math.max(0, Math.min(100, physPct)).toFixed(1)}%` : loadBarWidth.value,
+        detail: isDegraded ? rawSource : '',
+        subline: '',
+        bestStation: null,
+        isSelfBest: false,
+      }
+    }
     return {
       isStageMode: false,
       level: queueInfo.value.level,
       accentColor: accentColor.value,
-      caption: `预估排队 · ${snapshot.value.currentLabel}`,
-      pillLabel: queueInfo.value.estimatedMinutes === 0 ? '低负荷情景' : queueInfo.value.label,
-      displayValue: queueInfo.value.estimatedMinutes === 0 ? '预计无需排队' : queueInfo.value.displayValue,
+      caption: `${snapshot.value.currentLabel} · ${plainSource || '情景推算'}`,
+      captionTitle: isAllPeriod ? '根据历史和周边需求算出来的平均情况，还没接实时桩数据。' : rawSource,
+      pillLabel: queueInfo.value.estimatedMinutes === 0 ? '挺空' : queueInfo.value.label,
+      pillTitle: queueInfo.value.detail,
+      displayValue: queueInfo.value.estimatedMinutes === 0 ? '免排队' : queueInfo.value.displayValue,
+      mainPrefix: '',
+      mainTitle: queueInfo.value.detail,
+      rightMetaText: effectiveLoadPct.value == null ? '负荷 —' : `规划负荷 ${effectiveLoadPct.value.toFixed(1)}%`,
+      rightMetaTitle: Number.isFinite(allocVal) && Number.isFinite(capVal)
+        ? `分摊了约 ${allocVal.toFixed(2)} 辆车，平时稳妥能接 ${capVal.toFixed(2)} 辆${Number.isFinite(maxCapVal) ? `，最多能撑到 ${maxCapVal.toFixed(2)} 辆` : ''}。`
+        : '按当前时段需求与能力估算。',
+      barTitle: effectiveLoadPct.value != null ? `规划负荷 ${effectiveLoadPct.value.toFixed(1)}%，虚线为 90% 偏忙提醒线。` : '',
       loadPct: effectiveLoadPct.value,
       loadBarWidth: loadBarWidth.value,
-      detail: queueInfo.value.detail,
-      subline: snapshot.value.loadSourceLabel,
+      detail: isDegraded ? rawSource : '',
+      subline: '',
       bestStation: null,
       isSelfBest: false,
     }
@@ -871,20 +1307,11 @@ const entryPreviewRoadLabel = computed(() => (
       <!-- 排队时长与负荷：默认展示本站，选中 3/6/9 后联动展示范围内最短排队站；右上角清单查看范围内其余站点 -->
       <section class="queue-hero" :class="`is-${heroQueueView.level}`" :style="{ '--hero-accent': heroQueueView.accentColor }">
         <div class="queue-top-row">
-          <span class="queue-caption">
-            <svg class="mini-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-              <path
-                d="M4 1.8h6M4 12.2h6M4.7 1.8v2.1c0 1.2 2.3 2.3 2.3 3.1s-2.3 1.9-2.3 3.1v2.1M9.3 1.8v2.1c0 1.2-2.3 2.3-2.3 3.1s2.3 1.9 2.3 3.1v2.1"
-                stroke="currentColor"
-                stroke-width="1.2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              />
-            </svg>
+          <span class="queue-caption" :class="{ 'has-hover-tip': Boolean(heroQueueView.captionTitle) }" :title="heroQueueView.captionTitle || undefined">
             <span>{{ heroQueueView.caption }}</span>
           </span>
           <div class="queue-top-right">
-            <span class="queue-pill" :class="`is-${heroQueueView.level}`">{{ heroQueueView.pillLabel }}</span>
+            <span class="queue-pill" :class="`is-${heroQueueView.level}`" :title="heroQueueView.pillTitle || undefined">{{ heroQueueView.pillLabel }}</span>
             <button
               type="button"
               class="stage-list-btn"
@@ -903,23 +1330,27 @@ const entryPreviewRoadLabel = computed(() => (
         </div>
 
         <div class="queue-main-row">
-          <strong class="queue-duration">{{ heroQueueView.displayValue }}</strong>
-          <span class="queue-load-text">
-            <svg class="mini-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
-              <path d="M2.2 9.8a5.2 5.2 0 1 1 9.6 0" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
-              <path d="M7 9.4 9.6 6.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
-            </svg>
-            <span>{{ heroQueueView.loadPct == null ? '估算负荷 —' : `估算负荷 ${heroQueueView.loadPct.toFixed(1)}%` }}</span>
+          <div class="queue-main-primary" :class="{ 'has-hover-tip': Boolean(heroQueueView.mainTitle) }" :title="heroQueueView.mainTitle || undefined">
+            <span v-if="heroQueueView.mainPrefix" class="queue-main-prefix">{{ heroQueueView.mainPrefix }}</span>
+            <strong class="queue-duration">{{ heroQueueView.displayValue }}</strong>
+          </div>
+          <span class="queue-load-text" :class="{ 'has-hover-tip': Boolean(heroQueueView.rightMetaTitle) }" :title="heroQueueView.rightMetaTitle || undefined">
+            <span>{{ heroQueueView.rightMetaText || (heroQueueView.loadPct == null ? '负荷 —' : `估算负荷 ${heroQueueView.loadPct.toFixed(1)}%`) }}</span>
           </span>
         </div>
 
-        <div v-if="heroQueueView.loadPct !== null" class="load-track" aria-hidden="true">
+        <div v-if="heroQueueView.loadPct !== null" class="load-track" :title="heroQueueView.barTitle || undefined" aria-hidden="true">
           <div class="load-fill" :style="{ width: heroQueueView.loadBarWidth }"></div>
-          <span class="load-warn-mark" title="85% 警戒阈值"></span>
+          <span
+            v-if="!heroQueueView.isPhysBar"
+            class="load-warn-mark"
+            :style="{ left: `${POLICY_THRESHOLDS.manageEnterPlanPct}%` }"
+            :title="`${POLICY_THRESHOLDS.manageEnterPlanPct}% 开始有点挤的提醒线`"
+          ></span>
         </div>
 
-        <div class="queue-sub-row">
-          <p class="queue-subline" :class="{ 'is-single-line': heroQueueView.isStageMode }" :title="heroQueueView.detailTitle || heroQueueView.detail">{{ heroQueueView.detail }}</p>
+        <div v-if="heroQueueView.detail || (heroQueueView.isStageMode && heroQueueView.bestStation && !heroQueueView.isSelfBest)" class="queue-sub-row">
+          <p v-if="heroQueueView.detail" class="queue-subline" :class="{ 'is-single-line': heroQueueView.isStageMode }" :title="heroQueueView.detailTitle || heroQueueView.detail">{{ heroQueueView.detail }}</p>
           <button
             v-if="heroQueueView.isStageMode && heroQueueView.bestStation && !heroQueueView.isSelfBest"
             type="button"
@@ -929,9 +1360,6 @@ const entryPreviewRoadLabel = computed(() => (
             切至该站
           </button>
         </div>
-        <p v-if="heroQueueView.subline" class="queue-source" :title="heroQueueView.subline">
-          {{ heroQueueView.subline }}
-        </p>
 
         <!-- 右上角清单展开面板：展示当前对应范围内的其余站点 -->
         <div v-if="stageListOpen && listStageData" class="stage-stations-panel" role="region" :aria-label="`${listStageData.minutes} 分钟范围内其他站点清单`">
@@ -974,10 +1402,10 @@ const entryPreviewRoadLabel = computed(() => (
       <section class="drawer-section" :class="{ 'is-section-collapsed': !capacityOpen }">
         <button type="button" class="section-head section-head-toggle capacity-summary"
           :aria-expanded="capacityOpen" @click="capacityOpen = !capacityOpen">
-          <span class="section-title">有效服务能力明细</span>
+          <span class="section-title">明细</span>
           <span class="section-head-right">
             <span class="section-meta">
-              {{ capacity?.estimated ? '估算 · ' : '' }}可承接 {{ capacityValue(capacity?.capacityVehicles, ' 辆/时段') }}<template v-if="snapshot.loadSource === 'network' && capacity?.allocatedVehicles != null"> · 分摊 {{ capacityValue(capacity.allocatedVehicles, ' 辆') }}</template>
+              {{ capacity?.estimated ? '估算 · ' : '' }}稳妥 {{ capacityValue(capacity?.capacityVehicles, ' 辆/时段') }}<template v-if="snapshot.loadSource === 'network' && capacity?.allocatedVehicles != null"> · 分摊 {{ capacityValue(capacity.allocatedVehicles, ' 辆') }}</template>
             </span>
             <svg class="section-chevron" :class="{ 'is-open': capacityOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
               <path d="M2 4l4 4 4-4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
@@ -990,20 +1418,18 @@ const entryPreviewRoadLabel = computed(() => (
           </template>
         </dl>
         <div v-if="needsSitingRelief" class="siting-relief-bar">
-          <span>
-            {{ stationOpsImpact?.fullStationSealed
-              ? '站点全站封锁，周边供给承压'
-              : (effectiveLoadPct != null && effectiveLoadPct >= 85
-                ? `高峰负荷 ${effectiveLoadPct.toFixed(0)}% 超警戒线`
-                : '配变功率受限，需周边补点分流') }}
+          <span class="has-hover-tip" :title="policyState?.actionText || '可以看看旁边还有余量的站点，或去选址模块评估补站'">
+            {{ policyState?.tier === 'protect'
+              ? '先限流 · 导去邻站'
+              : (stationOpsImpact?.fullStationSealed ? '全站已封 · 导去邻站' : '不停站 · 可错峰或分流') }}
           </span>
           <button type="button" class="siting-relief-btn" @click="handleJumpStationToSiting">
-            去新增选址缓解 →
+            去选址补站 →
           </button>
         </div>
       </section>
 
-      <!-- 1.5. 预估排队下方：分段圆环符号展示逐枪充电情况（叠加移动端实况封枪） -->
+      <!-- 1.5. 充电站枪位情况（真实负荷与实况封枪驱动的分段圆环，不展示模拟 SOC/功率明细） -->
       <div v-if="props.lockedBays?.length" class="live-fault-banner">
         <div class="live-fault-left">
           <span class="live-fault-dot" aria-hidden="true"></span>
@@ -1023,38 +1449,106 @@ const entryPreviewRoadLabel = computed(() => (
         </div>
       </div>
 
-      <section class="drawer-section" :class="{ 'is-section-collapsed': !twinPanelOpen }">
-        <button
-          type="button"
-          class="section-head section-head-toggle"
-          :aria-expanded="twinPanelOpen"
-          :title="twinPanelOpen ? '折叠单站高峰容量推演（模拟）' : '展开单站高峰容量推演（模拟）'"
-          @click="twinPanelOpen = !twinPanelOpen"
-        >
+      <section class="drawer-section gun-status-section" aria-label="充电站枪位情况">
+        <div class="section-head">
           <h3 class="section-title">
             <svg class="sec-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
               <path d="M2.2 10.5V5.2M5.4 10.5V3.2M8.6 10.5V6.4M11.8 10.5V2.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
             </svg>
-            <span>单站高峰容量推演（模拟）</span>
-          </h3>
-          <span class="section-head-right">
-            <span class="section-meta" :class="{ 'is-collapsed-tag': !twinPanelOpen }">
-              {{ twinPanelOpen ? '模拟推演中' : '已折叠' }}
+            <span>充电站枪位情况</span>
+            <span
+              v-if="gunStatusOverview.physOccupancyNote"
+              class="gun-phys-note has-hover-tip"
+              title="枪位圆环按物理运行占用率绘制（已剥离 35% 规划缓冲，保留配变限容、同时系数、可靠度与封枪折减），与上方规划负荷属不同口径。"
+            >
+              {{ gunStatusOverview.physOccupancyNote }}
             </span>
-            <svg class="section-chevron" :class="{ 'is-open': twinPanelOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-              <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-          </span>
-        </button>
-        <StationGunTwinPanel
-          v-if="twinPanelOpen"
-          :station="props.station"
-          :day-type="props.dayType"
-          :active-hour="props.activeHour"
-          :locked-bays="props.lockedBays"
-          :live-mode="props.liveMode"
-          :live-tick="props.liveTick"
-        />
+          </h3>
+          <span class="section-meta">{{ gunStatusOverview.headerMeta }}</span>
+        </div>
+
+        <div v-if="!gunStatusOverview.hasKnownGuns" class="empty-note">
+          当前站点缺少交直流枪数资料
+        </div>
+        <template v-else>
+          <div class="gun-groups-stack">
+            <div v-for="group in gunStatusOverview.groups" :key="group.key" class="gun-ring-group">
+              <div class="gun-ring-group-head">
+                <span class="gun-ring-group-title">
+                  <span>{{ group.title }}</span>
+                  <span v-if="group.spec" class="gun-ring-group-kw">{{ group.spec }}</span>
+                </span>
+                <span class="gun-ring-group-meta">{{ group.summaryText }}</span>
+              </div>
+              <div class="gun-ring-grid" role="list" :aria-label="group.title">
+                <button
+                  v-for="gun in visibleGroupGuns(group)"
+                  :key="gun.id"
+                  type="button"
+                  role="listitem"
+                  class="gun-ring-cell"
+                  :class="{ 'is-live-locked': gun.liveLocked }"
+                  @mouseenter="handleEnterGun(gun, $event)"
+                  @mouseleave="clearHoveredGun"
+                  @focus="handleEnterGun(gun, $event)"
+                  @blur="clearHoveredGun"
+                >
+                  <div class="seg-ring-wrap">
+                    <svg class="seg-ring-svg" viewBox="0 0 32 32" aria-hidden="true">
+                      <circle
+                        v-for="seg in buildGunRingSegments(gun)"
+                        :key="seg.index"
+                        cx="16"
+                        cy="16"
+                        :r="RING_RADIUS"
+                        fill="none"
+                        :stroke="seg.stroke"
+                        stroke-width="3"
+                        stroke-linecap="round"
+                        :stroke-dasharray="seg.dasharray"
+                        :transform="seg.transform"
+                      />
+                    </svg>
+                    <span class="seg-ring-num">{{ gun.num }}</span>
+                  </div>
+                  <div class="gun-ring-text">
+                    <span class="gun-ring-code">{{ gun.code }}</span>
+                    <span class="gun-ring-state" :class="`is-${gun.state}`">{{ GUN_RING_LABELS[gun.state] }}</span>
+                  </div>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <button
+            v-if="gunStatusOverview.hasOverflow"
+            type="button"
+            class="gun-ring-expand-btn"
+            :aria-expanded="gunRingsExpanded"
+            @click="gunRingsExpanded = !gunRingsExpanded"
+          >
+            {{ gunRingsExpanded ? '收起部分枪位' : `展开全部 ${gunStatusOverview.totalGuns} 枪` }}
+          </button>
+
+          <div class="gun-ring-legend" aria-hidden="true">
+            <span class="gun-legend-item"><span class="gun-dot is-full"></span>满载</span>
+            <span class="gun-legend-item"><span class="gun-dot is-charging"></span>在充</span>
+            <span class="gun-legend-item"><span class="gun-dot is-busy"></span>繁忙</span>
+            <span class="gun-legend-item"><span class="gun-dot is-idle"></span>空闲</span>
+            <span class="gun-legend-item"><span class="gun-dot is-locked"></span>封锁</span>
+          </div>
+
+          <Teleport to="body">
+            <div
+              v-if="hoveredGun && gunTooltipStyle"
+              class="gun-ring-tooltip"
+              :style="gunTooltipStyle"
+              role="tooltip"
+            >
+              {{ hoveredGun.tooltipText }}
+            </div>
+          </Teleport>
+        </template>
       </section>
 
       <!-- 周边替补站：仅在本站需要排队或受异常影响时显示，默认折叠 -->
@@ -1724,7 +2218,7 @@ const entryPreviewRoadLabel = computed(() => (
 
 .load-warn-mark {
   position: absolute;
-  left: 85%;
+  left: 90%;
   top: -2px;
   width: 1.5px;
   height: 8px;
@@ -2915,6 +3409,267 @@ const entryPreviewRoadLabel = computed(() => (
   color: #92400e;
 }
 
+.gun-groups-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gun-ring-group {
+  border: 1px solid #e5e7eb;
+  border-radius: 10px;
+  background: #ffffff;
+}
+
+.gun-ring-group-head {
+  padding: 7px 10px;
+  border-bottom: 1px solid #f3f4f6;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+}
+
+.gun-ring-group-title {
+  font-weight: 600;
+  color: #111827;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.gun-ring-group-kw {
+  font-size: 9.5px;
+  font-weight: 500;
+  color: #6b7280;
+}
+
+.gun-ring-group-meta {
+  font-size: 10px;
+  color: #6b7280;
+  font-variant-numeric: tabular-nums;
+}
+
+.gun-ring-grid {
+  padding: 8px 9px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 8px;
+}
+
+.gun-ring-cell {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 5px;
+  border-radius: 8px;
+  background: transparent;
+  border: none;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+
+.gun-ring-cell:hover,
+.gun-ring-cell:focus-visible {
+  background: #f9fafb;
+  outline: none;
+}
+
+.gun-ring-cell.is-live-locked {
+  background: #fef2f2;
+  border: 1px solid rgba(220, 38, 38, 0.34);
+}
+
+.seg-ring-wrap {
+  position: relative;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.seg-ring-svg {
+  width: 32px;
+  height: 32px;
+  display: block;
+}
+
+.seg-ring-num {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: #111827;
+  font-variant-numeric: tabular-nums;
+}
+
+.gun-ring-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.gun-ring-code {
+  font-size: 11px;
+  font-weight: 600;
+  color: #111827;
+  line-height: 1.25;
+}
+
+.gun-ring-state {
+  font-size: 10px;
+  color: #6b7280;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gun-ring-state.is-full { color: #dc2626; font-weight: 600; }
+.gun-ring-state.is-idle { color: #15803d; }
+.gun-ring-state.is-busy { color: #b45309; }
+.gun-ring-state.is-locked { color: #991b1b; font-weight: 700; }
+
+.gun-ring-expand-btn {
+  width: 100%;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px dashed rgba(15, 23, 42, 0.16);
+  background: rgba(248, 250, 252, 0.72);
+  color: #475569;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.gun-ring-expand-btn:hover {
+  border-color: rgba(37, 99, 235, 0.45);
+  color: #2563eb;
+}
+
+.gun-ring-legend {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 9.5px;
+  color: #6b7280;
+  padding: 0 2px;
+}
+
+.gun-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.gun-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+}
+.gun-dot.is-full { background: #dc2626; }
+.gun-dot.is-charging { background: #2563eb; }
+.gun-dot.is-busy { background: #d97706; }
+.gun-dot.is-idle { background: #16a34a; }
+.gun-dot.is-locked { background: #991b1b; }
+
+:global(:root[data-theme='dark']) .gun-status-section {
+  --gun-ring-track: rgba(255, 255, 255, 0.14);
+}
+.gun-phys-note {
+  margin-left: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-muted, #64748b);
+  background: rgba(15, 23, 42, 0.05);
+  white-space: nowrap;
+}
+:global(:root[data-theme='dark']) .gun-phys-note {
+  color: #94a3b8;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+:global(:root[data-theme='dark']) .gun-ring-group {
+  background: rgba(32, 32, 38, 0.88);
+  border-color: rgba(255, 255, 255, 0.09);
+}
+
+:global(:root[data-theme='dark']) .gun-ring-group-head {
+  border-bottom-color: rgba(255, 255, 255, 0.07);
+}
+
+:global(:root[data-theme='dark']) .gun-ring-group-title,
+:global(:root[data-theme='dark']) .seg-ring-num,
+:global(:root[data-theme='dark']) .gun-ring-code {
+  color: #f4f4f5;
+}
+
+:global(:root[data-theme='dark']) .gun-ring-group-kw,
+:global(:root[data-theme='dark']) .gun-ring-group-meta,
+:global(:root[data-theme='dark']) .gun-ring-state,
+:global(:root[data-theme='dark']) .gun-ring-legend {
+  color: #a1a1aa;
+}
+
+:global(:root[data-theme='dark']) .gun-ring-cell:hover,
+:global(:root[data-theme='dark']) .gun-ring-cell:focus-visible {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+:global(:root[data-theme='dark']) .gun-ring-state.is-full { color: #f87171; }
+:global(:root[data-theme='dark']) .gun-ring-state.is-idle { color: #4ade80; }
+:global(:root[data-theme='dark']) .gun-ring-state.is-busy { color: #fbbf24; }
+:global(:root[data-theme='dark']) .gun-ring-cell.is-live-locked {
+  background: rgba(239, 68, 68, 0.16);
+  border-color: rgba(248, 113, 113, 0.45);
+}
+:global(:root[data-theme='dark']) .gun-ring-state.is-locked { color: #fca5a5; }
+
+:global(:root[data-theme='dark']) .gun-ring-expand-btn {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(30, 41, 59, 0.6);
+  color: #cbd5e1;
+}
+
+:global(.gun-ring-tooltip) {
+  position: fixed;
+  transform: translate(-50%, -100%);
+  z-index: 1400;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: #111827;
+  color: #f9fafb;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.22);
+}
+
+:global(.gun-ring-tooltip)::after {
+  content: '';
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  transform: translateX(-50%);
+  border: 5px solid transparent;
+  border-top-color: #111827;
+}
+
 .siting-relief-btn {
   border: none;
   background: #d97706;
@@ -2935,6 +3690,28 @@ const entryPreviewRoadLabel = computed(() => (
   background: rgba(180, 83, 9, 0.2);
   border-color: rgba(245, 158, 11, 0.35);
   color: #fcd34d;
+}
+
+.queue-main-primary {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.queue-main-prefix {
+  font-size: 11px;
+  font-weight: 500;
+  color: #64748b;
+}
+
+.has-hover-tip {
+  cursor: help;
+  border-bottom: 1px dashed currentColor;
+  text-underline-offset: 2px;
+}
+
+:global(:root[data-theme='dark']) .queue-main-prefix {
+  color: #94a3b8;
 }
 
 </style>

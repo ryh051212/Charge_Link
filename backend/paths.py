@@ -11,8 +11,10 @@ from pathlib import Path
 import re
 from typing import Any
 
-# 代码仓库根目录：backend/paths.py -> 父级 backend -> 再上一级即 ChargeLink 根目录
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+from backend import BACKEND_DIR
+
+
+PROJECT_ROOT = BACKEND_DIR.parent
 
 # 默认研究区与全局区域注册表相对路径（受控于 Cl资产整理 根目录）
 DEFAULT_REGION_ID = "weidu"
@@ -82,6 +84,11 @@ CITY3D_LAYER_KEYS: dict[str, str] = {
 # 既避免手写 16 条重复路径出错，又保证每个文件名都在受控范围内
 SITE_SELECTION_ASSET_DIR = "99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261204_v3"
 CAPABILITY_VORONOI_ASSET_DIR = "99_新数据待整理/魏都区能力加权泰森与服务范围_S08_20261125"
+DEMAND_MCS_ASSET_DIR = "99_新数据待整理/魏都区需求GFA蒙特卡洛_D01_20261228"
+ASSET_FILES["demandMcsIndex"] = f"{DEMAND_MCS_ASSET_DIR}/index.json"
+ASSET_FILES["demandMcsMaup"] = f"{DEMAND_MCS_ASSET_DIR}/maup_report.json"
+ASSET_FILES["demandMcsTraces"] = f"{DEMAND_MCS_ASSET_DIR}/sample_traces.json"
+ASSET_FILES["demandMcsGfaWeights"] = f"{DEMAND_MCS_ASSET_DIR}/hex_gfa_weights_500m.json"
 for _scenario in SCENARIO_KEYS:
     ASSET_FILES[f"serviceVoronoi_{_scenario}"] = (
         f"99_新数据待整理/魏都区路网泰森分区与10分钟范围_S07_20261124/service_voronoi_10min_{_scenario}.json"
@@ -91,6 +98,9 @@ for _scenario in SCENARIO_KEYS:
     )
     ASSET_FILES[f"siteSelection_{_scenario}"] = (
         f"{SITE_SELECTION_ASSET_DIR}/site_selection_10min_{_scenario}.json"
+    )
+    ASSET_FILES[f"demandMcs_{_scenario}"] = (
+        f"{DEMAND_MCS_ASSET_DIR}/demand_gfa_mcs_{_scenario}.json"
     )
 
 

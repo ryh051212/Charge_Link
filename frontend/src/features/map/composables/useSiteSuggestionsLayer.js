@@ -1,5 +1,6 @@
 import { watch } from 'vue'
 import { toMapCoordinate } from '../config/basemaps.js'
+import { escapeHtml } from '../../../shared/utils/html.js'
 
 // 市民建站建议「民意参考层」：仅使用后端转换输出的 WGS84 坐标绘制，
 // 原始 GCJ-02 坐标不直接上屏，也不参与选址模型评分。
@@ -7,16 +8,6 @@ import { toMapCoordinate } from '../config/basemaps.js'
 const SUGGESTION_COLOR = '#e11d48'
 const CONSENSUS_COLOR = '#d97706'
 const MAX_SUGGESTION_RADIUS_M = 1000
-
-function escapeHtml(text) {
-  return String(text ?? '').replace(/[&<>"']/g, ch => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;',
-  }[ch]))
-}
 
 // 严格读取后端转换后的 WGS84 经纬度，拒绝 null / 空串 / 布尔值与越界数值。
 function readWgs84Coord(record) {

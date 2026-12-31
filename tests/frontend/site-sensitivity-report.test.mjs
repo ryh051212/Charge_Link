@@ -2,10 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
-  buildBudgetSensitivity,
   buildSavedPlansComparison,
-  buildStationCountSensitivity,
-  buildThresholdSensitivity,
 } from '../../frontend/src/features/sites/models/siteSensitivity.js'
 import {
   buildSitingAssessmentReportData,
@@ -14,82 +11,6 @@ import {
   renderReportToMarkdown,
   renderReportToPrintableHtml,
 } from '../../frontend/src/features/sites/models/siteReportBuilder.js'
-
-// 构造极小可手算 4 格 4 候选样例：
-// - G1(20) 建前已覆盖（6分），G2(40)/G3(30)/G4(10) 为 10 分钟盲区，总有效需求 = 100
-// - C1(100万) 覆盖 G2(7分) -> 第1站净增 +40% (20% -> 60%)
-// - C2(100万) 覆盖 G3(8分) -> 第2站净增 +30% (60% -> 90%，此时累计已达总增量 80% 的 87.5%)
-// - C3(100万) 覆盖 G4(9分) -> 第3站净增 +10% (90% -> 100%)
-// - C4(100万) 覆盖 G1(5分) -> 无新增正增益
-const SAMPLE_INPUT = {
-  gridBaselines: {
-    G1: { gridId: 'G1', baselineCovered: true, baselineMinutes: 6 },
-    G2: { gridId: 'G2', baselineCovered: false, baselineMinutes: 13 },
-    G3: { gridId: 'G3', baselineCovered: false, baselineMinutes: 14 },
-    G4: { gridId: 'G4', baselineCovered: false, baselineMinutes: 16 },
-  },
-  demandByGridId: { G1: 20, G2: 40, G3: 30, G4: 10 },
-  candidates: [
-    { id: 'C1', name: '中心候选1', estimatedTotalCostWan: 100, feasible: true },
-    { id: 'C2', name: '东区候选2', estimatedTotalCostWan: 100, feasible: true },
-    { id: 'C3', name: '北郊候选3', estimatedTotalCostWan: 100, feasible: true },
-    { id: 'C4', name: '冗余候选4', estimatedTotalCostWan: 100, feasible: true },
-  ],
-  candidateTravelMinutes: {
-    C1: { G2: 7 },
-    C2: { G3: 8 },
-    C3: { G4: 9 },
-    C4: { G1: 5 },
-  },
-}
-
-test('L5 站数敏感性曲线精确匹配手算覆盖率并识别 K=2 性价比拐点', () => {
-  const res = buildStationCountSensitivity({ ...SAMPLE_INPUT, maxK: 4, thresholdMinutes: 10 })
-  assert.equal(res.baselineCoveragePct, 20)
-  assert.equal(res.maxCoveragePct, 100)
-  assert.equal(res.points[1].coveragePct, 60)
-  assert.equal(res.points[1].marginalGainPct, 40)
-  assert.equal(res.points[2].coveragePct, 90)
-  assert.equal(res.points[2].marginalGainPct, 30)
-  assert.equal(res.points[3].coveragePct, 100)
-  assert.equal(res.points[3].marginalGainPct, 10)
-  assert.equal(res.points[4].marginalGainPct, 0)
-  // 第 2 站累计拿走 70/80 = 87.5% 增量，第 3 站骤降至 +10% (< 均值35%的45%=15.75%)，拐点应为 K=2
-  assert.equal(res.kneeK, 2)
-  assert.equal(res.points[2].isKnee, true)
-  assert.match(res.insightText, /建议优先建 2 站/)
-})
-
-test('L5 车程阈值与预算上限敏感性正确反映阈值收紧和预算截断效应', () => {
-  const thRes = buildThresholdSensitivity({
-    ...SAMPLE_INPUT,
-    thresholds: [6, 8, 10, 15],
-    maxStations: 2,
-  })
-  const t6 = thRes.points.find(p => p.thresholdMinutes === 6)
-  const t8 = thRes.points.find(p => p.thresholdMinutes === 8)
-  const t15 = thRes.points.find(p => p.thresholdMinutes === 15)
-  // 6 分钟下 C1(7分)/C2(8分)均不可达，仅基线 20%
-  assert.equal(t6.coveragePct, 20)
-  // 8 分钟下 C1(7分)+C2(8分) 可达 -> 90%
-  assert.equal(t8.coveragePct, 90)
-  // 15 分钟下 G2(13分)/G3(14分) 已属基线覆盖（90%），加 C3(9分) 后 100%
-  assert.equal(t15.baselineCoveragePct, 90)
-  assert.equal(t15.coveragePct, 100)
-
-  const bdRes = buildBudgetSensitivity({
-    ...SAMPLE_INPUT,
-    budgetsWan: [100, 200, 300],
-    maxStations: 4,
-    thresholdMinutes: 10,
-  })
-  assert.equal(bdRes.points[0].selectedCount, 1)
-  assert.equal(bdRes.points[0].coveragePct, 60)
-  assert.equal(bdRes.points[1].selectedCount, 2)
-  assert.equal(bdRes.points[1].coveragePct, 90)
-  assert.equal(bdRes.points[2].selectedCount, 3)
-  assert.equal(bdRes.points[2].coveragePct, 100)
-})
 
 test('方案库多方案横向对比高亮各维度最优并严格保留缺失值为 null', () => {
   const plans = [
@@ -227,93 +148,6 @@ test('规划评估报告正确估算双碳减排、生成 Markdown 与安全转�
   assert.match(html, /@media print/)
   assert.ok(!html.includes('<脚本>'), 'HTML 报告必须转义尖括号防 XSS')
   assert.ok(html.includes('&lt;脚本&gt;'))
-})
-
-test('L5 敏感性锚定不同当前候选站时，续建演进与车程弹性曲线实时随选站变化', () => {
-  const sC1 = buildStationCountSensitivity({
-    ...SAMPLE_INPUT,
-    maxK: 4,
-    thresholdMinutes: 10,
-    anchoredCandidateIds: ['C1'],
-    anchoredLabel: '中心候选1',
-  })
-  const sC3 = buildStationCountSensitivity({
-    ...SAMPLE_INPUT,
-    maxK: 4,
-    thresholdMinutes: 10,
-    anchoredCandidateIds: ['C3'],
-    anchoredLabel: '北郊候选3',
-  })
-
-  // 点击 C1（+40%）与点击 C3（+10%）时，当前站覆盖与后续补盲路径明显不同
-  assert.equal(sC1.mode, 'anchored')
-  assert.equal(sC3.mode, 'anchored')
-  assert.equal(sC1.points[1].isCurrent, true)
-  assert.equal(sC1.points[1].coveragePct, 60)
-  assert.equal(sC3.points[1].coveragePct, 30)
-  assert.notEqual(sC1.points[1].coveragePct, sC3.points[1].coveragePct)
-  assert.notEqual(sC1.insightText, sC3.insightText)
-
-  // 车程标准维度：C1 在 7 分钟即覆盖 G2(+40%)，而 C3 在 8 分钟仍未覆盖 G4(9分)
-  const tC1 = buildThresholdSensitivity({
-    ...SAMPLE_INPUT,
-    thresholds: [6, 8, 10, 15],
-    anchoredCandidateIds: ['C1'],
-    anchoredLabel: '中心候选1',
-  })
-  const tC3 = buildThresholdSensitivity({
-    ...SAMPLE_INPUT,
-    thresholds: [6, 8, 10, 15],
-    anchoredCandidateIds: ['C3'],
-    anchoredLabel: '北郊候选3',
-  })
-  assert.equal(tC1.points.find(p => p.thresholdMinutes === 8).coveragePct, 60)
-  assert.equal(tC3.points.find(p => p.thresholdMinutes === 8).coveragePct, 20)
-  assert.equal(tC3.points.find(p => p.thresholdMinutes === 10).coveragePct, 30)
-})
-
-test('L5 锚定预算敏感性严格单调不降，且预算约束下支持性价比双路优选', () => {
-  // 锚定次优高价站 C3(150万, +10%)，低预算 100 万不得偷切自由贪心(选 C1=+40%) 造成 150 万处覆盖率反跌
-  const anchoredBudgets = buildBudgetSensitivity({
-    ...SAMPLE_INPUT,
-    candidates: [
-      { id: 'C1', name: '中心候选1', estimatedTotalCostWan: 100, feasible: true },
-      { id: 'C2', name: '东区候选2', estimatedTotalCostWan: 100, feasible: true },
-      { id: 'C3', name: '北郊高价站', estimatedTotalCostWan: 150, feasible: true },
-    ],
-    budgetsWan: [100, 150, 250],
-    maxStations: 3,
-    anchoredCandidateIds: ['C3'],
-    anchoredLabel: '北郊高价站',
-  })
-  assert.equal(anchoredBudgets.points[0].isBelowAnchor, true)
-  assert.equal(anchoredBudgets.points[0].selectedCount, 0)
-  assert.equal(anchoredBudgets.points[0].coveragePct, 20)
-  assert.equal(anchoredBudgets.points[1].coveragePct, 30)
-  assert.equal(anchoredBudgets.points[2].coveragePct, 70)
-  for (let i = 1; i < anchoredBudgets.points.length; i += 1) {
-    assert.ok(anchoredBudgets.points[i].coveragePct >= anchoredBudgets.points[i - 1].coveragePct)
-  }
-
-  // 性价比双路：预算 100 万下，两座 50 万站(共 +70%) 应胜过单座 100 万站(+40%)
-  const densityBudgets = buildBudgetSensitivity({
-    ...SAMPLE_INPUT,
-    candidates: [
-      { id: 'C1', name: '高价站', estimatedTotalCostWan: 100, feasible: true },
-      { id: 'C2', name: '低价A', estimatedTotalCostWan: 50, feasible: true },
-      { id: 'C3', name: '低价B', estimatedTotalCostWan: 50, feasible: true },
-    ],
-    candidateTravelMinutes: {
-      C1: { G2: 7 },
-      C2: { G3: 8 },
-      C3: { G4: 9 },
-    },
-    demandByGridId: { G1: 20, G2: 35, G3: 30, G4: 15 },
-    budgetsWan: [100],
-    maxStations: 2,
-  })
-  assert.equal(densityBudgets.points[0].selectedCount, 2)
-  assert.equal(densityBudgets.points[0].coveragePct, 65)
 })
 
 test('CL-RFC-17 可研报告展示 E2SFCA 口径、G1/G2 缓解量与变电余量工程建议', () => {

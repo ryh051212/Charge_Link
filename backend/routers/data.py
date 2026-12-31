@@ -7,9 +7,9 @@ from fastapi import APIRouter, Query
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from backend.ai import build_weighted_siting_inputs
-from backend.city3d_clip import clip_local_city3d_scene
+from backend.geodata.city3d_clip import clip_local_city3d_scene
 from backend.db import probe_database_health
-from backend.demand import get_scenario_demand_snapshot
+from backend.planning.demand import get_scenario_demand_snapshot
 from backend.paths import (
     ASSET_FILES,
     CITY3D_LAYER_KEYS,
@@ -21,8 +21,8 @@ from backend.paths import (
     resolve_region_asset_info,
     resolve_scenario_asset_key,
 )
-from backend.siting import solve_greedy_max_coverage
-from backend.traffic_live import get_live_traffic_status
+from backend.planning.siting import solve_greedy_max_coverage
+from backend.geodata.traffic_live import get_live_traffic_status
 
 router = APIRouter(tags=["data"])
 
@@ -553,3 +553,29 @@ def read_live_traffic_status(
 ) -> dict[str, Any]:
     """读取研究区高德实时交通态势摘要（未配 AMAP_WEB_SERVICE_KEY 时如实返回 tile_only）。"""
     return get_live_traffic_status(region=region, force_refresh=force)
+
+
+@router.get("/api/demand-mcs")
+def read_demand_mcs(
+    scenario: str = Query(default="weekday_morning", description="8 个日型×时段情景键"),
+    region: str | None = Query(default=None, description="研究区 ID"),
+) -> Response:
+    """读取 D01 纯潜在需求快照（建筑 GFA 精确相交 + 200m 平滑 + 重力马尔可夫 + SOC 蒙特卡洛，零站点依赖）。"""
+    asset_key = resolve_scenario_asset_key("demandMcs", scenario, "weekday_morning")
+    return serve_region_asset(region, asset_key, JSON_MEDIA_TYPE)
+
+
+@router.get("/api/demand-mcs/meta")
+def read_demand_mcs_meta(
+    region: str | None = Query(default=None, description="研究区 ID"),
+) -> Response:
+    """读取 D01 纯需求总索引（守恒断言、参数可辨识性矩阵与 MAUP 摘要）。"""
+    return serve_region_asset(region, "demandMcsIndex", JSON_MEDIA_TYPE)
+
+
+@router.get("/api/demand-mcs/traces")
+def read_demand_mcs_traces(
+    region: str | None = Query(default=None, description="研究区 ID"),
+) -> Response:
+    """读取 D01 第 1 轮典型虚拟代表车「电子行程卡」（用于核查 SOC 守恒与答辩展示，非真实车牌）。"""
+    return serve_region_asset(region, "demandMcsTraces", JSON_MEDIA_TYPE)

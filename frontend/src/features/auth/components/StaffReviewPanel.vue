@@ -1,6 +1,6 @@
 <script setup>
 import { computed, inject, onMounted, ref } from 'vue'
-import { STAFF_STATUS } from '../../service/composables/useStaffRoster.js'
+import { STAFF_STATUS } from '../../service/models/staffConstants.js'
 
 const props = defineProps({ searchQuery: { type: String, default: '' } })
 const roster = inject('collabStaff')

@@ -228,21 +228,10 @@ const spatialRef = ref(null)
 const overview3dScope = ref('station') // 进入 3D 默认直飞最高优先级异常站点，并支持一键切回魏都全区
 const coverDisplayMode = ref('scene') // 'scene'（真实属性匹配实景影像） | 'satellite'（真实经纬度卫星遥感航拍）
 
-const COVER_DISPLAY_MODES = [
-  { id: 'scene', label: '实景影像' },
-  { id: 'satellite', label: '卫星航拍' },
-]
-
 const CHANNELS = [
   { value: 'abnormal', label: '问题站' },
   { value: 'all', label: '全部站' },
 ]
-const GRID_MODES = [
-  { value: 'cards', label: '卡片', icon: 'station' },
-  { value: 'list', label: '列表', icon: 'list' },
-  { value: 'map', label: '2D', icon: 'map' },
-  { value: '3d', label: '3D', icon: 'cube' },
-].map(mode => ({ ...mode, title: mode.label }))
 
 const SORT_MODES = [
   { id: 'fault', label: '异常优先' },
@@ -253,6 +242,20 @@ const SORT_MODES = [
 const totalAllStations = computed(() => (Array.isArray(props.allSnapshots) ? props.allSnapshots.length : 0))
 const isProblemChannel = computed(() => props.activeChannel !== 'all')
 const isSpatialView = computed(() => props.gridMode === 'map' || props.gridMode === '3d')
+const isListOrCards = computed(() => props.gridMode === 'cards' || props.gridMode === 'list')
+
+// 合并 4 个视图按钮为 2 枚点击直切胶囊：卡片⇄列表、2D⇄3D，减少顶栏噪声
+function toggleCardsList() {
+  emit('update:gridMode', props.gridMode === 'list' ? 'cards' : 'list')
+}
+
+function toggleMap2d3d() {
+  emit('update:gridMode', props.gridMode === 'map' ? '3d' : 'map')
+}
+
+function toggleCoverDisplayMode() {
+  coverDisplayMode.value = coverDisplayMode.value === 'scene' ? 'satellite' : 'scene'
+}
 
 const activeSpatialFocus = computed(() => {
   if (props.focusSnapshot) return props.focusSnapshot
@@ -425,129 +428,133 @@ function locateErrorOnOverviewMap() {
 
       <div class="ds-ov-hd-right">
         <button
+          v-if="props.gridMode === 'map'"
+          type="button"
+          class="ds-ov-icon-btn"
+          title="在地图上定位当前最高优先级异常站点"
+          aria-label="定位异常站点"
+          @click="locateErrorOnOverviewMap"
+        >
+          <DsIcon name="pin" :size="14" />
+        </button>
+
+        <button
           v-if="isSpatialView"
           type="button"
-          class="ds-ov-fs-btn"
-          title="一键放大至全图模式，可在全图内查看与调整站点状态"
+          class="ds-ov-icon-btn is-accent"
+          title="放大至全图模式"
+          aria-label="放大至全图模式"
           @click="emit('toggle-fullscreen')"
         >
           <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M8.8 2H12v3.2M5.2 12H2V8.8M12 2 8.2 5.8M2 12l3.8-3.8" />
           </svg>
-          <span>放大全图</span>
         </button>
 
-        <RubberSegment
-          class="ds-ov-switch is-icon-tab" role="tablist" aria-label="总览视图切换"
-          :items="GRID_MODES" :model-value="props.gridMode"
-          @update:model-value="emit('update:gridMode', $event)"
-        >
-          <template #item="{ item }">
-            <DsIcon :name="item.icon" :size="14" />
-            <span>{{ item.label }}</span>
-          </template>
-        </RubberSegment>
+        <div class="ds-ov-pair" role="group" aria-label="视图切换">
+          <button
+            type="button"
+            class="ds-ov-pair-btn"
+            :class="{ on: isListOrCards }"
+            :title="props.gridMode === 'list' ? '切换为卡片视图' : '切换为列表视图'"
+            @click="toggleCardsList"
+          >
+            <DsIcon :name="props.gridMode === 'list' ? 'list' : 'station'" :size="14" />
+            <span>{{ props.gridMode === 'list' ? '列表' : '卡片' }}</span>
+          </button>
+          <button
+            type="button"
+            class="ds-ov-pair-btn"
+            :class="{ on: isSpatialView }"
+            :title="props.gridMode === 'map' ? '切换为 3D 沙盘' : '切换为 2D 地图'"
+            @click="toggleMap2d3d"
+          >
+            <DsIcon :name="props.gridMode === '3d' ? 'cube' : 'map'" :size="14" />
+            <span>{{ props.gridMode === '3d' ? '3D' : '2D' }}</span>
+          </button>
+        </div>
       </div>
     </header>
 
-    <!-- 卡片墙与列表共用子工具条：封面来源 / 站数提示 + 排序 -->
-    <div v-if="!props.mapFullscreen && (props.gridMode === 'cards' || props.gridMode === 'list')" class="ib-cards-toolbar">
+    <!-- 卡片墙与列表共用紧凑工具条：封面模式单钮切换 + 站数提示 + 排序下拉 -->
+    <div v-if="!props.mapFullscreen && isListOrCards" class="ib-cards-toolbar">
       <div class="ib-cards-toolbar-left">
-        <div v-if="props.gridMode === 'cards'" class="ds-ov-seg" role="tablist" aria-label="封面影像来源切换">
-          <button
-            v-for="cm in COVER_DISPLAY_MODES"
-            :key="cm.id"
-            type="button"
-            role="tab"
-            class="ds-ov-seg-btn"
-            :aria-selected="coverDisplayMode === cm.id"
-            :class="{ on: coverDisplayMode === cm.id }"
-            @click="coverDisplayMode = cm.id"
-          >
-            {{ cm.label }}
-          </button>
-        </div>
+        <button
+          v-if="props.gridMode === 'cards'"
+          type="button"
+          class="ds-ov-toggle-pill"
+          :title="coverDisplayMode === 'scene' ? '点击切换为卫星航拍封面' : '点击切换为实景影像封面'"
+          @click="toggleCoverDisplayMode"
+        >
+          <DsIcon :name="coverDisplayMode === 'scene' ? 'station' : 'map'" :size="12" />
+          <span>{{ coverDisplayMode === 'scene' ? '实景影像' : '卫星航拍' }}</span>
+        </button>
         <span class="ib-list-hint">
           共 {{ props.totalVisibleCount }} 座站点 · 点击任意站点进入 7 列枪位矩阵
         </span>
       </div>
 
-      <div class="ds-ov-seg" aria-label="站点排序">
-        <button
-          v-for="s in SORT_MODES"
-          :key="s.id"
-          type="button"
-          class="ds-ov-seg-btn"
-          :class="{ on: props.sortBy === s.id }"
-          @click="emit('update:sortBy', s.id)"
+      <label class="ds-ov-sort-select" title="切换站点排序方式">
+        <span>排序</span>
+        <select
+          :value="props.sortBy"
+          aria-label="站点排序"
+          @change="emit('update:sortBy', $event.target.value)"
         >
-          {{ s.label }}
-        </button>
-      </div>
+          <option v-for="s in SORT_MODES" :key="s.id" :value="s.id">{{ s.label }}</option>
+        </select>
+      </label>
     </div>
 
-    <!-- 视图 A：2D 魏都区真实高德站点地图总览 -->
-    <section
+    <!-- 视图 A：2D 魏都区真实高德站点地图总览（与卡片/列表共享完全一致的外框与高度边界，不重排不嵌套） -->
+    <div
       v-if="props.gridMode === 'map'"
-      class="ib-panel-box ds-spatial-box"
+      class="ds-spatial-frame"
       :class="{ 'is-fs-box': props.mapFullscreen }"
     >
-      <div v-if="!props.mapFullscreen" class="ib-panel-hd">
-        <h2>魏都区 2D 站网</h2>
-        <span class="ib-sp"></span>
-        <button type="button" class="ib-pill sm card-bg" @click="locateErrorOnOverviewMap">
-          定位异常
-        </button>
-      </div>
-      <div class="ib-panel-bd" :class="{ 'is-fs-bd': props.mapFullscreen }">
-        <div class="ib-spatial-tall" :class="{ 'is-fs-tall': props.mapFullscreen }">
-          <InboxSpatialStage
-            ref="spatialRef"
-            mode="map"
-            :is-overview="true"
-            :focus-snapshot="activeSpatialFocus"
-            :all-snapshots="props.allSnapshots"
-            :stations="props.stations"
-            :boundary-geojson="props.boundaryGeojson"
-            :field-surveys="props.fieldSurveys"
-            :plots="props.plots"
-            :active-dispatch="props.activeDispatch"
-            :open-fault-reports="props.openFaultReports"
-            :bay-overrides-for3-d="props.bayOverridesFor3D"
-            :map-layers="props.mapLayers"
-            :map-fullscreen="props.mapFullscreen"
-            :map-callout-hidden="props.mapCalloutHidden"
-            :pending-fly-to="props.pendingFlyTo"
-            :day-type="props.dayType"
-            :active-hour="props.activeHour"
-            :dark-theme="props.darkTheme"
-            :operational-impact="props.operationalImpact"
-            @select-station="sid => emit('select-overview-station', sid)"
-            @enter-station="payload => emit('open-station', payload)"
-            @fix-bay="payload => emit('fix-bay', payload)"
-            @fix-cover="sid => emit('fix-cover', sid)"
-            @open-survey="id => emit('open-survey', id)"
-            @switch-to-3d="emit('update:gridMode', '3d')"
-            @toggle-layer="key => emit('toggle-layer', key)"
-            @toggle-fullscreen="emit('toggle-fullscreen')"
-            @toggle-full-seal="payload => emit('toggle-full-seal', payload)"
-            @open-state-control="payload => emit('open-state-control', payload)"
-            @update:map-callout-hidden="val => emit('update:mapCalloutHidden', val)"
-            @notify="msg => emit('notify', msg)"
-          />
-        </div>
-      </div>
-    </section>
+      <InboxSpatialStage
+        ref="spatialRef"
+        mode="map"
+        :is-overview="true"
+        :focus-snapshot="activeSpatialFocus"
+        :all-snapshots="props.allSnapshots"
+        :stations="props.stations"
+        :boundary-geojson="props.boundaryGeojson"
+        :field-surveys="props.fieldSurveys"
+        :plots="props.plots"
+        :active-dispatch="props.activeDispatch"
+        :open-fault-reports="props.openFaultReports"
+        :bay-overrides-for3-d="props.bayOverridesFor3D"
+        :map-layers="props.mapLayers"
+        :map-fullscreen="props.mapFullscreen"
+        :map-callout-hidden="props.mapCalloutHidden"
+        :pending-fly-to="props.pendingFlyTo"
+        :day-type="props.dayType"
+        :active-hour="props.activeHour"
+        :dark-theme="props.darkTheme"
+        :operational-impact="props.operationalImpact"
+        @select-station="sid => emit('select-overview-station', sid)"
+        @enter-station="payload => emit('open-station', payload)"
+        @fix-bay="payload => emit('fix-bay', payload)"
+        @fix-cover="sid => emit('fix-cover', sid)"
+        @open-survey="id => emit('open-survey', id)"
+        @switch-to-3d="emit('update:gridMode', '3d')"
+        @toggle-layer="key => emit('toggle-layer', key)"
+        @toggle-fullscreen="emit('toggle-fullscreen')"
+        @toggle-full-seal="payload => emit('toggle-full-seal', payload)"
+        @open-state-control="payload => emit('open-state-control', payload)"
+        @update:map-callout-hidden="val => emit('update:mapCalloutHidden', val)"
+        @notify="msg => emit('notify', msg)"
+      />
+    </div>
 
-    <!-- 视图 B：3D 魏都站网真实城市沙盘总览（进入直接 flyTo 最高优先级异常站点） -->
-    <section v-else-if="props.gridMode === '3d'" class="ib-panel-box ds-spatial-box" :class="{ 'is-fs-box': props.mapFullscreen }">
-      <div class="ib-panel-bd" :class="{ 'is-fs-bd': props.mapFullscreen }">
-        <div class="ib-spatial-tall" :class="{ 'is-fs-tall': props.mapFullscreen }">
-          <InboxSpatialStage
-            ref="spatialRef"
-            mode="3d"
-            :map-fullscreen="props.mapFullscreen"
-            @toggle-fullscreen="emit('toggle-fullscreen')"
+    <!-- 视图 B：3D 魏都站网真实城市沙盘总览（与卡片/列表/2D 共享同一边界） -->
+    <div v-else-if="props.gridMode === '3d'" class="ds-spatial-frame" :class="{ 'is-fs-box': props.mapFullscreen }">
+      <InboxSpatialStage
+        ref="spatialRef"
+        mode="3d"
+        :map-fullscreen="props.mapFullscreen"
+        @toggle-fullscreen="emit('toggle-fullscreen')"
             :scene3d-scope="overview3dScope"
             :is-overview="true"
             :focus-snapshot="activeSpatialFocus"
@@ -572,9 +579,7 @@ function locateErrorOnOverviewMap() {
             @open-state-control="payload => emit('open-state-control', payload)"
             @notify="msg => emit('notify', msg)"
           />
-        </div>
-      </div>
-    </section>
+    </div>
 
     <!-- 视图 C：v13 充实型站点卡片墙（宽景封面 + 多异常角标 + 站型功率 + 黑白微缩枪位条 + 空闲/报错脚栏） -->
     <div v-else class="ib-ov-scroll">
@@ -837,8 +842,9 @@ function locateErrorOnOverviewMap() {
   padding: calc(14px * var(--ds-density, 1)) calc(16px * var(--ds-density, 1));
   border-radius: var(--ds-radius-card, 14px);
   border: 1px solid var(--ds-border, var(--ib-border-hairline));
-  background: var(--ds-surface, var(--ib-surface-card));
-  box-shadow: var(--ds-shadow-card, none);
+  background: var(--ds-surface-subtle, #edf1f7);
+  border-color: var(--ds-border-strong, rgba(15, 23, 42, 0.2));
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06), 0 12px 26px -8px rgba(15, 23, 42, 0.12);
 }
 
 .ib-overview-wrap.is-map-fs {
@@ -853,14 +859,18 @@ function locateErrorOnOverviewMap() {
 }
 
 .ds-ov-hd {
-  flex: none;
+  flex: 0 0 50px;
+  height: 50px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px 12px;
-  flex-wrap: wrap;
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--ds-border, var(--ib-border-hairline));
+  gap: 10px;
+  flex-wrap: nowrap;
+  margin: calc(-14px * var(--ds-density, 1)) calc(-16px * var(--ds-density, 1)) 0;
+  padding: 0 calc(16px * var(--ds-density, 1));
+  background: color-mix(in srgb, var(--ds-accent, #2563eb) 6%, var(--ds-surface, #ffffff));
+  border-bottom: 1px solid var(--ds-border-strong, rgba(15, 23, 42, 0.18));
+  overflow: hidden;
 }
 
 .ds-ov-hd-left,
@@ -868,8 +878,12 @@ function locateErrorOnOverviewMap() {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   min-width: 0;
+}
+
+.ds-ov-hd-right {
+  flex: none;
 }
 
 .ds-ov-title-wrap {
@@ -980,6 +994,149 @@ function locateErrorOnOverviewMap() {
 .ds-ov-fs-btn:hover {
   background: var(--ds-accent, #2563eb);
   color: #ffffff;
+}
+
+/* 两钮切换组（卡片⇄列表 / 2D⇄3D）+ 单钮封面切换 + 紧凑排序下拉 */
+.ds-ov-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--ds-radius-control, 8px);
+  border: 1px solid var(--ds-border-strong, var(--ib-border-strong));
+  background: var(--ds-surface-subtle, var(--ib-surface-subtle));
+}
+
+.ds-ov-pair-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: calc(var(--ds-radius-control, 8px) - 2px);
+  background: transparent;
+  color: var(--ds-text-2, var(--ib-text-secondary));
+  font: inherit;
+  font-size: calc(12px * var(--ds-font-scale, 1));
+  font-weight: 560;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease-out, color 140ms ease-out;
+}
+
+.ds-ov-pair-btn:hover {
+  color: var(--ds-text-1, var(--ib-text-primary));
+}
+
+.ds-ov-pair-btn.on {
+  background: var(--ds-surface, var(--ib-surface-card));
+  color: var(--ds-accent, #2563eb);
+  font-weight: 660;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.14);
+}
+
+.ds-ov-toggle-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--ds-radius-control, 8px);
+  border: 1px solid var(--ds-border-strong, var(--ib-border-strong));
+  background: var(--ds-surface, var(--ib-surface-card));
+  color: var(--ds-text-2, var(--ib-text-secondary));
+  font: inherit;
+  font-size: calc(11.5px * var(--ds-font-scale, 1));
+  font-weight: 580;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 140ms ease-out, color 140ms ease-out, background-color 140ms ease-out;
+}
+
+.ds-ov-toggle-pill:hover {
+  border-color: var(--ds-accent, #2563eb);
+  color: var(--ds-text-1, var(--ib-text-primary));
+}
+
+.ds-ov-sort-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px 0 10px;
+  border-radius: var(--ds-radius-control, 8px);
+  border: 1px solid var(--ds-border-strong, var(--ib-border-strong));
+  background: var(--ds-surface, var(--ib-surface-card));
+  color: var(--ds-text-3, var(--ib-text-muted));
+  font-size: calc(11.5px * var(--ds-font-scale, 1));
+}
+
+.ds-ov-sort-select select {
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--ds-text-1, var(--ib-text-primary));
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ds-ov-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  flex: none;
+  border-radius: var(--ds-radius-control, 8px);
+  border: 1px solid var(--ds-border-strong, var(--ib-border-strong));
+  background: var(--ds-surface, var(--ib-surface-card));
+  color: var(--ds-text-2, var(--ib-text-secondary));
+  cursor: pointer;
+  transition: border-color 140ms ease-out, background-color 140ms ease-out, color 140ms ease-out;
+}
+
+.ds-ov-icon-btn:hover {
+  border-color: var(--ds-accent, #2563eb);
+  color: var(--ds-text-1, var(--ib-text-primary));
+}
+
+.ds-ov-icon-btn.is-accent {
+  border-color: color-mix(in srgb, var(--ds-accent, #2563eb) 38%, transparent);
+  background: var(--ds-accent-soft, rgba(37, 99, 235, 0.1));
+  color: var(--ds-accent, #2563eb);
+}
+
+.ds-ov-icon-btn.is-accent:hover {
+  background: var(--ds-accent, #2563eb);
+  color: #ffffff;
+}
+
+.ds-ov-pair-btn:focus {
+  outline: none;
+}
+
+.ds-ov-pair-btn:focus-visible {
+  outline: 1.5px solid var(--ds-accent, #2563eb);
+  outline-offset: -1px;
+}
+
+.ds-spatial-frame {
+  flex: 1 1 0%;
+  min-height: 0;
+  height: 0;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--ds-radius-inner, 10px);
+  overflow: hidden;
+  border: 1px solid var(--ds-border, var(--ib-border-hairline));
+}
+
+.ds-spatial-frame.is-fs-box {
+  border: 0;
+  border-radius: var(--ib-radius-sidebar);
 }
 
 .ds-spatial-box:not(.is-fs-box) {

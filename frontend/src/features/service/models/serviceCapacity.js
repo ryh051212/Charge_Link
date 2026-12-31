@@ -190,12 +190,29 @@ export function computeStationServiceCapacity(station, {
   const capacityVehicles = validPeriod ? capacityForHours(openHours) : null
   const dcCapacityVehicles = validPeriod ? channelCapacityForHours(openHours, dcEffectiveGuns, vehiclesPerDcGun) : null
   const acCapacityVehicles = validPeriod ? channelCapacityForHours(openHours, acEffectiveGuns, vehiclesPerAcGun) : null
+  // 真实上限仅剥离规划利用率缓冲，严格保留配变限容、同时系数、可靠度与封枪折减；
+  // 绝不回写 capacityVehicles 或需求缺口真源。utilization <= 0 或缺失时保持 null（严守 null ≠ 0）。
+  const toMaxCap = value => (
+    value !== null && Number.isFinite(value) && utilization !== null && utilization > 0
+      ? value / utilization
+      : null
+  )
+  const maxCapacityVehicles = toMaxCap(capacityVehicles)
+  const dcMaxCapacityVehicles = toMaxCap(dcCapacityVehicles)
+  const acMaxCapacityVehicles = toMaxCap(acCapacityVehicles)
   const dcInstalledPowerKw = dcGuns !== null && dcGunRatedKw !== null ? dcGuns * dcGunRatedKw : null
   const acInstalledPowerKw = acGuns !== null && acGunRatedKw !== null ? acGuns * acGunRatedKw : null
+  let bottleneckType = 'none'
+  if (excluded === 'closed') bottleneckType = 'full_sealed'
+  else if (openHours === 0) bottleneckType = 'off_hours'
+  else if (powerLimitFactor !== null && powerLimitFactor < 0.999) bottleneckType = 'power_limit'
+  else if (availabilityRate !== null && availabilityRate < 0.85) bottleneckType = 'gun_sealed'
 
   return {
     stationId: s.id, dayType, timePeriod, capacityVehicles, dcCapacityVehicles, acCapacityVehicles,
+    maxCapacityVehicles, dcMaxCapacityVehicles, acMaxCapacityVehicles,
     hourlyCapacityVehicles,
+    bottleneckType,
     estimated: isWindowInferred || (estimateGuns && effectiveGuns !== null),
     missingFields,
     capacityBreakdown: {

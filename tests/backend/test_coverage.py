@@ -2,7 +2,7 @@
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.coverage import GridCoverageInput, calculate_demand_coverage
+from backend.planning.coverage import GridCoverageInput, calculate_demand_coverage
 from backend.main import app
 
 client = TestClient(app)

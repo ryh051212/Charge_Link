@@ -72,7 +72,7 @@ export function useStationReliability(stations, user, regionEpoch, lastSyncedAt)
   onScopeDispose(() => clearInterval(timer))
 
   // 全量刷新和 SSE 都需包含已结单的历史，账号或区域变更时清空上一次快照。
-  watch([() => user.value?.username, regionEpoch, lastSyncedAt, revision], async (
+  watch([() => user?.value?.username, () => regionEpoch?.value, () => lastSyncedAt?.value, revision], async (
     [username, epoch], [previousUser, previousEpoch], onCleanup,
   ) => {
     if (!username || username !== previousUser || epoch !== previousEpoch) {

@@ -49,22 +49,6 @@ export const SERVICE_VORONOI_MODES = [
   { key: 'single', label: '单站服务区', note: '显示选中站点的 10 分钟路网可达与服务范围，可按需切至 S08 含排队能力对照。' },
 ]
 
-// 10 分钟可重叠覆盖深度图例（按同时可达可用站数分层，与光滑重叠面一致）
-export const OVERLAP_DEPTH_LEGEND = [
-  { key: 'band_1_5', label: '1–5站', color: '#dbeafe' },
-  { key: 'band_6_15', label: '6–15站', color: '#93c5fd' },
-  { key: 'band_16_35', label: '16–35站', color: '#38bdf8' },
-  { key: 'band_36_70', label: '36–70站', color: '#0284c7' },
-  { key: 'band_71_plus', label: '71+站', color: '#0f766e' },
-]
-
-// 多站固定叠图对比的区分色板
-export const PINNED_OVERLAP_COLORS = ['#0f766e', '#2563eb', '#d97706', '#7c3aed', '#db2777', '#059669']
-
-export function pickPinnedOverlapColor(index) {
-  return PINNED_OVERLAP_COLORS[Math.abs(Math.floor(Number(index) || 0)) % PINNED_OVERLAP_COLORS.length]
-}
-
 // 提取指定充电站在当前情景 10 分钟泰森与可重叠影响范围数据中的指标摘要
 export function extractStationVoronoiMetrics(voronoiPayload, stationId) {
   if (!voronoiPayload || !stationId) return null

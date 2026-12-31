@@ -1,5 +1,7 @@
 <script setup>
 import { computed, defineAsyncComponent, onBeforeUnmount, ref, useId, watch } from 'vue'
+import { usePanelWidthResize } from '../../../shared/composables/usePanelWidthResize.js'
+import { useFloatingTooltip } from '../../../shared/composables/useFloatingTooltip.js'
 import {
   DAY_TYPE_LABELS,
   evaluateGridDemandServiceBalance,
@@ -8,7 +10,6 @@ import {
 } from '../models/gridDemand.js'
 import { classifyGridTemporalArchetype } from '../models/demandScenario.js'
 import {
-  buildSubstationActionRecommendation,
   findNearestSubstationInfo,
 } from '../../sites/models/siteSelection.js'
 import { POI_CATEGORIES } from '../models/poiLayers.js'
@@ -180,50 +181,43 @@ function toggleHighlightZone(catId) {
   patch3DConfig({ highlightedZoneId: next })
 }
 
-// 左边缘调宽
-const customWidth = ref(null)
-const isResizing = ref(false)
-let activeResizeCleanup = null
-
-const drawerStyle = computed(() => (
-  customWidth.value != null ? { width: `${customWidth.value}px` } : undefined
-))
-
-function startWidthResize(event) {
-  if (event.button !== 0) return
-  event.preventDefault()
-  activeResizeCleanup?.()
-  isResizing.value = true
-  const startX = event.clientX
-  const startW = customWidth.value ?? 336
-
-  function onMove(moveEvent) {
-    const nextW = Math.round(Math.max(304, Math.min(448, startW - (moveEvent.clientX - startX))))
-    customWidth.value = nextW
-  }
-
-  function onStop() {
-    isResizing.value = false
-    window.removeEventListener('pointermove', onMove)
-    window.removeEventListener('pointerup', onStop)
-    window.removeEventListener('pointercancel', onStop)
-    activeResizeCleanup = null
-  }
-
-  window.addEventListener('pointermove', onMove)
-  window.addEventListener('pointerup', onStop)
-  window.addEventListener('pointercancel', onStop)
-  activeResizeCleanup = onStop
-}
-
-function resetWidth() {
-  customWidth.value = null
-}
-
-onBeforeUnmount(() => {
-  activeResizeCleanup?.()
-  activeResizeCleanup = null
+// 左边缘调宽（复用共享单边拖拽组合式函数）
+const {
+  isResizing,
+  panelStyle: drawerStyle,
+  startWidthResize,
+  resetWidth,
+} = usePanelWidthResize({
+  defaultWidth: 336,
+  minWidth: 304,
+  maxWidth: 448,
+  edge: 'left',
 })
+
+const {
+  tipText: trioTipText,
+  tipStyle: trioTipStyle,
+  showTip: showSharedTrioTip,
+  hideTip: hideTrioTip,
+} = useFloatingTooltip({ width: 240, delayMs: 260, gap: 10, topMin: 64, bottomReserve: 100 })
+
+function getTrioTipCopy(key) {
+  if (key === 'sat') {
+    return summaryTrio.value.satLabel === '负荷率'
+      ? '负荷率：本地 6h 需求占格内供给能力的比例；超过 100% 表示本地供给吃紧。'
+      : '保障率：10 分钟车程内按截断高斯衰减加权计算的总供需匹配度（0–100%），存在快/慢充短板时会单独标注。'
+  }
+  if (key === 'gap') {
+    return '缺口辆：10 分钟可达在服站点实际无法承接的剩余充电需求（辆），0.0 表示当前时段基本满足。'
+  }
+  return summaryTrio.value.reachLabel === '可达站'
+    ? '可达站：从网格代表点出发，10 分钟情景车程内可达的在服公开充电站数量。'
+    : '格内站：当前六边形边界内已登记的充电站数量。'
+}
+
+function showTrioTip(key, event) {
+  showSharedTrioTip(key, event, getTrioTipCopy)
+}
 
 const demandIndex = computed(() => {
   const val = props.gridDetail?.demandIndex
@@ -270,7 +264,7 @@ const demandServiceBalance = computed(() => {
     : null
   return cached || evaluateGridDemandServiceBalance(props.gridDetail, props.demandSnapshot)
 })
-const openRows = ref({ mix: false, relative: false, stations: false })
+const openRows = ref({ mix: false, relative: true, stations: true })
 function toggleRow(key) {
   const next = !openRows.value[key]
   openRows.value = { ...openRows.value, [key]: next }
@@ -291,17 +285,6 @@ const nearestSubstationInfo = computed(() => {
   const lat = props.selectedGrid?.centerLat
   if (!Number.isFinite(lng) || !Number.isFinite(lat) || !props.substationsGeojson) return null
   return findNearestSubstationInfo([lng, lat], props.substationsGeojson)
-})
-const planningRecommendation = computed(() => {
-  const bal = demandServiceBalance.value
-  if (!bal?.gClass) return null
-  return buildSubstationActionRecommendation({
-    gClass: bal.gClass,
-    shortfallTag: bal.shortfallTag || '',
-    recommendedStationType: bal.recommendedStationType || 'none',
-    reachableStations: bal.reachableStations || [],
-    nearestSubstation: nearestSubstationInfo.value,
-  })
 })
 const isAllPeriodLocked = computed(() => Boolean(
   demandServiceBalance.value?.isAllPeriodLocked || props.demandGapSummary?.isAllPeriodLocked,
@@ -460,11 +443,6 @@ const summaryTrio = computed(() => {
   const reachLabel = useReachable ? '可达站' : '格内站'
   return { satVal, satLabel, gapVal, gapWarn, reachVal, reachLabel }
 })
-const conciseAdvice = computed(() => {
-  const rec = planningRecommendation.value
-  if (rec?.detail) return rec.detail
-  return demandServiceBalance.value.verdict || ''
-})
 const substationRowText = computed(() => {
   const info = nearestSubstationInfo.value
   if (!info) return '暂无变电站数据'
@@ -576,7 +554,10 @@ function positionTip() {
   tip.style.top = `${Math.max(gap, Math.min(top, bottomLimit))}px`
 }
 
-watch([() => props.selectedGrid?.gridId, () => props.activeTab, isShowing3DTab], closeTip)
+watch([() => props.selectedGrid?.gridId, () => props.activeTab, isShowing3DTab], () => {
+  closeTip()
+  hideTrioTip()
+})
 watch(activeTip, (key, _, onCleanup) => {
   if (!key || !tipRef.value) return
   positionTip()
@@ -1120,40 +1101,88 @@ const periodLabel = computed(() => (
 
       <!-- 3. 方案 C 三格核心摘要（保障率/负荷率 · 缺口辆 · 可达站/格内站） -->
       <section class="summary-trio" aria-label="保障率与缺口摘要">
-        <div class="summary-trio-cell">
+        <div
+          class="summary-trio-cell is-tip-target"
+          tabindex="0"
+          :aria-describedby="trioTipText ? 'demand-trio-tip' : undefined"
+          @mouseenter="showTrioTip('sat', $event)"
+          @mouseleave="hideTrioTip"
+          @focus="showTrioTip('sat', $event)"
+          @blur="hideTrioTip"
+        >
           <strong>{{ summaryTrio.satVal }}</strong>
-          <span>{{ summaryTrio.satLabel }}</span>
+          <span class="summary-trio-label is-sat">
+            <svg class="trio-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 1.8 13 3.8v4.1c0 3.1-2.1 5.3-5 6.3-2.9-1-5-3.2-5-6.3V3.8L8 1.8Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+              <path d="m5.6 8 1.6 1.6 3.3-3.4" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>{{ summaryTrio.satLabel }}</span>
+          </span>
         </div>
-        <div class="summary-trio-cell">
+        <div
+          class="summary-trio-cell is-tip-target"
+          tabindex="0"
+          :aria-describedby="trioTipText ? 'demand-trio-tip' : undefined"
+          @mouseenter="showTrioTip('gap', $event)"
+          @mouseleave="hideTrioTip"
+          @focus="showTrioTip('gap', $event)"
+          @blur="hideTrioTip"
+        >
           <strong :class="{ 'is-warn': summaryTrio.gapWarn }">{{ summaryTrio.gapVal }}</strong>
-          <span>缺口辆</span>
+          <span class="summary-trio-label" :class="{ 'is-warn': summaryTrio.gapWarn }">
+            <svg class="trio-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 2.4 14 13H2L8 2.4Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+              <path d="M8 6.3v3.1M8 11.2v.1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+            </svg>
+            <span>缺口辆</span>
+          </span>
         </div>
-        <div class="summary-trio-cell">
+        <div
+          class="summary-trio-cell is-tip-target"
+          tabindex="0"
+          :aria-describedby="trioTipText ? 'demand-trio-tip' : undefined"
+          @mouseenter="showTrioTip('reach', $event)"
+          @mouseleave="hideTrioTip"
+          @focus="showTrioTip('reach', $event)"
+          @blur="hideTrioTip"
+        >
           <strong>{{ summaryTrio.reachVal }}</strong>
-          <span>{{ summaryTrio.reachLabel }}</span>
-        </div>
-      </section>
-
-      <!-- 4. 单句精炼建议 + 安静口径脚注 -->
-      <section class="advice-box" aria-label="规划建议">
-        <p class="advice-text">
-          <strong>建议：</strong>{{ conciseAdvice }}
-        </p>
-        <div class="advice-meta-row">
-          <span class="advice-scope-text" :title="demandServiceBalance.scopeLabel || '10 分钟双通道 E2SFCA'">
-            {{ isAllPeriodLocked ? `${allPeriodShortText} · 10 分钟供需匹配` : (demandServiceBalance.scope === 'e2sfca_10min' ? '10 分钟供需匹配' : '单格本地能力快照') }}
-          </span>
-          <span
-            v-if="demandServiceBalance.shortfallTag || (demandServiceBalance.status === 'balanced' && demandServiceBalance.structuralGapLabel)"
-            class="balance-sub-tag"
-            :title="`结构短板：${demandServiceBalance.shortfallTag || demandServiceBalance.structuralGapLabel}`"
-          >
-            {{ demandServiceBalance.shortfallTag || demandServiceBalance.structuralGapLabel }}
+          <span class="summary-trio-label is-reach">
+            <svg class="trio-ico" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M9.1 2.2 4.2 9h3.5l-.8 4.8L11.8 7H8.3l.8-4.8Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+            </svg>
+            <span>{{ summaryTrio.reachLabel }}</span>
           </span>
         </div>
       </section>
 
-      <!-- 5. 方案 C 简洁分隔行列表（变电约束常显，其余 3 项默认折叠按需展开） -->
+      <Teleport to="body">
+        <div
+          v-if="trioTipText"
+          id="demand-trio-tip"
+          class="demand-trio-floating-tip"
+          :style="trioTipStyle"
+          role="tooltip"
+        >
+          {{ trioTipText }}
+        </div>
+      </Teleport>
+
+      <!-- 4. 安静口径脚注与结构短板标签（已按 Sun 要求移除冗余建议块） -->
+      <div class="advice-meta-row" aria-label="供需口径说明">
+        <span class="advice-scope-text" :title="demandServiceBalance.scopeLabel || '10 分钟双通道 E2SFCA'">
+          {{ isAllPeriodLocked ? `${allPeriodShortText} · 10 分钟供需匹配` : (demandServiceBalance.scope === 'e2sfca_10min' ? '10 分钟供需匹配' : '单格本地能力快照') }}
+        </span>
+        <span
+          v-if="demandServiceBalance.shortfallTag || (demandServiceBalance.status === 'balanced' && demandServiceBalance.structuralGapLabel)"
+          class="balance-sub-tag"
+          :title="`结构短板：${demandServiceBalance.shortfallTag || demandServiceBalance.structuralGapLabel}`"
+        >
+          {{ demandServiceBalance.shortfallTag || demandServiceBalance.structuralGapLabel }}
+        </span>
+      </div>
+
+      <!-- 5. 方案 C 简洁分隔行列表（变电约束常显，相对全区与格内充电站默认展开） -->
       <div class="divider-list">
         <!-- 5.1 变电约束 -->
         <div class="divider-static-row">
@@ -1244,7 +1273,7 @@ const periodLabel = computed(() => (
           </div>
         </div>
 
-        <!-- 5.3 相对全区（默认折叠，展开保留完整 2×2 符号化指标与全区对照图例） -->
+        <!-- 5.3 相对全区（默认展开，支持收起与 2×2 符号化指标对照） -->
         <div class="divider-fold-item">
           <button
             type="button"
@@ -1332,7 +1361,7 @@ const periodLabel = computed(() => (
           </div>
         </div>
 
-        <!-- 5.4 格内充电站清单（默认折叠，展开支持悬停联动与十字准星定位） -->
+        <!-- 5.4 格内充电站清单（默认展开，支持收起与悬停联动定位） -->
         <div class="divider-fold-item">
           <button
             type="button"
@@ -1827,15 +1856,15 @@ const periodLabel = computed(() => (
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 1px;
-  padding: 6px 4px;
+  gap: 2px;
+  padding: 7px 4px;
   border-radius: 8px;
   background: var(--felt-card, rgba(255, 255, 255, 0.5));
   border: 1px solid var(--felt-border-subtle, rgba(15, 23, 42, 0.06));
 }
 
 .summary-trio-cell strong {
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 700;
   color: var(--text-primary, #0f172a);
 }
@@ -1844,31 +1873,47 @@ const periodLabel = computed(() => (
   color: #c2410c;
 }
 
-.summary-trio-cell span {
+.summary-trio-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   font-size: 10px;
   color: var(--text-muted, #64748b);
 }
 
-.advice-box {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px 10px;
-  border-radius: 9px;
-  border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.08));
-  background: var(--felt-card, rgba(255, 255, 255, 0.52));
+.trio-ico {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  opacity: 0.85;
 }
 
-.advice-text {
-  margin: 0;
-  font-size: 11px;
+.summary-trio-label.is-sat .trio-ico { color: var(--tier-green, #059669); }
+.summary-trio-label.is-warn .trio-ico { color: #c2410c; }
+.summary-trio-label.is-reach .trio-ico { color: var(--accent, #2563eb); }
+
+.summary-trio-cell.is-tip-target { cursor: help; }
+.summary-trio-cell.is-tip-target:hover { background: rgba(148, 163, 184, 0.14); }
+
+:global(.demand-trio-floating-tip) {
+  position: fixed;
+  z-index: 95;
+  width: 240px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  background: rgba(255, 255, 255, 0.985);
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.16);
+  color: #0f172a;
+  font-size: 11.5px;
   line-height: 1.5;
-  color: var(--text-secondary, #334155);
+  pointer-events: none;
 }
 
-.advice-text strong {
-  color: var(--text-primary, #0f172a);
-  font-weight: 600;
+:global(:root[data-theme="dark"] .demand-trio-floating-tip) {
+  background: rgba(24, 24, 28, 0.985);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #f1f5f9;
 }
 
 .advice-meta-row {
@@ -1876,8 +1921,7 @@ const periodLabel = computed(() => (
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding-top: 5px;
-  border-top: 1px solid var(--felt-border-subtle, rgba(15, 23, 42, 0.06));
+  padding: 0 2px;
 }
 
 .advice-scope-text {
@@ -1911,7 +1955,8 @@ const periodLabel = computed(() => (
 }
 
 [data-theme="dark"] .balance-tag.is-orange,
-[data-theme="dark"] .summary-trio-cell strong.is-warn { color: #fb923c; }
+[data-theme="dark"] .summary-trio-cell strong.is-warn,
+[data-theme="dark"] .summary-trio-label.is-warn .trio-ico { color: #fb923c; }
 [data-theme="dark"] .balance-tag.is-amber,
 [data-theme="dark"] .balance-sub-tag { color: #fbbf24; }
 

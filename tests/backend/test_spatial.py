@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from backend import main as main_module
 from backend.routers import spatial as spatial_router
 from backend.paths import resolve_asset_file
-from backend.spatial import import_stations_from_geojson, parse_station_features
+from backend.geodata.spatial import import_stations_from_geojson, parse_station_features
 
 client = TestClient(main_module.app)
 

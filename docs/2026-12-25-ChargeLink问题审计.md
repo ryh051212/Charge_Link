@@ -25,7 +25,7 @@
 
 双候选样例中，A 站对应上述网格，B 站可补另一个网格的 30 辆快充缺口，最多建设一站。当前后端选 A 并报补 50 辆，按快充需求统一口径后选 B 并报补 30 辆。交流慢充走同一条求解链，也需要对称复验。
 
-代码位置为 [页面需求输入](../frontend/src/features/sites/composables/useSiteWorkspace.js#L379)、[前端分区缺口](../frontend/src/features/sites/models/siteSelection.js#L935)、[API 载荷](../frontend/src/features/sites/api/sitingApi.js#L45)和[后端缺口计算](../backend/siting.py#L158)。
+代码位置为 [页面需求输入](../frontend/src/features/sites/composables/useSiteWorkspace.js#L379)、[前端分区缺口](../frontend/src/features/sites/models/siteSelection.js#L935)、[API 载荷](../frontend/src/features/sites/api/sitingApi.js#L45)和[后端缺口计算](../backend/planning/siting.py#L158)。
 
 ### 2. 网格保障率与站点排队使用不同的需求分配结果
 
@@ -37,7 +37,7 @@
 
 **已复现。** 快充缺 40 辆、慢充全部满足的网格，可达慢充站，综合分型为 G1。分区汇总按「是否存在任一可达在服通道」得到盲区缺口 0 辆、能力缺口 40 辆。选址 API 发送由 G1 推出的 `is_blind=true`，后端将同一笔 40 辆全部计入补盲收益。这会影响方案对比和报告中的补盲、扩容归因。
 
-代码位置为 [综合分型与缺口汇总](../frontend/src/features/service/models/twoStepAccess.js#L873)、[选址载荷中的盲区标记](../frontend/src/features/sites/api/sitingApi.js#L60)和[收益拆分](../backend/siting.py#L354)。
+代码位置为 [综合分型与缺口汇总](../frontend/src/features/service/models/twoStepAccess.js#L873)、[选址载荷中的盲区标记](../frontend/src/features/sites/api/sitingApi.js#L60)和[收益拆分](../backend/planning/siting.py#L354)。
 
 ### 4. 路网矩阵部分匹配时，未匹配网格会被判成盲区
 
@@ -56,8 +56,8 @@
 
 ### 6. 候选容量缺失和有限容量求解边界
 
-- **候选站容量全部缺失。** 后端可以退到可达缺口全额消减。一个缺口 80 辆的样例中，容量未知的候选站获得了 80 辆收益。只要候选集中已有明确的有限容量，缺容量候选会走剔除分支，两种情况下缺失值的含义不同。 [有限容量开关](../backend/siting.py#L231) · [边际消减](../backend/siting.py#L433)
-- **候选站使用有限容量。** 精确求解入口直接返回贪心可行解。样例中 `optimal=false`、搜索节点为 0，后端方法名仍为 `exact_branch_and_bound`。桌面底栏已有未证明最优的提示，方案和接口验收仍须以 `optimal` 为准。 [后端求解分支](../backend/siting.py#L882) · [底栏提示](../frontend/src/features/sites/components/SiteBottomDock.vue#L1119)
+- **候选站容量全部缺失。** 后端可以退到可达缺口全额消减。一个缺口 80 辆的样例中，容量未知的候选站获得了 80 辆收益。只要候选集中已有明确的有限容量，缺容量候选会走剔除分支，两种情况下缺失值的含义不同。 [有限容量开关](../backend/planning/siting.py#L231) · [边际消减](../backend/planning/siting.py#L433)
+- **候选站使用有限容量。** 精确求解入口直接返回贪心可行解。样例中 `optimal=false`、搜索节点为 0，后端方法名仍为 `exact_branch_and_bound`。桌面底栏已有未证明最优的提示，方案和接口验收仍须以 `optimal` 为准。 [后端求解分支](../backend/planning/siting.py#L882) · [底栏提示](../frontend/src/features/sites/components/SiteBottomDock.vue#L1119)
 
 ## 二、性能、切屏与资源
 
@@ -67,7 +67,7 @@
 
 需求、服务和选址分别管理矩阵请求。服务页切走会取消请求并清空矩阵，需求页的缓存只能在成功返回后命中，三个模块之间没有共享同一在途结果。后端通过单个工作进程串行等待结果，每个请求对符合时段条件的营业站分别运行反向 Dijkstra，再扫网格生成矩阵。这条链路耗时会让面板先出现，等矩阵返回后再补充路网供需结果。
 
-代码位置为 [服务页加载](../frontend/src/features/service/composables/useServiceStationLoads.js#L6)、[需求页加载](../frontend/src/features/map/composables/useDemandTwoStepAccess.js#L125)、[选址页加载](../frontend/src/features/sites/composables/useSiteWorkspace.js#L240)、[后端工作进程](../backend/site_eval.py#L140)和[路网重算](../scripts/cli/eval-site-point.mjs#L17)。
+代码位置为 [服务页加载](../frontend/src/features/service/composables/useServiceStationLoads.js#L6)、[需求页加载](../frontend/src/features/map/composables/useDemandTwoStepAccess.js#L125)、[选址页加载](../frontend/src/features/sites/composables/useSiteWorkspace.js#L240)、[后端工作进程](../backend/planning/site_eval.py#L140)和[路网重算](../scripts/cli/eval-site-point.mjs#L17)。
 
 ### 2. 页面脚本失败时侧栏缺少清晰提示
 

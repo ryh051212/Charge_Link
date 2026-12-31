@@ -192,7 +192,7 @@ def test_ensure_sessions_table_runs_ddl_once_per_dsn():
 def test_shutdown_sse_subscribers_wakes_active_streams():
     """验证关闭或重载时能立即唤醒挂起的 SSE 队列，不阻塞 uvicorn 退出。"""
     import asyncio
-    from backend.error_reports_bridge import (
+    from backend.operations.error_reports_bridge import (
         clear_sse_state_for_test,
         is_sse_shutting_down,
         reset_sse_shutdown,

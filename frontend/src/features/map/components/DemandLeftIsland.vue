@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import RubberSegment from '../../../shared/components/RubberSegment.vue'
+import { usePanelWidthResize } from '../../../shared/composables/usePanelWidthResize.js'
 import {
   buildPriorityDemandGrids,
   buildSearchSuggestions,
@@ -148,44 +149,18 @@ function focusGridById(gridId) {
 }
 
 // 左侧悬浮岛右边缘调宽
-const customWidth = ref(null)
-const isResizing = ref(false)
-let activeResizeCleanup = null
-
-const islandStyle = computed(() => (
-  customWidth.value != null ? { width: `${customWidth.value}px` } : undefined
-))
-
-function startWidthResize(event) {
-  if (event.button !== 0 || collapsed.value) return
-  event.preventDefault()
-  activeResizeCleanup?.()
-  isResizing.value = true
-  const startX = event.clientX
-  const startW = customWidth.value ?? 316
-
-  function onMove(moveEvent) {
-    const nextW = Math.round(Math.max(296, Math.min(440, startW + (moveEvent.clientX - startX))))
-    customWidth.value = nextW
-  }
-
-  function onStop() {
-    isResizing.value = false
-    window.removeEventListener('pointermove', onMove)
-    window.removeEventListener('pointerup', onStop)
-    window.removeEventListener('pointercancel', onStop)
-    activeResizeCleanup = null
-  }
-
-  window.addEventListener('pointermove', onMove)
-  window.addEventListener('pointerup', onStop)
-  window.addEventListener('pointercancel', onStop)
-  activeResizeCleanup = onStop
-}
-
-function resetWidth() {
-  customWidth.value = null
-}
+const {
+  isResizing,
+  panelStyle: islandStyle,
+  startWidthResize,
+  resetWidth,
+} = usePanelWidthResize({
+  defaultWidth: 316,
+  minWidth: 296,
+  maxWidth: 440,
+  edge: 'right',
+  disabled: collapsed,
+})
 
 function handleDocumentClick(event) {
   if (!dropdownOpen.value || !searchRootRef.value) return
@@ -244,8 +219,6 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  activeResizeCleanup?.()
-  activeResizeCleanup = null
   document.removeEventListener('click', handleDocumentClick)
   document.removeEventListener('keydown', handleHotGridEscape)
 })

@@ -32,9 +32,9 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from backend import staff
+from backend.operations import staff
 from backend.db import DatabaseUnavailableError, get_db_connection
-from backend.error_reports import (
+from backend.operations.error_reports import (
     count_error_report_stats,
     count_unread_error_reports,
     create_error_report,
@@ -48,7 +48,7 @@ from backend.error_reports import (
     resolve_sibling_bay_reports,
     update_error_report,
 )
-from backend.error_reports_bridge import (
+from backend.operations.error_reports_bridge import (
     PROTOCOL_VERSION,
     active_sse_client_count,
     build_pair_context,
@@ -70,7 +70,7 @@ from backend.error_reports_bridge import (
     to_cl_proto_ticket,
     unsubscribe_sse,
 )
-from backend.mobile_collab import (
+from backend.operations.mobile_collab import (
     ack_active_dispatch,
     cancel_dispatch_task,
     cancel_dispatches_for_station,
@@ -90,7 +90,7 @@ from backend.mobile_collab import (
     update_bay_lock,
     update_field_survey_photos,
 )
-from backend.qr_svg import make_qr_svg
+from backend.operations.qr_svg import make_qr_svg
 from backend.routers.auth import read_session_from_request, require_auth
 
 router = APIRouter(tags=["error-reports"])

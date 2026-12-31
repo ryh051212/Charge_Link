@@ -485,3 +485,48 @@ export async function fetchWeiduSubstations({ shape = 'points', region = null, s
   }
   return geojson
 }
+
+/**
+ * 读取 D01 纯潜在需求快照（建筑 GFA 精确相交 + 200m 平滑 + 重力马尔可夫 + SOC 蒙特卡洛）。
+ * 严格纯需求边界：不包含任何充电站、有效枪数、配变限值或排队字段。
+ */
+export async function fetchDemandMcsScenario({ scenario = 'weekday_morning', region = null, signal } = {}) {
+  const safeScenario = encodeURIComponent(String(scenario || 'weekday_morning'))
+  const res = await fetch(appendRegionQuery(`/api/demand-mcs?scenario=${safeScenario}`, region), {
+    method: 'GET',
+    signal,
+    headers: { Accept: 'application/json' },
+  })
+  if (!res.ok) {
+    throw new Error(`加载 D01 蒙特卡洛纯需求快照失败（HTTP ${res.status}）`)
+  }
+  const data = await res.json()
+  if (!data || data.method !== 'gfa_mcs' || !Array.isArray(data.grids)) {
+    throw new Error('D01 纯需求响应格式无效：缺少 gfa_mcs grids 数组')
+  }
+  return data
+}
+
+export async function fetchDemandMcsMeta({ region = null, signal } = {}) {
+  const res = await fetch(appendRegionQuery('/api/demand-mcs/meta', region), {
+    method: 'GET',
+    signal,
+    headers: { Accept: 'application/json' },
+  })
+  if (!res.ok) {
+    throw new Error(`加载 D01 纯需求索引元数据失败（HTTP ${res.status}）`)
+  }
+  return res.json()
+}
+
+export async function fetchDemandMcsTraces({ region = null, signal } = {}) {
+  const res = await fetch(appendRegionQuery('/api/demand-mcs/traces', region), {
+    method: 'GET',
+    signal,
+    headers: { Accept: 'application/json' },
+  })
+  if (!res.ok) {
+    throw new Error(`加载 D01 虚拟代表车行程卡失败（HTTP ${res.status}）`)
+  }
+  return res.json()
+}

@@ -14,8 +14,8 @@ from urllib.parse import urlencode, urlsplit
 from fastapi import HTTPException
 
 from backend.paths import load_regions_registry, resolve_region_asset_file
-from backend.region_collectors import gcj02_to_wgs84
-from backend.routers import site_suggestions
+from backend.regions.region_collectors import gcj02_to_wgs84
+from backend.operations import site_suggestions
 
 DATA_NOTICE = '情景估算，实时空枪以现场为准'
 CROWD_SOURCE = 'wechat_scan_crowd'

@@ -1,4 +1,4 @@
-import { hourToTimePeriod } from '../../map/models/gridDemand.js'
+import { getTimePeriodHourRange, hourToTimePeriod } from '../../map/models/gridDemand.js'
 import { computeDistrictServiceCapacity } from './serviceCapacity.js'
 import { estimateQueueWaitMinutes } from './serviceQueueModel.js'
 import {
@@ -123,6 +123,15 @@ export function computeStationServiceLoads({
     row.loadPct = accessRow.loadPct
     row.dcLoadPct = accessRow.dcLoadPct ?? (channel === 'dc' ? accessRow.loadPct : null)
     row.acLoadPct = accessRow.acLoadPct ?? (channel === 'ac' ? accessRow.loadPct : null)
+    row.physLoadPct = row.maxCapacityVehicles > 0 && row.allocatedVehicles !== null
+      ? (row.allocatedVehicles / row.maxCapacityVehicles) * 100
+      : null
+    row.dcPhysLoadPct = row.dcMaxCapacityVehicles > 0 && row.dcAllocatedVehicles !== null
+      ? (row.dcAllocatedVehicles / row.dcMaxCapacityVehicles) * 100
+      : null
+    row.acPhysLoadPct = row.acMaxCapacityVehicles > 0 && row.acAllocatedVehicles !== null
+      ? (row.acAllocatedVehicles / row.acMaxCapacityVehicles) * 100
+      : null
     row.supplyRatio = accessRow.supplyRatio
     row.dcSupplyRatio = accessRow.dcSupplyRatio ?? (channel === 'dc' ? accessRow.supplyRatio : null)
     row.acSupplyRatio = accessRow.acSupplyRatio ?? (channel === 'ac' ? accessRow.supplyRatio : null)
@@ -139,15 +148,91 @@ export function computeStationServiceLoads({
   }
 }
 
-// 时段供需比仅在本情景的营业小时有效。其他时段不借用当前矩阵，也不凭可用率再改全区均值。
+// 在所属 6 小时时段的营业小时内，按 24 小时需求曲线守恒调制单小时负荷率：
+// 严格满足 Σ(L_h * C_h) / Σ(C_h) === periodLoadPct，不篡改时段总供需；0 与 null 语义严格保留。
+export function modulateStationHourlyLoadPct(periodLoadPct, hourlyCapacityVehicles, hour, hourlyDemandVehicles) {
+  if (typeof periodLoadPct !== 'number' || !Number.isFinite(periodLoadPct)) return null
+  if (periodLoadPct === 0) return 0
+  if (!Array.isArray(hourlyDemandVehicles) || hourlyDemandVehicles.length < 24) return periodLoadPct
+  if (!Array.isArray(hourlyCapacityVehicles) || !(hourlyCapacityVehicles[hour] > 0)) return null
+  const hourDemand = hourlyDemandVehicles[hour]
+  if (typeof hourDemand !== 'number' || !Number.isFinite(hourDemand) || hourDemand < 0) return periodLoadPct
+
+  const period = hourToTimePeriod(hour)
+  const { startHour, endHour } = getTimePeriodHourRange(period)
+  let demandSum = 0
+  let capacitySum = 0
+  for (let h = startHour; h <= endHour; h += 1) {
+    const cap = hourlyCapacityVehicles[h]
+    if (!(cap > 0)) continue
+    const dem = hourlyDemandVehicles[h]
+    if (typeof dem !== 'number' || !Number.isFinite(dem) || dem < 0) return periodLoadPct
+    demandSum += dem
+    capacitySum += cap
+  }
+  if (!(demandSum > 0) || !(capacitySum > 0)) return periodLoadPct
+  const avgIntensity = demandSum / capacitySum
+  const hourIntensity = hourDemand / hourlyCapacityVehicles[hour]
+  return Number((periodLoadPct * (hourIntensity / avgIntensity)).toFixed(1))
+}
+
+// 时段供需比仅在本情景的营业小时有效；全时段综合基线（路径 B）按 station_summary 提供聚合能力与负荷，无逐小时容量数组。
+// 当挂载了当天四时段 periodLoadsByPeriod 时，非当前时段也优先读取真实路网分配结果；
+// 当挂载了 hourlyDemandVehicles 时，在 6 小时时段内按需求曲线做守恒调制，消除 6 小时齐平假象。
 export function stationLoadAtHour(loads, stationId, hour, districtLoadPct) {
-  const station = loads?.byId.get(String(stationId))
-  if (!(station?.hourlyCapacityVehicles[hour] > 0)) return { loadPct: null, sourceLabel: '' }
-  if (hourToTimePeriod(hour) !== loads.timePeriod) {
+  if (!loads) return { loadPct: null, sourceLabel: '' }
+  const sid = String(stationId)
+  if (loads.isAllPeriodLocked || loads.timePeriod === 'all') {
+    const station = loads.byId?.get(sid)
+    if (!station || !(station.capacityVehicles > 0)) return { loadPct: null, sourceLabel: '' }
+    const periodKey = hourToTimePeriod(hour)
+    const periodRow = station.periodSummary?.[periodKey] || null
+    const rawPeriodLoad = periodRow?.loadPct
+    const loadPct = typeof rawPeriodLoad === 'number' && Number.isFinite(rawPeriodLoad)
+      ? rawPeriodLoad
+      : (typeof station.loadPct === 'number' && Number.isFinite(station.loadPct) ? station.loadPct : null)
+    const label = periodRow && typeof rawPeriodLoad === 'number' && Number.isFinite(rawPeriodLoad)
+      ? '全时段综合 · 代表时段均值'
+      : loads.sourceLabel
+    return { loadPct, sourceLabel: label }
+  }
+
+  const targetPeriod = hourToTimePeriod(hour)
+  const effectiveLoads = targetPeriod === loads.timePeriod
+    ? loads
+    : (loads.periodLoadsByPeriod?.[targetPeriod] || null)
+
+  if (!effectiveLoads) {
+    const baseStation = loads.byId?.get(sid)
+    if (!baseStation || !Array.isArray(baseStation.hourlyCapacityVehicles) || !(baseStation.hourlyCapacityVehicles[hour] > 0)) {
+      return { loadPct: null, sourceLabel: '' }
+    }
     return { loadPct: districtLoadPct, sourceLabel: MATRIX_PENDING }
   }
+
+  const station = effectiveLoads.byId?.get(sid)
+  if (!station || !Array.isArray(station.hourlyCapacityVehicles) || !(station.hourlyCapacityVehicles[hour] > 0)) {
+    return { loadPct: null, sourceLabel: '' }
+  }
+  if (effectiveLoads.source !== 'network') {
+    return { loadPct: districtLoadPct, sourceLabel: effectiveLoads.sourceLabel }
+  }
+
+  const hourlyDemandVehicles = loads.hourlyDemandVehicles || effectiveLoads.hourlyDemandVehicles || null
+  if (Array.isArray(hourlyDemandVehicles) && hourlyDemandVehicles.length >= 24) {
+    const modulated = modulateStationHourlyLoadPct(
+      station.loadPct,
+      station.hourlyCapacityVehicles,
+      hour,
+      hourlyDemandVehicles,
+    )
+    return {
+      loadPct: modulated,
+      sourceLabel: '10 分钟路网分配 · 分小时负荷',
+    }
+  }
   return {
-    loadPct: loads.source === 'network' ? station.loadPct : districtLoadPct,
-    sourceLabel: loads.sourceLabel,
+    loadPct: station.loadPct,
+    sourceLabel: effectiveLoads.sourceLabel,
   }
 }

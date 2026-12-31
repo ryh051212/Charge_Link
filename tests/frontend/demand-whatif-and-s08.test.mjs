@@ -200,10 +200,11 @@ test('需求分析左栏对齐图二同款视觉（三列急需补强榜 + 196px
   )
 
   const demandDrawer = readFrontend('features/map/components/DemandGridDrawer.vue')
-  // 右栏方案 C：双数字对比卡 + 三格摘要 + 单句建议 + 分隔折叠行，且去重选址按钮与重复卷帘按钮
+  // 右栏方案 C：双数字对比卡 + 符号化三格摘要 + 口径脚注（移除建议块） + 相对全区与格内充电站默认展开，且去重选址按钮与重复卷帘按钮
   assert.ok(demandDrawer.includes('class="kpi-compare-grid"'))
   assert.ok(demandDrawer.includes('class="summary-trio"'))
-  assert.ok(demandDrawer.includes('class="advice-box"'))
+  assert.ok(!demandDrawer.includes('<strong>建议：</strong>'), '右栏不应再渲染冗余建议块')
+  assert.ok(demandDrawer.includes('relative: true, stations: true'), '右栏相对全区与格内充电站应默认展开')
   assert.ok(demandDrawer.includes('data-fold="mix"'))
   assert.ok(demandDrawer.includes('data-fold="relative"'))
   assert.ok(demandDrawer.includes('data-fold="stations"'))

@@ -6,9 +6,9 @@ from fastapi import APIRouter, Query
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from backend.coverage import GridCoverageInput, calculate_demand_coverage
+from backend.planning.coverage import GridCoverageInput, calculate_demand_coverage
 from backend.paths import SCENARIO_KEYS, load_regions_registry
-from backend.site_eval import (
+from backend.planning.site_eval import (
     SiteEvaluationError,
     SiteEvaluationUnavailableError,
     evaluate_all_period_baseline,
@@ -17,7 +17,7 @@ from backend.site_eval import (
     evaluate_station_rings,
     evaluate_station_travel,
 )
-from backend.siting import (
+from backend.planning.siting import (
     SitingCandidateInput,
     SitingConstraints,
     SitingGridInput,

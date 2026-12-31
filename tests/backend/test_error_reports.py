@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
 
-from backend.error_reports_bridge import clear_sse_state_for_test
+from backend.operations.error_reports_bridge import clear_sse_state_for_test
 from backend.main import app
 from backend.routers.auth import require_auth
 
@@ -121,7 +121,7 @@ def test_reliability_history_is_anonymous_and_not_truncated(monkeypatch):
           for i in range(100)],
     ]
     with patch("backend.routers.error_reports.get_db_connection") as factory, patch(
-        "backend.error_reports.ensure_error_reports_table",
+        "backend.operations.error_reports.ensure_error_reports_table",
     ):
         factory.return_value.__enter__.return_value = conn
         response = client.get("/api/error-reports/reliability-history")

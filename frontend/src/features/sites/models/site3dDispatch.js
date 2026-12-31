@@ -8,12 +8,6 @@ export const SITE_3D_SURVEY_CHECKLIST_OPTIONS = [
   '周边既有充电站核验',
 ]
 
-export const SITE_3D_SURVEY_DUE_OPTIONS = [
-  { min: 30, label: '30 分钟（紧急）' },
-  { min: 60, label: '60 分钟（标准）' },
-  { min: 90, label: '90 分钟（常规）' },
-]
-
 function toFiniteNumber(value) {
   if (value === null || value === undefined || value === '') return null
   const num = Number(value)

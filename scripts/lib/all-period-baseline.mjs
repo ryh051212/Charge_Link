@@ -496,57 +496,124 @@ export function computeAllPeriodBaselineFromInputs({
   }
   const aggStationsA = []
   const stationSummary = {}
+  const PERIOD_KEYS = ['early_morning', 'morning', 'afternoon', 'night']
+  const perPeriodStationSummary = {}
 
   for (const sid of allStationIds) {
     let capSum = 0
     let dcCapSum = 0
     let acCapSum = 0
+    let maxCapSum = 0
+    let dcMaxCapSum = 0
+    let acMaxCapSum = 0
     let allocSum = 0
     let dcAllocSum = 0
     let acAllocSum = 0
+    let rWeightSum = 0
+    let rWeightedE2sfcaSum = 0
     let anyKnown = false
+    let anyMaxCap = false
     let anyAlloc = false
     let wKnown = 0
+
+    const periodAcc = Object.fromEntries(PERIOD_KEYS.map(p => [p, {
+      capSum: 0, maxCapSum: 0, allocSum: 0, wCap: 0, wAlloc: 0,
+    }]))
 
     for (const sc of activeScenarioKeys) {
       const w = normalizedWeights[sc]
       const stInput = (scenarioInputsByKey[sc].stations || []).find(s => String(s?.stationId ?? s?.id) === sid)
       const stAcc = perScenarioAccess[sc]?.stationById?.get(sid)
+      const periodKey = PERIOD_KEYS.find(p => sc.endsWith(`_${p}`)) || null
       if (stInput && stInput.capacityVehicles !== null && Number.isFinite(stInput.capacityVehicles)) {
         anyKnown = true
         wKnown += w
         capSum += w * stInput.capacityVehicles
         dcCapSum += w * (stInput.dcCapacityVehicles ?? 0)
         acCapSum += w * (stInput.acCapacityVehicles ?? 0)
+        if (periodKey) {
+          periodAcc[periodKey].capSum += w * stInput.capacityVehicles
+          periodAcc[periodKey].wCap += w
+        }
+      }
+      if (stInput && stInput.maxCapacityVehicles !== null && Number.isFinite(stInput.maxCapacityVehicles)) {
+        anyMaxCap = true
+        maxCapSum += w * stInput.maxCapacityVehicles
+        dcMaxCapSum += w * (stInput.dcMaxCapacityVehicles ?? 0)
+        acMaxCapSum += w * (stInput.acMaxCapacityVehicles ?? 0)
+        if (periodKey) {
+          periodAcc[periodKey].maxCapSum += w * stInput.maxCapacityVehicles
+        }
       }
       if (stAcc && stAcc.allocatedVehicles !== null && Number.isFinite(stAcc.allocatedVehicles)) {
         anyAlloc = true
         allocSum += w * stAcc.allocatedVehicles
         dcAllocSum += w * (stAcc.dcAllocatedVehicles ?? 0)
         acAllocSum += w * (stAcc.acAllocatedVehicles ?? 0)
+        if (periodKey) {
+          periodAcc[periodKey].allocSum += w * stAcc.allocatedVehicles
+          periodAcc[periodKey].wAlloc += w
+        }
+      }
+      if (stAcc && typeof stAcc.supplyRatio === 'number' && Number.isFinite(stAcc.supplyRatio)) {
+        rWeightSum += w
+        rWeightedE2sfcaSum += w * stAcc.supplyRatio
       }
     }
 
     const cap = anyKnown ? capSum : null
     const dcCap = anyKnown ? dcCapSum : null
     const acCap = anyKnown ? acCapSum : null
+    const maxCap = anyMaxCap ? maxCapSum : null
+    const dcMaxCap = anyMaxCap ? dcMaxCapSum : null
+    const acMaxCap = anyMaxCap ? acMaxCapSum : null
     aggStationsA.push({ stationId: sid, capacityVehicles: cap, dcCapacityVehicles: dcCap, acCapacityVehicles: acCap })
 
-    const loadPct = cap && cap > 1e-9 && anyAlloc ? (allocSum / cap) * 100 : (cap === 0 ? null : null)
+    const loadPct = cap && cap > 1e-9 && anyAlloc ? (allocSum / cap) * 100 : null
     const dcLoadPct = dcCap && dcCap > 1e-9 && anyAlloc ? (dcAllocSum / dcCap) * 100 : null
     const acLoadPct = acCap && acCap > 1e-9 && anyAlloc ? (acAllocSum / acCap) * 100 : null
+    const physLoadPct = maxCap && maxCap > 1e-9 && anyAlloc ? (allocSum / maxCap) * 100 : null
+    const huffSupplyRatio = cap && cap > 1e-9 && anyAlloc
+      ? roundTo(Math.min(1, cap / Math.max(allocSum, 1e-9)), 4)
+      : (cap > 0 ? 1 : null)
+    const weightedSupplyRatioE2sfca = rWeightSum > 0 ? roundTo(rWeightedE2sfcaSum / rWeightSum, 4) : null
+
+    const periodSummary = {}
+    for (const p of PERIOD_KEYS) {
+      const pa = periodAcc[p]
+      const pCap = pa.wCap > 0 ? pa.capSum / pa.wCap : null
+      const pMaxCap = pa.wCap > 0 && anyMaxCap ? pa.maxCapSum / pa.wCap : null
+      const pAlloc = pa.wAlloc > 0 ? pa.allocSum / pa.wAlloc : null
+      periodSummary[p] = {
+        capacityVehicles: pCap !== null ? roundTo(pCap, 4) : null,
+        maxCapacityVehicles: pMaxCap !== null ? roundTo(pMaxCap, 4) : null,
+        allocatedVehicles: pAlloc !== null ? roundTo(pAlloc, 4) : null,
+        loadPct: pCap && pCap > 1e-9 && pAlloc !== null ? roundTo((pAlloc / pCap) * 100, 2) : null,
+        physLoadPct: pMaxCap && pMaxCap > 1e-9 && pAlloc !== null ? roundTo((pAlloc / pMaxCap) * 100, 2) : null,
+      }
+    }
+    perPeriodStationSummary[sid] = periodSummary
+
     stationSummary[sid] = {
       stationId: sid,
       capacityVehicles: cap !== null ? roundTo(cap, 4) : null,
       dcCapacityVehicles: dcCap !== null ? roundTo(dcCap, 4) : null,
       acCapacityVehicles: acCap !== null ? roundTo(acCap, 4) : null,
+      maxCapacityVehicles: maxCap !== null ? roundTo(maxCap, 4) : null,
+      dcMaxCapacityVehicles: dcMaxCap !== null ? roundTo(dcMaxCap, 4) : null,
+      acMaxCapacityVehicles: acMaxCap !== null ? roundTo(acMaxCap, 4) : null,
       allocatedVehicles: anyAlloc ? roundTo(allocSum, 4) : null,
       dcAllocatedVehicles: anyAlloc ? roundTo(dcAllocSum, 4) : null,
       acAllocatedVehicles: anyAlloc ? roundTo(acAllocSum, 4) : null,
       loadPct: loadPct !== null ? roundTo(loadPct, 2) : null,
       dcLoadPct: dcLoadPct !== null ? roundTo(dcLoadPct, 2) : null,
       acLoadPct: acLoadPct !== null ? roundTo(acLoadPct, 2) : null,
-      supplyRatio: cap && cap > 1e-9 && anyAlloc ? roundTo(Math.min(1, cap / Math.max(allocSum, 1e-9)), 4) : (cap > 0 ? 1 : null),
+      physLoadPct: physLoadPct !== null ? roundTo(physLoadPct, 2) : null,
+      // 保留 supplyRatio 以兼容旧调用方；新增显式字段区分分摊供给比与两步移动搜索供需比
+      supplyRatio: huffSupplyRatio,
+      huffSupplyRatio,
+      weightedSupplyRatioE2sfca,
+      periodSummary,
       validWeightShare: roundTo(wKnown, 4),
     }
   }

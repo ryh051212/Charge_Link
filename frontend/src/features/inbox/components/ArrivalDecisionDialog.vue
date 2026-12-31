@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { pushCollabDispatch, ERROR_REPORT_CATEGORY_MAP } from '../../auth/api/errorReportsApi.js'
 import { arrivalDecision, decisionNotice, recommend } from '../models/arrivalDecision.js'
 import { dispatchTarget } from '../models/dispatchTarget.js'
-import { matchStationToRecord } from '../../service/composables/useMobileCollabState.js'
+import { matchStationToRecord } from '../../service/models/mobileCollabHelpers.js'
 
 const props = defineProps({
   report: { type: Object, required: true },

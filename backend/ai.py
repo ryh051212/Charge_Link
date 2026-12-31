@@ -2,20 +2,18 @@
 import json
 import math
 import os
-from pathlib import Path
 import threading
 from typing import Any
 
-from dotenv import load_dotenv
 import httpx
 import psycopg2
 
 from backend.db import DatabaseUnavailableError, get_db_connection
-from backend.demand import (
+from backend.planning.demand import (
     find_grid_containing_point,
     get_scenario_demand_snapshot,
 )
-from backend.error_reports import list_error_reports
+from backend.operations.error_reports import list_error_reports
 from backend.paths import (
     DEFAULT_REGION_ID,
     SCENARIO_KEYS,
@@ -26,22 +24,19 @@ from backend.paths import (
     resolve_region_asset_file,
     resolve_scenario_asset_key,
 )
-from backend.plans import create_plan
-from backend.siting import (
+from backend.planning.plans import create_plan
+from backend.planning.siting import (
     SitingCandidateInput,
     SitingConstraints,
     SitingGridInput,
     compare_greedy_and_exact_siting,
     solve_greedy_max_coverage,
 )
-from backend.spatial import (
+from backend.geodata.spatial import (
     find_nearby_stations,
     find_nearby_stations_from_geojson,
     parse_station_features,
 )
-
-_BACKEND_DIR = Path(__file__).resolve().parent
-load_dotenv(_BACKEND_DIR / ".env.local", override=False)
 
 DEFAULT_AI_BASE_URL = "https://api.deepseek.com/v1"
 DEFAULT_AI_MODEL = "deepseek-chat"

@@ -27,7 +27,7 @@ import { useMapMeasureLayers } from '../composables/useMapMeasureLayers.js'
 import { useCollabMapOverlay } from '../composables/useCollabMapOverlay.js'
 import { useOperationalImpactOverlay } from '../composables/useOperationalImpactOverlay.js'
 import { useSiteSuggestionsLayer } from '../composables/useSiteSuggestionsLayer.js'
-import { findStationInList } from '../../service/composables/useMobileCollabState.js'
+import { findStationInList } from '../../service/models/mobileCollabHelpers.js'
 import { useDemandMapLayers } from '../composables/useDemandMapLayers.js'
 import { useServiceMapLayers } from '../../service/composables/useServiceMapLayers.js'
 import { useSiteMapLayers } from '../../sites/composables/useSiteMapLayers.js'
@@ -53,8 +53,50 @@ import {
   ROAD_CONGESTION_STATUS,
   VORONOI_LOAD_TIERS,
 } from '../../service/models/serviceRoadNetwork.js'
-import { formatServiceAreaCoverage } from '../../service/models/serviceNav.js'
-import { SITE_MAP_MODES } from '../../sites/models/siteSelection.js'
+import { FIVE_G_META } from '../../service/models/twoStepAccess.js'
+import { SITE_HEX_COLORS, SITE_MAP_MODES } from '../../sites/models/siteSelection.js'
+
+// 图例色块与地图六边形严格同源（单一真源 FIVE_G_META / SITE_HEX_COLORS），避免颜色漂移
+function hexToRgba(hex, alpha = 1) {
+  const clean = String(hex || '').replace('#', '')
+  if (clean.length !== 6) return hex
+  const r = Number.parseInt(clean.slice(0, 2), 16)
+  const g = Number.parseInt(clean.slice(2, 4), 16)
+  const b = Number.parseInt(clean.slice(4, 6), 16)
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`
+}
+
+function makeFiveGLegendStyle(code) {
+  const meta = FIVE_G_META[code] || FIVE_G_META.G0
+  const alpha = Math.max(0.28, Math.min(0.85, (meta.fillOpacity ?? 0.3) + 0.16))
+  return {
+    backgroundColor: hexToRgba(meta.fill, alpha),
+    borderColor: meta.stroke,
+    borderStyle: code === 'G0' ? 'dashed' : 'solid',
+  }
+}
+
+const DEMAND_GAP_LEGEND_ITEMS = [
+  { code: 'G1', label: 'G1 盲区', style: makeFiveGLegendStyle('G1') },
+  { code: 'G2', label: 'G2 低供', style: makeFiveGLegendStyle('G2') },
+  { code: 'G3', label: 'G3 远郊', style: makeFiveGLegendStyle('G3') },
+  { code: 'G4', label: 'G4 达标', style: makeFiveGLegendStyle('G4') },
+  { code: 'G5', label: 'G5 充裕', style: makeFiveGLegendStyle('G5') },
+  { code: 'G0', label: 'G0 待核', style: makeFiveGLegendStyle('G0') },
+]
+
+const SITE_BLANK_LEGEND_ITEMS = [
+  { code: 'G1', label: '优先空白', style: makeFiveGLegendStyle('G1') },
+  { code: 'G2', label: '高需低供', style: makeFiveGLegendStyle('G2') },
+  { code: 'G3', label: '远郊盲区', style: makeFiveGLegendStyle('G3') },
+  { code: 'dimmed', label: '其余已覆盖', style: { backgroundColor: 'rgba(241, 245, 249, 0.72)', borderColor: '#cbd5e1', borderStyle: 'solid' } },
+]
+
+const SITE_COVERAGE_LEGEND_ITEMS = [
+  { key: 'existing', label: '既有覆盖', style: { backgroundColor: SITE_HEX_COLORS.existing_covered.fill, borderColor: SITE_HEX_COLORS.existing_covered.stroke } },
+  { key: 'newly', label: '新增覆盖', style: { backgroundColor: SITE_HEX_COLORS.newly_covered.fill, borderColor: SITE_HEX_COLORS.newly_covered.stroke } },
+  { key: 'uncovered', label: '仍未覆盖', style: { backgroundColor: SITE_HEX_COLORS.uncovered.fill, borderColor: SITE_HEX_COLORS.uncovered.stroke } },
+]
 
 const props = defineProps({
   activeTab: {
@@ -262,6 +304,14 @@ const helpMenuOpen = ref(false)
 const helpMenuRef = ref(null)
 const serviceLegendCollapsed = ref(true)
 
+watch(
+  () => props.activeTab,
+  (tab) => {
+    if (tab === 'sites') serviceLegendCollapsed.value = false
+  },
+  { immediate: true },
+)
+
 // 【状态区 2：高德官方多套底图与全城 3D 建筑楼块状态】
 const basemapVisible = ref(true)
 const basemapStyle = ref(DEFAULT_BASEMAP_STYLE)
@@ -438,10 +488,13 @@ demandLayers = useDemandMapLayers({
   demandWhatIfDegradedIds: () => props.demandWhatIfDegradedIds,
   isServiceGridCoverageActive: () => isMonitoringTab.value && serviceLayers?.serviceActiveMode?.value === 'grid_coverage',
   getServiceGridCoverageAccess: () => props.stationLoads?.twoStepAccess ?? null,
-  getServiceGridAvgQueueById: () => serviceGridAvgQueueById.value,
   getServiceGridMetric: () => serviceLayers?.serviceGridMetric?.value || 'sat',
   getSelectedServiceGridId: () => serviceLayers?.selectedServiceGridId?.value || '',
-  onSelectServiceGrid: gid => serviceLayers?.selectServiceGrid?.(gid),
+  onSelectServiceGrid: gid => {
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
+    if (now - (serviceLayers?.getLastStationClickTimestamp?.() || 0) < 80) return
+    serviceLayers?.selectServiceGrid?.(gid)
+  },
   fitDistrictBounds,
   emitSelectGrid: summary => emit('select-grid', summary),
   updateSelectedGridProjection,
@@ -643,29 +696,12 @@ const {
   setRoadLayerVisible,
   toggleRoadLayerVisibility,
   setServiceGridMetric,
+  setGaugeFilterStationIds,
+  setHoveredServiceStationId,
   selectServiceGrid,
   setVoronoiBasis,
   setServiceStageRing,
 } = serviceLayers
-
-const serviceGridAvgQueueById = computed(() => {
-  const mapOut = new Map()
-  const access = props.stationLoads?.twoStepAccess
-  if (!(access?.gridById instanceof Map)) return mapOut
-  const stations = serviceStationSummary.value.stations || []
-  for (const gid of access.gridById.keys()) {
-    const detail = buildServiceGridCoverageDetail({
-      gridId: gid,
-      twoStepAccess: access,
-      stationLoads: props.stationLoads,
-      stations,
-    })
-    if (detail && detail.avgQueueMinutes != null) {
-      mapOut.set(gid, detail.avgQueueMinutes)
-    }
-  }
-  return mapOut
-})
 
 const selectedServiceGridDetail = computed(() => {
   if (!isMonitoringTab.value || serviceActiveMode.value !== 'grid_coverage') return null
@@ -681,6 +717,9 @@ const selectedServiceGridDetail = computed(() => {
     twoStepAccess: props.stationLoads?.twoStepAccess ?? null,
     stationLoads: props.stationLoads,
     stations: serviceStationSummary.value.stations || [],
+    demandSnapshot: siteAnalysis.value?.demandSnapshot ?? demandSnapshot.value ?? null,
+    activeHour: props.activeHour,
+    metric: serviceGridMetric.value,
     hexSummary,
   })
 })
@@ -1013,6 +1052,24 @@ const gridOriginTooltip = computed(() => {
 const showServiceGridLegendBar = computed(
   () => isMonitoringTab.value && serviceActiveMode.value === 'grid_coverage',
 )
+
+const showServicePartitionLegendBar = computed(
+  () => isMonitoringTab.value && serviceActiveMode.value === 'partition',
+)
+
+const showSitesOverlayLegendBar = computed(
+  () => isSitesTab.value && !is3DMode.value,
+)
+
+const showTopSecondLegendBar = computed(
+  () => showServiceGridLegendBar.value || showServicePartitionLegendBar.value || showSitesOverlayLegendBar.value,
+)
+
+const servicePartitionLegendTitle = computed(() => (
+  voronoiBasis.value === 'capability'
+    ? '单站 15 分钟含排队（离线）· 承载压力'
+    : `单站 ${props.travelTimeMinutes} 分钟纯车程 · 承载压力`
+))
 
 const serviceGridLegendItems = computed(
   () => SERVICE_GRID_COVERAGE_LEGENDS[serviceGridMetric.value] || SERVICE_GRID_COVERAGE_LEGENDS.sat,
@@ -1970,6 +2027,8 @@ defineExpose({
   setRoadLayerVisible,
   toggleRoadLayerVisibility,
   setServiceGridMetric,
+  setServiceGaugeFilter: setGaugeFilterStationIds,
+  highlightServiceStation: setHoveredServiceStationId,
   selectServiceGrid,
   setVoronoiBasis,
   setServiceStageRing,
@@ -2103,7 +2162,11 @@ onMounted(async () => {
     map.on('mousemove', handleMeasureMouseMove)
     map.on('dblclick', handleMeasureDblClick)
 
-    if (isInboxTab.value) {
+    if (isMonitoringTab.value || isInboxTab.value) {
+      if (isMonitoringTab.value) {
+        savedDemandHexVisible = hexGridVisible.value
+        hexGridVisible.value = false
+      }
       stationsVisible.value = true
     }
     if (!isSitesTab.value && !isInboxTab.value) {
@@ -2443,10 +2506,11 @@ onBeforeUnmount(() => {
         <div v-else-if="showDemandScale && !props.demandCurtainOpen" class="atlas-top-pill atlas-top-primary demand-scale-guide" role="group" aria-label="需求分析地图图例">
           <template v-if="props.demandMapMetric === 'gap'">
             <strong>供需缺口</strong>
-            <span class="demand-cat-chip"><i style="background:#ea580c"></i>G1 盲区</span>
-            <span class="demand-cat-chip"><i style="background:#f59e0b"></i>G2 低供</span>
-            <span class="demand-cat-chip"><i style="background:#16a34a"></i>G4 达标</span>
-            <span class="demand-cat-chip"><i style="background:#cbd5e1"></i>G0/低需</span>
+            <span
+              v-for="item in DEMAND_GAP_LEGEND_ITEMS"
+              :key="`dg-${item.code}`"
+              class="demand-cat-chip"
+            ><i :style="item.style"></i>{{ item.label }}</span>
             <span class="demand-scale-scenario">{{ props.demandGapSummary?.scopeLabel || demandScaleScenario }}</span>
           </template>
           <template v-else-if="props.demandMapMetric === 'charge_mix'">
@@ -2468,13 +2532,13 @@ onBeforeUnmount(() => {
           </template>
         </div>
 
-        <!-- 第二条悬浮条：网格保障图例置顶到此处，与上方切换条保持间距；有跨模块定位格时精简合并展示 -->
+        <!-- 第二条悬浮条：所有非 POI 图层图例（网格保障 / 单站承载压力 / 选址缺口与缓冲区 / 老站分流）统一置顶到此 -->
         <div
-          v-if="showServiceGridLegendBar || activeGridOrigin"
+          v-if="showTopSecondLegendBar || activeGridOrigin"
           class="atlas-top-pill atlas-second-bar"
           :class="{ 'grid-origin-pill': Boolean(activeGridOrigin) }"
           role="group"
-          :aria-label="showServiceGridLegendBar ? '网格保障图例与网格定位' : '跨模块需求网格定位'"
+          :aria-label="showTopSecondLegendBar ? '图层图例与网格定位' : '跨模块需求网格定位'"
         >
           <div v-if="showServiceGridLegendBar" class="sgm-inline-legend" aria-label="网格保障着色图例">
             <span
@@ -2492,13 +2556,66 @@ onBeforeUnmount(() => {
             </span>
           </div>
 
+          <div v-else-if="showServicePartitionLegendBar" class="sgm-inline-legend" :title="servicePartitionLegendTitle" aria-label="单站服务区承载压力图例">
+            <span v-for="tier in VORONOI_LOAD_TIERS" :key="tier.key" class="sgm-legend-chip">
+              <i
+                class="sgm-legend-swatch"
+                :style="{
+                  backgroundColor: tier.color,
+                  borderColor: tier.stroke,
+                  borderStyle: tier.key === 'unknown' ? 'dashed' : 'solid',
+                }"
+                aria-hidden="true"
+              ></i>
+              <span>{{ tier.label }}</span>
+            </span>
+          </div>
+
+          <div v-else-if="showSitesOverlayLegendBar" class="sgm-inline-legend" aria-label="新增选址六边形片区与连线图例">
+            <template v-if="siteDisplayedMode === 'coverage_gain'">
+              <span
+                v-for="item in SITE_COVERAGE_LEGEND_ITEMS"
+                :key="`sc-${item.key}`"
+                class="sgm-legend-chip"
+              ><i class="service-legend-swatch" :style="item.style" aria-hidden="true"></i><span>{{ item.label }}</span></span>
+            </template>
+            <template v-else-if="siteDisplayedMode === 'blank_spots'">
+              <span
+                v-for="item in SITE_BLANK_LEGEND_ITEMS"
+                :key="`sb-${item.code}`"
+                class="sgm-legend-chip"
+              ><i class="service-legend-swatch" :style="item.style" aria-hidden="true"></i><span>{{ item.label }}</span></span>
+              <span class="pill-divider sgm-mini-divider" aria-hidden="true"></span>
+              <span class="sgm-legend-chip"><i class="service-legend-swatch is-atlas-buffer" aria-hidden="true"></i><span>缓冲圆</span></span>
+              <span class="sgm-legend-chip"><i class="service-legend-swatch is-atlas-buildable" aria-hidden="true"></i><span>可建区</span></span>
+            </template>
+            <template v-else>
+              <span class="sgm-legend-chip"><i class="service-legend-swatch" style="background:rgba(234,88,12,0.34);border-color:#c2410c" aria-hidden="true"></i><span>G1 高需盲区</span></span>
+              <span class="sgm-legend-chip"><i class="service-legend-swatch" style="background:rgba(245,158,11,0.32);border-color:#b45309" aria-hidden="true"></i><span>G2 高需低供</span></span>
+              <span class="sgm-legend-chip"><i class="service-legend-swatch" style="background:rgba(148,163,184,0.22);border-color:#64748b" aria-hidden="true"></i><span>G3 低需（参考）</span></span>
+              <span class="sgm-legend-chip"><i class="service-legend-swatch" style="background:rgba(52,211,153,0.18);border-color:#059669" aria-hidden="true"></i><span>G4/G5 已够用</span></span>
+            </template>
+            <span class="pill-divider sgm-mini-divider" aria-hidden="true"></span>
+            <span class="sgm-legend-chip" title="老站负荷降 ≥14% 或排队降 ≥3 分钟"><i class="rl-line is-strong" aria-hidden="true"></i><span>强减压</span></span>
+            <span class="sgm-legend-chip" title="老站负荷降 ≥8% 或排队降 ≥1 分钟"><i class="rl-line is-medium" aria-hidden="true"></i><span>中减压</span></span>
+          </div>
+
+          <template v-if="isMonitoringTab && roadLayerVisible">
+            <span class="pill-divider sgm-mini-divider" aria-hidden="true"></span>
+            <div class="sgm-inline-legend" aria-label="情景路况图例">
+              <span class="sgm-legend-chip"><i class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.smooth.color }" aria-hidden="true"></i><span>畅通</span></span>
+              <span class="sgm-legend-chip"><i class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.slow.color }" aria-hidden="true"></i><span>缓行</span></span>
+              <span class="sgm-legend-chip"><i class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.congested.color }" aria-hidden="true"></i><span>拥堵</span></span>
+            </div>
+          </template>
+
           <span
-            v-if="showServiceGridLegendBar && activeGridOrigin"
+            v-if="showTopSecondLegendBar && activeGridOrigin"
             class="pill-divider"
             aria-hidden="true"
           ></span>
 
-          <template v-if="activeGridOrigin">
+          <div v-if="activeGridOrigin" class="grid-origin-actions">
             <strong class="grid-origin-label" :title="gridOriginTooltip">需求格 {{ activeGridOrigin.gridId }}</strong>
             <button type="button" class="voronoi-seg-btn" @click="focusGridOrigin">定位</button>
             <button
@@ -2510,7 +2627,7 @@ onBeforeUnmount(() => {
             >按格中心圈选</button>
             <button type="button" class="voronoi-seg-btn" @click="emit('return-to-demand-grid')">返回需求分析</button>
             <button type="button" class="voronoi-seg-btn grid-origin-close" aria-label="清除网格定位" @click="emit('clear-demand-grid-origin')">×</button>
-          </template>
+          </div>
         </div>
       </div>
 
@@ -2520,7 +2637,7 @@ onBeforeUnmount(() => {
         class="felt-measure-hud"
         :class="{
           'is-top-slot': isDemandTab && !showDemandScale,
-          'is-after-grid-origin': Boolean(activeGridOrigin) || showServiceGridLegendBar,
+          'is-after-grid-origin': Boolean(activeGridOrigin) || showTopSecondLegendBar,
           'is-after-demand-scale': showDemandScale && !activeGridOrigin,
         }"
         role="status"
@@ -2761,105 +2878,33 @@ onBeforeUnmount(() => {
               <span>区外 / 待核 ({{ serviceStationSummary.counts.review }})</span>
             </button>
           </div>
-
-          <template v-if="serviceActiveMode === 'partition'">
-            <span class="service-legend-divider" aria-hidden="true"></span>
-            <div class="service-legend-section">
-              <span class="service-legend-title">
-                {{ voronoiBasis === 'capability' ? '单站 15 分钟含排队（离线）· 承载压力' : `单站 ${props.travelTimeMinutes} 分钟纯车程 · 承载压力` }}
-              </span>
-              <span v-for="tier in VORONOI_LOAD_TIERS" :key="tier.key" class="service-legend-entry">
-                <span
-                  class="service-legend-swatch"
-                  :style="{
-                    backgroundColor: tier.color,
-                    borderColor: tier.stroke,
-                    borderStyle: tier.key === 'unknown' ? 'dashed' : 'solid',
-                  }"
-                ></span>
-                <span>{{ tier.label }}</span>
-              </span>
-            </div>
-          </template>
-
-          <template v-if="roadLayerVisible">
-            <span class="service-legend-divider" aria-hidden="true"></span>
-            <div class="service-legend-section">
-              <span class="service-legend-title">情景路况（TTI）</span>
-              <span class="service-legend-entry">
-                <span class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.smooth.color }"></span>
-                <span>畅通</span>
-              </span>
-              <span class="service-legend-entry">
-                <span class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.slow.color }"></span>
-                <span>缓行</span>
-              </span>
-              <span class="service-legend-entry">
-                <span class="service-legend-line" :style="{ backgroundColor: ROAD_CONGESTION_STATUS.congested.color }"></span>
-                <span>拥堵</span>
-              </span>
-            </div>
-          </template>
         </template>
 
         <template v-else-if="!serviceLegendCollapsed && isSitesTab">
-          <div v-if="siteDisplayedMode === 'coverage_gain'" class="service-legend-section">
-            <span class="service-legend-title">10分覆盖状态</span>
-            <span class="service-legend-entry">
-              <span class="service-legend-swatch is-site-existing"></span>
-              <span>既有覆盖</span>
-            </span>
-            <span class="service-legend-entry">
-              <span class="service-legend-swatch is-site-newly"></span>
-              <span>新增覆盖</span>
-            </span>
-            <span class="service-legend-entry">
-              <span class="service-legend-swatch is-site-uncovered"></span>
-              <span>仍未覆盖</span>
-            </span>
-          </div>
-          <div v-else class="service-legend-section">
-            <span class="service-legend-title">供需缺口</span>
-            <span class="service-legend-entry">
-              <span class="service-legend-swatch is-gap-critical"></span>
-              <span>优先空白</span>
-            </span>
-            <span class="service-legend-entry">
-              <span class="service-legend-swatch is-gap-underserved"></span>
-              <span>高需弱覆盖</span>
-            </span>
-            <span class="service-legend-entry">
-              <span class="service-legend-swatch is-gap-fringe"></span>
-              <span>远郊盲区</span>
-            </span>
-            <span class="service-legend-entry">
-              <span class="service-legend-swatch is-gap-served"></span>
-              <span>服务已覆盖</span>
-            </span>
-          </div>
-
-          <span class="service-legend-divider" aria-hidden="true"></span>
-
-          <div class="service-legend-section">
-            <span class="service-legend-title">Atlas 缓冲区</span>
-            <span class="service-legend-entry">
-              <span class="service-legend-swatch is-atlas-buffer"></span>
-              <span>适宜性缓冲圆</span>
-            </span>
-            <span class="service-legend-entry">
-              <span class="service-legend-swatch is-atlas-buildable"></span>
-              <span>可建设区域</span>
-            </span>
-          </div>
-
-          <span class="service-legend-divider" aria-hidden="true"></span>
-
-          <div class="service-legend-section">
-            <span class="service-legend-title">老站分流影响</span>
-            <div class="relief-legend-inline">
-              <span class="rl-item"><i class="rl-line is-strong"></i>强</span>
-              <span class="rl-item"><i class="rl-line is-medium"></i>中</span>
-              <span class="rl-item"><i class="rl-line is-mild"></i>轻</span>
+          <div class="service-legend-section sites-legend-wrap">
+            <div class="sites-legend-group">
+              <div class="sites-legend-cols">
+                <span class="service-legend-entry">
+                  <span class="service-legend-dot" style="background-color:#2563eb"></span>
+                  <span>补盲新建</span>
+                </span>
+                <span class="service-legend-entry">
+                  <span class="service-legend-dot" style="background-color:#d97706"></span>
+                  <span>分流 / 加枪</span>
+                </span>
+                <span class="service-legend-entry">
+                  <span class="legend-kv-badge" style="background:#9333ea" aria-hidden="true"><svg viewBox="0 0 12 12" width="9" height="9" fill="none"><path d="M7 1 2.8 7H6l-.6 4L9.2 5H6l1-4Z" fill="currentColor"/></svg></span>
+                  <span>220kV 变电站</span>
+                </span>
+                <span class="service-legend-entry">
+                  <span class="legend-kv-badge" style="background:#d97706" aria-hidden="true"><svg viewBox="0 0 12 12" width="9" height="9" fill="none"><path d="M7 1 2.8 7H6l-.6 4L9.2 5H6l1-4Z" fill="currentColor"/></svg></span>
+                  <span>110kV 变电站</span>
+                </span>
+                <span class="service-legend-entry">
+                  <span class="legend-kv-badge" style="background:#0284c7" aria-hidden="true"><svg viewBox="0 0 12 12" width="9" height="9" fill="none"><path d="M7 1 2.8 7H6l-.6 4L9.2 5H6l1-4Z" fill="currentColor"/></svg></span>
+                  <span>35/10kV 变电站</span>
+                </span>
+              </div>
             </div>
           </div>
         </template>
@@ -3764,10 +3809,53 @@ onBeforeUnmount(() => {
   z-index: 24;
   border: 1px solid var(--felt-border, rgba(15, 23, 42, 0.09));
   border-radius: 14px;
-  background: var(--felt-surface, rgba(252, 253, 255, 0.82));
+  background: var(--felt-surface, rgba(252, 253, 255, 0.92));
   backdrop-filter: var(--felt-blur, blur(20px) saturate(170%));
   -webkit-backdrop-filter: var(--felt-blur, blur(20px) saturate(170%));
-  box-shadow: var(--felt-shadow, 0 8px 24px rgba(15, 23, 42, 0.08));
+  box-shadow: var(--felt-shadow, 0 8px 24px rgba(15, 23, 42, 0.1));
+}
+
+.service-legend-bar.is-atlas-legend.is-sites-sidebar:not(.is-collapsed) {
+  min-width: 244px;
+  max-width: 312px;
+  padding: 10px 12px;
+  max-height: calc(100vh - 170px);
+  overflow-y: auto;
+}
+
+.sites-legend-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sites-legend-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sites-legend-cols {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 10px;
+}
+
+.sites-legend-cols .service-legend-entry {
+  white-space: nowrap;
+}
+
+.legend-kv-badge {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  color: #ffffff;
+  font-size: 9px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
 }
 
 .service-legend-bar.is-atlas-legend.is-sites-sidebar.is-collapsed {
@@ -3867,9 +3955,19 @@ onBeforeUnmount(() => {
   min-height: 32px;
   padding: 4px 10px;
   gap: 8px;
+  flex-direction: row;
   flex-wrap: nowrap;
+  max-width: 100%;
   font-size: 11px;
   color: var(--text-primary, #111827);
+}
+
+.grid-origin-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
 }
 
 .grid-origin-pill {
@@ -4803,21 +4901,6 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 
-.service-legend-swatch.is-site-existing {
-  background: #a7d7c5;
-  border: 1px solid #46826d;
-}
-
-.service-legend-swatch.is-site-newly {
-  background: #7ea8f8;
-  border: 1px solid #2563eb;
-}
-
-.service-legend-swatch.is-site-uncovered {
-  background: #edd59f;
-  border: 1px solid #b07d2b;
-}
-
 .service-legend-swatch.is-site-dim {
   background: rgba(203, 213, 225, 0.55);
   border: 1px solid #94a3b8;
@@ -4894,6 +4977,15 @@ onBeforeUnmount(() => {
   transition: transform 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
 }
 
+:deep(.site-cand-pin-wrap.is-expand .site-cand-circle) {
+  background: #d97706;
+  box-shadow: 0 3px 10px rgba(217, 119, 6, 0.36);
+}
+
+:deep(.site-cand-pin-wrap.is-expand.is-focused .site-cand-circle) {
+  box-shadow: 0 0 0 4px rgba(217, 119, 6, 0.28), 0 3px 10px rgba(217, 119, 6, 0.45);
+}
+
 :deep(.site-cand-pin-wrap.is-focused .site-cand-circle) {
   box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.28), 0 3px 10px rgba(37, 99, 235, 0.45);
   transform: scale(1.08);
@@ -4948,14 +5040,21 @@ onBeforeUnmount(() => {
 }
 
 :deep(.site-cand-tag) {
+  position: absolute;
+  top: calc(100% + 2px);
+  left: 50%;
+  transform: translateX(-50%);
   background: rgba(255, 255, 255, 0.96);
   color: #1e293b;
   border: 1px solid #cbd5e1;
-  border-radius: 6px;
-  padding: 2px 7px;
-  font-size: 10.5px;
-  font-weight: 600;
-  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.12);
+  border-radius: 999px;
+  padding: 0.5px 5px;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.14);
+  pointer-events: none;
 }
 
 :deep(.site-cand-pin-wrap.is-focused .site-cand-tag) {
@@ -5015,6 +5114,42 @@ onBeforeUnmount(() => {
   font-weight: 700;
 }
 
+:deep(.site-blank-pin .sbp-pins) {
+  font-style: normal;
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #1d4ed8;
+  border-left: 1px solid rgba(148, 163, 184, 0.55);
+  padding-left: 4px;
+  margin-left: 1px;
+}
+
+:deep(.site-blank-pin.is-focused .sbp-pins),
+:deep(.site-blank-pin:hover .sbp-pins) {
+  border-left-color: rgba(255, 255, 255, 0.55);
+  color: #ffffff;
+}
+
+:deep(.site-gap-link-label) {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.96);
+  border: 1.2px solid #ea580c;
+  color: #c2410c;
+  font-size: 10px;
+  font-weight: 700;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  box-shadow: 0 2px 6px rgba(234, 88, 12, 0.2);
+  pointer-events: none;
+}
+
+:deep(.site-gap-link-label.is-custom) {
+  border-color: #2563eb;
+  color: #1d4ed8;
+  box-shadow: 0 2px 6px rgba(37, 99, 235, 0.2);
+}
+
 :deep(.site-blank-pin.is-underserved) {
   border-color: #d97706;
   color: #92400e;
@@ -5036,26 +5171,6 @@ onBeforeUnmount(() => {
 :deep(.site-blank-pin.is-focused strong),
 :deep(.site-blank-pin:hover strong) {
   color: #ffffff;
-}
-
-.service-legend-swatch.is-gap-critical {
-  background: rgba(251, 146, 60, 0.55);
-  border-color: #ea580c;
-}
-
-.service-legend-swatch.is-gap-underserved {
-  background: rgba(251, 191, 36, 0.42);
-  border-color: #d97706;
-}
-
-.service-legend-swatch.is-gap-fringe {
-  background: rgba(203, 213, 225, 0.5);
-  border-color: #94a3b8;
-}
-
-.service-legend-swatch.is-gap-served {
-  background: rgba(226, 232, 240, 0.4);
-  border-color: #cbd5e1;
 }
 
 .service-legend-swatch.is-atlas-buffer {
@@ -5370,15 +5485,20 @@ onBeforeUnmount(() => {
 .sgm-inline-legend {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   white-space: nowrap;
+}
+
+.sgm-mini-divider {
+  height: 12px;
+  margin-inline: 2px;
 }
 
 .sgm-legend-chip {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  font-size: 11px;
+  gap: 3px;
+  font-size: 10.5px;
   line-height: 1.2;
   color: var(--text-secondary, #334155);
   white-space: nowrap;

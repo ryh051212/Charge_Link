@@ -244,3 +244,24 @@ test('回归 · 2 枪小站高负荷不再被 Math.max(2) 放大到高于时段�
   })
   assert.equal(tinyDemand.queueVehicles, 0)
 })
+
+test('回归 · 低负荷站部分封枪后仍低于排队门槛时，不得强造 3 分钟排队', () => {
+  const base = estimateQueueWaitMinutes({
+    isOpen: true, statusKey: 'available', currentLoadPct: 15, dcGuns: 20, acGuns: 0,
+  })
+  const impacted = applyOperationalImpactToQueue(base, {
+    ops: { fullStationSealed: false, serviceAffected: true, totalGuns: 20, sealedGuns: 1, serviceCapacityFactor: 19 / 20 },
+    effectiveLoadPct: 15.8,
+  })
+  assert.equal(impacted.estimatedMinutes, 0)
+  assert.equal(impacted.level, 'smooth')
+  assert.equal(impacted.queueVehicles, 0)
+  assert.match(impacted.detail, /封锁 1\/20 枪/)
+
+  const crossed = applyOperationalImpactToQueue(base, {
+    ops: { fullStationSealed: false, serviceAffected: true, totalGuns: 20, sealedGuns: 10, serviceCapacityFactor: 0.5 },
+    effectiveLoadPct: 78,
+  })
+  assert.ok(crossed.estimatedMinutes > 0)
+  assert.equal(crossed.level, 'busy')
+})

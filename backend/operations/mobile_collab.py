@@ -14,7 +14,7 @@ from pathlib import Path
 import threading
 from typing import Any
 
-from backend.error_reports_bridge import PROTOCOL_VERSION, is_task_row_id, now_iso
+from backend.operations.error_reports_bridge import PROTOCOL_VERSION, is_task_row_id, now_iso
 
 _collab_schema_lock = threading.Lock()
 _collab_schema_dsns: set[str] = set()

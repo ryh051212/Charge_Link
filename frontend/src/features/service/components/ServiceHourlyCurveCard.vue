@@ -10,6 +10,9 @@ import {
   buildService24hAnalytics,
   formatStationShortTitle,
 } from '../models/serviceLiveStatus.js'
+import { POLICY_THRESHOLDS } from '../models/serviceQueueModel.js'
+
+const PLAN_MANAGE_THRESHOLD_PCT = POLICY_THRESHOLDS.manageEnterPlanPct
 
 // 24 小时服务监控双形态模块（Kepler 底部悬浮时间轴 ⇄ 展开决策分析面板）：
 // 1. 默认收起为 52px 居中悬浮时间轴胶囊，含 24h 负荷微柱滑轨、3px 路网 TTI 拥堵色带、播放与日型切换，绝不挤压地图视野；
@@ -198,9 +201,66 @@ function yAtValue(value) {
 }
 
 const yAxisUnit = computed(() => {
-  if (metricMode.value === 'queue') return '分'
+  if (metricMode.value === 'queue') return analytics.value.isBlockingMetric ? '%' : '分'
   if (metricMode.value === 'price') return '元'
   return '%'
+})
+
+const isFourPeriodMode = computed(() => (
+  analytics.value.isAllPeriodLocked && Array.isArray(analytics.value.periodSummaryBars) && analytics.value.periodSummaryBars.length === 4
+))
+
+const fourPeriodBars = computed(() => {
+  if (!isFourPeriodMode.value) return []
+  const step = plotWidth.value / 4
+  const bw = Math.min(82, Math.max(38, step * 0.48))
+  const baselineY = PAD_TOP + plotHeight.value
+  return analytics.value.periodSummaryBars.map((item, idx) => {
+    const cx = PAD_LEFT + (idx + 0.5) * step
+    let rawVal = null
+    if (metricMode.value === 'load') rawVal = item.loadPct
+    else if (metricMode.value === 'queue') rawVal = item.isBlockingMetric ? item.blockingPct : item.queueMinutes
+    else rawVal = item.priceYuan
+    const hasVal = typeof rawVal === 'number' && Number.isFinite(rawVal)
+    const y = hasVal ? yAtValue(rawVal) : baselineY
+    const height = hasVal ? Math.max(3, baselineY - y) : 0
+    let tone = 'normal'
+    if (!item.isOpen) tone = 'closed'
+    else if (metricMode.value === 'queue') {
+      if (item.queueLevel === 'congested') tone = 'danger'
+      else if (item.queueLevel === 'busy' || item.queueLevel === 'mild') tone = 'warn'
+      else tone = 'teal'
+    } else if (metricMode.value === 'price') {
+      tone = 'sky'
+    } else {
+      tone = item.loadPct >= 100 ? 'danger' : (item.loadPct >= PLAN_MANAGE_THRESHOLD_PCT ? 'warn' : 'current')
+    }
+    const valueLabel = !hasVal
+      ? '待补'
+      : (metricMode.value === 'load'
+        ? `${rawVal.toFixed(1)}%`
+        : (metricMode.value === 'price'
+          ? `¥${rawVal.toFixed(2)}`
+          : (item.isBlockingMetric ? `${Math.round(rawVal)}%` : `${Math.round(rawVal)}分`)))
+    return {
+      ...item,
+      cx,
+      x: cx - bw / 2,
+      y,
+      width: bw,
+      height,
+      hasVal,
+      tone,
+      valueLabel,
+    }
+  })
+})
+
+const peakWindowLabel = computed(() => {
+  const win = analytics.value.peakWarningWindow
+  if (!win) return ''
+  if (win.label === '00:00–24:00') return '全天 00时–24时'
+  return `${win.isExceed ? '高峰' : '峰值'} ${win.label.replace(/:00/g, '时')}`
 })
 
 const yGridLines = computed(() => {
@@ -338,12 +398,17 @@ const activeReadoutText = computed(() => {
   const item = activeItem.value
   if (!item) return ''
   if (!item.isOpen) return `${item.label} · 非营业闭站`
-  const loadText = item.loadPct != null ? `负荷 ${item.loadPct.toFixed(1)}%` : item.loadStatusLabel
-  const queueText = item.queueMinutes === 0
-    ? '免排队'
-    : (item.queueMinutes != null ? `排队 ${item.queueMinutes}分` : '')
+  const loadText = item.loadPct != null ? `规划负荷 ${item.loadPct.toFixed(1)}%` : item.loadStatusLabel
+  const physText = item.physLoadPct != null ? `运行占用 ${item.physLoadPct.toFixed(1)}%` : ''
+  const queueText = item.isBlockingMetric
+    ? (item.blockingPct != null ? `满位风险 ${item.blockingPct.toFixed(1)}%` : '')
+    : (item.queueMinutes === 0
+      ? '免排队'
+      : (item.queueMinutes != null
+        ? (item.queueIsCapped ? `排队 ≥ ${item.queueMinutes}分` : `排队 ${item.queueMinutes}分`)
+        : ''))
   const priceText = item.priceYuan != null ? `¥${item.priceYuan.toFixed(2)}` : ''
-  return [item.label, loadText, item.loadSourceLabel, queueText, priceText].filter(Boolean).join(' · ')
+  return [item.label, loadText, physText, item.loadSourceLabel, queueText, priceText].filter(Boolean).join(' · ')
 })
 
 function commitHour(nextHour) {
@@ -503,7 +568,7 @@ onBeforeUnmount(() => {
           :class="{
             'is-active': item.hour === activeHour,
             'is-closed': !item.isOpen,
-            'is-exceed': item.isOpen && item.loadPct != null && item.loadPct >= 85,
+            'is-exceed': item.isOpen && item.loadPct != null && item.loadPct >= PLAN_MANAGE_THRESHOLD_PCT,
           }"
           :title="[item.label, formatScenarioLoad(item), item.loadSourceLabel].filter(Boolean).join(' · ')"
           @click="commitHour(item.hour)"
@@ -566,7 +631,7 @@ onBeforeUnmount(() => {
 
     <header class="curve-header">
       <div class="header-left">
-        <h2 class="curve-title">24h 情景</h2>
+        <h2 class="curve-title">{{ isFourPeriodMode ? '全时段 · 4 代表时段' : '24h 情景' }}</h2>
 
         <!-- 紧凑「单站 / 全区」范围切换（右侧抽屉已展示完整站名，顶栏去重留呼吸感） -->
         <div class="seg-group" role="group" aria-label="统计范围">
@@ -620,7 +685,7 @@ onBeforeUnmount(() => {
             <svg class="ctrl-sym" viewBox="0 0 14 14" fill="none" aria-hidden="true">
               <path d="M4.2 2h5.6M4.2 12h5.6M4.8 2v2c0 1.2 2.2 2.2 2.2 3s-2.2 1.8-2.2 3v2M9.2 2v2c0 1.2-2.2 2.2-2.2 3s2.2 1.8 2.2 3v2" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
             </svg>
-            <span>排队</span>
+            <span>{{ analytics.isBlockingMetric ? '满位风险' : '排队' }}</span>
           </button>
           <button
             type="button"
@@ -734,7 +799,7 @@ onBeforeUnmount(() => {
         </g>
 
         <!-- 单站非营业闭站灰带 -->
-        <g>
+        <g v-if="!isFourPeriodMode">
           <rect
             v-for="band in closedBands"
             :key="`cb-${band.hour}`"
@@ -746,22 +811,72 @@ onBeforeUnmount(() => {
           />
         </g>
 
-        <!-- 85% 警戒线（仅负荷视图） -->
-        <g v-if="metricMode === 'load'">
+        <!-- 4 代表时段聚合柱（全时段综合锁定态，绝不将单一均值摊平为 24 根同高柱） -->
+        <g v-if="isFourPeriodMode">
+          <line
+            v-if="metricMode === 'load'"
+            :x1="PAD_LEFT"
+            :x2="PAD_LEFT + plotWidth"
+            :y1="yAtValue(PLAN_MANAGE_THRESHOLD_PCT)"
+            :y2="yAtValue(PLAN_MANAGE_THRESHOLD_PCT)"
+            class="threshold-line"
+          />
+          <text
+            v-if="metricMode === 'load'"
+            :x="PAD_LEFT + plotWidth - 2"
+            :y="yAtValue(PLAN_MANAGE_THRESHOLD_PCT) - 4"
+            text-anchor="end"
+            class="threshold-label"
+          >
+            调控线 {{ PLAN_MANAGE_THRESHOLD_PCT }}%
+          </text>
+          <g v-for="bar in fourPeriodBars" :key="`p4-${bar.key}`">
+            <rect
+              :x="bar.x"
+              :y="bar.y"
+              :width="bar.width"
+              :height="bar.height"
+              rx="4"
+              class="hour-bar"
+              :class="[`is-${bar.tone}`]"
+            >
+              <title>{{ bar.label }}（{{ bar.rangeLabel }}）· {{ bar.valueLabel }}</title>
+            </rect>
+            <text
+              :x="bar.cx"
+              :y="Math.max(PAD_TOP + 10, bar.y - 5)"
+              text-anchor="middle"
+              class="axis-tick"
+            >
+              {{ bar.valueLabel }}
+            </text>
+            <text
+              :x="bar.cx"
+              :y="stageHeight - 4"
+              text-anchor="middle"
+              class="axis-tick"
+            >
+              {{ bar.label }} {{ bar.rangeLabel }}
+            </text>
+          </g>
+        </g>
+
+        <!-- 调控线（与单站抽屉、全时段视图统一复用 POLICY_THRESHOLDS.manageEnterPlanPct） -->
+        <g v-else-if="metricMode === 'load'">
           <line
             :x1="PAD_LEFT"
             :x2="PAD_LEFT + plotWidth"
-            :y1="yAtValue(85)"
-            :y2="yAtValue(85)"
+            :y1="yAtValue(PLAN_MANAGE_THRESHOLD_PCT)"
+            :y2="yAtValue(PLAN_MANAGE_THRESHOLD_PCT)"
             class="threshold-line"
           />
-          <text :x="PAD_LEFT + plotWidth - 2" :y="yAtValue(85) - 4" text-anchor="end" class="threshold-label">
-            警戒 85%
+          <text :x="PAD_LEFT + plotWidth - 2" :y="yAtValue(PLAN_MANAGE_THRESHOLD_PCT) - 4" text-anchor="end" class="threshold-label">
+            调控线 {{ PLAN_MANAGE_THRESHOLD_PCT }}%
           </text>
         </g>
 
         <!-- 24 小时柱体 -->
-        <g>
+        <g v-if="!isFourPeriodMode">
           <rect
             v-for="bar in chartBars"
             :key="`bar-${bar.hour}`"
@@ -776,20 +891,23 @@ onBeforeUnmount(() => {
         </g>
 
         <!-- 对照虚线（全区均值 / 工作日周末对比） -->
-        <path v-if="districtRefPath" :d="districtRefPath" fill="none" class="ref-dashed-line is-district" />
-        <path v-if="compareDayPath" :d="compareDayPath" fill="none" class="ref-dashed-line is-compare" />
+        <path v-if="!isFourPeriodMode && districtRefPath" :d="districtRefPath" fill="none" class="ref-dashed-line is-district" />
+        <path v-if="!isFourPeriodMode && compareDayPath" :d="compareDayPath" fill="none" class="ref-dashed-line is-compare" />
 
         <!-- 负荷实线轨迹 -->
-        <path
-          v-for="(seg, idx) in observedLoadPaths"
-          :key="`obs-${idx}`"
-          :d="seg"
-          fill="none"
-          class="observed-line"
-        />
+        <g v-if="!isFourPeriodMode">
+          <path
+            v-for="(seg, idx) in observedLoadPaths"
+            :key="`obs-${idx}`"
+            :d="seg"
+            fill="none"
+            class="observed-line"
+          />
+        </g>
 
         <!-- 当前时刻竖向引导线 -->
         <line
+          v-if="!isFourPeriodMode"
           :x1="xAtHour(activeHour)"
           :x2="xAtHour(activeHour)"
           :y1="PAD_TOP"
@@ -798,7 +916,7 @@ onBeforeUnmount(() => {
         />
 
         <!-- 底部 3px 路网 TTI 拥堵色带 -->
-        <g v-if="analytics.hasRoadTti">
+        <g v-if="!isFourPeriodMode && analytics.hasRoadTti">
           <rect
             v-for="cell in roadRibbonCells"
             :key="`rb-${cell.hour}`"
@@ -814,7 +932,7 @@ onBeforeUnmount(() => {
         </g>
 
         <!-- X 轴整点刻度 -->
-        <g>
+        <g v-if="!isFourPeriodMode">
           <text
             v-for="tick in xTicks"
             :key="`x-${tick.hour}`"
@@ -875,7 +993,7 @@ onBeforeUnmount(() => {
             <path d="M7 5.6v2.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
             <circle cx="7" cy="9.8" r="0.6" fill="currentColor" />
           </svg>
-          <span>{{ analytics.peakWarningWindow.isExceed ? '高峰' : '峰值' }} {{ analytics.peakWarningWindow.label.replace(/:00/g, '时') }}</span>
+          <span>{{ peakWindowLabel }}</span>
           <strong>{{ analytics.peakWarningWindow.maxLoadPct.toFixed(1) }}%</strong>
         </button>
       </div>

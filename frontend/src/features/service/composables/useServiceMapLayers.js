@@ -19,7 +19,6 @@ import {
   extractRoadFeatureScenarioView,
   extractStationVoronoiMetrics,
   isServiceStationMarkerVisible,
-  pickDefaultSingleVoronoiStationId,
   resolveVoronoiLoadStyle,
 } from '../models/serviceRoadNetwork.js'
 
@@ -54,12 +53,14 @@ export function useServiceMapLayers({
 }) {
   const serviceActiveMode = ref('partition') // 'partition'（单站服务区） | 'grid_coverage'（网格保障）
   const roadLayerVisible = ref(false) // S06 道路耗时独立图层开关，默认关闭，可任意叠加
-  const serviceGridMetric = ref('sat') // 'sat' | 'reachable' | 'queue'
+  const serviceGridMetric = ref('sat') // 'sat' | 'reachable'
   const selectedServiceGridId = ref('')
   const voronoiBasis = ref('travel_time') // 'travel_time' (S07 10min 纯车程) | 'capability' (S08 15min 含排队离线对照)
   const capabilityVoronoiAvailable = ref(true)
   const activeSingleVoronoiId = ref('')
   const visibleServiceStatusKeys = ref(['available', 'unavailable', 'review'])
+  const gaugeFilterStationIds = shallowRef(null) // 半圆环悬停/点击筛选的站点 ID 集合（null 表示不过滤）
+  const hoveredServiceStationId = ref('') // 网格保障抽屉悬停高亮的站点 ID
   const selectedRoadOsmId = ref('')
   const selectedServiceStationId = ref('')
 
@@ -78,6 +79,7 @@ export function useServiceMapLayers({
   let stationOverlayGroup = null
   let stationMarkerItems = []
   let selectedServiceHaloMarker = null
+  let hoveredServiceHaloMarker = null
   let roadOverlayGroup = null
   let roadPolylineItems = []
   let singleVoronoiOverlayGroup = null
@@ -178,12 +180,41 @@ export function useServiceMapLayers({
     map.add(selectedServiceHaloMarker)
   }
 
+  function syncHoveredServiceHalo() {
+    const map = getMap()
+    const AMapRef = getAMap()
+    if (!map || !AMapRef) return
+    if (hoveredServiceHaloMarker) {
+      map.remove(hoveredServiceHaloMarker)
+      hoveredServiceHaloMarker = null
+    }
+    const hid = hoveredServiceStationId.value
+    if (!isMonitoringTab.value || !hid || !stationsVisible.value) return
+    const station = serviceStationSummary.value.stations.find(item => String(item.id) === hid) || null
+    if (!station) return
+    const gcj02 = toMapCoordinate([station.lng, station.lat], 'street')
+    hoveredServiceHaloMarker = new AMapRef.CircleMarker({
+      center: gcj02,
+      radius: 15,
+      fillColor: '#2563eb',
+      fillOpacity: 0.22,
+      strokeColor: darkTheme() ? '#60a5fa' : '#1d4ed8',
+      strokeWeight: 2.5,
+      strokeOpacity: 0.96,
+      zIndex: 82,
+      bubble: true,
+    })
+    map.add(hoveredServiceHaloMarker)
+  }
+
   function syncStationMarkerStyles() {
     const monitoring = isMonitoringTab.value
     const inbox = Boolean(isInboxTab?.value)
     const sites = isSitesTab.value
     const sitesHasBuffer = Boolean(getSiteSelectionContext()?.hasSavedRange)
     const visibleStatusKeys = visibleServiceStatusKeys.value
+    const gaugeFilter = gaugeFilterStationIds.value
+    const hoveredSid = hoveredServiceStationId.value
     const dark = Boolean(darkTheme())
     const primaryStationFill = dark ? '#d91b6b' : '#2563eb'
     const inboxStationFill = dark ? '#5e8cff' : '#2554c7'
@@ -231,23 +262,27 @@ export function useServiceMapLayers({
       }
       if (monitoring) {
         const status = classifyServiceStation(item.feature)
+        const isHovered = Boolean(hoveredSid && item.stationId === hoveredSid)
         const isHighlightedSingle = serviceActiveMode.value === 'partition'
           && activeSingleVoronoiStationId.value === item.stationId
         const markerFill = dark && status.key === 'available' ? primaryStationFill : status.color
         item.marker.setOptions({
-          radius: isHighlightedSingle ? 7.5 : (status.key === 'available' ? 6 : 5.5),
+          radius: isHovered ? 9.2 : (isHighlightedSingle ? 7.5 : (status.key === 'available' ? 6 : 5.5)),
           fillColor: markerFill,
-          fillOpacity: 0.95,
-          strokeColor: isHighlightedSingle ? (dark ? '#10e8a0' : '#0f172a') : primaryStationStroke,
-          strokeWeight: isHighlightedSingle ? 2.2 : 1.7,
-          zIndex: isHighlightedSingle ? 64 : (status.key === 'unavailable' ? 62 : 60),
+          fillOpacity: isHovered ? 1 : 0.95,
+          strokeColor: isHovered
+            ? (dark ? '#f8fafc' : '#0f172a')
+            : (isHighlightedSingle ? (dark ? '#10e8a0' : '#0f172a') : primaryStationStroke),
+          strokeWeight: isHovered ? 2.6 : (isHighlightedSingle ? 2.2 : 1.7),
+          zIndex: isHovered ? 84 : (isHighlightedSingle ? 64 : (status.key === 'unavailable' ? 62 : 60)),
           cursor: 'pointer',
           bubble: Boolean(activeMeasureTool()),
         })
-        const shouldShow = stationsVisible.value && isServiceStationMarkerVisible(item.stationId, status.key, {
+        const passesGauge = !(gaugeFilter instanceof Set) || gaugeFilter.has(item.stationId)
+        const shouldShow = stationsVisible.value && (isHovered || (passesGauge && isServiceStationMarkerVisible(item.stationId, status.key, {
           visibleStatusKeys,
           hiddenStationIds: [],
-        })
+        })))
         if (shouldShow) item.marker.show()
         else item.marker.hide()
       } else {
@@ -266,6 +301,7 @@ export function useServiceMapLayers({
       }
     }
     syncSelectedServiceHalo(selectedServiceStation.value)
+    syncHoveredServiceHalo()
   }
 
   function handleStationMarkerClick(stationId) {
@@ -273,6 +309,8 @@ export function useServiceMapLayers({
     const allowClick = isMonitoringTab.value || Boolean(isInboxTab?.value)
     if (!allowClick || !stationId) return
     lastStationClickTimestamp = typeof performance !== 'undefined' ? performance.now() : Date.now()
+    selectedServiceGridId.value = ''
+    hoveredServiceStationId.value = ''
     selectedServiceStationId.value = stationId
     if (isMonitoringTab.value) {
       const metrics = extractStationVoronoiMetrics(serviceVoronoiPayload.value, stationId)
@@ -294,6 +332,8 @@ export function useServiceMapLayers({
 
   function focusServiceStation(station) {
     if (!station) return
+    selectedServiceGridId.value = ''
+    hoveredServiceStationId.value = ''
     selectedServiceStationId.value = station.id
     const metrics = extractStationVoronoiMetrics(serviceVoronoiPayload.value, station.id)
     if (metrics?.hasVoronoiRegion || metrics?.hasServiceArea) {
@@ -636,11 +676,7 @@ export function useServiceMapLayers({
   }
 
   function refreshSingleVoronoiAfterLoad() {
-    const payload = serviceVoronoiPayload.value
-    if (!payload) return
-    if (!activeSingleVoronoiId.value) {
-      activeSingleVoronoiId.value = pickDefaultSingleVoronoiStationId(payload)
-    }
+    if (!serviceVoronoiPayload.value) return
     syncVoronoiVisibility()
   }
 
@@ -862,6 +898,7 @@ export function useServiceMapLayers({
       clearSelectedServiceStation()
     } else {
       selectedServiceGridId.value = ''
+      hoveredServiceStationId.value = ''
     }
   }
 
@@ -878,11 +915,27 @@ export function useServiceMapLayers({
   }
 
   function setServiceGridMetric(nextMetric) {
-    serviceGridMetric.value = nextMetric === 'reachable' || nextMetric === 'queue' ? nextMetric : 'sat'
+    serviceGridMetric.value = nextMetric === 'reachable' ? nextMetric : 'sat'
+  }
+
+  function setGaugeFilterStationIds(stationIds) {
+    gaugeFilterStationIds.value = stationIds instanceof Set ? stationIds : null
+  }
+
+  function setHoveredServiceStationId(stationOrId) {
+    const next = typeof stationOrId === 'string'
+      ? stationOrId
+      : (stationOrId?.stationId ?? stationOrId?.id ?? '')
+    hoveredServiceStationId.value = next ? String(next) : ''
   }
 
   function selectServiceGrid(gridId) {
-    selectedServiceGridId.value = gridId ? String(gridId) : ''
+    const nextId = gridId ? String(gridId) : ''
+    if (nextId) {
+      clearSelectedServiceStation()
+    }
+    hoveredServiceStationId.value = ''
+    selectedServiceGridId.value = nextId
   }
 
   function setVoronoiBasis(nextBasis) {
@@ -920,12 +973,15 @@ export function useServiceMapLayers({
   watch([
     ...layerInputs,
     visibleServiceStatusKeys,
+    gaugeFilterStationIds,
+    hoveredServiceStationId,
     () => isSitesTab.value && Boolean(getSiteSelectionContext()?.hasSavedRange),
   ], syncStationMarkerStyles, { flush: 'post' })
 
   watch(
     [() => selectedServiceStation.value?.id || '', () => Boolean(isMonitoringTab?.value), () => Boolean(is3DMode?.value)],
     ([sid, monitoring, in3D]) => {
+      if (!monitoring || in3D) hoveredServiceStationId.value = ''
       if (!sid || !monitoring || in3D) clearServiceStageRing()
       updateSelectedServiceStationProjection()
     },
@@ -944,10 +1000,12 @@ export function useServiceMapLayers({
     stationsLoaded.value = false
     stationTotalCount.value = 0
     stationsError.value = ''
+    selectedRoadOsmId.value = ''
     selectedServiceStationId.value = ''
     selectedServiceGridId.value = ''
     activeSingleVoronoiId.value = ''
-    selectedRoadOsmId.value = ''
+    gaugeFilterStationIds.value = null
+    hoveredServiceStationId.value = ''
     rawStationsWgs84.value = null
     rawDedupStationsWgs84.value = null
     rawRoadSpeedsWgs84.value = null
@@ -961,6 +1019,10 @@ export function useServiceMapLayers({
       if (selectedServiceHaloMarker) {
         map.remove(selectedServiceHaloMarker)
         selectedServiceHaloMarker = null
+      }
+      if (hoveredServiceHaloMarker) {
+        map.remove(hoveredServiceHaloMarker)
+        hoveredServiceHaloMarker = null
       }
       stationMarkerItems = []
       if (stationOverlayGroup) {
@@ -992,6 +1054,10 @@ export function useServiceMapLayers({
       if (selectedServiceHaloMarker) {
         map.remove(selectedServiceHaloMarker)
         selectedServiceHaloMarker = null
+      }
+      if (hoveredServiceHaloMarker) {
+        map.remove(hoveredServiceHaloMarker)
+        hoveredServiceHaloMarker = null
       }
       stationMarkerItems = []
       if (stationOverlayGroup) {
@@ -1056,6 +1122,8 @@ export function useServiceMapLayers({
     setRoadLayerVisible,
     toggleRoadLayerVisibility,
     setServiceGridMetric,
+    setGaugeFilterStationIds,
+    setHoveredServiceStationId,
     selectServiceGrid,
     setVoronoiBasis,
     setServiceStageRing,

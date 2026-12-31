@@ -9,7 +9,6 @@ import {
   buildSiteBuffer3DGeoJSON,
   deduplicateNearbyStationsFor3D,
   proposedStationGunCount,
-  STATION_3D_POWER_BANDS,
 } from '../models/city3dStations.js'
 import { buildServiceHourlySeries } from '../../service/models/serviceHourlyCurve.js'
 import { buildStationModelPlacements, indexCityGeometry, STATION_BAYS_PER_PAGE, STATION_DETAIL_ZOOM } from '../models/city3dPlacement.js'

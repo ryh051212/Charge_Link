@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 
-from backend import demand
+from backend.planning import demand
 
 
 BOUNDARY = {"type": "Polygon", "coordinates": [[

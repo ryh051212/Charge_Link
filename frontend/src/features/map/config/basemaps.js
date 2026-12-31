@@ -3,7 +3,6 @@ import coordtransform from 'coordtransform'
 
 // 默认研究区中心点（未切换研究区时沿用许昌市魏都区 WGS84 坐标：[经度, 纬度]）
 export const WEIDU_CENTER_WGS84 = [113.85, 34.04]
-export const DEFAULT_REGION_CENTER_WGS84 = WEIDU_CENTER_WGS84
 
 // 根据任意研究区边界 GeoJSON 动态计算 WGS84 包围盒与几何中心，供跨城市切区视角拟合
 export function computeGeoJsonBoundsWgs84(geojson) {

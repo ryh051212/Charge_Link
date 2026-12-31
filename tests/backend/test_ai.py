@@ -8,7 +8,7 @@ from backend import ai as ai_module
 from backend import main as main_module
 from backend.auth import clear_all_sessions_for_test
 from backend.db import DatabaseUnavailableError
-from backend.demand import get_scenario_demand_snapshot
+from backend.planning.demand import get_scenario_demand_snapshot
 
 
 def _login_client(monkeypatch) -> TestClient:

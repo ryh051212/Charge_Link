@@ -13,9 +13,18 @@ import {
 
 import { computeStationServiceLoads, stationLoadAtHour } from './serviceStationLoad.js'
 import { DC_AVG_SERVICE_MINUTES, AC_AVG_SERVICE_MINUTES, parseOpeningHoursMask } from './serviceStationProfile.js'
-import { estimateStationQueueMetrics } from './serviceQueueModel.js'
+import {
+  classifyStationPolicyState,
+  estimateAcBlockingRisk,
+  estimateStationQueueMetrics,
+} from './serviceQueueModel.js'
 export { DC_AVG_SERVICE_MINUTES, AC_AVG_SERVICE_MINUTES, openingMinuteRange, parseOpeningHoursMask } from './serviceStationProfile.js'
-export { estimateStationQueueMetrics, estimateQueueWaitMinutes } from './serviceQueueModel.js'
+export {
+  classifyStationPolicyState,
+  estimateAcBlockingRisk,
+  estimateQueueWaitMinutes,
+  estimateStationQueueMetrics,
+} from './serviceQueueModel.js'
 
 // 左上角「实时实况 / 情景实况」卡片纯数据模型（对齐参考图「枪位状态 + 车辆充电情况 + 阈值刻度负荷条 + 开闭条 + 入口电价」）：
 // 1. 与时间轴共用 S04 分小时需求和有效供给；
@@ -347,11 +356,41 @@ export function buildServiceLiveStatusSnapshot({
     timePeriod: timePeriod ?? hourToTimePeriod(safeHour), demandSnapshot,
     stationMinutesByGrid, reliabilityById, utilizationFactor,
   })
-  const capacity = loads.byId.get(String(selectedStation.id))
+  const activePeriod = hourToTimePeriod(safeHour)
+  const activePeriodLoads = loads?.timePeriod === activePeriod
+    ? loads
+    : (loads?.periodLoadsByPeriod?.[activePeriod] || loads)
+  const capacity = activePeriodLoads?.byId?.get(String(selectedStation.id)) ?? loads.byId.get(String(selectedStation.id))
   const currentLoad = stationLoadAtHour(loads, selectedStation.id, safeHour, baseForecast.currentLoadPct)
   const currentLoadPct = isCurrentlyOpen ? currentLoad.loadPct : null
   const nextLoadPct = isNextOpen
     ? stationLoadAtHour(loads, selectedStation.id, nextHourIndex, baseForecast.nextLoadPct).loadPct : null
+  // 运行占用率仅用于枪位占用格、满位风险与触顶保护；主指标仍保持规划负荷，严格对齐需求缺口。
+  const currentPhysLoadPct = isCurrentlyOpen && currentLoadPct != null
+    ? (capacity?.physLoadPct != null && loads?.isAllPeriodLocked
+      ? (capacity?.periodSummary?.[activePeriod]?.physLoadPct ?? capacity.physLoadPct)
+      : (capacity?.capacityVehicles > 0 && capacity?.maxCapacityVehicles > 0
+        ? currentLoadPct * (capacity.capacityVehicles / capacity.maxCapacityVehicles)
+        : currentLoadPct * 0.65))
+    : null
+  const gunDisplayLoadPct = currentPhysLoadPct ?? currentLoadPct
+  const isAcOnly = (selectedStation.acGuns ?? 0) > 0 && !(selectedStation.dcGuns > 0)
+  const blockingRisk = isAcOnly
+    ? estimateAcBlockingRisk({
+      isOpen: isCurrentlyOpen,
+      statusKey: selectedStation.statusKey,
+      physLoadPct: currentPhysLoadPct,
+      effectiveGuns: selectedStation.effectiveGuns,
+      acGuns: selectedStation.acGuns,
+    })
+    : null
+  const policyState = classifyStationPolicyState({
+    planLoadPct: currentLoadPct,
+    physLoadPct: currentPhysLoadPct,
+    powerLimitFactor: capacity?.capacityBreakdown?.powerLimitFactor ?? null,
+    fullStationSealed: isUnavailable,
+    isOpen: isCurrentlyOpen,
+  })
 
   const badge = resolveLiveStatusBadge({
     station: selectedStation,
@@ -368,22 +407,36 @@ export function buildServiceLiveStatusSnapshot({
     gunCount: selectedStation.dcGuns,
     ratedKw: dcRatedKw,
     slotCapacity: DC_VISUAL_SLOT_COUNT,
-    currentLoadPct,
+    currentLoadPct: gunDisplayLoadPct,
     isOpen: isCurrentlyOpen,
   })
   const acRow = buildVisualGunRow({
     gunCount: selectedStation.acGuns,
     ratedKw: acRatedKw,
     slotCapacity: AC_VISUAL_SLOT_COUNT,
-    currentLoadPct,
+    currentLoadPct: gunDisplayLoadPct,
     isOpen: isCurrentlyOpen,
   })
 
+  const nextPeriod = hourToTimePeriod(nextHourIndex)
+  const nextPeriodLoads = loads?.timePeriod === nextPeriod
+    ? loads
+    : (loads?.periodLoadsByPeriod?.[nextPeriod] || loads)
+  const nextCapacity = nextPeriodLoads?.byId?.get(String(selectedStation.id)) ?? capacity
+  const nextPhysLoadPct = isNextOpen && nextLoadPct != null
+    ? (nextCapacity?.physLoadPct != null && loads?.isAllPeriodLocked
+      ? (nextCapacity?.periodSummary?.[nextPeriod]?.physLoadPct ?? nextCapacity.physLoadPct)
+      : (nextCapacity?.capacityVehicles > 0 && nextCapacity?.maxCapacityVehicles > 0
+        ? nextLoadPct * (nextCapacity.capacityVehicles / nextCapacity.maxCapacityVehicles)
+        : nextLoadPct * 0.65))
+    : null
   const totalGuns = dcRow.gunCount + acRow.gunCount
   const chargingGuns = dcRow.chargingGuns + acRow.chargingGuns
   const idleGuns = Math.max(0, totalGuns - chargingGuns)
-  const nextChargingGuns = nextLoadPct != null && totalGuns > 0
-    ? Math.min(totalGuns, Math.max(0, Math.round((nextLoadPct / 100) * totalGuns)))
+  // 下一小时在充枪数与当前口径严格对齐（优先使用物理占用率，缺失时不混用规划负荷）
+  const nextEffectiveLoad = nextPhysLoadPct ?? nextLoadPct
+  const nextChargingGuns = nextEffectiveLoad != null && totalGuns > 0
+    ? Math.min(totalGuns, Math.max(0, Math.round((Math.min(100, nextEffectiveLoad) / 100) * totalGuns)))
     : 0
 
   const addressLabel = selectedStation.address || '未登记道路入口'
@@ -400,7 +453,7 @@ export function buildServiceLiveStatusSnapshot({
     effectiveGuns: selectedStation.effectiveGuns,
     dcGunRatedKw: selectedStation.dcGunRatedKw,
     acGunRatedKw: selectedStation.acGunRatedKw,
-    allocatedVehicles: loads.source === 'network' ? (capacity?.allocatedVehicles ?? null) : null,
+    allocatedVehicles: activePeriodLoads?.source === 'network' ? (capacity?.allocatedVehicles ?? null) : null,
     capacityVehicles: capacity?.capacityVehicles ?? null,
   })
 
@@ -414,6 +467,10 @@ export function buildServiceLiveStatusSnapshot({
     subtitle: selectedStation.name,
     badge,
     queue,
+    blockingRisk,
+    isAcOnly,
+    policyState,
+    currentPhysLoadPct,
     activeHour: safeHour,
     warningThresholdPct: SERVICE_LOAD_WARNING_PCT,
     currentLabel: baseForecast.currentLabel,
@@ -502,12 +559,19 @@ function computeDistrictAverageGunProfile(stations) {
   }
 }
 
-function formatHourRangeLabel(startHour, endHour) {
+export function formatHourRangeLabel(startHour, endHour) {
   const startStr = `${String(startHour).padStart(2, '0')}:00`
-  const endDisplay = (endHour + 1) % 24
+  const endDisplay = endHour === 23 ? 24 : (endHour + 1) % 24
   const endStr = `${String(endDisplay).padStart(2, '0')}:00`
   return `${startStr}–${endStr}`
 }
+
+const FOUR_PERIOD_META = [
+  { key: 'early_morning', label: '凌晨', rangeLabel: '00–06时', defaultHour: 3 },
+  { key: 'morning', label: '上午', rangeLabel: '06–12时', defaultHour: 9 },
+  { key: 'afternoon', label: '下午', rangeLabel: '12–18时', defaultHour: 15 },
+  { key: 'night', label: '夜间', rangeLabel: '18–24时', defaultHour: 21 },
+]
 
 // 构造 24 小时服务监控多维决策分析数据（支撑「单站/全区」对比、负荷/排队/电价三态切换、错峰窗口与路网 TTI 色带）：
 // - 复用 S04 供需、电价和营业时段与 S06 路网 TTI；
@@ -563,15 +627,21 @@ export function buildService24hAnalytics({
     stations, dayType: safeDayType, timePeriod, demandSnapshot, stationMinutesByGrid, reliabilityById,
   }) : null)
 
+  const isAllPeriodLocked = Boolean(loads?.isAllPeriodLocked || loads?.timePeriod === 'all')
+  const isStationAcOnly = effectiveScope === 'station' && (selectedStation.acGuns ?? 0) > 0 && !(selectedStation.dcGuns > 0)
   const hours = districtSeries.hours.map((baseItem, idx) => {
     const compareItem = compareSeries.hours[idx] || baseItem
     const roadInfo = roadByPeriod[baseItem.periodId] || { tti: null, speedKmh: null, statusKey: 'unknown', statusLabel: '未知', color: '#cbd5e1' }
 
     let isOpen = true
     let loadPct = baseItem.loadPct
+    let physLoadPct = baseItem.loadPct != null ? baseItem.loadPct * 0.65 : null
     let loadLevel = baseItem.loadLevel
     let loadSourceLabel = ''
     let queueMinutes = null
+    let rawQueueMinutes = null
+    let queueIsCapped = false
+    let blockingPct = null
     let queueLevel = 'unknown'
     let priceYuan = districtPrices[baseItem.periodId] ?? null
 
@@ -580,25 +650,60 @@ export function buildService24hAnalytics({
       isOpen = !isStationUnavailable && hourOpenState !== false
       if (!isOpen) {
         loadPct = null
+        physLoadPct = null
         loadLevel = 'closed'
         queueMinutes = null
+        rawQueueMinutes = null
+        queueIsCapped = false
+        blockingPct = null
         queueLevel = 'closed'
       } else {
         const load = stationLoadAtHour(loads, selectedStation.id, idx, baseItem.loadPct)
         loadPct = load.loadPct
         loadSourceLabel = load.sourceLabel
         loadLevel = classifyServiceLoadLevel(loadPct).level
-        const q = estimateStationQueueMetrics({
-          isOpen: true,
-          statusKey: selectedStation.statusKey,
-          accessPolicy: selectedStation.accessPolicy,
-          currentLoadPct: loadPct,
-          dcGuns: selectedStation.dcGuns,
-          acGuns: selectedStation.acGuns,
-          effectiveGuns: selectedStation.effectiveGuns,
-        })
-        queueMinutes = q.estimatedMinutes
-        queueLevel = q.level
+        const hourPeriodLoads = loads?.timePeriod === baseItem.periodId
+          ? loads
+          : (loads?.periodLoadsByPeriod?.[baseItem.periodId] || (isAllPeriodLocked ? loads : null))
+        const hourCapRow = hourPeriodLoads?.byId?.get(String(selectedStation.id)) || null
+        const periodSummaryRow = isAllPeriodLocked ? hourCapRow?.periodSummary?.[baseItem.periodId] : null
+        physLoadPct = typeof periodSummaryRow?.physLoadPct === 'number' && Number.isFinite(periodSummaryRow.physLoadPct)
+          ? periodSummaryRow.physLoadPct
+          : (loadPct != null && hourCapRow?.capacityVehicles > 0 && hourCapRow?.maxCapacityVehicles > 0
+            ? Number((loadPct * (hourCapRow.capacityVehicles / hourCapRow.maxCapacityVehicles)).toFixed(1))
+            : (loadPct != null ? Number((loadPct * 0.65).toFixed(1)) : null))
+        if (isStationAcOnly) {
+          const blk = estimateAcBlockingRisk({
+            isOpen: true,
+            statusKey: selectedStation.statusKey,
+            physLoadPct,
+            effectiveGuns: selectedStation.effectiveGuns,
+            acGuns: selectedStation.acGuns,
+          })
+          blockingPct = blk.blockingPct
+          queueMinutes = blk.blockingPct
+          rawQueueMinutes = blk.blockingPct
+          queueIsCapped = false
+          queueLevel = blk.level
+        } else {
+          const q = estimateStationQueueMetrics({
+            isOpen: true,
+            statusKey: selectedStation.statusKey,
+            accessPolicy: selectedStation.accessPolicy,
+            currentLoadPct: loadPct,
+            dcGuns: selectedStation.dcGuns,
+            acGuns: selectedStation.acGuns,
+            effectiveGuns: selectedStation.effectiveGuns,
+            dcGunRatedKw: selectedStation.dcGunRatedKw,
+            acGunRatedKw: selectedStation.acGunRatedKw,
+            allocatedVehicles: !isAllPeriodLocked && hourPeriodLoads?.source === 'network' ? (hourCapRow?.allocatedVehicles ?? null) : null,
+            capacityVehicles: !isAllPeriodLocked ? (hourCapRow?.capacityVehicles ?? null) : null,
+          })
+          queueMinutes = q.estimatedMinutes
+          rawQueueMinutes = q.rawEstimatedMinutes
+          queueIsCapped = Boolean(q.isCapped)
+          queueLevel = q.level
+        }
       }
       const stationPrice = selectedStation.totalPriceByPeriod?.[baseItem.periodId]
       priceYuan = typeof stationPrice === 'number' && Number.isFinite(stationPrice)
@@ -614,6 +719,8 @@ export function buildService24hAnalytics({
         effectiveGuns: districtGunProfile.effectiveGuns,
       })
       queueMinutes = q.estimatedMinutes
+      rawQueueMinutes = q.rawEstimatedMinutes
+      queueIsCapped = Boolean(q.isCapped)
       queueLevel = q.level
     }
 
@@ -626,6 +733,7 @@ export function buildService24hAnalytics({
       totalVehicles: baseItem.totalVehicles,
       isOpen,
       loadPct,
+      physLoadPct,
       loadLevel,
       capacityVehicles: baseItem.capacityVehicles,
       loadSourceLabel,
@@ -633,6 +741,10 @@ export function buildService24hAnalytics({
       districtLoadPct: baseItem.loadPct,
       compareLoadPct: compareItem.loadPct,
       queueMinutes,
+      rawQueueMinutes,
+      queueIsCapped,
+      blockingPct,
+      isBlockingMetric: isStationAcOnly,
       queueLevel,
       priceYuan,
       tti: roadInfo.tti,
@@ -640,6 +752,38 @@ export function buildService24hAnalytics({
       roadStatusKey: roadInfo.statusKey,
       roadStatusLabel: roadInfo.statusLabel,
       roadColor: roadInfo.color,
+    }
+  })
+
+  // 全时段综合锁定态：提炼 4 代表时段聚合柱（凌晨/上午/下午/夜间），绝不把单一均值抄 24 遍
+  const periodSummaryBars = FOUR_PERIOD_META.map(meta => {
+    const slice = hours.filter(h => h.periodId === meta.key && h.isOpen)
+    const stRow = effectiveScope === 'station' ? loads?.byId?.get(String(selectedStation.id)) : null
+    const pRow = stRow?.periodSummary?.[meta.key] || null
+    const avgOf = field => {
+      const vals = slice.map(h => h[field]).filter(v => typeof v === 'number' && Number.isFinite(v))
+      return vals.length ? Number((vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(1)) : null
+    }
+    const loadPct = pRow?.loadPct != null ? pRow.loadPct : avgOf('loadPct')
+    const physLoadPct = pRow?.physLoadPct != null ? pRow.physLoadPct : avgOf('physLoadPct')
+    const priceYuan = avgOf('priceYuan')
+    const queueMinutes = avgOf('queueMinutes')
+    const blockingPct = avgOf('blockingPct')
+    const roadInfo = roadByPeriod[meta.key] || { tti: null, speedKmh: null, statusLabel: '未知', color: '#cbd5e1' }
+    const repHour = slice[0] || hours[meta.defaultHour]
+    return {
+      ...meta,
+      isOpen: slice.length > 0,
+      loadPct,
+      physLoadPct,
+      queueMinutes,
+      blockingPct,
+      isBlockingMetric: isStationAcOnly,
+      queueLevel: repHour?.queueLevel || 'unknown',
+      priceYuan,
+      roadColor: roadInfo.color,
+      tti: roadInfo.tti,
+      roadStatusLabel: roadInfo.statusLabel,
     }
   })
 
@@ -743,6 +887,9 @@ export function buildService24hAnalytics({
 
   return {
     effectiveScope,
+    isAllPeriodLocked,
+    isBlockingMetric: isStationAcOnly,
+    periodSummaryBars,
     ...serviceLoadAxis(Math.max(
       districtSeries.yMax, showCompareDay ? compareSeries.yMax : 0,
       peakWarningWindow?.maxLoadPct ?? 0,
@@ -758,7 +905,9 @@ export function buildService24hAnalytics({
     peakWarningWindow,
     hasPriceData: validPrices.length > 0,
     hasRoadTti: hours.some(h => h.tti != null),
-    maxQueueMinutes: Math.max(15, Math.ceil(rawMaxQueue / 5) * 5),
+    maxQueueMinutes: isStationAcOnly
+      ? Math.max(40, Math.ceil(rawMaxQueue / 10) * 10)
+      : Math.max(15, Math.ceil(rawMaxQueue / 5) * 5),
     maxPriceYuan: Number(Math.max(2.0, Math.ceil(rawMaxPrice * 2) / 2).toFixed(1)),
   }
 }

@@ -96,7 +96,6 @@ export function useDemandMapLayers({
   demandWhatIfDegradedIds = () => [],
   isServiceGridCoverageActive = () => false,
   getServiceGridCoverageAccess = () => null,
-  getServiceGridAvgQueueById = () => null,
   getServiceGridMetric = () => 'sat',
   getSelectedServiceGridId = () => '',
   onSelectServiceGrid = null,
@@ -385,14 +384,11 @@ export function useDemandMapLayers({
     if (isServiceGridCoverageActive?.()) {
       const access = getServiceGridCoverageAccess?.() || null
       const entry = access?.gridById instanceof Map && gridId ? access.gridById.get(gridId) || null : null
-      const queueMap = getServiceGridAvgQueueById?.() || null
-      const avgQueue = queueMap instanceof Map && gridId ? (queueMap.get(gridId) ?? null) : null
       const selected = Boolean(gridId && getSelectedServiceGridId?.() === gridId)
       const hovered = hoverGridId === gridId
       const style = resolveServiceGridCoverageStyle({
         gridEntry: entry,
         metric: getServiceGridMetric?.() || 'sat',
-        avgQueueMinutes: avgQueue,
         darkTheme: isDark,
         selected,
         hovered,
@@ -1016,7 +1012,7 @@ export function useDemandMapLayers({
     },
   )
 
-  watch([isDemandTab, is3DMode], ([demand, is3d]) => {
+  watch([() => Boolean(isDemandTab?.value), () => Boolean(is3DMode?.value)], ([demand, is3d]) => {
     if (!demand || is3d) {
       hoveredFromSelected = false
       lastExitedSelectedAt = 0

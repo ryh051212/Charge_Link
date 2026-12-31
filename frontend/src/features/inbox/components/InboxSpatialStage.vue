@@ -3,6 +3,7 @@ import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, r
 import { CITY_3D_MAX_ZOOM } from '../../map/models/scene3dWorkspaceState.js'
 import { loadAMapSDK } from '../../map/config/amapLoader.js'
 import {
+  computeGeoJsonBoundsWgs84,
   resolveAmapDisplayConfig,
   toMapCoordinate,
   toMapGeoJSON,
@@ -11,13 +12,15 @@ import {
 import {
   extractStationCoord,
   findStationInList,
-} from '../../service/composables/useMobileCollabState.js'
+} from '../../service/models/mobileCollabHelpers.js'
 import {
   findNearestIdleReliefStation,
   INBOX_BAY_LABEL,
   isAbnormalStation,
   shortStationName,
 } from '../models/stationInboxModel.js'
+import { escapeHtml } from '../../../shared/utils/html.js'
+import { buildArcPathWgs84 } from '../../../shared/utils/geoArc.js'
 
 // 站点回传协同台 v13 2D / 3D 真实空间舞台：
 // - 2D 模式复用高德地图 JS API 2.0 + 魏都实测边界 + 全量去重真实充电站 + 脉冲报错/勘察地块/分流飞线/热力区，
@@ -159,6 +162,9 @@ let plotOverlays = []
 let arcOverlays = []
 let isUnmounted = false
 let initSeq = 0
+let mapResizeObserver = null
+let hasFittedBoundary = false
+let hasFittedFallback = false
 
 const focusStation = computed(() => props.focusSnapshot?.station || null)
 
@@ -199,6 +205,60 @@ function stationBadgeText(snap) {
 }
 
 const focusDotTone = computed(() => stationTone(props.focusSnapshot))
+
+const CALLOUT_RING_RADIUS = 19
+const CALLOUT_RING_CIRC = 2 * Math.PI * CALLOUT_RING_RADIUS
+
+// 浮卡方案 B：严格区分 null 与 0，总枪数优先取当前站位快照真实长度
+const calloutTotalGuns = computed(() => {
+  const bayLen = props.focusSnapshot?.bays?.length
+  if (Number.isFinite(bayLen) && bayLen > 0) return bayLen
+  const rawTotal = focusStation.value?.totalGuns
+  if (rawTotal === null || rawTotal === undefined) return null
+  const num = Number(rawTotal)
+  return Number.isFinite(num) && num > 0 ? num : null
+})
+
+const calloutIdleCount = computed(() => {
+  const raw = props.focusSnapshot?.idle
+  if (raw === null || raw === undefined) return null
+  const num = Number(raw)
+  return Number.isFinite(num) ? num : null
+})
+
+const calloutAvailPct = computed(() => {
+  if (calloutIdleCount.value === null || calloutTotalGuns.value === null) return null
+  return Math.max(0, Math.min(100, Math.round((calloutIdleCount.value / calloutTotalGuns.value) * 100)))
+})
+
+const calloutRingDash = computed(() => {
+  if (calloutAvailPct.value === null) return `0 ${CALLOUT_RING_CIRC.toFixed(1)}`
+  const arc = (calloutAvailPct.value / 100) * CALLOUT_RING_CIRC
+  return `${arc.toFixed(1)} ${CALLOUT_RING_CIRC.toFixed(1)}`
+})
+
+const calloutRingColor = computed(() => {
+  const pct = calloutAvailPct.value
+  if (pct === null) return 'var(--ib-border-strong)'
+  if (pct >= 65) return 'var(--ib-status-ok)'
+  if (pct >= 35) return 'var(--ib-status-warn)'
+  return 'var(--ib-status-danger)'
+})
+
+const calloutSubtitle = computed(() => {
+  const st = focusStation.value
+  if (!st) return ''
+  const scaleText = st.installedKw
+    ? `${st.installedKw}kW`
+    : (st.totalGuns !== null && st.totalGuns !== undefined ? `${st.totalGuns}枪` : '规模待核')
+  return `${st.kindLabel || '充电站'} · ${scaleText}`
+})
+
+function calloutErrorText(eb) {
+  if (eb.conflict) return `${eb.no} 枪 · 误报冲突`
+  if (eb.st === 'fault') return `${eb.no} 枪故障 · ${eb.err || '待修'}`
+  return `${eb.no} 枪 · 油车占位`
+}
 
 // 全屏态左上快捷切站列表：包含当前焦点站 + 异常优先的前 10 座真实站点
 const fullscreenQuickStations = computed(() => {
@@ -252,40 +312,6 @@ const initial3DCamera = computed(() => {
   }
 })
 
-function escapeHtml(text) {
-  return String(text ?? '').replace(/[&<>"']/g, ch => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#39;',
-  }[ch]))
-}
-
-function buildArcPathWgs84(start, end, steps = 26) {
-  const [x1, y1] = start
-  const [x2, y2] = end
-  const dx = x2 - x1
-  const dy = y2 - y1
-  const dist = Math.hypot(dx, dy)
-  if (!Number.isFinite(dist) || dist < 1e-6) return [start, end]
-  const mx = (x1 + x2) / 2
-  const my = (y1 + y2) / 2
-  const bend = Math.min(0.01, Math.max(0.002, dist * 0.24))
-  const cx = mx - (dy / dist) * bend
-  const cy = my + (dx / dist) * bend
-  const pts = []
-  for (let i = 0; i <= steps; i += 1) {
-    const t = i / steps
-    const inv = 1 - t
-    pts.push([
-      inv * inv * x1 + 2 * inv * t * cx + t * t * x2,
-      inv * inv * y1 + 2 * inv * t * cy + t * t * y2,
-    ])
-  }
-  return pts
-}
-
 function removeOverlayGroup(list) {
   if (!list.length) return
   for (const ov of list) {
@@ -306,6 +332,8 @@ function removeOverlayGroup(list) {
 }
 
 function destroy2DMap() {
+  mapResizeObserver?.disconnect()
+  mapResizeObserver = null
   removeOverlayGroup(boundaryOverlays)
   removeOverlayGroup(heatOverlays)
   removeOverlayGroup(impactOverlays)
@@ -321,6 +349,58 @@ function destroy2DMap() {
     amap = null
   }
   map2dReady.value = false
+  hasFittedBoundary = false
+  hasFittedFallback = false
+}
+
+function resolveOverviewCenterWgs84() {
+  const b = computeGeoJsonBoundsWgs84(props.boundaryGeojson)
+  if (b?.center) return b.center
+  const valid = (props.allSnapshots || [])
+    .map(s => [Number(s?.station?.lng), Number(s?.station?.lat)])
+    .filter(([lng, lat]) => Number.isFinite(lng) && Number.isFinite(lat))
+  if (valid.length > 0) {
+    const avgLng = valid.reduce((sum, p) => sum + p[0], 0) / valid.length
+    const avgLat = valid.reduce((sum, p) => sum + p[1], 0) / valid.length
+    return [avgLng, avgLat]
+  }
+  return WEIDU_CENTER_WGS84
+}
+
+function runLayerSafely(fn) {
+  try {
+    fn()
+  } catch (err) {
+    console.warn('[InboxSpatialStage] 2D 图层渲染异常（已隔离避免阻断站点数据）', err)
+  }
+}
+
+function syncAll2DOverlays({ allowFitView = true } = {}) {
+  if (!amap || !AMapRef) return
+  runLayerSafely(render2DBoundary)
+  runLayerSafely(render2DHeat)
+  runLayerSafely(render2DImpactRings)
+  runLayerSafely(render2DStations)
+  runLayerSafely(render2DPlots)
+  runLayerSafely(render2DArcs)
+  if (!allowFitView || !props.isOverview) return
+  // 边界未到达前允许先按站点暂定视野；边界到达后补做一次精确边界自适应，避免被提前锁死
+  if (boundaryOverlays.length > 0 && !hasFittedBoundary) {
+    hasFittedBoundary = true
+    hasFittedFallback = true
+    try {
+      amap.setFitView(boundaryOverlays, true, [28, 28, 28, 28], 15.5)
+    } catch {
+      // 个别 AMap 内部覆盖物不支持 fitView 时保留预设中心
+    }
+  } else if (stationOverlays.length > 0 && !hasFittedBoundary && !hasFittedFallback) {
+    hasFittedFallback = true
+    try {
+      amap.setFitView(stationOverlays.slice(0, 60), true, [28, 28, 28, 28], 15.5)
+    } catch {
+      // 个别 AMap 内部覆盖物不支持 fitView 时保留预设中心
+    }
+  }
 }
 
 async function init2DMap() {
@@ -337,36 +417,51 @@ async function init2DMap() {
     const displayCfg = resolveAmapDisplayConfig('light', { darkTheme: props.darkTheme })
     const st = focusStation.value
     const pending = props.pendingFlyTo
-    const centerWgs = pending && Number.isFinite(pending.lng) && Number.isFinite(pending.lat)
-      ? [pending.lng, pending.lat]
-      : ((!props.isOverview && st && Number.isFinite(st.lng) && Number.isFinite(st.lat))
-          ? [st.lng, st.lat]
-          : WEIDU_CENTER_WGS84)
+    const centerWgs = pending && Number.isFinite(Number(pending.lng)) && Number.isFinite(Number(pending.lat))
+      ? [Number(pending.lng), Number(pending.lat)]
+      : ((!props.isOverview && st && Number.isFinite(Number(st.lng)) && Number.isFinite(Number(st.lat)))
+          ? [Number(st.lng), Number(st.lat)]
+          : resolveOverviewCenterWgs84())
     const zoom = pending?.zoom || (props.isOverview ? 13.3 : 15.8)
 
     amap = new AMap.Map(map2dEl.value, {
       viewMode: '2D',
       center: toMapCoordinate(centerWgs, 'street'),
       zoom,
-      minZoom: 11,
+      minZoom: 10,
       maxZoom: 19,
       mapStyle: displayCfg.mapStyle,
-      features: displayCfg.features,
+      // 隐藏默认喧闹的购物/公园 POI 图标，保留干净底图与路网突出真实充电站
+      features: ['bg', 'road', 'building'],
       resizeEnable: true,
     })
 
     map2dZoom.value = zoom
     amap.on('zoomend', () => {
-      if (amap) map2dZoom.value = Number(amap.getZoom()) || 13.3
+      if (!amap) return
+      const nextZ = Number(amap.getZoom()) || 13.3
+      const crossed = (map2dZoom.value < 15) !== (nextZ < 15)
+      map2dZoom.value = nextZ
+      if (crossed && map2dReady.value) {
+        runLayerSafely(render2DStations)
+        runLayerSafely(render2DArcs)
+      }
+    })
+    amap.on('complete', () => {
+      if (isUnmounted || !amap) return
+      amap.resize?.()
+      syncAll2DOverlays()
     })
 
+    if (typeof ResizeObserver !== 'undefined' && map2dEl.value) {
+      mapResizeObserver = new ResizeObserver(() => {
+        if (amap && !isUnmounted) amap.resize?.()
+      })
+      mapResizeObserver.observe(map2dEl.value)
+    }
+
     map2dReady.value = true
-    render2DBoundary()
-    render2DHeat()
-    render2DImpactRings()
-    render2DStations()
-    render2DPlots()
-    render2DArcs()
+    syncAll2DOverlays()
   } catch (err) {
     if (isUnmounted || seq !== initSeq) return
     map2dError.value = err?.message || '高德 2D 地图暂不可用，请先切至离线 3D 魏都城市沙盘'
@@ -377,9 +472,7 @@ function apply2DTheme() {
   if (!amap) return
   const displayCfg = resolveAmapDisplayConfig('light', { darkTheme: props.darkTheme })
   amap.setMapStyle(displayCfg.mapStyle)
-  render2DBoundary()
-  render2DHeat()
-  render2DStations()
+  syncAll2DOverlays({ allowFitView: false })
 }
 
 function render2DBoundary() {
@@ -488,28 +581,34 @@ function render2DStations() {
   const showErrors = props.mapLayers?.errors !== false
   const added = []
 
-  // 先用轻量化 CircleMarker 渲染全量去重物理站，保证 170+ 站毫秒级流畅
+  // 先用轻量化 CircleMarker 渲染全量去重物理站；总览缩放级弱化健康绿点，突出故障/待核实站
+  const isZoomedIn = map2dZoom.value >= 15
   for (const snap of snaps) {
     const st = snap.station
-    if (!Number.isFinite(st.lng) || !Number.isFinite(st.lat)) continue
+    const lng = Number(st?.lng)
+    const lat = Number(st?.lat)
+    if (!Number.isFinite(lng) || !Number.isFinite(lat)) continue
     const isCur = st.id === curId
     const tone = stationTone(snap)
     const hasDanger = tone === 'danger'
     const hasWarn = tone === 'warn'
     const fillColor = hasDanger
-      ? '#c96f7e'
-      : (hasWarn ? '#c99748' : (isCur ? '#181d27' : (props.darkTheme ? '#7cc5ad' : '#387562')))
+      ? '#cc3a4b'
+      : (hasWarn ? '#d97706' : (isCur ? '#1d4ed8' : (props.darkTheme ? '#4ea38a' : '#2f7f67')))
+    const radius = isCur ? 8.5 : (hasDanger || hasWarn ? 6.5 : (isZoomedIn ? 5 : 3.4))
+    const fillOpacity = isCur ? 1 : (hasDanger || hasWarn ? 0.94 : (isZoomedIn ? 0.72 : 0.42))
+    const strokeWeight = isCur ? 2.6 : (hasDanger || hasWarn ? 1.6 : 0.8)
 
     const circle = new AMapRef.CircleMarker({
-      center: toMapCoordinate([st.lng, st.lat], 'street'),
-      radius: isCur ? 8 : (hasDanger || hasWarn ? 6.5 : 4.5),
+      center: toMapCoordinate([lng, lat], 'street'),
+      radius,
       fillColor,
-      fillOpacity: isCur ? 1 : 0.88,
+      fillOpacity,
       strokeColor: props.darkTheme ? '#0f172a' : '#ffffff',
-      strokeWeight: isCur ? 2.6 : 1.5,
-      strokeOpacity: 0.96,
+      strokeWeight,
+      strokeOpacity: isCur || hasDanger || hasWarn ? 0.96 : 0.75,
       cursor: 'pointer',
-      zIndex: isCur ? 120 : (hasDanger ? 90 : 40),
+      zIndex: isCur ? 120 : (hasDanger ? 90 : (hasWarn ? 70 : 30)),
     })
     circle.on('click', (ev) => {
       ev?.originEvent?.stopPropagation?.()
@@ -537,15 +636,17 @@ function render2DStations() {
 
   for (const snap of pinTargets) {
     const st = snap.station
-    if (!Number.isFinite(st.lng) || !Number.isFinite(st.lat)) continue
+    if (!Number.isFinite(Number(st.lng)) || !Number.isFinite(Number(st.lat))) continue
     const isCur = st.id === curId
     const tone = stationTone(snap)
     const toneCls = `is-${tone}`
     const badgeText = stationBadgeText(snap)
-    const shortName = st.name.length > 12 ? `${st.name.slice(0, 12)}…` : st.name
+    const shortName = st.name.length > 9 ? `${st.name.slice(0, 9)}…` : st.name
+    // 浮卡已展开时不再在地图标牌重复长站名，减少视觉重复噪声
+    const showName = isCur && (props.mapCalloutHidden || map2dZoom.value >= 15)
 
     const marker = new AMapRef.Marker({
-      position: toMapCoordinate([st.lng, st.lat], 'street'),
+      position: toMapCoordinate([Number(st.lng), Number(st.lat)], 'street'),
       anchor: 'bottom-center',
       offset: new AMapRef.Pixel(0, -10),
       zIndex: isCur ? 170 : 145,
@@ -555,7 +656,7 @@ function render2DStations() {
         <div class="ib-amap-pin ${toneCls} ${isCur ? 'is-cur' : ''}" title="${escapeHtml(st.name)} · ${escapeHtml(badgeText)}">
           ${(isCur || (showErrors && tone !== 'ok')) ? `<span class="ib-amap-pulse ${toneCls}"></span>` : ''}
           <span class="ib-amap-badge ${toneCls}">${escapeHtml(badgeText)}</span>
-          ${isCur ? `<span class="ib-amap-name">${escapeHtml(shortName)}</span>` : ''}
+          ${showName ? `<span class="ib-amap-name">${escapeHtml(shortName)}</span>` : ''}
         </div>
       `,
     })
@@ -649,25 +750,29 @@ function render2DArcs() {
       const toCoord = [relief.station.lng, relief.station.lat]
       const path = buildArcPathWgs84(fromCoord, toCoord).map(pt => toMapCoordinate(pt, 'street'))
       const mid = path[Math.floor(path.length / 2)]
-      added.push(
+      const showArcLabel = relief.distanceM >= 250 || map2dZoom.value >= 15
+      const overlays = [
         new AMapRef.Polyline({
           path,
-          strokeColor: '#387562',
-          strokeOpacity: 0.88,
-          strokeWeight: 3.1,
+          strokeColor: '#0d8a64',
+          strokeOpacity: 0.85,
+          strokeWeight: 2.6,
           strokeStyle: 'dashed',
-          strokeDasharray: [8, 6],
+          strokeDasharray: [7, 5],
           showDir: true,
           zIndex: 128,
         }),
-        new AMapRef.Marker({
+      ]
+      if (showArcLabel) {
+        overlays.push(new AMapRef.Marker({
           position: mid,
-          anchor: 'top-center',
-          offset: new AMapRef.Pixel(0, 18),
+          anchor: 'bottom-center',
+          offset: new AMapRef.Pixel(0, -8),
           zIndex: 132,
-          content: `<div class="ib-amap-arc-tip">邻站承接 → ${escapeHtml(shortStationName(relief.station.name).slice(0, 7))} · 闲${relief.idle} · ${(relief.distanceM / 1000).toFixed(1)}km</div>`,
-        }),
-      )
+          content: `<div class="ib-amap-arc-tip">→ ${escapeHtml(shortStationName(relief.station.name).slice(0, 6))} · 闲${relief.idle} · ${(relief.distanceM / 1000).toFixed(1)}km</div>`,
+        }))
+      }
+      added.push(...overlays)
     }
   }
 
@@ -918,30 +1023,32 @@ watch(
 watch(
   [
     () => props.allSnapshots,
+    () => props.stations,
     () => props.focusSnapshot,
     () => props.mapLayers,
     () => props.fieldSurveys,
     () => props.plots,
     () => props.activeDispatch,
     () => props.operationalImpact,
+    () => props.boundaryGeojson,
   ],
   () => {
     if (props.mode !== 'map' || !map2dReady.value) return
-    render2DHeat()
-    render2DImpactRings()
-    render2DStations()
-    render2DPlots()
-    render2DArcs()
+    syncAll2DOverlays()
   },
   { deep: false },
 )
 
 watch(
-  () => props.boundaryGeojson,
+  () => [
+    props.mapLayers?.errors,
+    props.mapLayers?.plots,
+    props.mapLayers?.arcs,
+    props.mapLayers?.heat,
+  ],
   () => {
-    if (props.mode === 'map' && map2dReady.value) {
-      render2DBoundary()
-    }
+    if (props.mode !== 'map' || !map2dReady.value) return
+    syncAll2DOverlays()
   },
 )
 
@@ -1082,70 +1189,125 @@ defineExpose({
           </button>
         </div>
 
-        <span v-else class="ib-hud-pill" :title="focusStation?.name || '魏都区全网'">
+        <!-- 浮卡展开时左上角不再重复展示同一站点名称 -->
+        <span v-else-if="props.mapCalloutHidden" class="ib-hud-pill" :title="focusStation?.name || '魏都区全网'">
           <span class="ib-dot" :class="focusDotTone"></span>
           <span class="ib-hud-pill-tx">{{ focusStation?.name || '魏都区全网' }}</span>
         </span>
       </div>
+    </div>
 
-      <div class="ib-map-tools">
+    <!-- 右侧竖排纯图标工具条：移除「报错 / 地块」开关，hover 左侧浮出说明 -->
+    <div class="ib-map-tools-vertical" role="toolbar" aria-label="2D 地图工具" aria-orientation="vertical">
+      <button
+        type="button"
+        class="ib-map-rail-btn"
+        :class="{ on: props.mapLayers.arcs }"
+        :aria-label="props.mapLayers.arcs ? '隐藏分流飞线' : '显示分流飞线'"
+        :aria-pressed="props.mapLayers.arcs"
+        :data-ib-tip="props.mapLayers.arcs ? '隐藏分流飞线' : '显示分流飞线'"
+        @click="emit('toggle-layer', 'arcs')"
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 18C6 9 13 6 20 6" />
+          <path d="m16 3 4 3-3.5 3.5" />
+          <circle cx="4" cy="18" r="2" />
+        </svg>
+      </button>
+      <button
+        v-if="props.mapFullscreen"
+        type="button"
+        class="ib-map-rail-btn"
+        :class="{ on: props.mapLayers.heat }"
+        :aria-label="props.mapLayers.heat ? '隐藏高负荷热力区' : '显示高负荷热力区'"
+        :aria-pressed="props.mapLayers.heat"
+        :data-ib-tip="props.mapLayers.heat ? '隐藏高负荷热力区' : '显示高负荷热力区'"
+        @click="emit('toggle-layer', 'heat')"
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M12 3c2.5 3.2 5 5.6 5 9.2a5 5 0 1 1-10 0c0-1.9.9-3.6 2-5 .3 1.4 1.1 2.2 2 2.4C11 6.7 11.4 4.8 12 3z" />
+        </svg>
+      </button>
+
+      <span class="ib-map-sep-h" aria-hidden="true"></span>
+
+      <button
+        type="button"
+        class="ib-map-rail-btn"
+        aria-label="定位当前站点"
+        data-ib-tip="定位当前站点"
+        @click="focusTargetStation"
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="12" cy="12" r="4" />
+          <circle cx="12" cy="12" r="8" stroke-dasharray="3 2" />
+          <path d="M12 2v3M12 19v3M2 12h3M19 12h3" />
+        </svg>
+      </button>
+      <button
+        type="button"
+        class="ib-map-rail-btn"
+        aria-label="重置全区视图"
+        data-ib-tip="重置全区视图"
+        @click="zoomAll2D"
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />
+          <rect x="9" y="9" width="6" height="6" rx="1" />
+        </svg>
+      </button>
+
+      <span class="ib-map-sep-h" aria-hidden="true"></span>
+
+      <button
+        type="button"
+        class="ib-map-rail-btn"
+        aria-label="放大地图"
+        data-ib-tip="放大地图"
+        @click="zoomIn2D"
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M12 5v14M5 12h14" />
+        </svg>
+      </button>
+      <button
+        type="button"
+        class="ib-map-rail-btn ib-map-zoom-tag-v"
+        :aria-label="`当前缩放 ${zoomDisplayPct}%，点击复位全览`"
+        :data-ib-tip="`缩放 ${zoomDisplayPct}% · 点击复位`"
+        @click="zoomAll2D"
+      >
+        {{ zoomDisplayPct }}%
+      </button>
+      <button
+        type="button"
+        class="ib-map-rail-btn"
+        aria-label="缩小地图"
+        data-ib-tip="缩小地图"
+        @click="zoomOut2D"
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M5 12h14" />
+        </svg>
+      </button>
+
+      <template v-if="!props.isOverview || props.mapFullscreen">
+        <span class="ib-map-sep-h" aria-hidden="true"></span>
         <button
           type="button"
-          :class="{ on: props.mapLayers.errors }"
-          title="显示/隐藏报错与封锁影响圈"
-          @click="emit('toggle-layer', 'errors')"
-        >
-          报错
-        </button>
-        <button
-          type="button"
-          :class="{ on: props.mapLayers.plots }"
-          title="显示/隐藏候选地块"
-          @click="emit('toggle-layer', 'plots')"
-        >
-          地块
-        </button>
-        <button
-          type="button"
-          :class="{ on: props.mapLayers.arcs }"
-          title="显示/隐藏建议分流飞线"
-          @click="emit('toggle-layer', 'arcs')"
-        >
-          飞线
-        </button>
-        <button
-          v-if="props.mapFullscreen"
-          type="button"
-          :class="{ on: props.mapLayers.heat }"
-          title="显示/隐藏高负荷热力区"
-          @click="emit('toggle-layer', 'heat')"
-        >
-          热力
-        </button>
-        <span class="ib-map-sep" aria-hidden="true"></span>
-        <button type="button" title="飞镜定位当前站点" @click="focusTargetStation">定位</button>
-        <button type="button" title="重置为全区视图" @click="zoomAll2D">全览</button>
-        <button type="button" aria-label="放大地图" @click="zoomIn2D">+</button>
-        <button type="button" class="ib-map-zoom-tag" title="点击复位全览" @click="zoomAll2D">
-          {{ zoomDisplayPct }}%
-        </button>
-        <button type="button" aria-label="缩小地图" @click="zoomOut2D">-</button>
-        <span class="ib-map-sep" aria-hidden="true"></span>
-        <button
-          type="button"
-          class="ib-btn-map-fs"
-          :title="props.mapFullscreen ? '退出沉浸式地图 (Esc)' : '隐藏侧边栏放大至全屏地图'"
+          class="ib-map-rail-btn ib-btn-map-fs-v"
+          :aria-label="fullscreenLabel"
+          :data-ib-tip="props.mapFullscreen ? '退出全屏 (Esc)' : '全屏地图'"
           @click="emit('toggle-fullscreen')"
         >
-          <svg v-if="props.mapFullscreen" width="12" height="12" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M12 5.2H8.8V2M2 8.8h3.2V12M8.8 5.2 12.2 1.8M5.2 8.8 1.8 12.2" />
+          <svg v-if="props.mapFullscreen" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M9 3v6H3m12-6v6h6M3 15h6v6m6 0v-6h6" />
           </svg>
-          <svg v-else width="12" height="12" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M8.8 2H12v3.2M5.2 12H2V8.8M12 2 8.2 5.8M2 12l3.8-3.8" />
+          <svg v-else viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M9 3H3v6m12-6h6v6M3 15v6h6m6 0h6v-6" />
           </svg>
-          <span>{{ props.mapFullscreen ? '退出' : '全屏' }}</span>
         </button>
-      </div>
+      </template>
     </div>
 
     <!-- 左下角紧凑可隐藏站点浮卡（v13 释放底部中右视域） -->
@@ -1153,135 +1315,148 @@ defineExpose({
       <button
         v-if="props.mapCalloutHidden"
         type="button"
-        class="ib-map-callout-pill"
+        class="ib-map-callout-pill is-plan-b"
         title="展开当前站点信息卡"
         @click="emit('update:mapCalloutHidden', false)"
       >
-        <span class="ib-dot" :class="focusDotTone"></span>
-        <span>{{ focusStation.name }}</span>
+        <span class="ib-b-dot-lg" :class="`is-${focusDotTone}`"></span>
+        <span class="ib-b-pill-name">{{ focusStation.name }}</span>
         <span class="ib-pill-sub">
-          闲 {{ props.focusSnapshot.idle }}{{ props.focusSnapshot.fault ? ` · 障 ${props.focusSnapshot.fault}` : props.focusSnapshot.blocked ? ` · 占 ${props.focusSnapshot.blocked}` : '' }}
+          闲 {{ calloutIdleCount ?? '—' }}{{ props.focusSnapshot.fault ? ` · 障 ${props.focusSnapshot.fault}` : props.focusSnapshot.blocked ? ` · 占 ${props.focusSnapshot.blocked}` : '' }}
         </span>
-        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M3 7.5 6 4.5l3 3" />
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m18 15-6-6-6 6" />
         </svg>
       </button>
 
-      <div v-else class="ib-map-callout">
-        <div class="ib-callout-hd">
-          <span class="ib-callout-title" :title="focusStation.name">
-            <span class="ib-dot" :class="focusDotTone"></span>
-            <span class="ib-callout-name">{{ focusStation.name }}</span>
-          </span>
-          <button
-            type="button"
-            class="ib-callout-hide-btn"
-            title="收起信息卡释放地图视野"
-            @click="emit('update:mapCalloutHidden', true)"
+      <!-- 方案 B 精简站点浮卡：身份 → 可用大数字+环 → 纯报错圆角条 → 全宽查看枪位主按钮 -->
+      <div v-else class="ib-map-callout is-plan-b">
+        <div class="ib-b-hd">
+          <div class="ib-b-hd-main">
+            <div class="ib-b-title-row">
+              <span class="ib-b-dot-lg" :class="`is-${focusDotTone}`"></span>
+              <h3 class="ib-b-name" :title="focusStation.name">{{ focusStation.name }}</h3>
+            </div>
+            <div class="ib-b-sub">{{ calloutSubtitle }}</div>
+          </div>
+          <div class="ib-b-hd-acts">
+            <button
+              type="button"
+              class="ib-b-icon-btn"
+              title="定位并居中当前站点"
+              aria-label="居中"
+              @click="focusTargetStation"
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="7" />
+                <path d="M12 2v3m0 14v3M2 12h3m14 0h3" />
+                <circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              class="ib-b-icon-btn"
+              title="收起信息卡释放地图视野"
+              aria-label="隐藏"
+              @click="emit('update:mapCalloutHidden', true)"
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="ib-b-telemetry">
+          <div class="ib-b-tel-left">
+            <div class="ib-b-big-row">
+              <span class="ib-b-big-num">{{ calloutIdleCount ?? '—' }}</span>
+              <span class="ib-b-big-unit">/ {{ calloutTotalGuns ?? '—' }} 枪可用</span>
+            </div>
+            <div class="ib-b-meta-row">
+              <span class="ib-b-meta-item">
+                <span class="ib-b-dot is-charge"></span>
+                <span>充 <strong>{{ props.focusSnapshot.charging ?? '—' }}</strong></span>
+              </span>
+              <span class="ib-b-meta-item" :class="props.focusSnapshot.fault ? 'is-danger' : 'is-muted'">
+                <span class="ib-b-dot" :class="props.focusSnapshot.fault ? 'is-danger' : 'is-idle'"></span>
+                <span>障 <strong>{{ props.focusSnapshot.fault ?? '—' }}</strong></span>
+              </span>
+              <span class="ib-b-meta-item" :class="props.focusSnapshot.unverifiedFaults ? 'is-warn' : 'is-muted'">
+                <span class="ib-b-dot" :class="props.focusSnapshot.unverifiedFaults ? 'is-warn' : 'is-idle'"></span>
+                <span>待 <strong>{{ props.focusSnapshot.unverifiedFaults ?? '—' }}</strong></span>
+              </span>
+              <span v-if="props.focusSnapshot.blocked" class="ib-b-meta-item is-warn">
+                <span class="ib-b-dot is-warn"></span>
+                <span>占 <strong>{{ props.focusSnapshot.blocked }}</strong></span>
+              </span>
+            </div>
+          </div>
+
+          <div
+            class="ib-b-ring"
+            :title="calloutAvailPct !== null ? `空闲可用率 ${calloutAvailPct}%` : '可用率数据缺失'"
           >
-            <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M3 4.5 6 7.5l3-3" />
+            <svg viewBox="0 0 46 46" aria-hidden="true">
+              <circle cx="23" cy="23" :r="CALLOUT_RING_RADIUS" fill="none" stroke="var(--ib-surface-subtle)" stroke-width="3.8" />
+              <circle
+                cx="23"
+                cy="23"
+                :r="CALLOUT_RING_RADIUS"
+                fill="none"
+                :stroke="calloutRingColor"
+                stroke-width="3.8"
+                stroke-linecap="round"
+                :stroke-dasharray="calloutRingDash"
+              />
             </svg>
-            <span>隐藏</span>
-          </button>
+            <span class="ib-b-ring-val">{{ calloutAvailPct !== null ? `${calloutAvailPct}%` : '—' }}</span>
+          </div>
         </div>
 
-        <!-- 拆出独立站型与坐标行，避免长标题或状态标签与按钮互相挤压 -->
-        <div class="ib-callout-subrow">
-          <span class="ib-callout-kind ib-num">
-            {{ focusStation.kindLabel }} {{ focusStation.installedKw ? `${focusStation.installedKw}kW` : `${focusStation.totalGuns}枪` }}
-          </span>
-          <span class="ib-callout-coord ib-num">
-            {{ focusStation.lng.toFixed(3) }}, {{ focusStation.lat.toFixed(3) }}
-          </span>
-        </div>
-
-        <div class="ib-callout-metrics">
-          <span class="ib-tag ok">闲 {{ props.focusSnapshot.idle }}</span>
-          <span class="ib-tag">充 {{ props.focusSnapshot.charging }}</span>
-          <span v-if="props.focusSnapshot.fault" class="ib-tag danger">故障 {{ props.focusSnapshot.fault }}</span>
-          <span v-if="props.focusSnapshot.unverifiedFaults" class="ib-tag warn">待核实 {{ props.focusSnapshot.unverifiedFaults }}</span>
-          <span v-if="props.focusSnapshot.blocked" class="ib-tag warn">占位 {{ props.focusSnapshot.blocked }}</span>
-        </div>
-
-        <div v-if="focusStationImpact?.badges?.length" class="ib-callout-impact-strip">
-          <span
-            v-for="badge in focusStationImpact.badges"
-            :key="badge"
-            class="ib-impact-chip"
-            :class="{
-              'is-danger': /归零|重度|需求-/.test(badge),
-              'is-warn': /局部|补盲|替代/.test(badge) && !/归零|重度|需求-/.test(badge),
-              'is-muted': /不受影响/.test(badge),
-            }"
-          >
-            {{ badge }}
-          </span>
-        </div>
-
-        <div
-          v-if="props.focusSnapshot.errorBays.length || props.focusSnapshot.cover?.issue"
-          class="ib-callout-errs"
-        >
+        <div v-if="props.focusSnapshot.errorBays.length" class="ib-b-errs">
           <button
             v-for="eb in props.focusSnapshot.errorBays.slice(0, 2)"
             :key="eb.no"
             type="button"
-            class="ib-err-chip"
-            :class="{ warn: eb.st === 'blocked' && !eb.conflict }"
+            class="ib-b-err-row"
+            :class="{ 'is-warn': eb.st === 'blocked' && !eb.conflict }"
             @click="emit('fix-bay', { stationId: focusStation.id, bayNo: eb.no })"
           >
-            <span class="ib-err-chip-tx">
-              {{ eb.conflict ? `${eb.no} 枪 · 误报冲突` : eb.st === 'fault' ? `${eb.no} 枪故障 · ${eb.err || '待修'}` : `${eb.no} 枪 · 油车占位` }}
+            <span class="ib-b-err-main">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" />
+                <path d="M12 9v4m0 4h.01" />
+              </svg>
+              <span class="ib-b-err-tx">{{ calloutErrorText(eb) }}</span>
             </span>
-            <span class="ib-err-chip-go">处理 →</span>
+            <span class="ib-b-err-cta">处理</span>
           </button>
         </div>
-        <div v-else class="ib-callout-ok">
-          <span class="ib-dot ok"></span>
-          <span>当前站点无未处理故障或误传</span>
+        <div v-else class="ib-b-ok-row">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="9" />
+            <path d="m8.5 12.2 2.4 2.4 4.6-4.8" />
+          </svg>
+          <span>全站运行正常</span>
         </div>
 
-        <div class="ib-callout-acts">
-          <button
-            v-if="props.isOverview"
-            type="button"
-            class="ib-pill xs primary"
-            @click="emit('enter-station', { stationId: focusStation.id, mode: 'bays' })"
-          >
-            查看枪位
-          </button>
-          <button
-            v-else
-            type="button"
-            class="ib-pill xs primary"
-            @click="emit('switch-to-bays')"
-          >
-            车位实况
-          </button>
-          <button
-            type="button"
-            class="ib-pill xs"
-            :class="props.focusSnapshot.fullStationSealed ? 'ib-seal-ok-btn' : 'ib-seal-danger-btn'"
-            @click="emit('toggle-full-seal', { stationId: focusStation.id, seal: !props.focusSnapshot.fullStationSealed })"
-          >
-            {{ props.focusSnapshot.fullStationSealed ? '解封开放' : '全站封停' }}
-          </button>
-          <button
-            type="button"
-            class="ib-pill xs card-bg"
-            @click="emit('switch-to-3d')"
-          >
-            3D
-          </button>
-          <button
-            type="button"
-            class="ib-pill xs ghost ib-callout-center-btn"
-            @click="focusTargetStation"
-          >
-            居中
-          </button>
-        </div>
+        <button
+          v-if="props.isOverview"
+          type="button"
+          class="ib-b-primary-cta"
+          @click="emit('enter-station', { stationId: focusStation.id, mode: 'bays' })"
+        >
+          查看枪位
+        </button>
+        <button
+          v-else
+          type="button"
+          class="ib-b-primary-cta"
+          @click="emit('switch-to-bays')"
+        >
+          车位实况
+        </button>
       </div>
     </template>
   </div>
@@ -1503,11 +1678,11 @@ defineExpose({
 .ib-stage3d-real {
   position: relative;
   height: 100%;
-  min-height: 360px;
+  min-height: 0;
   border-radius: var(--ib-radius-inner);
   overflow: hidden;
   background: var(--ib-map-bg);
-  border: 1px solid var(--ib-border-hairline);
+  border: 0;
 }
 
 .ib-stage3d-wrap {
@@ -1689,6 +1864,98 @@ defineExpose({
   box-shadow: 0 3px 10px -2px rgba(17, 24, 39, 0.28);
 }
 
+.ib-map-tools-vertical {
+  position: absolute;
+  right: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 21;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--ib-surface-card) 90%, transparent);
+  border: 1px solid var(--ib-border-strong);
+  box-shadow: var(--ib-shadow-float);
+  backdrop-filter: blur(14px) saturate(160%);
+  -webkit-backdrop-filter: blur(14px) saturate(160%);
+}
+
+.ib-map-rail-btn {
+  width: 34px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ib-text-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.ib-map-rail-btn svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.ib-map-rail-btn:hover {
+  background: var(--ib-surface-subtle);
+}
+
+.ib-map-rail-btn.on {
+  background: var(--ib-accent-soft);
+  color: var(--ib-accent);
+  border-color: color-mix(in srgb, var(--ib-accent) 26%, transparent);
+}
+
+.ib-map-sep-h {
+  width: 18px;
+  height: 1px;
+  background: var(--ib-border-hairline);
+  margin: 3px 0;
+}
+
+.ib-map-rail-btn.ib-map-zoom-tag-v {
+  height: 20px;
+  font-family: var(--ib-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--ib-text-muted);
+  letter-spacing: -0.02em;
+}
+
+.ib-map-rail-btn.ib-btn-map-fs-v {
+  background: var(--ib-ink-pill);
+  color: var(--ib-ink-pill-text);
+  box-shadow: 0 2px 8px -2px rgba(17, 24, 39, 0.26);
+}
+
+.ib-map-rail-btn.ib-btn-map-fs-v:hover {
+  background: var(--ib-ink-pill-hover);
+}
+
+/* 右侧竖排图标工具条 hover 提示统一向左弹出，避免溢出视口右侧 */
+.ib-map-tools-vertical button.ib-map-rail-btn[data-ib-tip]:is(:hover, :focus-visible)::after {
+  left: auto;
+  right: calc(100% + 9px);
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 5px 9px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
 .ib-map-tools {
   margin-left: auto;
   display: inline-flex;
@@ -1793,11 +2060,347 @@ defineExpose({
   background: var(--ib-ink-pill-hover);
 }
 
-/* 左下角紧凑可隐藏站点浮卡：实色不透明底 + 1px 描边，防止底图路名与 POI 穿透 */
+/* 左下角紧凑可隐藏站点浮卡：方案 B 精简四层布局（抬高至高德水印上方） */
+.ib-map-callout.is-plan-b {
+  width: 316px;
+  max-width: calc(100% - 20px);
+  padding: 16px;
+  gap: 12px;
+  border-radius: 16px;
+  background: var(--ib-modal-surface, #ffffff);
+  border: 1px solid var(--ib-border-hairline);
+  box-shadow: var(--ib-shadow-popover);
+  color: var(--ib-text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.ib-b-hd {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ib-b-hd-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ib-b-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ib-b-name {
+  margin: 0;
+  min-width: 0;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--ib-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ib-b-sub {
+  padding-left: 16px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--ib-text-muted);
+}
+
+.ib-b-hd-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  margin: -2px -4px 0 0;
+}
+
+.ib-b-icon-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 0;
+  background: transparent;
+  color: var(--ib-text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, transform 100ms ease;
+}
+
+.ib-b-icon-btn:hover {
+  background: var(--ib-surface-subtle);
+  color: var(--ib-text-primary);
+}
+
+.ib-b-icon-btn:active {
+  transform: scale(0.96);
+}
+
+.ib-b-icon-btn:focus-visible,
+.ib-b-err-row:focus-visible,
+.ib-b-primary-cta:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--ib-accent) 45%, transparent);
+  outline-offset: 2px;
+}
+
+.ib-b-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  flex: none;
+  display: inline-block;
+}
+
+.ib-b-dot-lg {
+  width: 8px;
+  height: 8px;
+  border-radius: 9999px;
+  flex: none;
+  display: inline-block;
+}
+
+.ib-b-dot.is-ok,
+.ib-b-dot-lg.is-ok { background: var(--ib-status-ok); }
+.ib-b-dot.is-warn,
+.ib-b-dot-lg.is-warn { background: var(--ib-status-warn); }
+.ib-b-dot.is-danger,
+.ib-b-dot-lg.is-danger { background: var(--ib-status-danger); }
+.ib-b-dot.is-charge { background: color-mix(in srgb, var(--ib-accent) 82%, var(--ib-text-primary)); }
+.ib-b-dot.is-idle { background: var(--ib-border-strong); }
+
+.ib-b-telemetry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 2px 0;
+}
+
+.ib-b-tel-left {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ib-b-big-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.ib-b-big-num {
+  font-size: 28px;
+  line-height: 1;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--ib-text-primary);
+}
+
+.ib-b-big-unit {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ib-text-muted);
+  white-space: nowrap;
+}
+
+.ib-b-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--ib-text-secondary);
+}
+
+.ib-b-meta-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.ib-b-meta-item strong {
+  font-weight: 600;
+  color: var(--ib-text-primary);
+}
+
+.ib-b-meta-item.is-danger,
+.ib-b-meta-item.is-danger strong {
+  color: var(--ib-status-danger);
+}
+
+.ib-b-meta-item.is-warn,
+.ib-b-meta-item.is-warn strong {
+  color: var(--ib-status-warn);
+}
+
+.ib-b-meta-item.is-muted,
+.ib-b-meta-item.is-muted strong {
+  color: var(--ib-text-muted);
+}
+
+.ib-b-ring {
+  position: relative;
+  width: 48px;
+  height: 48px;
+  flex: none;
+}
+
+.ib-b-ring svg {
+  width: 48px;
+  height: 48px;
+  transform: rotate(-90deg);
+}
+
+.ib-b-ring-val {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ib-text-primary);
+}
+
+.ib-b-errs {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ib-b-err-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 7px 7px 12px;
+  border-radius: 10px;
+  background: var(--ib-status-danger-soft);
+  border: 1px solid var(--ib-status-danger-border);
+  color: var(--ib-status-danger);
+  text-align: left;
+  cursor: pointer;
+  transition: opacity 140ms ease, transform 100ms ease;
+}
+
+.ib-b-err-row:hover { opacity: 0.92; }
+.ib-b-err-row:active { transform: scale(0.99); }
+
+.ib-b-err-row.is-warn {
+  background: var(--ib-status-warn-soft);
+  border-color: var(--ib-status-warn-border);
+  color: var(--ib-status-warn);
+}
+
+.ib-b-err-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ib-b-err-main svg {
+  flex: none;
+}
+
+.ib-b-err-tx {
+  font-size: 12.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ib-b-err-cta {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  background: var(--ib-surface-card);
+  border: 1px solid var(--ib-status-danger-border);
+  color: var(--ib-status-danger);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.ib-b-err-row.is-warn .ib-b-err-cta {
+  border-color: var(--ib-status-warn-border);
+  color: var(--ib-status-warn);
+}
+
+.ib-b-ok-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 10px;
+  background: var(--ib-status-ok-soft);
+  border: 1px solid var(--ib-status-ok-border);
+  color: var(--ib-status-ok);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.ib-b-primary-cta {
+  width: 100%;
+  height: 36px;
+  border-radius: 10px;
+  border: 0;
+  background: var(--ib-accent);
+  color: var(--ib-on-accent);
+  font-size: 13px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 140ms ease, transform 100ms ease;
+}
+
+.ib-b-primary-cta:hover {
+  background: var(--ib-accent-hover);
+}
+
+.ib-b-primary-cta:active {
+  transform: scale(0.985);
+}
+
+.ib-map-callout-pill.is-plan-b {
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 10px;
+  gap: 8px;
+  font-weight: 500;
+}
+
+.ib-b-pill-name {
+  max-width: 168px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 左下角紧凑可隐藏站点浮卡：抬高至版权水印上方，避免压住高德水印 */
 .ib-map-callout {
   position: absolute;
   left: 10px;
-  bottom: 10px;
+  bottom: 28px;
   z-index: 16;
   width: 316px;
   max-width: calc(100% - 20px);
@@ -2049,11 +2652,11 @@ defineExpose({
   gap: 6px;
 }
 
-/* 隐藏后的极简唤醒胶囊：实色底避免与底图文字重叠 */
+/* 隐藏后的极简唤醒胶囊：抬高至版权水印上方 */
 .ib-map-callout-pill {
   position: absolute;
   left: 10px;
-  bottom: 10px;
+  bottom: 28px;
   z-index: 16;
   height: 32px;
   padding: 0 12px;
@@ -2206,13 +2809,14 @@ defineExpose({
 :global(.ib-amap-arc-tip) {
   padding: 2px 8px;
   border-radius: 999px;
-  background: #181d27;
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  color: #f8fafc;
-  font-size: 12px;
+  background: rgba(255, 255, 255, 0.94);
+  border: 1px solid rgba(13, 138, 100, 0.36);
+  color: #065f46;
+  font-size: 11px;
   font-weight: 660;
   white-space: nowrap;
-  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.28);
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.14);
+  backdrop-filter: blur(8px);
 }
 
 .ib-seal-danger-btn {

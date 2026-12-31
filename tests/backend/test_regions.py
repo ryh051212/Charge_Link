@@ -5,15 +5,15 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from backend.ai import inspect_grid_demand_for_ai, search_local_places
-from backend.city3d_clip import clip_local_city3d_scene, reset_city3d_index_cache
-from backend.demand import DEFAULT_EV_TOTAL_VEHICLES, get_scenario_demand_snapshot
+from backend.geodata.city3d_clip import clip_local_city3d_scene, reset_city3d_index_cache
+from backend.planning.demand import DEFAULT_EV_TOTAL_VEHICLES, get_scenario_demand_snapshot
 from backend.main import app
 from backend.paths import (
     DEFAULT_REGION_ID,
     REGIONS_MANIFEST_REL_PATH,
     resolve_region_asset_file,
 )
-from backend.spatial import find_nearby_stations, import_stations_from_geojson
+from backend.geodata.spatial import find_nearby_stations, import_stations_from_geojson
 
 client = TestClient(app)
 

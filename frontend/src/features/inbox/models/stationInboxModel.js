@@ -7,7 +7,7 @@ import {
   hasValidRepairReport,
   matchStationToRecord,
   normalizeBayCode,
-} from '../../service/composables/useMobileCollabState.js'
+} from '../../service/models/mobileCollabHelpers.js'
 import {
   deduplicateNearbyStationsFor3D,
   evaluateStationLiveChargingState,
@@ -132,24 +132,6 @@ export const INBOX_BAY_ACTIONS = {
     { key: 'wake', role: 'ops', label: '远程唤醒', control: true },
   ],
 }
-
-export const INBOX_ACTION_ROLE = {
-  seal: 'ops',
-  unseal: 'ops',
-  toOps: 'ops',
-  clear: 'ops',
-  release: 'ops',
-  reopen: 'ops',
-  revertCover: 'ops',
-  adopt: 'survey',
-  prospect: 'survey',
-  needmore: 'owner',
-  reply: 'owner',
-  offpeak: 'owner',
-  redeem: 'owner',
-}
-
-
 
 export const INBOX_TASK_STATUS_DOT = {
   待接单: 'warn',

@@ -3,7 +3,6 @@ import test from 'node:test'
 import {
   attachStationReliability, compareSitingSolvers, evaluateSitePlan, rankOptimalCandidates,
 } from '../../frontend/src/features/sites/models/siteSelection.js'
-import { solveSensitivityGreedy } from '../../frontend/src/features/sites/models/siteSensitivity.js'
 import { buildOptimizeSitingPayload } from '../../frontend/src/features/sites/api/sitingApi.js'
 import { coverageComparisonNote, coverageReportRows } from '../../frontend/src/features/sites/models/planCoverage.js'
 
@@ -38,7 +37,7 @@ test('CL-OPS v2 两格需求不变，最佳备用站将缺口从 38 降为 3.5�
   assert.match(rows[1].detail, /纯盲区 \+20.00，长期替代 \+41.50.*换桩/)
 })
 
-test('贪心、精确、候选推荐、L5 与 API 使用同一按阈值筛选的可靠缺口', () => {
+test('贪心、精确、候选推荐与 API 使用同一按阈值筛选的可靠缺口', () => {
   const { greedy, exact } = compareSitingSolvers(input)
   for (const result of [greedy, exact]) {
     assert.deepEqual(result.selectedIds, ['X'])
@@ -47,11 +46,6 @@ test('贪心、精确、候选推荐、L5 与 API 使用同一按阈值筛选的
   }
   assert.equal(greedy.rounds[0].replacementGain, 41.5)
   assert.equal(rankOptimalCandidates(input).bestCandidateId, 'X')
-  const l5 = solveSensitivityGreedy(input)
-  assert.deepEqual(l5.selectedIds, ['X'])
-  assert.equal(l5.blindClearedCount, 0)
-  assert.equal(l5.finalCoveragePct, 90.9)
-  assert.deepEqual(solveSensitivityGreedy({ ...input, thresholdMinutes: 12 }).selectedIds, ['Y'])
   const { grids } = buildOptimizeSitingPayload(input)
   assert.deepEqual(grids[0].reachable_reliability_by_station, { B: 0.62 })
   assert.deepEqual(grids[1].reachable_reliability_by_station, factors)

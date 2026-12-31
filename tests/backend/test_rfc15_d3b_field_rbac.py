@@ -19,7 +19,7 @@ from fastapi.testclient import TestClient
 
 from backend import auth as auth_module
 from backend import main as main_module
-from backend import mobile_collab
+from backend.operations import mobile_collab
 
 
 # ---------------------------------------------------------------------------
@@ -571,3 +571,124 @@ def test_require_roles_blocks_viewer_with_403(monkeypatch):
     assert planner_login.status_code == 200
     planner_attempt = client.post("/api/plans", json={"name": "规划员写入测试"})
     assert planner_attempt.status_code not in (401, 403), "planner 不应被角色门禁拦截"
+
+
+@pytest.mark.parametrize(
+    "session_payload",
+    [
+        {"username": "admin"},
+        {"username": "admin", "role": None},
+        {"username": "admin", "role": ""},
+        {"username": "admin", "role": "   "},
+        {"username": "admin", "role": "superman"},
+        {"username": "admin", "role": 123},
+    ],
+)
+def test_require_roles_rejects_missing_or_invalid_role(session_payload):
+    """角色缺失、空白或非法时，即使白名单包含 viewer 也必须拒绝并返回 403。"""
+    from fastapi import HTTPException
+    from backend.routers import auth as auth_router
+
+    checker = auth_router.require_roles("admin", "planner", "viewer")
+    with pytest.raises(HTTPException) as exc_info:
+        checker(None, None, session_payload)
+    assert exc_info.value.status_code == 403
+    assert "当前角色无权执行此操作" in str(exc_info.value.detail)
+
+
+def test_require_roles_rejects_empty_allowed_roles():
+    """require_roles 未传有效角色时必须在构建依赖阶段直接抛 ValueError，避免空规则放行。"""
+    from backend.routers import auth as auth_router
+
+    with pytest.raises(ValueError, match="require_roles"):
+        auth_router.require_roles()
+    with pytest.raises(ValueError, match="require_roles"):
+        auth_router.require_roles("   ", "")
+
+
+@pytest.mark.parametrize(
+    "session_payload",
+    [
+        {"username": "ghost", "expires_at": "2099-01-01T00:00:00+00:00"},
+        {"username": "ghost", "role": "", "expires_at": "2099-01-01T00:00:00+00:00"},
+        {
+            "username": "ghost",
+            "role": "superman",
+            "permissions": {"can_write_planning": True, "can_write_ops": True, "can_manage_users": True},
+            "expires_at": "2099-01-01T00:00:00+00:00",
+        },
+    ],
+)
+def test_build_auth_status_defaults_missing_and_invalid_role_to_viewer(session_payload):
+    """_build_auth_status 遇到缺失或非法角色时应降级为 viewer 并丢弃失真权限。"""
+    from backend.routers import auth as auth_router
+
+    status = auth_router._build_auth_status(session_payload)
+    assert status.role == "viewer"
+    assert status.user.role == "viewer"
+    for perms in (status.permissions, status.user.permissions):
+        assert perms == {
+            "can_write_planning": False,
+            "can_write_ops": False,
+            "can_manage_users": False,
+        }
+
+
+def test_create_session_defaults_to_viewer(monkeypatch):
+    """直接调用 create_session 省略 role 时应默认签发最小权限 viewer。"""
+    _reset_auth_env(monkeypatch, rbac_users=RBAC_USERS)
+
+    _token, session = auth_module.create_session("ordinary_user")
+    assert session["role"] == "viewer"
+    assert session["permissions"] == {
+        "can_write_planning": False,
+        "can_write_ops": False,
+        "can_manage_users": False,
+    }
+
+
+def test_legacy_db_session_without_role_resolves_by_username(monkeypatch):
+    """数据库读回不含 role 字段的历史会话时，按真实用户名补齐角色，未知用户降级为 viewer。"""
+    _reset_auth_env(monkeypatch, rbac_users=RBAC_USERS)
+    monkeypatch.setenv("AUTH_USE_DB_IN_TEST", "1")
+
+    db_rows = {
+        "tok_admin": ("admin", 4102444800.0, "2099-12-31T00:00:00+00:00"),
+        "tok_planner": ("planner_d3b", 4102444800.0, "2099-12-31T00:00:00+00:00"),
+        "tok_removed": ("removed_staff", 4102444800.0, "2099-12-31T00:00:00+00:00"),
+    }
+    hashed_rows = {auth_module._hash_token(k): v for k, v in db_rows.items()}
+
+    class _Cur:
+        def __init__(self):
+            self._one = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql, params=None):
+            text = " ".join(sql.split())
+            if text.startswith("SELECT username, expires_epoch, expires_at FROM user_sessions"):
+                self._one = hashed_rows.get(params[0])
+
+        def fetchone(self):
+            return self._one
+
+    class _Conn:
+        def cursor(self):
+            return _Cur()
+
+    @contextmanager
+    def _fake_db():
+        yield _Conn()
+
+    monkeypatch.setattr(auth_module, "get_db_connection", _fake_db)
+
+    assert auth_module.read_session_by_token("tok_admin")["role"] == "admin"
+    assert auth_module.read_session_by_token("tok_planner")["role"] == "planner"
+    removed = auth_module.read_session_by_token("tok_removed")
+    assert removed["role"] == "viewer"
+    assert removed["permissions"]["can_write_planning"] is False

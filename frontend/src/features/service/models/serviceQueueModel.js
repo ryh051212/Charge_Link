@@ -18,6 +18,171 @@ import {
 export const QUEUE_LOAD_THRESHOLD_PCT = 65
 export const MAX_ESTIMATED_QUEUE_MINUTES = 45
 
+// 三档调控策略阈值（Sun 确认：偏忙调控 90% 触发 / 85% 滞回恢复；触顶保护以真实上限 100% 触发 / 95% 恢复）
+export const POLICY_THRESHOLDS = Object.freeze({
+  manageEnterPlanPct: 90,
+  manageExitPlanPct: 85,
+  protectEnterPhysPct: 100,
+  protectExitPhysPct: 95,
+})
+
+function erlangBInteger(channels, offered) {
+  if (channels <= 0) return 1
+  if (offered <= 0) return 0
+  let invB = 1
+  for (let k = 1; k <= channels; k += 1) {
+    invB = 1 + (k / offered) * invB
+  }
+  return 1 / invB
+}
+
+// 慢充阻塞概率估算（无阶乘溢出；非整数有效枪数在相邻整数间线性插值，严守 null ≠ 0）
+export function computeBlockingProbability(channels, offeredLoad) {
+  if (typeof channels !== 'number' || !Number.isFinite(channels) || channels <= 0) return null
+  if (typeof offeredLoad !== 'number' || !Number.isFinite(offeredLoad) || offeredLoad < 0) return null
+  if (offeredLoad === 0) return 0
+  const lo = Math.floor(channels)
+  const hi = Math.ceil(channels)
+  if (lo === hi) return erlangBInteger(lo, offeredLoad)
+  const frac = channels - lo
+  return erlangBInteger(lo, offeredLoad) * (1 - frac) + erlangBInteger(hi, offeredLoad) * frac
+}
+
+// 纯慢充站点满位风险估算：按真实上限口径下的运行占用率计算，避免 2.9 小时占桩时长被线性放大为虚假长排队
+export function estimateAcBlockingRisk({
+  isOpen = true,
+  statusKey = 'available',
+  physLoadPct = null,
+  effectiveGuns = null,
+  acGuns = null,
+} = {}) {
+  if (statusKey === 'unavailable' || !isOpen) {
+    return {
+      metricKind: 'blocking',
+      blockingPct: null,
+      level: 'closed',
+      label: statusKey === 'unavailable' ? '暂停开放' : '非营业时段',
+      displayValue: statusKey === 'unavailable' ? '暂不开放' : '当前闭站',
+      shortDisplayValue: statusKey === 'unavailable' ? '暂不开放' : '当前闭站',
+      detail: statusKey === 'unavailable' ? '当前站点未对外开放' : '当前时刻不在营业时段内',
+    }
+  }
+  const channels = (typeof effectiveGuns === 'number' && Number.isFinite(effectiveGuns) && effectiveGuns > 0)
+    ? effectiveGuns
+    : (typeof acGuns === 'number' && Number.isFinite(acGuns) && acGuns > 0 ? acGuns : null)
+  if (typeof physLoadPct !== 'number' || !Number.isFinite(physLoadPct) || physLoadPct < 0 || channels === null) {
+    return {
+      metricKind: 'blocking',
+      blockingPct: null,
+      level: 'unknown',
+      label: '数据待补',
+      displayValue: '未知',
+      shortDisplayValue: '未知',
+      detail: '缺少枪数或运行占用参数',
+    }
+  }
+  const offered = channels * (physLoadPct / 100)
+  const prob = computeBlockingProbability(channels, offered)
+  const blockingPct = prob !== null ? Number((prob * 100).toFixed(1)) : null
+  let level = 'smooth'
+  let label = '空位充足'
+  if (blockingPct >= 30 || physLoadPct >= 100) {
+    level = 'congested'
+    label = '满位风险高'
+  } else if (blockingPct >= 15 || physLoadPct >= 75) {
+    level = 'busy'
+    label = '空位偏紧'
+  } else if (blockingPct >= 5) {
+    level = 'mild'
+    label = '轻微紧张'
+  }
+  const rounded = blockingPct !== null ? Math.round(blockingPct) : null
+  return {
+    metricKind: 'blocking',
+    blockingPct,
+    level,
+    label,
+    displayValue: blockingPct !== null ? `满位风险 ${blockingPct.toFixed(1)}%` : '未知',
+    shortDisplayValue: rounded !== null ? `满位 ${rounded}%` : '未知',
+    detail: physLoadPct >= 100
+      ? '已触及真实上限，建议直接分流至周边空余站'
+      : (blockingPct >= 15 ? '慢充周转较慢，建议错峰或优先参考邻站空位' : '当前慢充空位相对充裕'),
+  }
+}
+
+// 统一三档策略状态（纯中文文案，严禁展示公式字母；支持滞回防抖 previousTier）
+export function classifyStationPolicyState({
+  planLoadPct = null,
+  physLoadPct = null,
+  powerLimitFactor = null,
+  fullStationSealed = false,
+  isOpen = true,
+  previousTier = null,
+} = {}) {
+  if (fullStationSealed) {
+    return {
+      tier: 'protect',
+      label: '满了',
+      tone: 'exceed',
+      bottleneckLabel: '全站封锁',
+      actionText: '全站暂停服务，直接去附近站充',
+    }
+  }
+  if (!isOpen) {
+    return {
+      tier: 'closed',
+      label: '闭站中',
+      tone: 'closed',
+      bottleneckLabel: '非营业时段',
+      actionText: '当前不在营业时间',
+    }
+  }
+  const isPowerLimited = typeof powerLimitFactor === 'number' && Number.isFinite(powerLimitFactor) && powerLimitFactor < 0.999
+  if (typeof planLoadPct !== 'number' || !Number.isFinite(planLoadPct)) {
+    return {
+      tier: 'unknown',
+      label: '待补充',
+      tone: 'closed',
+      bottleneckLabel: '资料不足',
+      actionText: '补齐枪数或配电资料后再看',
+    }
+  }
+  const safePhys = typeof physLoadPct === 'number' && Number.isFinite(physLoadPct) ? physLoadPct : null
+  const enterProtect = safePhys !== null && safePhys >= POLICY_THRESHOLDS.protectEnterPhysPct
+  const stayProtect = previousTier === 'protect' && safePhys !== null && safePhys >= POLICY_THRESHOLDS.protectExitPhysPct
+  if (enterProtect || stayProtect) {
+    return {
+      tier: 'protect',
+      label: '满了',
+      tone: 'exceed',
+      bottleneckLabel: isPowerLimited ? `配电先卡住了（保留 ${Math.round(powerLimitFactor * 100)}%）` : '枪位已顶满',
+      actionText: isPowerLimited
+        ? '先限流，别再往这导新车，直接推附近还有电的站'
+        : '别再往这导新车，直接推附近还有空位的站',
+    }
+  }
+  const enterManage = planLoadPct >= POLICY_THRESHOLDS.manageEnterPlanPct
+  const stayManage = previousTier === 'manage' && planLoadPct >= POLICY_THRESHOLDS.manageExitPlanPct
+  if (enterManage || stayManage || isPowerLimited) {
+    return {
+      tier: 'manage',
+      label: '有点挤',
+      tone: 'caution',
+      bottleneckLabel: isPowerLimited ? `配电偏紧（保留 ${Math.round(powerLimitFactor * 100)}%）` : '比平时稳妥线高一点',
+      actionText: isPowerLimited
+        ? '可以继续充，顺便调峰时电价引导错峰，留意配电上限'
+        : '不用停站，可以调价引导错峰，或顺手推荐旁边更空的站',
+    }
+  }
+  return {
+    tier: 'normal',
+    label: '挺空',
+    tone: 'normal',
+    bottleneckLabel: '枪位和电都富余',
+    actionText: '直接来充就行，不用调控',
+  }
+}
+
 function toNonNegativeOrNull(value) {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null
   return value
@@ -240,9 +405,34 @@ export function applyOperationalImpactToQueue(
     const availGuns = Math.max(1, ops.totalGuns - ops.sealedGuns)
     const factor = 1 / Math.max(0.4, ops.serviceCapacityFactor)
     const baseRaw = baseQueue?.rawEstimatedMinutes ?? baseQueue?.estimatedMinutes ?? null
-    const rawMinutes = baseRaw != null
-      ? Math.max(baseRaw, (baseRaw + 3) * factor)
-      : 4 * factor
+    const stillSmooth = effectiveLoadPct < QUEUE_LOAD_THRESHOLD_PCT && (baseRaw === null || baseRaw <= 0)
+    if (stillSmooth) {
+      return {
+        estimatedMinutes: 0,
+        rawEstimatedMinutes: 0,
+        queueVehicles: 0,
+        isCapped: false,
+        isOverloaded: false,
+        level: 'smooth',
+        label: '降容 · 仍免排队',
+        displayValue: '无需排队',
+        shortDisplayValue: '免排队',
+        detail: `封锁 ${ops.sealedGuns}/${ops.totalGuns} 枪（余 ${availGuns} 枪），有效负荷 ${effectiveLoadPct.toFixed(1)}%，仍可随到随充`,
+        eligible: true,
+      }
+    }
+    const baseForScale = baseRaw != null && baseRaw > 0
+      ? baseRaw
+      : (estimateQueueWaitMinutes({
+          isOpen: true,
+          statusKey: 'available',
+          currentLoadPct: effectiveLoadPct,
+          dcGuns: availGuns,
+          effectiveGuns: availGuns,
+        }).rawEstimatedMinutes ?? 0)
+    const rawMinutes = baseForScale > 0
+      ? Math.max(baseForScale, baseForScale * factor)
+      : Math.max(1, 3 * factor)
     const rawEstimatedMinutes = Number(rawMinutes.toFixed(2))
     const isCapped = rawMinutes >= MAX_ESTIMATED_QUEUE_MINUTES
     const estimatedMinutes = Math.max(1, Math.min(MAX_ESTIMATED_QUEUE_MINUTES, Math.round(rawMinutes)))

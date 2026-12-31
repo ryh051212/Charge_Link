@@ -4,7 +4,7 @@ from math import degrees
 import pytest
 from pydantic import ValidationError
 
-from backend.routers.site_suggestions import Suggestion, common_point, distance_m, snapshot
+from backend.operations.site_suggestions import Suggestion, common_point, distance_m, snapshot
 
 
 def place(metres, radius=0):
@@ -31,7 +31,7 @@ def test_exact_overlap_location(r1, r2, gap, overlaps):
 
 def test_snapshot_counts_devices_and_does_not_disclose_identifiers():
     from datetime import datetime, timezone
-    from backend.routers.site_suggestions import device_key
+    from backend.operations.site_suggestions import device_key
 
     class Cursor:
         def execute(self, sql):

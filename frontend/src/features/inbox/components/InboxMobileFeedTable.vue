@@ -552,10 +552,10 @@ const rows = computed(() => visibleRecords.value.map(rec => {
   height: 100%;
   min-height: 0;
   overflow: hidden;
-  border: 1px solid var(--ds-card-line);
+  border: 1px solid var(--ds-card-line-strong);
   border-radius: var(--ds-radius-card, 14px);
   background: var(--ds-card-surface);
-  box-shadow: var(--ds-shadow-card, none);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06), 0 12px 26px -8px rgba(15, 23, 42, 0.12);
   color: var(--ds-text-1, #18181b);
   font-size: calc(13px * var(--ds-font-scale, 1));
   font-family: var(--ds-font-sans, inherit);
@@ -573,8 +573,9 @@ const rows = computed(() => visibleRecords.value.map(rec => {
   flex: 0 0 auto;
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
   gap: calc(10px * var(--ds-density, 1));
-  padding: calc(12px * var(--ds-density, 1)) calc(16px * var(--ds-density, 1));
-  border-bottom: 1px solid var(--ds-card-line);
+  padding: calc(10px * var(--ds-density, 1)) calc(16px * var(--ds-density, 1));
+  background: color-mix(in srgb, var(--ds-accent, #2563eb) 5%, var(--ds-card-subtle));
+  border-bottom: 1px solid var(--ds-card-line-strong);
 }
 .ds-fd-tabs { display: inline-flex; gap: 2px; padding: 3px; border-radius: var(--ds-radius-control, 8px); background: var(--ds-card-subtle); }
 .ds-fd-tab {
@@ -662,6 +663,7 @@ const rows = computed(() => visibleRecords.value.map(rec => {
 .ds-fd-table th:nth-child(6) { width: 10%; }
 .ds-fd-table th:nth-child(7) { width: 12%; }
 .ds-fd-row { cursor: pointer; outline: none; }
+.ds-fd-row:nth-child(even) td { background: color-mix(in srgb, var(--ds-card-subtle) 58%, var(--ds-card-surface)); }
 .ds-fd-row:hover td, .ds-fd-row:focus-visible td { background: var(--ds-card-hover); }
 .ds-fd-row.is-selected td { background: var(--ds-accent-soft, #eaf1ff); }
 .ds-fd-row.is-selected td:first-child { box-shadow: inset 3px 0 0 var(--ds-accent, #2563eb); }

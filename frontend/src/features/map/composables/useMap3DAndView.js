@@ -1,4 +1,4 @@
-import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { createDefault3DConfig } from '../models/map3dStyle.js'
 import { summarizeDemandServiceGaps } from '../models/gridDemand.js'
 import {
@@ -127,6 +127,15 @@ export function useMap3DAndView({
 
   function handleSelectServiceGrid(gridId) {
     demandMapRef.value?.selectServiceGrid?.(gridId)
+    if (!gridId) demandMapRef.value?.highlightServiceStation?.('')
+  }
+
+  function handleHoverServiceStation(stationOrId) {
+    demandMapRef.value?.highlightServiceStation?.(stationOrId)
+  }
+
+  function handleFilterServiceGauge(payload) {
+    demandMapRef.value?.setServiceGaugeFilter?.(payload?.stationIds ?? null)
   }
 
   function handleChangeVoronoiBasis(basisKey) {
@@ -444,7 +453,7 @@ export function useMap3DAndView({
     serviceRefreshing.value = false
   }
   watch([regionEpoch, authUser], stopServiceRefresh, { flush: 'sync' })
-  onBeforeUnmount(stopServiceRefresh)
+  onScopeDispose(stopServiceRefresh)
 
   // 触发服务监控或站点回传刷新：按当前模块执行同步，并附带短暂视觉反馈与安全定时器清理
   function refreshServiceView() {
@@ -687,6 +696,7 @@ export function useMap3DAndView({
     demandGridDrawerRef, demandCurveRef, serviceCurveRef, selectedStationSurvey, clearServiceStation,
     handleClickOutsideStudyArea, handleFocusServiceStation, handleFocusServiceRoad,
     handleChangeServiceMapMode, handleToggleServiceRoadLayer, handleChangeServiceGridMetric, handleSelectServiceGrid,
+    handleHoverServiceStation, handleFilterServiceGauge,
     handleChangeVoronoiBasis, handleToggleServiceStatusVisibility,
     handleSelectServiceBasemap, handleToggleService3D, handleSelectSearchSuggestion,
     handleChangeHexSide, handleToggleBoundary, handleToggleHexGrid, handleToggleStations,

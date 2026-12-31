@@ -691,8 +691,9 @@ onBeforeUnmount(() => {
         v-if="props.allPeriodMode && props.allPeriodStatusLabel && !props.allPeriodLoading"
         class="all-period-status-chip"
         role="status"
+        :title="props.allPeriodStatusLabel"
       >
-        {{ props.allPeriodStatusLabel }}
+        {{ props.allPeriodStatusLabel.replace(/^已锁定\s*·\s*/, '') }}
       </span>
       <span
         v-else-if="isMonitoringTab && props.roadScenario"
@@ -1020,9 +1021,9 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
   height: 48px;
-  padding: 0 12px 0 14px;
+  padding: 0 10px 0 12px;
   border-radius: 14px;
   background: var(--felt-surface-strong, rgba(244, 245, 248, 0.88));
   border: 1px solid var(--felt-border, rgba(24, 24, 27, 0.095));
@@ -1107,7 +1108,7 @@ onBeforeUnmount(() => {
 .nav-left {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
   flex-shrink: 0;
 }
@@ -1119,7 +1120,7 @@ onBeforeUnmount(() => {
 }
 
 .planning-tabs a {
-  padding: 7px 8px;
+  padding: 6px 7px;
   border-radius: 8px;
   color: var(--text-secondary, #475569);
   font-size: 12px;
@@ -1175,10 +1176,11 @@ onBeforeUnmount(() => {
 
 /* ==================== 中区：Felt 测量下拉 + 点击展开式时间情景 ==================== */
 .nav-center {
+  flex: 1 1 auto;
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
 }
 
@@ -1341,16 +1343,19 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 1px;
-  width: 236px;
-  flex-shrink: 0;
+  flex: 0 1 228px;
+  width: 228px;
+  min-width: 172px;
 }
 
 .time-slider-control.is-monitoring {
-  width: 274px;
+  flex-basis: 256px;
+  width: 256px;
 }
 
 .time-slider-control.is-sites {
-  width: 274px;
+  flex-basis: 256px;
+  width: 256px;
 }
 
 .time-track-box {
@@ -1485,7 +1490,11 @@ onBeforeUnmount(() => {
   font-weight: 600;
   color: #52525b;
   white-space: nowrap;
-  flex-shrink: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  max-width: 120px;
+  flex: 0 1 auto;
 }
 
 .road-scenario-dot {
@@ -1519,7 +1528,7 @@ onBeforeUnmount(() => {
 .nav-right {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
   flex-shrink: 0;
 }
 
@@ -1527,8 +1536,8 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   padding: 0;
   border: none;
   border-radius: 8px;
@@ -1884,7 +1893,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 4px;
   height: 28px;
-  max-width: 132px;
+  max-width: 112px;
   padding: 0 8px 0 7px;
   border-radius: 999px;
   border: 1px solid rgba(15, 23, 42, 0.12);
@@ -2091,17 +2100,18 @@ onBeforeUnmount(() => {
 .all-period-toggle-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 30px;
-  padding: 0 10px;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
   border-radius: 999px;
   border: 1px solid rgba(148, 163, 184, 0.35);
   background: rgba(255, 255, 255, 0.72);
   color: #334155;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
   transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
 }
 
@@ -2127,11 +2137,16 @@ onBeforeUnmount(() => {
 .all-period-status-chip {
   font-size: 11px;
   font-weight: 600;
-  padding: 3px 8px;
+  padding: 3px 7px;
   border-radius: 999px;
   background: rgba(37, 99, 235, 0.1);
   color: #1d4ed8;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  max-width: 132px;
+  flex: 0 1 auto;
 }
 
 :global(:root[data-theme="dark"]) .all-period-toggle-btn {

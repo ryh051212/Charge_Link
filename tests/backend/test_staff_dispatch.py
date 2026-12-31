@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 import psycopg2
 import pytest
 
-from backend import error_reports_bridge as bridge, staff
+from backend.operations import error_reports_bridge as bridge, staff
 from backend.main import app
 from backend.routers import auth, error_reports as routes
 
@@ -338,7 +338,7 @@ def test_non_equipment_reports(client, db, category):
 
 
 def test_targeted_decisions(client, db, events):
-    from backend.error_reports import create_error_report
+    from backend.operations.error_reports import create_error_report
     base = "/api/v1/dispatch/"
     task_ids = []
     for device in ["a", "b", "a"]:
@@ -372,7 +372,7 @@ def test_different_reports_on_same_bay(client, db):
     base = "/api/error-reports/"
     assert client.patch(base+str(reports[0]["id"]), headers=ADMIN, json=close).is_success
     assert client.patch(base+str(reports[3]["id"]), headers=ADMIN, json=close).status_code == 409
-    from backend.error_reports import get_error_report
+    from backend.operations.error_reports import get_error_report
     with db() as conn:
         stages = [get_error_report(conn, r["id"])["dispatch_stage"] for r in reports]
     assert stages == ["RESOLVED", "RESOLVED", "OPEN", "OPEN"]

@@ -20,7 +20,7 @@ from psycopg2.extensions import STATUS_READY
 _reports_schema_lock = threading.Lock()
 _reports_schema_dsns: set[str] = set()
 
-from backend.error_reports_bridge import (
+from backend.operations.error_reports_bridge import (
     STATUS_TO_DEFAULT_STAGE,
     derive_category_from_faults,
     is_task_row_id,

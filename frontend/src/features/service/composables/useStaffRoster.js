@@ -1,8 +1,6 @@
 import { computed, reactive, ref } from 'vue'
 import { fetchCollabStaff, updateCollabStaff } from '../../auth/api/errorReportsApi.js'
-
-export const STAFF_ROLE = { ops: '运维', survey: '勘探' }
-export const STAFF_STATUS = { pending: '待确认', active: '已启用', disabled: '已停用', rejected: '已驳回' }
+export { STAFF_ROLE, STAFF_STATUS } from '../models/staffConstants.js'
 
 // 以人员 ID 合并快照、审批响应和 SSE，避免迟到的注册事件覆盖审批结果。
 function mergePerson(list, person) {

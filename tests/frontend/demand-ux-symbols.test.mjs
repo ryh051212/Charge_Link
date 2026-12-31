@@ -163,11 +163,12 @@ test('浮层挂到 body，翻转限位，悬停、聚焦、固定、Esc、外点
   listeners.get('keydown')({ key: 'Escape', preventDefault() {}, stopPropagation() {} })
   await nextTick()
   assert.equal(tip(), undefined)
-  // 相对全区默认折叠，展开后验证符号图例与车主/压力浮层；收起时自动关闭已固定浮层
-  assert.equal(trigger('owners'), undefined)
+  // 相对全区与格内充电站默认展开，可直接验证符号图例与车主/压力浮层；收起时自动关闭已固定浮层
   const relFold = () => flatten(root).find(n => n.tag === 'button' && n.props['data-fold'] === 'relative')
-  relFold().props.onClick()
-  await nextTick()
+  const stFold = () => flatten(root).find(n => n.tag === 'button' && n.props['data-fold'] === 'stations')
+  assert.equal(relFold().props['aria-expanded'], true)
+  assert.equal(stFold().props['aria-expanded'], true)
+  assert.ok(trigger('owners'))
   assert.equal(flatten(trigger('owners')).filter(n => n.props.class?.includes('is-on')).length, 3)
   await fire('legend', 'Mouseenter')
   assert.equal(tip().parent.tag, 'body')

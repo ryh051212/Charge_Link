@@ -4,7 +4,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from backend.city3d_clip import clip_local_city3d_scene, reset_city3d_index_cache
+from backend.geodata.city3d_clip import clip_local_city3d_scene, reset_city3d_index_cache
 from backend.main import app
 from backend.paths import ASSET_FILES
 

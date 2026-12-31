@@ -243,8 +243,8 @@ def test_template_downloads_work(authed_temp_asset_root: Path):
 
 
 def test_gcj02_wgs84_roundtrip_accuracy():
-    from backend.region_collectors import gcj02_to_wgs84
-    from backend.traffic_live import _wgs84_to_gcj02
+    from backend.regions.region_collectors import gcj02_to_wgs84
+    from backend.geodata.traffic_live import _wgs84_to_gcj02
 
     for w_lng, w_lat in [(113.82456, 34.04952), (113.79500, 34.78600), (112.45800, 34.62400)]:
         g_lng, g_lat = _wgs84_to_gcj02(w_lng, w_lat)
@@ -257,8 +257,8 @@ def test_official_gis_collect_orchestration_with_mocked_apis(
     authed_temp_asset_root: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    from backend import region_collectors as collectors
-    from backend.traffic_live import _wgs84_to_gcj02
+    from backend.regions import region_collectors as collectors
+    from backend.geodata.traffic_live import _wgs84_to_gcj02
 
     inside_g_lng, inside_g_lat = _wgs84_to_gcj02(112.458, 34.624)
     outside_g_lng, outside_g_lat = _wgs84_to_gcj02(113.999, 35.999)
@@ -370,7 +370,7 @@ def test_ai_extract_meta_enforces_whitelist_ssrf_captcha_and_evidence_url(
     authed_temp_asset_root: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    from backend import region_ai_intake as ai_intake
+    from backend.regions import region_ai_intake as ai_intake
 
     draft = client.post("/api/region-intake/drafts", json={"region_query": "洛阳市洛龙区"}).json()
     draft_id = draft["draft_id"]
@@ -463,7 +463,7 @@ def test_ai_parse_sim_requirement_rule_fallback(
 
 
 def test_managed_regions_and_progressive_replace_workflow(authed_temp_asset_root: Path, monkeypatch):
-    from backend import demand
+    from backend.planning import demand
     from backend.paths import REGIONS_MANIFEST_REL_PATH
     # 先快速构建一个含模拟项的研究区，再验证渐进替换草稿派生与基准区 weidu 保护
     draft = client.post("/api/region-intake/drafts", json={"region_query": "洛阳市洛龙区"}).json()

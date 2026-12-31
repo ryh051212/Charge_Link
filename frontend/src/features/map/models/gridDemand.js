@@ -9,6 +9,7 @@ import {
   estimateAcServiceMinutes,
   estimateDcServiceMinutes,
 } from '../../service/models/serviceStationProfile.js'
+import { FIVE_G_META } from '../../service/models/twoStepAccess.js'
 
 // 研究区四个分析时段定义（与顶部导航栏选择器保持一致）
 export const TIME_PERIOD_LABELS = {
@@ -1288,12 +1289,13 @@ function summarizeGridGuns(detail, demandSnapshot) {
   }
 }
 
+// 供需缺口与五类 G 色板统一复用 twoStepAccess.js 的 FIVE_G_META 单一真源，杜绝跨页图例与地图配色漂移。
 export const DEMAND_GAP_TIERS = [
-  { id: 'underserved', label: '高需低供', color: '#dc2626' },
-  { id: 'blind', label: '高需盲区', color: '#f97316' },
-  { id: 'balanced', label: '高需高供', color: '#16a34a' },
-  { id: 'missing_guns', label: '枪数缺失', color: '#d97706' },
-  { id: 'low_demand', label: '低需区', color: '#94a3b8' },
+  { id: 'underserved', label: '高需低供', color: FIVE_G_META.G2.fill },
+  { id: 'blind', label: '高需盲区', color: FIVE_G_META.G1.fill },
+  { id: 'balanced', label: '高需高供', color: FIVE_G_META.G4.fill },
+  { id: 'missing_guns', label: '枪数缺失', color: FIVE_G_META.G0.stroke },
+  { id: 'low_demand', label: '低需区', color: FIVE_G_META.G3.fill },
 ]
 
 export const DEMAND_MAP_METRIC_OPTIONS = [
@@ -1303,20 +1305,20 @@ export const DEMAND_MAP_METRIC_OPTIONS = [
 ]
 
 const E2SFCA_GCLASS_TIER_MAP = {
-  G1: { status: 'blind', tagLabel: 'G1 高需纯盲区', tone: 'orange', fill: '#ea580c', fillOpacity: 0.48, stroke: '#c2410c' },
-  G2: { status: 'underserved', tagLabel: 'G2 高需低供', tone: 'red', fill: '#f59e0b', fillOpacity: 0.40, stroke: '#b45309' },
-  G3: { status: 'low_demand', tagLabel: 'G3 低需盲区', tone: 'neutral', fill: '#94a3b8', fillOpacity: 0.24, stroke: '#64748b' },
-  G4: { status: 'balanced', tagLabel: 'G4 高需高供', tone: 'green', fill: '#16a34a', fillOpacity: 0.24, stroke: '#15803d' },
-  G5: { status: 'low_demand', tagLabel: 'G5 低需高供', tone: 'neutral', fill: '#cbd5e1', fillOpacity: 0.14, stroke: '#94a3b8' },
-  G0: { status: 'missing_guns', tagLabel: 'G0 缺失待核', tone: 'amber', fill: '#e2e8f0', fillOpacity: 0.30, stroke: '#64748b', strokeStyle: 'dashed' },
+  G1: { status: 'blind', tagLabel: 'G1 高需纯盲区', tone: 'orange', fill: FIVE_G_META.G1.fill, fillOpacity: FIVE_G_META.G1.fillOpacity, stroke: FIVE_G_META.G1.stroke },
+  G2: { status: 'underserved', tagLabel: 'G2 高需低供', tone: 'amber', fill: FIVE_G_META.G2.fill, fillOpacity: FIVE_G_META.G2.fillOpacity, stroke: FIVE_G_META.G2.stroke },
+  G3: { status: 'low_demand', tagLabel: 'G3 低需盲区', tone: 'neutral', fill: FIVE_G_META.G3.fill, fillOpacity: FIVE_G_META.G3.fillOpacity, stroke: FIVE_G_META.G3.stroke },
+  G4: { status: 'balanced', tagLabel: 'G4 高需高供', tone: 'green', fill: FIVE_G_META.G4.fill, fillOpacity: FIVE_G_META.G4.fillOpacity, stroke: FIVE_G_META.G4.stroke },
+  G5: { status: 'low_demand', tagLabel: 'G5 低需高供', tone: 'neutral', fill: FIVE_G_META.G5.fill, fillOpacity: FIVE_G_META.G5.fillOpacity, stroke: FIVE_G_META.G5.stroke },
+  G0: { status: 'missing_guns', tagLabel: 'G0 缺失待核', tone: 'neutral', fill: FIVE_G_META.G0.fill, fillOpacity: FIVE_G_META.G0.fillOpacity, stroke: FIVE_G_META.G0.stroke, strokeStyle: 'dashed' },
 }
 
 const LOCAL_STATUS_FILL_MAP = {
-  blind: { fill: '#f97316', fillOpacity: 0.46, stroke: '#c2410c' },
-  underserved: { fill: '#dc2626', fillOpacity: 0.42, stroke: '#991b1b' },
-  balanced: { fill: '#16a34a', fillOpacity: 0.24, stroke: '#15803d' },
-  missing_guns: { fill: '#d97706', fillOpacity: 0.28, stroke: '#92400e', strokeStyle: 'dashed' },
-  low_demand: { fill: '#94a3b8', fillOpacity: 0.16, stroke: '#64748b' },
+  blind: { fill: FIVE_G_META.G1.fill, fillOpacity: FIVE_G_META.G1.fillOpacity, stroke: FIVE_G_META.G1.stroke },
+  underserved: { fill: FIVE_G_META.G2.fill, fillOpacity: FIVE_G_META.G2.fillOpacity, stroke: FIVE_G_META.G2.stroke },
+  balanced: { fill: FIVE_G_META.G4.fill, fillOpacity: FIVE_G_META.G4.fillOpacity, stroke: FIVE_G_META.G4.stroke },
+  missing_guns: { fill: FIVE_G_META.G0.fill, fillOpacity: FIVE_G_META.G0.fillOpacity, stroke: FIVE_G_META.G0.stroke, strokeStyle: 'dashed' },
+  low_demand: { fill: FIVE_G_META.G3.fill, fillOpacity: 0.16, stroke: FIVE_G_META.G3.stroke },
 }
 
 /**

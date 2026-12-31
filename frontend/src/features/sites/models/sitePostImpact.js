@@ -620,6 +620,37 @@ export function classifyReliefImpactTier({ loadDropPct = 0, queueDropMin = 0 } =
   }
 }
 
+export const MAX_VISIBLE_RELIEF_LINES = 10
+export const MAX_VISIBLE_MILD_FALLBACK = 6
+
+/**
+ * 筛选主图默认绘制的分流连线站点（底层 relievedStations 完整保留给统计与报告）：
+ * 1. 仅保留存在真实 10 分钟共享需求格连线（destinations 非空）的站点；
+ * 2. 若存在「强减压 / 中减压」，仅绘制显著减压站点（按分流辆数降序取前 10 座）；
+ * 3. 否则仅展示分流最显著的前 6 座「轻分流」站点，避免全城灰虚线蛛网。
+ */
+export function selectVisibleReliefStations(
+  relievedStations = [],
+  { maxLines = MAX_VISIBLE_RELIEF_LINES, maxMildFallback = MAX_VISIBLE_MILD_FALLBACK } = {},
+) {
+  const valid = (Array.isArray(relievedStations) ? relievedStations : []).filter(item => (
+    Array.isArray(item?.coordinates)
+    && item.coordinates.length >= 2
+    && Array.isArray(item?.destinations)
+    && item.destinations.some(dest => Array.isArray(dest?.coordinates) && dest.coordinates.length >= 2)
+  ))
+  const byImpact = (a, b) => (
+    (Number(b?.shiftedOwners) || 0) - (Number(a?.shiftedOwners) || 0)
+    || (Number(b?.loadDropPct) || 0) - (Number(a?.loadDropPct) || 0)
+    || String(a?.id || '').localeCompare(String(b?.id || ''))
+  )
+  const significant = valid
+    .filter(item => item.impactTier === 'strong' || item.impactTier === 'medium')
+    .sort(byImpact)
+  if (significant.length > 0) return significant.slice(0, maxLines)
+  return [...valid].sort(byImpact).slice(0, maxMildFallback)
+}
+
 // 按同一批网格比较全部新站，把每格潜在车主计入至多一条分流关系。
 // 当提供 stationMinutesByGrid（真实路网 OD 矩阵）且与需求网格对齐时，采用模块二/三统一的
 // 双通道 E2SFCA（computeStationServiceLoads）做建前/建后重算；无矩阵时显性回退到车程分流估算。
@@ -819,15 +850,8 @@ export function computePlanStationRelief({
                 shiftedOwners: totalW > 0 ? roundTo(shiftedVehicles * (w / totalW), 2) : 0,
               })
             }
-          } else if (newStations.length > 0) {
-            const primary = newStations[0].candidate
-            destinations.push({
-              id: primary.id,
-              code: primary.code || primary.id,
-              coordinates: primary.coordinates,
-              shiftedOwners: roundTo(shiftedVehicles, 2),
-            })
           }
+          // 无直接 10 分钟共享需求格时保持 destinations=[]，不兜底强连到第 1 座新站
 
           const queueInputs = {
             isOpen: true,

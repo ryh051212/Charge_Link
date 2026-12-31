@@ -43,6 +43,9 @@ import {
   updateSiteSuggestionProgress,
 } from '../api/publicReflowApi.js'
 import {
+  resolveDefaultPriorityGapFocus,
+} from '../models/siteActionVerdict.js'
+import {
   buildSiteDecisionImpact,
   buildSitePostConstructionImpact,
   computeLocalHexImpact,
@@ -52,6 +55,7 @@ import {
   DEFAULT_FINANCE_ASSUMPTIONS,
   evaluatePlanAcrossScenarios,
   PLAN_FINANCE_SCENARIOS,
+  selectVisibleReliefStations,
 } from '../models/sitePostImpact.js'
 import {
   downloadMarkdownAssessmentReport,
@@ -633,11 +637,25 @@ export function useSiteWorkspace({
 
   const siteStagedLabels = computed(() => siteStagedCandidates.value.map(c => c.code || c.id))
 
+  // 默认聚焦缺口最大的 G1/G2 格及其可达推荐候选点（避免初始落到 G3 远郊 S02/H068）
+  const siteDefaultPriorityFocus = computed(() => resolveDefaultPriorityGapFocus({
+    twoStepAccess: siteTwoStepAccess.value,
+    gapAnalysis: siteGapAnalysis.value,
+    candidates: siteZoneCandidates.value,
+    travelMinutesMap: siteMergedTravelMinutes.value,
+    limitMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
+  }))
+
   const siteActivePlan = computed(() => {
     const plans = siteComparisonPlans.value
     if (plans.length === 0) return null
     const matched = plans.find(p => p.key === siteActivePlanKey.value)
     if (matched) return matched
+    const preferredCandId = siteDefaultPriorityFocus.value.candidateId
+    if (preferredCandId) {
+      const preferredPlan = plans.find(p => p.key === `only_${preferredCandId}` && !p.hasExcluded)
+      if (preferredPlan) return preferredPlan
+    }
     const firstEligibleSingle = plans.find(p => p.key !== 'baseline' && !p.hasExcluded)
     return firstEligibleSingle || plans[1] || plans[0]
   })
@@ -841,7 +859,14 @@ export function useSiteWorkspace({
   const siteSelectedCandidate = computed(() => {
     const list = siteZoneCandidates.value
     if (list.length === 0) return null
-    return list.find(c => c.id === siteSelectedCandidateId.value) || list[0]
+    const exact = list.find(c => c.id === siteSelectedCandidateId.value)
+    if (exact) return exact
+    const preferredId = siteDefaultPriorityFocus.value.candidateId
+    if (preferredId) {
+      const preferred = list.find(c => c.id === preferredId)
+      if (preferred) return preferred
+    }
+    return list[0]
   })
 
   // N6：当前选中候选点匹配的 candidate_plot 踏勘记录（无匹配返回 null，抽屉整栏不渲染）
@@ -1257,48 +1282,6 @@ export function useSiteWorkspace({
     }
   })
 
-  // L5 敏感性分析输入包：复用当前片区范围、L01 耗时矩阵、S04 需求权重与三模式全口径 CAPEX
-  const siteSensitivityInput = computed(() => {
-    const data = siteScenarioData.value
-    if (!data?.gridBaselines) return null
-    const substations = serviceMapContext.value?.substationsGeojson || []
-    const activeZone = siteActiveZone.value
-    const zoneGridIds = activeZone && !activeZone.isDistrictAll && Array.isArray(activeZone.gridIds)
-      ? activeZone.gridIds
-      : null
-    const costedCandidates = siteZoneCandidates.value.map(cand => {
-      const cfg = cand.stationConfig || siteStationConfig.value
-      const capex = estimateCandidateCapexBreakdown({
-        candidate: cand,
-        stationConfig: cfg,
-        landMode: siteLandMode.value,
-        substations,
-      })
-      return {
-        ...cand,
-        capexTotalWan: Number.isFinite(capex?.capexWan) ? capex.capexWan : cand.estimatedTotalCostWan,
-      }
-    })
-    const fallbackCapex = estimateCandidateCapexBreakdown({
-      candidate: {},
-      stationConfig: siteStationConfig.value,
-      landMode: siteLandMode.value,
-      substations,
-    })
-    return {
-      gridBaselines: data.gridBaselines,
-      candidateTravelMinutes: siteMergedTravelMinutes.value,
-      demandByGridId: siteDemandByGridId.value,
-      candidates: costedCandidates,
-      zoneGridIds,
-      thresholdMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
-      maxBudgetWan: siteMaxBudgetWan.value,
-      defaultCapexWan: Number.isFinite(fallbackCapex?.capexWan)
-        ? fallbackCapex.capexWan
-        : (Number(siteStationConfig.value?.equipmentCostWan) || 110),
-    }
-  })
-
   // 底部看板专用：聚焦「建设所在六边形及周边可影响局域」（不按全区稀释），量化真实局部减压幅度与 8 方位主减压方向
   const siteLocalHexImpact = computed(() => {
     if (!sitePlanStatus.value.hasResult) return null
@@ -1397,10 +1380,11 @@ export function useSiteWorkspace({
     highDemandPercentile: siteHighDemandPercentile.value,
     accessChannel: siteAccessChannel.value,
     twoStepAccess: siteTwoStepAccess.value,
+    candidateTravelMinutes: siteMergedTravelMinutes.value,
     zone: siteActiveZone.value,
     gapAnalysis: siteGapAnalysis.value,
     activeGapTierFilter: siteActiveGapTierFilter.value,
-    activeBlankSpotGridId: siteActiveBlankSpotGridId.value,
+    activeBlankSpotGridId: siteActiveBlankSpotGridId.value || siteDefaultPriorityFocus.value.gridId || '',
     bufferFitKey: siteBufferFitKey.value,
     bufferZone: siteBufferZone.value,
     stationConfig: siteStationConfig.value,
@@ -1411,7 +1395,7 @@ export function useSiteWorkspace({
     stagedCandidateIds: siteStagedCandidateIds.value,
     selectedCandidateId: siteSelectedCandidate.value?.id || '',
     selectedContourRegion: siteSelectedContourRegion.value,
-    relievedStations: sitePlanStationRelief.value?.relievedStations || [],
+    relievedStations: selectVisibleReliefStations(sitePlanStationRelief.value?.relievedStations),
     pickMode: sitePickMode.value,
     hasSavedRange: siteHasSavedRange.value,
     contourViewMode: siteContourViewMode.value,
@@ -1750,6 +1734,16 @@ export function useSiteWorkspace({
     siteActiveBlankSpotGridId.value = spot.gridId
     if (Array.isArray(spot.centerWgs84) && spot.centerWgs84.length >= 2) {
       demandMapRef.value?.focusSiteCandidate?.({ coordinates: spot.centerWgs84 })
+    }
+  }
+
+  function handleFocusGapGrid({ gridId, candidate = null, centerWgs84 = null } = {}) {
+    if (!gridId) return
+    siteActiveBlankSpotGridId.value = String(gridId)
+    if (candidate) {
+      handleFocusSiteCandidate(candidate)
+    } else if (Array.isArray(centerWgs84) && centerWgs84.length >= 2) {
+      demandMapRef.value?.focusSiteCandidate?.({ coordinates: centerWgs84 })
     }
   }
 
@@ -2729,7 +2723,8 @@ export function useSiteWorkspace({
     sitePickingLoading, sitePickError, sitePickHint, sitePendingPickCoords, siteSelectedContourRegion,
     siteContourViewMode, siteScenarioKey, siteReliabilityNotice, siteNeedsRoutes, planFinanceRetry,
     siteMapMode, siteScenarioSummary, siteAnalysis, siteBufferCandidate, siteHasSavedRange,
-    siteOptimalRanking, siteZoneCandidates, siteExactResult, siteSolverComparison, siteRejectedCandidates,
+    siteOptimalRanking, siteZoneCandidates, siteGapAnalysis, siteMergedTravelMinutes, siteExactResult, siteSolverComparison, siteRejectedCandidates,
+    siteDefaultPriorityFocus, siteActiveBlankSpotGridId,
     siteComparisonPlans, siteStagedLabels, siteActivePlan, sitePlanCandidates, handleToggleSiteDemandHex,
     handleToggleSiteSubstations, handleToggleSiteStations,
     handleToggleSitePoiVisible, handleToggleSitePoiCategory, handleToggleSiteSuggestions,
@@ -2737,13 +2732,13 @@ export function useSiteWorkspace({
     sitePlanStatus, siteSelectedCandidate, siteSelectedPlotSurvey, sitePendingEpcSurveys,
     siteSelectedCandidateImpact, sitePostImpact, sitePlanSingleImpact, sitePlanStationRelief,
     sitePlanInvestment, siteActivePlanSpatialImpact, profileWorkspaceSummary, siteCurrentPlanDraft,
-    siteSensitivityInput, siteLocalHexImpact, siteCurtainEnabled, siteDecisionImpact,
+    siteLocalHexImpact, siteCurtainEnabled, siteDecisionImpact,
     siteEightScenarioCheck, siteEightScenarioLoading, siteEightScenarioError, handleRunEightScenarioCheck,
     handleJumpToSitingWithParams,
     handleToggleSiteCurtain, siteShowRightDrawer, siteSelectedNearbyCarriers, siteMapPayload,
     handleSelectSiteZone, handleToggleSiteIndex, handleChangeSiteMaxStations, handleGenerateSitePlan,
     handleSelectSitePlan, restoreMessage, restoreController, cancelPlanRestore, handleApplySavedPlan,
-    handleClearSiteBuffer, handleScanBlankSpot, handleChangeSiteSearchRadius,
+    handleClearSiteBuffer, handleScanBlankSpot, handleFocusGapGrid, handleChangeSiteSearchRadius,
     handleChangeSiteStationClearance, handleChangeSiteMaxLandPrice, handleSelectStationTier,
     handleChangeSiteStationConfig, handleApplyPlotSurvey, handlePromoteEpcSurvey,
     handleResetSpatialFilters, handleChangeSiteMaxBudgetWan, handleChangeSiteMaxTransformerKva,

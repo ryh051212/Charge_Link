@@ -1,1 +1,8 @@
-"""标识 backend 目录为 Python 包，使 uvicorn 和 pytest 能通过 backend.main 正常导入模块。"""
+"""初始化后端包及本机运行配置。"""
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+
+BACKEND_DIR = Path(__file__).resolve().parent
+load_dotenv(BACKEND_DIR / ".env.local", override=False)

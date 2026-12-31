@@ -18,9 +18,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend import main as main_module
-from backend.qr_svg import make_qr_svg
+from backend.operations.qr_svg import make_qr_svg
 from backend.routers.auth import require_auth
-from backend.traffic_live import _wgs84_to_gcj02
+from backend.geodata.traffic_live import _wgs84_to_gcj02
 
 PUBLIC_ROUTE_PATHS = (
     "/api/v1/public/stations/{station_id}/scan-context",
@@ -174,7 +174,7 @@ def install_fake_db(monkeypatch, overrides: dict | None = None) -> list:
         yield FakeConnection(log, overrides or {})
 
     for module_name in (
-        "backend.public_h5",
+        "backend.operations.public_h5",
         "backend.routers.public_h5",
         "backend.routers.site_suggestions",
         "backend.routers.error_reports",
@@ -192,7 +192,7 @@ def patch_snapshot_functions(monkeypatch, value: dict):
     """把建议快照函数替换为固定夹具，兼容快照位于业务层或路由层两种实现。"""
     patched = []
     for module_name in (
-        "backend.public_h5",
+        "backend.operations.public_h5",
         "backend.routers.public_h5",
         "backend.routers.site_suggestions",
     ):
@@ -246,7 +246,7 @@ def test_public_h5_disabled_values_drop_public_routes(monkeypatch, value):
 # ---------------------------------------------------------------------------
 
 def _resolve_gcj_converter():
-    module = import_module("backend.public_h5")
+    module = import_module("backend.operations.public_h5")
     for name in (
         "gcj02_to_wgs84",
         "gcj_to_wgs84",
@@ -258,7 +258,7 @@ def _resolve_gcj_converter():
         fn = getattr(module, name, None)
         if callable(fn):
             return fn
-    raise AssertionError("backend.public_h5 未提供 GCJ-02 → WGS84 转换函数")
+    raise AssertionError("backend.operations.public_h5 未提供 GCJ-02 → WGS84 转换函数")
 
 
 def _normalize_lng_lat(result) -> tuple[float, float]:
@@ -281,7 +281,7 @@ def _normalize_lng_lat(result) -> tuple[float, float]:
 )
 def test_gcj02_to_wgs84_precision(gcj_lng, gcj_lat):
     """转换结果应落在高德 GCJ-02 实际偏移范围并与标准反算一致。"""
-    from backend.region_collectors import gcj02_to_wgs84 as reference
+    from backend.regions.region_collectors import gcj02_to_wgs84 as reference
 
     converter = _resolve_gcj_converter()
     wgs_lng, wgs_lat = _normalize_lng_lat(converter(gcj_lng, gcj_lat))

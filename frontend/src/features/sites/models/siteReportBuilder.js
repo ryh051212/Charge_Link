@@ -5,6 +5,7 @@
 // - 双碳减排显式标注情景假设与排放因子公式，不冒充实测碳核算。
 
 import { sanitizeExportFilename } from './planExport.js'
+import { escapeHtml } from '../../../shared/utils/html.js'
 
 // 双碳情景测算公开基准参数（与 sitePostImpact.js 保持同一华中电网与车耗口径）：
 // - 纯电百公里综合电耗 16 kWh -> 每充 1 kWh 约支撑行驶 6.25 km
@@ -168,15 +169,6 @@ function firstFiniteOrNull(...values) {
     if (num !== null) return num
   }
   return null
-}
-
-function escapeHtml(text) {
-  return String(text ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;')
 }
 
 /**

@@ -19,17 +19,15 @@ from __future__ import annotations
 import csv
 import io
 import json
-import math
 import os
 from pathlib import Path
 import subprocess
 from typing import Any
 
-from dotenv import load_dotenv
 import httpx
 
 from backend.paths import PROJECT_ROOT, asset_root
-from backend.region_intake import (
+from backend.regions.region_intake import (
     INTAKE_ITEM_MAP,
     RegionIntakeError,
     _decorate_draft_response,
@@ -42,10 +40,7 @@ from backend.region_intake import (
     _write_draft_meta_and_provenance,
     load_source_profile,
 )
-from backend.traffic_live import _wgs84_to_gcj02
-
-_BACKEND_DIR = Path(__file__).resolve().parent
-load_dotenv(_BACKEND_DIR / ".env.local", override=False)
+from backend.geodata.traffic_live import _wgs84_to_gcj02
 
 AMAP_DISTRICT_URL = "https://restapi.amap.com/v3/config/district"
 AMAP_PLACE_POLYGON_URL = "https://restapi.amap.com/v3/place/polygon"

@@ -2,14 +2,22 @@ import { computed, ref, shallowRef, watch } from 'vue'
 import { fetchWeiduSubstations } from '../../map/api/mapData.js'
 import { fromMapCoordinate, toMapCoordinate, toMapGeoJSON } from '../../map/config/basemaps.js'
 import { evaluateCandidateVerification, SITE_HEX_COLORS } from '../models/siteSelection.js'
+import {
+  buildSitePinLabel,
+  extractPriorityGapGridIds,
+  formatSitePinCode,
+  isCandidateRelevantToPriorityGaps,
+  resolveCandidateGapTargets,
+  resolveGapGridCoveringCandidates,
+} from '../models/siteActionVerdict.js'
 import { FIVE_G_META } from '../../service/models/twoStepAccess.js'
 
 const SITE_GAP_PALETTE = {
-  critical_blank: { fill: '#ea580c', fillOpacity: 0.46, stroke: '#c2410c', strokeWidth: 1.3 },
-  underserved: { fill: '#f59e0b', fillOpacity: 0.34, stroke: '#b45309', strokeWidth: 1.1 },
-  low_demand_blank: { fill: '#94a3b8', fillOpacity: 0.26, stroke: '#64748b', strokeWidth: 0.85 },
-  served: { fill: '#e2e8f0', fillOpacity: 0.1, stroke: '#cbd5e1', strokeWidth: 0.55 },
-  missing: { fill: '#e2e8f0', fillOpacity: 0.28, stroke: '#64748b', strokeWidth: 0.9, strokeStyle: 'dashed' },
+  critical_blank: { fill: FIVE_G_META.G1.fill, fillOpacity: FIVE_G_META.G1.fillOpacity, stroke: FIVE_G_META.G1.stroke, strokeWidth: FIVE_G_META.G1.strokeWidth },
+  underserved: { fill: FIVE_G_META.G2.fill, fillOpacity: FIVE_G_META.G2.fillOpacity, stroke: FIVE_G_META.G2.stroke, strokeWidth: FIVE_G_META.G2.strokeWidth },
+  low_demand_blank: { fill: FIVE_G_META.G3.fill, fillOpacity: FIVE_G_META.G3.fillOpacity, stroke: FIVE_G_META.G3.stroke, strokeWidth: FIVE_G_META.G3.strokeWidth },
+  served: { fill: FIVE_G_META.G5.fill, fillOpacity: FIVE_G_META.G5.fillOpacity, stroke: FIVE_G_META.G5.stroke, strokeWidth: FIVE_G_META.G5.strokeWidth },
+  missing: { fill: FIVE_G_META.G0.fill, fillOpacity: FIVE_G_META.G0.fillOpacity, stroke: FIVE_G_META.G0.stroke, strokeWidth: FIVE_G_META.G0.strokeWidth, strokeStyle: 'dashed' },
   dimmed: { fill: '#f1f5f9', fillOpacity: 0.04, stroke: '#cbd5e1', strokeWidth: 0.45 },
 }
 
@@ -440,11 +448,11 @@ export function useSiteMapLayers({
         if (hasDistrictBuildable) {
           palette = { fill: '#e2e8f0', fillOpacity: 0.05, stroke: '#94a3b8', strokeWidth: 0.7 }
         } else if (gapTier === 'critical_blank') {
-          palette = { fill: '#f97316', fillOpacity: 0.52, stroke: '#c2410c', strokeWidth: 1.35 }
+          palette = SITE_GAP_PALETTE.critical_blank
         } else if (gapTier === 'underserved') {
-          palette = { fill: '#fbbf24', fillOpacity: 0.36, stroke: '#b45309', strokeWidth: 1.1 }
+          palette = SITE_GAP_PALETTE.underserved
         } else if (gapTier === 'low_demand_blank') {
-          palette = { fill: '#cbd5e1', fillOpacity: 0.22, stroke: '#94a3b8', strokeWidth: 0.75 }
+          palette = SITE_GAP_PALETTE.low_demand_blank
         } else {
           palette = SITE_GAP_PALETTE.dimmed
         }
@@ -486,13 +494,20 @@ export function useSiteMapLayers({
       siteZonePolygons.push(polygon)
     }
 
+    const travelMinutesMap = ctx.candidateTravelMinutes || {}
+    const priorityGapGridIds = extractPriorityGapGridIds(ctx.twoStepAccess, gapAnalysis)
+    const allCandidatesList = Array.isArray(ctx.candidates) ? ctx.candidates : []
     const blankSpots = Array.isArray(gapAnalysis?.blankSpots) ? gapAnalysis.blankSpots : []
     const showBlankPins = !hasBuffer && mode !== 'coverage_gain'
     if (showBlankPins) {
-      const visibleSpots = blankSpots
-        .filter(s => gapTierFilter === 'all' || s.gapTier === gapTierFilter)
-        .slice(0, mode === 'blank_spots' ? 10 : 6)
-      const candCoordList = (ctx.candidates || [])
+      let filteredSpots = blankSpots.filter(s => gapTierFilter === 'all' || s.gapTier === gapTierFilter)
+      // 默认供需缺口视图与左栏保持一致：优先仅显示 G1/G2 缺口格，不混入 G3 参考格
+      if (mode === 'demand_gap' && gapTierFilter === 'all') {
+        const prioritySpots = filteredSpots.filter(s => s.gClass === 'G1' || s.gClass === 'G2')
+        if (prioritySpots.length > 0) filteredSpots = prioritySpots
+      }
+      const visibleSpots = filteredSpots.slice(0, mode === 'blank_spots' ? 10 : 6)
+      const candCoordList = allCandidatesList
         .map(c => c?.coordinates)
         .filter(c => Array.isArray(c) && c.length >= 2)
       for (const spot of visibleSpots) {
@@ -504,6 +519,23 @@ export function useSiteMapLayers({
         const nearCandidate = candCoordList.some(([cx, cy]) => (
           Math.abs(cx - sx) < 0.0055 && Math.abs(cy - sy) < 0.0045
         ))
+        const coveringPins = resolveGapGridCoveringCandidates(spot.gridId, {
+          candidates: allCandidatesList,
+          travelMinutesMap,
+          actionableOnly: false,
+        })
+        const pinCodes = coveringPins.map(item => (
+          item.cand?.sourceType === 'custom_map_pick' ? `自选${item.code}` : item.code
+        )).filter(Boolean)
+        const pinsBadgeText = pinCodes.length > 2
+          ? `${pinCodes.slice(0, 2).join('/')}+`
+          : pinCodes.join('/')
+        const pinsBadgeHtml = pinsBadgeText
+          ? `<em class="sbp-pins">${escapeTooltipText(pinsBadgeText)}</em>`
+          : ''
+        const pinsTooltip = coveringPins.length > 0
+          ? `对应 ${coveringPins.map(item => `${item.cand?.sourceType === 'custom_map_pick' ? '自选' : '推荐'}${item.code}(${item.minutes.toFixed(1)}分)`).join('、')}`
+          : '暂无预设推荐（点击按格中心圈选）'
         const classes = [
           'site-blank-pin',
           `is-${spot.gapTier}`,
@@ -511,7 +543,7 @@ export function useSiteMapLayers({
         ].filter(Boolean).join(' ')
         const pin = new AMapRef.Marker({
           position: pos,
-          content: `<div class="${classes}" title="${spot.title}：${spot.reason}（点击立即扫缓冲区）"><strong>${spot.code}</strong><span>${spot.gridId}</span></div>`,
+          content: `<div class="${classes}" title="${escapeTooltipText(`${spot.title}：${spot.reason}｜${pinsTooltip}`)}"><strong>${escapeTooltipText(spot.code)}</strong><span>${escapeTooltipText(spot.gridId)}</span>${pinsBadgeHtml}</div>`,
           offset: new AMapRef.Pixel(-24, nearCandidate ? 16 : -12),
           zIndex: isFocused ? 68 : 60,
           cursor: 'pointer',
@@ -524,9 +556,53 @@ export function useSiteMapLayers({
       }
     }
 
+    // 只展示 G1/G2 相关的推荐落点 + 始终保留用户自选/已入方案/当前聚焦点
     const selectedIdsSet = new Set(activePlan?.selectedIds || [])
     const stagedIdsSet = new Set(Array.isArray(ctx.stagedCandidateIds) ? ctx.stagedCandidateIds : [])
-    for (const cand of ctx.candidates || []) {
+    const focusedGapGridId = !hasBuffer && ctx.activeBlankSpotGridId && priorityGapGridIds.has(ctx.activeBlankSpotGridId)
+      ? ctx.activeBlankSpotGridId
+      : ''
+    if (focusedGapGridId && mode === 'demand_gap') {
+      const targetSpot = gridGapById[focusedGapGridId] || blankSpots.find(s => s.gridId === focusedGapGridId)
+      const targetCenter = targetSpot?.centerWgs84
+      if (Array.isArray(targetCenter) && targetCenter.length >= 2) {
+        const targetGcj = toMapCoordinate(targetCenter, 'street')
+        const linkedPins = resolveGapGridCoveringCandidates(focusedGapGridId, {
+          candidates: allCandidatesList,
+          travelMinutesMap,
+          actionableOnly: false,
+        })
+        for (const item of linkedPins) {
+          const coords = item.cand?.coordinates
+          if (!Array.isArray(coords) || coords.length < 2) continue
+          const isCustomPin = item.cand?.sourceType === 'custom_map_pick'
+          const fromGcj = toMapCoordinate(coords, 'street')
+          const strokeColor = isCustomPin ? '#2563eb' : '#ea580c'
+          const linkLine = new AMapRef.Polyline({
+            path: [fromGcj, targetGcj],
+            strokeColor,
+            strokeWeight: 2.2,
+            strokeOpacity: 0.85,
+            strokeStyle: 'dashed',
+            strokeDasharray: [6, 5],
+            lineCap: 'round',
+            zIndex: 62,
+            bubble: true,
+          })
+          const midGcj = [(fromGcj[0] + targetGcj[0]) * 0.5, (fromGcj[1] + targetGcj[1]) * 0.5]
+          const linkBadge = new AMapRef.Marker({
+            position: midGcj,
+            content: `<div class="site-gap-link-label${isCustomPin ? ' is-custom' : ''}">${escapeTooltipText(`${item.minutes.toFixed(1)}分`)}</div>`,
+            offset: new AMapRef.Pixel(-20, -10),
+            zIndex: 64,
+            bubble: true,
+          })
+          siteGridLabels.push(linkLine, linkBadge)
+        }
+      }
+    }
+
+    for (const cand of allCandidatesList) {
       if (!Array.isArray(cand.coordinates) || cand.coordinates.length < 2) continue
       const isCustom = cand.sourceType === 'custom_map_pick'
       const isInPlan = selectedIdsSet.has(cand.id)
@@ -536,6 +612,17 @@ export function useSiteMapLayers({
       const ver = evaluateCandidateVerification(cand, ctx.checklistByCandidateId?.[cand.id])
       const isInfeasible = cand.feasible === false
       const isExcluded = !ver.eligible
+      // 仅看 G1/G2：隐藏无关的 G3 远郊点（02 H068）与仅服务达标区的点（11 H162）
+      const shouldShow = isCandidateRelevantToPriorityGaps(cand, {
+        priorityGapGridIds,
+        travelMinutesByGrid: travelMinutesMap[cand.id],
+        isStaged,
+        isInPlan,
+        isFocused,
+      })
+      if (!shouldShow) {
+        continue
+      }
       const isBest = Boolean(ctx.bestCandidateId && cand.id === ctx.bestCandidateId && !isExcluded)
       const pos = toMapCoordinate(cand.coordinates, 'street')
 
@@ -559,32 +646,46 @@ export function useSiteMapLayers({
         continue
       }
 
+      const isExpand = cand.gains?.mode === 'capacity_gap' && cand.gains.capacityGapGain > 0
       const classes = [
         'site-cand-pin-wrap',
         isFocused ? 'is-focused' : '',
         isInPlan ? 'is-in-plan' : '',
         isStaged ? 'is-staged' : '',
         isCustom ? 'is-custom' : '',
+        isExpand ? 'is-expand' : 'is-new',
         isBest ? 'is-best' : '',
         isExcluded ? 'is-excluded' : '',
         isInfeasible ? 'is-infeasible' : '',
       ].filter(Boolean).join(' ')
 
-      const cleanCode = String(cand.code || '').replace(/^S/i, '') || cand.code
-      const circleText = isInfeasible ? '✕' : cleanCode
+      const pinCode = formatSitePinCode(cand)
+      const circleText = isInfeasible ? '✕' : pinCode
       const stagedBadge = isStaged ? '<span class="site-cand-check" aria-hidden="true">✓</span>' : ''
+      const gapTargets = resolveCandidateGapTargets(cand, {
+        priorityGapGridIds,
+        travelMinutesByGrid: travelMinutesMap[cand.id],
+      })
+      const pinGridLabel = !isInfeasible ? buildSitePinLabel(cand, gapTargets) : ''
+      const pinTagHtml = pinGridLabel
+        ? `<span class="site-cand-tag">${escapeTooltipText(pinGridLabel)}</span>`
+        : ''
+      const kindLabel = isExpand ? '补能扩容' : '新建站点'
+      const targetTooltip = gapTargets.length > 0
+        ? `辐射 ${gapTargets.map(t => `${t.gridId}(${t.minutes.toFixed(1)}分)`).join('、')}`
+        : `位于 ${cand.gridId || '—'}`
       const markerTitle = isStaged
-        ? `${cand.name}（已加入当前方案）`
-        : `${cand.name}（${cand.sourceLabel}）`
+        ? `${pinCode} · ${cand.name}（${kindLabel} · ${targetTooltip} · 已加入当前方案）`
+        : `${pinCode} · ${cand.name}（${kindLabel} · ${targetTooltip} · ${cand.sourceLabel}）`
 
       const marker = new AMapRef.Marker({
         position: pos,
         content: `
         <div class="${classes}" title="${escapeTooltipText(markerTitle)}">
-          <span class="site-cand-circle">${escapeTooltipText(circleText)}</span>${stagedBadge}
+          <span class="site-cand-circle">${escapeTooltipText(circleText)}</span>${stagedBadge}${pinTagHtml}
         </div>
       `,
-        offset: new AMapRef.Pixel(-14, -14),
+        offset: new AMapRef.Pixel(-13, -13),
         zIndex: isStaged ? (isFocused ? 86 : 82) : (isFocused ? 76 : (isBest ? 72 : 66)),
         cursor: 'pointer',
         bubble: false,

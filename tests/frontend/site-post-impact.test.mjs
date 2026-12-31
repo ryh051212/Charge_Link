@@ -17,6 +17,7 @@ import {
   findNearestSubstationInfo,
   LAND_ACQUISITION_MODES,
   PLAN_FINANCE_SCENARIOS,
+  selectVisibleReliefStations,
 } from '../../frontend/src/features/sites/models/sitePostImpact.js'
 
 test('computeGiniCoefficient 对极小样例满足手算解析值', () => {
@@ -588,4 +589,95 @@ test('多站投资透传研究区 EV 保有量缩放，且单站功率积分电�
   // Y1 2400 kWh 按年增 6% 到 Y10 约 4055 kWh > 物理上限 2937.6 kWh，必触发物理封顶
   assert.equal(singlePowerReport.finance.capacityCappedIn10Yr, true)
   assert.ok(singlePowerReport.finance.maxAnnualGrossRevWan > 0)
+})
+
+test('selectVisibleReliefStations 过滤无共享格兜底并优先展示显著减压站点', () => {
+  const dest = [{ id: 'c1', code: 'S07', coordinates: [113.82, 34.03] }]
+  const mk = (id, tier, shiftedOwners, hasDest = true) => ({
+    id,
+    coordinates: [113.81, 34.04],
+    impactTier: tier,
+    shiftedOwners,
+    loadDropPct: shiftedOwners,
+    destinations: hasDest ? dest : [],
+  })
+
+  // 存在强/中减压时，不混入轻分流与无共享格站点，且按分流量降序最多取 10 座
+  const mixed = [
+    mk('no_dest', 'strong', 99, false),
+    mk('mild_1', 'mild', 1),
+    mk('med_1', 'medium', 4),
+    mk('strong_1', 'strong', 12),
+    ...Array.from({ length: 10 }, (_, i) => mk(`med_x_${i}`, 'medium', 2 + i * 0.1)),
+  ]
+  const picked = selectVisibleReliefStations(mixed)
+  assert.equal(picked.length, 10)
+  assert.equal(picked[0].id, 'strong_1')
+  assert.ok(picked.every(item => item.impactTier === 'strong' || item.impactTier === 'medium'))
+  assert.ok(!picked.some(item => item.id === 'no_dest' || item.id === 'mild_1'))
+
+  // 仅存在轻分流时，最多回退展示分流量最大的 6 座
+  const onlyMild = Array.from({ length: 9 }, (_, i) => mk(`m${i}`, 'mild', i + 0.2))
+  const mildPicked = selectVisibleReliefStations(onlyMild)
+  assert.equal(mildPicked.length, 6)
+  assert.equal(mildPicked[0].id, 'm8')
+  assert.equal(mildPicked[5].id, 'm3')
+})
+
+test('computePlanStationRelief 在 E2SFCA 二跳间接波及时不伪造兜底连线', () => {
+  const makeStation = (id, lng) => ({
+    id,
+    name: id,
+    lng,
+    lat: 34.03,
+    coordinates: [lng, 34.03],
+    dcGuns: 2,
+    acGuns: 0,
+    effectiveGuns: 2,
+    gunCount: 2,
+    dcGunRatedKw: 120,
+    acGunRatedKw: 0,
+    simultaneousFactor: 1,
+    installedPowerKw: 240,
+    siteCapacityLimitKw: 240,
+    publicAccess: true,
+    insideBoundary: true,
+    statusKey: 'available',
+    openingHours: '00:00-24:00',
+  })
+  // G1 可达 mid 与 far；G2 可达 mid 与新站 c1。
+  // c1 与 far 不共享任何 10 分钟需求格，但建后 mid 压力下降会通过 G1 把需求重分配给 far（或反向二跳影响）。
+  const stations = [makeStation('mid', 113.81), makeStation('far', 113.83)]
+  const demandSnapshot = {
+    poisLoaded: true,
+    detailsByGridId: new Map([
+      ['G1', { estimatedChargingVehicles: 60, estimatedOwnerScale: 60, estimatedDcVehicles: 60, estimatedAcVehicles: 0 }],
+      ['G2', { estimatedChargingVehicles: 60, estimatedOwnerScale: 60, estimatedDcVehicles: 60, estimatedAcVehicles: 0 }],
+    ]),
+  }
+  const res = computePlanStationRelief({
+    candidates: [{ id: 'c1', code: 'S07', coordinates: [113.80, 34.03] }],
+    stationConfig: { tier: 'standard', gunCount: 10, gunPowerKw: 120 },
+    zoneGridIds: ['G1', 'G2'],
+    gridBaselines: {
+      G1: { baselineStationId: 'mid', baselineMinutes: 3, baselineCovered: true },
+      G2: { baselineStationId: 'mid', baselineMinutes: 3, baselineCovered: true },
+    },
+    candidateTravelMinutes: { c1: { G2: 2 } },
+    demandSnapshot,
+    stations,
+    stationMinutesByGrid: {
+      G1: { mid: 3, far: 4 },
+      G2: { mid: 3 },
+    },
+    dayType: 'weekday',
+    timePeriod: 'morning',
+  })
+  assert.equal(res.reliefBasis, 'e2sfca_recompute')
+  const midRow = res.relievedStations.find(item => item.id === 'mid')
+  assert.ok(midRow && midRow.destinations.length === 1, '直接共享 G2 的 mid 应有真实连线')
+  const farRow = res.relievedStations.find(item => item.id === 'far')
+  if (farRow) {
+    assert.deepEqual(farRow.destinations, [], '无直接 10 分钟共享格的 far 不得强连到 S07')
+  }
 })

@@ -13,18 +13,13 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import math
 import os
-from pathlib import Path
 import threading
 import time
 from typing import Any
 
-from dotenv import load_dotenv
 import httpx
 
 from backend.paths import DEFAULT_REGION_ID, load_regions_registry
-
-_BACKEND_DIR = Path(__file__).resolve().parent
-load_dotenv(_BACKEND_DIR / ".env.local", override=False)
 
 AMAP_TRAFFIC_RECTANGLE_URL = "https://restapi.amap.com/v3/traffic/status/rectangle"
 AMAP_DRIVING_URL = "https://restapi.amap.com/v5/direction/driving"

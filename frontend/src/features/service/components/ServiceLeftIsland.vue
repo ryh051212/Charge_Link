@@ -1,9 +1,11 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import RubberSegment from '../../../shared/components/RubberSegment.vue'
+import { usePanelWidthResize } from '../../../shared/composables/usePanelWidthResize.js'
 import {
   buildMonitoringAlerts,
   buildStationOverviewSummary,
+  classifyStationMonitoringBucket,
 } from '../models/serviceMonitoringSummary.js'
 import {
   buildServiceLiveStatusSnapshot,
@@ -18,7 +20,7 @@ import { SERVICE_GRID_COVERAGE_METRICS } from '../models/serviceGridCoverage.js'
 import { SERVICE_MAP_MODES, SERVICE_STATION_STATUS } from '../models/serviceMap.js'
 import { applyServiceRestrictions } from '../models/serviceCapacity.js'
 import { stationLoadAtHour } from '../models/serviceStationLoad.js'
-import { DEFAULT_TRAVEL_TIME_MIN, formatServiceAreaCoverage } from '../models/serviceNav.js'
+import { DEFAULT_TRAVEL_TIME_MIN } from '../models/serviceNav.js'
 import { AMAP_BASEMAP_OPTIONS } from '../../map/config/basemaps.js'
 
 // Atlas × Felt 风格「服务监控」左侧悬浮岛（316px，全通透雾化玻璃画布）：
@@ -137,6 +139,7 @@ const emit = defineEmits([
   'change-grid-metric',
   'change-voronoi-basis',
   'toggle-status-visibility',
+  'filter-gauge-bucket',
   'select-basemap',
   'toggle-3d',
   'open-inbox',
@@ -161,6 +164,8 @@ function handleExpandIsland() {
 const searchQuery = ref('')
 const siteFilter = ref('all') // 'all' | 'high_load' | 'closed' | 'congested'
 const hoveredGaugeKey = ref(null)
+const lockedGaugeKey = ref(null)
+const activeGaugeKey = computed(() => hoveredGaugeKey.value || lockedGaugeKey.value || null)
 const hoveredRoadKey = ref(null)
 // 道路耗时（S06 TTI）下沉为独立叠加图层：开启道路图层时自动展开「当前路网态势」
 const alertsCollapsed = ref(Boolean(props.roadLayerVisible))
@@ -185,48 +190,17 @@ const SUPPLY_GAUGE_PALETTE = {
 }
 
 // 左侧悬浮岛右边缘调宽（与需求分析统一范围 296–440px，双击复位）
-const customWidth = ref(null)
-const isResizing = ref(false)
-let activeResizeCleanup = null
-
-const islandStyle = computed(() => (
-  customWidth.value != null ? { width: `${customWidth.value}px` } : undefined
-))
-
-function startWidthResize(event) {
-  if (event.button !== 0 || collapsed.value) return
-  event.preventDefault()
-  activeResizeCleanup?.()
-  isResizing.value = true
-  const startX = event.clientX
-  const startW = customWidth.value ?? 316
-
-  function onMove(moveEvent) {
-    const nextW = Math.round(Math.max(296, Math.min(440, startW + (moveEvent.clientX - startX))))
-    customWidth.value = nextW
-  }
-
-  function onStop() {
-    isResizing.value = false
-    window.removeEventListener('pointermove', onMove)
-    window.removeEventListener('pointerup', onStop)
-    window.removeEventListener('pointercancel', onStop)
-    activeResizeCleanup = null
-  }
-
-  window.addEventListener('pointermove', onMove)
-  window.addEventListener('pointerup', onStop)
-  window.addEventListener('pointercancel', onStop)
-  activeResizeCleanup = onStop
-}
-
-function resetWidth() {
-  customWidth.value = null
-}
-
-onBeforeUnmount(() => {
-  activeResizeCleanup?.()
-  activeResizeCleanup = null
+const {
+  isResizing,
+  panelStyle: islandStyle,
+  startWidthResize,
+  resetWidth,
+} = usePanelWidthResize({
+  defaultWidth: 316,
+  minWidth: 296,
+  maxWidth: 440,
+  edge: 'right',
+  disabled: collapsed,
 })
 
 // ==================== 全区汇总模型（融合 CL-OPS-STD v2.0 实时封锁联动，同步修改自身供给/告警/清单指标） ====================
@@ -443,10 +417,47 @@ const gaugeArcs = computed(() => {
 })
 
 const hoveredGaugeSegment = computed(() => (
-  hoveredGaugeKey.value
-    ? gaugeSegments.value.find(seg => seg.key === hoveredGaugeKey.value) || null
+  activeGaugeKey.value
+    ? gaugeSegments.value.find(seg => seg.key === activeGaugeKey.value) || null
     : null
 ))
+
+// 与半圆环四分类完全同源的站点 ID 桶，供悬停/点击实时过滤地图点位
+const stationIdsByGaugeBucket = computed(() => {
+  const buckets = {
+    in_service: new Set(),
+    closed: new Set(),
+    private: new Set(),
+    review: new Set(),
+  }
+  const hour = Math.max(0, Math.min(23, Math.floor(Number(props.activeHour) || 0)))
+  for (const st of Array.isArray(props.stations) ? props.stations : []) {
+    if (!st || st.id == null) continue
+    const { bucket } = classifyStationMonitoringBucket(st, hour)
+    if (buckets[bucket]) buckets[bucket].add(String(st.id))
+  }
+  return buckets
+})
+
+function toggleGaugeLock(key) {
+  lockedGaugeKey.value = lockedGaugeKey.value === key ? null : key
+}
+
+watch(
+  [activeGaugeKey, stationIdsByGaugeBucket],
+  ([key, buckets]) => {
+    if (!key || !buckets[key]) {
+      emit('filter-gauge-bucket', null)
+      return
+    }
+    emit('filter-gauge-bucket', { key, stationIds: buckets[key] })
+  },
+  { immediate: true },
+)
+
+onBeforeUnmount(() => {
+  emit('filter-gauge-bucket', null)
+})
 
 // ==================== 站点清单数据预计算 ====================
 const enrichedStations = computed(() => {
@@ -849,12 +860,13 @@ function openFilteredSites(filterKey) {
               stroke-linecap="round"
               class="gauge-arc"
               :class="{
-                'is-hovered': hoveredGaugeKey === arc.key,
-                'is-dimmed': hoveredGaugeKey && hoveredGaugeKey !== arc.key,
+                'is-hovered': activeGaugeKey === arc.key,
+                'is-dimmed': activeGaugeKey && activeGaugeKey !== arc.key,
               }"
               @mouseenter="hoveredGaugeKey = arc.key"
+              @click="toggleGaugeLock(arc.key)"
             >
-              <title>{{ arc.label }}：{{ arc.count }} 站（{{ arc.sharePct }}%）· {{ arc.detail }}</title>
+              <title>{{ arc.label }}：{{ arc.count }} 站（{{ arc.sharePct }}%）· 点击锁定仅看此类</title>
             </path>
           </svg>
 
@@ -886,11 +898,18 @@ function openFilteredSites(filterKey) {
             :key="seg.key"
             class="supply-cell"
             :class="{
-              'is-hovered': hoveredGaugeKey === seg.key,
-              'is-dimmed': hoveredGaugeKey && hoveredGaugeKey !== seg.key,
+              'is-hovered': activeGaugeKey === seg.key,
+              'is-locked': lockedGaugeKey === seg.key,
+              'is-dimmed': activeGaugeKey && activeGaugeKey !== seg.key,
             }"
-            :title="seg.detail"
+            role="button"
+            tabindex="0"
+            :aria-pressed="lockedGaugeKey === seg.key"
+            :title="lockedGaugeKey === seg.key ? `已锁定「${seg.label}」，再次点击恢复全部` : `${seg.detail}（悬停预览 / 点击锁定地图点位）`"
             @mouseenter="hoveredGaugeKey = seg.key"
+            @click="toggleGaugeLock(seg.key)"
+            @keydown.enter.prevent="toggleGaugeLock(seg.key)"
+            @keydown.space.prevent="toggleGaugeLock(seg.key)"
           >
             <span class="supply-left">
               <span class="supply-swatch" :style="{ backgroundColor: seg.color }"></span>
@@ -1872,6 +1891,11 @@ function openFilteredSites(filterKey) {
 .supply-cell:hover,
 .supply-cell.is-hovered {
   background: rgba(255, 255, 255, 0.62);
+}
+
+.supply-cell.is-locked {
+  background: rgba(37, 99, 235, 0.1);
+  box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.35);
 }
 
 .supply-cell.is-dimmed {

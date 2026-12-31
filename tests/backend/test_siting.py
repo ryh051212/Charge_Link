@@ -5,8 +5,8 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from backend.main import app
-from backend import site_eval
-from backend.siting import (
+from backend.planning import site_eval
+from backend.planning.siting import (
     SitingCandidateInput,
     SitingConstraints,
     SitingGridInput,

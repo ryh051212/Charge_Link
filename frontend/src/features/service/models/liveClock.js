@@ -286,7 +286,7 @@ export function scaleTravelMinutesMap(travelMap, factor = 1) {
 }
 
 // 不可变缩放新增选址情景数据（gridBaselines + candidateTravelMinutes），
-// 自动联动全区 10 分钟基线覆盖率、盲区识别、贪心/精确求解、建后车程/公平性、排队负荷与 L5 敏感性。
+// 自动联动全区 10 分钟基线覆盖率、盲区识别、贪心/精确求解、建后车程/公平性与排队负荷。
 export function applyLiveTrafficToSitingData(scenarioData, factor = 1, travelLimitMinutes = 10) {
   if (!scenarioData || !Number.isFinite(factor) || Math.abs(factor - 1) < 1e-4) {
     return scenarioData

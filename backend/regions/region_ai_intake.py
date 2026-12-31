@@ -21,7 +21,6 @@ import ipaddress
 import json
 import math
 import os
-from pathlib import Path
 import re
 import shutil
 import socket
@@ -29,17 +28,15 @@ from uuid import uuid4
 from typing import Any
 from urllib.parse import urlparse
 
-from dotenv import load_dotenv
 import httpx
 
 from backend.paths import (
     DEFAULT_REGION_ID,
-    asset_root,
     is_valid_region_id,
     load_regions_registry,
     resolve_region_asset_info,
 )
-from backend.region_intake import (
+from backend.regions.region_intake import (
     INTAKE_ITEM_MAP,
     INTAKE_ITEM_SPECS,
     RegionIntakeError,
@@ -53,9 +50,6 @@ from backend.region_intake import (
     load_source_profile,
     validate_meta_number,
 )
-
-_BACKEND_DIR = Path(__file__).resolve().parent
-load_dotenv(_BACKEND_DIR / ".env.local", override=False)
 
 DEFAULT_AI_BASE_URL = "https://api.deepseek.com/v1"
 DEFAULT_AI_MODEL = "deepseek-chat"

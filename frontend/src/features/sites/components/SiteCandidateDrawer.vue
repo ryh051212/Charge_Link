@@ -1,12 +1,12 @@
 <script setup>
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { usePanelWidthResize } from '../../../shared/composables/usePanelWidthResize.js'
 import {
-  CHECKLIST_DIMENSIONS,
-  CHECKLIST_STATUS_META,
   evaluateCandidateVerification,
   getNextChecklistStatus,
   SITE_CONTOUR_VIEW_MODES,
 } from '../models/siteSelection.js'
+import { evaluateTargetGapSatisfaction } from '../models/siteActionVerdict.js'
 import SiteParamsPanel from './SiteParamsPanel.vue'
 import { buildFinancePatchFromSurvey, evaluateGeofence } from '../models/fieldSurveyReflow.js'
 
@@ -56,6 +56,10 @@ const props = defineProps({
   stagedCandidateIds: { type: Array, default: () => [] },
   inspectedImpact: { type: Object, default: null },
   plotSurvey: { type: Object, default: null },
+  twoStepAccess: { type: Object, default: null },
+  activeBlankSpotGridId: { type: String, default: '' },
+  candidates: { type: Array, default: () => [] },
+  candidateTravelMinutes: { type: Object, default: () => ({}) },
 })
 
 const emit = defineEmits([
@@ -84,13 +88,23 @@ const emit = defineEmits([
   'focus-location',
   'focus-nearest-substation',
   'apply-plot-survey',
+  'select-candidate',
 ])
 
 const drawerTab = ref('area') // 'area' | 'params'
 const hoveredCheckKey = ref('')
-const customWidth = ref(null)
-const isResizing = ref(false)
-let activeResizeCleanup = null
+
+const {
+  isResizing,
+  panelStyle: drawerStyle,
+  startWidthResize,
+  resetWidth,
+} = usePanelWidthResize({
+  defaultWidth: 336,
+  minWidth: 308,
+  maxWidth: 448,
+  edge: 'left',
+})
 
 function openTab(tabKey) {
   if (tabKey === 'area' || tabKey === 'params') {
@@ -100,47 +114,37 @@ function openTab(tabKey) {
 
 defineExpose({ openTab })
 
-const drawerStyle = computed(() => (
-  customWidth.value != null ? { width: `${customWidth.value}px` } : undefined
-))
-
-function startWidthResize(event) {
-  if (event.button !== 0) return
-  event.preventDefault()
-  activeResizeCleanup?.()
-  isResizing.value = true
-  const startX = event.clientX
-  const startW = customWidth.value ?? 336
-
-  function onMove(moveEvent) {
-    const nextW = Math.round(Math.max(308, Math.min(448, startW - (moveEvent.clientX - startX))))
-    customWidth.value = nextW
-  }
-
-  function onStop() {
-    isResizing.value = false
-    window.removeEventListener('pointermove', onMove)
-    window.removeEventListener('pointerup', onStop)
-    window.removeEventListener('pointercancel', onStop)
-    activeResizeCleanup = null
-  }
-
-  window.addEventListener('pointermove', onMove)
-  window.addEventListener('pointerup', onStop)
-  window.addEventListener('pointercancel', onStop)
-  activeResizeCleanup = onStop
-}
-
-function resetWidth() {
-  customWidth.value = null
-}
-
-onBeforeUnmount(() => {
-  activeResizeCleanup?.()
-  activeResizeCleanup = null
-})
-
 const candidate = computed(() => props.impact?.candidate || null)
+const targetGap = computed(() => {
+  const cur = candidate.value
+  if (!cur) return null
+  return evaluateTargetGapSatisfaction({
+    candidate: cur,
+    activeGridId: props.activeBlankSpotGridId,
+    twoStepAccess: props.twoStepAccess,
+    travelMinutesByGrid: props.candidateTravelMinutes?.[cur.id] || null,
+    stationConfig: props.stationConfig,
+  })
+})
+// 可覆盖目标缺口格的其他落点（按 10 分钟车程排序）
+const matchingSpots = computed(() => {
+  const cur = candidate.value
+  const gid = targetGap.value?.targetGridId || cur?.gridId
+  if (!gid || !Array.isArray(props.candidates) || props.candidates.length === 0) return []
+  const travel = props.candidateTravelMinutes || {}
+  return props.candidates
+    .filter(c => c && c.feasible !== false)
+    .map(c => {
+      const mins = travel?.[c.id]?.[gid]
+      const validMin = typeof mins === 'number' && Number.isFinite(mins) && mins >= 0 && mins <= 10
+      const direct = c.gridId === gid
+      if (!validMin && !direct) return null
+      return { cand: c, mins: validMin ? mins : 0 }
+    })
+    .filter(Boolean)
+    .sort((a, b) => a.mins - b.mins || a.cand.id.localeCompare(b.cand.id))
+    .slice(0, 5)
+})
 const cleanCandidateTitle = computed(() => {
   const raw = String(candidate.value?.shortName || candidate.value?.name || '').trim()
   return raw.replace(/^候选\s*[A-Za-z0-9]+\s*[·•\-]\s*/, '') || raw
@@ -152,10 +156,14 @@ const isInStagedPlan = computed(() => Boolean(
 ))
 const showingRegion = computed(() => Boolean(props.contourRegion))
 const loadEcon = computed(() => props.postImpact?.loadEcon || null)
-// 单站新增收益按纯盲区和长期供给缺口分列。
-const opsDetailOpen = ref(false)
+// 方案 A · 均衡折叠型：三条标准详述、投资地价、变电站配电默认折叠，切换候选点时自动收起。
+const checksDetailOpen = ref(false)
+const costCardOpen = ref(false)
+const powerCardOpen = ref(false)
 watch(() => candidate.value?.id || '', () => {
-  opsDetailOpen.value = false
+  checksDetailOpen.value = false
+  costCardOpen.value = false
+  powerCardOpen.value = false
 })
 
 // N6 外业踏勘栏：默认折叠，仅当存在匹配踏勘记录时渲染，无匹配不占版面
@@ -730,248 +738,311 @@ const regionCoordText = computed(() => {
         </button>
       </div>
 
-      <!-- Tab 1：2D 图形化展示地价成本与周围变电站/配电条件 -->
+      <!-- Tab 1（方案 A · 均衡折叠型）：1 张紧凑目标缺口主卡 + 2 张默认折叠 1 行摘要卡 + 固定吸底操作栏 -->
       <div v-if="drawerTab === 'area'" class="drawer-scroll">
-        <!-- 1. 地价与建站成本（图化：投资双色堆叠条 + 地价区间标尺） -->
-        <section class="compact-card visual-card" aria-label="地价与建站成本">
-          <div class="card-head-row">
+        <!-- 1. 紧凑目标缺口主卡（常驻展开） -->
+        <section
+          v-if="targetGap"
+          class="compact-card opt-a-gap-card"
+          :class="{ 'is-satisfied': targetGap.allSatisfied }"
+          aria-label="目标缺口与满足条件"
+        >
+          <div class="opt-a-head">
+            <span class="ops-site-left">
+              <span
+                class="ops-site-dot"
+                :style="{
+                  background: targetGap.allSatisfied ? '#10b981' : (targetGap.gClass === 'G1' ? '#ea580c' : (targetGap.gClass === 'G2' ? '#f59e0b' : '#94a3b8')),
+                }"
+                aria-hidden="true"
+              ></span>
+              <span class="card-title">
+                <template v-if="targetGap.targetGridId">目标 {{ targetGap.targetGridId }} · </template>
+                <template v-if="targetGap.gapTotal != null">缺 {{ targetGap.gapTotal.toFixed(1) }} 辆</template>
+                <template v-else>缺口待核</template>
+              </span>
+            </span>
+            <span class="load-pill is-ops-boost" :class="{ 'is-ok': targetGap.allSatisfied }">{{ targetGap.gLabel }}</span>
+          </div>
+
+          <p v-if="targetGap.isRadiated" class="opt-a-sub">
+            落点 {{ targetGap.ownGridId }}<template v-if="targetGap.targetMinutes != null"> · {{ targetGap.targetMinutes.toFixed(1) }} 分辐射</template>
+          </p>
+
+          <!-- 紧凑 3 格核心数字 -->
+          <div class="opt-a-grid-3">
+            <div class="ob-cell is-compact">
+              <small>需 / 供</small>
+              <strong class="is-neutral">
+                {{ targetGap.demandVehicles != null ? targetGap.demandVehicles.toFixed(1) : '—' }}/{{ targetGap.servedVehicles != null ? targetGap.servedVehicles.toFixed(1) : '—' }}
+              </strong>
+            </div>
+            <div class="ob-cell is-compact">
+              <small>快充缺</small>
+              <strong :class="targetGap.remDc != null ? (targetGap.remDc > 0.05 ? 'is-bad' : 'is-ok') : ''">
+                {{ targetGap.gapDc != null ? targetGap.gapDc.toFixed(1) : '—' }}
+              </strong>
+            </div>
+            <div class="ob-cell is-compact">
+              <small>慢充缺</small>
+              <strong :class="targetGap.remAc != null ? (targetGap.remAc > 0.05 ? 'is-bad' : 'is-ok') : ''">
+                {{ targetGap.gapAc != null ? targetGap.gapAc.toFixed(1) : '—' }}
+              </strong>
+            </div>
+          </div>
+
+          <!-- 闭合进度条 + 轻文字调参链接 -->
+          <div v-if="targetGap.closurePct != null" class="tg-progress-wrap">
+            <div class="tg-progress-meta">
+              <span>闭合 {{ targetGap.closurePct }}%<template v-if="targetGap.coverageAfterPct != null"> · 覆盖 {{ targetGap.coverageAfterPct }}%</template></span>
+              <button type="button" class="opt-a-link-btn" @click="openTab('params')">调参数 →</button>
+            </div>
+            <div class="tg-progress-track">
+              <div
+                class="tg-progress-fill"
+                :class="{ 'is-ok': targetGap.allSatisfied }"
+                :style="{ width: `${targetGap.closurePct}%` }"
+              ></div>
+            </div>
+          </div>
+
+          <!-- 1 行三标准胶囊（点击展开详述） -->
+          <button
+            type="button"
+            class="opt-a-checks-bar"
+            :aria-expanded="checksDetailOpen"
+            @click="checksDetailOpen = !checksDetailOpen"
+          >
+            <span class="opt-a-pills">
+              <span
+                v-for="chk in targetGap.checks"
+                :key="chk.key"
+                class="opt-a-pill"
+                :class="`is-${chk.status}`"
+              >
+                {{ chk.status === 'ok' ? '✓' : (chk.status === 'warn' ? '!' : '?') }} {{ chk.key === 'total_gap' ? '总缺口' : (chk.key === 'channel_match' ? '快慢充' : '配变') }}
+              </span>
+            </span>
+            <span class="opt-a-fold-hint">{{ checksDetailOpen ? '收起' : '详述 ▾' }}</span>
+          </button>
+
+          <div v-if="checksDetailOpen" class="tg-check-list opt-a-check-detail">
+            <div
+              v-for="chk in targetGap.checks"
+              :key="chk.key"
+              class="tg-check-row"
+              :class="`is-${chk.status}`"
+            >
+              <span class="tg-check-icon" aria-hidden="true">{{ chk.status === 'ok' ? '✓' : (chk.status === 'warn' ? '!' : '?') }}</span>
+              <span class="tg-check-text"><strong>{{ chk.label }}</strong> · {{ chk.detail }}</span>
+            </div>
+          </div>
+
+          <!-- 横向可选落点切换（仅 ≥2 处可达落点时显示，并入主卡省空间） -->
+          <div v-if="matchingSpots.length > 1" class="opt-a-spot-row" aria-label="同格可选落点">
+            <span class="opt-a-spot-label">切换：</span>
+            <div class="opt-a-spot-chips">
+              <button
+                v-for="item in matchingSpots"
+                :key="item.cand.id"
+                type="button"
+                class="opt-a-spot-chip"
+                :class="{ 'is-active': candidate?.id === item.cand.id }"
+                :title="item.cand.shortName || item.cand.name || item.cand.id"
+                @click="emit('select-candidate', item.cand)"
+              >
+                {{ String(item.cand.code || item.cand.id).replace(/^S/i, '') }} · {{ item.mins > 0 ? `${item.mins.toFixed(1)}分` : '本格' }}
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. 投资与地价（默认折叠 1 行摘要卡，点击展开原有比例条与地价标尺） -->
+        <section class="compact-card opt-a-fold-card" :class="{ 'is-open': costCardOpen }" aria-label="地价与建站成本">
+          <button
+            type="button"
+            class="opt-a-fold-toggle"
+            :aria-expanded="costCardOpen"
+            @click="costCardOpen = !costCardOpen"
+          >
             <span class="card-title-with-ico">
               <span class="felt-ico-badge is-emerald" aria-hidden="true">
                 <svg viewBox="0 0 16 16" width="12" height="12" fill="none">
                   <path d="M2.5 13.5h11M4 13.5V5.2l4-2.4 4 2.4v8.3M6.5 8h3M6.5 10.5h3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
                 </svg>
               </span>
-              <span class="card-title">地价与建站成本</span>
+              <span class="card-title">投资与地价</span>
             </span>
-            <span class="meta-tag">{{ candidate.gridId || candidate.zoneCode || '魏都区' }}</span>
-          </div>
-
-          <div class="hero-metric-row">
-            <div class="hm-primary">
-              <span class="hm-label">静态总投资</span>
-              <strong class="hm-value">{{ costVisual.total || '—' }} <em>万</em></strong>
-            </div>
-            <div class="hm-secondary">
-              <span class="hm-label">参考地价</span>
-              <strong class="hm-price">
-                {{ costVisual.price != null ? `¥${costVisual.price.toLocaleString()}/㎡` : '—' }}
-              </strong>
-            </div>
-          </div>
-
-          <!-- 投资构成比例条 -->
-          <div class="stacked-cost-block">
-            <div class="stacked-bar" aria-hidden="true">
-              <span class="sb-equip" :style="{ width: `${costVisual.equipPct}%` }"></span>
-              <span class="sb-land" :style="{ width: `${costVisual.landPct}%` }"></span>
-            </div>
-            <div class="stacked-legend">
-              <span><i class="dot is-equip"></i>设备 {{ costVisual.equip }}万 ({{ costVisual.equipPct }}%)</span>
-              <span><i class="dot is-land"></i>用地 {{ costVisual.land }}万 ({{ costVisual.landPct }}%)</span>
-            </div>
-          </div>
-
-          <!-- 地价区间标尺 -->
-          <div class="land-ruler-block">
-            <div class="lr-head">
-              <span>区域地价分位</span>
-              <span class="lr-badge">{{ candidate.costPerformanceLabel || '性价比适中' }}</span>
-            </div>
-            <div class="lr-track" aria-hidden="true">
-              <span class="lr-marker" :style="{ left: `${costVisual.priceMarkerPct}%` }"></span>
-            </div>
-            <div class="lr-ticks">
-              <span>低价 ¥1.2k</span>
-              <span>中位 ¥2.4k</span>
-              <span>高价 ¥3.6k+</span>
-            </div>
-          </div>
-        </section>
-
-        <section
-          v-if="candidate?.gains || candidate?.gClass"
-          class="compact-card ops-site-fold"
-          :class="{ 'is-open': opsDetailOpen }"
-          aria-label="五类 G 与供需缺口收益"
-        >
-          <button
-            type="button"
-            class="ops-site-toggle"
-            :aria-expanded="opsDetailOpen"
-            @click="opsDetailOpen = !opsDetailOpen"
-          >
-            <span class="ops-site-left">
-              <span class="ops-site-dot" aria-hidden="true"></span>
-              <span class="card-title">
-                {{ candidate?.gains?.mode === 'capacity_gap' || candidate?.gClass ? '五类 G 与供需缺口' : '可靠覆盖收益' }}
-              </span>
-            </span>
-            <span class="ops-site-right">
-              <span v-if="candidate?.gMeta" class="load-pill is-ops-boost">
-                {{ candidate.shortfallTag ? `${candidate.gMeta.shortLabel} · ${candidate.shortfallTag}` : candidate.gMeta.shortLabel }}
-              </span>
-              <span v-else-if="candidate?.gains" class="load-pill is-ops-boost">{{ candidate.gains.unit }}</span>
-              <svg class="ops-site-chevron" :class="{ 'is-open': opsDetailOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-                <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            <span class="opt-a-fold-summary">
+              <span>{{ costVisual.total || '—' }}万 · {{ costVisual.price != null ? `¥${costVisual.price.toLocaleString()}/㎡` : '—' }}</span>
+              <svg class="ops-site-chevron" :class="{ 'is-open': costCardOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                <path d="M4.5 2.5 8 6l-3.5 3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
               </svg>
             </span>
           </button>
-          <div v-if="opsDetailOpen" class="ops-site-body">
-            <div v-if="candidate?.gClass" class="ops-boost-grid">
-              <div class="ob-cell">
-                <small>所在格保障率 Sat</small>
-                <strong>{{ candidate.satisfaction != null ? `${Math.round(candidate.satisfaction * 100)}%` : '待核' }}</strong>
+
+          <div v-if="costCardOpen" class="opt-a-fold-body">
+            <div class="hero-metric-row">
+              <div class="hm-primary">
+                <span class="hm-label">静态总投资</span>
+                <strong class="hm-value">{{ costVisual.total || '—' }} <em>万</em></strong>
               </div>
-              <div class="ob-cell">
-                <small>所在格真实缺口 Gap</small>
-                <strong>{{ candidate.gapVehicles != null ? `${candidate.gapVehicles.toFixed(1)} 辆` : '—' }}</strong>
-              </div>
-            </div>
-            <div v-if="candidate?.gClassDc || candidate?.gClassAc" class="ops-boost-grid">
-              <div class="ob-cell">
-                <small>快充 DC（{{ candidate.gClassDc || '—' }}）</small>
-                <strong>
-                  {{ candidate.satDc != null ? `${Math.round(candidate.satDc * 100)}%` : '待核' }}
-                  <template v-if="candidate.gapDc != null"> · 缺 {{ candidate.gapDc.toFixed(1) }}</template>
-                </strong>
-              </div>
-              <div class="ob-cell">
-                <small>慢充 AC（{{ candidate.gClassAc || '—' }}）</small>
-                <strong>
-                  {{ candidate.satAc != null ? `${Math.round(candidate.satAc * 100)}%` : '待核' }}
-                  <template v-if="candidate.gapAc != null"> · 缺 {{ candidate.gapAc.toFixed(1) }}</template>
+              <div class="hm-secondary">
+                <span class="hm-label">参考地价</span>
+                <strong class="hm-price">
+                  {{ costVisual.price != null ? `¥${costVisual.price.toLocaleString()}/㎡` : '—' }}
                 </strong>
               </div>
             </div>
-            <div v-if="candidate?.gains" class="ops-boost-grid">
-              <div class="ob-cell">
-                <small>纯盲区新增（{{ candidate.gains.unit }}）</small>
-                <strong>+{{ candidate.gains.blindGain.toFixed(1) }}</strong>
+
+            <div class="stacked-cost-block">
+              <div class="stacked-bar" aria-hidden="true">
+                <span class="sb-equip" :style="{ width: `${costVisual.equipPct}%` }"></span>
+                <span class="sb-land" :style="{ width: `${costVisual.landPct}%` }"></span>
               </div>
-              <div class="ob-cell">
-                <small>{{ candidate.gains.mode === 'capacity_gap' ? '能力缺口缓解' : '长期低可靠站替代' }}</small>
-                <strong>+{{ (candidate.gains.mode === 'capacity_gap' ? (candidate.gains.capacityGapGain || 0) : candidate.gains.replacementGain).toFixed(1) }}</strong>
+              <div class="stacked-legend">
+                <span><i class="dot is-equip"></i>设备 {{ costVisual.equip }}万 ({{ costVisual.equipPct }}%)</span>
+                <span><i class="dot is-land"></i>用地 {{ costVisual.land }}万 ({{ costVisual.landPct }}%)</span>
               </div>
             </div>
-            <p v-if="candidate?.substationAction" class="ops-boost-reasons">
-              <strong>{{ candidate.substationAction.label }}：</strong>{{ candidate.substationAction.detail }}
-            </p>
-            <p v-else-if="candidate?.gains?.replacementGain > 0" class="ops-boost-reasons">
-              先比较旧站整改或换桩成本与新建替代站成本。已按 10 分钟内最可靠的既有站扣除备用供给。
-            </p>
+
+            <div class="land-ruler-block">
+              <div class="lr-head">
+                <span>区域地价分位</span>
+                <span class="lr-badge">{{ candidate.costPerformanceLabel || '性价比适中' }}</span>
+              </div>
+              <div class="lr-track" aria-hidden="true">
+                <span class="lr-marker" :style="{ left: `${costVisual.priceMarkerPct}%` }"></span>
+              </div>
+              <div class="lr-ticks">
+                <span>低价 ¥1.2k</span>
+                <span>中位 ¥2.4k</span>
+                <span>高价 ¥3.6k+</span>
+              </div>
+            </div>
           </div>
         </section>
 
-        <!-- 2. 周围变电站与配电（图化：供电拓扑微图 + 配变负载警戒条） -->
-        <section class="compact-card visual-card" aria-label="周围变电站与配电条件">
-          <div class="card-head-row">
+        <!-- 3. 变电站与配电（默认折叠 1 行摘要卡，点击展开原有供电拓扑与警戒条） -->
+        <section class="compact-card opt-a-fold-card" :class="{ 'is-open': powerCardOpen }" aria-label="周围变电站与配电条件">
+          <button
+            type="button"
+            class="opt-a-fold-toggle"
+            :aria-expanded="powerCardOpen"
+            @click="powerCardOpen = !powerCardOpen"
+          >
             <span class="card-title-with-ico">
               <span class="felt-ico-badge is-blue" aria-hidden="true">
                 <svg viewBox="0 0 16 16" width="12" height="12" fill="none">
                   <path d="M9 1.8 3.8 9h4l-.8 5.2L12.2 7h-4L9 1.8Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
                 </svg>
               </span>
-              <span class="card-title">周围变电站与配电</span>
+              <span class="card-title">变电站与配电</span>
             </span>
-            <span class="load-pill" :class="substationSummary.marginTone">峰值 {{ substationSummary.peakPct }}</span>
-          </div>
+            <span class="opt-a-fold-summary">
+              <span>{{ substationSummary.distLabel }} · 峰值 {{ substationSummary.peakPct }}</span>
+              <svg class="ops-site-chevron" :class="{ 'is-open': powerCardOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                <path d="M4.5 2.5 8 6l-3.5 3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </span>
+          </button>
 
-          <!-- 供电拓扑微图（两层阶梯布局：上层通栏展示最近变电站与接入距离，下层对称展示拟配箱变 → 终端配置） -->
-          <div class="power-topo" aria-label="配电接入拓扑">
-            <button
-              type="button"
-              class="pt-source-card is-clickable"
-              :title="substationSummary.feedTooltip"
-              @click="candidate?.coordinates && emit('focus-nearest-substation', candidate.coordinates)"
-            >
-              <span class="pt-ico is-slate" aria-hidden="true">
-                <svg viewBox="0 0 14 14" width="12" height="12" fill="none">
-                  <path d="M7 1.8v10.4M4 4.5h6M3.2 7.5h7.6M4.8 12.2 7 9.5l2.2 2.7" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
-                </svg>
-              </span>
-              <span class="pt-source-main">
-                <span class="pt-source-top">
-                  <span class="pt-k">10kV 配网</span>
-                  <span class="pt-source-sep" aria-hidden="true">·</span>
-                  <span class="pt-source-sub">{{ substationSummary.feedLocation }}</span>
-                </span>
-                <strong class="pt-source-title">{{ substationSummary.feedTitle }}</strong>
-              </span>
-              <span class="pt-dist-chip">
-                <span>{{ substationSummary.distLabel }}</span>
-                <svg viewBox="0 0 12 12" width="10" height="10" fill="none" aria-hidden="true">
-                  <path d="M3.5 8.5 8.5 3.5M4.5 3.5h4v4" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
-                </svg>
-              </span>
-            </button>
-
-            <div class="pt-feed-row" aria-hidden="true">
-              <div class="pt-feed-stem">
-                <i class="pt-v-line"></i>
-                <span class="pt-feed-tag">10kV 专线</span>
-              </div>
-              <div></div>
-              <div></div>
-            </div>
-
-            <div class="pt-stage-row">
+          <div v-if="powerCardOpen" class="opt-a-fold-body">
+            <div class="power-topo" aria-label="配电接入拓扑">
               <button
                 type="button"
-                class="pt-node is-center is-clickable"
-                title="点击飞至拟建充电站与箱变选址点"
-                @click="candidate?.coordinates && emit('focus-location', { coordinates: candidate.coordinates, zoom: 16.8 })"
+                class="pt-source-card is-clickable"
+                :title="substationSummary.feedTooltip"
+                @click="candidate?.coordinates && emit('focus-nearest-substation', candidate.coordinates)"
               >
-                <span class="pt-node-head">
-                  <span class="pt-ico is-blue" aria-hidden="true">
-                    <svg viewBox="0 0 14 14" width="11" height="11" fill="none">
-                      <rect x="2.2" y="3" width="9.6" height="8" rx="1.8" stroke="currentColor" stroke-width="1.25" />
-                      <path d="M7.5 4.8 5.4 7.4h2L6.6 9.6l2.1-2.6h-2l.8-2.2Z" fill="currentColor" />
-                    </svg>
-                  </span>
-                  <span class="pt-k">拟配箱变</span>
+                <span class="pt-ico is-slate" aria-hidden="true">
+                  <svg viewBox="0 0 14 14" width="12" height="12" fill="none">
+                    <path d="M7 1.8v10.4M4 4.5h6M3.2 7.5h7.6M4.8 12.2 7 9.5l2.2 2.7" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
                 </span>
-                <strong>{{ substationSummary.kva }} kVA</strong>
+                <span class="pt-source-main">
+                  <span class="pt-source-top">
+                    <span class="pt-k">10kV 配网</span>
+                    <span class="pt-source-sep" aria-hidden="true">·</span>
+                    <span class="pt-source-sub">{{ substationSummary.feedLocation }}</span>
+                  </span>
+                  <strong class="pt-source-title">{{ substationSummary.feedTitle }}</strong>
+                </span>
+                <span class="pt-dist-chip">
+                  <span>{{ substationSummary.distLabel }}</span>
+                  <svg viewBox="0 0 12 12" width="10" height="10" fill="none" aria-hidden="true">
+                    <path d="M3.5 8.5 8.5 3.5M4.5 3.5h4v4" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                </span>
               </button>
 
-              <div class="pt-link" aria-hidden="true">
-                <i class="pt-line"></i>
+              <div class="pt-feed-row" aria-hidden="true">
+                <div class="pt-feed-stem">
+                  <i class="pt-v-line"></i>
+                  <span class="pt-feed-tag">10kV 专线</span>
+                </div>
+                <div></div>
+                <div></div>
               </div>
 
-              <button
-                type="button"
-                class="pt-node is-clickable"
-                title="点击飞至拟建充电终端位置"
-                @click="candidate?.coordinates && emit('focus-location', { coordinates: candidate.coordinates, zoom: 16.8 })"
-              >
-                <span class="pt-node-head">
-                  <span class="pt-ico is-emerald" aria-hidden="true">
-                    <svg viewBox="0 0 14 14" width="11" height="11" fill="none">
-                      <rect x="3.5" y="2.2" width="5.2" height="9.6" rx="1.4" stroke="currentColor" stroke-width="1.25" />
-                      <path d="M8.7 5.2h1.3a1 1 0 0 1 1 1v3.2a1 1 0 0 1-1 1H8.7" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
-                    </svg>
+              <div class="pt-stage-row">
+                <button
+                  type="button"
+                  class="pt-node is-center is-clickable"
+                  title="点击飞至拟建充电站与箱变选址点"
+                  @click="candidate?.coordinates && emit('focus-location', { coordinates: candidate.coordinates, zoom: 16.8 })"
+                >
+                  <span class="pt-node-head">
+                    <span class="pt-ico is-blue" aria-hidden="true">
+                      <svg viewBox="0 0 14 14" width="11" height="11" fill="none">
+                        <rect x="2.2" y="3" width="9.6" height="8" rx="1.8" stroke="currentColor" stroke-width="1.25" />
+                        <path d="M7.5 4.8 5.4 7.4h2L6.6 9.6l2.1-2.6h-2l.8-2.2Z" fill="currentColor" />
+                      </svg>
+                    </span>
+                    <span class="pt-k">拟配箱变</span>
                   </span>
-                  <span class="pt-k">终端配置</span>
-                </span>
-                <strong>{{ props.stationConfig?.gunCount ?? 10 }} 枪</strong>
-              </button>
-            </div>
-          </div>
+                  <strong>{{ substationSummary.kva }} kVA</strong>
+                </button>
 
-          <!-- 配变负载警戒条（85% 警戒刻度线） -->
-          <div class="load-gauge-block">
-            <div class="lg-track">
-              <span
-                class="lg-fill"
-                :class="substationSummary.marginTone"
-                :style="{ width: `${Math.min(100, substationSummary.peakPctValue)}%` }"
-              ></span>
-              <span class="lg-threshold" title="85% 配变安全警戒线"></span>
+                <div class="pt-link" aria-hidden="true">
+                  <i class="pt-line"></i>
+                </div>
+
+                <button
+                  type="button"
+                  class="pt-node is-clickable"
+                  title="点击飞至拟建充电终端位置"
+                  @click="candidate?.coordinates && emit('focus-location', { coordinates: candidate.coordinates, zoom: 16.8 })"
+                >
+                  <span class="pt-node-head">
+                    <span class="pt-ico is-emerald" aria-hidden="true">
+                      <svg viewBox="0 0 14 14" width="11" height="11" fill="none">
+                        <rect x="3.5" y="2.2" width="5.2" height="9.6" rx="1.4" stroke="currentColor" stroke-width="1.25" />
+                        <path d="M8.7 5.2h1.3a1 1 0 0 1 1 1v3.2a1 1 0 0 1-1 1H8.7" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
+                      </svg>
+                    </span>
+                    <span class="pt-k">终端配置</span>
+                  </span>
+                  <strong>{{ props.stationConfig?.gunCount ?? 10 }} 枪</strong>
+                </button>
+              </div>
             </div>
-            <div class="lg-foot">
-              <span :class="substationSummary.marginTone">{{ substationSummary.marginText }}</span>
-              <span class="lg-station">
-                {{ candidateNearestStation.name ? `邻站 ${candidateNearestStation.distM ?? '—'}m` : '周边无紧邻既有站' }}
-              </span>
+
+            <div class="load-gauge-block">
+              <div class="lg-track">
+                <span
+                  class="lg-fill"
+                  :class="substationSummary.marginTone"
+                  :style="{ width: `${Math.min(100, substationSummary.peakPctValue)}%` }"
+                ></span>
+                <span class="lg-threshold" title="85% 配变安全警戒线"></span>
+              </div>
+              <div class="lg-foot">
+                <span :class="substationSummary.marginTone">{{ substationSummary.marginText }}</span>
+                <span class="lg-station">
+                  {{ candidateNearestStation.name ? `邻站 ${candidateNearestStation.distM ?? '—'}m` : '周边无紧邻既有站' }}
+                </span>
+              </div>
             </div>
           </div>
         </section>
@@ -1026,49 +1097,49 @@ const regionCoordText = computed(() => {
             <button type="button" class="plot-apply-btn" @click="applyPlotSurvey">回填至财务/配置</button>
           </div>
         </section>
+      </div>
 
-        <!-- 3. 底部简洁操作栏：3D 实地勘验 / 确定选入当前方案（可多选，高亮暂存不直接保存）/ 清除 -->
-        <div class="action-row">
-          <button
-            type="button"
-            class="secondary-3d-cta"
-            title="在 3D 实景中核验周边可用载体、踏勘条件与电网负荷"
-            @click="emit('open-3d-preview')"
-          >
-            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
-              <path d="M8 2 13.5 5v6L8 14 2.5 11V5L8 2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
-              <path d="M8 8v6M8 8l5.5-3M8 8 2.5 5" stroke="currentColor" stroke-width="1.2" />
-            </svg>
-            <span>3D 勘验</span>
-          </button>
-          <button
-            type="button"
-            class="stage-plan-cta"
-            :class="{ 'is-staged': isInStagedPlan }"
-            :disabled="isBlocked"
-            :aria-pressed="isInStagedPlan"
-            :title="isInStagedPlan ? '已高亮存入当前方案，点击可从当前方案移出' : '确定选入并高亮存入当前方案（支持继续多选其他站点，需主动点击保存）'"
-            @click="emit('toggle-stage-candidate', candidate.id)"
-          >
-            <svg v-if="isInStagedPlan" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
-              <circle cx="8" cy="8" r="6.2" fill="rgba(255, 255, 255, 0.22)" />
-              <path d="M4.8 8.2 7 10.4 11.4 5.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-            <svg v-else viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
-              <path d="M3.2 8.4 6.5 11.6 12.8 4.8" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-            <span>{{ isInStagedPlan ? `已选入 ${candidate.code}` : `确定选入 ${candidate.code}` }}</span>
-          </button>
-          <button
-            v-if="isCustom"
-            type="button"
-            class="danger-cta"
-            title="删除此自选落点"
-            @click="emit('remove-custom-candidate', candidate.id)"
-          >
-            清除
-          </button>
-        </div>
+      <!-- Tab 1 固定吸底操作栏：无论上面卡片是否展开，随时可点 -->
+      <div v-if="drawerTab === 'area'" class="action-row opt-a-sticky-footer">
+        <button
+          type="button"
+          class="secondary-3d-cta"
+          title="在 3D 实景中核验周边可用载体、踏勘条件与电网负荷"
+          @click="emit('open-3d-preview')"
+        >
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" aria-hidden="true">
+            <path d="M8 2 13.5 5v6L8 14 2.5 11V5L8 2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+            <path d="M8 8v6M8 8l5.5-3M8 8 2.5 5" stroke="currentColor" stroke-width="1.2" />
+          </svg>
+          <span>3D 勘验</span>
+        </button>
+        <button
+          type="button"
+          class="stage-plan-cta"
+          :class="{ 'is-staged': isInStagedPlan }"
+          :disabled="isBlocked"
+          :aria-pressed="isInStagedPlan"
+          :title="isInStagedPlan ? '已高亮存入当前方案，点击可从当前方案移出' : '确定选入并高亮存入当前方案（支持继续多选其他站点，需主动点击保存）'"
+          @click="emit('toggle-stage-candidate', candidate.id)"
+        >
+          <svg v-if="isInStagedPlan" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+            <circle cx="8" cy="8" r="6.2" fill="rgba(255, 255, 255, 0.22)" />
+            <path d="M4.8 8.2 7 10.4 11.4 5.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <svg v-else viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+            <path d="M3.2 8.4 6.5 11.6 12.8 4.8" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>{{ isInStagedPlan ? `已选入 ${candidate.code}` : `确定选入 ${candidate.code}` }}</span>
+        </button>
+        <button
+          v-if="isCustom"
+          type="button"
+          class="danger-cta"
+          title="删除此自选落点"
+          @click="emit('remove-custom-candidate', candidate.id)"
+        >
+          清除
+        </button>
       </div>
 
       <!-- Tab 2：图形化建站与空间筛选参数（与 3D 勘探左侧面板共享同一组件） -->
@@ -2275,6 +2346,100 @@ const regionCoordText = computed(() => {
   flex: none;
 }
 
+.ops-head-meta {
+  font-size: 11px;
+  font-weight: 500;
+  color: #64748b;
+  white-space: nowrap;
+}
+
+.spot-switch-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.spot-switch-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(248, 250, 252, 0.9);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.spot-switch-btn:hover {
+  border-color: rgba(37, 99, 235, 0.3);
+}
+
+.spot-switch-btn.is-active {
+  border-color: #2563eb;
+  background: #eff6ff;
+}
+
+.ssb-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ssb-code {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: #0f172a;
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.spot-switch-btn.is-active .ssb-code {
+  background: #2563eb;
+}
+
+.ssb-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: #0f172a;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ssb-meta {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+}
+
+:global(:root[data-theme='dark']) .spot-switch-btn {
+  background: rgba(15, 23, 42, 0.5);
+  border-color: rgba(148, 163, 184, 0.22);
+}
+
+:global(:root[data-theme='dark']) .spot-switch-btn.is-active {
+  background: rgba(37, 99, 235, 0.2);
+  border-color: #60a5fa;
+}
+
+:global(:root[data-theme='dark']) .ssb-name {
+  color: #f1f5f9;
+}
+
+:global(:root[data-theme='dark']) .ssb-meta {
+  color: #94a3b8;
+}
+
 .ops-site-right {
   display: inline-flex;
   align-items: center;
@@ -2290,7 +2455,7 @@ const regionCoordText = computed(() => {
 }
 
 .ops-site-chevron.is-open {
-  transform: rotate(180deg);
+  transform: rotate(90deg);
 }
 
 .ops-site-body {
@@ -2346,6 +2511,502 @@ const regionCoordText = computed(() => {
 :global(:root[data-theme='dark']) .ob-cell {
   background: rgba(255, 255, 255, 0.04);
   border-color: rgba(255, 255, 255, 0.08);
+}
+
+.target-gap-card.is-satisfied {
+  border-color: rgba(16, 185, 129, 0.45);
+}
+
+.target-gap-note {
+  margin: 6px 0 2px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: #64748b;
+}
+
+.load-pill.is-ops-boost.is-ok {
+  background: rgba(16, 185, 129, 0.14);
+  color: #047857;
+}
+
+.ob-cell strong.is-neutral {
+  color: #0f172a;
+}
+
+.ob-cell strong.is-ok {
+  color: #059669;
+}
+
+.ob-cell strong.is-bad {
+  color: #dc2626;
+}
+
+.tg-sat-wrap {
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(15, 23, 42, 0.07);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tg-sat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.tg-sat-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.tg-sat-pill {
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border: 1px solid transparent;
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-sat-pill.is-ok {
+  background: rgba(16, 185, 129, 0.12);
+  border-color: rgba(16, 185, 129, 0.32);
+  color: #047857;
+}
+
+.tg-sat-pill.is-warn {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.35);
+  color: #b45309;
+}
+
+.tg-sat-pill.is-pending {
+  background: rgba(100, 116, 139, 0.12);
+  border-color: rgba(100, 116, 139, 0.28);
+  color: #475569;
+}
+
+.tg-check-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tg-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: 8px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(248, 250, 252, 0.8);
+  font-size: 11px;
+  line-height: 1.38;
+  color: #475569;
+}
+
+.tg-check-row.is-ok {
+  border-color: rgba(16, 185, 129, 0.28);
+  background: rgba(16, 185, 129, 0.06);
+}
+
+.tg-check-row.is-warn {
+  border-color: rgba(245, 158, 11, 0.32);
+  background: rgba(245, 158, 11, 0.06);
+}
+
+.tg-check-icon {
+  margin-top: 1px;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 800;
+  color: #ffffff;
+  flex-shrink: 0;
+  background: #64748b;
+}
+
+.tg-check-row.is-ok .tg-check-icon {
+  background: #059669;
+}
+
+.tg-check-row.is-warn .tg-check-icon {
+  background: #d97706;
+}
+
+.tg-check-text strong {
+  color: #0f172a;
+}
+
+.tg-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 2px;
+}
+
+.tg-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-progress-meta strong {
+  color: #0f172a;
+}
+
+.tg-progress-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.07);
+  overflow: hidden;
+}
+
+.tg-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #f59e0b;
+  transition: width 180ms ease;
+}
+
+.tg-progress-fill.is-ok {
+  background: #10b981;
+}
+
+.tg-tune-btn {
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(37, 99, 235, 0.32);
+  background: rgba(37, 99, 235, 0.06);
+  color: #1d4ed8;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.tg-tune-btn:hover {
+  background: rgba(37, 99, 235, 0.12);
+  border-color: rgba(37, 99, 235, 0.5);
+}
+
+:global(:root[data-theme='dark']) .target-gap-note,
+:global(:root[data-theme='dark']) .tg-progress-meta {
+  color: #94a3b8;
+}
+
+:global(:root[data-theme='dark']) .tg-sat-wrap {
+  border-top-color: rgba(148, 163, 184, 0.16);
+}
+
+:global(:root[data-theme='dark']) .tg-sat-title,
+:global(:root[data-theme='dark']) .ob-cell strong.is-neutral,
+:global(:root[data-theme='dark']) .tg-check-text strong,
+:global(:root[data-theme='dark']) .tg-progress-meta strong {
+  color: #f1f5f9;
+}
+
+:global(:root[data-theme='dark']) .tg-check-row {
+  border-color: rgba(148, 163, 184, 0.18);
+  background: rgba(255, 255, 255, 0.03);
+  color: #cbd5e1;
+}
+
+:global(:root[data-theme='dark']) .tg-check-row.is-ok {
+  border-color: rgba(52, 211, 153, 0.32);
+  background: rgba(16, 185, 129, 0.1);
+}
+
+:global(:root[data-theme='dark']) .tg-check-row.is-warn {
+  border-color: rgba(251, 191, 36, 0.35);
+  background: rgba(245, 158, 11, 0.1);
+}
+
+:global(:root[data-theme='dark']) .tg-progress-track {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+:global(:root[data-theme='dark']) .tg-tune-btn {
+  border-color: rgba(96, 165, 250, 0.4);
+  background: rgba(59, 130, 246, 0.14);
+  color: #93c5fd;
+}
+
+:global(:root[data-theme='dark']) .load-pill.is-ops-boost.is-ok {
+  background: rgba(16, 185, 129, 0.22);
+  color: #6ee7b7;
+}
+
+:global(:root[data-theme='dark']) .ob-cell strong.is-ok {
+  color: #34d399;
+}
+
+:global(:root[data-theme='dark']) .ob-cell strong.is-bad {
+  color: #f87171;
+}
+
+:global(:root[data-theme='dark']) .tg-sat-pill.is-ok {
+  background: rgba(16, 185, 129, 0.2);
+  border-color: rgba(52, 211, 153, 0.4);
+  color: #6ee7b7;
+}
+
+:global(:root[data-theme='dark']) .tg-sat-pill.is-warn {
+  background: rgba(245, 158, 11, 0.2);
+  border-color: rgba(251, 191, 36, 0.4);
+  color: #fcd34d;
+}
+
+/* 方案 A · 均衡折叠型紧凑样式 */
+.opt-a-gap-card {
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.opt-a-gap-card.is-satisfied {
+  border-color: rgba(16, 185, 129, 0.45);
+}
+
+.opt-a-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.opt-a-sub {
+  margin: -2px 0 0;
+  font-size: 11px;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+}
+
+.opt-a-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.ob-cell.is-compact {
+  padding: 5px 7px;
+}
+
+.ob-cell.is-compact strong {
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.opt-a-link-btn {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: #2563eb;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.opt-a-link-btn:hover {
+  text-decoration: underline;
+}
+
+.opt-a-checks-bar {
+  width: 100%;
+  padding: 6px 0 0;
+  border: none;
+  border-top: 1px solid rgba(15, 23, 42, 0.07);
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.opt-a-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.opt-a-pill {
+  padding: 1.5px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: rgba(100, 116, 139, 0.12);
+  color: #475569;
+}
+
+.opt-a-pill.is-ok {
+  background: rgba(16, 185, 129, 0.13);
+  color: #047857;
+}
+
+.opt-a-pill.is-warn {
+  background: rgba(245, 158, 11, 0.16);
+  color: #b45309;
+}
+
+.opt-a-fold-hint {
+  font-size: 10.5px;
+  color: #64748b;
+  flex-shrink: 0;
+}
+
+.opt-a-check-detail {
+  padding-top: 2px;
+}
+
+.opt-a-spot-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding-top: 5px;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
+}
+
+.opt-a-spot-label {
+  font-size: 10.5px;
+  color: #64748b;
+  flex-shrink: 0;
+}
+
+.opt-a-spot-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.opt-a-spot-chip {
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  background: #ffffff;
+  color: #475569;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.opt-a-spot-chip.is-active {
+  border-color: rgba(37, 99, 235, 0.45);
+  background: rgba(37, 99, 235, 0.1);
+  color: #1d4ed8;
+}
+
+.opt-a-fold-card {
+  padding: 0;
+  overflow: hidden;
+}
+
+.opt-a-fold-toggle {
+  width: 100%;
+  padding: 9px 11px;
+  border: none;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.opt-a-fold-toggle:hover {
+  background: rgba(15, 23, 42, 0.025);
+}
+
+.opt-a-fold-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.opt-a-fold-body {
+  padding: 4px 11px 11px;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.opt-a-sticky-footer {
+  flex-shrink: 0;
+  padding: 9px 12px 10px;
+  border-top: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(255, 255, 255, 0.9);
+  backdrop-filter: blur(12px);
+}
+
+:global(:root[data-theme='dark']) .opt-a-sub,
+:global(:root[data-theme='dark']) .opt-a-fold-hint,
+:global(:root[data-theme='dark']) .opt-a-spot-label,
+:global(:root[data-theme='dark']) .opt-a-fold-summary {
+  color: #94a3b8;
+}
+
+:global(:root[data-theme='dark']) .opt-a-checks-bar,
+:global(:root[data-theme='dark']) .opt-a-spot-row,
+:global(:root[data-theme='dark']) .opt-a-fold-body {
+  border-color: rgba(148, 163, 184, 0.16);
+}
+
+:global(:root[data-theme='dark']) .opt-a-pill.is-ok {
+  background: rgba(16, 185, 129, 0.22);
+  color: #6ee7b7;
+}
+
+:global(:root[data-theme='dark']) .opt-a-pill.is-warn {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fcd34d;
+}
+
+:global(:root[data-theme='dark']) .opt-a-spot-chip {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(148, 163, 184, 0.22);
+  color: #cbd5e1;
+}
+
+:global(:root[data-theme='dark']) .opt-a-spot-chip.is-active {
+  background: rgba(59, 130, 246, 0.2);
+  border-color: rgba(96, 165, 250, 0.45);
+  color: #93c5fd;
+}
+
+:global(:root[data-theme='dark']) .opt-a-fold-toggle:hover {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+:global(:root[data-theme='dark']) .opt-a-link-btn {
+  color: #60a5fa;
+}
+
+:global(:root[data-theme='dark']) .opt-a-sticky-footer {
+  border-top-color: rgba(148, 163, 184, 0.16);
+  background: rgba(15, 23, 42, 0.82);
 }
 
 </style>

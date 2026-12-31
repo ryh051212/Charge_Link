@@ -24,10 +24,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from backend.ai import AiConfigError, AiUpstreamError
 from backend.auth import AuthConfigError, AuthUnauthorizedError
 from backend.db import DatabaseUnavailableError, close_db_pool
-from backend.error_reports_bridge import reset_sse_shutdown, shutdown_sse_subscribers
+from backend.operations.error_reports_bridge import reset_sse_shutdown, shutdown_sse_subscribers
 from backend.paths import PROJECT_ROOT
-from backend.public_h5 import anonymous_key, check_rate_limit
-from backend.region_intake import RegionIntakeError
+from backend.operations.public_h5 import anonymous_key, check_rate_limit
+from backend.regions.region_intake import RegionIntakeError
 from backend.routers import ai as ai_router
 from backend.routers import auth as auth_router
 from backend.routers import data as data_router
@@ -38,7 +38,7 @@ from backend.routers import region_intake as region_intake_router
 from backend.routers import site_suggestions
 from backend.routers import siting as siting_router
 from backend.routers import spatial as spatial_router
-from backend.site_eval import _stop_worker as stop_site_eval_worker
+from backend.planning.site_eval import _stop_worker as stop_site_eval_worker
 
 
 @asynccontextmanager
@@ -200,15 +200,15 @@ def _is_static_asset_path(req_path: str) -> bool:
     return Path(req_path).suffix.lower() in _STATIC_ASSET_EXTENSIONS
 
 
-def serve_frontend_index() -> Response:
-    """单进程生产模式首页：返回 npm run build 产出的 frontend/dist/index.html。"""
+def serve_frontend_index(request: Request) -> Response:
+    """返回生产入口，要求浏览器在复用前重新校验构建版本。"""
     index_file = FRONTEND_DIST_DIR / "index.html"
     if not index_file.is_file():
-        return JSONResponse(
-            status_code=404,
-            content={"error": "尚未生成前端生产包，请先在仓库根目录运行 npm run build"},
-        )
-    return FileResponse(index_file)
+        message = "页面不存在"
+        if request.url.path == "/":
+            message = "尚未生成前端生产包，请先在仓库根目录运行 npm run build"
+        return JSONResponse(status_code=404, content={"error": message})
+    return FileResponse(index_file, headers={"Cache-Control": "no-cache"})
 
 
 async def handle_http_exception(request: Request, exc: StarletteHTTPException) -> Response:
@@ -220,17 +220,17 @@ async def handle_http_exception(request: Request, exc: StarletteHTTPException) -
 
         rel_path = req_path.lstrip("/")
         if rel_path:
-            candidate = (FRONTEND_DIST_DIR / rel_path).resolve()
-            if candidate.is_file() and candidate.is_relative_to(FRONTEND_DIST_DIR.resolve()):
+            dist_dir = FRONTEND_DIST_DIR.resolve()
+            candidate = (dist_dir / rel_path).resolve()
+            if candidate.is_file() and candidate.is_relative_to(dist_dir):
+                if candidate == dist_dir / "index.html":
+                    return serve_frontend_index(request)
                 return FileResponse(candidate)
 
         if _is_static_asset_path(req_path):
             return JSONResponse(status_code=404, content={"error": f"静态资源不存在：{req_path}"})
 
-        index_file = FRONTEND_DIST_DIR / "index.html"
-        if index_file.is_file():
-            return FileResponse(index_file)
-        return JSONResponse(status_code=404, content={"error": "页面不存在"})
+        return serve_frontend_index(request)
 
     return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
 

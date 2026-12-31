@@ -1,5 +1,12 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import {
+  classifyGapZoneAction,
+  deriveSiteActionVerdict,
+  formatSiteGapPinsSummary,
+  formatSitePinCode,
+  resolveGapGridCoveringCandidates,
+} from '../models/siteActionVerdict.js'
 import { NATIONAL_SITE_MANDATORY_RULES } from '../models/siteSelection.js'
 
 // 仿参考图风格「新增选址」左侧候选站点工作台：
@@ -24,13 +31,16 @@ const props = defineProps({
   maxLandPricePerM2: { type: Number, default: null },
   selectedContourRegionId: { type: String, default: '' },
   candidates: { type: Array, default: () => [] },
+  gapAnalysis: { type: Object, default: null },
+  twoStepAccess: { type: Object, default: null },
+  candidateTravelMinutes: { type: Object, default: () => ({}) },
   selectedCandidateId: { type: String, default: '' },
+  activeBlankSpotGridId: { type: String, default: '' },
   stagedCandidateIds: { type: Array, default: () => [] },
   bestCandidateId: { type: String, default: '' },
   postImpact: { type: Object, default: null },
   spatialImpact: { type: Object, default: null },
   reliabilityNotice: { type: String, default: '' },
-  allPeriodJensen: { type: Object, default: null },
   epcQuickSurveys: { type: Array, default: () => [] },
   hasLongDiscount: Boolean,
   loading: { type: Boolean, default: false },
@@ -44,6 +54,7 @@ const emit = defineEmits([
   'select-contour-region',
   'place-in-region',
   'select-candidate',
+  'focus-gap-grid',
   'toggle-stage-candidate',
   'clear-staged-plan',
   'open-site-plans',
@@ -61,6 +72,12 @@ const FILTER_OPTIONS = [
 const islandWidth = ref(332)
 const standardsModalOpen = ref(false)
 const filterMode = ref('all') // 'all' | 'high_demand' | 'high_value'
+const actionTypeFilter = ref('all') // 'all' | 'new_site' | 'upgrade'
+const ACTION_FILTER_OPTIONS = [
+  { value: 'all', label: '全部' },
+  { value: 'new_site', label: '推荐新增站点' },
+  { value: 'upgrade', label: '改造升级' },
+]
 const filterMenuOpen = ref(false)
 const filterMenuRef = ref(null)
 const currentPage = ref(1)
@@ -191,7 +208,178 @@ function formatCandidateCode(cand, index) {
   return code || `S${String(index + 1).padStart(2, '0')}`
 }
 
-// 若处于圈选缓冲态且存在圈内空白蓝区，优先列出蓝区供落点；否则列出候选站点卡片
+// 左栏站点列表：突出编号与站点名称、去掉矛盾推荐与过程噪声标签，
+// 仅保留需要新建或补充（原地加枪 / 补盲新建 / 新建分流）的点位。
+
+function cleanCandidateName(cand) {
+  const raw = String(cand?.shortName || cand?.name || cand?.label || cand?.id || '').trim()
+  return raw.replace(/^候选\s*[A-Za-z0-9]+\s*[·•\-]\s*/, '') || raw
+}
+
+function mapCandidateDisplayItem(cand, index) {
+  const verdict = deriveSiteActionVerdict(cand)
+  const code = formatCandidateCode(cand, index)
+  const cleanName = cleanCandidateName(cand)
+  const nearestDistM = cand.nearestExistingStation?.distM ?? cand.nearestStationDistM ?? cand.nearestStationDistanceM
+  const gLabel = cand.gMeta?.shortLabel || ''
+  const reliefGain = cand.gains?.mode === 'capacity_gap'
+    ? (Number(cand.gains.blindGain) || 0) + (Number(cand.gains.capacityGapGain) || 0)
+    : (Number(cand.gains?.blindGain) || 0) + (Number(cand.gains?.replacementGain) || 0)
+  const gapText = reliefGain > 0
+    ? `可补 ${reliefGain.toFixed(1)} 辆`
+    : (typeof cand.gapVehicles === 'number' && Number.isFinite(cand.gapVehicles)
+        ? `缺口 ${cand.gapVehicles.toFixed(1)} 辆`
+        : '')
+  const metricLeft = [gLabel, gapText].filter(Boolean).join(' · ') || '缺口待核'
+  const metricRight = typeof cand.estimatedLandPricePerM2 === 'number' && Number.isFinite(cand.estimatedLandPricePerM2)
+    ? `¥${cand.estimatedLandPricePerM2.toLocaleString()}/㎡`
+    : ''
+  const subLeft = cand.gridId ? `网格 ${cand.gridId}` : '魏都区候选'
+  const subRight = typeof nearestDistM === 'number' && Number.isFinite(nearestDistM)
+    ? `距老站 ${Math.round(nearestDistM)}m`
+    : ''
+
+  return {
+    kind: 'candidate',
+    id: cand.id,
+    code,
+    title: cleanName || code,
+    fullName: cand.name || cand.label || cand.id,
+    address: [subLeft, subRight].filter(Boolean).join(' · '),
+    metricLeft,
+    metricRight,
+    subLeft,
+    subRight,
+    badgeText: verdict.text,
+    badgeTone: verdict.tone,
+    isSkip: !verdict.actionable,
+    isSelected: props.selectedCandidateId === cand.id,
+    isInPlan: stagedIdSet.value.has(cand.id),
+    raw: cand,
+  }
+}
+
+// 按「G1 高需盲区 + G2 高需低供」缺口片区驱动左栏（零「保障率」，只写需求/现有/缺口辆数）。
+const gapZoneItems = computed(() => {
+  const accessMap = props.twoStepAccess?.gridById instanceof Map
+    ? props.twoStepAccess.gridById
+    : null
+  const gapById = props.gapAnalysis?.gridGapById || null
+  if (!accessMap && !gapById) return []
+
+  const travelMap = props.candidateTravelMinutes || {}
+  const eligibleCandidates = buildableCandidates.value
+  const items = []
+
+  const entries = accessMap
+    ? [...accessMap.entries()].map(([gridId, acc]) => ({
+        gridId,
+        acc,
+        gapRec: gapById?.[gridId] || null,
+      }))
+    : Object.entries(gapById || {}).map(([gridId, gapRec]) => ({
+        gridId,
+        acc: null,
+        gapRec,
+      }))
+
+  for (const { gridId, acc, gapRec } of entries) {
+    const gClass = acc?.gClass || gapRec?.gClass
+    if (gClass !== 'G1' && gClass !== 'G2') continue
+
+    const demand = typeof (acc?.demandVehicles ?? gapRec?.demandVehicles) === 'number'
+      ? (acc?.demandVehicles ?? gapRec?.demandVehicles)
+      : null
+    const supply = typeof (acc?.servedVehicles ?? gapRec?.servedVehicles) === 'number'
+      ? (acc?.servedVehicles ?? gapRec?.servedVehicles)
+      : null
+    const gap = typeof (acc?.gapVehicles ?? gapRec?.gapVehicles) === 'number'
+      ? (acc?.gapVehicles ?? gapRec?.gapVehicles)
+      : null
+
+    // 匹配 10 分钟内实际可达该缺口格且与地图圆点一致的可建候选落点（含系统推荐 + 用户自选）
+    const covering = resolveGapGridCoveringCandidates(gridId, {
+      candidates: eligibleCandidates,
+      travelMinutesMap: travelMap,
+      actionableOnly: false,
+    })
+
+    const actionMeta = classifyGapZoneAction({
+      gClass,
+      reachableStations: acc?.reachableStations || [],
+    })
+
+    const zoneName = gapRec?.dominantZone && gapRec.dominantZone !== '综合片区'
+      ? `${gapRec.dominantZone}片区`
+      : `网格 ${gridId}`
+    const shortTag = acc?.shortfallTag || (gClass === 'G1' ? '10分钟无可达站' : '高需低供')
+    const metricLeft = [
+      demand != null ? `需求 ${demand.toFixed(1)}` : '需求待核',
+      supply != null ? `现有 ${supply.toFixed(1)}` : null,
+      gap != null ? `缺 ${gap.toFixed(1)} 辆` : null,
+    ].filter(Boolean).join(' · ')
+    const gapShortText = gap != null ? `缺 ${gap.toFixed(1)} 辆` : '缺口待核'
+    const supplyDemandText = demand != null && supply != null
+      ? `供 ${supply.toFixed(1)}/${demand.toFixed(1)}`
+      : (demand != null ? `需 ${demand.toFixed(1)}` : '需求待核')
+    const pinButtons = covering.map(item => ({
+      id: item.cand.id,
+      code: item.code,
+      isCustom: item.cand?.sourceType === 'custom_map_pick',
+      minutes: item.minutes,
+      cand: item.cand,
+    }))
+    const subLeft = `${gClass === 'G1' ? 'G1 高需盲区' : 'G2 高需低供'} · ${shortTag}`
+    const subRight = formatSiteGapPinsSummary(covering)
+    const pinDetail = covering.length > 0
+      ? ` · ${covering.map(item => `${item.cand?.sourceType === 'custom_map_pick' ? '自选' : '推荐'}${item.code}(${item.minutes.toFixed(1)}分)`).join(' / ')}`
+      : ''
+    const isActiveGrid = Boolean(props.activeBlankSpotGridId && props.activeBlankSpotGridId === gridId)
+    const isSelected = isActiveGrid || Boolean(
+      !props.activeBlankSpotGridId
+      && props.selectedCandidateId
+      && covering.some(item => item.cand.id === props.selectedCandidateId),
+    )
+    const isInPlan = covering.some(item => stagedIdSet.value.has(item.cand.id))
+
+    items.push({
+      kind: 'gap_zone',
+      id: `gap_${gridId}`,
+      gridId,
+      code: gridId,
+      gClass,
+      actionType: actionMeta.type,
+      title: zoneName,
+      fullName: `${zoneName}（${gridId}）${pinDetail}`,
+      metricLeft,
+      metricRight: '',
+      gapShortText,
+      supplyDemandText,
+      pinButtons,
+      subLeft,
+      subRight,
+      badgeText: actionMeta.label,
+      badgeTone: actionMeta.tone,
+      isSkip: false,
+      isSelected,
+      isInPlan,
+      gapSort: gap ?? -1,
+      coveringCandidates: covering.map(item => item.cand),
+      centerWgs84: gapRec?.centerWgs84 || null,
+      raw: covering[0]?.cand || null,
+    })
+  }
+
+  return items.sort((a, b) => (
+    (a.gClass === 'G1' ? 0 : 1) - (b.gClass === 'G1' ? 0 : 1)
+    || b.gapSort - a.gapSort
+    || a.gridId.localeCompare(b.gridId)
+  ))
+})
+
+const hasGapZoneMode = computed(() => !hasActiveBuffer.value && gapZoneItems.value.length > 0)
+
+// 若处于圈选缓冲态且存在圈内空白蓝区，优先列出蓝区供落点；否则优先按 G1/G2 缺口片区展示
 const displayItems = computed(() => {
   if (hasActiveBuffer.value && rawBufferRegions.value.length > 0) {
     return rawBufferRegions.value.map((region, idx) => {
@@ -202,88 +390,92 @@ const displayItems = computed(() => {
       return {
         kind: 'region',
         id: region.regionId || `region-${idx}`,
-        title: `蓝区 R${idx + 1}`,
+        code: `R${idx + 1}`,
+        title: region.label || `可建蓝区 ${idx + 1}`,
         fullName: `可建蓝区 ${region.label || `R${idx + 1}`}（面积约 ${areaWan} 万㎡）`,
         address: `面积约 ${areaWan} 万㎡ · ${centerText}`,
+        metricLeft: `面积约 ${areaWan} 万㎡`,
+        metricRight: '',
+        subLeft: centerText,
+        subRight: '',
         badgeText: '可落位',
-        badgeTone: 'is-very-high',
+        badgeTone: 'is-blind',
+        isSkip: false,
         isSelected: props.selectedContourRegionId === region.regionId,
         raw: region,
       }
     })
   }
 
-  return filteredCandidates.value.map((cand, index) => {
-    const badge = resolveCandidateBadge(cand)
-    const parts = []
-    const nearestDistM = cand.nearestExistingStation?.distM ?? cand.nearestStationDistM ?? cand.nearestStationDistanceM
-    if (cand.gridId) parts.push(`网格 ${cand.gridId}`)
-    if (typeof nearestDistM === 'number' && Number.isFinite(nearestDistM)) {
-      parts.push(`距既有站 ${Math.round(nearestDistM)}m`)
+  if (gapZoneItems.value.length > 0) {
+    return gapZoneItems.value
+  }
+
+  return filteredCandidates.value.map((cand, index) => mapCandidateDisplayItem(cand, index))
+})
+
+// 仅展示真正需要新建或补充（推荐新增站点 / 改造升级）的点位；在 G1/G2 模式下支持按动作标签筛选。
+const priorityItems = computed(() => {
+  if (hasActiveBuffer.value) return displayItems.value
+  return displayItems.value.filter((item) => {
+    if (item.isSkip) return false
+    if (item.kind === 'gap_zone' && actionTypeFilter.value !== 'all') {
+      return item.actionType === actionTypeFilter.value
     }
-    if (typeof cand.estimatedLandPricePerM2 === 'number') {
-      parts.push(`¥${cand.estimatedLandPricePerM2}/㎡`)
-    }
-    const hasNativeScore = typeof cand.baseScore === 'number'
-      ? cand.baseScore > 0
-      : (typeof cand.score === 'number' && cand.score > 0)
-    if (hasNativeScore && typeof cand.score === 'number' && Number.isFinite(cand.score)) {
-      parts.push(`综合 ${cand.score.toFixed(1)}`)
-    }
-    const fullName = cand.name || cand.label || cand.id
-    return {
-      kind: 'candidate',
-      id: cand.id,
-      title: formatCandidateCode(cand, index),
-      fullName,
-      address: parts.join(' · ') || '魏都区候选点位',
-      badgeText: badge.text,
-      badgeTone: badge.tone,
-      gTag: cand.gMeta
-        ? (cand.shortfallTag ? `${cand.gMeta.shortLabel}·${cand.shortfallTag}` : cand.gMeta.shortLabel)
-        : '',
-      gTagTone: cand.gMeta?.tone || 'neutral',
-      opsTag: cand.gains?.mode === 'capacity_gap'
-        ? (cand.gains.capacityGapGain > 0 ? '补能扩容' : '')
-        : (cand.gains?.replacementGain > 0 ? '长期替代' : ''),
-      opsReason: gainTitle(cand.gains),
-      robustnessStatus: cand.robustnessStatus || null,
-      robustnessLabel: cand.robustnessLabel || '',
-      maxRegretPeakPct: cand.maxRegretPeakPct ?? null,
-      pRobustPass: cand.pRobustPass ?? null,
-      isSelected: props.selectedCandidateId === cand.id,
-      isInPlan: stagedIdSet.value.has(cand.id),
-      raw: cand,
-    }
+    return true
   })
 })
 
-const totalPages = computed(() => Math.max(1, Math.ceil(displayItems.value.length / PAGE_SIZE)))
+// 方案 C 分组：拆分为「已有推荐/自选落点」与「需手动圈选」两组
+const gapItemsWithPins = computed(() => (
+  priorityItems.value.filter(item => item.kind === 'gap_zone' && item.pinButtons?.length > 0)
+))
+const gapItemsNeedPick = computed(() => (
+  priorityItems.value.filter(item => item.kind === 'gap_zone' && (!item.pinButtons || item.pinButtons.length === 0))
+))
+
+const formattedPlanStatusLabel = computed(() => {
+  const raw = String(props.planStatus?.label || '')
+  return raw.replace(/预设\s*S(\d+)/i, '推荐 $1')
+})
+
+function handlePinBadgeClick(item, pin) {
+  if (!item || !pin?.cand) return
+  emit('focus-gap-grid', {
+    gridId: item.gridId,
+    candidate: pin.cand,
+    centerWgs84: item.centerWgs84 || null,
+  })
+}
+
+function handleScanGapGrid(item) {
+  if (!item) return
+  emit('focus-gap-grid', {
+    gridId: item.gridId,
+    candidate: null,
+    centerWgs84: item.centerWgs84 || null,
+  })
+  if (Array.isArray(item.centerWgs84) && item.centerWgs84.length >= 2) {
+    emit('scan-point', { lng: item.centerWgs84[0], lat: item.centerWgs84[1] })
+  }
+}
+
+const totalPages = computed(() => Math.max(1, Math.ceil(priorityItems.value.length / PAGE_SIZE)))
 
 const pagedItems = computed(() => {
   const safePage = Math.min(currentPage.value, totalPages.value)
   const start = (safePage - 1) * PAGE_SIZE
-  return displayItems.value.slice(start, start + PAGE_SIZE)
+  return priorityItems.value.slice(start, start + PAGE_SIZE)
 })
 
 watch(
-  [filterMode, hasActiveBuffer, () => displayItems.value.length],
+  [filterMode, actionTypeFilter, hasActiveBuffer, () => priorityItems.value.length],
   () => {
     if (currentPage.value > totalPages.value) {
       currentPage.value = 1
     }
   },
 )
-
-function resolveCandidateBadge(cand) {
-  if (cand.id === props.bestCandidateId || cand.tier === 'very_high' || (cand.score ?? 0) >= 85) {
-    return { text: '强烈推荐', tone: 'is-very-high' }
-  }
-  if (cand.isHighDemandLowSupply || cand.isHighValueLandPrice || (cand.score ?? 0) >= 72) {
-    return { text: '优先推荐', tone: 'is-high' }
-  }
-  return { text: '备选', tone: 'is-medium' }
-}
 
 function formatRadiusLabel(r) {
   return r >= 1000 ? `${(r / 1000).toFixed(r % 1000 === 0 ? 0 : 1)}km` : `${r}m`
@@ -294,6 +486,17 @@ function handleCardClick(item) {
   if (item.kind === 'region') {
     emit('select-contour-region', { region: item.raw })
     emit('place-in-region', { region: item.raw })
+    return
+  }
+  if (item.kind === 'gap_zone') {
+    emit('focus-gap-grid', {
+      gridId: item.gridId,
+      candidate: item.raw || null,
+      centerWgs84: item.centerWgs84 || null,
+    })
+    if (!item.raw && Array.isArray(item.centerWgs84) && item.centerWgs84.length >= 2) {
+      emit('scan-point', { lng: item.centerWgs84[0], lat: item.centerWgs84[1] })
+    }
     return
   }
   emit('select-candidate', item.raw)
@@ -374,8 +577,8 @@ function goNextPage() {
     <section class="locations-card">
       <header class="locations-head">
         <div class="lh-left">
-          <h2 class="lh-title">{{ hasActiveBuffer ? '圈内可建位置' : '全部候选站点' }}</h2>
-          <span class="lh-count">{{ displayItems.length }}</span>
+          <h2 class="lh-title">{{ hasActiveBuffer ? '圈内可建位置' : (hasGapZoneMode ? '待补缺口片区' : '需新建 / 补充') }}</h2>
+          <span class="lh-count">{{ priorityItems.length }}</span>
         </div>
 
         <div class="lh-actions">
@@ -417,7 +620,7 @@ function goNextPage() {
 
       <!-- 轻量操作提示行（圈选缓冲 / 清除缓冲 / 进度状态） -->
       <div class="locations-subbar">
-        <span class="subbar-status">{{ props.planStatus.label }}</span>
+        <span class="subbar-status">{{ formattedPlanStatusLabel }}</span>
         <div class="subbar-btns">
           <button
             v-if="hasActiveBuffer"
@@ -515,7 +718,7 @@ function goNextPage() {
               :title="`查看 ${cand.name || cand.code}`"
               @click="emit('select-candidate', cand)"
             >
-              ✓ {{ cand.code || cand.id }}
+              {{ cand.sourceType === 'custom_map_pick' ? '自选' : '推荐' }} {{ formatSitePinCode(cand) }}
             </button>
             <button
               type="button"
@@ -579,95 +782,148 @@ function goNextPage() {
         </div>
       </section>
 
-      <!-- 方案 1C：全时段综合 · 琴生偏差 / VSS 敏感性对照卡（路径 B 默认真源，路径 A 降格为敏感性对照） -->
-      <section v-if="props.allPeriodJensen?.jensenBias" class="jensen-card" aria-label="琴生偏差与 VSS 敏感性对照卡">
-        <div class="jc-head">
-          <span class="jc-title">全时段路径 B 真源 · 琴生/VSS 对照</span>
-          <span class="jc-count">
-            {{ props.allPeriodJensen.validScenarioCount }}/{{ props.allPeriodJensen.totalScenarioCount }} 情景
-          </span>
-        </div>
-        <div class="jc-metrics">
-          <span>路径 B 缺口 <strong>{{ props.allPeriodJensen.jensenBias.totalGapB }} 辆</strong></span>
-          <span>路径 A <strong>{{ props.allPeriodJensen.jensenBias.totalGapA }} 辆</strong></span>
-          <span class="jc-delta">
-            偏差 {{ props.allPeriodJensen.jensenBias.deltaGapBMinusA >= 0 ? '+' : '' }}{{ props.allPeriodJensen.jensenBias.deltaGapBMinusA }} 辆
-            ({{ props.allPeriodJensen.jensenBias.deltaPctOfGapB }}%)
-          </span>
-        </div>
-        <div v-if="props.allPeriodJensen.candidateRobustness" class="jc-sub">
-          <span>Top-5 Jaccard {{ props.allPeriodJensen.candidateRobustness.top5_jaccard }}</span>
-          <span v-if="props.allPeriodJensen.candidateRobustness.vss_summary?.k3">
-            · K=3 VSS {{ props.allPeriodJensen.candidateRobustness.vss_summary.k3.vssVehicles }} 辆
-          </span>
-          <span v-if="props.allPeriodJensen.candidateRobustness.p_robustness?.by_k?.k3">
-            · 高峰遗憾 {{ props.allPeriodJensen.candidateRobustness.p_robustness.by_k.k3.maxRegretPeakPct }}%
-            ({{ props.allPeriodJensen.candidateRobustness.p_robustness.by_k.k3.pRobustPass ? '≤10% 达标' : '>10% 超限' }})
-          </span>
-        </div>
-      </section>
+      <!-- G1/G2 建议类型筛选胶囊（仅看 G1/G2 时展示：推荐新增站点 / 改造升级） -->
+      <div v-if="hasGapZoneMode" class="action-filter-row" role="group" aria-label="按建议类型筛选">
+        <button
+          v-for="opt in ACTION_FILTER_OPTIONS"
+          :key="opt.value"
+          type="button"
+          class="action-filter-chip"
+          :class="{ 'is-active': actionTypeFilter === opt.value }"
+          @click="actionTypeFilter = opt.value"
+        >
+          {{ opt.label }}
+        </button>
+      </div>
 
-      <!-- 候选站点卡片列表 -->
+      <!-- 候选站点卡片列表（方案 C：G1/G2 模式下按「已有推荐落点 / 需手动圈选」分组直达） -->
       <div v-if="props.loading" class="empty-stage">正在加载候选站点…</div>
-      <div v-else-if="pagedItems.length === 0" class="empty-stage">
-        当前筛选条件下暂无候选站点，可切换筛选或直接在地图空白处点击圈选。
+      <div v-else-if="priorityItems.length === 0" class="empty-stage">
+        当前时段暂无符合筛选条件的缺口点位。
+      </div>
+      <div v-else-if="hasGapZoneMode" class="opt-c-groups">
+        <!-- 组 1：已有推荐/自选落点 -->
+        <div v-if="gapItemsWithPins.length > 0" class="opt-c-group">
+          <div class="opt-c-group-head">
+            <span class="opt-c-group-title">已有推荐落点（{{ gapItemsWithPins.length }}）</span>
+            <span class="opt-c-group-hint">点卡直达</span>
+          </div>
+          <ul class="site-card-list" role="list">
+            <li v-for="item in gapItemsWithPins" :key="item.id" class="site-card-row">
+              <div
+                role="button"
+                tabindex="0"
+                class="opt-c-card"
+                :class="{ 'is-selected': item.isSelected, 'is-in-plan': item.isInPlan }"
+                :title="item.fullName"
+                @click="handleCardClick(item)"
+                @keydown.enter.prevent="handleCardClick(item)"
+                @keydown.space.prevent="handleCardClick(item)"
+              >
+                <div class="opt-c-main">
+                  <div class="opt-c-top">
+                    <span class="sic-code" :class="{ 'is-g1': item.gClass === 'G1', 'is-g2': item.gClass === 'G2' }">{{ item.code }}</span>
+                    <strong class="opt-c-gap">{{ item.gapShortText }}</strong>
+                    <span v-if="item.isInPlan" class="opt-c-plan-dot" title="已选入当前方案">已选</span>
+                  </div>
+                  <div class="opt-c-sub">{{ item.badgeText }} · {{ item.supplyDemandText }}</div>
+                </div>
+                <div class="opt-c-pins">
+                  <button
+                    v-for="pin in item.pinButtons.slice(0, 3)"
+                    :key="pin.id"
+                    type="button"
+                    class="opt-c-pin-btn"
+                    :class="{ 'is-custom': pin.isCustom, 'is-active': props.selectedCandidateId === pin.id }"
+                    :title="`${pin.isCustom ? '自选' : '推荐'} ${pin.code}（${pin.minutes.toFixed(1)} 分可达 ${item.code}）`"
+                    @click.stop="handlePinBadgeClick(item, pin)"
+                  >
+                    {{ pin.code }}
+                  </button>
+                  <span v-if="item.pinButtons.length > 3" class="opt-c-pin-more">+{{ item.pinButtons.length - 3 }}</span>
+                </div>
+              </div>
+            </li>
+          </ul>
+        </div>
+
+        <!-- 组 2：需手动圈选 -->
+        <div v-if="gapItemsNeedPick.length > 0" class="opt-c-group">
+          <div class="opt-c-group-head">
+            <span class="opt-c-group-title is-warn">需手动圈选（{{ gapItemsNeedPick.length }}）</span>
+            <span class="opt-c-group-hint">无预设推荐</span>
+          </div>
+          <ul class="site-card-list" role="list">
+            <li v-for="item in gapItemsNeedPick" :key="item.id" class="site-card-row">
+              <div
+                role="button"
+                tabindex="0"
+                class="opt-c-card is-need-pick"
+                :class="{ 'is-selected': item.isSelected }"
+                :title="item.fullName"
+                @click="handleScanGapGrid(item)"
+                @keydown.enter.prevent="handleScanGapGrid(item)"
+                @keydown.space.prevent="handleScanGapGrid(item)"
+              >
+                <div class="opt-c-main">
+                  <div class="opt-c-top">
+                    <span class="sic-code" :class="{ 'is-g1': item.gClass === 'G1', 'is-g2': item.gClass === 'G2' }">{{ item.code }}</span>
+                    <strong class="opt-c-gap">{{ item.gapShortText }}</strong>
+                  </div>
+                  <div class="opt-c-sub">{{ item.supplyDemandText }} · 暂无预设点</div>
+                </div>
+                <button
+                  type="button"
+                  class="opt-c-scan-btn"
+                  @click.stop="handleScanGapGrid(item)"
+                >
+                  按格圈选
+                </button>
+              </div>
+            </li>
+          </ul>
+        </div>
       </div>
       <ul v-else class="site-card-list" role="list">
         <li v-for="item in pagedItems" :key="item.id" class="site-card-row">
           <button
             type="button"
             class="site-item-card"
-            :class="{ 'is-selected': item.isSelected, 'is-in-plan': item.isInPlan }"
+            :class="{
+              'is-selected': item.isSelected,
+              'is-in-plan': item.isInPlan,
+            }"
             :title="item.fullName"
             @click="handleCardClick(item)"
           >
-            <div class="sic-left">
-              <div class="sic-title-row">
+            <div class="sic-name-row">
+              <span class="sic-title-group">
+                <span class="sic-code" :class="{ 'is-g1': item.gClass === 'G1', 'is-g2': item.gClass === 'G2' }">{{ item.code }}</span>
                 <span class="sic-title">{{ item.title }}</span>
-                <span v-if="item.gTag" class="sic-ops-tag" :title="item.opsReason || item.gTag">
-                  {{ item.gTag }}
-                </span>
-                <span v-if="item.isInPlan" class="sic-staged-tag">✓ 已入方案</span>
-                <span
-                  v-if="item.robustnessLabel"
-                  class="sic-rob-tag"
-                  :class="item.robustnessStatus === 'robust' ? 'is-robust' : 'is-sensitive'"
-                  :title="item.maxRegretPeakPct != null ? `高峰最大相对遗憾 ${item.maxRegretPeakPct}%` : item.robustnessLabel"
-                >
-                  {{ item.robustnessLabel }}
-                </span>
-                <span
-                  v-if="item.opsTag"
-                  class="sic-ops-tag is-single"
-                  :title="item.opsReason"
-                >
-                  {{ item.opsTag }}
-                </span>
-              </div>
-              <div class="sic-address">
-                <svg class="sic-pin" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true">
-                  <path d="M7 1.2a4.1 4.1 0 0 0-4.1 4.1c0 3 4.1 7.5 4.1 7.5s4.1-4.5 4.1-7.5A4.1 4.1 0 0 0 7 1.2Zm0 5.6a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3Z" />
-                </svg>
-                <span>{{ item.address }}</span>
-              </div>
+              </span>
+              <span v-if="item.isInPlan" class="sic-staged-tag">已入方案</span>
+              <span v-else class="sic-badge" :class="item.badgeTone">{{ item.badgeText }}</span>
             </div>
-
-            <span class="sic-badge" :class="item.badgeTone">
-              <i class="sic-badge-dot" aria-hidden="true"></i>
-              <span>{{ item.badgeText }}</span>
-            </span>
+            <div class="sic-metric-row">
+              <span>{{ item.metricLeft }}</span>
+              <span v-if="item.metricRight">{{ item.metricRight }}</span>
+            </div>
+            <div class="sic-sub-row">
+              <span>{{ item.subLeft }}</span>
+              <span v-if="item.subRight">{{ item.subRight }}</span>
+            </div>
           </button>
 
-          <!-- Hover 浮现具体站点全称 -->
+          <!-- Hover 浮现完整名称 -->
           <div class="sic-hover-tip" role="tooltip">
-            <strong>{{ item.title }}</strong>
+            <strong>{{ item.code }}</strong>
             <span>{{ item.fullName }}</span>
           </div>
         </li>
       </ul>
 
-      <!-- 底部左右胶囊翻页按钮（严格仿照参考图 < Back / Next >） -->
-      <footer class="locations-footer">
+      <!-- 仅多页且非分组模式下显示底部分页栏，避免单页无效占高 -->
+      <footer v-if="!hasGapZoneMode && totalPages > 1" class="locations-footer">
         <button
           type="button"
           class="pager-pill-btn"
@@ -1221,81 +1477,204 @@ function goNextPage() {
   gap: 8px;
 }
 
-/* 去多层厚重白卡嵌套：单层素底 + 轻发丝线，选中态清晰柔和 */
+/* 简洁 3 行站点卡：醒目编号 + 加粗站名 + 单一诚实结论胶囊 */
 .site-item-card {
   width: 100%;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 10px 10px;
-  border-radius: 10px;
-  border: 1px solid transparent;
-  border-bottom-color: rgba(15, 23, 42, 0.06);
-  background: transparent;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+  padding: 10px 11px;
+  border-radius: 11px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: #ffffff;
   box-shadow: none;
   text-align: left;
   cursor: pointer;
-  transition: transform 140ms var(--ease-out), border-color 140ms var(--ease-out), background-color 140ms var(--ease-out);
+  transition: border-color 140ms var(--ease-out), background-color 140ms var(--ease-out), box-shadow 140ms var(--ease-out);
 }
 
 .site-item-card:hover {
-  background: rgba(15, 23, 42, 0.035);
-  border-color: rgba(37, 99, 235, 0.24);
-  box-shadow: none;
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.16);
 }
 
 .site-item-card.is-selected {
-  background: rgba(37, 99, 235, 0.075);
-  border-color: rgba(37, 99, 235, 0.48);
+  background: #eff6ff;
+  border-color: #2563eb;
+  box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.14);
+}
+
+.site-item-card.is-muted {
+  background: rgba(248, 250, 252, 0.9);
+}
+
+.site-item-card.is-muted.is-selected {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.24);
   box-shadow: none;
 }
 
 .site-item-card.is-in-plan {
-  background: rgba(16, 185, 129, 0.095);
+  background: rgba(16, 185, 129, 0.08);
   border-color: rgba(5, 150, 105, 0.56);
   box-shadow: inset 3px 0 0 #059669;
 }
 
 .site-item-card.is-in-plan.is-selected {
-  background: rgba(16, 185, 129, 0.14);
+  background: rgba(16, 185, 129, 0.13);
   border-color: #059669;
-  box-shadow: inset 3px 0 0 #059669, 0 0 0 2px rgba(16, 185, 129, 0.18);
+  box-shadow: inset 3px 0 0 #059669, 0 0 0 2px rgba(16, 185, 129, 0.16);
 }
 
-.sic-left {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-
-.sic-title-row {
+.sic-name-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  justify-content: space-between;
+  gap: 8px;
   min-width: 0;
+}
+
+.sic-title-group {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.sic-code {
+  flex-shrink: 0;
+  min-width: 28px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: #0f172a;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.site-item-card.is-selected .sic-code {
+  background: #2563eb;
+}
+
+.sic-code.is-g1 {
+  background: #ea580c;
+}
+
+.sic-code.is-g2 {
+  background: #d97706;
+}
+
+.site-item-card.is-muted .sic-code {
+  background: #64748b;
 }
 
 .sic-staged-tag {
   flex-shrink: 0;
-  padding: 1px 6px;
+  padding: 2px 7px;
   border-radius: 999px;
   background: #059669;
   color: #ffffff;
-  font-size: 10px;
-  font-weight: 700;
-  line-height: 1.45;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
   white-space: nowrap;
 }
 
 .sic-title {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--text-primary, #111827);
+  font-size: 14px;
+  font-weight: 700;
+  color: #0f172a;
+  letter-spacing: -0.01em;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.site-item-card.is-muted .sic-title {
+  color: #475569;
+}
+
+.sic-metric-row,
+.sic-sub-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+}
+
+.sic-metric-row {
+  color: #475569;
+}
+
+.sic-sub-row {
+  color: #64748b;
+}
+
+.sic-sub-row > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sic-sub-row > span:last-child {
+  flex-shrink: 0;
+  white-space: nowrap;
+  color: #1d4ed8;
+  font-weight: 600;
+}
+
+.skip-fold-wrap {
+  margin-top: 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.skip-fold-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px dashed rgba(15, 23, 42, 0.16);
+  background: transparent;
+  color: #64748b;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.skip-fold-toggle:hover {
+  background: rgba(15, 23, 42, 0.03);
+  color: #334155;
+}
+
+.skip-fold-caret {
+  display: inline-block;
+  transition: transform 0.15s ease;
+}
+
+.skip-fold-caret.is-open {
+  transform: rotate(90deg);
+}
+
+.site-card-list.is-skip-list {
+  gap: 6px;
 }
 
 .sic-address {
@@ -1329,6 +1708,8 @@ function goNextPage() {
   left: calc(100% + 10px);
   top: 50%;
   transform: translateY(-50%) translateX(-4px);
+  width: max-content;
+  min-width: 140px;
   max-width: 240px;
   padding: 7px 10px;
   border-radius: 10px;
@@ -1363,43 +1744,435 @@ function goNextPage() {
   line-height: 1.35;
 }
 
-/* 右侧柔和微胶囊徽章（去掉刺眼高饱和色块） */
+/* 右侧单一诚实结论徽章 */
 .sic-badge {
   flex-shrink: 0;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 3px 9px;
+  padding: 2px 8px;
   border-radius: 999px;
   border: 1px solid transparent;
   font-size: 11px;
   font-weight: 600;
+  line-height: 1.3;
   white-space: nowrap;
 }
 
-.sic-badge-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: currentColor;
+.action-filter-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
 }
 
-.sic-badge.is-very-high {
-  background: rgba(16, 185, 129, 0.11);
-  border-color: rgba(16, 185, 129, 0.24);
-  color: #059669;
+.action-filter-chip {
+  padding: 2.5px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  background: rgba(248, 250, 252, 0.9);
+  color: #475569;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
-.sic-badge.is-high {
-  background: rgba(37, 99, 235, 0.09);
+.action-filter-chip:hover {
+  border-color: rgba(37, 99, 235, 0.35);
+  color: #1e293b;
+}
+
+.action-filter-chip.is-active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.sic-badge.is-new-site {
+  background: #fff7ed;
+  border-color: rgba(234, 88, 12, 0.3);
+  color: #c2410c;
+}
+
+.sic-badge.is-upgrade {
+  background: #ecfdf5;
+  border-color: rgba(5, 150, 105, 0.28);
+  color: #047857;
+}
+
+.sic-badge.is-new {
+  background: #fff7ed;
+  border-color: rgba(234, 88, 12, 0.2);
+  color: #c2410c;
+}
+
+.sic-badge.is-expand {
+  background: #fffbeb;
+  border-color: rgba(245, 158, 11, 0.25);
+  color: #b45309;
+}
+
+.sic-badge.is-blind {
+  background: #eff6ff;
   border-color: rgba(37, 99, 235, 0.22);
   color: #1d4ed8;
 }
 
-.sic-badge.is-medium {
-  background: rgba(245, 158, 11, 0.11);
-  border-color: rgba(245, 158, 11, 0.26);
+.sic-badge.is-skip {
+  background: #f1f5f9;
+  border-color: rgba(100, 116, 139, 0.16);
+  color: #64748b;
+}
+
+:global(:root[data-theme='dark']) .site-item-card {
+  background: rgba(30, 41, 59, 0.65);
+  border-color: rgba(148, 163, 184, 0.18);
+}
+
+:global(:root[data-theme='dark']) .site-item-card.is-selected {
+  background: rgba(37, 99, 235, 0.2);
+  border-color: #60a5fa;
+}
+
+:global(:root[data-theme='dark']) .site-item-card.is-muted {
+  background: rgba(15, 23, 42, 0.45);
+}
+
+:global(:root[data-theme='dark']) .sic-title {
+  color: #f1f5f9;
+}
+
+:global(:root[data-theme='dark']) .sic-metric-row {
+  color: #cbd5e1;
+}
+
+:global(:root[data-theme='dark']) .action-filter-chip {
+  background: rgba(30, 41, 59, 0.72);
+  border-color: rgba(148, 163, 184, 0.25);
+  color: #cbd5e1;
+}
+
+:global(:root[data-theme='dark']) .action-filter-chip.is-active {
+  background: #3b82f6;
+  border-color: #3b82f6;
+  color: #ffffff;
+}
+
+:global(:root[data-theme='dark']) .sic-badge.is-new-site {
+  background: rgba(234, 88, 12, 0.2);
+  border-color: rgba(251, 146, 60, 0.4);
+  color: #fdba74;
+}
+
+:global(:root[data-theme='dark']) .sic-badge.is-upgrade {
+  background: rgba(5, 150, 105, 0.2);
+  border-color: rgba(52, 211, 153, 0.4);
+  color: #6ee7b7;
+}
+
+/* 方案 C · 推荐 / 圈选分组型样式 */
+.opt-c-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 430px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.opt-c-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.opt-c-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+}
+
+.opt-c-group-title {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+.opt-c-group-title.is-warn {
   color: #b45309;
+}
+
+.opt-c-group-hint {
+  font-size: 10.5px;
+  color: #64748b;
+}
+
+.opt-c-card {
+  width: 100%;
+  padding: 9px 10px;
+  border-radius: 12px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.opt-c-card:hover {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.16);
+}
+
+.opt-c-card.is-selected {
+  background: #eff6ff;
+  border-color: #2563eb;
+  box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.14);
+}
+
+.opt-c-card.is-in-plan {
+  border-color: rgba(5, 150, 105, 0.56);
+  box-shadow: inset 3px 0 0 #059669;
+}
+
+.opt-c-card.is-need-pick {
+  border-style: dashed;
+  border-color: rgba(217, 119, 6, 0.58);
+  background: rgba(254, 243, 199, 0.28);
+}
+
+.opt-c-card.is-need-pick:hover {
+  background: rgba(254, 243, 199, 0.52);
+}
+
+.opt-c-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.opt-c-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.opt-c-gap {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #0f172a;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.opt-c-plan-dot {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #059669;
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.opt-c-sub {
+  font-size: 11px;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.opt-c-pins {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.opt-c-pin-btn {
+  min-width: 24px;
+  height: 24px;
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1px solid rgba(37, 99, 235, 0.24);
+  background: rgba(37, 99, 235, 0.1);
+  color: #1d4ed8;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, transform 140ms ease;
+}
+
+.opt-c-pin-btn:hover,
+.opt-c-pin-btn.is-active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+}
+
+.opt-c-pin-btn.is-custom {
+  background: rgba(5, 150, 105, 0.12);
+  border-color: rgba(5, 150, 105, 0.34);
+  color: #047857;
+}
+
+.opt-c-pin-btn.is-custom:hover,
+.opt-c-pin-btn.is-custom.is-active {
+  background: #059669;
+  border-color: #059669;
+  color: #ffffff;
+}
+
+.opt-c-pin-more {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #64748b;
+}
+
+.opt-c-scan-btn {
+  flex-shrink: 0;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: none;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease;
+}
+
+.opt-c-scan-btn:hover {
+  background: #1d4ed8;
+}
+
+:global(:root[data-theme='dark']) .opt-c-group-title,
+:global(:root[data-theme='dark']) .opt-c-gap {
+  color: #f1f5f9;
+}
+
+:global(:root[data-theme='dark']) .opt-c-group-title.is-warn {
+  color: #fcd34d;
+}
+
+:global(:root[data-theme='dark']) .opt-c-group-hint,
+:global(:root[data-theme='dark']) .opt-c-sub,
+:global(:root[data-theme='dark']) .opt-c-pin-more {
+  color: #94a3b8;
+}
+
+:global(:root[data-theme='dark']) .opt-c-card {
+  background: rgba(30, 41, 59, 0.65);
+  border-color: rgba(148, 163, 184, 0.18);
+}
+
+:global(:root[data-theme='dark']) .opt-c-card.is-selected {
+  background: rgba(37, 99, 235, 0.22);
+  border-color: #60a5fa;
+}
+
+:global(:root[data-theme='dark']) .opt-c-card.is-need-pick {
+  background: rgba(217, 119, 6, 0.14);
+  border-color: rgba(251, 191, 36, 0.45);
+}
+
+:global(:root[data-theme='dark']) .opt-c-pin-btn {
+  background: rgba(59, 130, 246, 0.2);
+  border-color: rgba(96, 165, 250, 0.35);
+  color: #93c5fd;
+}
+
+:global(:root[data-theme='dark']) .opt-c-pin-btn.is-active {
+  background: #3b82f6;
+  border-color: #3b82f6;
+  color: #ffffff;
+}
+
+:global(:root[data-theme='dark']) .sic-sub-row,
+:global(:root[data-theme='dark']) .skip-fold-toggle {
+  color: #94a3b8;
+}
+
+:global(:root[data-theme='dark']) .sic-code {
+  background: #334155;
+}
+
+:global(:root[data-theme='dark']) .action-filter-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.action-filter-chip {
+  padding: 2.5px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  background: rgba(248, 250, 252, 0.9);
+  color: #475569;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.action-filter-chip:hover {
+  border-color: rgba(37, 99, 235, 0.35);
+  color: #1e293b;
+}
+
+.action-filter-chip.is-active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.sic-badge.is-new-site {
+  background: #fff7ed;
+  border-color: rgba(234, 88, 12, 0.3);
+  color: #c2410c;
+}
+
+.sic-badge.is-upgrade {
+  background: #ecfdf5;
+  border-color: rgba(5, 150, 105, 0.28);
+  color: #047857;
+}
+
+.sic-badge.is-new {
+  background: rgba(234, 88, 12, 0.2);
+  color: #fdba74;
+}
+
+:global(:root[data-theme='dark']) .sic-badge.is-expand {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fcd34d;
+}
+
+:global(:root[data-theme='dark']) .sic-badge.is-blind {
+  background: rgba(59, 130, 246, 0.22);
+  color: #93c5fd;
+}
+
+:global(:root[data-theme='dark']) .sic-badge.is-skip {
+  background: rgba(100, 116, 139, 0.2);
+  color: #cbd5e1;
 }
 
 /* 底部 < Back / Next > 翻页栏 */
@@ -1688,6 +2461,9 @@ function goNextPage() {
 }
 
 .sic-ops-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
   font-size: 10px;
   font-weight: 700;
   padding: 1px 6px;
@@ -1695,9 +2471,30 @@ function goNextPage() {
   white-space: nowrap;
 }
 
+.sic-tag-ico {
+  width: 10px;
+  height: 10px;
+  flex-shrink: 0;
+}
+
 .sic-ops-tag.is-single {
   background: rgba(217, 119, 6, 0.14);
   color: #b45309;
+}
+
+.sic-ops-tag.is-new {
+  background: rgba(37, 99, 235, 0.12);
+  color: #1d4ed8;
+}
+
+:global(:root[data-theme='dark']) .sic-ops-tag.is-new {
+  background: rgba(59, 130, 246, 0.22);
+  color: #93c5fd;
+}
+
+:global(:root[data-theme='dark']) .sic-ops-tag.is-single {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fcd34d;
 }
 
 .sic-rob-tag {
@@ -1716,61 +2513,5 @@ function goNextPage() {
 .sic-rob-tag.is-sensitive {
   background: rgba(245, 158, 11, 0.16);
   color: #b45309;
-}
-
-.jensen-card {
-  margin: 0 12px 10px;
-  padding: 9px 11px;
-  border-radius: 10px;
-  border: 1px solid rgba(37, 99, 235, 0.22);
-  background: rgba(37, 99, 235, 0.06);
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.jc-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 11px;
-  font-weight: 700;
-  color: #1d4ed8;
-}
-
-.jc-count {
-  font-size: 10.5px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: rgba(37, 99, 235, 0.14);
-}
-
-.jc-metrics,
-.jc-sub {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  font-size: 11px;
-  color: #334155;
-  font-variant-numeric: tabular-nums;
-}
-
-.jc-delta {
-  color: #b45309;
-  font-weight: 600;
-}
-
-:global(:root[data-theme='dark']) .jensen-card {
-  background: rgba(59, 130, 246, 0.14);
-  border-color: rgba(96, 165, 250, 0.28);
-}
-
-:global(:root[data-theme='dark']) .jc-head {
-  color: #93c5fd;
-}
-
-:global(:root[data-theme='dark']) .jc-metrics,
-:global(:root[data-theme='dark']) .jc-sub {
-  color: #cbd5e1;
 }
 </style>

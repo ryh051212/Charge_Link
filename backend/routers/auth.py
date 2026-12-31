@@ -71,8 +71,10 @@ def require_auth(request: Request, response: Response) -> dict:
 
 
 def require_roles(*allowed_roles: str):
-    """依赖工厂：未登录仍 401，角色不在白名单时返回 403 中文提示。"""
+    """依赖工厂：未登录仍 401，角色缺失、非法或不在白名单时返回 403 中文提示。"""
     allowed = {str(role).strip().lower() for role in allowed_roles if str(role).strip()}
+    if not allowed:
+        raise ValueError("require_roles 至少需要指定一个有效角色")
 
     def check_role(
         request: Request,
@@ -81,8 +83,9 @@ def require_roles(*allowed_roles: str):
     ) -> dict:
         if isinstance(session, DependsParam) or not isinstance(session, dict):
             session = require_auth(request, response)
-        role = str(session.get("role") or "admin").strip().lower()
-        if allowed and role not in allowed:
+        raw_role = session.get("role")
+        role = raw_role.strip().lower() if isinstance(raw_role, str) else ""
+        if role not in VALID_ROLES or role not in allowed:
             raise HTTPException(status_code=403, detail="当前角色无权执行此操作")
         return session
 
@@ -90,13 +93,18 @@ def require_roles(*allowed_roles: str):
 
 
 def _build_auth_status(session_data: dict) -> "AuthStatusResponse":
-    """统一组装登录态响应；角色与权限同时放在顶层和 user 对象内，兼容新旧前端读取方式。"""
-    role = str(session_data.get("role") or "admin").strip().lower()
-    if role not in VALID_ROLES:
-        role = "admin"
-    permissions = session_data.get("permissions")
-    if not isinstance(permissions, dict):
-        permissions = permissions_for_role(role)
+    """统一组装登录态响应；角色与权限同时放在顶层和 user 对象内，缺失或非法角色按最小权限 viewer 处理。"""
+    raw_role = session_data.get("role")
+    normalized_role = raw_role.strip().lower() if isinstance(raw_role, str) else ""
+    if normalized_role in VALID_ROLES:
+        role = normalized_role
+        permissions = session_data.get("permissions")
+        if not isinstance(permissions, dict):
+            permissions = permissions_for_role(role)
+    else:
+        # 角色缺失或非法时，丢弃可能失真的 permissions 并统一按最小权限 viewer 处理
+        role = "viewer"
+        permissions = permissions_for_role("viewer")
     return AuthStatusResponse(
         authenticated=True,
         user=AuthUserInfo(
@@ -122,8 +130,8 @@ class AuthUserInfo(BaseModel):
 
     username: str
     expires_at: str
-    role: str = "admin"
-    permissions: dict[str, bool] = Field(default_factory=lambda: permissions_for_role("admin"))
+    role: str = "viewer"
+    permissions: dict[str, bool] = Field(default_factory=lambda: permissions_for_role("viewer"))
 
 
 class AuthStatusResponse(BaseModel):
@@ -131,8 +139,8 @@ class AuthStatusResponse(BaseModel):
 
     authenticated: bool
     user: AuthUserInfo
-    role: str = "admin"
-    permissions: dict[str, bool] = Field(default_factory=lambda: permissions_for_role("admin"))
+    role: str = "viewer"
+    permissions: dict[str, bool] = Field(default_factory=lambda: permissions_for_role("viewer"))
 
 
 @router.post("/api/login", response_model=AuthStatusResponse)

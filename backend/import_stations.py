@@ -17,7 +17,7 @@ from backend.paths import (
     load_regions_registry,
     resolve_region_asset_file,
 )
-from backend.spatial import import_stations_from_geojson
+from backend.geodata.spatial import import_stations_from_geojson
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:

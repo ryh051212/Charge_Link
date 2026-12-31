@@ -11,13 +11,6 @@ export const DEFAULT_HIGH_DEMAND_PERCENTILE = 0.75
 const GAUSSIAN_EDGE = Math.exp(-0.5)
 const GAUSSIAN_DENOM = 1 - GAUSSIAN_EDGE
 
-// E2SFCA 三档参考圈层标签（兼容 'step' 手算对照模式与地图 3/6/10 渐变圈层展示）
-export const E2SFCA_DECAY_BANDS = [
-  { maxRatio: 0.3, maxMinutesAt10: 3, weight: 1.0, label: '0–3 分钟' },
-  { maxRatio: 0.6, maxMinutesAt10: 6, weight: 0.7, label: '3–6 分钟' },
-  { maxRatio: 1.0, maxMinutesAt10: 10, weight: 0.35, label: '6–10 分钟' },
-]
-
 export const HIGH_DEMAND_PERCENTILE_OPTIONS = [
   { value: 0.5, label: 'P50 中位数' },
   { value: 0.65, label: 'P65 偏高位' },

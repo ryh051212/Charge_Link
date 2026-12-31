@@ -9,48 +9,7 @@ import {
 // 2. 使用确定性伪随机种子推进状态机（在充 / 空闲 / 占位 / 故障 / 失联），保证同一情景与操作可复现；
 // 3. 严格区分缺失值 null（无在充车时的平均 SOC、未知枪数、异常枪功率）与已知零值 0（空闲/占位输出 0 kW）。
 
-export const GUN_STATES = {
-  charging: {
-    key: 'charging',
-    label: '在充',
-    shortLabel: '在充',
-    tone: 'charging',
-    description: '车辆已插枪且正在供电',
-  },
-  idle: {
-    key: 'idle',
-    label: '空闲',
-    shortLabel: '空闲',
-    tone: 'idle',
-    description: '设备正常待机，可随到随充',
-  },
-  occupied: {
-    key: 'occupied',
-    label: '占位',
-    shortLabel: '占位',
-    tone: 'occupied',
-    description: '已停充但车辆未驶离占枪',
-  },
-  fault: {
-    key: 'fault',
-    label: '故障',
-    shortLabel: '故障',
-    tone: 'fault',
-    description: '设备告警停机，暂不可服务',
-  },
-  offline: {
-    key: 'offline',
-    label: '失联',
-    shortLabel: '失联',
-    tone: 'offline',
-    description: '通信心跳超时，状态待恢复',
-  },
-}
-
 export const GUN_STATE_ORDER = ['charging', 'idle', 'occupied', 'fault', 'offline']
-
-// 桌面端轻量仿真倍速选项（单位：每次每秒推进的仿真分钟数）
-export const SIM_SPEED_OPTIONS = [1, 5, 15]
 
 export const DEFAULT_CHARGING_EFFICIENCY = 0.92
 const MAX_RECENT_EVENTS = 8

@@ -1,4 +1,5 @@
 import { computed, toValue } from 'vue'
+import { mergeMcsDemandIntoSnapshot } from '../models/demandMcsAdapter.js'
 import { buildGridDemandSnapshot, spatialIndexPointsToHexGrid } from '../models/gridDemand.js'
 import { clampHexSideLength, generateWeiduHexGrid, HEX_SIDE_DEFAULT_M } from '../models/hexGrid.js'
 
@@ -11,6 +12,9 @@ export function useDemandGrids({
   dayType,
   timePeriod,
   evTotalVehicles = null,
+  mcsPayload = null,
+  demandMethod = 'poi_s04',
+  demandQuantile = 'p50',
 }) {
   // 解析研究区基准分析边长：默认 500m，大城市按 region.analysis_grid_side_m 自动对齐（500~2000m）
   const resolvedAnalysisSideM = computed(() => {
@@ -68,9 +72,21 @@ export function useDemandGrids({
   }
 
   const siteIndex = computed(() => indexGrid(siteGrid.value))
-  const siteDemand = computed(() => calculateDemand(siteIndex.value))
+  const siteDemand = computed(() => {
+    const base = calculateDemand(siteIndex.value)
+    if (!base) return null
+    if (toValue(demandMethod) !== 'gfa_mcs') return base
+    const payload = toValue(mcsPayload)
+    if (!payload) return base
+    // 版本或情景不匹配时返回 null，由此处显式保留 base（POI/S04），绝不混用不同边长编号
+    return mergeMcsDemandIntoSnapshot(base, payload, {
+      quantile: toValue(demandQuantile) === 'p90' ? 'p90' : 'p50',
+      gridVersion: gridVersion.value,
+    }) || base
+  })
   const siteAnalysis = computed(() => ({
     hexGrid: siteGrid.value,
+    spatialIndex: siteIndex.value,
     demandSnapshot: siteDemand.value,
     analysisSideM: resolvedAnalysisSideM.value,
     gridVersion: gridVersion.value,

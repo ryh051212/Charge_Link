@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 // 项目代码根目录：scripts/lib/source-paths.mjs 向上退两级即为 ChargeLink 根目录
 export const PROJECT_ROOT = fileURLToPath(new URL('../../', import.meta.url))
 export const SITE_SELECTION_ASSET_DIR = '99_新数据待整理/魏都区新增选址候选与10分钟耗时_L01_20261204_v3'
+export const DEMAND_MCS_ASSET_DIR = '99_新数据待整理/魏都区需求GFA蒙特卡洛_D01_20261228'
 
 // 整理后的资产根目录：优先使用环境变量 CHARGELINK_ASSET_ROOT，其次使用同级 Cl资产整理；
 // 若当前运行在独立 Git worktree 中导致同级目录不存在，则安全兜底至主学习目录的 Cl资产整理。
@@ -75,6 +76,19 @@ export const ASSET_FILES = {
   siteSelection_weekend_morning: `${SITE_SELECTION_ASSET_DIR}/site_selection_10min_weekend_morning.json`,
   siteSelection_weekend_afternoon: `${SITE_SELECTION_ASSET_DIR}/site_selection_10min_weekend_afternoon.json`,
   siteSelection_weekend_night: `${SITE_SELECTION_ASSET_DIR}/site_selection_10min_weekend_night.json`,
+  // D01 纯潜在需求（建筑 GFA 精确相交 + 200m 平滑 + 重力马尔可夫 + 固定种子 SOC 蒙特卡洛）
+  demandMcsIndex: `${DEMAND_MCS_ASSET_DIR}/index.json`,
+  demandMcsMaup: `${DEMAND_MCS_ASSET_DIR}/maup_report.json`,
+  demandMcsTraces: `${DEMAND_MCS_ASSET_DIR}/sample_traces.json`,
+  demandMcsGfaWeights: `${DEMAND_MCS_ASSET_DIR}/hex_gfa_weights_500m.json`,
+  demandMcs_weekday_early_morning: `${DEMAND_MCS_ASSET_DIR}/demand_gfa_mcs_weekday_early_morning.json`,
+  demandMcs_weekday_morning: `${DEMAND_MCS_ASSET_DIR}/demand_gfa_mcs_weekday_morning.json`,
+  demandMcs_weekday_afternoon: `${DEMAND_MCS_ASSET_DIR}/demand_gfa_mcs_weekday_afternoon.json`,
+  demandMcs_weekday_night: `${DEMAND_MCS_ASSET_DIR}/demand_gfa_mcs_weekday_night.json`,
+  demandMcs_weekend_early_morning: `${DEMAND_MCS_ASSET_DIR}/demand_gfa_mcs_weekend_early_morning.json`,
+  demandMcs_weekend_morning: `${DEMAND_MCS_ASSET_DIR}/demand_gfa_mcs_weekend_morning.json`,
+  demandMcs_weekend_afternoon: `${DEMAND_MCS_ASSET_DIR}/demand_gfa_mcs_weekend_afternoon.json`,
+  demandMcs_weekend_night: `${DEMAND_MCS_ASSET_DIR}/demand_gfa_mcs_weekend_night.json`,
   // 08 许昌市魏都区 3D 城市建模归档资产（37,071 栋实测建筑 + 14 座分层精模地标 + 路网水系用地与注记，WGS84）
   city3dBuildings: '08_魏都区3D城市建模/buildings_all.geojson',
   city3dLandmarks: '08_魏都区3D城市建模/hero_landmarks_3d.geojson',

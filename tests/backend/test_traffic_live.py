@@ -4,7 +4,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.main import app
-import backend.traffic_live as traffic_live
+import backend.geodata.traffic_live as traffic_live
 
 client = TestClient(app)
 

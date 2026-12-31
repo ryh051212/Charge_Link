@@ -3,7 +3,9 @@ from collections import OrderedDict
 
 import pytest
 
-from backend import ai, demand, region_ai_intake, region_intake
+from backend import ai
+from backend.planning import demand
+from backend.regions import region_ai_intake, region_intake
 
 
 @pytest.mark.parametrize("limit,before,after,blind", [(8, 97.3, 98.4, 24), (10, 98.5, 99.3, 22)])

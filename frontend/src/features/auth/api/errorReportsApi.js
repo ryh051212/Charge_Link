@@ -31,7 +31,7 @@ async function parseJsonOrThrow(res, fallbackMessage) {
   return data
 }
 
-export const ERROR_REPORT_CATEGORIES = [
+const ERROR_REPORT_CATEGORIES = [
   { key: 'device_fault', label: '枪头/设备故障' },
   { key: 'offline', label: '断网/离线' },
   { key: 'occupied', label: '车位占位' },
@@ -43,12 +43,6 @@ export const ERROR_REPORT_CATEGORIES = [
 export const ERROR_REPORT_CATEGORY_MAP = Object.fromEntries(
   ERROR_REPORT_CATEGORIES.map(item => [item.key, item.label]),
 )
-
-export const ERROR_REPORT_STATUS_META = {
-  pending: { key: 'pending', label: '待处理' },
-  processing: { key: 'processing', label: '处理中' },
-  resolved: { key: 'resolved', label: '已解决' },
-}
 
 export const ERROR_REPORT_STAGE_META = {
   OPEN: { key: 'OPEN', label: '待处理', tone: 'pending' },
@@ -168,13 +162,6 @@ export async function importBridgeErrorReports({ signal } = {}) {
   return parseJsonOrThrow(res, '同步桥接历史报错单失败')
 }
 
-export const SURVEY_STATUS_META = {
-  DISPATCHED: { key: 'DISPATCHED', label: '已派发勘察', tone: 'processing' },
-  SUBMITTED: { key: 'SUBMITTED', label: '已回传待审', tone: 'acked' },
-  APPROVED: { key: 'APPROVED', label: '已审核入库', tone: 'resolved' },
-  REJECTED: { key: 'REJECTED', label: '已退回重采', tone: 'pending' },
-}
-
 export async function dispatchProspectSurvey(payload, { signal } = {}) {
   const res = await fetch('/api/collab/surveys/dispatch', {
     method: 'POST',
@@ -184,17 +171,6 @@ export async function dispatchProspectSurvey(payload, { signal } = {}) {
     signal,
   })
   return parseJsonOrThrow(res, '派发 3D 选址实地勘察失败')
-}
-
-export async function replyProspectSurvey(surveyRef, payload, { signal } = {}) {
-  const res = await fetch(`/api/v1/surveys/${encodeURIComponent(surveyRef)}/reply`, {
-    method: 'POST',
-    headers: DEFAULT_HEADERS,
-    credentials: 'same-origin',
-    body: JSON.stringify(payload),
-    signal,
-  })
-  return parseJsonOrThrow(res, '回传实地勘察结果失败')
 }
 
 export async function fetchBayLocks({ status = '', stationId = '', limit = 50, signal } = {}) {
@@ -307,24 +283,6 @@ export async function reviewCollabSurvey(surveyRef, payload, { signal } = {}) {
     signal,
   })
   return parseJsonOrThrow(res, '更新外业勘察审核状态失败')
-}
-
-export async function deleteCollabSurvey(surveyRef, { signal } = {}) {
-  const res = await fetch(`/api/collab/surveys/${encodeURIComponent(surveyRef)}`, {
-    method: 'DELETE',
-    credentials: 'same-origin',
-    signal,
-  })
-  return parseJsonOrThrow(res, '删除外业勘察记录失败')
-}
-
-export async function importBridgeSurveys({ signal } = {}) {
-  const res = await fetch('/api/collab/surveys/import-bridge', {
-    method: 'POST',
-    credentials: 'same-origin',
-    signal,
-  })
-  return parseJsonOrThrow(res, '同步旧桥接勘察记录失败')
 }
 
 export function buildErrorReportPairQrUrl(base = '', nonce = '') {

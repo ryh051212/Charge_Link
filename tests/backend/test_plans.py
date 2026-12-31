@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 
 from backend import main as main_module
 from backend.db import DatabaseUnavailableError, load_db_config
-from backend.plans import update_plan
+from backend.planning.plans import update_plan
 from backend.routers import plans as plans_router
 from backend.routers.auth import require_auth
 
@@ -184,7 +184,7 @@ def _install_fake_db(monkeypatch) -> dict:
     monkeypatch.setitem(
         main_module.app.dependency_overrides,
         require_auth,
-        lambda: {"username": "admin"},
+        lambda: {"username": "admin", "role": "admin"},
     )
     return store
 

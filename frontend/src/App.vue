@@ -272,6 +272,8 @@ provide('allPeriodBaseline', allPeriodBaseline)
 const stationLoads = useServiceStationLoads({
   authState, activeTab, activeRegionId, regionEpoch, dayType, timePeriod,
   networkStations, gridPanelContext, operationalImpact, reliability, liveTrafficFactor, allPeriodBaseline,
+  selectedStationId: computed(() => serviceMapContext.value.selectedStation?.id || ''),
+  evTotalVehicles: activeRegionEvTotal,
 })
 const demandTwoStepAccess = useDemandTwoStepAccess({
   authState, activeTab, activeRegionId, regionEpoch, dayType, timePeriod,
@@ -361,6 +363,7 @@ const {
   demandGridDrawerRef, demandCurveRef, serviceCurveRef, selectedStationSurvey, clearServiceStation,
   handleClickOutsideStudyArea, handleFocusServiceStation, handleFocusServiceRoad,
   handleChangeServiceMapMode, handleToggleServiceRoadLayer, handleChangeServiceGridMetric, handleSelectServiceGrid,
+  handleHoverServiceStation, handleFilterServiceGauge,
   handleChangeVoronoiBasis, handleToggleServiceStatusVisibility,
   handleSelectServiceBasemap, handleToggleService3D, handleSelectSearchSuggestion,
   handleChangeHexSide, handleToggleBoundary, handleToggleHexGrid, handleToggleStations,
@@ -521,7 +524,7 @@ onBeforeUnmount(() => {
             @select-station="handleFocusServiceStation" @focus-road="handleFocusServiceRoad" @retry="handleRetryStations"
             @change-map-mode="handleChangeServiceMapMode" @toggle-road-layer="handleToggleServiceRoadLayer"
             @change-grid-metric="handleChangeServiceGridMetric" @change-voronoi-basis="handleChangeVoronoiBasis"
-            @toggle-status-visibility="handleToggleServiceStatusVisibility" @select-basemap="handleSelectServiceBasemap"
+            @toggle-status-visibility="handleToggleServiceStatusVisibility" @filter-gauge-bucket="handleFilterServiceGauge" @select-basemap="handleSelectServiceBasemap"
             @toggle-3d="handleToggleService3D" @open-inbox="selectTab('inbox')" @expand-3d-left="wb.handleExpand3DLeftIsland" @jump-to-siting="wb.handleJumpServiceToSiting"
           />
 
@@ -543,6 +546,7 @@ onBeforeUnmount(() => {
             v-else-if="serviceMapContext.serviceMapMode === 'grid_coverage' && serviceMapContext.selectedServiceGridDetail && !serviceMapContext.is3DMode"
             :detail="serviceMapContext.selectedServiceGridDetail" :all-period-locked="allPeriodBaseline.allPeriodMode.value" :dark-theme="isDarkTheme"
             @close="handleSelectServiceGrid('')" @focus-station="wb.handleJumpServiceGridToStation"
+            @hover-station="handleHoverServiceStation"
             @jump-to-demand="wb.handleJumpServiceGridToDemand" @jump-to-siting="wb.handleJumpServiceGridToSiting"
           />
 

@@ -7,17 +7,17 @@ from fastapi import APIRouter, Depends, Response
 from pydantic import BaseModel, Field
 
 from backend.routers.auth import require_auth
-from backend.region_ai_intake import (
+from backend.regions.region_ai_intake import (
     extract_region_meta_from_web,
     list_managed_regions_with_provenance,
     parse_simulation_requirement,
     prepare_replace_draft_from_region,
 )
-from backend.region_collectors import (
+from backend.regions.region_collectors import (
     collect_draft_official_gis,
     geocode_region_query,
 )
-from backend.region_intake import (
+from backend.regions.region_intake import (
     INTAKE_ITEM_SPECS,
     build_draft_region,
     create_draft,

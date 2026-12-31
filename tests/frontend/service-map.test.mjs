@@ -241,3 +241,58 @@ test('computePopoverWireLayout computes cubic bezier wire from nearest card edge
   assert.equal(computePopoverWireLayout({ cardRect, targetPoint: null, stageSize }).visible, false)
   assert.equal(computePopoverWireLayout({ cardRect, targetPoint: { x: -100, y: 200 }, stageSize }).visible, false)
 })
+
+test('刷新直达服务页时开启站点图层且不自动弹出默认泰森多边形', async () => {
+  const { readFileSync } = await import('node:fs')
+  const mapCardSource = readFileSync(new URL('../../frontend/src/features/map/components/DemandMapCard.vue', import.meta.url), 'utf8')
+
+  assert.match(
+    mapCardSource,
+    /if \(isMonitoringTab\.value \|\| isInboxTab\.value\) \{[\s\S]*?if \(isMonitoringTab\.value\) \{[\s\S]*?savedDemandHexVisible = hexGridVisible\.value[\s\S]*?hexGridVisible\.value = false[\s\S]*?stationsVisible\.value = true/,
+  )
+
+  const polygonCalls = []
+  class FakePolygon {
+    constructor(opts) { polygonCalls.push(opts) }
+    on() {}
+  }
+  class FakeOverlayGroup {
+    constructor(items) { this.items = items }
+  }
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async () => Response.json({
+    metadata: { scenarioKey: 'weekday_morning' },
+    voronoi: {
+      type: 'FeatureCollection',
+      features: [{
+        type: 'Feature',
+        properties: { stationId: 'st-auto', stationLng: 113.828, stationLat: 34.035, areaKm2: 0.65 },
+        geometry: { type: 'Polygon', coordinates: [[[113.82, 34.03], [113.83, 34.03], [113.83, 34.04], [113.82, 34.03]]] },
+      }],
+    },
+    stationServiceAreas: { type: 'FeatureCollection', features: [] },
+  })
+  const scope = effectScope()
+  const layers = scope.run(() => useServiceMapLayers({
+    getMap: () => ({ add() {}, remove() {} }),
+    getAMap: () => ({ Polygon: FakePolygon, OverlayGroup: FakeOverlayGroup }),
+    isUnmounted: () => false,
+    isMonitoringTab: computed(() => true),
+    isSitesTab: computed(() => false),
+    isInboxTab: computed(() => false),
+    dayType: () => 'weekday',
+    timePeriod: () => 'morning',
+    activeMeasureTool: () => '',
+    darkTheme: () => false,
+    updateSelectedServiceStationProjection() {},
+  }))
+  try {
+    await layers.loadServiceVoronoiData()
+    assert.equal(layers.activeSingleVoronoiId.value, '')
+    assert.equal(polygonCalls.length, 0)
+  } finally {
+    globalThis.fetch = origFetch
+    scope.stop()
+    layers.dispose()
+  }
+})

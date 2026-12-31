@@ -1,6 +1,6 @@
 <script setup>
 import { computed, inject, watch } from 'vue'
-import { STAFF_ROLE } from '../../service/composables/useStaffRoster.js'
+import { STAFF_ROLE } from '../../service/models/staffConstants.js'
 
 const emit = defineEmits(['open-staff'])
 const props = defineProps({ role: { type: String, required: true }, disabled: Boolean, inProfile: Boolean })

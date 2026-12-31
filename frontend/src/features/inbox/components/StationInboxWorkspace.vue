@@ -297,9 +297,9 @@ const mergedCrumbLabel = computed(() => {
   return currentFieldMeta.value.name === '异常站点' ? '问题站总览' : currentFieldMeta.value.name
 })
 
-// 固定中段/底表高度仅在双列总览（非 2D/3D 全图、非全屏地图）生效
+// 切换卡片 / 列表 / 2D / 3D 时保持同一套固定分栏与高度边界，避免画面跳动和重排
 const isFixedStageLayout = computed(() => (
-  !isMapFs.value && !isMidSingleCol.value && !isOverviewSpatialMode.value
+  !isMapFs.value && !isMidSingleCol.value
 ))
 
 function toFiniteNumberOrNull(value) {
@@ -1029,7 +1029,8 @@ onMounted(() => {
   if (!hasInitializedOverviewDefaults) {
     hasInitializedOverviewDefaults = true
     if (st.value.gridMode.value === 'matrix') st.value.gridMode.value = 'cards'
-    st.value.activeChannel.value = 'abnormal'
+    st.value.activeChannel.value = 'all'
+    st.value.navCollapsed.value = true
   }
   document.addEventListener('keydown', handleKeydown)
   window.addEventListener('resize', handleWorkspaceResize)
@@ -1943,9 +1944,14 @@ onBeforeUnmount(() => {
               :selected-station-explicit="kpiTargetStationMeta.explicit"
               :selected-station-stats="kpiSelectedStationStats"
               :demo-active="st.demoSimulationActive.value"
+              :mobile-records="st.mobileRailRecords.value"
+              :station-snapshots="st.allSnapshots.value"
               @update:kpi-scope="val => { kpiScope = val }"
               @update:search-query="val => { st.searchQuery.value = val }"
               @go-home="handleRailHome"
+              @go-triage="st.selectNavModule('triage', false)"
+              @open-record="handleSelectFeedRecord"
+              @open-station="sid => enterStationBayMatrix({ stationId: sid })"
               @select-app-tab="tabKey => emit('select-app-tab', tabKey)"
               @open-customizer="openCustomizerFromKpi"
               @export-snapshot="st.exportSnapshotJson()"
@@ -2175,7 +2181,7 @@ onBeforeUnmount(() => {
   --ib-font-display: 'Segoe UI Variable Display', 'Segoe UI', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', sans-serif;
   --ib-font-mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
 
-  --ib-rail-w: 60px;
+  --ib-rail-w: 64px;
   --ib-panel-w: 232px;
   --ib-dock-h: 42px;
   --ib-sidebar-gap: 6px;
@@ -2191,25 +2197,26 @@ onBeforeUnmount(() => {
   --ib-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ib-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 
-  /* 表面基底与层级直接映射全站 style.css token，保留用户确认的蓝/杏黄柔和背景光晕 */
-  --ib-surface-page: var(--surface-page);
+  /* 蓝灰点阵绘图台画布（L0），让纯白功能岛（L1）清晰浮现、互不融为一片白 */
+  --ib-surface-page: #dce3ee;
   --ib-surface-page-bg:
-    radial-gradient(ellipse 64% 58% at 3% 4%, rgba(142, 188, 238, 0.72) 0%, rgba(178, 210, 244, 0.34) 44%, transparent 74%),
-    radial-gradient(ellipse 64% 58% at 97% 96%, rgba(238, 212, 146, 0.72) 0%, rgba(244, 226, 178, 0.34) 44%, transparent 74%),
-    var(--ib-surface-page);
-  --ib-surface-panel: rgba(244, 247, 252, 0.50);
+    radial-gradient(ellipse 56% 52% at 4% 4%, rgba(59, 130, 246, 0.14) 0%, transparent 72%),
+    radial-gradient(ellipse 54% 50% at 96% 96%, rgba(245, 158, 11, 0.12) 0%, transparent 72%),
+    radial-gradient(rgba(15, 23, 42, 0.058) 1px, transparent 1px) 0 0 / 22px 22px,
+    #dce3ee;
+  --ib-surface-panel: rgba(235, 240, 248, 0.72);
   --ib-surface-card: var(--surface-card);
-  --ib-popover-bg: rgba(250, 251, 254, 0.96);
-  --ib-surface-subtle: var(--surface-subtle);
+  --ib-popover-bg: rgba(252, 253, 255, 0.98);
+  --ib-surface-subtle: #edf1f7;
   --ib-surface-raised: var(--surface-raised);
 
-  /* 两侧浮动边栏与顶栏雾化玻璃透底层（清晰透出背后蓝黄光晕 + 高光白边） */
-  --ib-sidebar-glass-bg: rgba(244, 247, 252, 0.42);
-  --ib-sidebar-glass-border: rgba(255, 255, 255, 0.62);
-  --ib-sidebar-chrome-bg: rgba(236, 241, 248, 0.36);
-  --ib-sidebar-card-bg: rgba(248, 250, 253, 0.66);
+  /* 左侧 64px 雾化导航轨：冷灰蓝半透明底 + 清晰白高光边，明显区别于白色内容区 */
+  --ib-sidebar-glass-bg: rgba(220, 228, 241, 0.76);
+  --ib-sidebar-glass-border: rgba(255, 255, 255, 0.78);
+  --ib-sidebar-chrome-bg: rgba(214, 223, 238, 0.66);
+  --ib-sidebar-card-bg: rgba(248, 250, 253, 0.82);
 
-  --ib-rail-bg: rgba(225, 231, 241, 0.46);
+  --ib-rail-bg: rgba(213, 222, 237, 0.72);
   --ib-rail-hover: rgba(37, 99, 235, 0.08);
   --ib-rail-active-bg: #2563eb;
   --ib-rail-active-ring: rgba(37, 99, 235, 0.30);
@@ -2225,10 +2232,10 @@ onBeforeUnmount(() => {
   --ib-brand-bolt: #2563eb;
   --ib-brand-link: #6b7280;
 
-  --ib-border-hairline: var(--border-hairline);
-  --ib-border-strong: var(--border-strong);
-  --ib-shadow-sidebar: 0 10px 28px -8px rgba(15, 23, 42, 0.12), 0 3px 10px -3px rgba(15, 23, 42, 0.06);
-  --ib-shadow-card: 0 6px 18px -4px rgba(15, 23, 42, 0.12), 0 2px 5px -1px rgba(15, 23, 42, 0.07);
+  --ib-border-hairline: rgba(15, 23, 42, 0.13);
+  --ib-border-strong: rgba(15, 23, 42, 0.22);
+  --ib-shadow-sidebar: 0 12px 30px -8px rgba(15, 23, 42, 0.16), 0 3px 10px -3px rgba(15, 23, 42, 0.08);
+  --ib-shadow-card: 0 8px 22px -6px rgba(15, 23, 42, 0.13), 0 2px 6px -1px rgba(15, 23, 42, 0.07);
   --ib-shadow-wing-item: 0 2px 6px -2px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.05);
   --ib-shadow-item: 0 2px 8px -2px rgba(15, 23, 42, 0.10), 0 1px 2px rgba(15, 23, 42, 0.05);
   --ib-shadow-btn: 0 2px 6px -1px rgba(15, 23, 42, 0.12), 0 1px 2px rgba(15, 23, 42, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.72);
@@ -2824,11 +2831,41 @@ onBeforeUnmount(() => {
   transition: border-color 180ms var(--ib-ease-out);
 }
 
+.ib-nav-sidebar.is-collapsed {
+  overflow: visible;
+}
+
 .ib-nav-sidebar.is-collapsed .ib-nav-rail {
   border-right-color: transparent;
+  border-radius: var(--ib-radius-sidebar);
+}
+
+.ib-nav-sidebar.is-collapsed :is(.ib-rail-btn, .ib-rail-util, .ib-rail-brand)::after {
+  content: attr(title);
+  position: absolute;
+  left: calc(100% + 10px);
+  top: 50%;
+  transform: translateY(-50%) translateX(-4px);
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: var(--ib-text-primary);
+  color: var(--ib-surface-card);
+  font: 600 12px/1.2 var(--ib-font-sans);
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  box-shadow: var(--ib-shadow-float);
+  z-index: 80;
+  transition: opacity 140ms var(--ib-ease-out), transform 140ms var(--ib-ease-out);
+}
+
+.ib-nav-sidebar.is-collapsed :is(.ib-rail-btn, .ib-rail-util, .ib-rail-brand):is(:hover, :focus-visible)::after {
+  opacity: 1;
+  transform: translateY(-50%) translateX(0);
 }
 
 .ib-rail-brand {
+  position: relative;
   width: 42px;
   height: 42px;
   border-radius: 13px;
@@ -3776,12 +3813,14 @@ button.ib-hook-clause:hover {
 .ds-stage-mid-right,
 .ds-stage-feed {
   min-width: 0;
+  min-height: 0;
 }
 
 .ds-stage-mid-left {
   display: flex;
   flex-direction: column;
   gap: calc(8px * var(--ds-density, 1));
+  overflow: hidden;
 }
 
 /* ==================== 三段式面板拖拽手柄 ==================== */

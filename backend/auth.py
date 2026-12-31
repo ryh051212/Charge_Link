@@ -13,19 +13,13 @@ import hashlib
 import hmac
 import json
 import os
-from pathlib import Path
 import secrets
 import threading
 import time
 
-from dotenv import load_dotenv
 import psycopg2
 
 from backend.db import DatabaseUnavailableError, get_db_connection
-
-# 优先读取 backend/.env.local 中的本机账号密码配置（不覆盖系统已显式设置的环境变量）
-_BACKEND_DIR = Path(__file__).resolve().parent
-load_dotenv(_BACKEND_DIR / ".env.local", override=False)
 
 COOKIE_NAME = "chargelink_session"
 COOKIE_PATH = "/api"
@@ -285,7 +279,7 @@ def _normalize_role(role: str, *, fallback: str = "viewer") -> str:
     return value if value in VALID_ROLES else fallback
 
 
-def create_session(username: str, role: str = "admin") -> tuple[str, dict]:
+def create_session(username: str, role: str = "viewer") -> tuple[str, dict]:
     """签发新的服务端会话并返回 (原始 token, 含 role/permissions 的会话信息)。"""
     if isinstance(username, dict):
         role = username.get("role") or role

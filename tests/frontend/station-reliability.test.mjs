@@ -9,7 +9,6 @@ import {
 } from '../../frontend/src/features/inbox/models/stationReliability.js'
 import { arrivalDecision, recommend } from '../../frontend/src/features/inbox/models/arrivalDecision.js'
 import { computeStationOperationalImpact } from '../../frontend/src/features/inbox/models/operationalImpactStandard.js'
-import { compareReliability } from '../../frontend/src/features/sites/models/reliabilitySensitivity.js'
 
 const now = Date.parse('2026-12-18T08:10:00+08:00')
 const hour = 3600000
@@ -78,14 +77,12 @@ test('连续低分、核实数、慢修同时达标才折减，期间回升与�
   assert.equal(score(rows.map(r => ({ ...r, accepted_at: new Date(Date.parse(r.created_at) + hour).toISOString() }))).longFactor, 1)
 })
 
-test('同名站不串单，L5 使用完整站表，同分并列，单项变化可改变排序', () => {
+test('同名站不串单，同分并列', () => {
   const stations = [{ id: 'A', name: '同名', gunCount: 12 }, { id: 'B', name: '同名', gunCount: 6 }]
   const rows = [record(0, { station_id: 'A' }), record(22), record(0, { station_id: '', station_name: '同名' })]
   const scores = scoreNetwork(stations, rows, now)
   assert.equal(scores.A.eventCount, 1)
   assert.equal(scores.B.eventCount, 1)
-  assert.equal(compareReliability(stations, [], now).rows.some(row => row.changed), false)
-  assert.ok(compareReliability(stations, rows, now).rows.some(row => row.changed === 2))
 })
 
 test('车主短编号与 S04 同站同枪只扣一次，商场相同的其他运营站不受影响', () => {

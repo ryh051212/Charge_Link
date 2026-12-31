@@ -6,7 +6,7 @@ from pydantic import BaseModel
 
 from backend.db import DatabaseUnavailableError, get_db_connection
 from backend.paths import is_valid_region_id, load_regions_registry
-from backend.spatial import find_nearby_stations, find_nearby_stations_from_geojson
+from backend.geodata.spatial import find_nearby_stations, find_nearby_stations_from_geojson
 
 router = APIRouter(tags=["spatial"])
 

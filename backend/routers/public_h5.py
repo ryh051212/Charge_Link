@@ -8,17 +8,17 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, Response
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
-from backend import public_h5 as h5
+from backend.operations import public_h5 as h5
 from backend.db import DatabaseUnavailableError, get_db_connection
-from backend.error_reports import (
+from backend.operations.error_reports import (
     count_unread_error_reports, create_error_report, ensure_error_reports_table,
     get_error_report_by_client_msg_id, update_error_report,
 )
-from backend.error_reports_bridge import (
+from backend.operations.error_reports_bridge import (
     derive_category_from_faults, publish_sse_event, save_fault_photos, to_cl_proto_ticket,
 )
-from backend.qr_svg import make_qr_svg
-from backend.routers import site_suggestions
+from backend.operations.qr_svg import make_qr_svg
+from backend.operations import site_suggestions
 from backend.routers.auth import require_auth
 
 router = APIRouter(prefix='/api/v1/public', tags=['public-h5'])

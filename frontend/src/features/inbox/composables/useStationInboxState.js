@@ -37,7 +37,6 @@ import {
   INBOX_BAY_LABEL,
   INBOX_FIELD_CHANNELS,
   INBOX_NAV_CHANNELS,
-  INBOX_ROLES,
   INBOX_TASK_RANK,
   isActiveBackendErrorReport,
   OWNER_REPORT_GATE,
@@ -88,7 +87,7 @@ export function useStationInboxState({
 }) {
   // 1. 双侧导航与顶层视图态
   const navModule = ref('stations') // 'stations' | 'triage' | 'tasks' | 'plots' | 'review' | 'bridge'
-  const navCollapsed = ref(false)
+  const navCollapsed = ref(true)
   const mobileRailCollapsed = ref(false)
   const activeView = ref('main') // 'main' | 'triage' | 'tasks' | 'plots' | 'review' | 'bridge'
   const gridMode = ref('cards') // 'cards' | 'list' | 'map' | '3d'
@@ -101,7 +100,7 @@ export function useStationInboxState({
   const mapPendingFlyTo = ref(null)
 
   // 2. 各模块筛选、排序、分页与右侧栏态（默认仅展示异常站点；角色筛选统一由右侧「移动端信息」驱动，避免多处重复）
-  const activeChannel = ref('abnormal')
+  const activeChannel = ref('all')
   const stageFilter = ref('all') // 'all' | 'pending' | 'needmore' | 'closed'
   const showHealthyInRail = ref(false)
   const sortBy = ref('fault') // 'fault' | 'report' | 'name'

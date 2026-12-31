@@ -7,16 +7,10 @@
 import atexit
 from contextlib import contextmanager
 import os
-from pathlib import Path
 import threading
 
-from dotenv import load_dotenv
 import psycopg2
 from psycopg2 import pool as pg_pool
-
-# 优先加载 backend/.env.local 中的本机配置（不覆盖系统已显式设置的环境变量）
-_BACKEND_DIR = Path(__file__).resolve().parent
-load_dotenv(_BACKEND_DIR / ".env.local", override=False)
 
 _pool_lock = threading.Lock()
 _connection_pool: pg_pool.ThreadedConnectionPool | None = None

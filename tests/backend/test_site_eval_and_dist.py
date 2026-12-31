@@ -3,7 +3,7 @@ from fastapi.testclient import TestClient
 
 from backend import main as main_module
 from backend.routers import siting as siting_router
-from backend.site_eval import SiteEvaluationError
+from backend.planning.site_eval import SiteEvaluationError
 
 client = TestClient(main_module.app)
 
@@ -61,13 +61,11 @@ def test_dist_static_hosting_and_api_404_isolation(tmp_path, monkeypatch):
 
     monkeypatch.setattr(main_module, "FRONTEND_DIST_DIR", fake_dist)
 
-    home = client.get("/")
-    assert home.status_code == 200
-    assert "ChargeLink Dist" in home.text
-
-    spa_fallback = client.get("/planning/sites")
-    assert spa_fallback.status_code == 200
-    assert "ChargeLink Dist" in spa_fallback.text
+    for path in ("/", "/index.html", "/planning/sites"):
+        entry = client.get(path)
+        assert entry.status_code == 200
+        assert "ChargeLink Dist" in entry.text
+        assert entry.headers["cache-control"] == "no-cache"
 
     api_missing = client.get("/api/not-exists")
     assert api_missing.status_code == 404

@@ -7,8 +7,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend.db import get_db_connection
 from backend.paths import DEFAULT_REGION_ID, is_valid_region_id
-from backend.plans import create_plan, delete_plan, get_plan, list_plans, update_plan
-from backend.routers.auth import require_auth, require_roles
+from backend.planning.plans import create_plan, delete_plan, get_plan, list_plans, update_plan
+from backend.routers.auth import require_roles
 
 router = APIRouter(tags=["plans"])
 
@@ -116,7 +116,7 @@ class PlanDeleteResponse(BaseModel):
 
 
 @router.post("/api/plans", response_model=PlanResponse, status_code=201)
-def create_siting_plan(
+def     create_siting_plan(
     payload: PlanCreateRequest,
     _session: dict = Depends(require_roles("admin", "planner")),
 ) -> PlanResponse:

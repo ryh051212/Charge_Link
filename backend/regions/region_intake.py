@@ -31,7 +31,6 @@ from uuid import uuid4
 from typing import Any
 from urllib.parse import urlparse
 
-from dotenv import load_dotenv
 
 from backend.paths import (
     DEFAULT_REGION_ID,
@@ -40,9 +39,6 @@ from backend.paths import (
     asset_root,
     is_valid_region_id,
 )
-
-_BACKEND_DIR = Path(__file__).resolve().parent
-load_dotenv(_BACKEND_DIR / ".env.local", override=False)
 
 SOURCE_PROFILES_REL_PATH = "01_业务数据/managed/region_source_profiles.json"
 DRAFTS_ROOT_REL_PATH = "99_新数据待整理/_intake_drafts"

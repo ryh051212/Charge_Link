@@ -5,6 +5,7 @@ import {
   estimateStationQueueMetrics,
 } from '../../service/models/serviceLiveStatus.js'
 import { createStationTwinState, hashStringToSeed } from '../../service/models/stationTwinSim.js'
+import { stationLoadAtHour } from '../../service/models/serviceStationLoad.js'
 import { normalizeBayCode } from '../../service/models/bayCode.js'
 
 export const choiceLabels = { stay: '留在本站', transfer: '前往邻站', dismissed: '稍后再看' }
@@ -115,9 +116,20 @@ function inferOutageKind(station) {
   return 'dc'
 }
 
-// 将服务分析抽屉拿到的原始站点映射为 arrivalDecision 需要的邻站快照，复用同一套数字孪生情景状态。
-function buildOutageSnapshot(rawStation, { dayType, activeHour }) {
-  const twin = createStationTwinState({ station: rawStation, dayType, activeHour })
+// 将服务分析抽屉拿到的原始站点映射为 arrivalDecision 需要的邻站快照；有路网分配结果时优先使用真实单站负荷，避免写死 50% 误报免排队。
+function buildOutageSnapshot(rawStation, { dayType, activeHour, stationLoads = null }) {
+  const networkLoad = stationLoads?.source === 'network'
+    ? stationLoadAtHour(stationLoads, rawStation.id, activeHour, null).loadPct
+    : null
+  const hasRealLoad = typeof networkLoad === 'number' && Number.isFinite(networkLoad)
+  const capacityRow = stationLoads?.byId?.get(String(rawStation.id)) || null
+  const twin = createStationTwinState({
+    station: rawStation,
+    dayType,
+    activeHour,
+    baseLoadPctOverride: hasRealLoad ? networkLoad : undefined,
+  })
+  const effectiveLoadPct = hasRealLoad ? networkLoad : twin.targetLoadPct
   const bays = twin.guns.map((gun) => {
     let st = 'full'
     if (gun.state === 'charging') st = 'charging'
@@ -133,16 +145,20 @@ function buildOutageSnapshot(rawStation, { dayType, activeHour }) {
     isOpen: twin.stationOpen,
     statusKey: rawStation.statusKey,
     accessPolicy: rawStation.accessPolicy,
-    currentLoadPct: twin.targetLoadPct,
+    currentLoadPct: effectiveLoadPct,
     dcGuns: rawStation.dcGuns,
     acGuns: rawStation.acGuns,
     effectiveGuns: rawStation.effectiveGuns,
+    dcGunRatedKw: rawStation.dcGunRatedKw,
+    acGunRatedKw: rawStation.acGunRatedKw,
+    allocatedVehicles: hasRealLoad ? (capacityRow?.allocatedVehicles ?? null) : null,
+    capacityVehicles: capacityRow?.capacityVehicles ?? null,
   })
   return {
     station: rawStation,
     isOpen: twin.stationOpen,
     fullStationSealed: false,
-    loadPct: twin.targetLoadPct ?? 0,
+    loadPct: effectiveLoadPct ?? 0,
     queue: Number.isFinite(queueMetrics.queueVehicles) ? queueMetrics.queueVehicles : 0,
     bays,
   }
@@ -155,6 +171,7 @@ function buildOutageSnapshot(rawStation, { dayType, activeHour }) {
 export function simulateStationOutageBackup(station, stations, {
   dayType = 'weekday',
   activeHour = 9,
+  stationLoads = null,
   kind = null,
   now = Date.now(),
   scores = {},
@@ -179,7 +196,7 @@ export function simulateStationOutageBackup(station, stations, {
       snapshots.push(item)
       continue
     }
-    snapshots.push(buildOutageSnapshot(raw, { dayType, activeHour }))
+    snapshots.push(buildOutageSnapshot(raw, { dayType, activeHour, stationLoads }))
   }
   const source = {
     station,

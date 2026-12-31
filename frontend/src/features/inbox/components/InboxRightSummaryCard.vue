@@ -5,7 +5,7 @@ import { computed, inject, ref, watch } from 'vue'
 import DsIcon from './DsIcon.vue'
 import { canSendDecision } from '../models/arrivalDecision.js'
 import { INBOX_BAY_LABEL, INBOX_ROLES } from '../models/stationInboxModel.js'
-import { hasValidRepairReport } from '../../service/composables/useMobileCollabState.js'
+import { hasValidRepairReport } from '../../service/models/mobileCollabHelpers.js'
 import {
   ERROR_REPORT_CATEGORY_MAP,
   ERROR_REPORT_STAGE_META,
@@ -493,7 +493,7 @@ function handleBayStateQuickControl() {
             :title="unlockDisabledReason || '验收修复并解锁枪位'"
             @click="emit('update-status', { record: props.record, stage: 'RESOLVED', note: remarkDraft })"
           >
-            <DsIcon name="check" :size="13" />
+            <DsIcon :name="canAcceptUnlock ? 'check' : 'lock'" :size="13" />
             <span>验收解锁</span>
           </button>
         </div>
@@ -538,13 +538,13 @@ function handleBayStateQuickControl() {
   height: 100%;
   min-height: 0;
   overflow: hidden;
-  gap: calc(10px * var(--tc-density));
+  gap: 0;
   width: 100%;
-  padding: calc(14px * var(--tc-density)) calc(16px * var(--tc-density));
-  border: 1px solid var(--tc-border);
+  padding: 0;
+  border: 1px solid var(--tc-border-strong);
   border-radius: var(--ds-radius-card, 14px);
   background: var(--tc-surface);
-  box-shadow: var(--ds-shadow-card, none);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06), 0 12px 26px -8px rgba(15, 23, 42, 0.12);
   color: var(--tc-text-1);
   font-size: calc(12.5px * var(--tc-font-scale));
   font-family: var(--ds-font-sans, inherit);
@@ -572,7 +572,7 @@ function handleBayStateQuickControl() {
   overscroll-behavior: contain;
   scrollbar-width: thin;
   scrollbar-color: color-mix(in srgb, var(--tc-text-3) 32%, transparent) transparent;
-  padding-right: 2px;
+  padding: calc(10px * var(--tc-density)) calc(15px * var(--tc-density));
 }
 
 .ds-tc-scroll::-webkit-scrollbar { width: 6px; }
@@ -594,8 +594,9 @@ function handleBayStateQuickControl() {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding-bottom: 8px;
+  padding: 10px 15px;
   border-bottom: 1px solid var(--tc-border);
+  background: color-mix(in srgb, var(--tc-warn) 8%, var(--tc-subtle));
 }
 
 .ds-tc-bar-left {
@@ -662,6 +663,7 @@ function handleBayStateQuickControl() {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  margin: 8px 15px 0;
   padding: 6px 10px;
   border-radius: var(--ds-radius-control, 8px);
   border: 1px solid color-mix(in srgb, var(--tc-accent) 26%, transparent);
@@ -701,6 +703,7 @@ function handleBayStateQuickControl() {
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
+  padding: 10px 15px 4px;
 }
 
 .ds-tc-head-main {
@@ -844,10 +847,10 @@ function handleBayStateQuickControl() {
 }
 
 .ds-tc-desc {
-  padding: 9px 11px;
+  padding: 10px 12px;
   border-radius: var(--ds-radius-control, 8px);
-  border: 1px solid var(--tc-border);
-  background: var(--tc-surface);
+  border: 1px solid color-mix(in srgb, var(--tc-danger) 20%, var(--tc-border));
+  background: color-mix(in srgb, var(--tc-danger) 4%, var(--tc-surface));
 }
 
 .ds-tc-desc p {
@@ -949,16 +952,15 @@ function handleBayStateQuickControl() {
   box-shadow: 0 0 0 2px var(--ds-accent-soft, rgba(37, 99, 235, 0.14));
 }
 
-/* 操作按钮区：吸底固定，不随中间详情滚动 */
+/* 操作按钮区：吸底固定，分层区分辅助操作 / 演练纠偏 / 主处置 / 锁定门禁 */
 .ds-tc-actions {
   flex: none;
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  padding-top: 6px;
-  padding-bottom: 2px;
+  gap: 8px;
+  padding: 10px 15px 12px;
   border-top: 1px solid var(--tc-border);
-  background: var(--tc-surface);
+  background: var(--tc-subtle);
 }
 
 .ds-tc-act-row {
@@ -966,6 +968,11 @@ function handleBayStateQuickControl() {
   align-items: center;
   gap: 7px;
   flex-wrap: wrap;
+}
+
+.ds-tc-act-row.is-sub {
+  padding-bottom: 8px;
+  border-bottom: 1px dashed var(--tc-border-strong);
 }
 
 .ds-tc-act-row.is-main {
@@ -989,7 +996,20 @@ function handleBayStateQuickControl() {
   font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 140ms ease-out, border-color 140ms ease-out, transform 140ms ease-out;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out, transform 140ms ease-out, box-shadow 140ms ease-out;
+}
+
+.ds-tc-act-row.is-sub > .ds-tc-btn:not(.is-warn-outline) {
+  height: 29px;
+  background: transparent;
+  border-color: var(--tc-border);
+  color: var(--tc-text-2);
+}
+
+.ds-tc-act-row.is-sub > .ds-tc-btn:not(.is-warn-outline):hover:not(:disabled) {
+  background: var(--tc-subtle);
+  border-color: var(--tc-border-strong);
+  color: var(--tc-text-1);
 }
 
 .ds-tc-btn:hover:not(:disabled) {
@@ -1001,14 +1021,19 @@ function handleBayStateQuickControl() {
 }
 
 .ds-tc-btn:disabled {
-  opacity: 0.46;
+  background: var(--tc-subtle);
+  border-color: var(--tc-border);
+  color: var(--tc-text-3);
+  box-shadow: none;
+  opacity: 0.82;
   cursor: not-allowed;
 }
 
 .ds-tc-btn.is-primary {
-  border-color: var(--tc-accent);
+  border-color: transparent;
   background: var(--tc-accent);
   color: var(--ds-on-accent, #ffffff);
+  box-shadow: 0 3px 10px color-mix(in srgb, var(--tc-accent) 28%, transparent);
 }
 
 .ds-tc-btn.is-primary:hover:not(:disabled) {
@@ -1016,7 +1041,7 @@ function handleBayStateQuickControl() {
 }
 
 .ds-tc-btn.is-accent-outline {
-  border-color: color-mix(in srgb, var(--tc-accent) 40%, transparent);
+  border-color: color-mix(in srgb, var(--tc-accent) 36%, transparent);
   color: var(--tc-accent);
 }
 
@@ -1025,19 +1050,32 @@ function handleBayStateQuickControl() {
 }
 
 .ds-tc-btn.is-warn-outline {
-  border-color: color-mix(in srgb, var(--tc-warn) 44%, transparent);
+  border: 1.5px dashed color-mix(in srgb, var(--tc-warn) 72%, transparent);
+  background: var(--ds-warn-soft, rgba(217, 119, 6, 0.1));
   color: var(--tc-warn);
 }
 
+.ds-tc-btn.is-warn-outline:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--tc-warn) 18%, var(--tc-surface));
+  border-color: var(--tc-warn);
+}
+
 .ds-tc-btn.is-ok:not(:disabled) {
-  border-color: color-mix(in srgb, var(--tc-ok) 45%, transparent);
-  background: var(--ds-ok-soft, rgba(22, 163, 74, 0.1));
-  color: var(--tc-ok);
+  border-color: transparent;
+  background: var(--tc-ok);
+  color: #ffffff;
+  box-shadow: 0 3px 10px color-mix(in srgb, var(--tc-ok) 28%, transparent);
 }
 
 .ds-tc-btn.is-ok:hover:not(:disabled) {
-  background: var(--tc-ok);
-  color: #ffffff;
+  filter: brightness(0.94);
+}
+
+.ds-tc-btn.is-ok:disabled {
+  background: var(--tc-subtle);
+  border-color: var(--tc-border);
+  color: var(--tc-text-3);
+  box-shadow: none;
 }
 
 /* 空态 */

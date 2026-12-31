@@ -123,3 +123,32 @@ test('N-1 推演纯只读无推送副作用且支持原始站点估算', () => {
   assert.equal(normalizeBayCode('dc4'), 'DC-04')
   assert.equal(normalizeBayCode('A-7'), 'AC-07')
 })
+
+test('N-1 推演接入 stationLoads 真实路网负荷后，高负荷邻站不再因 50% 模拟兜底误报免排队', () => {
+  const crowdedNear = northStation('crowded-near', '高负荷近站', 600, { dcGuns: 6, acGuns: 0 })
+  const smoothFar = northStation('smooth-far', '低负荷远站', 1200, { dcGuns: 6, acGuns: 0 })
+  const hourly = Array(24).fill(10)
+  const stationLoads = {
+    source: 'network',
+    sourceLabel: '10 分钟路网分配 · 时段负荷',
+    timePeriod: 'morning',
+    byId: new Map([
+      ['crowded-near', { stationId: 'crowded-near', loadPct: 98, capacityVehicles: 12, allocatedVehicles: 11.76, hourlyCapacityVehicles: hourly }],
+      ['smooth-far', { stationId: 'smooth-far', loadPct: 20, capacityVehicles: 12, allocatedVehicles: 2.4, hourlyCapacityVehicles: hourly }],
+    ]),
+  }
+
+  const result = simulateStationOutageBackup(sourceStation, [crowdedNear, smoothFar], {
+    dayType: 'weekday',
+    activeHour: 9,
+    stationLoads,
+    now: 0,
+  })
+
+  const crowded = result.find(c => c.id === 'crowded-near')
+  const smooth = result.find(c => c.id === 'smooth-far')
+  assert.ok(crowded && smooth)
+  assert.ok(crowded.wait > 0, `高负荷邻站应需排队，实际 wait=${crowded.wait}`)
+  assert.equal(smooth.wait, 0, '低负荷邻站应保持免排队')
+  assert.equal(result[0].id, 'smooth-far', '低负荷邻站广义耗时应优于高负荷近站')
+})

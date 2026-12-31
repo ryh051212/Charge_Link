@@ -11,7 +11,7 @@ import { QUEUE_STEP, simulateStationDay, stationSnapshot } from './city3dQueue.j
 import {
   getStationLockedBays,
   normalizeBayCode,
-} from '../../service/composables/useMobileCollabState.js'
+} from '../../service/models/mobileCollabHelpers.js'
 
 import { stationPadSize, STATION_BAYS_PER_PAGE } from './city3dPlacement.js'
 

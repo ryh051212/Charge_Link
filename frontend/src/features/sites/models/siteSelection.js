@@ -16,373 +16,63 @@ import {
   scaleStationMinutesByGrid,
 } from '../../service/models/twoStepAccess.js'
 
-export const FIXED_SITE_TRAVEL_LIMIT_MIN = 10
-// 配变设计同时率（电力/配变 kVA 核算口径）；与 serviceCapacity.js 的单枪有效利用率 DEFAULT_UTILIZATION_FACTOR (0.65) 职责区分。
-export const GRID_SIMULTANEITY_FACTOR = 0.6
-export const DISTRICT_ALL_ZONE_ID = 'district_all'
-export const DEFAULT_SITING_MODE = 'capacity_gap'
+import {
+  CHECKLIST_DIMENSIONS,
+  CHECKLIST_STATUS_CYCLE,
+  CHECKLIST_STATUS_META,
+  DISTRICT_ALL_ZONE_ID,
+  FIXED_SITE_TRAVEL_LIMIT_MIN,
+  GRID_SIMULTANEITY_FACTOR,
+  SITE_GAP_TIER_META,
+} from './siteConstants.js'
+import {
+  approxMetersBetween,
+  computeStationConfigMetrics,
+  estimateCandidateCapexBreakdown,
+  estimateCandidateLandEconomics,
+  findNearbyParkingCarriers,
+  findNearestSubstationInfo,
+  roundTo,
+} from './siteEconomics.js'
 
-export const SITING_MODE_OPTIONS = [
-  { key: 'capacity_gap', label: '供需能力缺口（E2SFCA）', shortLabel: '能力缺口' },
-  { key: 'geometry_reliability', label: '车程与可靠度（对照）', shortLabel: '车程对照' },
-]
-
-export const SITE_MAP_MODES = [
-  { key: 'demand_gap', label: '供需缺口' },
-  { key: 'blank_spots', label: '可建空间' },
-  { key: 'coverage_gain', label: '覆盖收益' },
-]
-
-export const SITE_GAP_TIER_META = {
-  critical_blank: {
-    key: 'critical_blank',
-    gClass: 'G1',
-    label: 'G1 · 高需纯盲区',
-    shortLabel: 'G1 补盲',
-    desc: '高需求且 10 分钟无可达在服站（Sat = 0）',
-    fill: '#ea580c',
-    stroke: '#c2410c',
-  },
-  underserved: {
-    key: 'underserved',
-    gClass: 'G2',
-    label: 'G2 · 高需低供',
-    shortLabel: 'G2 扩容',
-    desc: '高需求且有可达站，但保障率 Sat < 60%',
-    fill: '#f59e0b',
-    stroke: '#b45309',
-  },
-  low_demand_blank: {
-    key: 'low_demand_blank',
-    gClass: 'G3',
-    label: 'G3 · 低需纯盲区',
-    shortLabel: 'G3 远郊',
-    desc: '超出 10 分钟但当前需求偏低',
-    fill: '#94a3b8',
-    stroke: '#64748b',
-  },
-  served: {
-    key: 'served',
-    gClass: 'G4/G5',
-    label: 'G4/G5 · 供需达标',
-    shortLabel: '供需达标',
-    desc: '10 分钟内可达且供需基本平衡或充裕',
-    fill: '#34d399',
-    stroke: '#059669',
-  },
-  missing: {
-    key: 'missing',
-    gClass: 'G0',
-    label: 'G0 · 缺失待核',
-    shortLabel: 'G0 待核',
-    desc: '需求或关键供给字段缺失（null ≠ 0）',
-    fill: '#e2e8f0',
-    stroke: '#64748b',
-  },
-}
-
-export const STATION_TIER_OPTIONS = [
-  {
-    key: 'micro',
-    label: '微型便民站',
-    badge: '社区补盲',
-    chargeMode: 'dc',
-    defaultGunCount: 4,
-    defaultGunPowerKw: 60,
-    minAreaM2: 150,
-    desc: '4 枪 · 60 kW 直流快充，适合支路与小型停车场',
-  },
-  {
-    key: 'standard',
-    label: '标准中型站',
-    badge: '片区主力',
-    chargeMode: 'dc',
-    defaultGunCount: 10,
-    defaultGunPowerKw: 120,
-    minAreaM2: 380,
-    desc: '10 枪 · 120 kW 双枪快充，适合主次干道与公共停车场',
-  },
-  {
-    key: 'hub',
-    label: '大型枢纽超充站',
-    badge: '商圈超充',
-    chargeMode: 'dc',
-    defaultGunCount: 20,
-    defaultGunPowerKw: 240,
-    minAreaM2: 800,
-    desc: '20 枪 · 240 kW 超充矩阵，适合商圈枢纽与高需片区',
-  },
-  {
-    key: 'ac_community',
-    label: '社区交流慢充站',
-    badge: '慢充刚需',
-    chargeMode: 'ac',
-    defaultGunCount: 12,
-    defaultGunPowerKw: 7,
-    minAreaM2: 200,
-    desc: '12 枪 · 7 kW 交流慢充，面向无快充口微电与居住/办公长停',
-  },
-  {
-    key: 'mixed_standard',
-    label: '交直流混合站',
-    badge: '快慢兼顾',
-    chargeMode: 'mixed',
-    defaultGunCount: 12,
-    defaultGunPowerKw: 120,
-    minAreaM2: 420,
-    desc: '6 快充（120 kW）+ 6 慢充（7 kW），兼顾临停快充与无快充口车辆',
-  },
-]
-
-export const STATION_POWER_OPTIONS = [7, 60, 120, 180, 240]
-export const SITE_SEARCH_RADIUS_OPTIONS = [600, 1000, 1500, 2000]
-export const DEFAULT_SITE_SEARCH_RADIUS_M = 1000
-export const SITE_ROAD_CORRIDOR_OPTIONS = [70, 95, 140, 180]
-export const DEFAULT_SITE_ROAD_CORRIDOR_M = 95
-export const SITE_STATION_CLEARANCE_OPTIONS = [150, 200, 300, 400]
-export const DEFAULT_SITE_STATION_CLEARANCE_M = 200
-export const SITE_LAND_PRICE_CAP_OPTIONS = [
-  { value: null, label: '不限' },
-  { value: 1800, label: '≤1800' },
-  { value: 2200, label: '≤2200' },
-  { value: 2600, label: '≤2600' },
-  { value: 3000, label: '≤3000' },
-]
-export const SITE_BUDGET_CAP_OPTIONS = [
-  { value: null, label: '不限' },
-  { value: 180, label: '≤180万' },
-  { value: 300, label: '≤300万' },
-  { value: 450, label: '≤450万' },
-]
-export const SITE_TRANSFORMER_CAP_OPTIONS = [
-  { value: null, label: '不限' },
-  { value: 1000, label: '≤1000kVA' },
-  { value: 1600, label: '≤1600kVA' },
-  { value: 2500, label: '≤2500kVA' },
-]
-export const SITE_QUEUE_CAP_OPTIONS = [
-  { value: null, label: '不限' },
-  { value: 5, label: '≤5分' },
-  { value: 8, label: '≤8分' },
-  { value: 12, label: '≤12分' },
-]
-export const LAND_ACQUISITION_MODES = [
-  { key: 'coop', label: '合作分成', capexFactor: 0.08, revSharePct: 0.15, annualRentPerGunWan: 0 },
-  { key: 'lease', label: '年租金', capexFactor: 0.05, revSharePct: 0, annualRentPerGunWan: 0.28 },
-  { key: 'buy', label: '自建购地', capexFactor: 1.0, revSharePct: 0, annualRentPerGunWan: 0 },
-]
-export const LINE_COST_WAN_PER_KM = 22
-export const CIVIL_COST_WAN_PER_GUN = 1.5
-
-// 国家及行业电动汽车充电站建设硬性规范摘要（供新增选址「?」规范弹窗查阅）
-export const NATIONAL_SITE_MANDATORY_RULES = [
-  {
-    code: 'GB/T 50966-2024',
-    title: '消防安全与安全退距红线',
-    tag: '一票否决',
-    tone: 'danger',
-    points: [
-      '严禁贴临甲/乙类火灾危险性厂房、加油加气站及危化品储罐，需严格满足规范防火间距。',
-      '充电区周边须保留完整消防车通道与安全疏散出口，不得占用建筑防火间距及消防登高面。',
-      '场内须配置相应等级灭火器材与急停断电装置，电池热失控风险区与主体建筑保持安全退距（≥8–16m）。',
-    ],
-  },
-  {
-    code: '遥感基底 + GB/T 50966',
-    title: '建筑、水体与居住区用地底线',
-    tag: '空间刚性',
-    tone: 'primary',
-    points: [
-      '基于遥感影像与三维建筑底图，自动剔除既有建筑物本体、河湖水体、铁路/军事/墓园红线及加油加气站 50m 安全范围。',
-      '居住区内部严禁建设标准中型站与大型枢纽超充站（系统已按站型自动避让居住区地块与小区核心）；仅微型便民站允许在社区边缘配建。',
-      '单枪标准车位与回转通道须满足最小净面积：微型站 ≥150㎡、标准中型站 ≥380㎡、大型超充站 ≥800㎡。',
-    ],
-  },
-  {
-    code: 'CJJ 37 / 交通接入',
-    title: '道路开口与交通微循环约束',
-    tag: '交通准入',
-    tone: 'amber',
-    points: [
-      '严禁在高速公路、城市快速路主线直接开口接入，应优先利用城市次干路、支路或公共停车场内部通道。',
-      '主干道旁建站须实行“右进右出”并预留 ≥15–25m 进站蓄车缓冲段，避免排队溢出引发主路拥堵。',
-      '建议避开高峰严重拥堵瓶颈路段（TTI > 1.9），提升车主实际 10 分钟可达性。',
-    ],
-  },
-  {
-    code: 'GB 50052 / 配电标准',
-    title: '供配电容量、电能质量与防重复建设',
-    tag: '电网与集约',
-    tone: 'emerald',
-    points: [
-      '按总装机功率 × 同时系数（0.60）÷ 功率因数（≥0.90）核算所需配变容量（kVA），大功率超充须核验 10kV 线路余量。',
-      '控制充电桩谐波畸变率并落实防雷接地保护，避免对邻近居民台区造成过载冲击。',
-      '结合既有公开站避让半径（默认 200m）防止局部低效重复建设，优先向高需低供空白片区倾斜。',
-    ],
-  },
-]
-
-// 缓冲区可建区展示形态：默认规划底图（仿 Atlas 清爽底图），支持按需切卫星与 3D 地形
-export const SITE_CONTOUR_VIEW_MODES = [
-  { key: 'vector', label: '规划底图' },
-  { key: 'satellite', label: '实景卫星' },
-  { key: 'terrain3d', label: '3D 地形' },
-]
-
-export const CANDIDATE_FILTER_OPTIONS = [
-  { key: 'all_buildable', label: '全部可建' },
-  { key: 'high_demand_low_supply', label: '高需求低供给' },
-  { key: 'high_value_land', label: '地价高性价比' },
-  { key: 'meets_construction', label: '满足建设' },
-]
-
-const STANDARD_TRANSFORMER_KVA = [100, 160, 200, 250, 315, 400, 500, 630, 800, 1000, 1250, 1600, 2000, 2500, 3150, 4000]
-const ZONE_BASE_LAND_PRICE_PER_M2 = {
-  zone_center: 3450,
-  zone_east: 2950,
-  zone_south: 2250,
-  zone_north: 1950,
-  zone_west: 1580,
-}
-const WEIDU_CORE_LNG = 113.822
-const WEIDU_CORE_LAT = 34.034
-
-// 选定站点后，基于真实高德 POI 查询周边地上公共停车场与地下车库/地下室载体（仅作选后查勘参考，不作前置过滤约束）
-export function findNearbyParkingCarriers(coordsWgs84, rawPoisGeojson, radiusM = 450) {
-  const empty = {
-    searchRadiusM: radiusM,
-    surfaceParkings: [],
-    undergroundParkings: [],
-    surfaceCount: 0,
-    undergroundCount: 0,
-    osmParkingCount: 0,
-  }
-  if (!Array.isArray(coordsWgs84) || coordsWgs84.length < 2) return empty
-  const features = rawPoisGeojson?.features || []
-  if (features.length === 0) return empty
-
-  const [lng0, lat0] = coordsWgs84
-  const cosLat = Math.cos((lat0 * Math.PI) / 180)
-  const surface = []
-  const underground = []
-
-  for (const feat of features) {
-    const props = feat?.properties || {}
-    const coords = feat?.geometry?.coordinates
-    if (!Array.isArray(coords) || coords.length < 2) continue
-    const rawCat = String(props.raw_category || '')
-    const name = String(props.name || '')
-    if (!rawCat.includes('停车场') && !name.includes('停车场') && !name.includes('地下车库')) continue
-
-    const dx = (coords[0] - lng0) * 111320 * cosLat
-    const dy = (coords[1] - lat0) * 111320
-    const distM = Math.round(Math.hypot(dx, dy))
-    if (distM > radiusM) continue
-
-    const isUnderground = name.includes('地下') || rawCat.includes('地下')
-    const item = {
-      id: String(props.id || props.source_id || `${name}_${distM}`),
-      name: name || (isUnderground ? '地下停车场' : '公共停车场'),
-      address: String(props.address || ''),
-      distM,
-      kind: isUnderground ? 'underground' : 'surface',
-      coordinates: coords,
-    }
-    if (isUnderground) underground.push(item)
-    else surface.push(item)
-  }
-
-  surface.sort((a, b) => a.distM - b.distM)
-  underground.sort((a, b) => a.distM - b.distM)
-
-  return {
-    searchRadiusM: radiusM,
-    surfaceParkings: surface.slice(0, 4),
-    undergroundParkings: underground.slice(0, 4),
-    surfaceCount: surface.length,
-    undergroundCount: underground.length,
-    osmParkingCount: 0,
-  }
-}
-
-// 根据站点等级、充电枪数与单枪额定功率计算装机规模、S04 口径配变参考容量、建议场地面积与设备参考投入
-export function computeStationConfigMetrics(raw = {}) {
-  const preset = STATION_TIER_OPTIONS.find(t => t.key === raw?.tier) || STATION_TIER_OPTIONS[1]
-  const gunCount = Math.max(2, Math.min(32, Math.round(Number(raw?.gunCount) || preset.defaultGunCount)))
-  const rawPower = Number(raw?.gunPowerKw) || preset.defaultGunPowerKw
-  const chargeMode = preset.chargeMode || 'dc'
-  const allowedPowers = chargeMode === 'ac' ? [7] : [60, 120, 180, 240]
-  const gunPowerKw = allowedPowers.reduce((best, cur) => (
-    Math.abs(cur - rawPower) < Math.abs(best - rawPower) ? cur : best
-  ), preset.defaultGunPowerKw)
-
-  const dcGunCount = chargeMode === 'ac' ? 0 : (chargeMode === 'mixed' ? Math.ceil(gunCount / 2) : gunCount)
-  const acGunCount = chargeMode === 'ac' ? gunCount : (chargeMode === 'mixed' ? Math.floor(gunCount / 2) : 0)
-  const totalPowerKw = dcGunCount * gunPowerKw + acGunCount * 7
-  const rawKva = (totalPowerKw * GRID_SIMULTANEITY_FACTOR) / 0.9
-  const transformerKva = STANDARD_TRANSFORMER_KVA.find(v => v >= rawKva) || Math.ceil(rawKva / 500) * 500
-  const requiredAreaM2 = Math.max(preset.minAreaM2, Math.round(gunCount * 32 + 40))
-  const unitDcCostWan = gunPowerKw <= 60 ? 4.2 : (gunPowerKw <= 120 ? 7.2 : (gunPowerKw <= 180 ? 9.8 : 12.8))
-  const unitAcCostWan = 0.65
-  const equipmentCostWan = roundTo(dcGunCount * unitDcCostWan + acGunCount * unitAcCostWan + transformerKva * 0.032, 1)
-
-  return {
-    tier: preset.key,
-    tierLabel: preset.label,
-    chargeMode,
-    gunCount,
-    dcGunCount,
-    acGunCount,
-    gunPowerKw,
-    totalPowerKw,
-    transformerKva,
-    requiredAreaM2,
-    equipmentCostWan,
-  }
-}
-
-function approxKmToWeiduCore(coords) {
-  if (!Array.isArray(coords) || coords.length < 2) return 3
-  const dx = (coords[0] - WEIDU_CORE_LNG) * 92.2
-  const dy = (coords[1] - WEIDU_CORE_LAT) * 111.2
-  return Math.hypot(dx, dy)
-}
-
-// 统一估算任意候选场地的透明情景参考地价（元/㎡）与地价性价比标签（若已有后端轮廓估值则直接沿用）
-export function estimateCandidateLandEconomics(candidate, gridDetail = null) {
-  if (typeof candidate?.estimatedLandPricePerM2 === 'number' && Number.isFinite(candidate.estimatedLandPricePerM2)) {
-    return {
-      estimatedLandPricePerM2: candidate.estimatedLandPricePerM2,
-      landPriceTier: candidate.landPriceTier || (candidate.estimatedLandPricePerM2 <= 2000 ? '偏低' : (candidate.estimatedLandPricePerM2 <= 2750 ? '适中' : '偏高')),
-      costPerformanceLabel: candidate.costPerformanceLabel || (candidate.estimatedLandPricePerM2 <= 2350 ? '地价高性价比' : '性价比适中'),
-      landUseContext: candidate.landUseContext || gridDetail?.dominantZone || '综合用地',
-    }
-  }
-  const basePrice = ZONE_BASE_LAND_PRICE_PER_M2[candidate?.zoneId] ?? 2150
-  const distKm = approxKmToWeiduCore(candidate?.coordinates)
-  const distFactor = Math.max(0.86, Math.min(1.12, 1.12 - distKm * 0.045))
-  const roadDist = typeof candidate?.snapDistM === 'number' ? candidate.snapDistM : 85
-  const roadFactor = roadDist <= 65 ? 1.04 : (roadDist <= 140 ? 1.0 : 0.94)
-  const hasParking = candidate?.sourceType === 'amap_parking_poi' || Boolean(candidate?.nearbyParking)
-  const parkingFactor = hasParking ? 0.86 : 1.0
-  const landUseContext = gridDetail?.dominantZone || (hasParking ? '公共停车设施' : '综合用地')
-  const useFactor = String(landUseContext).includes('商') ? 1.08 : (String(landUseContext).includes('郊') ? 0.9 : 1.0)
-
-  const estimatedLandPricePerM2 = Math.round((basePrice * distFactor * roadFactor * parkingFactor * useFactor) / 50) * 50
-  const landPriceTier = estimatedLandPricePerM2 <= 2000
-    ? '偏低'
-    : (estimatedLandPricePerM2 <= 2750 ? '适中' : '偏高')
-  const costPerformanceLabel = (estimatedLandPricePerM2 <= 2150 || (hasParking && estimatedLandPricePerM2 <= 2650))
-    ? '地价高性价比'
-    : (estimatedLandPricePerM2 >= 3100 && !hasParking ? '地价偏高' : '性价比适中')
-
-  return {
-    estimatedLandPricePerM2,
-    landPriceTier,
-    costPerformanceLabel,
-    landUseContext,
-  }
-}
+export {
+  CANDIDATE_FILTER_OPTIONS,
+  CHECKLIST_DIMENSIONS,
+  CHECKLIST_STATUS_CYCLE,
+  CHECKLIST_STATUS_META,
+  CIVIL_COST_WAN_PER_GUN,
+  DEFAULT_SITE_ROAD_CORRIDOR_M,
+  DEFAULT_SITE_SEARCH_RADIUS_M,
+  DEFAULT_SITE_STATION_CLEARANCE_M,
+  DEFAULT_SITING_MODE,
+  DISTRICT_ALL_ZONE_ID,
+  FIXED_SITE_TRAVEL_LIMIT_MIN,
+  GRID_SIMULTANEITY_FACTOR,
+  LAND_ACQUISITION_MODES,
+  LINE_COST_WAN_PER_KM,
+  NATIONAL_SITE_MANDATORY_RULES,
+  SITE_BUDGET_CAP_OPTIONS,
+  SITE_CONTOUR_VIEW_MODES,
+  SITE_GAP_TIER_META,
+  SITE_HEX_COLORS,
+  SITE_LAND_PRICE_CAP_OPTIONS,
+  SITE_MAP_MODES,
+  SITE_QUEUE_CAP_OPTIONS,
+  SITE_ROAD_CORRIDOR_OPTIONS,
+  SITE_SEARCH_RADIUS_OPTIONS,
+  SITE_STATION_CLEARANCE_OPTIONS,
+  SITE_TRANSFORMER_CAP_OPTIONS,
+  SITING_MODE_OPTIONS,
+  STATION_POWER_OPTIONS,
+  STATION_TIER_OPTIONS,
+} from './siteConstants.js'
+export {
+  computeStationConfigMetrics,
+  estimateCandidateCapexBreakdown,
+  estimateCandidateLandEconomics,
+  findNearbyParkingCarriers,
+  findNearestSubstationInfo,
+} from './siteEconomics.js'
 
 // 结合五类 G 分型、快慢充短板结构、周边可达既有站配变受限比例（powerLimitFactor）与 21 座变电站距离，给出工程落地建议
 export function buildSubstationActionRecommendation({
@@ -613,84 +303,10 @@ export function enrichCandidatesWithPlanningSignals({
   })
 }
 
-export const CHECKLIST_DIMENSIONS = [
-  { key: 'parking', label: '停车条件', description: '车位与充电位布置', defaultPendingLabel: '待踏勘' },
-  { key: 'land', label: '产权与用地', description: '使用权与建设许可', defaultPendingLabel: '待核验' },
-  { key: 'roadAccess', label: '道路接入', description: '入口位置与车辆进出', defaultPendingLabel: '待核验' },
-  { key: 'power', label: '配电条件', description: '容量与接入位置', defaultPendingLabel: '待核验' },
-]
-
-export const CHECKLIST_STATUS_CYCLE = ['pending', 'passed', 'blocked']
-
-export const CHECKLIST_STATUS_META = {
-  pending: { key: 'pending', label: '待核验', tone: 'amber' },
-  passed: { key: 'passed', label: '已满足', tone: 'teal' },
-  blocked: { key: 'blocked', label: '受限', tone: 'red' },
-}
-
-export const SITE_HEX_COLORS = {
-  existing_covered: {
-    fill: '#a7d7c5',
-    fillOpacity: 0.72,
-    stroke: '#46826d',
-    strokeWidth: 1.4,
-    labelColor: '#134e4a',
-  },
-  newly_covered: {
-    fill: '#7ea8f8',
-    fillOpacity: 0.78,
-    stroke: '#2563eb',
-    strokeWidth: 1.8,
-    labelColor: '#1e3a8a',
-  },
-  uncovered: {
-    fill: '#edd59f',
-    fillOpacity: 0.74,
-    stroke: '#b07d2b',
-    strokeWidth: 1.5,
-    labelColor: '#713f12',
-  },
-  dimmed_covered: {
-    fill: '#e2e8f0',
-    fillOpacity: 0.34,
-    stroke: '#94a3b8',
-    strokeWidth: 0.9,
-    labelColor: '#64748b',
-  },
-  gap_highlight: {
-    fill: '#f5c26b',
-    fillOpacity: 0.82,
-    stroke: '#b45309',
-    strokeWidth: 1.8,
-    labelColor: '#78350f',
-  },
-  candidate_context: {
-    fill: '#cbd5e1',
-    fillOpacity: 0.28,
-    stroke: '#64748b',
-    strokeWidth: 1.0,
-    labelColor: '#334155',
-  },
-  // 非当前分析片区的暗淡样式（按要求保持可见不可隐藏，低饱和冷雾灰）
-  inactive_zone: {
-    fill: '#cbd5e1',
-    fillOpacity: 0.24,
-    stroke: '#94a3b8',
-    strokeWidth: 0.85,
-    labelColor: '#64748b',
-  },
-}
-
 function toNonNegativeFiniteOrNull(value) {
   if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null
   const num = Number(value)
   return Number.isFinite(num) && num >= 0 ? num : null
-}
-
-function roundTo(value, digits = 1) {
-  if (!Number.isFinite(value)) return 0
-  const factor = 10 ** digits
-  return Math.round(value * factor) / factor
 }
 
 // 将模块一需求快照（detailsByGridId Map 或 byGridId 字典）映射到目标网格 ID；
@@ -1666,77 +1282,6 @@ export function evaluateSitePlan({
     existingGridSharePct,
     newlyGridSharePct,
     gridStates,
-  }
-}
-
-export function findNearestSubstationInfo(coordinates, substations = []) {
-  if (!Array.isArray(coordinates) || coordinates.length < 2) return null
-  const list = Array.isArray(substations)
-    ? substations
-    : (Array.isArray(substations?.features) ? substations.features : [])
-  if (list.length === 0) return null
-
-  let best = null
-  for (const item of list) {
-    const coords = Array.isArray(item)
-      ? item
-      : (item?.geometry?.coordinates || item?.coordinates)
-    if (!Array.isArray(coords) || coords.length < 2) continue
-    const distM = approxMetersBetween(coordinates, coords)
-    if (!Number.isFinite(distM)) continue
-    if (!best || distM < best.distM) {
-      const props = item?.properties || item || {}
-      const kv = Number(props.voltage_kv_max) || null
-      const kvText = kv ? `${kv}kV` : '10kV+'
-      const roadHint = typeof props.nearest_roads_hint === 'string'
-        ? props.nearest_roads_hint.split('、')[0]
-        : ''
-      const name = props.name || (roadHint ? `${kvText} 变电站（${roadHint}）` : `${kvText} 变电站`)
-      best = {
-        name,
-        voltageKv: kv,
-        coordinates: [Number(coords[0]), Number(coords[1])],
-        distM: Math.round(distM),
-        distKm: roundTo(distM / 1000, 2),
-      }
-    }
-  }
-  if (!best) return null
-  return {
-    ...best,
-    lineCostWan: roundTo(Math.max(4, best.distKm * LINE_COST_WAN_PER_KM), 1),
-  }
-}
-
-/** 统一计算单站 5 项 CAPEX 明细，供求解器预算约束与建后回本看板共用。 */
-export function estimateCandidateCapexBreakdown({
-  candidate,
-  stationConfig = null,
-  landMode = 'coop',
-  substations = [],
-} = {}) {
-  const cfg = computeStationConfigMetrics(candidate?.stationConfig || stationConfig || {})
-  const landEcon = estimateCandidateLandEconomics(candidate)
-  const modeMeta = LAND_ACQUISITION_MODES.find(m => m.key === landMode) || LAND_ACQUISITION_MODES[0]
-  const nearestSubstation = findNearestSubstationInfo(candidate?.coordinates, substations)
-
-  // 统一与 computeStationConfigMetrics 使用 0.032 万/kVA 配变单价，确保设备费 = 桩体 + 配变精确守恒
-  const transformerCostWan = roundTo(cfg.transformerKva * 0.032, 1)
-  const gunEquipWan = roundTo(Math.max(0, cfg.equipmentCostWan - transformerCostWan), 1)
-  const lineCostWan = nearestSubstation ? nearestSubstation.lineCostWan : 16.5
-  const civilCostWan = roundTo(cfg.gunCount * CIVIL_COST_WAN_PER_GUN, 1)
-  const landCapexWan = roundTo((cfg.requiredAreaM2 * landEcon.estimatedLandPricePerM2 * modeMeta.capexFactor) / 10000, 1)
-  const capexWan = roundTo(gunEquipWan + transformerCostWan + lineCostWan + civilCostWan + landCapexWan, 1)
-
-  return {
-    cfg,
-    nearestSubstation,
-    gunEquipWan,
-    transformerCostWan,
-    lineCostWan,
-    civilCostWan,
-    landCapexWan,
-    capexWan,
   }
 }
 
@@ -2937,16 +2482,6 @@ export function buildSiteExportPayload({
       verification: evaluateCandidateVerification(cand, checklistByCandidateId?.[cand.id]),
     })),
   }
-}
-
-const METERS_PER_DEG_LAT = (Math.PI * 6371008.8) / 180
-
-function approxMetersBetween(a, b) {
-  if (!Array.isArray(a) || !Array.isArray(b) || a.length < 2 || b.length < 2) return Infinity
-  const midLatRad = (((a[1] + b[1]) / 2) * Math.PI) / 180
-  const dx = (a[0] - b[0]) * METERS_PER_DEG_LAT * Math.max(0.1, Math.cos(midLatRad))
-  const dy = (a[1] - b[1]) * METERS_PER_DEG_LAT
-  return Math.hypot(dx, dy)
 }
 
 function extractFeatureCenterWgs84(feature) {
