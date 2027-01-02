@@ -1,11 +1,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 
 import {
   buildSite3dDispatchPayload,
   buildSite3dExplorationCopyText,
   SITE_3D_SURVEY_CHECKLIST_OPTIONS,
 } from '../../frontend/src/features/sites/models/site3dDispatch.js'
+
+const readFrontend = rel => readFileSync(new URL(`../../frontend/src/${rel}`, import.meta.url), 'utf8')
 
 test('3D 派单拒绝仅姓名、空 ID、跨角色和未启用人员', () => {
   const active = { staff_id: 'stf_1', display_name: '测试员', role: 'survey', status: 'active' }
@@ -121,4 +124,83 @@ test('buildSite3dExplorationCopyText 输出完整可转发勘探核验文案', (
   })
   assert.match(leeText, /派驻人员：李工（运维协同）/)
   assert.doesNotMatch(leeText, /）（/)
+})
+
+test('buildSite3dDispatchPayload 兼容 chargeMode 交直流/混合站型与约束参数透传（null ≠ 0）', () => {
+  const staff = { staff_id: 'stf_3', role: 'survey', status: 'active', display_name: '赵工' }
+
+  const acPayload = buildSite3dDispatchPayload({
+    candidate: { id: 'c_ac', code: 'P3', shortName: '老旧小区慢充点', coordinates: [113.84, 34.03] },
+    stationConfig: { tier: 'ac_community', tierLabel: '社区慢充站', chargeMode: 'ac', gunCount: 8, gunPowerKw: 7 },
+    landMode: 'coop',
+    maxBudgetWan: 120,
+    maxTransformerKva: null,
+    maxQueueMinutes: 0,
+    staff,
+  })
+  assert.equal(acPayload.planned_dc, 0)
+  assert.equal(acPayload.planned_ac, 8)
+  assert.equal(acPayload.spatial_snapshot.stationTier, 'ac_community')
+  assert.equal(acPayload.spatial_snapshot.landMode, 'coop')
+  assert.equal(acPayload.spatial_snapshot.maxBudgetWan, 120)
+  assert.equal(acPayload.spatial_snapshot.maxTransformerKva, null)
+  assert.equal(acPayload.spatial_snapshot.maxQueueMinutes, 0)
+  assert.match(acPayload.pc_note, /社区慢充站/)
+  assert.match(acPayload.pc_note, /预算≤120万/)
+
+  const mixedPayload = buildSite3dDispatchPayload({
+    candidate: { id: 'c_mix', code: 'P4', shortName: '综合站', coordinates: [113.85, 34.04] },
+    stationConfig: { tier: 'mixed_standard', chargeMode: 'mixed', gunCount: 10, dcGuns: 6, acGuns: 4, gunPowerKw: 120 },
+    staff,
+  })
+  assert.equal(mixedPayload.planned_dc, 6)
+  assert.equal(mixedPayload.planned_ac, 4)
+})
+
+test('新增选址流程与 3D 入口收口：删顶栏 3D、留底栏 3D、点位直达 3D 勘探→选参数→派发且低频项默认折叠', () => {
+  const topNav = readFrontend('shared/layout/TopNavBar.vue')
+  const appVue = readFrontend('App.vue')
+  const mapCard = readFrontend('features/map/components/DemandMapCard.vue')
+  const overlays = readFrontend('features/sites/components/SiteWorkspaceOverlays.vue')
+  const dock = readFrontend('features/sites/components/SiteBottomDock.vue')
+  const workspace = readFrontend('features/sites/composables/useSiteWorkspace.js')
+  const local3d = readFrontend('features/sites/components/SiteLocal3DModal.vue')
+  const params3d = readFrontend('features/sites/components/Site3dParamsPanel.vue')
+  const dispatchPop = readFrontend('features/sites/components/Site3dSurveyDispatchPopover.vue')
+
+  // 1. 顶部栏已删除 3D 切换入口，底部（地图右下角 + 选址底栏）保留 3D 入口与状态联动
+  assert.doesNotMatch(topNav, /emit\('toggle-3d'\)/)
+  assert.doesNotMatch(topNav, /切换 3D 城市实景模型/)
+  const topNavTag = appVue.match(/<TopNavBar\b[\s\S]*?\/>/)?.[0] || ''
+  assert.ok(topNavTag.length > 0, 'App.vue 应挂载 TopNavBar')
+  assert.doesNotMatch(topNavTag, /@toggle-3d=/)
+  assert.doesNotMatch(topNavTag, /:is3d-mode=/)
+  assert.match(mapCard, /class="felt-bottom-right-bar"[\s\S]*?@click="toggle3DMode"/)
+  assert.match(overlays, /:preview3d-open="state\.site3dPreviewOpen"/)
+  assert.match(overlays, /@open-3d-preview="state\.handleToggleSite3DPreview"/)
+  assert.match(dock, /class="dock-btn is-3d"[\s\S]*?:class="\{ 'is-active': props\.preview3dOpen \}"/)
+  assert.match(dock, /class="mini-action is-3d"[\s\S]*?:class="\{ 'is-active': props\.preview3dOpen \}"/)
+
+  // 2. 点击选址点位优先打开 3D 局部勘探，缓冲重扫保留 open3d: false 防误弹窗
+  const extractFn = (src, name) => src.match(new RegExp(`function ${name}\\b[\\s\\S]*?\\r?\\n  \\}`))?.[0] || ''
+  assert.match(extractFn(workspace, 'handleSelectSiteCandidate'), /site3dPreviewOpen\.value = true/)
+  assert.match(extractFn(workspace, 'handleFocusSiteCandidate'), /site3dPreviewOpen\.value = true/)
+  assert.match(extractFn(workspace, 'handleSelectContourRegion'), /site3dPreviewOpen\.value = true/)
+  const placeFn = workspace.match(/async function handlePlaceSiteInBuffer\b[\s\S]*?\r?\n  \}/)?.[0] || ''
+  assert.match(placeFn, /open3d = true/)
+  assert.match(placeFn, /site3dPreviewOpen\.value = true/)
+  assert.match(workspace, /open3d:\s*false/)
+
+  // 3. 3D 局部勘探默认展开核心参数与突出「派发踏勘任务」主按钮，并完整透传约束与资源清理
+  assert.match(local3d, /const leftParamsOpen = ref\(true\)/)
+  assert.match(local3d, /<span>派发踏勘任务<\/span>/)
+  assert.match(local3d, /@open-dispatch="openDispatchModal"/)
+  assert.match(local3d, /:max-budget-wan="props\.maxBudgetWan"[\s\S]*?@dispatched="handleSurveyDispatched"/)
+  assert.match(local3d, /onBeforeUnmount\([\s\S]*?disposeMap\(\)/)
+  assert.match(params3d, /@click="emit\('open-dispatch'\)"/)
+  assert.match(dispatchPop, /sd-param-strip/)
+
+  // 4. 底部看板算法对照与 5 项 CAPEX 细目默认收起
+  assert.match(dock, /const solverCompareOpen = ref\(false\)/)
+  assert.match(dock, /const capexDetailOpen = ref\(false\)/)
 })

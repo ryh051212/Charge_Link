@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
 import RubberSegment from '../../../shared/components/RubberSegment.vue'
 import { usePanelWidthResize } from '../../../shared/composables/usePanelWidthResize.js'
 import {
@@ -16,12 +16,11 @@ import {
   buildDistrictRoadCapabilitySummary,
   ROAD_CONGESTION_STATUS,
 } from '../models/serviceRoadNetwork.js'
-import { SERVICE_GRID_COVERAGE_METRICS } from '../models/serviceGridCoverage.js'
-import { SERVICE_MAP_MODES, SERVICE_STATION_STATUS } from '../models/serviceMap.js'
+import { SERVICE_STATION_STATUS } from '../models/serviceMap.js'
 import { applyServiceRestrictions } from '../models/serviceCapacity.js'
 import { stationLoadAtHour } from '../models/serviceStationLoad.js'
+import { SCORE_CHANNELS, scoreStations } from '../models/stationScoreModel.js'
 import { DEFAULT_TRAVEL_TIME_MIN } from '../models/serviceNav.js'
-import { AMAP_BASEMAP_OPTIONS } from '../../map/config/basemaps.js'
 
 // Atlas × Felt 风格「服务监控」左侧悬浮岛（316px，全通透雾化玻璃画布）：
 // 1. 顶部三分段按「全区总览 / 站点清单 / 图层视图」排序，默认首屏展示「全区总览」；
@@ -167,26 +166,31 @@ const hoveredGaugeKey = ref(null)
 const lockedGaugeKey = ref(null)
 const activeGaugeKey = computed(() => hoveredGaugeKey.value || lockedGaugeKey.value || null)
 const hoveredRoadKey = ref(null)
-// 道路耗时（S06 TTI）下沉为独立叠加图层：开启道路图层时自动展开「当前路网态势」
-const alertsCollapsed = ref(Boolean(props.roadLayerVisible))
+// 监控告警默认折叠（顶部态势条已展示告警数量，点击可展开明细）；开启道路图层时自动展开「当前路网态势」
+const alertsCollapsed = ref(true)
 const roadCollapsed = ref(!props.roadLayerVisible)
-// 运营封锁覆盖联动详情：默认收起为单行，点击后展开受影响站点明细
+// 运营封锁覆盖联动详情、单站评分榜单与离线能力泰森学术对照：默认收起，按需点击展开
 const opsPanelOpen = ref(false)
+const scoreRankOpen = ref(false)
+const scoreRankTab = ref('top')
+const scoreRankChannel = ref('all')
+const advancedBasisOpen = ref(false)
+const reliability = inject('stationReliability', null)
 
 watch(
   () => props.roadLayerVisible,
   (visible) => {
-    alertsCollapsed.value = Boolean(visible)
+    if (visible) alertsCollapsed.value = true
     roadCollapsed.value = !visible
   },
 )
 
-// 站点供给 4 分类视觉调色板（自动响应浅色/Atlas暗夜黑 CSS 变量切换）
+// 站点供给 4 分类调色板：严格以地图站点标点（SERVICE_STATION_STATUS / useServiceMapLayers.js）为准
 const SUPPLY_GAUGE_PALETTE = {
-  in_service: 'var(--chart-c1, #2563eb)',
-  closed: 'var(--chart-c2, #ef4444)',
-  private: 'var(--chart-c3, #f59e0b)',
-  review: 'var(--chart-c5, #94a3b8)',
+  in_service: 'var(--map-station-available, #2563eb)',
+  closed: SERVICE_STATION_STATUS.unavailable.color,
+  private: SERVICE_STATION_STATUS.unavailable.color,
+  review: SERVICE_STATION_STATUS.review.color,
 }
 
 // 左侧悬浮岛右边缘调宽（与需求分析统一范围 296–440px，双击复位）
@@ -217,6 +221,25 @@ const districtSnapshot = computed(() => buildServiceLiveStatusSnapshot({
   liveMinute: props.liveMinute,
   liveTrafficFactor: props.liveTrafficFactor,
 }))
+
+// 单站综合服务能力 Top 10 / 末 10 简要榜单（只读评价层；使用原始站表 + operationalImpact 避免封枪与可靠度重复扣减）
+const serviceScoreBoard = computed(() => scoreStations(props.stations, {
+  channel: scoreRankChannel.value,
+  stationLoads: props.stationLoads,
+  operationalImpact: props.operationalImpact,
+  reliabilityScores: reliability?.scores?.value || null,
+  reliabilityById: reliability?.longReliabilityFactors?.value?.factorsById || null,
+  activeHour: props.activeHour,
+  dayType: props.dayType,
+  timePeriod: props.timePeriod,
+  topN: 10,
+}))
+
+const displayedScoreRankList = computed(() => (
+  scoreRankTab.value === 'bottom'
+    ? serviceScoreBoard.value.bottomStations
+    : serviceScoreBoard.value.topStations
+))
 
 const overview = computed(() => buildStationOverviewSummary(effectiveStationsForService.value, props.activeHour))
 
@@ -587,7 +610,7 @@ const statusToggleItems = computed(() => ([
   {
     key: 'available',
     label: '公开可用',
-    color: SERVICE_STATION_STATUS.available.color,
+    color: 'var(--map-station-available, #2563eb)',
     count: props.stations.filter(s => s.statusKey === 'available').length,
   },
   {
@@ -1025,6 +1048,120 @@ function openFilteredSites(filterKey) {
         </template>
       </section>
 
+      <div class="editorial-divider" aria-hidden="true"></div>
+
+      <!-- 板块 2.5：单站综合评分榜（熵权法 + TOPSIS 只读 Top 10 / 末 10，默认折叠） -->
+      <section class="editorial-block" :class="{ 'is-road-collapsed': !scoreRankOpen }" aria-label="单站服务能力综合评分榜">
+        <button
+          v-if="!scoreRankOpen"
+          type="button"
+          class="road-collapsed-bar"
+          :aria-expanded="false"
+          title="点击展开单站综合服务评分 Top 10 / 末 10 榜单"
+          @click="scoreRankOpen = true"
+        >
+          <span class="road-collapsed-icon" aria-hidden="true">
+            <svg viewBox="0 0 14 14" fill="none">
+              <path d="M2.5 10.5V7.2M7 10.5V3.5M11.5 10.5V5.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+            </svg>
+          </span>
+          <span class="alert-collapsed-title">服务能力综合榜</span>
+          <span class="alert-collapsed-right">
+            <span class="road-collapsed-tti">
+              {{ serviceScoreBoard.validCount > 0 ? `${serviceScoreBoard.validCount} 站 · Top/末10` : '待加载负荷' }}
+            </span>
+            <svg class="alert-collapse-chevron" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+        </button>
+
+        <template v-else>
+          <div class="block-head">
+            <button
+              type="button"
+              class="road-head-toggle"
+              :aria-expanded="true"
+              title="点击折叠服务能力综合榜"
+              @click="scoreRankOpen = false"
+            >
+              <h3 class="block-title">服务能力综合榜</h3>
+              <svg class="alert-collapse-chevron is-open" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+                <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+            <div class="score-rank-mini-seg" role="group" aria-label="切换 Top 10 或末 10">
+              <button
+                type="button"
+                class="score-rank-seg-btn"
+                :class="{ 'is-active': scoreRankTab === 'top' }"
+                :aria-pressed="scoreRankTab === 'top'"
+                @click="scoreRankTab = 'top'"
+              >
+                Top 10
+              </button>
+              <button
+                type="button"
+                class="score-rank-seg-btn"
+                :class="{ 'is-active': scoreRankTab === 'bottom' }"
+                :aria-pressed="scoreRankTab === 'bottom'"
+                @click="scoreRankTab = 'bottom'"
+              >
+                末 10
+              </button>
+            </div>
+          </div>
+
+          <div class="score-rank-toolbar">
+            <div class="score-rank-mini-seg" role="group" aria-label="按充电通道筛选榜单">
+              <button
+                v-for="ch in SCORE_CHANNELS"
+                :key="ch.key"
+                type="button"
+                class="score-rank-seg-btn"
+                :class="{ 'is-active': scoreRankChannel === ch.key }"
+                :aria-pressed="scoreRankChannel === ch.key"
+                @click="scoreRankChannel = ch.key"
+              >
+                {{ ch.key === 'all' ? '全部' : (ch.key === 'dc' ? '快充' : '慢充') }}
+              </button>
+            </div>
+            <span class="score-rank-count">参评 {{ serviceScoreBoard.validCount }} 站</span>
+          </div>
+
+          <div v-if="displayedScoreRankList.length === 0" class="score-rank-empty">
+            当前通道暂无可参评站点（闭站或缺少核心负荷/指标）。
+          </div>
+          <ul v-else class="score-rank-list" role="list">
+            <li v-for="entry in displayedScoreRankList" :key="entry.stationId">
+              <button
+                type="button"
+                class="score-rank-row"
+                :class="{ 'is-selected': entry.stationId === String(props.selectedStationId) }"
+                :title="`${entry.stationName} · ${entry.score.toFixed(1)} 分（${entry.grade.label}）${entry.mainBottleneck ? ` · ${entry.mainBottleneck.text}` : ''}`"
+                @click="emit('select-station', entry.station)"
+              >
+                <span class="score-rank-idx">#{{ entry.rank }}</span>
+                <span class="score-rank-info">
+                  <span class="score-rank-name">{{ formatStationShortTitle(entry.stationName) }}</span>
+                  <span class="score-rank-sub">
+                    {{ entry.mainBottleneck ? entry.mainBottleneck.text : '各项均衡领先' }}
+                  </span>
+                </span>
+                <span class="score-rank-val" :class="`is-${entry.grade.tone}`">
+                  <strong>{{ entry.score.toFixed(1) }}</strong>
+                  <small>{{ entry.grade.code }}</small>
+                </span>
+              </button>
+            </li>
+          </ul>
+
+          <p class="score-rank-foot">
+            熵权法 + TOPSIS 只读评价<template v-if="serviceScoreBoard.hasSimulatedField"> · 含情景模拟参数</template>
+          </p>
+        </template>
+      </section>
+
       <template v-if="roadSummary.loaded">
         <div class="editorial-divider" aria-hidden="true"></div>
 
@@ -1124,33 +1261,8 @@ function openFilteredSites(filterKey) {
       </template>
     </div>
 
-    <!-- Tab 2: 站点清单（精简态势条 + 雾面检索/筛选 + 高信息密度极简行列表） -->
+    <!-- Tab 2: 站点清单（顶部去重，直接呈现检索、状态筛选计数与高密度清单） -->
     <div v-else-if="activeTab === 'sites'" class="sites-panel">
-      <!-- 紧凑内联态势摘要，避免与全区总览重复套卡，把空间留给站点清单 -->
-      <div class="sites-summary-bar" aria-label="站点清单情景概览">
-        <span class="summary-chip">
-          <span class="summary-label">在服</span>
-          <strong class="summary-num is-accent">{{ overview.inServiceCount }}</strong>
-        </span>
-        <span class="summary-dot" aria-hidden="true"></span>
-        <span class="summary-chip">
-          <span class="summary-label">估算负荷</span>
-          <strong class="summary-num" :class="`is-${districtLoadTone}`">
-            {{ districtSnapshot.currentLoadPct != null ? `${districtSnapshot.currentLoadPct.toFixed(1)}%` : '—' }}
-          </strong>
-        </span>
-        <span class="summary-dot" aria-hidden="true"></span>
-        <span class="summary-chip">
-          <span class="summary-label">告警</span>
-          <strong
-            class="summary-num"
-            :class="alertSummary.activeAlertCount > 0 ? 'is-warn' : ''"
-          >
-            {{ alertSummary.activeAlertCount }}
-          </strong>
-        </span>
-      </div>
-
       <div class="search-wrap">
         <svg class="search-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
           <circle cx="7.2" cy="7.2" r="4.6" stroke="currentColor" stroke-width="1.35" />
@@ -1285,124 +1397,8 @@ function openFilteredSites(filterKey) {
       </div>
     </div>
 
-    <!-- Tab 3: 图层视图（与需求分析统一的雾化玻璃控制区） -->
+    <!-- Tab 3: 图层视图（主视图与道路叠加由顶部悬浮条控制，此处聚焦站点显隐、路网瓶颈摘要与进阶口径对照） -->
     <div v-else class="tab-panel is-scroll">
-      <section class="island-section">
-        <div class="section-head">
-          <h3 class="section-title">主分析图层</h3>
-          <span class="section-meta">{{ DEFAULT_TRAVEL_TIME_MIN }} 分钟 · 仅计车程</span>
-        </div>
-
-        <div class="mode-grid" role="tablist" aria-label="服务地图主视图">
-          <button
-            v-for="mode in SERVICE_MAP_MODES"
-            :key="mode.key"
-            type="button"
-            role="tab"
-            class="mode-btn"
-            :class="{ 'is-active': props.serviceMapMode === mode.key }"
-            :aria-selected="props.serviceMapMode === mode.key"
-            @click="emit('change-map-mode', mode.key)"
-          >
-            {{ mode.label }}
-          </button>
-        </div>
-
-        <div v-if="props.serviceMapMode === 'partition'" class="layer-inline-box">
-          <div v-if="props.capabilityVoronoiAvailable" class="inline-row">
-            <span class="inline-label">单站服务口径</span>
-            <div class="mini-seg">
-              <button
-                type="button"
-                class="mini-seg-btn"
-                :class="{ 'is-active': props.voronoiBasis !== 'capability' }"
-                :aria-pressed="props.voronoiBasis !== 'capability'"
-                title="S07 10 分钟纯车程路网服务区（不含排队）"
-                @click="emit('change-voronoi-basis', 'travel_time')"
-              >
-                纯车程
-              </button>
-              <button
-                type="button"
-                class="mini-seg-btn"
-                :class="{ 'is-active': props.voronoiBasis === 'capability' }"
-                :aria-pressed="props.voronoiBasis === 'capability'"
-                title="S08 15 分钟含排队能力服务区离线对照（非实时）"
-                @click="emit('change-voronoi-basis', 'capability')"
-              >
-                含排队能力
-              </button>
-            </div>
-          </div>
-          <p v-if="!props.voronoiMeta" class="inline-note">当前情景单站服务区暂未就绪。</p>
-          <p v-else-if="props.voronoiBasis === 'capability'" class="inline-note">
-            15 分钟、含排队、离线估算（有效 {{ props.voronoiMeta.effectiveStationCount ?? props.voronoiMeta.availableStationCount }} 站）· 点站查看单站服务区。
-          </p>
-          <p v-else class="inline-note">点击地图上的充电站查看本站 10 分钟路网服务区。</p>
-        </div>
-
-        <div v-else-if="props.serviceMapMode === 'grid_coverage'" class="layer-inline-box">
-          <div class="inline-row">
-            <span class="inline-label">网格着色指标</span>
-            <div class="mini-seg">
-              <button
-                v-for="m in SERVICE_GRID_COVERAGE_METRICS"
-                :key="m.key"
-                type="button"
-                class="mini-seg-btn"
-                :class="{ 'is-active': props.serviceGridMetric === m.key }"
-                :aria-pressed="props.serviceGridMetric === m.key"
-                @click="emit('change-grid-metric', m.key)"
-              >
-                {{ m.shortLabel }}
-              </button>
-            </div>
-          </div>
-          <p class="inline-note">基于 E2SFCA 投影回六边形网格，点击任意网格反查 10 分钟实际可达站。</p>
-        </div>
-
-        <div class="layer-inline-box">
-          <div class="inline-row">
-            <span class="inline-label">道路耗时（S06 路网 TTI）</span>
-            <button
-              type="button"
-              class="mini-seg-btn"
-              :class="{ 'is-active': props.roadLayerVisible }"
-              :aria-pressed="props.roadLayerVisible"
-              @click="emit('toggle-road-layer')"
-            >
-              {{ props.roadLayerVisible ? '已叠加' : '点击叠加' }}
-            </button>
-          </div>
-          <template v-if="roadSummary.loaded">
-            <div class="inline-row">
-              <span class="inline-note">TTI {{ roadSummary.avgTti }} · 均速 {{ roadSummary.avgSpeedKmh }} km/h</span>
-              <span class="inline-note">可叠加于任意主视图</span>
-            </div>
-            <div class="congestion-track is-compact">
-              <span
-                v-for="seg in roadCongestionBars"
-              :key="seg.key"
-              class="congestion-seg"
-              :style="{ width: `${seg.pct}%`, backgroundColor: seg.color }"
-            ></span>
-          </div>
-          <div v-if="roadSummary.topBottlenecks.length > 0" class="bottleneck-chips">
-            <button
-              v-for="(road, idx) in roadSummary.topBottlenecks.slice(0, 3)"
-              :key="road.osmId || `${road.name}-${idx}`"
-              type="button"
-              class="bottleneck-chip"
-              @click="emit('focus-road', road)"
-            >
-              <span>{{ road.name }}</span>
-              <strong>TTI {{ Number.isFinite(Number(road.avgTti ?? road.tti)) ? Number(road.avgTti ?? road.tti).toFixed(2) : '—' }}</strong>
-            </button>
-          </div>
-          </template>
-        </div>
-      </section>
-
       <section class="island-section">
         <div class="section-head">
           <h3 class="section-title">充电站点显隐</h3>
@@ -1430,31 +1426,81 @@ function openFilteredSites(filterKey) {
         </div>
       </section>
 
-      <section class="island-section">
+      <section v-if="roadSummary.loaded" class="island-section">
         <div class="section-head">
-          <h3 class="section-title">底图与建筑视角</h3>
-          <button
-            type="button"
-            class="mini-3d-btn"
-            :class="{ 'is-active': props.is3dMode }"
-            :aria-pressed="props.is3dMode"
-            @click="emit('toggle-3d')"
-          >
-            {{ props.is3dMode ? '3D 建筑开' : '2D 平面' }}
-          </button>
+          <h3 class="section-title">路网瓶颈摘要</h3>
+          <span class="section-meta">TTI {{ roadSummary.avgTti }} · {{ roadSummary.avgSpeedKmh }} km/h</span>
         </div>
+        <div class="layer-inline-box">
+          <div class="congestion-track is-compact">
+            <span
+              v-for="seg in roadCongestionBars"
+              :key="seg.key"
+              class="congestion-seg"
+              :style="{ width: `${seg.pct}%`, backgroundColor: seg.color }"
+            ></span>
+          </div>
+          <div v-if="roadSummary.topBottlenecks.length > 0" class="bottleneck-chips">
+            <button
+              v-for="(road, idx) in roadSummary.topBottlenecks.slice(0, 3)"
+              :key="road.osmId || `${road.name}-${idx}`"
+              type="button"
+              class="bottleneck-chip"
+              @click="emit('focus-road', road)"
+            >
+              <span>{{ road.name }}</span>
+              <strong>TTI {{ Number.isFinite(Number(road.avgTti ?? road.tti)) ? Number(road.avgTti ?? road.tti).toFixed(2) : '—' }}</strong>
+            </button>
+          </div>
+        </div>
+      </section>
 
-        <div class="basemap-grid">
-          <button
-            v-for="bm in AMAP_BASEMAP_OPTIONS"
-            :key="bm.id"
-            type="button"
-            class="basemap-pill"
-            :class="{ 'is-active': props.basemapStyle === bm.id }"
-            @click="emit('select-basemap', bm.id)"
-          >
-            {{ bm.shortLabel || bm.label }}
-          </button>
+      <section v-if="props.serviceMapMode === 'partition' && props.capabilityVoronoiAvailable" class="island-section">
+        <button
+          type="button"
+          class="road-collapsed-bar"
+          :aria-expanded="advancedBasisOpen"
+          @click="advancedBasisOpen = !advancedBasisOpen"
+        >
+          <span class="alert-collapsed-title">进阶口径对照</span>
+          <span class="alert-collapsed-right">
+            <span class="road-collapsed-tti">{{ props.voronoiBasis === 'capability' ? '含排队能力' : '纯车程' }}</span>
+            <svg class="alert-collapse-chevron" :class="{ 'is-open': advancedBasisOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+        </button>
+        <div v-if="advancedBasisOpen" class="layer-inline-box">
+          <div class="inline-row">
+            <span class="inline-label">单站服务口径</span>
+            <div class="mini-seg">
+              <button
+                type="button"
+                class="mini-seg-btn"
+                :class="{ 'is-active': props.voronoiBasis !== 'capability' }"
+                :aria-pressed="props.voronoiBasis !== 'capability'"
+                title="10 分钟纯车程路网服务区（不含排队）"
+                @click="emit('change-voronoi-basis', 'travel_time')"
+              >
+                纯车程
+              </button>
+              <button
+                type="button"
+                class="mini-seg-btn"
+                :class="{ 'is-active': props.voronoiBasis === 'capability' }"
+                :aria-pressed="props.voronoiBasis === 'capability'"
+                title="15 分钟含排队能力服务区离线对照（非实时）"
+                @click="emit('change-voronoi-basis', 'capability')"
+              >
+                含排队能力
+              </button>
+            </div>
+          </div>
+          <p v-if="!props.voronoiMeta" class="inline-note">当前情景单站服务区暂未就绪。</p>
+          <p v-else-if="props.voronoiBasis === 'capability'" class="inline-note">
+            15 分钟、含排队、离线估算（有效 {{ props.voronoiMeta.effectiveStationCount ?? props.voronoiMeta.availableStationCount }} 站）· 点站查看单站服务区。
+          </p>
+          <p v-else class="inline-note">默认 {{ DEFAULT_TRAVEL_TIME_MIN }} 分钟纯车程口径，点站查看单站服务区。</p>
         </div>
       </section>
     </div>
@@ -1516,6 +1562,7 @@ function openFilteredSites(filterKey) {
 
 /* ==================== 展开态主悬浮岛 ==================== */
 .left-island {
+  --map-station-available: #2563eb;
   position: absolute;
   top: var(--nav-float-offset, 70px);
   left: 68px;
@@ -3318,4 +3365,181 @@ function openFilteredSites(filterKey) {
   background: rgba(245, 158, 11, 0.22);
   color: #fcd34d;
 }
+
+/* ==================== 单站服务能力综合评分榜（默认折叠） ==================== */
+.score-rank-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.score-rank-mini-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.055);
+}
+
+.score-rank-seg-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted, #64748b);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.score-rank-seg-btn.is-active {
+  background: #ffffff;
+  color: var(--accent, #2563eb);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.score-rank-count {
+  font-size: 10.5px;
+  color: var(--text-muted, #64748b);
+  font-variant-numeric: tabular-nums;
+}
+
+.score-rank-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 224px;
+  overflow-y: auto;
+}
+
+.score-rank-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 7px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.56);
+  color: var(--text-primary, #0f172a);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.score-rank-row:hover {
+  border-color: rgba(37, 99, 235, 0.25);
+  background: rgba(255, 255, 255, 0.88);
+}
+
+.score-rank-row.is-selected {
+  border-color: rgba(37, 99, 235, 0.45);
+  background: rgba(239, 246, 255, 0.86);
+}
+
+.score-rank-idx {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--text-muted, #64748b);
+  min-width: 24px;
+  font-variant-numeric: tabular-nums;
+}
+
+.score-rank-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.score-rank-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.score-rank-sub {
+  font-size: 10px;
+  color: var(--text-muted, #64748b);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.score-rank-val {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+
+.score-rank-val strong {
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.score-rank-val small {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.06);
+}
+
+.score-rank-val.is-good { color: #15803d; }
+.score-rank-val.is-normal { color: #1d4ed8; }
+.score-rank-val.is-warn { color: #b45309; }
+.score-rank-val.is-danger { color: #b91c1c; }
+
+.score-rank-empty {
+  font-size: 11px;
+  color: var(--text-muted, #64748b);
+  padding: 6px 2px;
+}
+
+.score-rank-foot {
+  margin: 6px 0 0;
+  font-size: 10px;
+  color: var(--text-muted, #64748b);
+}
+
+:global(:root[data-theme='dark']) .score-rank-mini-seg {
+  background: rgba(255, 255, 255, 0.07);
+}
+
+:global(:root[data-theme='dark']) .score-rank-seg-btn.is-active {
+  background: rgba(59, 130, 246, 0.24);
+  color: #93c5fd;
+}
+
+:global(:root[data-theme='dark']) .score-rank-row {
+  background: rgba(255, 255, 255, 0.04);
+  color: #f1f5f9;
+}
+
+:global(:root[data-theme='dark']) .score-rank-row:hover {
+  border-color: rgba(96, 165, 250, 0.32);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+:global(:root[data-theme='dark']) .score-rank-row.is-selected {
+  border-color: rgba(96, 165, 250, 0.5);
+  background: rgba(37, 99, 235, 0.18);
+}
+
+:global(:root[data-theme='dark']) .score-rank-val.is-good { color: #4ade80; }
+:global(:root[data-theme='dark']) .score-rank-val.is-normal { color: #60a5fa; }
+:global(:root[data-theme='dark']) .score-rank-val.is-warn { color: #fbbf24; }
+:global(:root[data-theme='dark']) .score-rank-val.is-danger { color: #f87171; }
+:global(:root[data-theme='dark']) .left-island { --map-station-available: #d91b6b; }
 </style>

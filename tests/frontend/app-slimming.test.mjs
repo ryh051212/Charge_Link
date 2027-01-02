@@ -99,3 +99,25 @@ test('审计回归 II.2：异步页面脚本失败时渲染可见错误提示与
   assert.equal(retried, true)
   app.unmount()
 })
+
+test('分包与错误边界回归：无动静态混用协同 composable、重组件统一错误边界且切区/登出清缓存', () => {
+  const opsShell = read('features/inbox/components/OpsCollabShell.vue')
+  const mapCard = read('features/map/components/DemandMapCard.vue')
+  const mobileCollab = read('features/service/composables/useMobileCollabState.js')
+  const opImpact = read('features/inbox/models/operationalImpactStandard.js')
+
+  // useMobileCollabState 仅动态导入，OpsCollabShell 不再静态导入它
+  assert.doesNotMatch(opsShell, /^\s*import\s+[\s\S]*?useMobileCollabState\.js/m)
+  // useStaffRoster 仅由 useMobileCollabState 静态导入并重导出，App.vue 不再单独动态导入它
+  assert.doesNotMatch(app, /import\(['"][^'"]*useStaffRoster\.js['"]\)/)
+  assert.match(mobileCollab, /export\s*\{\s*useStaffRoster\s*\}\s*from\s*['"]\.\/useStaffRoster\.js['"]/)
+  // operationalImpactStandard 不再把整个 stationInboxModel / city3dStations 拖入首屏主包
+  assert.doesNotMatch(opImpact, /stationInboxModel\.js/)
+  // 异步重组件统一使用 createAsyncPanel 接入错误边界
+  assert.match(app, /const\s+OpsCollabShell\s*=\s*createAsyncPanel\(/)
+  assert.match(overlays, /const\s+SiteLocal3DModal\s*=\s*createAsyncPanel\(/)
+  assert.match(mapCard, /const\s+Weidu3DCityCanvas\s*=\s*createAsyncPanel\(/)
+  // 切区、登出与卸载时清理共享路网与全时段缓存
+  assert.match(app, /clearStationTravelCache\(\)/)
+  assert.match(app, /clearAllPeriodBaselineCache\(\)/)
+})

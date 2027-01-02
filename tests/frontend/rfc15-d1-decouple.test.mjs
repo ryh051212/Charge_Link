@@ -104,6 +104,6 @@ test('App.vue 对运维协同组件与状态保持懒加载解耦', () => {
   assert.doesNotMatch(appSource, /^\s*import\s+\w+\s+from\s+['"][^'"]*(?:OpsCollabShell|ArrivalDecisionDialog|StationInboxWorkspace)\.vue['"]/m)
   assert.match(
     appSource,
-    /defineAsyncComponent\(\(\)\s*=>\s*import\('\.\/features\/inbox\/components\/OpsCollabShell\.vue'\)\)/,
+    /(?:defineAsyncComponent|createAsyncPanel)\([\s\S]*?import\('\.\/features\/inbox\/components\/OpsCollabShell\.vue'\)/,
   )
 })

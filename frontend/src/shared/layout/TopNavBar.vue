@@ -70,10 +70,6 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
-  is3dMode: {
-    type: Boolean,
-    default: false,
-  },
   darkTheme: {
     type: Boolean,
     default: false,
@@ -136,7 +132,6 @@ const emit = defineEmits([
   'toggle-site-index',
   'open-site-plans',
   'export-site-plan',
-  'toggle-3d',
   'reset-view',
   'toggle-theme',
   'toggle-ai-panel',
@@ -695,41 +690,11 @@ onBeforeUnmount(() => {
       >
         {{ props.allPeriodStatusLabel.replace(/^已锁定\s*·\s*/, '') }}
       </span>
-      <span
-        v-else-if="isMonitoringTab && props.roadScenario"
-        class="road-scenario-pill"
-        :class="`is-${props.roadScenario.tone}`"
-        :title="props.roadScenario.note"
-      >
-        <span class="road-scenario-dot" aria-hidden="true"></span>
-        <span>{{ props.roadScenario.label }}</span>
-      </span>
     </div>
     
 
     <!-- 右区：单色图标工具 + Atlas 黑色系配色切换（固定位于主操作左侧） + 主操作按钮 -->
     <div class="nav-right">
-      <!-- 2D / 3D 顶栏同步快捷按钮 -->
-      <div class="felt-tip-host is-right">
-        <button
-          type="button"
-          class="felt-icon-btn"
-          :class="{ 'is-active': props.is3dMode }"
-          :aria-pressed="props.is3dMode"
-          aria-label="切换 2D 或 3D 城市视图"
-          @click="emit('toggle-3d')"
-        >
-          <svg class="felt-ico" viewBox="0 0 18 18" fill="none" aria-hidden="true">
-            <path d="M9 2.3 15 5.8v6.4L9 15.7 3 12.2V5.8L9 2.3Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" />
-            <path d="M3 5.8 9 9.2l6-3.4M9 9.2v6.5" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" />
-          </svg>
-        </button>
-        <div class="felt-hover-tip" role="tooltip">
-          <strong>{{ props.is3dMode ? '切回 2D 平面地图' : '切换 3D 城市实景模型' }}</strong>
-          <span>{{ props.is3dMode ? '当前为 3D 城市沙盘，点击同步坐标返回高德 2D' : '查看城市建筑和情景充电状态' }}</span>
-        </div>
-      </div>
-
       <!-- 复位魏都区全景 -->
       <div class="felt-tip-host is-right">
         <button

@@ -29,8 +29,14 @@ import {
   findNearbyParkingCarriers,
   FIXED_SITE_TRAVEL_LIMIT_MIN,
   rankOptimalCandidates,
+  solveConstrainedGreedyMaxCoverage,
   STATION_TIER_OPTIONS,
 } from '../models/siteSelection.js'
+import { DEFAULT_TYPICAL_HARD_CONSTRAINTS } from '../models/siteConstants.js'
+import {
+  buildAnnualizedSocialCostCurve,
+  buildConstraintBeforeAfterSummary,
+} from '../models/siteEconomics.js'
 import {
   abortStationTravel,
   buildOptimizeSitingPayload,
@@ -57,10 +63,6 @@ import {
   PLAN_FINANCE_SCENARIOS,
   selectVisibleReliefStations,
 } from '../models/sitePostImpact.js'
-import {
-  downloadMarkdownAssessmentReport,
-  openPrintablePdfAssessmentReport,
-} from '../models/siteReportBuilder.js'
 import {
   buildFinancePatchFromSurvey,
   extractPendingEpcSurveys,
@@ -168,10 +170,15 @@ export function useSiteWorkspace({
   const siteStationClearanceM = ref(DEFAULT_SITE_STATION_CLEARANCE_M)
   const siteMaxLandPricePerM2 = ref(null)
   const siteStationConfig = ref(computeStationConfigMetrics({ tier: 'standard', gunCount: 10, gunPowerKw: 120 }))
-  // 求解器工程硬约束（预算上限/配变负荷上限/单站排队上限，null 表示不限制）
-  const siteMaxBudgetWan = ref(null)
-  const siteMaxTransformerKva = ref(null)
-  const siteMaxQueueMinutes = ref(null)
+  // 默认启用「典型硬约束情景」（预算 ≤300 万 / 配变 ≤1600 kVA / 排队 ≤8 分 + 默认空间红线），支持切回不限或自定义
+  const siteMaxBudgetWan = ref(DEFAULT_TYPICAL_HARD_CONSTRAINTS.maxBudgetWan)
+  const siteMaxTransformerKva = ref(DEFAULT_TYPICAL_HARD_CONSTRAINTS.maxTotalTransformerKva)
+  const siteMaxQueueMinutes = ref(DEFAULT_TYPICAL_HARD_CONSTRAINTS.maxQueueMinutes)
+  // 年化综合社会成本可选网损估算开关（默认关闭：暂缺真实配电网拓扑时不伪造精确潮流）
+  const siteIncludeOptionalGridLoss = ref(false)
+  function handleToggleOptionalGridLoss(nextVal) {
+    siteIncludeOptionalGridLoss.value = typeof nextVal === 'boolean' ? nextVal : !siteIncludeOptionalGridLoss.value
+  }
   // CL-RFC-17 供需闭环核心口径：默认采用 E2SFCA 供需能力缺口（capacity_gap），保留仅车程与可靠度对照；高需门槛默认 P75；快慢充视角默认综合
   const siteSitingMode = ref(DEFAULT_SITING_MODE)
   const siteHighDemandPercentile = ref(DEFAULT_HIGH_DEMAND_PERCENTILE)
@@ -607,6 +614,72 @@ export function useSiteWorkspace({
   const siteExactResult = computed(() => siteOptimizeBundle.value?.exact || null)
   const siteSolverComparison = computed(() => siteOptimizeBundle.value?.comparison || null)
   const siteRejectedCandidates = computed(() => siteOptimizeBundle.value?.rejectedCandidates || [])
+
+  // 约束前（无硬约束基线）本地快算，与当前约束后结果做「站数 / 覆盖率 / 淘汰原因」简洁对照
+  const siteUnconstrainedGreedy = computed(() => {
+    const data = siteScenarioData.value
+    const zone = siteActiveZone.value
+    if (!data || !zone) return null
+    return solveConstrainedGreedyMaxCoverage({
+      zoneGridIds: zone.gridIds,
+      candidates: siteZoneCandidates.value,
+      checklistByCandidateId: siteChecklistByCandidateId.value,
+      gridBaselines: data.gridBaselines,
+      candidateTravelMinutes: siteMergedTravelMinutes.value,
+      demandByGridId: siteDemandByGridId.value,
+      maxStations: siteMaxStations.value,
+      travelLimitMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
+      constraints: null,
+      resourceByCandidateId: siteCandidateResources.value,
+      sitingMode: siteSitingMode.value,
+      twoStepAccess: siteTwoStepAccess.value,
+    })
+  })
+
+  const siteConstraintComparison = computed(() => {
+    if (!siteGreedyResult.value && !siteUnconstrainedGreedy.value) return null
+    return buildConstraintBeforeAfterSummary({
+      unconstrainedResult: siteUnconstrainedGreedy.value,
+      constrainedResult: siteGreedyResult.value,
+      constraints: siteSolverConstraints.value,
+      candidates: siteZoneCandidates.value,
+      checklistByCandidateId: siteChecklistByCandidateId.value,
+    })
+  })
+
+  // 按推荐站数 N 变化的「年化综合社会成本（万元/年）」权衡曲线（N = 0..maxN）
+  const siteAnnualizedSocialCostCurve = computed(() => {
+    const data = siteScenarioData.value
+    const zone = siteActiveZone.value
+    if (!data || !zone) return null
+    const rankedList = (siteOptimalRanking.value?.ranked || [])
+      .filter(item => item?.eligible && item?.candidate)
+      .map(item => item.candidate)
+    const rejectedSet = new Set((siteRejectedCandidates.value || []).map(r => String(r.candidateId)))
+    const eligibleOrdered = rankedList.filter(c => !rejectedSet.has(String(c.id)))
+    const greedyIds = siteGreedyResult.value?.selectedIds || []
+    const byId = new Map(eligibleOrdered.map(c => [String(c.id), c]))
+    const orderedCandidates = [
+      ...greedyIds.map(id => byId.get(String(id))).filter(Boolean),
+      ...eligibleOrdered.filter(c => !greedyIds.includes(c.id)),
+    ]
+    const discountRate = (Number(siteFinanceAssumptions.value?.discountRatePct) || 8) / 100
+    return buildAnnualizedSocialCostCurve({
+      orderedCandidates,
+      zoneGridIds: zone.gridIds,
+      gridBaselines: data.gridBaselines,
+      candidateTravelMinutes: siteMergedTravelMinutes.value,
+      demandByGridId: siteDemandByGridId.value,
+      stationConfig: siteStationConfig.value,
+      landMode: siteLandMode.value,
+      substations: serviceMapContext.value?.substationsGeojson || [],
+      resourceByCandidateId: siteCandidateResources.value,
+      travelLimitMinutes: FIXED_SITE_TRAVEL_LIMIT_MIN,
+      maxN: Math.max(4, Math.min(6, siteMaxStations.value + 3)),
+      includeOptionalGridLoss: siteIncludeOptionalGridLoss.value,
+      params: { discountRate },
+    })
+  })
 
   const siteComparisonPlans = computed(() => {
     const data = siteScenarioData.value
@@ -1242,6 +1315,8 @@ export function useSiteWorkspace({
           maxLandPricePerM2: siteMaxLandPricePerM2.value,
           stationClearanceM: siteStationClearanceM.value,
         },
+        constraintComparison: siteConstraintComparison.value,
+        annualizedSocialCostCurve: siteAnnualizedSocialCostCurve.value,
         metrics: {
           baselineCoveragePct: Number.isFinite(spatial?.beforeCoveragePct) ? spatial.beforeCoveragePct : null,
           afterCoveragePct: Number.isFinite(rawPct) ? rawPct : null,
@@ -1925,8 +2000,8 @@ export function useSiteWorkspace({
     void runAtlasBufferScan({ lng, lat, refit: true, preservePlacedPin: false })
   }
 
-  // 第二步：用户在蓝色可建空地内亲手点击选择新增站点精确位置
-  async function handlePlaceSiteInBuffer({ lng, lat, region = null }) {
+  // 第二步：用户在蓝色可建空地内亲手点击选择新增站点精确位置（默认落点后直达 3D 局部勘探小界面）
+  async function handlePlaceSiteInBuffer({ lng, lat, region = null, open3d = true }) {
     if (!Number.isFinite(lng) || !Number.isFinite(lat)) return
     sitePickController?.abort()
     const controller = new AbortController()
@@ -2034,6 +2109,9 @@ export function useSiteWorkspace({
       if (pinnedCandidate.feasible && siteStagedCandidateIds.value.length === 0) {
         siteActivePlanKey.value = `only_${candidateId}`
       }
+      if (open3d && Array.isArray(pinnedCandidate.coordinates) && pinnedCandidate.coordinates.length >= 2) {
+        site3dPreviewOpen.value = true
+      }
     } catch (error) {
       if (controller.signal.aborted || error?.name === 'AbortError') return
       sitePickError.value = error?.message || '自选空地落点评估失败，请重试'
@@ -2125,10 +2203,11 @@ export function useSiteWorkspace({
         ? siteCustomCandidates.value.find(c => !stagedSet.has(c.id)) || siteCustomCandidates.value[0]
         : null
       if (existingPin && isCoordsInsideBufferRegions(existingPin.coordinates, nextBuffer)) {
-        // 参数微调后原自选落点仍在蓝色可建空地内：保留落点并同步刷新评估
+        // 参数微调后原自选落点仍在蓝色可建空地内：保留落点并同步刷新评估（不重复弹出 3D 窗口）
         void handlePlaceSiteInBuffer({
           lng: existingPin.coordinates[0],
           lat: existingPin.coordinates[1],
+          open3d: false,
         })
       } else {
         // 首次生成缓冲区或参数收紧导致原落点不可建：仅清空未入方案的临时落点，保留已加入当前方案的自选站点
@@ -2196,6 +2275,9 @@ export function useSiteWorkspace({
     if (candidateId) siteSelectedCandidateId.value = candidateId
     siteSelectedContourRegion.value = region
     siteDrawerOpen.value = true
+    if (Array.isArray(region.centerWgs84) && region.centerWgs84.length >= 2) {
+      site3dPreviewOpen.value = true
+    }
   }
 
   function handleClearContourRegion() {
@@ -2256,6 +2338,15 @@ export function useSiteWorkspace({
     site3dPreviewOpen.value = true
   }
 
+  function handleToggleSite3DPreview() {
+    if (site3dPreviewOpen.value) {
+      site3dPreviewOpen.value = false
+      return
+    }
+    if (!site3dPreviewCandidate.value?.coordinates) return
+    site3dPreviewOpen.value = true
+  }
+
   function syncActivePlanToCandidate(cand) {
     if (!cand || cand.feasible === false) return
     // 若当前方案中已暂存多站/已选站点，浏览其他站点详情时不覆盖当前方案，方便继续多选比较
@@ -2277,6 +2368,9 @@ export function useSiteWorkspace({
     if (cand) {
       syncActivePlanToCandidate(cand)
       demandMapRef.value?.focusSiteCandidate?.(cand)
+      if (Array.isArray(cand.coordinates) && cand.coordinates.length >= 2) {
+        site3dPreviewOpen.value = true
+      }
     }
   }
 
@@ -2289,6 +2383,9 @@ export function useSiteWorkspace({
     siteDrawerOpen.value = true
     syncActivePlanToCandidate(candidate)
     demandMapRef.value?.focusSiteCandidate?.(candidate)
+    if (Array.isArray(candidate.coordinates) && candidate.coordinates.length >= 2) {
+      site3dPreviewOpen.value = true
+    }
   }
 
   function handleFocusSiteCompareLocation(payload) {
@@ -2344,7 +2441,7 @@ export function useSiteWorkspace({
     }
   }
 
-  function handleExportSitePlan(format = 'json') {
+  async function handleExportSitePlan(format = 'json') {
     if (!sitePlanStatus.value.hasResult) return
     if (format === 'md' || format === 'pdf') {
       const draft = siteCurrentPlanDraft.value
@@ -2355,13 +2452,27 @@ export function useSiteWorkspace({
         financeDecision: siteDecisionImpact.value,
       }
       if (format === 'pdf') {
-        const res = openPrintablePdfAssessmentReport(draft, reportOpts)
-        if (res.blocked) {
+        // 在用户点击手势内同步打开空白窗口，再按需加载报告模块，避免弹窗拦截并缩小首屏主包
+        const popup = typeof window !== 'undefined' ? window.open('', '_blank', 'width=960,height=840') : null
+        if (!popup) {
           sitePickError.value = '浏览器拦截了 PDF 打印窗口，请允许当前站点弹窗后重试'
+          return
+        }
+        try {
+          const { openPrintablePdfAssessmentReport } = await import('../models/siteReportBuilder.js')
+          openPrintablePdfAssessmentReport(draft, { ...reportOpts, popup })
+        } catch (err) {
+          try { popup.close() } catch {}
+          sitePickError.value = err?.message || '评估报告模块加载失败，请稍后重试'
         }
         return
       }
-      downloadMarkdownAssessmentReport(draft, reportOpts)
+      try {
+        const { downloadMarkdownAssessmentReport } = await import('../models/siteReportBuilder.js')
+        downloadMarkdownAssessmentReport(draft, reportOpts)
+      } catch (err) {
+        sitePickError.value = err?.message || '评估报告模块加载失败，请稍后重试'
+      }
       return
     }
 
@@ -2613,12 +2724,17 @@ export function useSiteWorkspace({
 
     const focusGridId = params.focusGridId ? String(params.focusGridId) : ''
     siteActiveBlankSpotGridId.value = focusGridId
+    const isOpsRetrofit = params.source === 'ops_retrofit'
     const targetName = focusGridId
       ? `网格 ${focusGridId}`
-      : (params.focusStationName ? `过载站「${params.focusStationName}」周边` : '目标片区')
-    sitePickHint.value = presetLabel
-      ? `已定位 ${targetName} · 预置${presetLabel}`
-      : `已定位 ${targetName}，可查看周边候选或发起圈选`
+      : (params.focusStationName
+        ? (isOpsRetrofit ? `运维复核站「${params.focusStationName}」周边` : `过载站「${params.focusStationName}」周边`)
+        : '目标片区')
+    sitePickHint.value = isOpsRetrofit
+      ? `已定位 ${targetName} · 可评估老站改造扩容或周边补点`
+      : (presetLabel
+        ? `已定位 ${targetName} · 预置${presetLabel}`
+        : `已定位 ${targetName}，可查看周边候选或发起圈选`)
 
     const coords = Array.isArray(params.coordinates)
       && params.coordinates.length >= 2
@@ -2716,6 +2832,7 @@ export function useSiteWorkspace({
     siteSuggestionSaveError, selectedSiteSuggestion, sitePlansInitialTab, openPlansOrImportModal,
     siteDrawerRef, siteSearchRadiusM, siteStationClearanceM, siteMaxLandPricePerM2, siteStationConfig,
     siteMaxBudgetWan, siteMaxTransformerKva, siteMaxQueueMinutes, siteLandMode, siteFinanceAssumptions,
+    siteConstraintComparison, siteAnnualizedSocialCostCurve, siteIncludeOptionalGridLoss, handleToggleOptionalGridLoss,
     siteSitingMode, siteHighDemandPercentile, siteAccessChannel, siteTwoStepAccess, siteHasLongDiscount,
     isAllPeriodLocked, allPeriodJensenSensitivity,
     handleChangeSiteSitingMode, handleChangeSiteHighDemandPercentile, handleChangeSiteAccessChannel,
@@ -2745,7 +2862,7 @@ export function useSiteWorkspace({
     handleChangeSiteMaxQueueMinutes, handleResetSolverConstraints, handleOpenSiteParamsTab,
     handlePickSitePoint, handlePlaceSiteInBuffer, handleCancelSiteConfig, handleConfirmSiteConfig,
     runAtlasBufferScan, handleRemoveCustomCandidate, handleSelectContourRegion, handleClearContourRegion,
-    handleChangeSiteContourViewMode, site3dPreviewCandidate, handleOpenSite3DPreview,
+    handleChangeSiteContourViewMode, site3dPreviewCandidate, handleOpenSite3DPreview, handleToggleSite3DPreview,
     handleSelectSiteCandidate, handleFocusSiteCandidate, handleFocusSiteCompareLocation,
     handleFocusNearestSubstation, handleToggleStageCandidate, handleClearStagedPlan,
     handleUpdateSiteChecklist, handleExportSitePlan, resetForRegionChange, resetForLogout, dispose,

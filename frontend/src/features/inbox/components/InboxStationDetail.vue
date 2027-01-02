@@ -11,6 +11,11 @@ import {
   OWNER_REPORT_GATE,
 } from '../models/stationInboxModel.js'
 import { resolveStationCoverWithAssets } from '../models/stationCoverAssets.js'
+import {
+  buildOpsToSitingJumpPayload,
+  shouldRecommendRetrofitReview,
+} from '../models/inboxWorkflowModel.js'
+import { useRetrofitReviewList } from '../composables/useRetrofitReviewList.js'
 import InboxRoleIcon from './InboxRoleIcon.vue'
 import InboxSpatialStage from './InboxSpatialStage.vue'
 
@@ -159,6 +164,7 @@ const emit = defineEmits([
   'open-state-control',
   'toggle-full-seal',
   'jump-app-tab',
+  'jump-to-siting',
   'bay-action',
   'dispatch-gate-repair',
   'record-action',
@@ -185,6 +191,56 @@ const emit = defineEmits([
 ])
 
 const openArrival = inject('openArrivalDecision', null)
+const retrofitReview = useRetrofitReviewList()
+
+const retrofitAdvice = computed(() => {
+  const snap = props.snapshot
+  const impact = props.operationalImpact?.stationImpactsById?.[snap?.station?.id] || null
+  const openReportCount = Array.isArray(snap?.reps)
+    ? snap.reps.filter(r => r && r.status !== 'closed').length
+    : 0
+  return shouldRecommendRetrofitReview({
+    faultCount: snap?.fault || 0,
+    sealedGuns: impact?.sealedGuns || 0,
+    openReportCount,
+    totalReportCount: Array.isArray(snap?.reps) ? snap.reps.length : 0,
+    reliabilityEquipment: impact?.reliability?.equipment ?? null,
+    reliabilityLongFactor: impact?.reliability?.longFactor ?? null,
+  })
+})
+
+const inRetrofitReview = computed(() => retrofitReview.isInReview(props.snapshot?.station?.id))
+
+function handleToggleRetrofitReview() {
+  const snap = props.snapshot
+  if (!snap?.station?.id) return
+  const impact = props.operationalImpact?.stationImpactsById?.[snap.station.id] || null
+  const added = retrofitReview.toggleReview({
+    stationId: snap.station.id,
+    stationName: snap.station.name,
+    coordinates: [snap.station.lng, snap.station.lat],
+    reason: retrofitAdvice.value.summary,
+    reliabilityEquipment: impact?.reliability?.equipment ?? null,
+    faultCount: snap.fault ?? 0,
+    reportCount: Array.isArray(snap.reps) ? snap.reps.length : 0,
+  })
+  emit('notify', added
+    ? `已将「${snap.station.name}」加入改造 / 扩容复核名单`
+    : `已将「${snap.station.name}」移出改造 / 扩容复核名单`)
+}
+
+function handleJumpStationToSiting() {
+  const snap = props.snapshot
+  if (!snap?.station) {
+    emit('jump-app-tab', 'sites')
+    return
+  }
+  const payload = buildOpsToSitingJumpPayload(snap.station, {
+    reason: retrofitAdvice.value.summary,
+  })
+  if (payload) emit('jump-to-siting', payload)
+  else emit('jump-app-tab', 'sites')
+}
 
 const bayTicketRecord = computed(() => {
   if (props.activeRecord) return props.activeRecord
@@ -805,13 +861,38 @@ onBeforeUnmount(() => {
           </button>
 
           <div class="ib-ops-jump-group" role="group" aria-label="跳转关联模块">
+            <button
+              type="button"
+              class="ib-ops-jump-btn ib-retrofit-btn"
+              :class="{ 'is-active': inRetrofitReview, 'is-recommended': !inRetrofitReview && retrofitAdvice.recommended }"
+              :aria-pressed="inRetrofitReview"
+              :title="retrofitAdvice.summary"
+              @click="handleToggleRetrofitReview"
+            >
+              {{ inRetrofitReview ? '已列入改造复核 ✓' : '加入改造 / 扩容复核' }}
+            </button>
             <button type="button" class="ib-ops-jump-btn" @click="emit('jump-app-tab', 'monitoring')">
               服务覆盖 →
             </button>
-            <button type="button" class="ib-ops-jump-btn" @click="emit('jump-app-tab', 'demand')">
-              需求分析 →
+            <button type="button" class="ib-ops-jump-btn" @click="handleJumpStationToSiting">
+              新增选址 →
             </button>
-            <button type="button" class="ib-ops-jump-btn" @click="emit('jump-app-tab', 'sites')">
+          </div>
+        </div>
+
+        <div v-else class="ib-cmd-right" aria-label="运维至选址联动">
+          <div class="ib-ops-jump-group" role="group" aria-label="改造扩容复核与选址联动">
+            <button
+              type="button"
+              class="ib-ops-jump-btn ib-retrofit-btn"
+              :class="{ 'is-active': inRetrofitReview, 'is-recommended': !inRetrofitReview && retrofitAdvice.recommended }"
+              :aria-pressed="inRetrofitReview"
+              :title="retrofitAdvice.summary"
+              @click="handleToggleRetrofitReview"
+            >
+              {{ inRetrofitReview ? '已列入改造复核 ✓' : '加入改造 / 扩容复核' }}
+            </button>
+            <button type="button" class="ib-ops-jump-btn" @click="handleJumpStationToSiting">
               新增选址 →
             </button>
           </div>
@@ -3727,5 +3808,17 @@ onBeforeUnmount(() => {
 .ib-spatial-detail.is-fs-tall {
   height: 100%;
   min-height: 100%;
+}
+
+.ib-retrofit-btn.is-recommended {
+  border-color: rgba(217, 119, 6, 0.45);
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.1);
+}
+
+.ib-retrofit-btn.is-active {
+  border-color: rgba(22, 163, 74, 0.42);
+  color: #15803d;
+  background: rgba(22, 163, 74, 0.1);
 }
 </style>

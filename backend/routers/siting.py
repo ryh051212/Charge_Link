@@ -432,8 +432,9 @@ def get_station_travel(
     region_id = (region or "").strip() or default_region
     if region_id not in registry:
         return JSONResponse(status_code=400, content={"error": "研究区未登记"})
+    asset_version = str((registry.get(region_id) or {}).get("asset_version") or "baseline")
     try:
-        return JSONResponse(content=evaluate_station_travel(scenario, region_id))
+        return JSONResponse(content=evaluate_station_travel(scenario, region_id, asset_version=asset_version))
     except SiteEvaluationUnavailableError as exc:
         return JSONResponse(status_code=503, content={"error": str(exc)})
     except SiteEvaluationError as exc:
@@ -453,8 +454,9 @@ def get_service_station_rings(
     region_id = (region or "").strip() or default_region
     if region_id not in registry:
         return JSONResponse(status_code=400, content={"error": "研究区未登记"})
+    asset_version = str((registry.get(region_id) or {}).get("asset_version") or "baseline")
     try:
-        return JSONResponse(content=evaluate_station_rings(station_id.strip(), scenario, region_id))
+        return JSONResponse(content=evaluate_station_rings(station_id.strip(), scenario, region_id, asset_version=asset_version))
     except SiteEvaluationUnavailableError as exc:
         return JSONResponse(status_code=503, content={"error": str(exc)})
     except SiteEvaluationError as exc:

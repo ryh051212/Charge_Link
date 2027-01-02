@@ -82,8 +82,8 @@ test('StationInboxWorkspace 懒加载 StationQrExportModal，不静态引入导�
 test('选址浮层懒加载 SiteSuggestionDetailCard 且首屏不静态引入运维协同包', () => {
   expectMatch(
     overlaysSource,
-    /defineAsyncComponent\(\s*\(\)\s*=>\s*import\(\s*['"][^'"]*SiteSuggestionDetailCard\.vue['"]\s*\)\s*\)/,
-    'SiteSuggestionDetailCard 应通过 defineAsyncComponent 懒加载',
+    /(?:defineAsyncComponent|createAsyncPanel)\(\s*\(\)\s*=>\s*import\(\s*['"][^'"]*SiteSuggestionDetailCard\.vue['"]\s*\)/,
+    'SiteSuggestionDetailCard 应通过异步懒加载包装器按需加载',
   )
   expectNoMatch(
     appSource,

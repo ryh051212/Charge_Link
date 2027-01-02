@@ -37,11 +37,14 @@ function parseArgs(argv) {
     seed: DEFAULT_MC_PARAMS.seed,
     traceCount: 60,
     socTriggerCenter: DEFAULT_MC_PARAMS.socTriggerCenter,
+    useSpeedAdjustedEnergy: DEFAULT_MC_PARAMS.useSpeedAdjustedEnergy,
     dryRun: false,
   }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
     if (arg === '--dry-run') opts.dryRun = true
+    else if (arg === '--fixed-energy') opts.useSpeedAdjustedEnergy = false
+    else if (arg === '--dynamic-energy') opts.useSpeedAdjustedEnergy = true
     else if (arg === '--region' && argv[i + 1]) opts.region = argv[++i]
     else if (arg === '--sigma' && argv[i + 1]) opts.sigmaM = Number(argv[++i])
     else if (arg === '--margin' && argv[i + 1]) opts.spillEdgeMarginM = Number(argv[++i])
@@ -155,10 +158,13 @@ async function main() {
       sampleVehicleScale: opts.sampleVehicleScale,
       traceCount: opts.traceCount,
       socTriggerCenter: opts.socTriggerCenter,
+      useSpeedAdjustedEnergy: opts.useSpeedAdjustedEnergy,
     },
   })
   console.log(
     `  [P3] MC 完成 (${Date.now() - tMc}ms): agents=${mc.numAgents} (weight=${mc.agentWeight})`
+    + ` | energyMode=${mc.diagnostics.useSpeedAdjustedEnergy ? 'S06动态单耗' : '固定单耗'}`
+    + ` (${mc.diagnostics.actualAvgEnergyKwhPerKm} kWh/km, 基准 ${mc.diagnostics.baseEnergyKwhPerKm})`
     + ` | globalPeakP50=${mc.globalPeakP50}`
     + ` | diagnostics=${JSON.stringify(mc.diagnostics)}`
     + ` | assertions=${JSON.stringify(mc.assertions)}`,
@@ -172,6 +178,8 @@ async function main() {
       `    ${sc.scenarioKey}: P50=${sc.totals.chargingVehiclesP50} 辆`
       + ` (DC=${sc.totals.dcVehiclesP50} / AC=${sc.totals.acVehiclesP50})`
       + ` | ${sc.totals.energyKwhP50} kWh | ${sc.totals.gunMinutesP50} 枪·分`
+      + ` | 单耗=${sc.totals.avgEnergyKwhPerKm} kWh/km`
+      + ` | 均速=${sc.totals.avgSpeedKmh ?? '—'} km/h`
       + ` | 均分=${sc.districtMeanIndex}`,
     )
   }
@@ -272,9 +280,20 @@ async function main() {
     sigmaM: opts.sigmaM,
     spillEdgeMarginM: opts.spillEdgeMarginM,
     params: mc.params,
+    energyConsumptionMeta: {
+      mode: mc.diagnostics.useSpeedAdjustedEnergy ? 's06_speed_adjusted' : 'fixed_mean',
+      baseEnergyKwhPerKm: mc.diagnostics.baseEnergyKwhPerKm,
+      actualAvgEnergyKwhPerKm: mc.diagnostics.actualAvgEnergyKwhPerKm,
+      weekdayAvgEnergyKwhPerKm: mc.diagnostics.weekdayAvgEnergyKwhPerKm,
+      weekendAvgEnergyKwhPerKm: mc.diagnostics.weekendAvgEnergyKwhPerKm,
+    },
     identifiability: {
       high: ['totalRealVehicles(许昌年鉴+公安部)', 'buildings_all.geojson GFA', 'road_network.json + S06速度'],
-      medium: ['batteryKwh(38–75)', 'energyKwhPerKm(0.142)', 'socTargetMean(0.82)'],
+      medium: [
+        'batteryKwh(38–75)',
+        `energyKwhPerKm(base=${mc.diagnostics.baseEnergyKwhPerKm}, actual=${mc.diagnostics.actualAvgEnergyKwhPerKm})`,
+        'socTargetMean(0.82)',
+      ],
       low_scenario_only: ['socTriggerCenter(0.35)/HardFloor(0.20)', 'homeChargerEligibility', 'markovTransitionPrior', 'gravityBeta(0.14)'],
     },
     gfaConservation: baseGfa.conservation,

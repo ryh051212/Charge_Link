@@ -40,6 +40,22 @@ const props = defineProps({
     type: String,
     default: 'fzone',
   },
+  landMode: {
+    type: String,
+    default: null,
+  },
+  maxBudgetWan: {
+    type: Number,
+    default: null,
+  },
+  maxTransformerKva: {
+    type: Number,
+    default: null,
+  },
+  maxQueueMinutes: {
+    type: Number,
+    default: null,
+  },
   drawSummaries: {
     type: Array,
     default: () => [],
@@ -90,6 +106,18 @@ const targetTitle = computed(() => {
   const code = props.candidate?.code || props.localImpact?.anchorCode || 'P1'
   const name = props.candidate?.shortName || props.candidate?.name || '拟建点位'
   return `${code} · ${name}`
+})
+
+const paramSummaryText = computed(() => {
+  const cfg = props.stationConfig || {}
+  const guns = Math.round(Number(cfg.gunCount) || 10)
+  const kw = Math.round(Number(cfg.gunPowerKw) || 120)
+  const tierLabel = cfg.tierLabel ? `${cfg.tierLabel} · ` : ''
+  const parts = [`${tierLabel}${guns}枪×${kw}kW`, `半径 ${Math.round(Number(props.radiusM) || 1000)}m`]
+  if (props.maxBudgetWan != null) parts.push(`预算≤${props.maxBudgetWan}万`)
+  if (props.maxTransformerKva != null) parts.push(`配变≤${props.maxTransformerKva}kVA`)
+  if (props.maxQueueMinutes != null) parts.push(`排队≤${props.maxQueueMinutes}分`)
+  return parts.join(' · ')
 })
 
 function resetFormOnOpen() {
@@ -198,6 +226,10 @@ async function handleSendDispatch() {
       radiusM: props.radiusM,
       headingDeg: props.headingDeg,
       symbologyMode: props.symbologyMode,
+      landMode: props.landMode,
+      maxBudgetWan: props.maxBudgetWan,
+      maxTransformerKva: props.maxTransformerKva,
+      maxQueueMinutes: props.maxQueueMinutes,
       staff: pickedStaff.value,
       checklist: selectedChecks.value,
       dueMin: dueMin.value,
@@ -279,6 +311,11 @@ onBeforeUnmount(() => {
     </header>
 
     <div class="sd-body">
+      <div class="sd-param-strip" aria-label="本次派发拟建参数">
+        <span>已选参数</span>
+        <strong>{{ paramSummaryText }}</strong>
+      </div>
+
       <!-- 1. 派驻人员（仅保留姓名、距离与空闲/在途状态） -->
       <div class="sd-section">
         <div class="sd-sec-head">
@@ -405,6 +442,24 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.sd-param-strip {
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: rgba(37, 99, 235, 0.07);
+  border: 1px solid rgba(37, 99, 235, 0.16);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  color: #334155;
+}
+
+.sd-param-strip strong {
+  color: #1d4ed8;
+  font-weight: 600;
+  line-height: 1.35;
 }
 
 .sd-title-wrap {

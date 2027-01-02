@@ -1,9 +1,43 @@
-import { findNearestIdleReliefStation, shortStationName } from './stationInboxModel.js'
 import { scoreStation } from './stationReliability.js'
 
 export const OPS_IMPACT_STANDARD = {
   code: 'CL-OPS-STD v2.0',
   title: '固定潜在需求与可靠供给',
+}
+
+export function shortStationName(name) {
+  return String(name || '').replace(/(汽车充电站|超充站|快充站|充电站|站)$/, '').trim() || String(name || '')
+}
+
+/**
+ * 为存在排队或故障的站点寻找距离最近的健康空闲站，用于在 2D 地图无活跃调度时提供建议分流弧线。
+ */
+export function findNearestIdleReliefStation(sourceStation, allSnapshots = []) {
+  if (!sourceStation || !Number.isFinite(sourceStation.lng) || !Number.isFinite(sourceStation.lat)) {
+    return null
+  }
+  let best = null
+  let bestDist = Infinity
+
+  for (const snap of (allSnapshots || [])) {
+    const candidate = snap?.station
+    if (!candidate || candidate.id === sourceStation.id) continue
+    if (snap.idle < 2 || snap.fault > 0 || snap.queue > 0) continue
+    const d = Math.hypot(
+      (candidate.lng - sourceStation.lng) * 92000,
+      (candidate.lat - sourceStation.lat) * 111320,
+    )
+    if (d < 80 || d > 6000) continue
+    if (d < bestDist) {
+      bestDist = d
+      best = {
+        station: candidate,
+        idle: snap.idle,
+        distanceM: Math.round(d),
+      }
+    }
+  }
+  return best
 }
 
 function round2(value) {

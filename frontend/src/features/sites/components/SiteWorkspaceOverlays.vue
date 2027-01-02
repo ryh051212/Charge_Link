@@ -1,12 +1,13 @@
 <script setup>
-import { defineAsyncComponent, proxyRefs } from 'vue'
+import { proxyRefs } from 'vue'
+import { createAsyncPanel } from '../../../shared/layout/asyncPanel.js'
 import SiteLeftIsland from './SiteLeftIsland.vue'
 import SiteCandidateDrawer from './SiteCandidateDrawer.vue'
 import SiteBottomDock from './SiteBottomDock.vue'
 
-const SiteStationConfigModal = defineAsyncComponent(() => import('./SiteStationConfigModal.vue'))
-const SiteLocal3DModal = defineAsyncComponent(() => import('./SiteLocal3DModal.vue'))
-const SiteSuggestionDetailCard = defineAsyncComponent(() => import('./SiteSuggestionDetailCard.vue'))
+const SiteStationConfigModal = createAsyncPanel(() => import('./SiteStationConfigModal.vue'), { title: '站型配置弹窗', variant: 'overlay' })
+const SiteLocal3DModal = createAsyncPanel(() => import('./SiteLocal3DModal.vue'), { title: '3D 局部踏勘弹窗', variant: 'overlay' })
+const SiteSuggestionDetailCard = createAsyncPanel(() => import('./SiteSuggestionDetailCard.vue'), { title: '市民建站建议详情', variant: 'overlay' })
 
 const props = defineProps({
   site: { type: Object, required: true },
@@ -114,6 +115,7 @@ function handleExpand3DSiteLeft() {
     :access-channel="state.siteAccessChannel"
     :rejected-candidates="state.siteRejectedCandidates"
     :solver-comparison="state.siteSolverComparison"
+    :constraint-comparison="state.siteConstraintComparison"
     :is-best="Boolean(state.siteOptimalRanking.bestCandidateId && state.siteSelectedCandidateImpact?.candidate?.id === state.siteOptimalRanking.bestCandidateId)"
     :staged-candidate-ids="state.siteStagedCandidateIds"
     :inspected-impact="state.siteInspectedImpact"
@@ -160,8 +162,8 @@ function handleExpand3DSiteLeft() {
     :station-relief="state.sitePlanStationRelief"
     :investment="state.sitePlanInvestment"
     :decision-impact="state.siteDecisionImpact"
-    :curtain-open="state.siteCurtainOpen"
-    :curtain-enabled="state.siteCurtainEnabled"
+    :preview3d-open="state.site3dPreviewOpen"
+    :preview3d-enabled="Boolean(state.site3dPreviewCandidate?.coordinates)"
     :day-type="dayType"
     :boundary-geojson="serviceMapContext.boundaryGeojson"
     :hex-grid-geojson="state.siteAnalysis?.hexGrid"
@@ -171,6 +173,9 @@ function handleExpand3DSiteLeft() {
     :has-right-drawer="state.siteShowRightDrawer"
     :inspected-impact="state.siteInspectedImpact"
     :solver-comparison="state.siteSolverComparison"
+    :constraint-comparison="state.siteConstraintComparison"
+    :annualized-social-cost-curve="state.siteAnnualizedSocialCostCurve"
+    :include-optional-grid-loss="state.siteIncludeOptionalGridLoss"
     :exact-result="state.siteExactResult"
     :rejected-candidates="state.siteRejectedCandidates"
     :selected-candidate="state.siteSelectedCandidate"
@@ -184,11 +189,11 @@ function handleExpand3DSiteLeft() {
     @run-eight-scenario-check="state.handleRunEightScenarioCheck"
     @change-max-stations="state.handleChangeSiteMaxStations"
     @focus-location="state.handleFocusSiteCompareLocation"
-    @open-3d-preview="state.handleOpenSite3DPreview"
+    @open-3d-preview="state.handleToggleSite3DPreview"
     @inspect-impact="payload => { state.siteInspectedImpact = payload }"
-    @toggle-curtain="state.handleToggleSiteCurtain"
     @update-finance-assumptions="state.handleUpdateSiteFinanceAssumptions"
     @reset-finance-assumptions="state.handleResetSiteFinanceAssumptions"
+    @toggle-optional-grid-loss="state.handleToggleOptionalGridLoss"
   />
 
   <p

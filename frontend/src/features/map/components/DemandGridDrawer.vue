@@ -264,7 +264,7 @@ const demandServiceBalance = computed(() => {
     : null
   return cached || evaluateGridDemandServiceBalance(props.gridDetail, props.demandSnapshot)
 })
-const openRows = ref({ mix: false, relative: true, stations: true })
+const openRows = ref({ mix: false, relative: false, stations: false })
 function toggleRow(key) {
   const next = !openRows.value[key]
   openRows.value = { ...openRows.value, [key]: next }
@@ -1182,7 +1182,7 @@ const periodLabel = computed(() => (
         </span>
       </div>
 
-      <!-- 5. 方案 C 简洁分隔行列表（变电约束常显，相对全区与格内充电站默认展开） -->
+      <!-- 5. 方案 C 简洁分隔行列表（变电约束常显，五类功能构成、相对全区与格内充电站默认折叠） -->
       <div class="divider-list">
         <!-- 5.1 变电约束 -->
         <div class="divider-static-row">
@@ -1273,7 +1273,7 @@ const periodLabel = computed(() => (
           </div>
         </div>
 
-        <!-- 5.3 相对全区（默认展开，支持收起与 2×2 符号化指标对照） -->
+        <!-- 5.3 相对全区（默认折叠，展开后展示估算车主与站均压力相对全区符号化对照） -->
         <div class="divider-fold-item">
           <button
             type="button"
@@ -1337,31 +1337,12 @@ const periodLabel = computed(() => (
                     <strong v-else>—</strong>
                   </span>
                 </button>
-                <div class="metric-item">
-                  <span class="metric-sym" aria-hidden="true">
-                    <svg v-if="key === 'owners'" viewBox="0 0 16 16" fill="none">
-                      <path d="M9.1 2.2 4.2 9h3.5l-.8 4.8L11.8 7H8.3l.8-4.8Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
-                    </svg>
-                    <svg v-else viewBox="0 0 16 16" fill="none">
-                      <path d="M8 2a4.3 4.3 0 0 0-4.3 4.3c0 3 4.3 7.5 4.3 7.5s4.3-4.5 4.3-7.5A4.3 4.3 0 0 0 8 2Z" stroke="currentColor" stroke-width="1.3" />
-                      <circle cx="8" cy="6.3" r="1.4" stroke="currentColor" stroke-width="1.2" />
-                    </svg>
-                  </span>
-                  <div v-if="key === 'owners'" class="metric-content">
-                    <span>格内充电站</span>
-                    <strong>{{ stationCount != null ? `${stationCount} 处` : '—' }}</strong>
-                  </div>
-                  <div v-else class="metric-content">
-                    <span>活跃 POI</span>
-                    <strong>{{ props.gridDetail?.poiCount != null ? `${props.gridDetail.poiCount} 处` : '—' }}</strong>
-                  </div>
-                </div>
               </template>
             </div>
           </div>
         </div>
 
-        <!-- 5.4 格内充电站清单（默认展开，支持收起与悬停联动定位） -->
+        <!-- 5.4 格内充电站清单（默认折叠，点击展开查看清单与悬停定位） -->
         <div class="divider-fold-item">
           <button
             type="button"

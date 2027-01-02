@@ -192,7 +192,7 @@ const mapContainerRef = ref(null)
 const mapReady = ref(false)
 const loading = ref(false)
 const errorMsg = ref('')
-const leftParamsOpen = ref(false)
+const leftParamsOpen = ref(true)
 const advancedParamsOpen = ref(false)
 const symbologyMode = ref('fzone') // 'fzone' | 'height' | 'clay'
 const cameraPreset = ref('closeup') // 'closeup' | 'neighborhood' | 'topdown'
@@ -282,6 +282,13 @@ function toggleDispatchModal() {
     drawMenuOpen.value = false
   }
   dispatchModalOpen.value = next
+}
+
+function openDispatchModal() {
+  inspectSidebarOpen.value = false
+  visionMenuOpen.value = false
+  drawMenuOpen.value = false
+  dispatchModalOpen.value = true
 }
 
 function handleSurveyDispatched(eventPayload) {
@@ -1242,7 +1249,7 @@ function cleanupStationDrag() {
 }
 
 function resetAllOverlayPanels() {
-  leftParamsOpen.value = false
+  leftParamsOpen.value = true
   advancedParamsOpen.value = false
   inspectSidebarOpen.value = false
   visionMenuOpen.value = false
@@ -1661,14 +1668,14 @@ onBeforeUnmount(() => {
               </button>
             </div>
 
-            <!-- 独立派人实地核验电话按钮 -->
+            <!-- 主行动按钮：派发踏勘任务 -->
             <button
               type="button"
               class="phone-dispatch-btn"
               :class="{ 'is-active': dispatchModalOpen }"
               :aria-expanded="dispatchModalOpen"
               title="派人前往当前区域实地核验 / 复制勘探信息"
-              aria-label="派人实地核验"
+              aria-label="派发踏勘任务"
               @click="toggleDispatchModal"
             >
               <svg viewBox="0 0 18 18" fill="none" aria-hidden="true">
@@ -1680,6 +1687,7 @@ onBeforeUnmount(() => {
                   stroke-linejoin="round"
                 />
               </svg>
+              <span>派发踏勘任务</span>
             </button>
 
             <button
@@ -1765,6 +1773,7 @@ onBeforeUnmount(() => {
             @change-max-transformer-kva="emit('change-max-transformer-kva', $event)"
             @change-max-queue-minutes="emit('change-max-queue-minutes', $event)"
             @reset-solver-constraints="emit('reset-solver-constraints')"
+            @open-dispatch="openDispatchModal"
           />
 
           <!-- 建筑点击实名信息卡（随左侧面板与高级抽屉开合自动避让） -->
@@ -1828,6 +1837,10 @@ onBeforeUnmount(() => {
             :radius-m="props.radiusM"
             :heading-deg="stationHeadingDeg"
             :symbology-mode="symbologyMode"
+            :land-mode="props.landMode"
+            :max-budget-wan="props.maxBudgetWan"
+            :max-transformer-kva="props.maxTransformerKva"
+            :max-queue-minutes="props.maxQueueMinutes"
             :draw-summaries="drawSummaryTexts"
             :region-id="props.regionId"
             :dark-theme="props.darkTheme"
@@ -3340,33 +3353,37 @@ onBeforeUnmount(() => {
 }
 
 .phone-dispatch-btn {
-  width: 28px;
   height: 28px;
-  padding: 0;
+  padding: 0 11px;
   border-radius: 8px;
-  border: 1px solid rgba(37, 99, 235, 0.24);
-  background: rgba(37, 99, 235, 0.08);
-  color: #2563eb;
+  border: 1px solid #2563eb;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 600;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 5px;
   cursor: pointer;
+  white-space: nowrap;
   transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
 .phone-dispatch-btn svg {
-  width: 15px;
-  height: 15px;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
 }
 
 .phone-dispatch-btn:hover {
-  background: rgba(37, 99, 235, 0.15);
-  border-color: rgba(37, 99, 235, 0.42);
+  background: #1d4ed8;
+  border-color: #1d4ed8;
 }
 
 .phone-dispatch-btn.is-active {
-  background: #2563eb;
-  border-color: #2563eb;
+  background: #1e40af;
+  border-color: #1e40af;
   color: #ffffff;
 }
 

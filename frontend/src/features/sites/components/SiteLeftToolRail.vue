@@ -299,27 +299,8 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div class="rp-section">
-          <div class="rp-seg">
-            <button
-              type="button"
-              class="rp-seg-btn"
-              :class="{ 'is-active': props.siteMapMode !== 'coverage_gain' }"
-              @click="emit('change-map-mode', 'demand_gap')"
-            >
-              供需缺口
-            </button>
-            <button
-              type="button"
-              class="rp-seg-btn"
-              :class="{ 'is-active': props.siteMapMode === 'coverage_gain' }"
-              :disabled="!props.hasActivePlan"
-              @click="emit('change-map-mode', 'coverage_gain')"
-            >
-              新增覆盖
-            </button>
-          </div>
-          <div v-if="props.hasSavedRange" class="rp-seg is-sub-seg">
+        <div v-if="props.hasSavedRange" class="rp-section">
+          <div class="rp-seg is-sub-seg">
             <button
               type="button"
               class="rp-seg-btn"
@@ -347,7 +328,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div class="rp-divider"></div>
+        <div v-if="props.hasSavedRange" class="rp-divider"></div>
 
         <!-- 符号化图层列表（参考 Felt / Atlas：无边框行 + 左侧真实符号预览 + 右侧眼睛显隐） -->
         <div class="rp-layer-list">

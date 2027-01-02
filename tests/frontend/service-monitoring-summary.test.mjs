@@ -2,13 +2,14 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import test from 'node:test'
 import { resolveAssetFile } from '../../scripts/lib/source-paths.mjs'
-import { summarizeServiceStations } from '../../frontend/src/features/service/models/serviceMap.js'
+import { SERVICE_STATION_STATUS, summarizeServiceStations } from '../../frontend/src/features/service/models/serviceMap.js'
 import {
   buildMonitoringAlerts,
   buildPeriodEfficiencySummary,
   buildStationOverviewSummary,
   classifyStationMonitoringBucket,
   computeCardResponsiveScale,
+  OVERVIEW_SEGMENT_META,
 } from '../../frontend/src/features/service/models/serviceMonitoringSummary.js'
 
 const SAMPLE_S04_GEOJSON = {
@@ -330,4 +331,20 @@ test('S-3: buildPeriodEfficiencySummary keeps effectiveGuns null when missing ev
   assert.equal(mixed.inServiceGuns, 16)
   assert.equal(mixed.inServiceEffectiveGuns, 8.5)
   assert.equal(mixed.inServiceEffectiveGunKnownCount, 1)
+})
+
+test('站点供给总览四分类配色严格以地图点位 SERVICE_STATION_STATUS 为准', () => {
+  const byKey = Object.fromEntries(OVERVIEW_SEGMENT_META.map(item => [item.key, item.color]))
+  assert.equal(byKey.in_service, SERVICE_STATION_STATUS.available.color)
+  assert.equal(byKey.closed, SERVICE_STATION_STATUS.unavailable.color)
+  assert.equal(byKey.private, SERVICE_STATION_STATUS.unavailable.color)
+  assert.equal(byKey.review, SERVICE_STATION_STATUS.review.color)
+
+  const islandSrc = fs.readFileSync(
+    new URL('../../frontend/src/features/service/components/ServiceLeftIsland.vue', import.meta.url),
+    'utf8',
+  )
+  assert.doesNotMatch(islandSrc, /--chart-c2|--chart-c3|--chart-c5/)
+  assert.match(islandSrc, /closed:\s*SERVICE_STATION_STATUS\.unavailable\.color/)
+  assert.match(islandSrc, /review:\s*SERVICE_STATION_STATUS\.review\.color/)
 })

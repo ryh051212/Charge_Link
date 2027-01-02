@@ -151,6 +151,13 @@ export const SITE_QUEUE_CAP_OPTIONS = [
   { value: 8, label: '≤8分' },
   { value: 12, label: '≤12分' },
 ]
+
+// 新增选址默认启用的「典型硬约束情景」（预算 / 配变 / 排队 + 默认空间红线），与参数面板「常规」预设一致
+export const DEFAULT_TYPICAL_HARD_CONSTRAINTS = Object.freeze({
+  maxBudgetWan: 300,
+  maxTotalTransformerKva: 1600,
+  maxQueueMinutes: 8,
+})
 export const LAND_ACQUISITION_MODES = [
   { key: 'coop', label: '合作分成', capexFactor: 0.08, revSharePct: 0.15, annualRentPerGunWan: 0 },
   { key: 'lease', label: '年租金', capexFactor: 0.05, revSharePct: 0, annualRentPerGunWan: 0.28 },

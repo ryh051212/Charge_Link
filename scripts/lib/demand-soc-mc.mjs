@@ -30,6 +30,8 @@ export const DEFAULT_MC_PARAMS = Object.freeze({
   batteryMinKwh: 38,
   batteryMaxKwh: 75,
   energyKwhPerKmMean: 0.142,
+  // 是否启用 S06 分时路速动态能耗修正（true：按 OD 通行速度做物理限幅 U 型修正；false：回退固定 0.142 kWh/km）
+  useSpeedAdjustedEnergy: true,
   // 单个 6h 时段内只计一次格间 OD 跳转会低估实际多段往返里程（如市内通勤+接送+办事约 35–42 km/日）
   // 设为情景倍增系数 + 空调/辅机能耗，按典型城市私家 EV 日均里程 35–40 km 锚定并输出实测均值供核验
   intraPeriodMileageScale: 2.6,
@@ -47,6 +49,52 @@ export const DEFAULT_MC_PARAMS = Object.freeze({
   gravityBeta: 0.14,
   traceCount: 60,
 })
+
+// S06 分时路速 → 单位里程能耗（kWh/km）U 型物理修正参数（带严格上下限 clamp，防止异常低速或高速发散）：
+// - 35 km/h（城区平峰参考车速）对应倍率 1.00（基准 0.142 kWh/km）；
+// - <35 km/h 拥堵低速：启停制动与空调/辅机按小时折算抬升单耗（1/v 项），车速钳制不低于 8 km/h；
+// - 35–55 km/h 经济巡航窗：平滑小幅回落至 0.96（45 km/h）；
+// - >55 km/h 快速路/高速：气动阻力随 (v - 55)² 温和上升，整体倍率严格钳制在 [0.92, 1.25]。
+export const SPEED_ENERGY_PARAMS = Object.freeze({
+  referenceSpeedKmh: 35,
+  cruiseEndSpeedKmh: 55,
+  cruiseMinDip: 0.04,
+  minSpeedKmh: 8,
+  maxSpeedKmh: 110,
+  lowSpeedAuxCoeff: 2.2,
+  highSpeedAeroCoeff: 0.00009,
+  minMultiplier: 0.92,
+  maxMultiplier: 1.25,
+})
+
+/**
+ * 基于 OD 平均通行速度计算速度修正后的单位里程能耗（kWh/km）。
+ * 速度缺失或非正时安全回退至 baseEnergyKwhPerKm（倍率 1.0），杜绝 NaN 与发散。
+ */
+export function computeSpeedAdjustedEnergyKwhPerKm(
+  speedKmh,
+  baseEnergyKwhPerKm = DEFAULT_MC_PARAMS.energyKwhPerKmMean,
+  customParams = null,
+) {
+  const base = Number(baseEnergyKwhPerKm)
+  if (!Number.isFinite(base) || base <= 0) return DEFAULT_MC_PARAMS.energyKwhPerKmMean
+  if (typeof speedKmh !== 'number' || !Number.isFinite(speedKmh) || speedKmh <= 0) {
+    return base
+  }
+  const p = customParams ? { ...SPEED_ENERGY_PARAMS, ...customParams } : SPEED_ENERGY_PARAMS
+  const v = clamp(speedKmh, p.minSpeedKmh, p.maxSpeedKmh)
+  let multiplier = 1
+  if (v < p.referenceSpeedKmh) {
+    multiplier = 1 + p.lowSpeedAuxCoeff * (1 / v - 1 / p.referenceSpeedKmh)
+  } else if (v <= p.cruiseEndSpeedKmh) {
+    const span = Math.max(1, p.cruiseEndSpeedKmh - p.referenceSpeedKmh)
+    multiplier = 1 - p.cruiseMinDip * Math.sin((Math.PI * (v - p.referenceSpeedKmh)) / span)
+  } else {
+    const excess = v - p.cruiseEndSpeedKmh
+    multiplier = 1 + p.highSpeedAeroCoeff * excess * excess
+  }
+  return base * clamp(multiplier, p.minMultiplier, p.maxMultiplier)
+}
 
 // 不同功能区的私桩拥有/替代能力（仅影响「是否使用公共桩」，与周围有没有公共站无关）
 const ZONE_HOME_CHARGER_ELIGIBILITY = Object.freeze({
@@ -277,11 +325,16 @@ export function runDemandSocMonteCarlo({
   let worstVehicleDiff = 0
   let socBoundsViolations = 0
   let diagWdDriveKmSum = 0
+  let diagWdDriveKwhSum = 0
   let diagWdChargesSum = 0
   let diagWeDriveKmSum = 0
+  let diagWeDriveKwhSum = 0
   let diagWeChargesSum = 0
   let diagStartSocSum = 0
   let diagStartSocCnt = 0
+  const diagScenarioDrive = Object.fromEntries(
+    DAY_TYPES.flatMap(d => PERIODS.map(p => [`${d}_${p}`, { kmSum: 0, kwhSum: 0, speedKmSum: 0 }])),
+  )
   let sampleTraces = []
 
   // 单轮模拟使用独立派生种子，保证整体严格可复现
@@ -289,6 +342,7 @@ export function runDemandSocMonteCarlo({
   const dcEffKw = params.dcPowerKw * params.dcEfficiency
   const mileageScale = Math.max(1, Number(params.intraPeriodMileageScale) || 1)
   const burnInDays = Math.max(1, Math.round(Number(params.burnInDays) || 3))
+  const useSpeedAdjustedEnergy = params.useSpeedAdjustedEnergy !== false
 
   for (let rep = 0; rep < numReplications; rep += 1) {
     const rng = createRng((params.seed + rep * 2654435761) >>> 0)
@@ -299,20 +353,37 @@ export function runDemandSocMonteCarlo({
     const initZoneCdf = buildCdf(initPlan.currPool)
 
     const agentHex = new Int32Array(numAgents)
+    const agentHomeHex = new Int32Array(numAgents)
+    const agentWorkHex = new Int32Array(numAgents)
     const agentZone = new Uint8Array(numAgents)
     const agentBattery = new Float64Array(numAgents)
     const agentSoc = new Float64Array(numAgents)
     const agentDcCapable = new Uint8Array(numAgents)
     const agentHasHomeCharger = new Uint8Array(numAgents)
 
+    // 每轮独立为每辆代表车锁定家庭六边形与工作六边形，避免同车跨时段回家换小区、上班换写字楼
+    const homeInitCdf = initPlan.destInitCdfByZone[0]
+    const workGravityCdfByHome = plan.weekday.morning.gravityCdfByZone[1]
+
     let repInitEnergy = 0
     for (let a = 0; a < numAgents; a += 1) {
       const z = sampleCdfIndex(initZoneCdf, rng())
-      const h = sampleCdfIndex(initPlan.destInitCdfByZone[z], rng())
+      const homeH = sampleCdfIndex(homeInitCdf, rng())
+      const workH = sampleCdfIndex(workGravityCdfByHome[homeH], rng())
+      let h
+      if (z === 0) {
+        h = homeH
+      } else if (z === 1) {
+        h = workH
+      } else {
+        h = sampleCdfIndex(initPlan.destInitCdfByZone[z], rng())
+      }
       const bat = params.batteryMinKwh + rng() * (params.batteryMaxKwh - params.batteryMinKwh)
       const soc = clamp(0.32 + rng() * 0.50, 0.15, 0.90)
       agentZone[a] = z
       agentHex[a] = h
+      agentHomeHex[a] = homeH
+      agentWorkHex[a] = workH
       agentBattery[a] = bat
       agentSoc[a] = soc
       agentDcCapable[a] = rng() >= params.nonDcVehicleShare ? 1 : 0
@@ -329,6 +400,8 @@ export function runDemandSocMonteCarlo({
         traceIndexSet.add(idx)
         traceMap.set(idx, {
           vehicleId: `V${String(idx + 1).padStart(5, '0')}`,
+          homeHex: grids[agentHomeHex[idx]].gridId,
+          workHex: grids[agentWorkHex[idx]].gridId,
           batteryKwh: Number(agentBattery[idx].toFixed(1)),
           dcCapable: Boolean(agentDcCapable[idx]),
           hasHomeCharger: Boolean(agentHasHomeCharger[idx]),
@@ -352,24 +425,57 @@ export function runDemandSocMonteCarlo({
         const period = PERIODS[pIdx]
         const scenarioKey = `${dayType}_${period}`
         const stepPlan = plan[dayType][period]
-        const kmMat = travelMatricesByScenario[scenarioKey].km
+        const travelMat = travelMatricesByScenario[scenarioKey]
+        const kmMat = travelMat.km
+        const minMat = travelMat.minutes
+        const speedMat = travelMat.speedKmh || null
+        const scenarioFallbackSpeed = Number.isFinite(travelMat.avgRoadSpeedKmh) && travelMat.avgRoadSpeedKmh > 0
+          ? travelMat.avgRoadSpeedKmh
+          : SPEED_ENERGY_PARAMS.referenceSpeedKmh
         const acc = record ? accByScenario[scenarioKey] : null
+        const scDiag = record ? diagScenarioDrive[scenarioKey] : null
 
         for (let a = 0; a < numAgents; a += 1) {
           const prevZ = agentZone[a]
           const prevH = agentHex[a]
           const nextZ = sampleCdfIndex(stepPlan.markovCdfByZone[prevZ], rng())
-          const nextH = sampleCdfIndex(stepPlan.gravityCdfByZone[nextZ][prevH], rng())
+          let nextH
+          if (nextZ === 0) {
+            nextH = agentHomeHex[a]
+          } else if (nextZ === 1) {
+            nextH = agentWorkHex[a]
+          } else {
+            nextH = sampleCdfIndex(stepPlan.gravityCdfByZone[nextZ][prevH], rng())
+          }
           const rawOdKm = kmMat[prevH][nextH]
+          // 解析该 OD 对在 S06 当前情景下的平均通行速度（km/h）；缺 speedKmh 矩阵时由距离/耗时推算，同格短途使用情景均速
+          let odSpeedKmh = speedMat ? Number(speedMat[prevH]?.[nextH]) : NaN
+          if (!Number.isFinite(odSpeedKmh) || odSpeedKmh <= 0) {
+            const rawOdMin = minMat?.[prevH]?.[nextH]
+            odSpeedKmh = (prevH !== nextH && rawOdKm > 0 && rawOdMin > 0)
+              ? (rawOdKm / (rawOdMin / 60))
+              : scenarioFallbackSpeed
+          }
           // 周末出行略高于工作日（参考 S04 f_we/f_wd = 1.08）
           const dayMileageFactor = dayType === 'weekend' ? 1.08 : 1.0
           const driveKm = rawOdKm * mileageScale * dayMileageFactor
           const bat = agentBattery[a]
+          const unitEnergyKwhPerKm = useSpeedAdjustedEnergy
+            ? computeSpeedAdjustedEnergyKwhPerKm(odSpeedKmh, params.energyKwhPerKmMean)
+            : params.energyKwhPerKmMean
           // 严格按「实际驱动 + 充电能量」更新，避免 Float32 截断或误差
-          const energyUsed = driveKm * params.energyKwhPerKmMean
+          const energyUsed = driveKm * unitEnergyKwhPerKm
           if (record) {
-            if (dayType === 'weekday') diagWdDriveKmSum += driveKm
-            else diagWeDriveKmSum += driveKm
+            if (dayType === 'weekday') {
+              diagWdDriveKmSum += driveKm
+              diagWdDriveKwhSum += energyUsed
+            } else {
+              diagWeDriveKmSum += driveKm
+              diagWeDriveKwhSum += energyUsed
+            }
+            scDiag.kmSum += driveKm
+            scDiag.kwhSum += energyUsed
+            scDiag.speedKmSum += odSpeedKmh * driveKm
           }
           const socBeforeDrive = agentSoc[a]
           const socAfterDrive = socBeforeDrive - energyUsed / bat
@@ -382,8 +488,8 @@ export function runDemandSocMonteCarlo({
           const [dMin, dMax] = DWELL_HOURS_RANGE[zId][period]
           const dwellHours = dMin + rng() * (dMax - dMin)
 
-          // 下一程预留电量估算（典型市内 8km 折算）
-          const nextLegSocNeed = (8 * params.energyKwhPerKmMean) / bat
+          // 下一程预留电量估算（典型市内 8km 折算，跟随当前单耗口径）
+          const nextLegSocNeed = (8 * unitEnergyKwhPerKm) / bat
           const pCharge = computeChargingProbability(soc, dwellHours, nextLegSocNeed, params)
           const roll = rng()
           const willCharge = roll < pCharge
@@ -459,6 +565,8 @@ export function runDemandSocMonteCarlo({
               toHex: grids[nextH].gridId,
               zone: zId,
               driveKm: Number(driveKm.toFixed(2)),
+              avgSpeedKmh: Number(odSpeedKmh.toFixed(1)),
+              unitEnergyKwhPerKm: Number(unitEnergyKwhPerKm.toFixed(4)),
               socBeforePct: Number((socBeforeDrive * 100).toFixed(1)),
               socAfterDrivePct: Number(Math.max(0, socAfterDrive * 100).toFixed(1)),
               dwellHours: Number(dwellHours.toFixed(2)),
@@ -577,6 +685,14 @@ export function runDemandSocMonteCarlo({
         })
       }
 
+      const scDrive = diagScenarioDrive[key]
+      const scAvgEnergy = scDrive && scDrive.kmSum > 0
+        ? Number((scDrive.kwhSum / scDrive.kmSum).toFixed(4))
+        : params.energyKwhPerKmMean
+      const scAvgSpeed = scDrive && scDrive.kmSum > 0
+        ? Number((scDrive.speedKmSum / scDrive.kmSum).toFixed(2))
+        : null
+
       scenarios[key] = {
         scenarioKey: key,
         dayType,
@@ -587,6 +703,8 @@ export function runDemandSocMonteCarlo({
           acVehiclesP50: Number(sumAcP50.toFixed(2)),
           energyKwhP50: Number(sumKwhP50.toFixed(1)),
           gunMinutesP50: Number(sumGunMinP50.toFixed(0)),
+          avgEnergyKwhPerKm: scAvgEnergy,
+          avgSpeedKmh: scAvgSpeed,
         },
         grids: rows,
       }
@@ -620,7 +738,14 @@ export function runDemandSocMonteCarlo({
   )
 
   const denomAgents = numReplications * numAgents
+  const totalDiagKm = diagWdDriveKmSum + diagWeDriveKmSum
+  const totalDiagKwh = diagWdDriveKwhSum + diagWeDriveKwhSum
   const diagnostics = {
+    useSpeedAdjustedEnergy,
+    baseEnergyKwhPerKm: params.energyKwhPerKmMean,
+    actualAvgEnergyKwhPerKm: totalDiagKm > 0 ? Number((totalDiagKwh / totalDiagKm).toFixed(4)) : params.energyKwhPerKmMean,
+    weekdayAvgEnergyKwhPerKm: diagWdDriveKmSum > 0 ? Number((diagWdDriveKwhSum / diagWdDriveKmSum).toFixed(4)) : params.energyKwhPerKmMean,
+    weekendAvgEnergyKwhPerKm: diagWeDriveKmSum > 0 ? Number((diagWeDriveKwhSum / diagWeDriveKmSum).toFixed(4)) : params.energyKwhPerKmMean,
     weekdayAvgDailyDriveKm: Number((diagWdDriveKmSum / denomAgents).toFixed(2)),
     weekendAvgDailyDriveKm: Number((diagWeDriveKmSum / denomAgents).toFixed(2)),
     weekdayChargesPerCarDay: Number((diagWdChargesSum / denomAgents).toFixed(4)),

@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import RubberSegment from '../../../shared/components/RubberSegment.vue'
 import DsIcon from './DsIcon.vue'
+import { DEMO_GUIDED_STEPS } from '../models/inboxWorkflowModel.js'
 
 // 顶部区：标题操作栏（全局唯一 面板调优/导出/演练 入口）+ 全区/选中站滑动切换 + 4 格实心亮色图标 KPI 卡。
 // 所有缺失值均显示 —，只有真实数值（含 0）才展示，严守 null !== 0。
@@ -58,6 +59,14 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  demoStep: {
+    type: Number,
+    default: 0,
+  },
+  demoTarget: {
+    type: Object,
+    default: null,
+  },
   // 合并顶栏模式：把品牌/面包屑/状态徽标/范围滑块/搜索框/右侧操作整合为唯一单行。
   mergedHeader: {
     type: Boolean,
@@ -85,6 +94,7 @@ const emit = defineEmits([
   'open-customizer',
   'export-snapshot',
   'run-sim',
+  'demo-step',
   'clear-sim',
   'kpi-click',
   'toggle-card',
@@ -99,14 +109,16 @@ const emit = defineEmits([
 ])
 
 const SIM_EVENT_BTNS = [
-  { key: 'pack', dot: 'accent', name: '综合演练包（全场景）', side: '推荐' },
-  { key: 'fault', dot: 'danger', name: '故障封枪', side: '运维' },
-  { key: 'owner-block', dot: 'warn', name: '油车占位', side: '车主' },
-  { key: 'wrong-bay', dot: 'danger', name: '填错枪号', side: '改绑' },
-  { key: 'repair', dot: 'ok', name: '修后回传', side: '运维' },
-  { key: 'lock', dot: 'accent', name: '预约锁桩', side: '车主' },
-  { key: 'plot-drift', dot: 'warn', name: '地块围栏漂移', side: '勘察' },
+  { key: 'step1', dot: 'danger', name: '① 模拟车主报错封枪', side: '步骤 1', step: 1 },
+  { key: 'step2', dot: 'accent', name: '② 查看服务页联动变化', side: '步骤 2', step: 2 },
+  { key: 'step3', dot: 'ok', name: '③ 模拟派单回执并恢复', side: '步骤 3', step: 3 },
+  { key: 'pack', dot: 'warn', name: '批量演练包（多站场景）', side: '扩展' },
 ]
+
+function triggerDemoStep(stepNum) {
+  simMenuOpen.value = false
+  emit('demo-step', stepNum)
+}
 
 // 4 张 KPI 卡片元信息：采用亮色实心圆角底 + 白色线性图标（蓝/绿/橙/紫）。
 const CARD_META = [
@@ -765,12 +777,21 @@ const visibleMeta = computed(() => CARD_META.filter(meta => !hiddenSet.value.has
 
         <span class="ds-kpi-act-sep" aria-hidden="true"></span>
 
+        <span
+          v-if="props.demoActive"
+          class="ds-demo-mode-badge"
+          title="当前处于模拟演练模式，模拟数据与真实工单严格区分"
+        >
+          <i aria-hidden="true"></i>
+          演练模式
+        </span>
+
         <button
           v-if="props.demoActive"
           type="button"
           class="ds-kpi-btn is-icon-btn ds-kpi-btn-warn"
-          title="清空所有模拟演练记录与状态覆写，恢复真实站网数据"
-          aria-label="清空演练"
+          title="退出演练模式并清空模拟记录，恢复真实站网数据"
+          aria-label="退出演练"
           @click="triggerClearSim"
         >
           <DsIcon name="refresh" :size="14" />
@@ -780,9 +801,9 @@ const visibleMeta = computed(() => CARD_META.filter(meta => !hiddenSet.value.has
           <button
             type="button"
             class="ds-kpi-btn is-icon-btn ds-kpi-btn-primary ds-sim-main"
-            :title="props.demoActive ? '再加演练（一键生成模拟异常）' : '演练（一键生成模拟异常数据）'"
-            :aria-label="props.demoActive ? '再加演练' : '演练'"
-            @click.stop="triggerSim('pack')"
+            :title="props.demoActive ? '继续 3 步演练流程' : '开启 3 步模拟演练（① 报错封枪 → ② 服务页联动 → ③ 回执恢复）'"
+            :aria-label="props.demoActive ? '演练步骤' : '开始演练'"
+            @click.stop="triggerDemoStep(props.demoStep >= 1 && props.demoStep < 3 ? props.demoStep + 1 : 1)"
           >
             <DsIcon name="bolt" :size="14" />
           </button>
@@ -791,8 +812,8 @@ const visibleMeta = computed(() => CARD_META.filter(meta => !hiddenSet.value.has
             class="ds-kpi-btn ds-kpi-btn-primary ds-sim-caret"
             :aria-expanded="simMenuOpen"
             aria-haspopup="menu"
-            aria-label="选择单项演练场景"
-            title="选择单项演练场景"
+            aria-label="展开 3 步演练菜单"
+            title="展开 3 步演练菜单"
             @click.stop="toggleSimMenu"
           >
             <svg
@@ -813,14 +834,14 @@ const visibleMeta = computed(() => CARD_META.filter(meta => !hiddenSet.value.has
           </button>
 
           <div v-if="simMenuOpen" class="ds-sim-pop" role="menu" @click.stop>
-            <div class="ds-sim-cap">模拟异常演练（即时生效）</div>
+            <div class="ds-sim-cap">3 步演练演示流程（不污染真实工单）</div>
             <button
               v-for="item in SIM_EVENT_BTNS"
               :key="item.key"
               type="button"
               role="menuitem"
               class="ds-sim-item"
-              @click="triggerSim(item.key)"
+              @click="item.step ? triggerDemoStep(item.step) : triggerSim(item.key)"
             >
               <span class="ds-sim-dot" :class="`tone-${item.dot}`"></span>
               <span class="ds-sim-name">{{ item.name }}</span>
@@ -834,7 +855,7 @@ const visibleMeta = computed(() => CARD_META.filter(meta => !hiddenSet.value.has
                 class="ds-sim-item is-danger"
                 @click="triggerClearSim"
               >
-                <span class="ds-sim-name">一键清空演练数据</span>
+                <span class="ds-sim-name">退出演练并恢复真实态</span>
                 <small class="ds-sim-side">复原</small>
               </button>
             </template>
@@ -842,6 +863,43 @@ const visibleMeta = computed(() => CARD_META.filter(meta => !hiddenSet.value.has
         </div>
       </div>
     </header>
+
+    <!-- 演练模式激活时显式展示 3 步演示引导条，明确区分模拟与真实工单 -->
+    <section v-if="props.demoActive" class="ds-demo-banner" aria-label="模拟演练 3 步引导">
+      <div class="ds-demo-banner-head">
+        <span class="ds-demo-pill">演练模式</span>
+        <span class="ds-demo-sub">
+          <template v-if="props.demoTarget">
+            当前演练站：<strong>{{ props.demoTarget.stationName }}</strong> · {{ props.demoTarget.bayNo }} 枪（模拟事件，与真实工单隔离）
+          </template>
+          <template v-else>
+            模拟演练已开启，可按以下 3 步演示端到端闭环（与真实工单隔离）
+          </template>
+        </span>
+        <button type="button" class="ds-demo-exit" @click="triggerClearSim">
+          退出演练
+        </button>
+      </div>
+      <div class="ds-demo-steps" role="group" aria-label="3 步演练操作">
+        <button
+          v-for="item in DEMO_GUIDED_STEPS"
+          :key="item.step"
+          type="button"
+          class="ds-demo-step-btn"
+          :class="{
+            'is-done': props.demoStep >= item.step,
+            'is-next': (props.demoStep + 1) === item.step || (props.demoStep === 0 && item.step === 1),
+          }"
+          :title="item.desc"
+          @click="triggerDemoStep(item.step)"
+        >
+          <span class="ds-demo-step-title">{{ item.title }}</span>
+          <span class="ds-demo-step-act">
+            {{ props.demoStep >= item.step ? '已完成 ✓' : item.actionLabel }}
+          </span>
+        </button>
+      </div>
+    </section>
 
     <template v-if="props.showCards">
       <div v-if="visibleMeta.length > 0" ref="capsulesRef" class="ds-kpi-capsules" role="list" aria-label="核心运行指标胶囊">
@@ -1226,6 +1284,130 @@ const visibleMeta = computed(() => CARD_META.filter(meta => !hiddenSet.value.has
 }
 
 /* 演练分体按钮与菜单 */
+.ds-demo-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  background: rgba(245, 158, 11, 0.14);
+  color: #b45309;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.ds-demo-mode-badge i {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #d97706;
+}
+
+.ds-demo-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(217, 119, 6, 0.28);
+  background: rgba(255, 251, 235, 0.85);
+}
+
+.ds-demo-banner-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ds-demo-pill {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #d97706;
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.ds-demo-sub {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  color: #78350f;
+}
+
+.ds-demo-exit {
+  border: 1px solid rgba(180, 83, 9, 0.3);
+  background: #ffffff;
+  color: #b45309;
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ds-demo-exit:hover {
+  background: #fef3c7;
+}
+
+.ds-demo-steps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.ds-demo-step-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(217, 119, 6, 0.22);
+  background: rgba(255, 255, 255, 0.86);
+  color: #1e293b;
+  font-size: 11.5px;
+  font-weight: 560;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.ds-demo-step-btn:hover {
+  border-color: #d97706;
+  background: #ffffff;
+}
+
+.ds-demo-step-btn.is-next {
+  border-color: #2563eb;
+  background: rgba(37, 99, 235, 0.08);
+  color: #1d4ed8;
+}
+
+.ds-demo-step-btn.is-done {
+  border-color: rgba(22, 163, 74, 0.32);
+  background: rgba(240, 253, 244, 0.9);
+  color: #15803d;
+}
+
+.ds-demo-step-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ds-demo-step-act {
+  flex: none;
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
 .ds-kpi-act-sep {
   width: 1px;
   height: 16px;

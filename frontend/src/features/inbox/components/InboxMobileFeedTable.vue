@@ -4,6 +4,10 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import DsIcon from './DsIcon.vue'
 import { getSenderInitial, INBOX_ROLES } from '../models/stationInboxModel.js'
+import {
+  classifyThreeStageStatus,
+  computeOverdueState,
+} from '../models/inboxWorkflowModel.js'
 
 const props = defineProps({
   records: { type: Array, default: () => [] },
@@ -38,7 +42,10 @@ const PROGRESS_MODES = [
 
 const QUICK_FILTERS = [
   { key: 'all', label: '全部状态' },
-  { key: 'unassigned', label: '仅未委派' },
+  { key: 'to_dispatch', label: '待派单' },
+  { key: 'in_progress', label: '处理中' },
+  { key: 'review_or_closed', label: '待核验 / 已闭环' },
+  { key: 'overdue', label: '仅超时未处理' },
   { key: 'high', label: '仅高危' },
   { key: 'sameStation', label: '仅本站' },
 ]
@@ -154,21 +161,19 @@ function absoluteText(ms) {
 
 function waitMeta(rec) {
   const ts = timestampOf(rec)
-  if (ts === null) return { text: '—', abs: '—', tone: 'muted', minutes: null, overdueMin: null }
+  const overdue = computeOverdueState(rec, { nowMs: nowTick.value })
+  if (ts === null) return { text: '—', abs: '—', tone: 'muted', minutes: null, overdueMin: null, isOverdue: false, overdueLabel: '' }
   const ms = Math.max(0, nowTick.value - ts)
   const minutes = Math.floor(ms / 60_000)
-  const high = severityOf(rec) === 'high'
-  const warnAt = high ? 10 : 30
-  const dangerAt = high ? 20 : 60
-  let tone = 'ok'
-  if (minutes >= dangerAt) tone = 'danger'
-  else if (minutes >= warnAt) tone = 'warn'
+  const tone = overdue.isOverdue ? overdue.tone : 'ok'
   return {
     text: relativeText(ms),
     abs: absoluteText(ts),
     tone,
     minutes,
-    overdueMin: minutes >= warnAt ? minutes - warnAt : null,
+    overdueMin: overdue.overdueMinutes,
+    isOverdue: overdue.isOverdue,
+    overdueLabel: overdue.label,
   }
 }
 
@@ -178,7 +183,7 @@ function sideNote(rec, wait) {
   if (code === 'gps_drift') return '围栏漂移'
   if (code === 'bad_cover') return '封面纠偏'
   if (rec?.uploadIssue) return '待纠偏'
-  if (wait.overdueMin !== null) return `超时${wait.overdueMin}m`
+  if (wait.isOverdue) return wait.overdueLabel || '超时未处理'
   if (rec?.unread) return '新到'
   return ''
 }
@@ -316,17 +321,14 @@ function delegatedName(rec) {
 }
 
 function statusPill(rec) {
-  const stage = stageOf(rec)
-  const status = String(rec?.status || '')
-  if (status === 'closed') return { label: '已闭环', tone: 'closed', delegated: true }
-  if (stage?.step === 4) return { label: '待验收', tone: 'review', delegated: true }
+  const three = classifyThreeStageStatus(rec)
+  if (three.subStage === 'closed') return { label: '已闭环', tone: 'closed', delegated: true }
+  if (three.subStage === 'awaiting_verify') return { label: '待核验', tone: 'review', delegated: true }
   const name = delegatedName(rec)
-  if (name || stage?.step === 3) {
-    return { label: name ? `已委派·${name}` : '已委派', tone: 'assigned', delegated: true }
+  if (three.stage === 'in_progress' || name) {
+    return { label: name ? `处理中·${name}` : '处理中', tone: 'assigned', delegated: true }
   }
-  const flags = Array.isArray(rec?.flags) ? rec.flags : []
-  if (status === 'awaiting' || flags.includes('待验收')) return { label: '待验收', tone: 'review', delegated: true }
-  return { label: '未委派', tone: 'unassigned', delegated: false }
+  return { label: '待派单', tone: 'unassigned', delegated: false }
 }
 
 function faultTitle(rec) {
@@ -362,6 +364,10 @@ const visibleRecords = computed(() => {
   return list.filter(rec => {
     if (!rec) return false
     if (activeRole.value !== 'all' && rec.role !== activeRole.value) return false
+    if (quickFilter.value === 'to_dispatch' && classifyThreeStageStatus(rec).stage !== 'to_dispatch') return false
+    if (quickFilter.value === 'in_progress' && classifyThreeStageStatus(rec).stage !== 'in_progress') return false
+    if (quickFilter.value === 'review_or_closed' && classifyThreeStageStatus(rec).stage !== 'review_or_closed') return false
+    if (quickFilter.value === 'overdue' && !computeOverdueState(rec, { nowMs: nowTick.value }).isOverdue) return false
     if (quickFilter.value === 'unassigned' && statusPill(rec).delegated) return false
     if (quickFilter.value === 'high' && severityOf(rec) !== 'high') return false
     if (quickFilter.value === 'sameStation'

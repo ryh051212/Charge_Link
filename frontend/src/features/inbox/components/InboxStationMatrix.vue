@@ -2,6 +2,11 @@
 import { computed } from 'vue'
 import RubberSegment from '../../../shared/components/RubberSegment.vue'
 import DsIcon from './DsIcon.vue'
+import {
+  buildOpsToSitingJumpPayload,
+  shouldRecommendRetrofitReview,
+} from '../models/inboxWorkflowModel.js'
+import { useRetrofitReviewList } from '../composables/useRetrofitReviewList.js'
 
 // 站内枪位 7 列紧凑矩阵（Spendix 参考图样式）：
 // - 顶栏：返回问题站总览面包屑 + 站名/枪数汇总 + 功率kW/电量% 切换 + 全站封停/解封 + 2D/3D 跳转
@@ -28,7 +33,11 @@ const emit = defineEmits([
   'update:metricMode',
   'toggle-full-seal',
   'open-spatial',
+  'jump-to-siting',
+  'notify',
 ])
+
+const retrofitReview = useRetrofitReviewList()
 
 const METRIC_MODES = [
   { value: 'kw', label: '功率 kW' },
@@ -167,6 +176,44 @@ function handleToggleSeal() {
     seal: !props.snapshot?.fullStationSealed,
   })
 }
+
+const retrofitAdvice = computed(() => {
+  const snap = props.snapshot
+  const openReportCount = Array.isArray(snap?.reps)
+    ? snap.reps.filter(r => r && r.status !== 'closed').length
+    : 0
+  return shouldRecommendRetrofitReview({
+    faultCount: snap?.fault || 0,
+    openReportCount,
+    totalReportCount: Array.isArray(snap?.reps) ? snap.reps.length : 0,
+  })
+})
+
+const inRetrofitReview = computed(() => retrofitReview.isInReview(station.value?.id))
+
+function handleToggleRetrofitReview() {
+  if (!station.value?.id) return
+  const snap = props.snapshot
+  const added = retrofitReview.toggleReview({
+    stationId: station.value.id,
+    stationName: station.value.name,
+    coordinates: [station.value.lng, station.value.lat],
+    reason: retrofitAdvice.value.summary,
+    faultCount: snap?.fault ?? 0,
+    reportCount: Array.isArray(snap?.reps) ? snap.reps.length : 0,
+  })
+  emit('notify', added
+    ? `已将「${station.value.name}」加入改造 / 扩容复核名单`
+    : `已将「${station.value.name}」移出改造 / 扩容复核名单`)
+}
+
+function handleJumpSiting() {
+  if (!station.value) return
+  const payload = buildOpsToSitingJumpPayload(station.value, {
+    reason: retrofitAdvice.value.summary,
+  })
+  if (payload) emit('jump-to-siting', payload)
+}
 </script>
 
 <template>
@@ -198,6 +245,28 @@ function handleToggleSeal() {
           :items="METRIC_MODES" :model-value="activeMetric"
           @update:model-value="emit('update:metricMode', $event)"
         />
+
+        <button
+          v-if="station"
+          type="button"
+          class="ds-action-pill"
+          :class="inRetrofitReview ? 'is-ok' : (retrofitAdvice.recommended ? 'is-warn' : '')"
+          :aria-pressed="inRetrofitReview"
+          :title="retrofitAdvice.summary"
+          @click="handleToggleRetrofitReview"
+        >
+          <span>{{ inRetrofitReview ? '已入改造复核 ✓' : '加入改造复核' }}</span>
+        </button>
+
+        <button
+          v-if="station"
+          type="button"
+          class="ds-action-pill"
+          title="前往新增选址查看该站周边补点与扩容空间"
+          @click="handleJumpSiting"
+        >
+          <span>去选址 →</span>
+        </button>
 
         <button
           v-if="station"
@@ -462,6 +531,17 @@ function handleToggleSeal() {
 .ds-action-pill.is-ok:hover {
   border-color: var(--mx-ok);
   background: color-mix(in srgb, var(--mx-ok) 15%, var(--mx-surface));
+}
+
+.ds-action-pill.is-warn {
+  border-color: color-mix(in srgb, #d97706 36%, transparent);
+  background: color-mix(in srgb, #f59e0b 10%, var(--mx-surface));
+  color: #b45309;
+}
+
+.ds-action-pill.is-warn:hover {
+  border-color: #d97706;
+  background: color-mix(in srgb, #f59e0b 18%, var(--mx-surface));
 }
 
 .ds-seg {

@@ -1,6 +1,5 @@
 <script setup>
 import { computed, inject, onBeforeUnmount, onMounted, ref, toRefs, watch } from 'vue'
-import { useMobileCollabState } from '../../service/composables/useMobileCollabState.js'
 import { resolveStationRoadAnnotation } from '../../service/models/serviceRoadNetwork.js'
 import { useStationInboxState } from '../composables/useStationInboxState.js'
 import { choiceLabels } from '../models/arrivalDecision.js'
@@ -10,6 +9,7 @@ import StationInboxWorkspace from './StationInboxWorkspace.vue'
 const props = defineProps({
   workspace: Boolean,
   serviceMapContext: { type: Object, required: true },
+  collabStateFactory: { type: Function, required: true },
   dayType: String,
   timePeriod: String,
   analysisHour: Number,
@@ -20,7 +20,7 @@ const props = defineProps({
   ticket: String,
 })
 const emit = defineEmits([
-  'synced', 'ticket-opened', 'close-arrival', 'focus-station', 'select-bay', 'toggle-theme', 'select-app-tab',
+  'synced', 'ticket-opened', 'close-arrival', 'focus-station', 'select-bay', 'toggle-theme', 'select-app-tab', 'jump-to-siting',
 ])
 const { serviceMapContext, dayType, timePeriod, analysisHour, liveTrafficFactorInfo } = toRefs(props)
 const networkStations = computed(() => serviceMapContext.value.stations || [])
@@ -38,7 +38,7 @@ const {
   refreshCollabState,
   clearCollabState,
   applyLiveCollabEvent,
-} = useMobileCollabState(staffProxy.openStaffReview)
+} = props.collabStateFactory(staffProxy.openStaffReview)
 
 const collabMapOverlayPayload = computed(() => ({
   openFaultReports: collabOpenFaultReports.value,
@@ -294,6 +294,7 @@ defineExpose({
     :sse-connected="sseConnected"
     @toggle-theme="emit('toggle-theme')"
     @select-app-tab="emit('select-app-tab', $event)"
+    @jump-to-siting="emit('jump-to-siting', $event)"
   />
 
   <Transition name="mobile-alert-slide">

@@ -7,6 +7,7 @@ import { useMainMapCollabSync } from './features/map/composables/useMainMapColla
 import { useLiveTraffic } from './features/service/composables/useLiveTraffic.js'
 import { useSiteWorkspace } from './features/sites/composables/useSiteWorkspace.js'
 import { useAllPeriodBaseline } from './features/sites/composables/useAllPeriodBaseline.js'
+import { clearAllPeriodBaselineCache, clearStationTravelCache } from './features/sites/api/sitingApi.js'
 import { useStationReliability } from './features/inbox/composables/useStationReliability.js'
 import { fetchRegions, fetchWeiduBoundary, fetchWeiduStations } from './features/map/api/mapData.js'
 import { summarizeServiceStations } from './features/service/models/serviceMap.js'
@@ -15,17 +16,25 @@ import { useDemandTwoStepAccess } from './features/map/composables/useDemandTwoS
 import { DEFAULT_TRAVEL_TIME_MIN, SERVICE_DATA_SCOPE } from './features/service/models/serviceNav.js'
 import { getTimePeriodHourRange, hourToTimePeriod } from './features/service/models/serviceHourlyCurve.js'
 import { DISTRICT_ALL_ZONE_ID } from './features/sites/models/siteSelection.js'
-import SiteWorkspaceOverlays from './features/sites/components/SiteWorkspaceOverlays.vue'
 import SiteLeftToolRail from './features/sites/components/SiteLeftToolRail.vue'
 import LoginView from './features/auth/components/LoginView.vue'
-import DemandGridDrawer from './features/map/components/DemandGridDrawer.vue'
-import DemandMapCard from './features/map/components/DemandMapCard.vue'
-import HourlyDemandCurveCard from './features/map/components/HourlyDemandCurveCard.vue'
-import ServiceHourlyCurveCard from './features/service/components/ServiceHourlyCurveCard.vue'
 
 const TopNavBar = createAsyncPanel(() => import('./shared/layout/TopNavBar.vue'), { title: '顶部导航栏', variant: 'overlay' })
+const DemandMapCard = createAsyncPanel(() => import('./features/map/components/DemandMapCard.vue'), { title: '地图分析画布', variant: 'overlay' })
+const SiteWorkspaceOverlays = createAsyncPanel(() => import('./features/sites/components/SiteWorkspaceOverlays.vue'), { title: '新增选址面板', variant: 'island' })
 const AiAssistantPanel = createAsyncPanel(() => import('./features/ai/components/AiAssistantPanel.vue'), { title: 'AI 助手面板', variant: 'overlay' })
-const OpsCollabShell = defineAsyncComponent(() => import('./features/inbox/components/OpsCollabShell.vue'))
+const opsCollabStateFactory = shallowRef(null)
+const OpsCollabShell = createAsyncPanel(async () => {
+  const [shellMod, collabMod] = await Promise.all([
+    import('./features/inbox/components/OpsCollabShell.vue'),
+    import('./features/service/composables/useMobileCollabState.js'),
+  ])
+  opsCollabStateFactory.value = collabMod.useMobileCollabState
+  return shellMod.default
+}, { title: '运维协同台', variant: 'overlay' })
+const DemandGridDrawer = createAsyncPanel(() => import('./features/map/components/DemandGridDrawer.vue'), { title: '需求网格详情抽屉', variant: 'overlay' })
+const HourlyDemandCurveCard = createAsyncPanel(() => import('./features/map/components/HourlyDemandCurveCard.vue'), { title: '24 小时需求曲线卡', variant: 'overlay' })
+const ServiceHourlyCurveCard = createAsyncPanel(() => import('./features/service/components/ServiceHourlyCurveCard.vue'), { title: '24 小时服务曲线卡', variant: 'overlay' })
 const RegionCompareModal = createAsyncPanel(() => import('./features/map/components/RegionCompareModal.vue'), { title: '跨地区对比弹窗', variant: 'overlay' })
 const SitePlansModal = createAsyncPanel(() => import('./features/sites/components/SitePlansModal.vue'), { title: '方案库与导入弹窗', variant: 'overlay' })
 const ServiceStationDrawer = createAsyncPanel(() => import('./features/service/components/ServiceStationDrawer.vue'), { title: '服务站详情抽屉', variant: 'overlay' })
@@ -106,16 +115,13 @@ const regionRefreshError = ref('')
 const gridPanelContext = shallowRef({})
 const serviceMapContext = shallowRef(createServiceMapContext())
 
+const clearTravelCaches = () => { clearStationTravelCache(); clearAllPeriodBaselineCache() }
 const currentRouteHash = computed(() => APP_ROUTES.find(tab => tab.key === activeTab.value)?.hash ?? DEFAULT_ROUTE_HASH)
-const {
-  authState, authUser, authNotice, loggingOut, verifySessionOnBoot, handleLoginSuccess, handleLogout, selectTab,
-} = useAppAuthSession({
+const { authState, authUser, authNotice, loggingOut, verifySessionOnBoot, handleLoginSuccess, handleLogout, selectTab } = useAppAuthSession({
   appRoutes: APP_ROUTES, defaultRouteHash: DEFAULT_ROUTE_HASH, activeTab, currentRouteHash,
   onBeforeLogout() {
-    aiPanelOpen.value = false
-    activeMeasureTool.value = ''
-    demandGridOrigin.value = null
-    siteWorkspace.resetForLogout()
+    aiPanelOpen.value = false; activeMeasureTool.value = ''; demandGridOrigin.value = null
+    clearTravelCaches(); siteWorkspace.resetForLogout()
   },
 })
 // 登录后只预取模块。组件挂载、业务请求和监听仍由实际进入的页面负责。
@@ -183,13 +189,11 @@ function handleSelectRegion(nextRegionId, replaced = false) {
   if (!normalized || (!replaced && normalized === activeRegionId.value)) return
   regionEpoch.value += 1
   if (replaced) regionRevision.value += 1
+  clearTravelCaches()
   gridPanelContext.value = {}
-  inboxStationsSyncController?.abort()
-  inboxStationsSyncController = null
+  inboxStationsSyncController?.abort(); inboxStationsSyncController = null
   serviceMapContext.value = { ...serviceMapContext.value, stationsLoaded: false, stations: [], selectedStation: null }
-  activeRegionId.value = normalized
-  selectedGrid.value = null
-  demandGridOrigin.value = null
+  activeRegionId.value = normalized; selectedGrid.value = null; demandGridOrigin.value = null
   siteWorkspace.resetForRegionChange()
 }
 
@@ -233,7 +237,7 @@ let staffEpoch = 0
 async function loadRoster() {
   if (opsActive.value) return mapBridge.value?.roster
   const epoch = staffEpoch
-  const { useStaffRoster } = await import('./features/service/composables/useStaffRoster.js')
+  const { useStaffRoster } = await import('./features/service/composables/useMobileCollabState.js')
   if (!authUser.value || epoch !== staffEpoch) return null
   profileRoster.value ??= useStaffRoster(roster.openStaffReview)
   return profileRoster.value
@@ -381,10 +385,8 @@ const {
 const wb = proxyRefs(workbench)
 
 onBeforeUnmount(() => {
-  regionListSequence++
-  roster.clear()
-  inboxStationsSyncController?.abort()
-  siteWorkspace.dispose()
+  regionListSequence++; roster.clear(); inboxStationsSyncController?.abort()
+  clearTravelCaches(); siteWorkspace.dispose()
 })
 </script>
 
@@ -410,7 +412,7 @@ onBeforeUnmount(() => {
       :road-scenario="currentRoadScenario" :refreshing="serviceRefreshing"
       :data-scope-label="SERVICE_DATA_SCOPE.label" :data-scope-note="SERVICE_DATA_SCOPE.note"
       :site-is-district-all="site.siteActiveZoneId === DISTRICT_ALL_ZONE_ID"
-      :site-plan-ready="site.sitePlanStatus.hasResult" :is3d-mode="serviceMapContext.is3DMode"
+      :site-plan-ready="site.sitePlanStatus.hasResult"
       :dark-theme="isDarkTheme" :ai-open="aiPanelOpen"
       :active-measure-tool="activeMeasureTool" :measure-count="measureCount"
       :auth-user="authUser" :logging-out="loggingOut"
@@ -426,7 +428,6 @@ onBeforeUnmount(() => {
       @export-analysis="exportAnalysis" @reset-filters="resetFilters"
       @toggle-site-index="site.handleToggleSiteIndex"
       @open-site-plans="site.openPlansOrImportModal('plans')" @export-site-plan="site.handleExportSitePlan"
-      @toggle-3d="handleToggleService3D"
       @reset-view="() => demandMapRef?.resetDistrictView?.()"
       @toggle-theme="toggleTheme" @toggle-ai-panel="aiPanelOpen = !aiPanelOpen"
       @select-measure-tool="handleSelectMeasureTool" @clear-measurements="handleClearMeasurements"
@@ -673,6 +674,7 @@ onBeforeUnmount(() => {
       :key="`${regionEpoch}:${authUser?.username}:${opsActive}`"
       ref="opsShell"
       :workspace="opsActive" :service-map-context="serviceMapContext"
+      :collab-state-factory="opsCollabStateFactory"
       :day-type="dayType" :time-period="timePeriod"
       :analysis-hour="analysisHour" :live-traffic-factor-info="liveTrafficFactorInfo"
       :is-dark-theme="isDarkTheme" :sse-connected="sseConnected"
@@ -681,6 +683,7 @@ onBeforeUnmount(() => {
       @synced="collabSyncedAt = $event" @focus-station="demandMapRef?.focus3DStation?.($event)"
       @select-bay="demandMapRef?.select3DBay?.($event.stationId, $event.bayNumber)"
       @toggle-theme="toggleTheme" @select-app-tab="selectTab"
+      @jump-to-siting="wb.handleJumpServiceToSiting"
     />
   </template>
 </template>

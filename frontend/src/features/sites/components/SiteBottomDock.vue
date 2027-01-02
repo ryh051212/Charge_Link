@@ -37,8 +37,8 @@ const props = defineProps({
   stationRelief: { type: Object, default: null },
   investment: { type: Object, default: null },
   decisionImpact: { type: Object, default: null },
-  curtainOpen: { type: Boolean, default: false },
-  curtainEnabled: { type: Boolean, default: false },
+  preview3dOpen: { type: Boolean, default: false },
+  preview3dEnabled: { type: Boolean, default: false },
   dayType: { type: String, default: 'weekday' },
   boundaryGeojson: { type: Object, default: null },
   hexGridGeojson: { type: Object, default: null },
@@ -48,6 +48,9 @@ const props = defineProps({
   hasRightDrawer: { type: Boolean, default: false },
   inspectedImpact: { type: Object, default: null },
   solverComparison: { type: Object, default: null },
+  constraintComparison: { type: Object, default: null },
+  annualizedSocialCostCurve: { type: Object, default: null },
+  includeOptionalGridLoss: { type: Boolean, default: false },
   exactResult: { type: Object, default: null },
   rejectedCandidates: { type: Array, default: () => [] },
   selectedCandidate: { type: Object, default: null },
@@ -66,14 +69,17 @@ const emit = defineEmits([
   'focus-location',
   'open-3d-preview',
   'inspect-impact',
-  'toggle-curtain',
   'update-finance-assumptions',
   'reset-finance-assumptions',
+  'toggle-optional-grid-loss',
 ])
 
 const cardRef = ref(null)
 const expanded = ref(false)
 const financeTuneOpen = ref(false)
+const solverCompareOpen = ref(false)
+const capexDetailOpen = ref(false)
+const socialCostOpen = ref(false)
 const financeTuneBtnRef = ref(null)
 const financeTunePanelRef = ref(null)
 const financeTuneStyle = ref({})
@@ -350,10 +356,6 @@ function detachFinanceTuneListeners() {
   financeTuneListenersAttached = false
 }
 
-function openFinanceTune() {
-  financeTuneOpen.value = true
-}
-
 function toggleFinanceTune() {
   financeTuneOpen.value = !financeTuneOpen.value
 }
@@ -619,6 +621,125 @@ const CAPEX_TONES = {
   land: '#e2e8f0',
   gridUpgrade: '#bfdbfe',
 }
+
+// 按推荐站数 N 变化的「年化综合社会成本（万元/年）」堆叠柱 + 总额折线图 SVG 数据
+const socialCostChart = computed(() => {
+  const curve = props.annualizedSocialCostCurve
+  const pts = Array.isArray(curve?.points) ? curve.points : []
+  if (pts.length === 0) return null
+
+  const validTotals = pts
+    .map(p => (typeof p.totalAnnualCostWan === 'number' && Number.isFinite(p.totalAnnualCostWan) ? p.totalAnnualCostWan : null))
+    .filter(v => v !== null)
+  const maxVal = validTotals.length > 0 ? Math.max(...validTotals, 10) * 1.12 : 100
+
+  const W = 320
+  const H = 124
+  const pL = 36
+  const pR = 12
+  const pT = 14
+  const pB = 22
+  const plotW = W - pL - pR
+  const plotH = H - pT - pB
+  const stepW = plotW / pts.length
+  const barW = Math.min(26, stepW * 0.5)
+  const yOf = val => pT + plotH - (Math.max(0, val) / maxVal) * plotH
+
+  const columns = []
+  const lineNodes = []
+
+  pts.forEach((pt, idx) => {
+    const cx = pL + stepW * (idx + 0.5)
+    const x = cx - barW / 2
+    const items = [
+      { key: 'capex', label: '年化固投', val: pt.annualizedCapexWan ?? 0, color: '#2563eb' },
+      { key: 'om', label: '年化运维', val: pt.annualOmWan ?? 0, color: '#60a5fa' },
+      { key: 'detour', label: '转移耗电', val: pt.annualDetourEnergyWan ?? 0, color: '#f59e0b' },
+      { key: 'queue', label: '排队时间', val: pt.annualQueueTimeWan ?? 0, color: '#ef4444' },
+    ]
+    if (curve.includeOptionalGridLoss) {
+      items.push({ key: 'loss', label: '网损粗估', val: pt.annualGridLossWan ?? 0, color: '#94a3b8' })
+    }
+    let acc = 0
+    const segments = []
+    for (const seg of items) {
+      if (!(seg.val > 0)) continue
+      const yTop = yOf(acc + seg.val)
+      const yBot = yOf(acc)
+      acc += seg.val
+      segments.push({
+        key: `${pt.n}-${seg.key}`,
+        x: Number(x.toFixed(1)),
+        y: Number(yTop.toFixed(1)),
+        w: Number(barW.toFixed(1)),
+        h: Number(Math.max(1, yBot - yTop).toFixed(1)),
+        color: seg.color,
+        title: `${pt.label} · ${seg.label} ${seg.val.toFixed(1)} 万/年`,
+      })
+    }
+
+    const total = typeof pt.totalAnnualCostWan === 'number' && Number.isFinite(pt.totalAnnualCostWan)
+      ? pt.totalAnnualCostWan
+      : null
+    if (total !== null) {
+      lineNodes.push({
+        n: pt.n,
+        x: Number(cx.toFixed(1)),
+        y: Number(yOf(total).toFixed(1)),
+        total,
+        isOptimal: Boolean(pt.isOptimal),
+        label: pt.label,
+      })
+    }
+
+    columns.push({
+      n: pt.n,
+      label: pt.n === 0 ? '0站' : `${pt.n}站`,
+      cx: Number(cx.toFixed(1)),
+      total,
+      isOptimal: Boolean(pt.isOptimal),
+      segments,
+    })
+  })
+
+  const linePath = lineNodes.length >= 2
+    ? lineNodes.map((node, i) => `${i === 0 ? 'M' : 'L'}${node.x} ${node.y}`).join(' ')
+    : ''
+
+  return {
+    W,
+    H,
+    pL,
+    pR,
+    pT,
+    plotW,
+    plotH,
+    yMaxLabel: `${Math.round(maxVal)}`,
+    yMidLabel: `${Math.round(maxVal / 2)}`,
+    yMid: Number((pT + plotH / 2).toFixed(1)),
+    yBase: Number((pT + plotH).toFixed(1)),
+    columns,
+    lineNodes,
+    linePath,
+    optimalN: curve.optimalN,
+    optimalTotalCostWan: curve.optimalTotalCostWan,
+    gridLossNote: curve.gridLossNote || '未含真实配网潮流 / 暂不计入',
+    includeOptionalGridLoss: Boolean(curve.includeOptionalGridLoss),
+  }
+})
+
+const constraintCompareSummaryText = computed(() => {
+  const cc = props.constraintComparison
+  if (!cc) return ''
+  const bN = cc.before?.stationCount ?? '—'
+  const bCov = cc.before?.coveragePct != null ? `${cc.before.coveragePct}%` : '—'
+  const aN = cc.after?.stationCount ?? '—'
+  const aCov = cc.after?.coveragePct != null ? `${cc.after.coveragePct}%` : '—'
+  const reasonPart = cc.rejectedTotalCount > 0
+    ? ` · 淘汰 ${cc.rejectedTotalCount} 处（${cc.reasonCounts.slice(0, 2).map(r => `${r.label}${r.count}`).join('/')}）`
+    : ''
+  return `约束前 ${bN}站 ${bCov} → 约束后 ${aN}站 ${aCov}${reasonPart}`
+})
 </script>
 
 <template>
@@ -659,16 +780,14 @@ const CAPEX_TONES = {
     <div class="dock-actions">
       <button
         type="button"
-        class="dock-btn is-curtain"
-        :class="{ 'is-active': props.curtainOpen }"
-        :disabled="!props.curtainEnabled"
-        :title="props.curtainEnabled ? '开启或关闭主地图建前/建后卷帘对比' : '请先选择新增建设方案'"
-        @click="emit('toggle-curtain')"
+        class="dock-btn is-3d"
+        :class="{ 'is-active': props.preview3dOpen }"
+        :aria-pressed="props.preview3dOpen"
+        :disabled="!props.preview3dEnabled"
+        :title="props.preview3dEnabled ? (props.preview3dOpen ? '关闭 3D 局部勘探' : '打开 3D 局部勘探小界面') : '请先选择候选位置'"
+        @click="emit('open-3d-preview')"
       >
-        <svg viewBox="0 0 14 14" fill="none" aria-hidden="true">
-          <path d="M7 2v10M4.5 5 2.5 7l2 2M9.5 5l2 2-2 2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
-        </svg>
-        <span>{{ props.curtainOpen ? '退卷帘' : '卷帘' }}</span>
+        <span>{{ props.preview3dOpen ? '关 3D' : '3D 勘探' }}</span>
       </button>
 
       <button
@@ -760,20 +879,13 @@ const CAPEX_TONES = {
       <div class="head-right">
         <button
           type="button"
-          class="mini-action is-curtain"
-          :class="{ 'is-active': props.curtainOpen }"
-          :disabled="!props.curtainEnabled"
-          @click="emit('toggle-curtain')"
-        >
-          {{ props.curtainOpen ? '退卷帘' : '主图卷帘' }}
-        </button>
-        <button
-          type="button"
-          class="mini-action"
-          :disabled="!props.localImpact?.anchorCoords"
+          class="mini-action is-3d"
+          :class="{ 'is-active': props.preview3dOpen }"
+          :aria-pressed="props.preview3dOpen"
+          :disabled="!props.preview3dEnabled && !props.localImpact?.anchorCoords"
           @click="emit('open-3d-preview')"
         >
-          3D
+          {{ props.preview3dOpen ? '关 3D' : '3D 勘探' }}
         </button>
         <button type="button" class="mini-action" @click="emit('generate-plan')">
           寻优
@@ -803,6 +915,31 @@ const CAPEX_TONES = {
       <span v-if="decision?.verdict" class="verdict-badge" :class="{ 'is-warn': decision.verdict.tone === 'danger' }">
         {{ decision.verdict.grade }} · {{ decision.verdict.label }}
       </span>
+      <span
+        v-if="props.constraintComparison && constraintCompareSummaryText"
+        class="exact-gap-pill is-constraint-diff"
+        :class="{ 'is-filtered': props.constraintComparison.rejectedTotalCount > 0 }"
+        :title="`生效约束：${props.constraintComparison.constraintLabels.join(' / ')}`"
+      >
+        {{ constraintCompareSummaryText }}
+      </span>
+      <span v-else-if="props.rejectedCandidates.length > 0" class="exact-gap-pill is-filtered">
+        约束淘汰 {{ props.rejectedCandidates.length }} 站
+      </span>
+      <button
+        v-if="hasAddedStations || props.solverComparison"
+        type="button"
+        class="exact-gap-pill is-fold-toggle"
+        :class="{ 'is-open': solverCompareOpen }"
+        :aria-expanded="solverCompareOpen"
+        @click="solverCompareOpen = !solverCompareOpen"
+      >
+        算法对照 {{ solverCompareOpen ? '▴' : '▾' }}
+      </button>
+    </div>
+
+    <!-- 折叠态求解算法与扩展学术指标对照（默认收起，避免主视图堆叠） -->
+    <div v-if="solverCompareOpen" class="dock-solver-drawer" aria-label="求解算法对比与扩展指标">
       <button
         v-if="exactComparisonPlan && props.solverComparison && props.solverComparison.exactProvenOptimal && !props.solverComparison.isGreedyOptimal && exactComparisonPlan.key !== props.activePlan?.key"
         type="button"
@@ -826,15 +963,15 @@ const CAPEX_TONES = {
       >
         ✓ 全局最优
       </span>
-      <span v-if="props.rejectedCandidates.length > 0" class="exact-gap-pill is-filtered">
-        约束筛 {{ props.rejectedCandidates.length }} 站
-      </span>
       <span
         v-if="hasAddedStations"
         class="exact-gap-pill"
         title="辅助指标：每万元估算投资可消减的需求缺口量（辆/时段·万）；缺成本时标「待核」"
       >
         每万减缺 {{ activePlanGapPer10kWan != null ? `${activePlanGapPer10kWan.toFixed(2)} 辆` : '待核' }}
+      </span>
+      <span v-if="props.spatialImpact" class="exact-gap-pill">
+        空间公平 Gini {{ props.spatialImpact.beforeGini ?? '—' }}→{{ props.spatialImpact.afterGini ?? '—' }}
       </span>
     </div>
 
@@ -872,14 +1009,10 @@ const CAPEX_TONES = {
             </div>
           </div>
 
-          <div class="kpi-strip is-2">
+          <div class="kpi-strip is-1">
             <div class="kpi-cell">
               <span class="kc-label">局域服务/日</span>
               <strong class="kc-val">{{ localSummary?.servedVehiclesBefore ?? '—' }}→<em>{{ localSummary?.servedVehiclesAfter ?? '—' }}辆</em></strong>
-            </div>
-            <div class="kpi-cell">
-              <span class="kc-label">空间公平 Gini</span>
-              <strong class="kc-val">{{ props.spatialImpact?.beforeGini ?? '—' }}→<em>{{ props.spatialImpact?.afterGini ?? '—' }}</em></strong>
             </div>
           </div>
         </div>
@@ -963,38 +1096,33 @@ const CAPEX_TONES = {
           </div>
 
           <div class="surface-box capex-box">
-            <div class="box-head">
-              <span>五项投资构成 ({{ decision.landModeLabel }})</span>
-              <span class="econ-head-tools">
-                <span class="box-meta">{{ decision.nearestSubstation ? `外线 ${decision.nearestSubstation.distKm}km` : '参考外线' }}</span>
-                <button
-                  type="button"
-                  class="finance-tune-btn"
-                  :class="{ 'is-open': financeTuneOpen, 'is-custom': financeAssumptionsCustom }"
-                  data-finance-tune-trigger
-                  :aria-expanded="financeTuneOpen"
-                  @click="openFinanceTune"
-                >
-                  调价
-                </button>
-              </span>
-            </div>
-            <div class="capex-bar" aria-hidden="true">
-              <span
-                v-for="item in decision.finance.capexItems"
-                :key="item.key"
-                :style="{
-                  width: `${decision.finance.totalCapexWan > 0 ? (item.valueWan / decision.finance.totalCapexWan) * 100 : 0}%`,
-                  background: CAPEX_TONES[item.key],
-                }"
-                :title="`${item.label} ${item.valueWan} 万元`"
-              ></span>
-            </div>
-            <div class="subtle-legend">
-              <span v-for="item in decision.finance.capexItems" :key="`lg-${item.key}`">
-                <i class="dot" :style="{ background: CAPEX_TONES[item.key] }"></i>{{ item.label.replace(/\(.+\)/, '') }} {{ item.valueWan }}万
-              </span>
-            </div>
+            <button
+              type="button"
+              class="box-head capex-fold-head"
+              :aria-expanded="capexDetailOpen"
+              @click="capexDetailOpen = !capexDetailOpen"
+            >
+              <span>五项投资细目 ({{ decision.landModeLabel }})</span>
+              <span class="box-meta">{{ decision.nearestSubstation ? `外线 ${decision.nearestSubstation.distKm}km` : '参考外线' }} · {{ capexDetailOpen ? '收起' : '展开' }}</span>
+            </button>
+            <template v-if="capexDetailOpen">
+              <div class="capex-bar" aria-hidden="true">
+                <span
+                  v-for="item in decision.finance.capexItems"
+                  :key="item.key"
+                  :style="{
+                    width: `${decision.finance.totalCapexWan > 0 ? (item.valueWan / decision.finance.totalCapexWan) * 100 : 0}%`,
+                    background: CAPEX_TONES[item.key],
+                  }"
+                  :title="`${item.label} ${item.valueWan} 万元`"
+                ></span>
+              </div>
+              <div class="subtle-legend">
+                <span v-for="item in decision.finance.capexItems" :key="`lg-${item.key}`">
+                  <i class="dot" :style="{ background: CAPEX_TONES[item.key] }"></i>{{ item.label.replace(/\(.+\)/, '') }} {{ item.valueWan }}万
+                </span>
+              </div>
+            </template>
             <div v-if="isMultiSitePlan" class="box-foot">
               <template v-if="hasCombinationReturn">
                 {{ financeDayLabel }}组合：补盲 {{ formatNum(props.investment.infillStarts) }} 次 · 分流 {{ formatNum(props.investment.divertedStarts) }} 次
@@ -1068,6 +1196,121 @@ const CAPEX_TONES = {
             </text>
           </svg>
           <div class="box-foot">实线折现 NPV · 虚线静态 · 首年净收 {{ decision.finance.annualNetY1Wan }}万</div>
+        </div>
+      </div>
+
+      <!-- 可折叠：按推荐站数 N 变化的「年化综合社会成本（万元/年）」权衡曲线（默认收起，保持主界面清爽） -->
+      <div v-if="socialCostChart" class="surface-box social-cost-fold">
+        <button
+          type="button"
+          class="box-head capex-fold-head"
+          :aria-expanded="socialCostOpen"
+          @click="socialCostOpen = !socialCostOpen"
+        >
+          <span>年化综合社会成本权衡（按站数 N · 万元/年）</span>
+          <span class="box-meta">
+            <template v-if="socialCostChart.optimalN != null">
+              最优建 {{ socialCostChart.optimalN }} 站 · {{ socialCostChart.optimalTotalCostWan }}万/年 ·
+            </template>
+            {{ socialCostOpen ? '收起' : '展开' }}
+          </span>
+        </button>
+
+        <div v-if="socialCostOpen" class="social-cost-body">
+          <div class="social-cost-chart-row">
+            <svg
+              class="social-cost-svg"
+              :viewBox="`0 0 ${socialCostChart.W} ${socialCostChart.H}`"
+              preserveAspectRatio="xMidYMid meet"
+              role="img"
+              aria-label="按推荐站数 N 变化的年化综合社会成本堆叠与总额折线图"
+            >
+              <line
+                :x1="socialCostChart.pL"
+                :y1="socialCostChart.yMid"
+                :x2="socialCostChart.pL + socialCostChart.plotW"
+                :y2="socialCostChart.yMid"
+                stroke="#e2e8f0"
+                stroke-dasharray="3 3"
+              />
+              <line
+                :x1="socialCostChart.pL"
+                :y1="socialCostChart.yBase"
+                :x2="socialCostChart.pL + socialCostChart.plotW"
+                :y2="socialCostChart.yBase"
+                stroke="#cbd5e1"
+              />
+              <text :x="socialCostChart.pL - 5" :y="socialCostChart.pT + 4" text-anchor="end" class="npv-axis">{{ socialCostChart.yMaxLabel }}</text>
+              <text :x="socialCostChart.pL - 5" :y="socialCostChart.yMid + 3" text-anchor="end" class="npv-axis">{{ socialCostChart.yMidLabel }}</text>
+              <text :x="socialCostChart.pL - 5" :y="socialCostChart.yBase + 3" text-anchor="end" class="npv-axis">0</text>
+
+              <g v-for="col in socialCostChart.columns" :key="`sc-col-${col.n}`">
+                <rect
+                  v-for="seg in col.segments"
+                  :key="seg.key"
+                  :x="seg.x"
+                  :y="seg.y"
+                  :width="seg.w"
+                  :height="seg.h"
+                  :fill="seg.color"
+                  opacity="0.86"
+                  rx="1"
+                >
+                  <title>{{ seg.title }}</title>
+                </rect>
+                <text
+                  :x="col.cx"
+                  :y="socialCostChart.H - 5"
+                  text-anchor="middle"
+                  class="npv-axis"
+                  :class="{ 'is-opt-axis': col.isOptimal }"
+                >
+                  {{ col.label }}
+                </text>
+              </g>
+
+              <path
+                v-if="socialCostChart.linePath"
+                :d="socialCostChart.linePath"
+                fill="none"
+                stroke="#0f172a"
+                stroke-width="1.8"
+                class="social-total-line"
+              />
+              <g v-for="node in socialCostChart.lineNodes" :key="`sc-dot-${node.n}`">
+                <circle
+                  :cx="node.x"
+                  :cy="node.y"
+                  :r="node.isOptimal ? 4 : 2.8"
+                  :fill="node.isOptimal ? '#16a34a' : '#0f172a'"
+                  stroke="#ffffff"
+                  stroke-width="1.2"
+                >
+                  <title>{{ node.label }}：综合总成本 {{ node.total.toFixed(1) }} 万元/年</title>
+                </circle>
+              </g>
+            </svg>
+
+            <div class="social-cost-side">
+              <div class="subtle-legend is-stack">
+                <span><i class="dot" style="background:#2563eb"></i>年化固定投资</span>
+                <span><i class="dot" style="background:#60a5fa"></i>年化运维</span>
+                <span><i class="dot" style="background:#f59e0b"></i>用户转移耗电</span>
+                <span><i class="dot" style="background:#ef4444"></i>排队时间成本</span>
+                <span v-if="socialCostChart.includeOptionalGridLoss"><i class="dot" style="background:#94a3b8"></i>网损粗估</span>
+              </div>
+
+              <label class="grid-loss-toggle">
+                <input
+                  type="checkbox"
+                  :checked="props.includeOptionalGridLoss"
+                  @change="emit('toggle-optional-grid-loss', $event.target.checked)"
+                />
+                <span>含网损粗估（可选）</span>
+              </label>
+              <p class="grid-loss-note">{{ socialCostChart.gridLossNote }}</p>
+            </div>
+          </div>
         </div>
       </div>
       </template>
@@ -1336,8 +1579,8 @@ const CAPEX_TONES = {
   left: 50%;
   bottom: 14px;
   transform: translateX(-50%);
-  width: min(616px, calc(100% - 410px));
-  height: 256px;
+  width: min(628px, calc(100% - 400px));
+  height: 304px;
   z-index: 23;
   border-radius: 14px;
   border: 1px solid rgba(148, 163, 184, 0.28);
@@ -1517,7 +1760,8 @@ const CAPEX_TONES = {
 .dock-context-line {
   display: flex;
   align-items: center;
-  gap: 7px;
+  flex-wrap: wrap;
+  gap: 5px 7px;
   font-size: 11px;
   color: #64748b;
   min-width: 0;
@@ -1590,6 +1834,9 @@ const CAPEX_TONES = {
   min-height: 0;
   display: flex;
   flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  padding-right: 2px;
 }
 
 .dock-tab-body.is-scroll {
@@ -1600,8 +1847,12 @@ const CAPEX_TONES = {
   display: grid;
   grid-template-columns: minmax(0, 1.32fr) minmax(0, 1fr);
   gap: 8px;
-  height: 100%;
+  flex: 0 0 auto;
   min-height: 0;
+}
+
+.econ-tab-body .two-col-grid {
+  align-items: stretch;
 }
 
 .col-main {
@@ -1957,6 +2208,41 @@ const CAPEX_TONES = {
 .capex-box {
   flex: 1;
   justify-content: center;
+}
+
+.capex-fold-head {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+  color: inherit;
+  text-align: left;
+}
+
+.dock-solver-drawer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px 2px;
+}
+
+.exact-gap-pill.is-fold-toggle {
+  cursor: pointer;
+  background: rgba(15, 23, 42, 0.04);
+}
+
+.exact-gap-pill.is-fold-toggle.is-open {
+  background: rgba(37, 99, 235, 0.1);
+  color: #2563eb;
+}
+
+.dock-btn.is-3d.is-active,
+.mini-action.is-3d.is-active {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
 }
 
 .capex-bar {
@@ -2493,5 +2779,95 @@ const CAPEX_TONES = {
 :global(:root[data-theme="dark"]) .scenarios-check-summary strong,
 :global(:root[data-theme="dark"]) .sc-weak-tag {
   color: #fbbf24;
+}
+
+/* 约束前 vs 约束后摘要与可折叠年化综合社会成本曲线 */
+.exact-gap-pill.is-constraint-diff {
+  max-width: 340px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.social-cost-fold {
+  margin-top: 0;
+  flex: 0 0 auto;
+}
+
+.social-cost-body {
+  padding-top: 6px;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
+}
+
+.social-cost-chart-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(132px, 0.95fr);
+  gap: 10px;
+  align-items: center;
+}
+
+.social-cost-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.social-cost-side {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.subtle-legend.is-stack {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+
+.grid-loss-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-secondary, #475569);
+  cursor: pointer;
+}
+
+.grid-loss-toggle input {
+  margin: 0;
+  accent-color: #2563eb;
+}
+
+.grid-loss-note {
+  margin: 0;
+  font-size: 10px;
+  line-height: 1.35;
+  color: var(--text-muted, #64748b);
+}
+
+.npv-axis.is-opt-axis {
+  fill: #15803d;
+  font-weight: 700;
+}
+
+:global(:root[data-theme="dark"]) .social-cost-body {
+  border-top-color: rgba(255, 255, 255, 0.08);
+}
+
+:global(:root[data-theme="dark"]) .social-total-line {
+  stroke: #e2e8f0;
+}
+
+:global(:root[data-theme="dark"]) .grid-loss-toggle {
+  color: #cbd5e1;
+}
+
+:global(:root[data-theme="dark"]) .grid-loss-note {
+  color: #94a3b8;
+}
+
+:global(:root[data-theme="dark"]) .npv-axis.is-opt-axis {
+  fill: #4ade80;
 }
 </style>

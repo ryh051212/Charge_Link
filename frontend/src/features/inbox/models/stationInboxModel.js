@@ -12,6 +12,10 @@ import {
   deduplicateNearbyStationsFor3D,
   evaluateStationLiveChargingState,
 } from '../../map/models/city3dStations.js'
+import { computeStationExceptionPriority } from './inboxWorkflowModel.js'
+import { findNearestIdleReliefStation, shortStationName } from './operationalImpactStandard.js'
+
+export { findNearestIdleReliefStation, shortStationName }
 
 // 站点回传协同台 v13 纯数据模型（无 DOM / Vue 副作用）：
 // 1. 直接复用网页项目真实充电站列表（经 3D 同址去重口径保证卡片、2D 地图与 3D 沙盘站点 ID 完全一致）；
@@ -262,10 +266,6 @@ export function formatClockFromIso(isoText) {
 export function formatPlusMinutes(minutes, baseDate = new Date()) {
   const d = new Date(baseDate.getTime() + minutes * 60000)
   return formatClockNow(d)
-}
-
-export function shortStationName(name) {
-  return String(name || '').replace(/(汽车充电站|超充站|快充站|充电站|站)$/, '').trim() || String(name || '')
 }
 
 function stableHash(str) {
@@ -1382,15 +1382,21 @@ export function filterAndSortInboxSnapshots(snapshots, {
   const sorted = filtered.slice()
   if (sort === 'fault') {
     const openStations = new Set(filtered.filter(hasOpenReport))
-    sorted.sort((a, b) => (
-      Number(openStations.has(b)) - Number(openStations.has(a))
-      || (b.fault * 3 + b.uploadIssues * 2 + b.blocked) - (a.fault * 3 + a.uploadIssues * 2 + a.blocked)
-      || (b.unverifiedFaults ?? 0) - (a.unverifiedFaults ?? 0)
-      || b.unread - a.unread
-      || b.reps.length - a.reps.length
-      || b.queue - a.queue
-      || b.station.totalGuns - a.station.totalGuns
-    ))
+    const prioMap = new Map()
+    for (const snap of filtered) {
+      prioMap.set(snap, computeStationExceptionPriority(snap))
+    }
+    sorted.sort((a, b) => {
+      const pa = prioMap.get(a)
+      const pb = prioMap.get(b)
+      return (
+        (Number(openStations.has(b)) - Number(openStations.has(a)))
+        || (pb.score - pa.score)
+        || (b.unread - a.unread)
+        || (b.reps.length - a.reps.length)
+        || (b.station.totalGuns - a.station.totalGuns)
+      )
+    })
   } else if (sort === 'report') {
     sorted.sort((a, b) => b.reps.length - a.reps.length || b.unread - a.unread || b.station.totalGuns - a.station.totalGuns)
   } else if (sort === 'name') {
@@ -1667,37 +1673,6 @@ export function buildShiftSummaryText({
     `- 待纠错拦截 ${openIssues.length} 条，未闭环协同工单 ${openTasks} 张`,
     `- 重点遗留：${issueLine}`,
   ].join('\n')
-}
-
-/**
- * 为存在排队或故障的站点寻找距离最近的健康空闲站，用于在 2D 地图无活跃调度时提供建议分流弧线。
- */
-export function findNearestIdleReliefStation(sourceStation, allSnapshots = []) {
-  if (!sourceStation || !Number.isFinite(sourceStation.lng) || !Number.isFinite(sourceStation.lat)) {
-    return null
-  }
-  let best = null
-  let bestDist = Infinity
-
-  for (const snap of (allSnapshots || [])) {
-    const candidate = snap?.station
-    if (!candidate || candidate.id === sourceStation.id) continue
-    if (snap.idle < 2 || snap.fault > 0 || snap.queue > 0) continue
-    const d = Math.hypot(
-      (candidate.lng - sourceStation.lng) * 92000,
-      (candidate.lat - sourceStation.lat) * 111320,
-    )
-    if (d < 80 || d > 6000) continue
-    if (d < bestDist) {
-      bestDist = d
-      best = {
-        station: candidate,
-        idle: snap.idle,
-        distanceM: Math.round(d),
-      }
-    }
-  }
-  return best
 }
 
 /**

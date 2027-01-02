@@ -52,6 +52,7 @@ const props = defineProps({
   accessChannel: { type: String, default: 'combined' },
   rejectedCandidates: { type: Array, default: () => [] },
   solverComparison: { type: Object, default: null },
+  constraintComparison: { type: Object, default: null },
   isBest: { type: Boolean, default: false },
   stagedCandidateIds: { type: Array, default: () => [] },
   inspectedImpact: { type: Object, default: null },
@@ -1159,6 +1160,7 @@ const regionCoordText = computed(() => {
           :access-channel="props.accessChannel"
           :rejected-candidates="props.rejectedCandidates"
           :solver-comparison="props.solverComparison"
+          :constraint-comparison="props.constraintComparison"
           :decision-impact="props.decisionImpact"
           :post-impact="props.postImpact"
           :show-contour-view="isCustom && !isBlocked"

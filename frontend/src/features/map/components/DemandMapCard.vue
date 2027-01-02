@@ -1,5 +1,6 @@
 <script setup>
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { createAsyncPanel } from '../../../shared/layout/asyncPanel.js'
 // 导入高德 JS API 2.0 单例加载器
 import { loadAMapSDK } from '../config/amapLoader.js'
 // 导入高德多套官方底图预设、坐标纠偏与核心工具
@@ -34,10 +35,10 @@ import { useSiteMapLayers } from '../../sites/composables/useSiteMapLayers.js'
 // 导入底图切换，以及按需懒加载的 3D 沙盘、2D 参考小地图与主地图卷帘组件（首屏 2D 不加载 MapLibre）
 import RubberSegment from '../../../shared/components/RubberSegment.vue'
 import MapBasemapSwitcher from './MapBasemapSwitcher.vue'
-const Weidu3DCityCanvas = defineAsyncComponent(() => import('./Weidu3DCityCanvas.vue'))
-const Mini2DReferenceMap = defineAsyncComponent(() => import('./Mini2DReferenceMap.vue'))
-const SiteCurtainOverlay = defineAsyncComponent(() => import('../../sites/components/SiteCurtainOverlay.vue'))
-const DemandServiceCurtainOverlay = defineAsyncComponent(() => import('./DemandServiceCurtainOverlay.vue'))
+const Weidu3DCityCanvas = createAsyncPanel(() => import('./Weidu3DCityCanvas.vue'), { title: '3D 城市沙盘', variant: 'overlay' })
+const Mini2DReferenceMap = createAsyncPanel(() => import('./Mini2DReferenceMap.vue'), { title: '2D 参考小地图', variant: 'overlay' })
+const SiteCurtainOverlay = createAsyncPanel(() => import('../../sites/components/SiteCurtainOverlay.vue'), { title: '选址卷帘对比', variant: 'overlay' })
+const DemandServiceCurtainOverlay = createAsyncPanel(() => import('./DemandServiceCurtainOverlay.vue'), { title: '供需双变量卷帘', variant: 'overlay' })
 import { createDefault3DConfig, filterStationsInViewport } from '../models/map3dStyle.js'
 // 导入模板中用到的服务监控与选址常量/格式化函数
 import { formatStationShortTitle } from '../../service/models/serviceLiveStatus.js'
@@ -312,8 +313,8 @@ const serviceLegendCollapsed = ref(true)
 
 watch(
   () => props.activeTab,
-  (tab) => {
-    if (tab === 'sites') serviceLegendCollapsed.value = false
+  () => {
+    serviceLegendCollapsed.value = true
   },
   { immediate: true },
 )
@@ -881,6 +882,11 @@ const {
   handleMeasureKeydown,
 } = measureLayers
 
+// 选址卷帘开启态：仅保留相关线路与端点，隐藏无关的红点告警、运维联动、民意圈与顶部重叠加条
+const isSiteCurtainActive = computed(() => Boolean(
+  isSitesTab.value && !is3DMode.value && props.siteSelectionContext?.curtainOpen,
+))
+
 // 6. 移动端 × PC 端实时态势覆盖层（封枪告警脉冲 + 改道红绿飞线）
 const {
   renderCollabOverlays,
@@ -891,7 +897,7 @@ const {
   isUnmounted: () => isUnmounted,
   isMonitoringTab,
   isInboxTab,
-  isSitesTab,
+  isSitesTab: computed(() => isSitesTab.value && !isSiteCurtainActive.value),
   isDemandTab,
   is3DMode,
   stationsList: computed(() => serviceStationSummary.value.stations || []),
@@ -920,7 +926,7 @@ const {
   getMap: () => map,
   getAMap: () => AMapRef,
   isUnmounted: () => isUnmounted,
-  activeTab: () => props.activeTab,
+  activeTab: () => (isSiteCurtainActive.value ? '' : props.activeTab),
   is3DMode,
   darkTheme: () => props.darkTheme,
   operationalImpact: () => props.operationalImpact,
@@ -944,10 +950,10 @@ const {
   getMap: () => map,
   getAMap: () => AMapRef,
   isUnmounted: () => isUnmounted,
-  activeTab: () => props.activeTab,
+  activeTab: () => (isSiteCurtainActive.value ? '' : props.activeTab),
   is3DMode,
   mapReady: () => mapLoaded.value,
-  visible: () => props.showSiteSuggestions,
+  visible: () => props.showSiteSuggestions && !isSiteCurtainActive.value,
   suggestions: () => props.siteSuggestions,
   onSelectSuggestion: item => emit('select-site-suggestion', item),
 })
@@ -2366,8 +2372,8 @@ onBeforeUnmount(() => {
         @switch-to-2d="toggle3DMode"
       />
 
-      <!-- 全应用 Atlas 顶部居中悬浮条容器（垂直弹性排列，确保主切换条与下方图例/定位条始终保持间距零重叠） -->
-      <div class="atlas-top-stack">
+      <!-- 全应用 Atlas 顶部居中悬浮条容器（垂直弹性排列；选址卷帘开启时隐藏，避免与卷帘控制条重叠） -->
+      <div v-if="!isSiteCurtainActive" class="atlas-top-stack">
         <div
           v-if="isMonitoringTab"
           class="atlas-top-pill atlas-top-primary"

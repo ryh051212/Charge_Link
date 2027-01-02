@@ -31,11 +31,11 @@ _proc_asset_root: str | None = None
 _stdout_queue: queue.Queue[str | None] | None = None
 _req_seq = 0
 _STATION_RINGS_CACHE_MAX = 256
-_station_rings_cache: OrderedDict[tuple[str, str, str, str], dict[str, Any]] = OrderedDict()
+_station_rings_cache: OrderedDict[tuple[str, str, str, str, str], dict[str, Any]] = OrderedDict()
 _STATION_TRAVEL_CACHE_MAX = 32
 _station_travel_cache_lock = threading.Lock()
-_station_travel_cache: OrderedDict[tuple[int, str, str, str], dict[str, Any]] = OrderedDict()
-_station_travel_inflight: dict[tuple[int, str, str, str], dict[str, Any]] = {}
+_station_travel_cache: OrderedDict[tuple[int, str, str, str, str], dict[str, Any]] = OrderedDict()
+_station_travel_inflight: dict[tuple[int, str, str, str, str], dict[str, Any]] = {}
 _ALL_PERIOD_CACHE_MAX = 16
 _all_period_cache_lock = threading.Lock()
 _all_period_cache: OrderedDict[tuple[int, str, str, str, str, str, int], dict[str, Any]] = OrderedDict()
@@ -200,11 +200,13 @@ def evaluate_district_buildable(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def clear_station_travel_cache() -> None:
-    """清空路网矩阵与全时段预聚合后端内存缓存（资产更新或测试隔离时调用）。"""
+    """清空路网矩阵、单站等时圈与全时段预聚合后端内存缓存（资产更新或测试隔离时调用）。"""
     with _station_travel_cache_lock:
         _station_travel_cache.clear()
     with _all_period_cache_lock:
         _all_period_cache.clear()
+    with _lock:
+        _station_rings_cache.clear()
 
 
 def _all_period_disk_cache_path(
@@ -313,11 +315,12 @@ def evaluate_all_period_baseline(
         raise
 
 
-def evaluate_station_travel(scenario: str, region: str) -> dict[str, Any]:
-    """复用选址路网，返回按网格和既有站索引的车程分钟数（带 LRU 缓存与并发在途合并）。"""
+def evaluate_station_travel(scenario: str, region: str, asset_version: str = "baseline") -> dict[str, Any]:
+    """复用选址路网，返回按网格和既有站索引的车程分钟数（按地区/资产版本/情景 LRU 缓存与并发在途合并）。"""
     asset_key = os.environ.get("CHARGELINK_ASSET_ROOT", "")
     worker_fn = _call_worker
-    cache_key = (id(worker_fn), asset_key, region, scenario)
+    version_key = str(asset_version or "baseline")
+    cache_key = (id(worker_fn), asset_key, region, version_key, scenario)
 
     with _station_travel_cache_lock:
         cached = _station_travel_cache.get(cache_key)
@@ -359,10 +362,16 @@ def evaluate_station_travel(scenario: str, region: str) -> dict[str, Any]:
         raise
 
 
-def evaluate_station_rings(station_id: str, scenario: str, region: str) -> dict[str, Any]:
-    """基于常驻 OSM 路网返回单站 3/6/9 分钟光滑等时圈与圈内站点精确车程（带内存 LRU 缓存）。"""
+def evaluate_station_rings(
+    station_id: str,
+    scenario: str,
+    region: str,
+    asset_version: str = "baseline",
+) -> dict[str, Any]:
+    """基于常驻 OSM 路网返回单站 3/6/9 分钟光滑等时圈与圈内站点精确车程（按地区/资产版本/情景内存 LRU 缓存）。"""
     asset_key = os.environ.get("CHARGELINK_ASSET_ROOT", "")
-    cache_key = (asset_key, region, scenario, station_id)
+    version_key = str(asset_version or "baseline")
+    cache_key = (asset_key, region, version_key, scenario, station_id)
     with _lock:
         cached = _station_rings_cache.get(cache_key)
         if cached is not None:

@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from backend.main import app
 from backend.planning import site_eval
+from backend.routers import siting as siting_router
 from backend.planning.siting import (
     SitingCandidateInput,
     SitingConstraints,
@@ -795,6 +796,21 @@ def test_station_travel_backend_caches_same_region_and_scenario(monkeypatch):
     assert r2.status_code == 200
     assert r1.json() == r2.json()
     assert len(calls) == 1
+
+    # 同一地区发布新 asset_version 时必须失效旧缓存并重算，避免返回旧版路网矩阵
+    monkeypatch.setattr(
+        siting_router,
+        "load_regions_registry",
+        lambda: ("weidu", {"weidu": {"id": "weidu", "asset_version": "v2_rebuilt"}}),
+    )
+    r3 = client.get("/api/site-selection/station-travel", params={"region": "weidu", "scenario": "weekday_morning"})
+    assert r3.status_code == 200
+    assert len(calls) == 2
+
+    # 同版本再次命中缓存，不重复调用工作进程
+    r4 = client.get("/api/site-selection/station-travel", params={"region": "weidu", "scenario": "weekday_morning"})
+    assert r4.status_code == 200
+    assert len(calls) == 2
     site_eval.clear_station_travel_cache()
 
 

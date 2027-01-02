@@ -39,6 +39,7 @@ from backend.paths import (
     asset_root,
     is_valid_region_id,
 )
+from backend.planning.site_eval import clear_station_travel_cache
 
 SOURCE_PROFILES_REL_PATH = "01_业务数据/managed/region_source_profiles.json"
 DRAFTS_ROOT_REL_PATH = "99_新数据待整理/_intake_drafts"
@@ -1702,6 +1703,8 @@ def _publish_region(stage: Path, output_dir: str, meta: dict, version: str, draf
             except OSError as rollback:
                 exc.add_note(f"未发布目录需人工检查：{target}，{rollback}")
             raise
+    # 资产版本切换后立即清空路网矩阵/等时圈/全时段后端内存缓存，避免命中旧版数据
+    clear_station_travel_cache()
 
 
 def build_draft_region(draft_id: str, sync_postgis: bool = False) -> dict[str, Any]:

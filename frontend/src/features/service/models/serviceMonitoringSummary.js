@@ -12,18 +12,19 @@ import {
 import { DEFAULT_TRAVEL_TIME_MIN } from './serviceNav.js'
 import { computeStationServiceLoads, stationLoadAtHour } from './serviceStationLoad.js'
 import { buildDistrictRoadCapabilitySummary } from './serviceRoadNetwork.js'
+import { SERVICE_STATION_STATUS } from './serviceMap.js'
 
 // 服务监控左侧三张卡（站点监控总览 / 时段服务效能 / 监控告警）共享纯数据模型：
 // 1. 全量基于真实 S04 247 座站点结构化列表与 S04_20261122 分时需求曲线计算，无 DOM 副作用；
 // 2. 四类状态（在服 / 闭站 / 非公开 / 待核）互斥且穷尽全区站点，不伪造 S04 缺失的「维护」遥测；
 // 3. 未传入 S06 有向路网标注时，「10 分钟路网覆盖」「平均到站时长」「路网盲区」一律如实返回未接入状态（null / ready: false），绝不编造分钟数或虚假盲区网格。
 
-// 站点监控总览 4 分类视觉字典（对齐参考图色板并如实采用 S04 语义）
+// 站点监控总览 4 分类视觉字典（严格以地图站点点位配色 SERVICE_STATION_STATUS 为单一真源）
 export const OVERVIEW_SEGMENT_META = [
-  { key: 'in_service', label: '在服', color: '#2563eb' },
-  { key: 'closed', label: '闭站', color: '#dc2626' },
-  { key: 'private', label: '非公开', color: '#d97706' },
-  { key: 'review', label: '待核', color: '#94a3b8' },
+  { key: 'in_service', label: '在服', color: SERVICE_STATION_STATUS.available.color },
+  { key: 'closed', label: '闭站', color: SERVICE_STATION_STATUS.unavailable.color },
+  { key: 'private', label: '非公开', color: SERVICE_STATION_STATUS.unavailable.color },
+  { key: 'review', label: '待核', color: SERVICE_STATION_STATUS.review.color },
 ]
 
 function formatClockLabel(hour) {

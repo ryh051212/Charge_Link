@@ -80,6 +80,7 @@ const props = defineProps({
 const emit = defineEmits([
   'toggle-theme',
   'select-app-tab',
+  'jump-to-siting',
 ])
 
 const searchInputRef = ref(null)
@@ -502,6 +503,23 @@ function handleRunSimFromOverview(actKey) {
   st.value.runSimulation(actKey || 'pack', { stayInOverview: true })
 }
 
+function handleDemoStep(stepNum) {
+  if (stepNum === 1) {
+    drilledStationId.value = ''
+    drilledBayNo.value = ''
+    st.value.runDemoStep1FaultSeal({ stayInOverview: true })
+    return
+  }
+  if (stepNum === 2) {
+    st.value.runDemoStep2InspectService()
+    emit('select-app-tab', 'monitoring')
+    return
+  }
+  if (stepNum === 3) {
+    st.value.runDemoStep3ReceiptRestore()
+  }
+}
+
 function handleClearSim() {
   st.value.clearDemoSimulation()
   // 一键清零复原：退出演练驱动的进站矩阵与点选站，回到真实站网的问题站总览。
@@ -634,7 +652,7 @@ function scrollStationCardIntoView(stationId) {
   nextTick(() => {
     const root = mainScrollRef.value
     if (!root || isMapFs.value) return
-    const cards = root.querySelectorAll('.ib-scard[data-station-id], .ib-list-row[data-station-id]')
+    const cards = root.querySelectorAll('.ib-scard[data-station-id], .ib-list-row[data-station-id], .ds-split-row[data-station-id]')
     for (const el of cards) {
       if (el.getAttribute('data-station-id') === stationId) {
         el.scrollIntoView?.({ behavior: 'smooth', block: 'nearest', inline: 'nearest' })
@@ -806,7 +824,7 @@ function handleOpenSurvey(surveyId) {
 function handleRailHome() {
   drilledStationId.value = ''
   drilledBayNo.value = ''
-  st.value.goOverview({ channel: 'abnormal', stage: 'all', mode: 'cards' })
+  st.value.goOverview({ channel: 'all', stage: 'all', mode: 'split' })
 }
 
 function pickSubpanelModuleAction(modId, callback) {
@@ -824,7 +842,7 @@ function selectReviewRangeFromNav(rangeId) {
 function handleHookAction(actKey) {
   drilledStationId.value = ''
   drilledBayNo.value = ''
-  const nextMode = isOverviewSpatialMode.value ? 'cards' : st.value.gridMode.value
+  const nextMode = isOverviewSpatialMode.value ? 'split' : st.value.gridMode.value
   if (actKey === 'fault') {
     st.value.goOverview({ channel: 'fault', stage: 'all', mode: nextMode })
   } else if (actKey === 'unverified') {
@@ -1028,8 +1046,11 @@ watch(
 onMounted(() => {
   if (!hasInitializedOverviewDefaults) {
     hasInitializedOverviewDefaults = true
-    if (st.value.gridMode.value === 'matrix') st.value.gridMode.value = 'cards'
+    if (st.value.gridMode.value === 'matrix' || st.value.gridMode.value === 'cards') {
+      st.value.gridMode.value = 'split'
+    }
     st.value.activeChannel.value = 'all'
+    st.value.sortBy.value = 'fault'
     st.value.navCollapsed.value = true
   }
   document.addEventListener('keydown', handleKeydown)
@@ -1898,6 +1919,7 @@ onBeforeUnmount(() => {
             @open-state-control="({ station, bay, targetState, actionLabel }) => st.openStateControlModal(station, bay, { targetState, actionLabel })"
             @toggle-full-seal="({ stationId, seal }) => st.toggleStationFullSeal(stationId, { seal })"
             @jump-app-tab="tabKey => emit('select-app-tab', tabKey)"
+            @jump-to-siting="payload => emit('jump-to-siting', payload)"
             @bay-action="key => st.handleBayAction(key)"
             @dispatch-gate-repair="st.handleDispatchGateRepair()"
             @record-action="({ record, actionKey }) => st.handleRecordAction(record, actionKey)"
@@ -1944,6 +1966,8 @@ onBeforeUnmount(() => {
               :selected-station-explicit="kpiTargetStationMeta.explicit"
               :selected-station-stats="kpiSelectedStationStats"
               :demo-active="st.demoSimulationActive.value"
+              :demo-step="st.demoStep.value"
+              :demo-target="st.demoTarget.value"
               :mobile-records="st.mobileRailRecords.value"
               :station-snapshots="st.allSnapshots.value"
               @update:kpi-scope="val => { kpiScope = val }"
@@ -1956,6 +1980,7 @@ onBeforeUnmount(() => {
               @open-customizer="openCustomizerFromKpi"
               @export-snapshot="st.exportSnapshotJson()"
               @run-sim="handleRunSimFromOverview"
+              @demo-step="handleDemoStep"
               @clear-sim="handleClearSim"
               @kpi-click="handleKpiClick"
               @toggle-card="toggleKpiCard"
@@ -1984,6 +2009,8 @@ onBeforeUnmount(() => {
                   @update:metric-mode="val => { bayMatrixMetricMode = val }"
                   @toggle-full-seal="({ stationId, seal }) => st.toggleStationFullSeal(stationId, { seal })"
                   @open-spatial="mode => openStationSpatial(drilledStationId, mode)"
+                  @jump-to-siting="payload => emit('jump-to-siting', payload)"
+                  @notify="msg => st.showToast(msg)"
                 />
 
                 <InboxOverviewGallery
@@ -1992,7 +2019,7 @@ onBeforeUnmount(() => {
                   :active-role="st.mobileRailRole.value"
                   :search-query="st.searchQuery.value"
                   :scope-options="st.fieldScopeOptions.value"
-                  :grid-mode="st.gridMode.value === 'matrix' ? 'cards' : st.gridMode.value"
+                  :grid-mode="st.gridMode.value === 'matrix' ? 'split' : st.gridMode.value"
                   :sort-by="st.sortBy.value"
                   :paged-snapshots="st.pagedSnapshots.value"
                   :total-visible-count="st.visibleSnapshots.value.length"

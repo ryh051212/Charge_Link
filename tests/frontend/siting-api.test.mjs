@@ -259,6 +259,44 @@ test('审计回归 II.1：fetchStationTravel 跨模块共享在途请求与结�
     abortStationTravel('other', 'weekday_afternoon', { epoch: 1 })
     assert.equal(calls[1].signal.aborted, true)
     await assert.rejects(pOther, err => err?.name === 'AbortError')
+
+    // 4) clearStationTravelCache 会清空已缓存结果并中止全部在途请求（切区/登出保护）
+    const pThird = fetchStationTravel('weidu', 'weekday_night', undefined, { epoch: 2 })
+    assert.equal(calls.length, 3)
+    clearStationTravelCache()
+    assert.equal(calls[2].signal.aborted, true)
+    await assert.rejects(pThird, err => err?.name === 'AbortError')
+
+    // 5) 清空缓存后再请求同区同情景，必须重新发起网络请求而非返回旧数据
+    const pReload = fetchStationTravel('weidu', 'weekday_morning', undefined, { epoch: 1 })
+    assert.equal(calls.length, 4)
+    calls[3].send({ H1: { S1: 4.2 } })
+    assert.deepEqual(await pReload, { H1: { S1: 4.2 } })
+    clearStationTravelCache()
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('fetchStationTravel 请求失败不污染缓存，后续调用可正常重试恢复', async () => {
+  const originalFetch = globalThis.fetch
+  let attempt = 0
+  globalThis.fetch = async () => {
+    attempt += 1
+    if (attempt === 1) {
+      return new Response(JSON.stringify({ error: 'temporary 503' }), { status: 503 })
+    }
+    return new Response(JSON.stringify({ stationMinutesByGrid: { H1: { S1: 1.8 } } }), { status: 200 })
+  }
+
+  try {
+    await assert.rejects(
+      fetchStationTravel('weidu', 'weekday_morning', undefined, { epoch: 9 }),
+      /HTTP 503/,
+    )
+    const recovered = await fetchStationTravel('weidu', 'weekday_morning', undefined, { epoch: 9 })
+    assert.deepEqual(recovered, { H1: { S1: 1.8 } })
+    assert.equal(attempt, 2)
     clearStationTravelCache()
   } finally {
     globalThis.fetch = originalFetch

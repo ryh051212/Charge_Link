@@ -38,15 +38,6 @@ export const ASSET_FILES = {
   stationsDedup: '99_新数据待整理/魏都区充电站物理去重_S08_20261129/charging_stations_physical_dedup_s08.geojson',
   substationsPoints: '99_新数据待整理/魏都区变电站数据_20261203/weidu_substations_osm_points_20261203_v01.geojson',
   substationsPolygons: '99_新数据待整理/魏都区变电站数据_20261203/weidu_substations_osm_polygons_20261203_v01.geojson',
-  // 原始 247 座高德充电地点底表（只读保留）
-  stationsRaw247: '02_研究区基础数据/charging/charging_stations.geojson',
-  // S04 情景配套参数与原始 276 站点参考表（按白名单只读访问）
-  s04Stations276: '99_新数据待整理/魏都区缺失数据情景模拟_S04_20261122/04_充电站供给与成本缺失属性情景_276站点.csv',
-  s04Parameters: '99_新数据待整理/魏都区缺失数据情景模拟_S04_20261122/01_情景参数与模拟方法总表.csv',
-  s04ActivityWeights: '99_新数据待整理/魏都区缺失数据情景模拟_S04_20261122/01b_四时段活动强度权重表.csv',
-  s04ParcelDemand: '99_新数据待整理/魏都区缺失数据情景模拟_S04_20261122/02_功能地块缺失属性与2026四时段需求_1260地块.csv',
-  s04HexDemand: '99_新数据待整理/魏都区缺失数据情景模拟_S04_20261122/03_六边形网格缺失属性与2026四时段需求_168网格.csv',
-  s04Validation: '99_新数据待整理/魏都区缺失数据情景模拟_S04_20261122/校验结果.json',
   // S05 遥感提取与补全魏都区建筑轮廓与真实河湖水体（EPSG:4326 / WGS84，用于选址扣除建筑物与水体）
   buildings3d: '99_新数据待整理/魏都区三维地形与建筑_S05_20261123/weidu_3d_buildings.geojson',
   waterPolygons: '99_新数据待整理/魏都区三维地形与建筑_S05_20261123/weidu_water_polygons.geojson',
@@ -57,7 +48,6 @@ export const ASSET_FILES = {
   roadSpeeds: '99_新数据待整理/魏都区路网速度与拥堵情景_S06_20261124/weidu_roads_speed_scenarios.geojson',
   stationRoadAnnotations: '99_新数据待整理/魏都区路网速度与拥堵情景_S06_20261124/station_service_road_annotations.json',
   // S07 纯道路耗时（不计排队）10 分钟路网时间泰森分区与可重叠影响范围（8 情景白名单）
-  serviceVoronoiIndex: '99_新数据待整理/魏都区路网泰森分区与10分钟范围_S07_20261124/index.json',
   serviceVoronoi_weekday_early_morning: '99_新数据待整理/魏都区路网泰森分区与10分钟范围_S07_20261124/service_voronoi_10min_weekday_early_morning.json',
   serviceVoronoi_weekday_morning: '99_新数据待整理/魏都区路网泰森分区与10分钟范围_S07_20261124/service_voronoi_10min_weekday_morning.json',
   serviceVoronoi_weekday_afternoon: '99_新数据待整理/魏都区路网泰森分区与10分钟范围_S07_20261124/service_voronoi_10min_weekday_afternoon.json',

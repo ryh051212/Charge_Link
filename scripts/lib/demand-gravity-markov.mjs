@@ -115,6 +115,8 @@ export function buildScenarioRoadGraph(roadNetwork, roadSpeedsGeoJSON, scenarioK
   const adj = new Map()
   let s06MatchedEdges = 0
   let totalUsableEdges = 0
+  let weightedSpeedM = 0
+  let totalEdgeM = 0
   const ensureList = id => {
     let list = adj.get(id)
     if (!list) {
@@ -143,11 +145,13 @@ export function buildScenarioRoadGraph(roadNetwork, roadSpeedsGeoJSON, scenarioK
     }
     const sec = lengthM / (speedKmh / 3.6)
     totalUsableEdges += 1
+    weightedSpeedM += speedKmh * lengthM
+    totalEdgeM += lengthM
 
-    ensureList(from).push({ to, sec, m: lengthM })
+    ensureList(from).push({ to, sec, m: lengthM, speedKmh })
     // directionKnown 为 true 时 road_network 的有向边已按单/双向展开；否则保守补反向边
     if (!edge.directionKnown) {
-      ensureList(to).push({ to: from, sec, m: lengthM })
+      ensureList(to).push({ to: from, sec, m: lengthM, speedKmh })
     }
   }
 
@@ -187,6 +191,8 @@ export function buildScenarioRoadGraph(roadNetwork, roadSpeedsGeoJSON, scenarioK
     if (coords) snapNodes.push({ id, lng: coords[0], lat: coords[1] })
   }
 
+  const avgRoadSpeedKmh = totalEdgeM > 0 ? Number((weightedSpeedM / totalEdgeM).toFixed(2)) : 25
+
   return {
     scenarioKey,
     adj,
@@ -194,6 +200,7 @@ export function buildScenarioRoadGraph(roadNetwork, roadSpeedsGeoJSON, scenarioK
     nodeCoordsById,
     s06MatchedEdges,
     totalUsableEdges,
+    avgRoadSpeedKmh,
     mainComponentSize: mainComponent.size,
   }
 }
@@ -209,7 +216,7 @@ export function computeHexTravelMatrices({
   maxSnapM = 1200,
 } = {}) {
   const n = grids.length
-  if (!n) return { gridIds: [], minutes: [], km: [], snappedCount: 0, fallbackPairs: 0, unsnappedGridIds: [] }
+  if (!n) return { gridIds: [], minutes: [], km: [], speedKmh: [], snappedCount: 0, fallbackPairs: 0, unsnappedGridIds: [], avgRoadSpeedKmh: null }
 
   let refLng = 0
   let refLat = 0
@@ -248,8 +255,26 @@ export function computeHexTravelMatrices({
 
   const minutes = Array.from({ length: n }, () => new Float32Array(n))
   const km = Array.from({ length: n }, () => new Float32Array(n))
+  const speedKmh = Array.from({ length: n }, () => new Float32Array(n))
   const intraKm = Math.max(0.1, (sideLengthM * 0.35) / 1000)
+  const graphAvgSpeedKmh = Number.isFinite(roadGraph.avgRoadSpeedKmh) && roadGraph.avgRoadSpeedKmh > 0
+    ? roadGraph.avgRoadSpeedKmh
+    : 25
   let fallbackPairs = 0
+
+  // 计算每个吸附节点的局部出边加权平均 S06 车速，供同格短途（i === j）使用，避免被占位 1 min 扭曲为 10.5 km/h
+  const localSpeedByNodeId = new Map()
+  for (const [nodeId, outEdges] of roadGraph.adj.entries()) {
+    let wSum = 0
+    let mSum = 0
+    for (const edge of outEdges) {
+      if (Number.isFinite(edge.speedKmh) && edge.speedKmh > 0 && edge.m > 0) {
+        wSum += edge.speedKmh * edge.m
+        mSum += edge.m
+      }
+    }
+    if (mSum > 0) localSpeedByNodeId.set(nodeId, wSum / mSum)
+  }
 
   // 对每个唯一吸附节点执行一次 Dijkstra，避免重复计算
   const uniqueSources = [...nodeIndex.keys()]
@@ -295,10 +320,12 @@ export function computeHexTravelMatrices({
     const si = snappedNodeByIdx[i]
     const secMap = si ? distSecBySource.get(si.id) : null
     const mMap = si ? distMBySource.get(si.id) : null
+    const localNodeSpeed = (si && localSpeedByNodeId.get(si.id)) || graphAvgSpeedKmh
     for (let j = 0; j < n; j += 1) {
       if (i === j) {
         minutes[i][j] = 1.0
         km[i][j] = intraKm
+        speedKmh[i][j] = localNodeSpeed
         continue
       }
       const gj = grids[j]
@@ -309,12 +336,17 @@ export function computeHexTravelMatrices({
         const connSec = Math.min(90, si.distM / connectorSpeedMps) + Math.min(90, sj.distM / connectorSpeedMps)
         minutes[i][j] = (roadSec + connSec) / 60
         km[i][j] = (roadM + si.distM + sj.distM) / 1000
+        // 纯路网段平均通行速度（排除吸附接驳段），若两点吸附到同一路网节点则用局部节点 S06 车速
+        speedKmh[i][j] = roadSec > 1e-6 && roadM > 0
+          ? (roadM / roadSec) * 3.6
+          : localNodeSpeed
       } else {
         // 断网/未吸附格显式以绕行系数 1.3 × 直线距离 / 25 km/h 兜底，并计入 fallbackPairs 统计
         const euclidM = projection.distanceM([gi.centerLng, gi.centerLat], [gj.centerLng, gj.centerLat])
         const detourKm = (euclidM * 1.3) / 1000
         minutes[i][j] = (detourKm / 25) * 60
         km[i][j] = Math.max(intraKm, detourKm)
+        speedKmh[i][j] = 25
         fallbackPairs += 1
       }
     }
@@ -325,6 +357,8 @@ export function computeHexTravelMatrices({
     gridIds: grids.map(g => g.gridId),
     minutes,
     km,
+    speedKmh,
+    avgRoadSpeedKmh: graphAvgSpeedKmh,
     snappedCount,
     totalGrids: n,
     unsnappedGridIds,

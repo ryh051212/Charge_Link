@@ -7,6 +7,11 @@ import {
 import { DEFAULT_TRAVEL_TIME_MIN } from '../models/serviceNav.js'
 import { resolveStationRoadAnnotation } from '../models/serviceRoadNetwork.js'
 import { buildServiceStageQueueSummary } from '../models/serviceStageQueue.js'
+import {
+  SCORE_CHANNELS,
+  classifyStationChannel,
+  scoreStations,
+} from '../models/stationScoreModel.js'
 import { applyOperationalImpactToQueue, formatQueueShortText, POLICY_THRESHOLDS, QUEUE_LOAD_THRESHOLD_PCT } from '../models/serviceQueueModel.js'
 import { SERVICE_LOAD_WARNING_PCT } from '../models/serviceHourlyCurve.js'
 import { hourToTimePeriod } from '../../map/models/gridDemand.js'
@@ -107,12 +112,15 @@ const emit = defineEmits(['close', 'change-hour', 'open-full-24h', 'open-report'
 const stationOpsImpact = computed(() => (
   props.operationalImpact?.stationImpactsById?.[props.station?.id] || null
 ))
-// 单站封锁联动详情、有效服务能力明细、周边替补站默认折叠；枪位圆环默认展开（超 12 枪支持按需展开全部）
+// 单站封锁联动详情、有效服务能力明细、周边替补站、3/6/9 分钟比选与泰森服务区默认折叠；枪位圆环默认展开（超 12 枪支持按需展开全部）
 const opsDetailOpen = ref(false)
 const capacityOpen = ref(false)
 const backupPanelOpen = ref(false)
 const placesOpen = ref(false)
 const gunRingsExpanded = ref(false)
+const stageStripOpen = ref(false)
+const scoreOpen = ref(false)
+const scoreChannel = ref('all')
 const hoveredGun = ref(null)
 const gunTooltipStyle = ref(null)
 watch(() => props.station?.id, () => {
@@ -121,6 +129,9 @@ watch(() => props.station?.id, () => {
   backupPanelOpen.value = false
   placesOpen.value = false
   gunRingsExpanded.value = false
+  stageStripOpen.value = false
+  scoreOpen.value = false
+  scoreChannel.value = 'all'
   hoveredGun.value = null
   gunTooltipStyle.value = null
   activeStageMin.value = null
@@ -373,6 +384,27 @@ async function copyWechatShortLink() {
 
 // N-1 单站失效应急承接推演：只读估算，复用邻站真实路网负荷、历史可靠度与路网车速，不触发任何调度或推送
 const reliability = inject('stationReliability', null)
+
+// 单站服务能力综合打分（熵权法 + TOPSIS 只读评价层，使用原始站表 + operationalImpact，避免封枪与可靠度重复扣减）
+const stationChannelType = computed(() => classifyStationChannel(props.station))
+const availableScoreChannels = computed(() => SCORE_CHANNELS.map(ch => ({
+  ...ch,
+  disabled: (ch.key === 'dc' && stationChannelType.value !== 'dc' && stationChannelType.value !== 'mixed')
+    || (ch.key === 'ac' && stationChannelType.value !== 'ac' && stationChannelType.value !== 'mixed'),
+})))
+const scoreBoard = computed(() => scoreStations(props.stations, {
+  channel: scoreChannel.value,
+  stationLoads: props.stationLoads,
+  operationalImpact: props.operationalImpact,
+  reliabilityScores: reliability?.scores?.value || null,
+  reliabilityById: reliability?.longReliabilityFactors?.value?.factorsById || null,
+  activeHour: props.activeHour,
+  dayType: props.dayType,
+  timePeriod: props.timePeriod,
+}))
+const stationScoreEntry = computed(() => (
+  scoreBoard.value.byId.get(String(props.station?.id ?? '')) || null
+))
 const outageBackupCandidates = computed(() => simulateStationOutageBackup(props.station, props.stations, {
   dayType: props.dayType,
   activeHour: props.activeHour,
@@ -400,8 +432,8 @@ function formatBackupDistance(meters) {
   return `${Math.round(meters)} m`
 }
 
-// 单站服务区默认展开，支持手动点击折叠/展开
-const voronoiCollapsed = ref(false)
+// 单站服务区默认折叠，支持手动点击展开查看
+const voronoiCollapsed = ref(true)
 
 onBeforeUnmount(() => {
   closeEntryPreview()
@@ -1272,36 +1304,52 @@ const entryPreviewRoadLabel = computed(() => (
         </div>
       </section>
 
-      <!-- 3 / 6 / 9 分钟不同阶段排队时长符号条（默认符号轻提示，点击地图高亮对应累计范围并联动下方最短排队） -->
-      <section class="stage-queue-strip" aria-label="3、6、9 分钟阶段排队时长对照">
-        <div class="stage-strip-row" role="group" aria-label="选择车程阶段范围">
-          <button
-            v-for="stage in stageQueueSummary.stages"
-            :key="stage.minutes"
-            type="button"
-            class="stage-chip"
-            :class="[`is-${stage.tone}`, { 'is-active': activeStageMin === stage.minutes }]"
-            :aria-pressed="activeStageMin === stage.minutes"
-            :title="`${stage.label}累计圈内共 ${stage.totalCount} 站，最短排队：${stage.shortWaitText}（点击高亮地图范围，再点取消）`"
-            @click="toggleStageMin(stage.minutes)"
-          >
-            <span class="stage-chip-top">
-              <i class="stage-dot" :class="`is-${stage.tone}`" aria-hidden="true"></i>
-              <strong>{{ stage.shortLabel }}</strong>
-              <span class="stage-count">{{ stage.totalCount }}站</span>
+      <!-- 3 / 6 / 9 分钟不同阶段排队时长符号条（默认折叠为单行胶囊，点击展开 3/6/9 分阶段圈对照） -->
+      <section class="stage-queue-strip" :class="{ 'is-collapsed': !stageStripOpen }" aria-label="3、6、9 分钟阶段排队时长对照">
+        <button
+          type="button"
+          class="section-head section-head-toggle"
+          :aria-expanded="stageStripOpen"
+          @click="stageStripOpen = !stageStripOpen"
+        >
+          <span class="section-title">周边 3 / 6 / 9 分钟比选</span>
+          <span class="section-head-right">
+            <span class="section-meta">{{ activeStageMin ? `已选 ${activeStageMin} 分钟` : `${stageQueueSummary.stages[2]?.totalCount ?? 0} 站可达` }}</span>
+            <svg class="section-chevron" :class="{ 'is-open': stageStripOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+        </button>
+        <template v-if="stageStripOpen">
+          <div class="stage-strip-row" role="group" aria-label="选择车程阶段范围">
+            <button
+              v-for="stage in stageQueueSummary.stages"
+              :key="stage.minutes"
+              type="button"
+              class="stage-chip"
+              :class="[`is-${stage.tone}`, { 'is-active': activeStageMin === stage.minutes }]"
+              :aria-pressed="activeStageMin === stage.minutes"
+              :title="`${stage.label}累计圈内共 ${stage.totalCount} 站，最短排队：${stage.shortWaitText}（点击高亮地图范围，再点取消）`"
+              @click="toggleStageMin(stage.minutes)"
+            >
+              <span class="stage-chip-top">
+                <i class="stage-dot" :class="`is-${stage.tone}`" aria-hidden="true"></i>
+                <strong>{{ stage.shortLabel }}</strong>
+                <span class="stage-count">{{ stage.totalCount }}站</span>
+              </span>
+            </button>
+          </div>
+          <div class="stage-legend-line">
+            <span class="stage-legend-syms" aria-label="排队状态符号说明">
+              <span><i class="stage-dot is-smooth" aria-hidden="true"></i>免排队</span>
+              <span><i class="stage-dot is-mild" aria-hidden="true"></i>短时</span>
+              <span><i class="stage-dot is-congested" aria-hidden="true"></i>较长</span>
             </span>
-          </button>
-        </div>
-        <div class="stage-legend-line">
-          <span class="stage-legend-syms" aria-label="排队状态符号说明">
-            <span><i class="stage-dot is-smooth" aria-hidden="true"></i>免排队</span>
-            <span><i class="stage-dot is-mild" aria-hidden="true"></i>短时</span>
-            <span><i class="stage-dot is-congested" aria-hidden="true"></i>较长</span>
-          </span>
-          <span class="stage-legend-src">
-            {{ stageRingsLoading ? '路网计算中…' : stageQueueSummary.sourceLabel }}
-          </span>
-        </div>
+            <span class="stage-legend-src">
+              {{ stageRingsLoading ? '路网计算中…' : stageQueueSummary.sourceLabel }}
+            </span>
+          </div>
+        </template>
       </section>
 
       <!-- 排队时长与负荷：默认展示本站，选中 3/6/9 后联动展示范围内最短排队站；右上角清单查看范围内其余站点 -->
@@ -1396,6 +1444,115 @@ const entryPreviewRoadLabel = computed(() => (
               </button>
             </li>
           </ul>
+        </div>
+      </section>
+
+      <!-- 单站服务能力综合打分（熵权法 + TOPSIS 只读胶囊：默认单行收起，点击展开 6 指标条形图、客观权重与模拟轻注） -->
+      <section
+        v-if="stationScoreEntry"
+        class="station-score-fold"
+        :class="[
+          stationScoreEntry.grade ? `is-${stationScoreEntry.grade.tone}` : 'is-muted',
+          { 'is-open': scoreOpen },
+        ]"
+        aria-label="单站服务能力综合评分"
+      >
+        <button
+          type="button"
+          class="score-capsule-trigger"
+          :aria-expanded="scoreOpen"
+          :title="scoreOpen ? '收起综合评分明细' : '点击查看 6 项指标得分、客观熵权与口径说明'"
+          @click="scoreOpen = !scoreOpen"
+        >
+          <span class="score-capsule-main">
+            <span
+              class="score-capsule-dot"
+              :class="stationScoreEntry.grade ? `is-${stationScoreEntry.grade.tone}` : 'is-muted'"
+              aria-hidden="true"
+            ></span>
+            <template v-if="stationScoreEntry.status === 'scored'">
+              <span class="score-capsule-primary">
+                综合服务分 <strong>{{ stationScoreEntry.score.toFixed(1) }}</strong> · {{ stationScoreEntry.grade.label }}
+              </span>
+              <span class="score-capsule-sep" aria-hidden="true">｜</span>
+              <span class="score-capsule-bottleneck">
+                {{ stationScoreEntry.mainBottleneck ? stationScoreEntry.mainBottleneck.text : '无明显短板' }}
+              </span>
+            </template>
+            <template v-else>
+              <span class="score-capsule-primary">综合服务分 待评估</span>
+              <span class="score-capsule-sep" aria-hidden="true">｜</span>
+              <span class="score-capsule-bottleneck">{{ stationScoreEntry.excludeReason || '缺少核心指标' }}</span>
+            </template>
+          </span>
+          <svg class="section-chevron" :class="{ 'is-open': scoreOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+
+        <div v-if="scoreOpen" class="score-detail-body">
+          <div class="score-detail-head">
+            <div class="score-channel-group" role="group" aria-label="评分通道口径">
+              <button
+                v-for="ch in availableScoreChannels"
+                :key="ch.key"
+                type="button"
+                class="score-ch-btn"
+                :class="{ 'is-active': scoreChannel === ch.key }"
+                :disabled="ch.disabled"
+                :aria-pressed="scoreChannel === ch.key"
+                @click="scoreChannel = ch.key"
+              >
+                {{ ch.key === 'all' ? '全部' : (ch.key === 'dc' ? '快充' : '慢充') }}
+              </button>
+            </div>
+            <span v-if="stationScoreEntry.status === 'scored'" class="score-rank-meta">
+              {{ stationScoreEntry.grade.code }} 级 · 第 {{ stationScoreEntry.rank }} / {{ stationScoreEntry.totalRanked }} 站
+            </span>
+            <span v-else class="score-rank-meta">不参与权重与排名</span>
+          </div>
+
+          <ul v-if="stationScoreEntry.status === 'scored'" class="score-metric-list" role="list">
+            <li
+              v-for="item in stationScoreEntry.displayMetrics"
+              :key="item.key"
+              class="score-metric-row"
+              :class="{ 'is-bottleneck': item.isBottleneck, 'is-constant': item.isConstant }"
+            >
+              <div class="score-metric-top">
+                <span class="score-metric-name">
+                  <span>{{ item.shortLabel }}</span>
+                  <span class="score-dir-arrow" :title="item.direction === 'positive' ? '正向指标（越高越好）' : '反向指标（越低越好）'">
+                    {{ item.direction === 'positive' ? '↑' : '↓' }}
+                  </span>
+                  <span v-if="item.isBottleneck" class="score-bottleneck-tag">短板</span>
+                </span>
+                <span class="score-metric-nums">
+                  <strong class="score-raw-val">{{ item.displayValue }}</strong>
+                  <span class="score-weight-tag" :title="item.isConstant ? '当前通道内无差异，熵权自动置 0' : `客观熵权 ${item.weightPct}%`">
+                    {{ item.isConstant ? '无差异 0%' : `权 ${item.weightPct}%` }}
+                  </span>
+                </span>
+              </div>
+              <div class="score-bar-track" aria-hidden="true">
+                <div
+                  class="score-bar-fill"
+                  :class="{ 'is-bottleneck': item.isBottleneck, 'is-constant': item.isConstant }"
+                  :style="{ width: `${Math.round((item.normalized ?? 0) * 100)}%` }"
+                ></div>
+              </div>
+            </li>
+          </ul>
+          <p v-else class="score-empty-note">
+            当前站点因「{{ stationScoreEntry.excludeReason || '缺少核心指标' }}」未纳入本轮熵权法 + TOPSIS 评分。
+          </p>
+
+          <div class="score-footnotes">
+            <span v-if="stationScoreEntry.loadBasisLabel">负荷口径：{{ stationScoreEntry.loadBasisLabel }}</span>
+            <span v-if="stationScoreEntry.hasSimulatedField" class="score-sim-note">
+              含情景模拟参数（S04 供给/服务费补全字段），仅作只读对比
+            </span>
+          </div>
         </div>
       </section>
 
@@ -1675,7 +1832,7 @@ const entryPreviewRoadLabel = computed(() => (
         </div>
       </section>
 
-      <!-- 3. 单站 10 分钟车程服务区（默认展开，支持手动点击切换） -->
+      <!-- 3. 单站 10 分钟车程服务区（默认折叠，点击展开查看分区与可达面积） -->
       <section class="drawer-section" :class="{ 'is-section-collapsed': voronoiCollapsed }">
         <button
           type="button"
@@ -2101,6 +2258,11 @@ const entryPreviewRoadLabel = computed(() => (
   display: flex;
   flex-direction: column;
   gap: 11px;
+}
+
+/* 防止 overflow: hidden 的折叠卡片（如综合服务分）在 flex 滚动容器中被纵向压扁裁切 */
+.drawer-scroll > * {
+  flex-shrink: 0;
 }
 
 /* 1. 排队 Hero */
@@ -3712,6 +3874,304 @@ const entryPreviewRoadLabel = computed(() => (
 
 :global(:root[data-theme='dark']) .queue-main-prefix {
   color: #94a3b8;
+}
+
+/* ==================== 单站服务能力综合打分胶囊（默认单行收起） ==================== */
+.station-score-fold {
+  flex: 0 0 auto;
+  border-radius: 10px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(248, 250, 252, 0.78);
+  overflow: hidden;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.station-score-fold.is-open {
+  border-color: rgba(37, 99, 235, 0.24);
+  background: rgba(255, 255, 255, 0.88);
+}
+
+.score-capsule-trigger {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary, #0f172a);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.score-capsule-trigger:hover {
+  background: rgba(37, 99, 235, 0.04);
+}
+
+.score-capsule-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.score-capsule-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: none;
+}
+
+.score-capsule-dot.is-good { background: #16a34a; }
+.score-capsule-dot.is-normal { background: #2563eb; }
+.score-capsule-dot.is-warn { background: #d97706; }
+.score-capsule-dot.is-danger { background: #dc2626; }
+.score-capsule-dot.is-muted { background: #94a3b8; }
+
+.score-capsule-primary {
+  font-weight: 600;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.score-capsule-primary strong {
+  font-weight: 700;
+  color: var(--text-primary, #0f172a);
+}
+
+.score-capsule-sep {
+  color: rgba(15, 23, 42, 0.24);
+  flex: none;
+}
+
+.score-capsule-bottleneck {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--text-muted, #64748b);
+}
+
+.score-detail-body {
+  padding: 8px 10px 10px;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.score-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.score-channel-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.05);
+}
+
+.score-ch-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted, #64748b);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.score-ch-btn.is-active {
+  background: #ffffff;
+  color: var(--accent, #2563eb);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.score-ch-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.score-rank-meta {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-muted, #64748b);
+  font-variant-numeric: tabular-nums;
+}
+
+.score-metric-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.score-metric-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.score-metric-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.score-metric-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-primary, #1e293b);
+  font-weight: 500;
+}
+
+.score-dir-arrow {
+  font-size: 10px;
+  color: #64748b;
+}
+
+.score-bottleneck-tag {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(220, 38, 38, 0.12);
+  color: #b91c1c;
+}
+
+.score-metric-nums {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.score-raw-val {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary, #0f172a);
+}
+
+.score-weight-tag {
+  font-size: 10px;
+  color: var(--text-muted, #64748b);
+  min-width: 48px;
+  text-align: right;
+}
+
+.score-bar-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.08);
+  overflow: hidden;
+}
+
+.score-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #2563eb;
+  transition: width 0.2s ease;
+}
+
+.score-bar-fill.is-bottleneck {
+  background: #dc2626;
+}
+
+.score-bar-fill.is-constant {
+  background: #94a3b8;
+}
+
+.score-empty-note {
+  margin: 0;
+  font-size: 11px;
+  color: var(--text-muted, #64748b);
+  line-height: 1.45;
+}
+
+.score-footnotes {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 4px;
+  border-top: 1px dashed rgba(15, 23, 42, 0.08);
+  font-size: 10px;
+  color: var(--text-muted, #64748b);
+  line-height: 1.4;
+}
+
+.score-sim-note {
+  color: #b45309;
+}
+
+:global(:root[data-theme='dark']) .station-score-fold {
+  border-color: rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+:global(:root[data-theme='dark']) .station-score-fold.is-open {
+  border-color: rgba(96, 165, 250, 0.3);
+  background: rgba(30, 41, 59, 0.56);
+}
+
+:global(:root[data-theme='dark']) .score-capsule-trigger,
+:global(:root[data-theme='dark']) .score-capsule-primary strong,
+:global(:root[data-theme='dark']) .score-metric-name,
+:global(:root[data-theme='dark']) .score-raw-val {
+  color: #f1f5f9;
+}
+
+:global(:root[data-theme='dark']) .score-capsule-sep {
+  color: rgba(255, 255, 255, 0.22);
+}
+
+:global(:root[data-theme='dark']) .score-capsule-bottleneck,
+:global(:root[data-theme='dark']) .score-rank-meta,
+:global(:root[data-theme='dark']) .score-weight-tag,
+:global(:root[data-theme='dark']) .score-footnotes {
+  color: #94a3b8;
+}
+
+:global(:root[data-theme='dark']) .score-detail-body {
+  border-top-color: rgba(255, 255, 255, 0.08);
+}
+
+:global(:root[data-theme='dark']) .score-channel-group {
+  background: rgba(255, 255, 255, 0.07);
+}
+
+:global(:root[data-theme='dark']) .score-ch-btn.is-active {
+  background: rgba(59, 130, 246, 0.24);
+  color: #93c5fd;
+}
+
+:global(:root[data-theme='dark']) .score-bar-track {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+:global(:root[data-theme='dark']) .score-bottleneck-tag {
+  background: rgba(239, 68, 68, 0.22);
+  color: #fca5a5;
+}
+
+:global(:root[data-theme='dark']) .score-sim-note {
+  color: #fbbf24;
 }
 
 </style>

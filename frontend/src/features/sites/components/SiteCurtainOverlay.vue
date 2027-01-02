@@ -4,7 +4,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 // 主地图内置「建前 ← 卷帘 → 建后」地理投影对比叠加层：
 // - 与高德 2D 底图共享同一坐标投影（map.lngLatToContainer），随平移/缩放实时同步贴合；
 // - 叠加层默认 pointer-events: none，不阻断高德底图平移与滚轮缩放，仅滑竿手柄、顶控胶囊与老站标点响应交互；
-// - 左侧展示 BEFORE（现状压力六边形 + 压缩服务圈 + 过载红警老站），右侧展示 AFTER（减压转绿六边形 + 扩张服务圈 + 分流飞线 + 复活/蚕食老站 + 10kV 变电站连线）。
+// - 开启卷帘后仅展示相关线路与端点（拟建站、老站分流弧线、最近 10kV 变电站接入虚线及建前/建后站态标签），取消全部六边形与辐射圈着色。
 
 const props = defineProps({
   active: { type: Boolean, default: false },
@@ -118,88 +118,20 @@ function safeProject(coords) {
   return props.projectPoint(coords)
 }
 
-function ringToSvgPath(ring) {
-  if (!Array.isArray(ring) || ring.length < 3) return ''
-  const pts = []
-  for (const coord of ring) {
-    const pt = safeProject(coord)
-    if (!pt) return ''
-    pts.push(`${pt.x.toFixed(1)},${pt.y.toFixed(1)}`)
-  }
-  return `M${pts.join(' L')} Z`
-}
-
-function radiusMetersToPx(anchorCoords, meters) {
-  const center = safeProject(anchorCoords)
-  if (!center) return 0
-  const dLat = meters / 111200
-  const edge = safeProject([anchorCoords[0], anchorCoords[1] + dLat])
-  if (!edge) return 0
-  return Math.hypot(edge.x - center.x, edge.y - center.y)
-}
-
-// 按实时地图视口投影全部卷帘地理要素
+// 按实时地图视口投影卷帘相关线路与站点端点（取消全部六边形与辐射面着色，保持画面纯净聚焦）
 const projectedScene = computed(() => {
   // 显式依赖 viewportTick，高德地图平移缩放时实时重投影
   void props.viewportTick
   if (!props.active || !props.localImpact) return null
 
-  const hexCells = []
-  for (const g of props.localImpact.localGrids || []) {
-    const path = ringToSvgPath(g.ring)
-    if (!path) continue
-    let beforeFill = '#64748b'
-    let beforeOp = 0.14
-    if (!g.baselineCovered) {
-      beforeFill = '#ef4444'
-      beforeOp = 0.28
-    } else if (g.beforePressureScore >= 55) {
-      beforeFill = '#f97316'
-      beforeOp = 0.24
-    } else if (g.beforePressureScore >= 32) {
-      beforeFill = '#f59e0b'
-      beforeOp = 0.16
-    }
-
-    let afterFill = '#10b981'
-    let afterOp = 0.12
-    if (g.newlyCovered || g.reliefPct >= 22) {
-      afterFill = '#059669'
-      afterOp = 0.28
-    } else if (g.reliefPct >= 10) {
-      afterFill = '#10b981'
-      afterOp = 0.2
-    } else if (g.reliefPct >= 3) {
-      afterFill = '#38bdf8'
-      afterOp = 0.14
-    } else if (!g.coveredAfter) {
-      afterFill = '#f59e0b'
-      afterOp = 0.18
-    }
-
-    hexCells.push({
-      gridId: g.gridId,
-      path,
-      isAnchor: Boolean(g.isAnchor),
-      beforeFill,
-      beforeOp,
-      afterFill,
-      afterOp,
-    })
-  }
-
   const newSites = (props.localImpact.siteSpecs || [])
     .map(spec => {
       const pt = safeProject(spec.coordinates)
       if (!pt) return null
-      const ringBeforePx = radiusMetersToPx(spec.coordinates, 650)
-      const ringAfterPx = radiusMetersToPx(spec.coordinates, 1150)
       return {
         ...spec,
         x: pt.x,
         y: pt.y,
-        ringBeforePx: Math.max(36, Math.min(240, ringBeforePx)),
-        ringAfterPx: Math.max(64, Math.min(340, ringAfterPx)),
       }
     })
     .filter(Boolean)
@@ -273,10 +205,10 @@ const projectedScene = computed(() => {
     }
   }
 
-  if (hexCells.length === 0 && newSites.length === 0 && neighbors.length === 0) {
+  if (newSites.length === 0 && neighbors.length === 0) {
     return null
   }
-  return { hexCells, newSites, neighbors, substationLink }
+  return { newSites, neighbors, substationLink }
 })
 
 const beforeBadgeText = computed(() => {
@@ -331,34 +263,12 @@ function handleClickStation(station) {
     :class="{ 'is-dark': props.darkTheme, 'is-dragging': isDragging }"
     aria-label="主地图建前与建后卷帘对比层"
   >
-    <!-- 底层：建后实景 AFTER（完整铺满，透出右半侧） -->
+    <!-- 底层：建后实景 AFTER（仅保留相关线路与端点，无六边形与辐射面着色） -->
     <svg
       class="curtain-svg is-after"
       :viewBox="`0 0 ${props.stageWidth} ${props.stageHeight}`"
       preserveAspectRatio="none"
     >
-      <path
-        v-for="cell in projectedScene.hexCells"
-        :key="`ac-${cell.gridId}`"
-        :d="cell.path"
-        :fill="cell.afterFill"
-        :fill-opacity="cell.afterOp"
-        :stroke="cell.isAnchor ? '#2563eb' : 'rgba(15, 23, 42, 0.16)'"
-        :stroke-width="cell.isAnchor ? 2 : 0.9"
-      />
-
-      <!-- 建后扩张服务辐射圈 -->
-      <circle
-        v-for="site in projectedScene.newSites"
-        :key="`ar-${site.id}`"
-        :cx="site.x"
-        :cy="site.y"
-        :r="site.ringAfterPx"
-        fill="rgba(16, 185, 129, 0.08)"
-        stroke="#059669"
-        stroke-width="2"
-      />
-
       <!-- 最近 10kV 变电站接入虚线 -->
       <g v-if="projectedScene.substationLink" class="curtain-substation">
         <line
@@ -427,37 +337,13 @@ function handleClickStation(station) {
       </g>
     </svg>
 
-    <!-- 顶层：现状基线 BEFORE（按 clip-path 裁切左半侧） -->
+    <!-- 顶层：现状基线 BEFORE（按 clip-path 裁切左半侧；仅保留待选位与老站现状） -->
     <div class="curtain-before-clip" :style="clipRightStyle">
       <svg
         class="curtain-svg is-before"
         :viewBox="`0 0 ${props.stageWidth} ${props.stageHeight}`"
         preserveAspectRatio="none"
       >
-        <path
-          v-for="cell in projectedScene.hexCells"
-          :key="`bc-${cell.gridId}`"
-          :d="cell.path"
-          :fill="cell.beforeFill"
-          :fill-opacity="cell.beforeOp"
-          :stroke="cell.isAnchor ? '#dc2626' : 'rgba(15, 23, 42, 0.16)'"
-          :stroke-width="cell.isAnchor ? 2 : 0.9"
-        />
-
-        <!-- 建前压缩服务圈（虚线） -->
-        <circle
-          v-for="site in projectedScene.newSites"
-          :key="`br-${site.id}`"
-          :cx="site.x"
-          :cy="site.y"
-          :r="site.ringBeforePx"
-          fill="none"
-          stroke="#ef4444"
-          stroke-width="2"
-          stroke-dasharray="6 5"
-          stroke-opacity="0.76"
-        />
-
         <!-- 建前待选空地虚线圈 -->
         <g v-for="site in projectedScene.newSites" :key="`bs-${site.id}`">
           <circle :cx="site.x" :cy="site.y" r="14" fill="rgba(255, 255, 255, 0.45)" stroke="#64748b" stroke-width="1.8" stroke-dasharray="4 3" />
@@ -692,7 +578,7 @@ function handleClickStation(station) {
 
 .curtain-control-pill {
   position: absolute;
-  top: calc(var(--nav-float-offset, 72px) + 56px);
+  top: calc(var(--nav-float-offset, 72px) + 4px);
   left: 50%;
   transform: translateX(-50%);
   z-index: 22;
@@ -706,6 +592,12 @@ function handleClickStation(station) {
   box-shadow: 0 6px 20px rgba(15, 23, 42, 0.12);
   backdrop-filter: blur(12px);
   pointer-events: auto;
+}
+
+@media (max-width: 1180px) {
+  .curtain-control-pill {
+    top: calc(var(--nav-float-offset, 72px) + 50px);
+  }
 }
 
 .curtain-overlay-root.is-dark .curtain-control-pill {

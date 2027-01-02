@@ -1,9 +1,14 @@
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   INBOX_ROLES,
   INBOX_TASK_STATUS_DOT,
 } from '../models/stationInboxModel.js'
+import {
+  classifyThreeStageStatus,
+  computeOverdueState,
+  THREE_STAGE_DEFS,
+} from '../models/inboxWorkflowModel.js'
 import InboxPageScopeSelect from './InboxPageScopeSelect.vue'
 import InboxRoleIcon from './InboxRoleIcon.vue'
 
@@ -46,9 +51,39 @@ const emit = defineEmits([
 // 从枪位回执返回时定位本地工单，后续操作的高亮不改变展开状态。
 const table = ref(null)
 const expandedKey = ref(props.flashConfirmId || null)
+const nowTick = ref(Date.now())
+let overdueTickTimer = null
 onMounted(() => {
   table.value?.querySelector('.is-flash-confirm')?.scrollIntoView({ block: 'nearest' })
+  if (typeof window !== 'undefined') {
+    overdueTickTimer = window.setInterval(() => { nowTick.value = Date.now() }, 30_000)
+  }
 })
+onUnmounted(() => {
+  if (overdueTickTimer !== null) {
+    window.clearInterval(overdueTickTimer)
+    overdueTickTimer = null
+  }
+})
+
+function taskStageOf(task) {
+  return classifyThreeStageStatus(task)
+}
+
+function taskOverdueOf(task) {
+  return computeOverdueState(task, { nowMs: nowTick.value })
+}
+
+const overdueTaskCount = computed(() => (
+  (props.tasks || []).filter(t => taskOverdueOf(t).isOverdue).length
+))
+
+const threeStageTabs = computed(() => [
+  { key: 'all', label: '全部', count: props.taskStats.total ?? 0, dot: 'accent' },
+  { key: 'to_dispatch', label: THREE_STAGE_DEFS[0].label, count: props.taskStats.toDispatch ?? props.taskStats.waitAssign ?? 0, dot: 'danger' },
+  { key: 'in_progress', label: THREE_STAGE_DEFS[1].label, count: props.taskStats.inProgress ?? 0, dot: 'sky' },
+  { key: 'review_or_closed', label: THREE_STAGE_DEFS[2].label, count: props.taskStats.reviewOrClosed ?? ((props.taskStats.waitAccept ?? 0) + (props.taskStats.done ?? 0)), dot: 'ok' },
+])
 
 const recordIds = computed(() => new Set(props.records.map(record => record.id)))
 
@@ -76,10 +111,10 @@ watch(() => props.tasks, tasks => {
 
 const scopeOptions = computed(() => [
   { value: 'all', label: `全部工单 (${props.taskStats.total ?? 0})` },
+  { value: 'to_dispatch', label: `待派单 (${props.taskStats.toDispatch ?? props.taskStats.waitAssign ?? 0})` },
+  { value: 'in_progress', label: `处理中 (${props.taskStats.inProgress ?? 0})` },
+  { value: 'review_or_closed', label: `待核验 / 已闭环 (${props.taskStats.reviewOrClosed ?? ((props.taskStats.waitAccept ?? 0) + (props.taskStats.done ?? 0))})` },
   { value: 'open', label: `未闭环 (${props.taskStats.open ?? 0})` },
-  { value: '待接单', label: '待接单' },
-  { value: '待验收', label: '待验收' },
-  { value: '已完成', label: '已闭环' },
 ])
 
 // 区分「真实无工单」与「被角色/进度条件过滤为空」，给出针对性原因与出口
@@ -161,6 +196,27 @@ function handleEmptyPrimary() {
       </button>
     </div>
 
+    <!-- 三段式工单状态流转条：待派单 → 处理中 → 待核验 / 已闭环 + 超时未处理计数 -->
+    <div class="ib-three-stage-bar" role="tablist" aria-label="工单三段式状态">
+      <button
+        v-for="tab in threeStageTabs"
+        :key="tab.key"
+        type="button"
+        role="tab"
+        class="ib-stage-pill"
+        :class="{ on: props.taskStatusScope === tab.key }"
+        :aria-selected="props.taskStatusScope === tab.key"
+        @click="emit('update:taskStatusScope', tab.key)"
+      >
+        <i class="ib-dot" :class="tab.dot" aria-hidden="true"></i>
+        <span>{{ tab.label }}</span>
+        <strong class="ib-num">{{ tab.count }}</strong>
+      </button>
+      <span v-if="overdueTaskCount > 0" class="ib-overdue-summary">
+        超时未处理 {{ overdueTaskCount }} 单
+      </span>
+    </div>
+
     <div v-if="!props.tasks.length" class="ib-empty-plain">
       <strong>{{ emptyStateMeta.title }}</strong>
       <div class="ib-empty-acts">
@@ -224,8 +280,16 @@ function handleEmptyPrimary() {
 
         <div class="ib-task-cell-status">
           <span class="ib-tag">
-            <i class="ib-dot" :class="INBOX_TASK_STATUS_DOT[t.status] || ''"></i>
-            {{ t.status }}
+            <i class="ib-dot" :class="taskStageOf(t).dot || INBOX_TASK_STATUS_DOT[t.status] || ''"></i>
+            {{ taskStageOf(t).subLabel }}
+          </span>
+          <span
+            v-if="taskOverdueOf(t).isOverdue"
+            class="ib-overdue-tag"
+            :class="`is-${taskOverdueOf(t).tone}`"
+            :title="taskOverdueOf(t).label"
+          >
+            {{ taskOverdueOf(t).label }}
           </span>
         </div>
 
@@ -439,6 +503,67 @@ function handleEmptyPrimary() {
   display: flex;
   flex-direction: column;
   gap: 13px;
+}
+
+.ib-three-stage-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ib-stage-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--ib-border-hairline);
+  background: var(--ib-surface-card);
+  color: var(--ib-text-secondary);
+  font-size: 12px;
+  font-weight: 560;
+  cursor: pointer;
+}
+
+.ib-stage-pill:hover {
+  border-color: var(--ib-border-strong);
+  color: var(--ib-text-primary);
+}
+
+.ib-stage-pill.on {
+  border-color: var(--ib-accent, #2563eb);
+  background: color-mix(in srgb, var(--ib-accent, #2563eb) 10%, var(--ib-surface-card));
+  color: var(--ib-accent, #2563eb);
+}
+
+.ib-overdue-summary {
+  margin-left: auto;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(220, 38, 38, 0.11);
+  color: #b91c1c;
+  font-size: 11.5px;
+  font-weight: 650;
+}
+
+.ib-overdue-tag {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 650;
+  white-space: nowrap;
+  background: rgba(217, 119, 6, 0.13);
+  color: #b45309;
+}
+
+.ib-overdue-tag.is-danger {
+  background: rgba(220, 38, 38, 0.12);
+  color: #b91c1c;
 }
 
 .ib-head-bar {

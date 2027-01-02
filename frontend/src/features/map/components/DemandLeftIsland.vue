@@ -15,11 +15,10 @@ import {
   HEX_SIDE_MIN_M,
   HEX_SIDE_STEP_M,
 } from '../models/hexGrid.js'
-import { AMAP_BASEMAP_OPTIONS } from '../config/basemaps.js'
 
 // Felt × Atlas 风格「需求分析」左侧悬浮岛（316px，随内容自适应高度，全通透雾化玻璃画布）：
 // 1. Tab 1「需求概览」：检索、高需求网格排行、地区数据背景与 24h 走势；
-// 2. Tab 2「图层参数」：六边形边长滑块、基础空间图层开关、五类 POI 与高德底图/3D 控制。
+// 2. Tab 2「图层参数」：六边形边长滑块、基础空间图层开关与五类 POI 显隐控制（底图与 3D 由右下角底图切换器统一控制）。
 
 const props = defineProps({
   dayType: {
@@ -1390,35 +1389,6 @@ function handleHexRangeInput(event) {
             <small v-if="cat.count != null">{{ cat.count }}</small>
           </button>
         </div>
-      </section>
-
-      <section class="island-section">
-        <div class="section-head">
-          <h3 class="section-title">地图底图与视角</h3>
-          <span class="section-meta">高德 JS API 2.0</span>
-        </div>
-
-        <div class="basemap-grid">
-          <button
-            v-for="opt in AMAP_BASEMAP_OPTIONS"
-            :key="opt.id"
-            type="button"
-            class="basemap-pill"
-            :class="{ 'is-active': ctx.basemapStyle === opt.id }"
-            @click="emit('select-basemap', opt.id)"
-          >
-            {{ opt.shortLabel }}
-          </button>
-        </div>
-
-        <label class="layer-toggle-row">
-          <span class="layer-label">3D 建筑楼块与倾斜视角</span>
-          <input
-            type="checkbox"
-            :checked="Boolean(ctx.is3DMode)"
-            @change="emit('toggle-3d')"
-          />
-        </label>
       </section>
     </div>
 

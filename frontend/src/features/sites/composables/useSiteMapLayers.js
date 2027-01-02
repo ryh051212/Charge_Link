@@ -139,7 +139,8 @@ export function useSiteMapLayers({
 
   function syncSubstationsVisibility() {
     if (!substationOverlayGroup) return
-    const shouldShow = isSitesTab.value && siteShowSubstations.value
+    const curtainOn = Boolean(siteSelectionContext()?.curtainOpen)
+    const shouldShow = isSitesTab.value && siteShowSubstations.value && !curtainOn
     if (shouldShow) substationOverlayGroup.show()
     else substationOverlayGroup.hide()
   }
@@ -405,6 +406,8 @@ export function useSiteMapLayers({
     if (!map || !AMapRef || !isSitesTab.value) return
 
     const ctx = siteSelectionContext()
+    // 卷帘开启时仅由 SiteCurtainOverlay 展示相关线路与端点，取消底图上全部彩色六边形、候选针、建区与分流叠加层
+    if (ctx?.curtainOpen) return
     const zone = ctx?.zone
     const activePlan = ctx?.activePlan
     const gapAnalysis = ctx?.gapAnalysis || null
@@ -1021,6 +1024,11 @@ export function useSiteMapLayers({
       if (curtainCenterTimer !== null) {
         window.clearTimeout(curtainCenterTimer)
         curtainCenterTimer = null
+      }
+      if (inSites) {
+        syncSubstationsVisibility()
+        setHexGridOverlayVisibility(!curtainOn && siteShowDemandHex.value)
+        syncSiteSelectionOverlays()
       }
       if (!inSites || !curtainOn) return
       syncCurtainStageSize()

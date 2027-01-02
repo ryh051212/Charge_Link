@@ -45,6 +45,10 @@ import { buildServiceHourlySeries } from '../../service/models/serviceHourlyCurv
 import {
   buildOperationalImpactSnapshot,
 } from '../models/operationalImpactStandard.js'
+import {
+  classifyThreeStageStatus,
+  summarizeThreeStageCounts,
+} from '../models/inboxWorkflowModel.js'
 
 const GALLERY_PAGE_STEP = 24
 const QUICK_LIST_LIMIT = 18
@@ -90,7 +94,7 @@ export function useStationInboxState({
   const navCollapsed = ref(true)
   const mobileRailCollapsed = ref(false)
   const activeView = ref('main') // 'main' | 'triage' | 'tasks' | 'plots' | 'review' | 'bridge'
-  const gridMode = ref('cards') // 'cards' | 'list' | 'map' | '3d'
+  const gridMode = ref('split') // 'split'（异常优先列表+2D地图默认） | 'list' | 'cards' | 'map' | '3d'
   const detailMode = ref('bays') // 'bays' | 'map' | '3d'
   const scene3dScope = ref('station') // 'station' | 'city'
   const mapLayers = ref({ errors: true, plots: true, arcs: true, heat: true })
@@ -203,8 +207,13 @@ export function useStationInboxState({
     })
   })
 
+  // 模拟演练 3 步演示流程状态：0 未启动 | 1 已模拟报错封枪 | 2 已查看服务页联动 | 3 已回执解封闭环
+  const demoStep = ref(0)
+  const demoTarget = ref(null)
+
   const demoSimulationActive = computed(() => (
-    curatedBaselineEnabled.value
+    demoStep.value > 0
+    || curatedBaselineEnabled.value
     || localRecords.value.length > 0
     || localPlots.value.length > 0
     || Object.keys(bayOverridesByStation.value).length > 0
@@ -388,6 +397,13 @@ export function useStationInboxState({
       .filter((t) => {
         if (taskStatusScope.value === 'all') return true
         if (taskStatusScope.value === 'open') return t.status !== '已完成'
+        if (
+          taskStatusScope.value === 'to_dispatch'
+          || taskStatusScope.value === 'in_progress'
+          || taskStatusScope.value === 'review_or_closed'
+        ) {
+          return classifyThreeStageStatus(t).stage === taskStatusScope.value
+        }
         return t.status === taskStatusScope.value
       })
       .slice()
@@ -395,18 +411,24 @@ export function useStationInboxState({
   ))
 
   const openTasksCount = computed(() => allTasks.value.filter(t => t.status !== '已完成').length)
-  const taskStats = computed(() => ({
-    total: allTasks.value.length,
-    open: openTasksCount.value,
-    waitAssign: allTasks.value.filter(t => t.status === '待接单').length,
-    waitAccept: allTasks.value.filter(t => t.status === '待验收').length,
-    done: allTasks.value.filter(t => t.status === '已完成').length,
-    byRoleOpen: {
-      ops: allTasks.value.filter(t => t.status !== '已完成' && t.to === 'ops').length,
-      survey: allTasks.value.filter(t => t.status !== '已完成' && t.to === 'survey').length,
-      owner: allTasks.value.filter(t => t.status !== '已完成' && t.to === 'owner').length,
-    },
-  }))
+  const taskStats = computed(() => {
+    const threeStage = summarizeThreeStageCounts(allTasks.value)
+    return {
+      total: allTasks.value.length,
+      open: openTasksCount.value,
+      waitAssign: allTasks.value.filter(t => t.status === '待接单').length,
+      waitAccept: allTasks.value.filter(t => t.status === '待验收').length,
+      done: allTasks.value.filter(t => t.status === '已完成').length,
+      toDispatch: threeStage.to_dispatch,
+      inProgress: threeStage.in_progress,
+      reviewOrClosed: threeStage.review_or_closed,
+      byRoleOpen: {
+        ops: allTasks.value.filter(t => t.status !== '已完成' && t.to === 'ops').length,
+        survey: allTasks.value.filter(t => t.status !== '已完成' && t.to === 'survey').length,
+        owner: allTasks.value.filter(t => t.status !== '已完成' && t.to === 'owner').length,
+      },
+    }
+  })
 
   // 模块四：候选地块核验（融合后端勘察、精选多类型基线与本地模拟地块）
   const allPlots = computed(() => {
@@ -683,7 +705,7 @@ export function useStationInboxState({
 
   const isInMapView = computed(() => {
     const mode = selectedStationId.value ? detailMode.value : gridMode.value
-    return activeView.value === 'main' && (mode === 'map' || mode === '3d')
+    return activeView.value === 'main' && (mode === 'split' || mode === 'map' || mode === '3d')
   })
 
   const isAnyModalOpen = computed(() => (
@@ -2810,6 +2832,182 @@ export function useStationInboxState({
     }
   }
 
+  // 演练 3 步演示流程：① 模拟车主报错封枪 → ② 查看服务页能力与推荐联动变化 → ③ 模拟派单回执并恢复枪位
+  function runDemoStep1FaultSeal({ stationId = '', bayNo = '', stayInOverview = true } = {}) {
+    coldStartDemo.value = false
+    const stId = resolveSimTargetStationId(stationId)
+    const snap = stId ? snapshotsById.value[stId] : null
+    if (!snap?.station) {
+      showToast('当前尚未加载到真实站点数据')
+      return null
+    }
+    const st = snap.station
+    const candidateBay = (bayNo && snap.bays.find(b => b.no === bayNo))
+      || snap.bays.find(b => b.st === 'idle' || b.st === 'charging')
+      || snap.bays[0]
+    const targetBayNo = candidateBay?.no || '01'
+    const nowIso = new Date().toISOString()
+    const t = formatClockNow()
+    const id = `DEMO-${formatTodayMmDd()}-${String(simSeq).padStart(2, '0')}`
+    simSeq += 1
+
+    const recObj = {
+      id,
+      sourceKind: 'sim',
+      isDemoStep: true,
+      role: 'owner',
+      status: 'unread',
+      unread: true,
+      prio: 'high',
+      stationId: st.id,
+      stationName: st.name,
+      bayNo: targetBayNo,
+      bayRaw: candidateBay?.bayCode || targetBayNo,
+      title: `${st.name} ${targetBayNo} 枪车主报错封枪（演练）`,
+      desc: '模拟车主上报枪头故障并触发封枪，同步联动服务页容量扣减与周边推荐。',
+      recvAt: t,
+      createdAt: nowIso,
+      flags: ['演练模式', '故障封枪'],
+      uploadIssue: null,
+      origin: { device: '车主端 · 演练模式', who: '模拟车主', gps: '±5m · 站内' },
+      compare: [{ k: '枪位状态', old: '可用', neu: '故障封枪', changed: true }],
+      shots: [{ label: '修前现场（演练）', time: t, src: entrancePhotoUrl }],
+      events: [{ t, name: 'fault.reported', note: '演练 ① 模拟车主报错封枪' }],
+      actions: [
+        { key: 'seal', label: '确认封枪', note: '已触发封枪演练' },
+      ],
+      raw: {
+        event: 'fault.reported',
+        data: { report_id: id, station_id: st.id, bay_id: targetBayNo, demo: true },
+      },
+    }
+
+    localRecords.value = [recObj, ...localRecords.value.filter(r => !r.isDemoStep)]
+    bayOverridesByStation.value = {
+      ...bayOverridesByStation.value,
+      [st.id]: {
+        ...(bayOverridesByStation.value[st.id] || {}),
+        [targetBayNo]: {
+          st: 'fault',
+          plate: '',
+          soc: null,
+          kw: 0,
+          rec: id,
+          err: '演练封枪 · 枪头故障',
+          note: '演练模式已封锁',
+        },
+      },
+    }
+
+    demoStep.value = 1
+    demoTarget.value = {
+      stationId: st.id,
+      stationName: st.name,
+      bayNo: targetBayNo,
+      recordId: id,
+    }
+    selectedRecId.value = id
+    mapOverviewStationId.value = st.id
+    lastSyncAt.value = t
+    showRecordArrival(id, 'medium')
+    if (!stayInOverview) {
+      openStation(st.id, { mode: 'bays', focusBay: true, bayNo: targetBayNo, recId: id })
+    }
+    showToast(`演练 ① 已完成：${st.name} ${targetBayNo} 枪模拟报错并封枪`)
+    return demoTarget.value
+  }
+
+  function runDemoStep2InspectService() {
+    if (demoStep.value < 1 || !demoTarget.value) {
+      const created = runDemoStep1FaultSeal({ stayInOverview: true })
+      if (!created) return null
+    }
+    demoStep.value = Math.max(demoStep.value, 2)
+    const target = demoTarget.value
+    const snap = target?.stationId ? snapshotsById.value[target.stationId] : null
+    if (snap?.station) {
+      onFocusStation?.(snap.station)
+    }
+    showToast(`演练 ②：已联动服务页查看「${target?.stationName || '目标站'}」容量与推荐变化`)
+    return snap?.station || null
+  }
+
+  function runDemoStep3ReceiptRestore() {
+    if (demoStep.value < 1 || !demoTarget.value) {
+      showToast('请先执行第 ① 步：模拟车主报错封枪')
+      return false
+    }
+    const { stationId, stationName, bayNo, recordId } = demoTarget.value
+    const t = formatClockNow()
+    const nowIso = new Date().toISOString()
+
+    // 1. 生成运维修后回执并闭环模拟报错单
+    localRecords.value = localRecords.value.map((rec) => {
+      if (rec.id !== recordId) return rec
+      return {
+        ...rec,
+        status: 'closed',
+        unread: false,
+        flags: ['演练模式', '已验收恢复'],
+        desc: '演练 ③ 运维已提交修后回执，验收解封并恢复枪位可用。',
+        shots: [
+          ...(Array.isArray(rec.shots) ? rec.shots : []),
+          { label: '修后验收（演练）', time: t, src: topdownPhotoUrl },
+        ],
+        events: [
+          ...(Array.isArray(rec.events) ? rec.events : []),
+          { t, name: 'fault.repaired', note: '演练 ③ 派单回执并验收解封' },
+        ],
+        actions: [],
+      }
+    })
+
+    // 2. 同步写入一条已完成的演练回执工单（供工单表直观看到三段闭环）
+    const taskId = `WO-DEMO-${String(taskSeq).padStart(2, '0')}`
+    taskSeq += 1
+    localTasks.value = [
+      {
+        id: taskId,
+        key: taskId,
+        to: 'ops',
+        stationId,
+        stationName,
+        bay: bayNo,
+        title: '演练派单回执 · 更换枪头并验收恢复',
+        summary: '演练派单回执 · 恢复枪位',
+        source: recordId,
+        who: '李工（演练）',
+        due: t,
+        createdAt: nowIso,
+        status: '已完成',
+      },
+      ...localTasks.value.filter(item => !String(item.id || '').startsWith('WO-DEMO-')),
+    ]
+
+    // 3. 恢复枪位至空闲可用
+    clearBayOverride(stationId, bayNo)
+    bayOverridesByStation.value = {
+      ...bayOverridesByStation.value,
+      [stationId]: {
+        ...(bayOverridesByStation.value[stationId] || {}),
+        [bayNo]: {
+          st: 'idle',
+          plate: '',
+          soc: null,
+          kw: 0,
+          rec: '',
+          err: '',
+          note: '演练验收已恢复空闲',
+        },
+      },
+    }
+
+    demoStep.value = 3
+    lastSyncAt.value = t
+    showToast(`演练 ③ 已完成：${stationName} ${bayNo} 枪已回执解封并恢复可用`)
+    return true
+  }
+
   function activateDemoSimulation() {
     coldStartDemo.value = false
     curatedBaselineEnabled.value = true
@@ -2828,6 +3026,8 @@ export function useStationInboxState({
   }
 
   function clearDemoSimulation() {
+    demoStep.value = 0
+    demoTarget.value = null
     curatedBaselineEnabled.value = false
     localRecords.value = []
     localTasks.value = []
@@ -2841,7 +3041,7 @@ export function useStationInboxState({
     deletedRecordIds.value = {}
     lastSyncAt.value = formatClockNow()
     selectedRecId.value = mobileRailRecords.value[0]?.id || ''
-    showToast('已清空演练模拟数据，恢复全网真实态势')
+    showToast('已退出演练模式并清空模拟数据，恢复全网真实态势')
   }
 
   watch(inboxStations, (list) => {
@@ -3127,6 +3327,8 @@ export function useStationInboxState({
     coldStartDemo,
     curatedBaselineEnabled,
     demoSimulationActive,
+    demoStep,
+    demoTarget,
     lastSyncAt,
     pairInfo,
     ownerGate,
@@ -3249,6 +3451,9 @@ export function useStationInboxState({
     toggleSseOfflineSim,
     toggleColdStartDemo,
     activateDemoSimulation,
+    runDemoStep1FaultSeal,
+    runDemoStep2InspectService,
+    runDemoStep3ReceiptRestore,
     clearDemoSimulation,
     runSimulation,
     exportSnapshotJson,

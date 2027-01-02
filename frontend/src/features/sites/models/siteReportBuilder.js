@@ -274,6 +274,14 @@ export function buildSitingAssessmentReportData(planOrDraft, options = {}) {
     ? snap.substationRecommendations.filter(item => item && item.label)
     : []
 
+  const constraintComparison = snap.constraintComparison && typeof snap.constraintComparison === 'object'
+    ? snap.constraintComparison
+    : null
+  const annualizedSocialCostCurve = snap.annualizedSocialCostCurve && typeof snap.annualizedSocialCostCurve === 'object'
+    && Array.isArray(snap.annualizedSocialCostCurve.points)
+    ? snap.annualizedSocialCostCurve
+    : null
+
   return {
     generatedAt: options.generatedAt || new Date().toISOString(),
     planId: src.id ?? null,
@@ -342,6 +350,8 @@ export function buildSitingAssessmentReportData(planOrDraft, options = {}) {
       rejectedCount: toFiniteOrNull(metrics.rejectedCount),
       sensitivityInsight: options.sensitivityInsight || metrics.sensitivityInsight || '',
     },
+    constraintComparison,
+    annualizedSocialCostCurve,
   }
 }
 
@@ -370,6 +380,25 @@ export function renderReportToMarkdown(report) {
     `| 单站高峰排队上限 | ${report.constraints.maxQueueMinutes !== null ? `${report.constraints.maxQueueMinutes} 分钟` : '不限'} |`,
     report.constraints.landModeLabel ? `| 用地合作模式 | ${report.constraints.landModeLabel} |` : null,
     '',
+  ].filter(line => line !== null)
+
+  if (report.constraintComparison) {
+    const cc = report.constraintComparison
+    const reasonText = Array.isArray(cc.reasonCounts) && cc.reasonCounts.length > 0
+      ? cc.reasonCounts.map(r => `${r.label} ${r.count}`).join(' / ')
+      : '无淘汰'
+    lines.push(
+      '### 约束前 vs 约束后摘要对比',
+      '',
+      '| 对比口径 | 推荐站数 | 方案覆盖率 | 淘汰原因统计 |',
+      '| --- | --- | --- | --- |',
+      `| 约束前（无硬约束基线） | ${cc.before?.stationCount ?? '—'} 站 | ${fmtNum(cc.before?.coveragePct, 1, '%')} | — |`,
+      `| 约束后（当前硬约束） | ${cc.after?.stationCount ?? '—'} 站 | ${fmtNum(cc.after?.coveragePct, 1, '%')} | 共淘汰 ${cc.rejectedTotalCount ?? 0} 处（${reasonText}） |`,
+      '',
+    )
+  }
+
+  lines.push(
     '## 2. 覆盖成效与空间公平性（建前 vs 建后）',
     '',
     '| 指标 | 建前现状 | 建后规划 | 净变化 |',
@@ -385,7 +414,11 @@ export function renderReportToMarkdown(report) {
     '',
     '## 3. 推荐新增站点明细表',
     '',
-  ].filter(line => line !== null)
+  )
+
+  const filteredStart = lines.filter(line => line !== null)
+  lines.length = 0
+  lines.push(...filteredStart)
 
   if (report.sites.length > 0) {
     lines.push(
@@ -491,6 +524,24 @@ export function renderReportToMarkdown(report) {
     `- **贪心 vs 分支定界全局最优 Gap**：${gapText}`,
     `- **工程硬约束筛除候选项**：${report.optimality.rejectedCount !== null ? `${Math.round(report.optimality.rejectedCount)} 处` : '—'}`,
     report.optimality.sensitivityInsight ? `- **L5 性价比拐点分析**：${report.optimality.sensitivityInsight}` : null,
+  )
+
+  if (report.annualizedSocialCostCurve?.points?.length > 0) {
+    const curve = report.annualizedSocialCostCurve
+    lines.push(
+      '',
+      '### 按推荐站数 N 变化的年化综合社会成本权衡（万元/年）',
+      '',
+      `- **口径说明**：折现率 ${fmtCompactNumber((curve.discountRate ?? 0.08) * 100, 1)}% · 折旧期 ${curve.projectYears ?? 10} 年；网损成本：${curve.gridLossNote || '未含真实配网潮流 / 暂不计入'}。`,
+      curve.optimalN != null ? `- **综合成本最低点**：建 ${curve.optimalN} 站（${fmtNum(curve.optimalTotalCostWan, 2, ' 万元/年')}）` : null,
+      '',
+      '| 推荐站数 N | 覆盖率 | 年化固定投资 | 年化运维 | 用户转移耗电 | 排队时间成本 | 年化综合总成本（万元/年） |',
+      '| --- | --- | --- | --- | --- | --- | --- |',
+      ...curve.points.map(pt => `| ${pt.label}${pt.isOptimal ? ' ★' : ''} | ${fmtNum(pt.coveragePct, 1, '%')} | ${fmtNum(pt.annualizedCapexWan, 2)} | ${fmtNum(pt.annualOmWan, 2)} | ${fmtNum(pt.annualDetourEnergyWan, 2)} | ${fmtNum(pt.annualQueueTimeWan, 2)} | **${fmtNum(pt.totalAnnualCostWan, 2)}** |`),
+    )
+  }
+
+  lines.push(
     '',
     '## 7. 口径边界与外业踏勘提示',
     '',
@@ -541,6 +592,88 @@ export function renderReportToPrintableHtml(report) {
   const gapText = report.optimality.isGreedyOptimal === true
     ? '0.00%（已达全局最优）'
     : (report.optimality.optimalityGapRatePct !== null ? `${report.optimality.optimalityGapRatePct.toFixed(2)}%` : '—')
+
+  const constraintCompareHtml = report.constraintComparison
+    ? (() => {
+        const cc = report.constraintComparison
+        const reasonText = Array.isArray(cc.reasonCounts) && cc.reasonCounts.length > 0
+          ? cc.reasonCounts.map(r => `${r.label} ${r.count}`).join(' · ')
+          : '无淘汰'
+        return `
+      <h2>约束前 vs 约束后摘要对比</h2>
+      <table>
+        <thead><tr><th>口径</th><th>推荐站数</th><th>方案覆盖率</th><th>淘汰说明</th></tr></thead>
+        <tbody>
+          <tr><td>约束前（无硬约束基线）</td><td>${cc.before?.stationCount ?? '—'} 站</td><td>${escapeHtml(fmtNum(cc.before?.coveragePct, 1, '%'))}</td><td>—</td></tr>
+          <tr><td><strong>约束后（当前硬约束）</strong></td><td><strong>${cc.after?.stationCount ?? '—'} 站</strong></td><td><strong>${escapeHtml(fmtNum(cc.after?.coveragePct, 1, '%'))}</strong></td><td>淘汰 ${cc.rejectedTotalCount ?? 0} 处（${escapeHtml(reasonText)}）</td></tr>
+        </tbody>
+      </table>`
+      })()
+    : ''
+
+  const socialCostHtml = report.annualizedSocialCostCurve?.points?.length > 0
+    ? (() => {
+        const curve = report.annualizedSocialCostCurve
+        const pts = curve.points
+        const validTotals = pts.map(p => toFiniteOrNull(p.totalAnnualCostWan)).filter(v => v !== null)
+        const maxVal = validTotals.length > 0 ? Math.max(...validTotals, 1) : 1
+        const W = 540
+        const H = 148
+        const pL = 44
+        const pR = 16
+        const pT = 14
+        const pB = 26
+        const plotW = W - pL - pR
+        const plotH = H - pT - pB
+        const stepW = plotW / Math.max(1, pts.length)
+        const barW = Math.min(34, stepW * 0.48)
+        const yOf = val => pT + plotH - (Math.max(0, val) / maxVal) * plotH
+        const linePts = []
+        const barsSvg = pts.map((pt, idx) => {
+          const cx = pL + stepW * (idx + 0.5)
+          const x = cx - barW / 2
+          const segs = [
+            { val: toFiniteOrNull(pt.annualizedCapexWan) ?? 0, color: '#2563eb' },
+            { val: toFiniteOrNull(pt.annualOmWan) ?? 0, color: '#60a5fa' },
+            { val: toFiniteOrNull(pt.annualDetourEnergyWan) ?? 0, color: '#f59e0b' },
+            { val: toFiniteOrNull(pt.annualQueueTimeWan) ?? 0, color: '#ef4444' },
+            ...(curve.includeOptionalGridLoss ? [{ val: toFiniteOrNull(pt.annualGridLossWan) ?? 0, color: '#94a3b8' }] : []),
+          ]
+          let acc = 0
+          const rects = segs.map(seg => {
+            if (seg.val <= 0) return ''
+            const yTop = yOf(acc + seg.val)
+            const yBot = yOf(acc)
+            acc += seg.val
+            return `<rect x="${x.toFixed(1)}" y="${yTop.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, yBot - yTop).toFixed(1)}" fill="${seg.color}" opacity="0.86" />`
+          }).join('')
+          const total = toFiniteOrNull(pt.totalAnnualCostWan)
+          if (total !== null) linePts.push({ cx, y: yOf(total), total, isOptimal: pt.isOptimal })
+          return `${rects}<text x="${cx.toFixed(1)}" y="${(H - 8).toFixed(1)}" text-anchor="middle" font-size="10" fill="#475569">${escapeHtml(pt.label)}</text>`
+        }).join('')
+        const linePath = linePts.length >= 2
+          ? `<path d="${linePts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.cx.toFixed(1)} ${p.y.toFixed(1)}`).join(' ')}" fill="none" stroke="#0f172a" stroke-width="2" />`
+          : ''
+        const dotsSvg = linePts.map(p => `<circle cx="${p.cx.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${p.isOptimal ? 4.5 : 3}" fill="${p.isOptimal ? '#16a34a' : '#0f172a'}" stroke="#ffffff" stroke-width="1.2" />`).join('')
+        return `
+      <h2>4. 年化综合社会成本权衡曲线（按推荐站数 N · 万元/年）</h2>
+      <p class="muted">统一量纲：万元/年 · 网损口径：${escapeHtml(curve.gridLossNote || '未含真实配网潮流 / 暂不计入')}${curve.optimalN != null ? ` · 综合最低：<strong>建 ${curve.optimalN} 站（${fmtNum(curve.optimalTotalCostWan, 2, ' 万/年')}）</strong>` : ''}</p>
+      <svg viewBox="0 0 ${W} ${H}" style="width:100%;max-width:560px;height:auto;display:block;margin:6px 0 8px;" role="img" aria-label="按推荐站数年化综合社会成本堆叠与折线图">
+        <line x1="${pL}" y1="${pT + plotH}" x2="${W - pR}" y2="${pT + plotH}" stroke="#cbd5e1" />
+        <text x="${pL - 5}" y="${pT + 6}" text-anchor="end" font-size="9.5" fill="#64748b">${Math.round(maxVal)}</text>
+        <text x="${pL - 5}" y="${pT + plotH}" text-anchor="end" font-size="9.5" fill="#64748b">0</text>
+        ${barsSvg}
+        ${linePath}
+        ${dotsSvg}
+      </svg>
+      <table>
+        <thead><tr><th>站数 N</th><th>覆盖率</th><th>年化固投</th><th>年化运维</th><th>转移耗电</th><th>排队时间</th><th>综合总额（万/年）</th></tr></thead>
+        <tbody>
+          ${pts.map(pt => `<tr><td>${escapeHtml(pt.label)}${pt.isOptimal ? ' ★' : ''}</td><td>${escapeHtml(fmtNum(pt.coveragePct, 1, '%'))}</td><td>${escapeHtml(fmtNum(pt.annualizedCapexWan, 2))}</td><td>${escapeHtml(fmtNum(pt.annualOmWan, 2))}</td><td>${escapeHtml(fmtNum(pt.annualDetourEnergyWan, 2))}</td><td>${escapeHtml(fmtNum(pt.annualQueueTimeWan, 2))}</td><td><strong>${escapeHtml(fmtNum(pt.totalAnnualCostWan, 2))}</strong></td></tr>`).join('')}
+        </tbody>
+      </table>`
+      })()
+    : ''
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -653,6 +786,8 @@ export function renderReportToPrintableHtml(report) {
       </div>
     </section>
 
+    ${constraintCompareHtml}
+
     <h2>1. 推荐新增站点明细（共 ${report.sites.length} 站）</h2>
     <table>
       <thead>
@@ -677,7 +812,9 @@ export function renderReportToPrintableHtml(report) {
       </tbody>
     </table>
 
-    ${report.optimality.sensitivityInsight ? `<h2>4. L5 参数敏感性与拐点结论</h2><div class="callout">${escapeHtml(report.optimality.sensitivityInsight)}</div>` : ''}
+    ${socialCostHtml}
+
+    ${report.optimality.sensitivityInsight ? `<h2>5. L5 参数敏感性与拐点结论</h2><div class="callout">${escapeHtml(report.optimality.sensitivityInsight)}</div>` : ''}
 
     <footer class="footer-note">
       口径声明：需求指数、负荷与双碳减排均为情景估算（电网碳排因子 ${CARBON_SCENARIO_PARAMS.gridKgCo2PerKwh} kgCO2/kWh，净减排 ${CARBON_SCENARIO_PARAMS.netKgCo2SavedPerKwh} kgCO2/kWh），非当地实测订单与实测碳核算；候选站点立项前需开展用地权属、配变余量与消防退距外业核验。
@@ -707,7 +844,7 @@ export function openPrintablePdfAssessmentReport(planOrDraft, options = {}) {
   const report = buildSitingAssessmentReportData(planOrDraft, options)
   const html = renderReportToPrintableHtml(report)
   if (typeof window === 'undefined') return { ok: false, report }
-  const popup = window.open('', '_blank', 'width=960,height=840')
+  const popup = options.popup ?? window.open('', '_blank', 'width=960,height=840')
   if (!popup) {
     return { ok: false, blocked: true, report }
   }

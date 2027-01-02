@@ -8,6 +8,7 @@ import {
   resolveGapGridCoveringCandidates,
 } from '../models/siteActionVerdict.js'
 import { NATIONAL_SITE_MANDATORY_RULES } from '../models/siteSelection.js'
+import { useRetrofitReviewList } from '../../inbox/composables/useRetrofitReviewList.js'
 
 // 仿参考图风格「新增选址」左侧候选站点工作台：
 // 1. 顶部轻量范围/筛选条（当前片区 + 类型筛选 + 缓冲半径）；
@@ -85,6 +86,17 @@ const currentPage = ref(1)
 const opsPanelOpen = ref(false)
 // EPC 速勘待审列表默认折叠，仅在存在速勘记录时显示胶囊
 const epcPanelOpen = ref(false)
+// 运维协同台转入的「改造 / 扩容复核名单」默认收起，仅名单非空时展示
+const retrofitReview = useRetrofitReviewList()
+const retrofitListOpen = ref(false)
+const retrofitReviewItems = computed(() => retrofitReview.reviewList.value)
+
+function handleFocusRetrofitStation(item) {
+  if (!item) return
+  if (Array.isArray(item.coordinates) && item.coordinates.length >= 2) {
+    emit('scan-point', item.coordinates)
+  }
+}
 
 function formatEpcSurveyPoint(survey) {
   const name = String(survey?.station_name || survey?.survey_id || '速勘点').trim()
@@ -734,6 +746,60 @@ function goNextPage() {
       </div>
 
       <p v-if="props.bufferError" class="inline-error">{{ props.bufferError }}</p>
+
+      <!-- 运维 → 选址轻量联动：改造 / 扩容复核名单（仅名单非空时出现） -->
+      <section
+        v-if="retrofitReviewItems.length > 0"
+        class="site-ops-fold is-retrofit-fold"
+        :class="{ 'is-open': retrofitListOpen }"
+        aria-label="运维改造与扩容复核名单"
+      >
+        <button
+          type="button"
+          class="sob-toggle"
+          :aria-expanded="retrofitListOpen"
+          :title="retrofitListOpen ? '收起改造复核名单' : '点击查看运维标记的改造 / 扩容复核站点'"
+          @click="retrofitListOpen = !retrofitListOpen"
+        >
+          <span class="sob-left">
+            <span class="sob-dot is-retrofit" aria-hidden="true"></span>
+            <span class="sob-title">改造复核</span>
+          </span>
+          <span class="sob-right">
+            <span class="sob-summary">{{ retrofitReviewItems.length }} 座运维标记站</span>
+            <svg class="sob-chevron" :class="{ 'is-open': retrofitListOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+        </button>
+
+        <div v-if="retrofitListOpen" class="sob-body">
+          <div
+            v-for="item in retrofitReviewItems"
+            :key="item.stationId"
+            class="sob-retrofit-row"
+          >
+            <button
+              type="button"
+              class="sob-retrofit-main"
+              :title="`${item.stationName} · ${item.reason}`"
+              @click="handleFocusRetrofitStation(item)"
+            >
+              <strong>{{ item.stationName }}</strong>
+              <span>{{ item.reason }}</span>
+            </button>
+            <button
+              type="button"
+              class="sob-retrofit-rm"
+              aria-label="移出改造复核名单"
+              title="移出复核名单"
+              @click="retrofitReview.removeReview(item.stationId)"
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      </section>
 
       <section
         v-if="props.reliabilityNotice || (!hasActiveBuffer && props.hasLongDiscount)"
@@ -2513,5 +2579,61 @@ function goNextPage() {
 .sic-rob-tag.is-sensitive {
   background: rgba(245, 158, 11, 0.16);
   color: #b45309;
+}
+
+.sob-dot.is-retrofit {
+  background: #d97706;
+}
+
+.sob-retrofit-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 6px;
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.03);
+}
+
+.sob-retrofit-main {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sob-retrofit-main strong {
+  font-size: 11px;
+  color: var(--text-primary, #0f172a);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sob-retrofit-main span {
+  font-size: 10px;
+  color: var(--text-muted, #64748b);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sob-retrofit-rm {
+  border: 0;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.sob-retrofit-rm:hover {
+  color: #dc2626;
 }
 </style>

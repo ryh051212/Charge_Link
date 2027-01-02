@@ -1,5 +1,6 @@
 import { ref } from 'vue'
 import { useStaffRoster } from './useStaffRoster.js'
+export { useStaffRoster } from './useStaffRoster.js'
 import {
   cancelCollabDispatch,
   fetchBayLocks,

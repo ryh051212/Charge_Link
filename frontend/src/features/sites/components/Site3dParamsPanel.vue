@@ -54,13 +54,22 @@ const emit = defineEmits([
   'change-max-transformer-kva',
   'change-max-queue-minutes',
   'reset-solver-constraints',
+  'open-dispatch',
 ])
 
 const TIER_SHORT_LABELS = {
   micro: '微型便民',
   standard: '标准中型',
   hub: '大型枢纽',
+  ac_community: '社区慢充',
+  mixed_standard: '快慢兼顾',
 }
+
+const activePowerOptions = computed(() => (
+  activeStationConfig.value?.chargeMode === 'ac'
+    ? [7]
+    : STATION_POWER_OPTIONS.filter(kw => kw >= 60)
+))
 
 const activeStationConfig = computed(() => computeStationConfigMetrics(
   props.stationConfig || props.postImpact?.stationConfig || props.candidate?.stationConfig || {},
@@ -358,7 +367,7 @@ function resetAllDefaults() {
       </div>
 
       <template v-if="props.open">
-        <!-- 1. 场景预设 -->
+        <!-- 1. 场景预设与站型 -->
         <div class="s3d-item">
           <div class="s3d-lbl">
             <span>场景预设</span>
@@ -373,6 +382,25 @@ function resetAllDefaults() {
               @click="applyPreset(preset)"
             >
               {{ preset.label }}
+            </button>
+          </div>
+        </div>
+
+        <div class="s3d-item">
+          <div class="s3d-lbl">
+            <span>站型选择</span>
+            <span class="s3d-lbl-meta">净地 ≥{{ activeStationConfig.requiredAreaM2 }}㎡</span>
+          </div>
+          <div class="s3d-seg is-compact" role="group" aria-label="核心站型选择">
+            <button
+              v-for="t in STATION_TIER_OPTIONS"
+              :key="`core-${t.key}`"
+              type="button"
+              class="s3d-seg-btn"
+              :class="{ 'is-on': activeStationConfig.tier === t.key }"
+              @click="emit('select-station-tier', t.key)"
+            >
+              {{ TIER_SHORT_LABELS[t.key] || t.label.replace('站', '') }}
             </button>
           </div>
         </div>
@@ -420,14 +448,14 @@ function resetAllDefaults() {
           </div>
           <div class="s3d-seg" role="group" aria-label="单枪功率">
             <button
-              v-for="kw in STATION_POWER_OPTIONS"
+              v-for="kw in activePowerOptions"
               :key="kw"
               type="button"
               class="s3d-seg-btn"
               :class="{ 'is-on': activeStationConfig.gunPowerKw === kw }"
               @click="selectGunPower(kw)"
             >
-              {{ kw }}kW
+              {{ kw === 7 ? '7kW 交流' : `${kw}kW` }}
             </button>
           </div>
         </div>
@@ -511,6 +539,16 @@ function resetAllDefaults() {
             估投 · 回本 {{ estimateSummary.paybackText }} · 减压 {{ estimateSummary.reliefText }}
           </span>
         </div>
+
+        <!-- 主行动按钮：直接衔接派发踏勘任务 -->
+        <button
+          type="button"
+          class="s3d-dispatch-cta"
+          @click="emit('open-dispatch')"
+        >
+          <span>派发踏勘任务</span>
+          <span aria-hidden="true">→</span>
+        </button>
 
         <!-- 高级参数开关 -->
         <button
@@ -1216,6 +1254,30 @@ input[type="range"].s3d-range:disabled {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.s3d-dispatch-cta {
+  margin-top: 10px;
+  width: 100%;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: none;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  box-shadow: 0 4px 12px rgba(37, 99, 235, 0.24);
+  transition: background-color 0.14s ease, transform 0.14s ease;
+}
+
+.s3d-dispatch-cta:hover {
+  background: #1d4ed8;
 }
 
 .s3d-adv-btn {

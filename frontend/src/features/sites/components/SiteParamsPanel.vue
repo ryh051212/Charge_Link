@@ -30,6 +30,7 @@ const props = defineProps({
   accessChannel: { type: String, default: 'combined' },
   rejectedCandidates: { type: Array, default: () => [] },
   solverComparison: { type: Object, default: null },
+  constraintComparison: { type: Object, default: null },
   decisionImpact: { type: Object, default: null },
   postImpact: { type: Object, default: null },
   localImpact: { type: Object, default: null },
@@ -84,6 +85,9 @@ const SPATIAL_PRICE_TICKS = [1800, 2200, 2600, 3000]
 
 // 顶部集成视图切换：station（建站与投资） | filters（空间筛选与求解约束）
 const activeGroup = ref('station')
+// 模型口径（E2SFCA/车程对照、分位门槛）与自定义求解约束滑块默认折叠，降低首屏参数密度
+const modelBasisOpen = ref(false)
+const customConstraintsOpen = ref(false)
 
 const activeStationConfig = computed(() => (
   props.stationConfig || props.postImpact?.stationConfig || props.candidate?.stationConfig || {
@@ -515,7 +519,6 @@ const solverSummary = computed(() => {
       <section class="sp-group" aria-label="用地合作模式">
         <div class="sp-group-head">
           <h4 class="sp-group-title">用地合作模式</h4>
-          <span class="sp-group-hint">预计回本 {{ costBreakdown.paybackLabel }}</span>
         </div>
 
         <div class="sp-seg-3" role="radiogroup" aria-label="用地合作模式选择">
@@ -700,72 +703,84 @@ const solverSummary = computed(() => {
         </p>
       </section>
 
-      <!-- 2.15 供需闭环口径与高需分位门槛（CL-RFC-17：默认 E2SFCA 能力缺口 + P75，保留车程对照） -->
+      <!-- 2.15 供需闭环口径与高需分位门槛（默认折叠，保留 E2SFCA/车程对照与分位灵敏度调节） -->
       <section class="sp-group" aria-label="选址缺口口径与高需门槛">
-        <div class="sp-group-head">
-          <h4 class="sp-group-title">缺口口径与五类 G 门槛</h4>
-          <span class="sp-group-hint">{{ props.sitingMode === 'capacity_gap' ? 'E2SFCA' : '车程对照' }}</span>
-        </div>
+        <button
+          type="button"
+          class="sp-fold-trigger"
+          :aria-expanded="modelBasisOpen"
+          @click="modelBasisOpen = !modelBasisOpen"
+        >
+          <span class="sp-group-title">模型口径与学术对照</span>
+          <span class="sp-fold-right">
+            <span class="sp-group-hint">{{ props.sitingMode === 'capacity_gap' ? 'E2SFCA' : '车程对照' }} · P{{ Math.round(props.highDemandPercentile * 100) }}</span>
+            <svg class="sp-fold-chevron" :class="{ 'is-open': modelBasisOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+        </button>
 
-        <div class="sp-contour-seg" role="radiogroup" aria-label="选址缺口口径">
-          <button
-            v-for="opt in SITING_MODE_OPTIONS"
-            :key="opt.key"
-            type="button"
-            role="radio"
-            class="sp-contour-btn"
-            :class="{ 'is-active': props.sitingMode === opt.key }"
-            :aria-checked="props.sitingMode === opt.key"
-            @click="emit('change-siting-mode', opt.key)"
-          >
-            {{ opt.shortLabel }}
-          </button>
-        </div>
-
-        <div class="sp-field">
-          <div class="sp-field-head">
-            <span class="sp-label">快慢充五类 G 视角</span>
-            <span class="sp-val-text">{{ props.accessChannel === 'dc' ? '直流快充' : (props.accessChannel === 'ac' ? '交流慢充' : '快+慢综合') }}</span>
-          </div>
-          <div class="sp-contour-seg" role="radiogroup" aria-label="快慢充五类 G 视角">
+        <template v-if="modelBasisOpen">
+          <div class="sp-contour-seg" role="radiogroup" aria-label="选址缺口口径">
             <button
-              v-for="opt in ACCESS_CHANNEL_OPTIONS"
+              v-for="opt in SITING_MODE_OPTIONS"
               :key="opt.key"
               type="button"
               role="radio"
               class="sp-contour-btn"
-              :class="{ 'is-active': props.accessChannel === opt.key }"
-              :aria-checked="props.accessChannel === opt.key"
-              @click="emit('change-access-channel', opt.key)"
+              :class="{ 'is-active': props.sitingMode === opt.key }"
+              :aria-checked="props.sitingMode === opt.key"
+              @click="emit('change-siting-mode', opt.key)"
             >
               {{ opt.shortLabel }}
             </button>
           </div>
-        </div>
 
-        <div class="sp-field">
-          <div class="sp-field-head">
-            <span class="sp-label">高需门槛分位（G1/G2）</span>
-            <span class="sp-val-text">P{{ Math.round(props.highDemandPercentile * 100) }}</span>
+          <div class="sp-field">
+            <div class="sp-field-head">
+              <span class="sp-label">快慢充五类 G 视角</span>
+              <span class="sp-val-text">{{ props.accessChannel === 'dc' ? '直流快充' : (props.accessChannel === 'ac' ? '交流慢充' : '快+慢综合') }}</span>
+            </div>
+            <div class="sp-contour-seg" role="radiogroup" aria-label="快慢充五类 G 视角">
+              <button
+                v-for="opt in ACCESS_CHANNEL_OPTIONS"
+                :key="opt.key"
+                type="button"
+                role="radio"
+                class="sp-contour-btn"
+                :class="{ 'is-active': props.accessChannel === opt.key }"
+                :aria-checked="props.accessChannel === opt.key"
+                @click="emit('change-access-channel', opt.key)"
+              >
+                {{ opt.shortLabel }}
+              </button>
+            </div>
           </div>
-          <div class="sp-ticks" role="radiogroup" aria-label="高需门槛分位选择">
-            <button
-              v-for="opt in HIGH_DEMAND_PERCENTILE_OPTIONS"
-              :key="opt.value"
-              type="button"
-              role="radio"
-              class="sp-tick"
-              :class="{ 'is-hit': Math.abs(props.highDemandPercentile - opt.value) < 1e-6 }"
-              :aria-checked="Math.abs(props.highDemandPercentile - opt.value) < 1e-6"
-              @click="emit('change-high-demand-percentile', opt.value)"
-            >
-              P{{ Math.round(opt.value * 100) }}
-            </button>
+
+          <div class="sp-field">
+            <div class="sp-field-head">
+              <span class="sp-label">高需门槛分位（G1/G2）</span>
+              <span class="sp-val-text">P{{ Math.round(props.highDemandPercentile * 100) }}</span>
+            </div>
+            <div class="sp-ticks" role="radiogroup" aria-label="高需门槛分位选择">
+              <button
+                v-for="opt in HIGH_DEMAND_PERCENTILE_OPTIONS"
+                :key="opt.value"
+                type="button"
+                role="radio"
+                class="sp-tick"
+                :class="{ 'is-hit': Math.abs(props.highDemandPercentile - opt.value) < 1e-6 }"
+                :aria-checked="Math.abs(props.highDemandPercentile - opt.value) < 1e-6"
+                @click="emit('change-high-demand-percentile', opt.value)"
+              >
+                P{{ Math.round(opt.value * 100) }}
+              </button>
+            </div>
           </div>
-        </div>
+        </template>
       </section>
 
-      <!-- 2.2 求解硬约束（同行内联预设 + 单主色滑块 + 合并余量读数） -->
+      <!-- 2.2 求解硬约束（预设常显，自定义滑块与求解器状态默认折叠） -->
       <section class="sp-group" aria-label="选址求解硬约束设置">
         <div class="sp-group-head">
           <h4 class="sp-group-title">求解硬约束</h4>
@@ -776,65 +791,77 @@ const solverSummary = computed(() => {
           </div>
         </div>
 
-        <div v-for="row in constraintRows" :key="row.key" class="sp-field">
-          <div class="sp-field-head">
-            <label :for="`sp-c-${row.key}`" class="sp-label">{{ row.label }}</label>
-            <button
-              type="button"
-              class="sp-cap-pill"
-              :class="{ 'is-limited': row.cap != null, [row.meter.tone]: Boolean(row.meter.tone) }"
-              :title="row.cap == null ? '点击启用该项上限' : '点击取消该项上限'"
-              @click="row.onToggleUnlimited"
-            >
-              <span>{{ row.cap != null ? `≤${row.cap}${row.unit}` : '不限' }}</span>
-              <span v-if="row.cap != null" class="sp-cap-clear" aria-hidden="true">×</span>
-            </button>
+        <!-- 约束前 vs 约束后简洁摘要（站数 / 覆盖率 / 淘汰原因数） -->
+        <div v-if="props.constraintComparison" class="sp-constraint-diff" aria-label="约束前与约束后摘要对比">
+          <div class="sp-diff-row">
+            <span>约束前 {{ props.constraintComparison.before?.stationCount ?? '—' }}站 · {{ props.constraintComparison.before?.coveragePct != null ? `${props.constraintComparison.before.coveragePct}%` : '—' }}</span>
+            <span class="sp-diff-arrow" aria-hidden="true">→</span>
+            <strong>约束后 {{ props.constraintComparison.after?.stationCount ?? '—' }}站 · {{ props.constraintComparison.after?.coveragePct != null ? `${props.constraintComparison.after.coveragePct}%` : '—' }}</strong>
           </div>
-          <input
-            :id="`sp-c-${row.key}`"
-            class="sp-range"
-            :class="{ 'is-muted': row.cap == null, [row.meter.tone]: Boolean(row.meter.tone) }"
-            type="range"
-            :min="row.min"
-            :max="row.max"
-            :step="row.step"
-            :value="row.draft"
-            :style="rangePctStyle(row.draft, row.min, row.max)"
-            @input="row.onInput($event.target.value)"
-            @change="row.onCommit($event.target.value)"
-          />
-          <div class="sp-constraint-meta">
-            <span>{{ row.estLabel }}</span>
-            <span :class="row.meter.tone">{{ row.meter.statusText }}</span>
+          <div class="sp-diff-sub">
+            <template v-if="props.constraintComparison.rejectedTotalCount > 0">
+              淘汰 {{ props.constraintComparison.rejectedTotalCount }} 处（{{ props.constraintComparison.reasonCounts.slice(0, 3).map(r => `${r.label} ${r.count}`).join(' · ') }}）
+            </template>
+            <template v-else>
+              当前候选点均满足生效约束（含空间红线）
+            </template>
           </div>
         </div>
 
-        <div class="sp-solver-bar" :class="solverSummary.tone">
-          <span class="sp-solver-text">{{ solverSummary.text }}</span>
-          <span class="sp-solver-badge">{{ solverSummary.badge }}</span>
-        </div>
-      </section>
+        <button
+          type="button"
+          class="sp-fold-trigger is-sub"
+          :aria-expanded="customConstraintsOpen"
+          @click="customConstraintsOpen = !customConstraintsOpen"
+        >
+          <span class="sp-label">自定义预算 / 配变 / 排队阈值</span>
+          <span class="sp-fold-right">
+            <span class="sp-group-hint">{{ solverSummary.badge }}</span>
+            <svg class="sp-fold-chevron" :class="{ 'is-open': customConstraintsOpen }" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+              <path d="M2.5 4.5 6 8l3.5-3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </span>
+        </button>
 
-      <!-- 2.3 遥感对照底图（仅 2D 自定义缓冲区抽屉场景按需显示） -->
-      <section v-if="props.showContourView && props.contourViewModes.length" class="sp-group" aria-label="遥感对照底图">
-        <div class="sp-group-head">
-          <h4 class="sp-group-title">遥感对照底图</h4>
-          <span class="sp-group-hint">可建 {{ ((props.candidate?.buildableAreaKm2 || 0) * 100).toFixed(1) }} 万㎡</span>
-        </div>
-        <div class="sp-contour-seg" role="tablist" aria-label="缓冲区底图形态">
-          <button
-            v-for="m in props.contourViewModes"
-            :key="m.key"
-            type="button"
-            role="tab"
-            class="sp-contour-btn"
-            :class="{ 'is-active': props.contourViewMode === m.key }"
-            :aria-selected="props.contourViewMode === m.key"
-            @click="emit('change-contour-view-mode', m.key)"
-          >
-            {{ m.label }}
-          </button>
-        </div>
+        <template v-if="customConstraintsOpen">
+          <div v-for="row in constraintRows" :key="row.key" class="sp-field">
+            <div class="sp-field-head">
+              <label :for="`sp-c-${row.key}`" class="sp-label">{{ row.label }}</label>
+              <button
+                type="button"
+                class="sp-cap-pill"
+                :class="{ 'is-limited': row.cap != null, [row.meter.tone]: Boolean(row.meter.tone) }"
+                :title="row.cap == null ? '点击启用该项上限' : '点击取消该项上限'"
+                @click="row.onToggleUnlimited"
+              >
+                <span>{{ row.cap != null ? `≤${row.cap}${row.unit}` : '不限' }}</span>
+                <span v-if="row.cap != null" class="sp-cap-clear" aria-hidden="true">×</span>
+              </button>
+            </div>
+            <input
+              :id="`sp-c-${row.key}`"
+              class="sp-range"
+              :class="{ 'is-muted': row.cap == null, [row.meter.tone]: Boolean(row.meter.tone) }"
+              type="range"
+              :min="row.min"
+              :max="row.max"
+              :step="row.step"
+              :value="row.draft"
+              :style="rangePctStyle(row.draft, row.min, row.max)"
+              @input="row.onInput($event.target.value)"
+              @change="row.onCommit($event.target.value)"
+            />
+            <div class="sp-constraint-meta">
+              <span>{{ row.estLabel }}</span>
+              <span :class="row.meter.tone">{{ row.meter.statusText }}</span>
+            </div>
+          </div>
+
+          <div class="sp-solver-bar" :class="solverSummary.tone">
+            <span class="sp-solver-text">{{ solverSummary.text }}</span>
+            <span class="sp-solver-badge">{{ solverSummary.badge }}</span>
+          </div>
+        </template>
       </section>
     </div>
   </div>
@@ -902,6 +929,44 @@ const solverSummary = computed(() => {
 
 .sp-tab.is-active .sp-tab-meta {
   color: var(--sp-accent);
+}
+
+.sp-fold-trigger {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 2px 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  color: inherit;
+  text-align: left;
+}
+
+.sp-fold-trigger.is-sub {
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: var(--sp-surface);
+  border: 1px solid var(--sp-line);
+}
+
+.sp-fold-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.sp-fold-chevron {
+  width: 11px;
+  height: 11px;
+  color: var(--sp-muted);
+  transition: transform 150ms ease;
+}
+
+.sp-fold-chevron.is-open {
+  transform: rotate(180deg);
 }
 
 .sp-tab-dot {
@@ -1475,6 +1540,42 @@ input[type="range"].sp-range::-webkit-slider-thumb {
   color: var(--sp-accent);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.sp-constraint-diff {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--sp-surface);
+  border: 1px solid var(--sp-line);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sp-diff-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  color: var(--sp-sub);
+}
+
+.sp-diff-row strong {
+  color: var(--sp-ink);
+  font-weight: 700;
+}
+
+.sp-diff-arrow {
+  color: var(--sp-accent);
+  font-weight: 700;
+}
+
+.sp-diff-sub {
+  font-size: 10px;
+  color: var(--sp-muted);
 }
 
 .sp-contour-seg {

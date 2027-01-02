@@ -30,13 +30,32 @@ function resolveTargetCoordinates(candidate, cameraState) {
 function resolvePlannedGuns(stationConfig) {
   const gunCount = Math.max(1, Math.min(200, Math.round(Number(stationConfig?.gunCount) || 10)))
   const gunPowerKw = Math.max(7, Math.round(Number(stationConfig?.gunPowerKw) || 120))
-  const isAc = String(stationConfig?.acDcType || '').toUpperCase() === 'AC'
+  const mode = String(stationConfig?.chargeMode || '').toLowerCase()
+  const acDc = String(stationConfig?.acDcType || '').toUpperCase()
+  const isAc = mode === 'ac' || (!mode && acDc === 'AC')
+  const isMixed = mode === 'mixed'
+  let plannedDc = isAc ? 0 : gunCount
+  let plannedAc = isAc ? gunCount : 0
+  if (isMixed) {
+    const rawDc = toFiniteNumber(stationConfig?.dcGuns)
+    const rawAc = toFiniteNumber(stationConfig?.acGuns)
+    if (rawDc !== null && rawAc !== null && rawDc >= 0 && rawAc >= 0 && (rawDc + rawAc) > 0) {
+      plannedDc = Math.round(rawDc)
+      plannedAc = Math.round(rawAc)
+    } else {
+      plannedDc = Math.max(1, Math.floor(gunCount / 2))
+      plannedAc = Math.max(1, gunCount - plannedDc)
+    }
+  }
   return {
     gunCount,
     gunPowerKw,
     isAc,
-    plannedDc: isAc ? 0 : gunCount,
-    plannedAc: isAc ? gunCount : 0,
+    isMixed,
+    tier: typeof stationConfig?.tier === 'string' ? stationConfig.tier : null,
+    tierLabel: typeof stationConfig?.tierLabel === 'string' ? stationConfig.tierLabel : null,
+    plannedDc,
+    plannedAc,
   }
 }
 
@@ -56,6 +75,10 @@ export function buildSite3dDispatchPayload({
   radiusM = 1000,
   headingDeg = 12,
   symbologyMode = 'fzone',
+  landMode = null,
+  maxBudgetWan = null,
+  maxTransformerKva = null,
+  maxQueueMinutes = null,
   staff = null,
   checklist = [],
   dueMin = 60,
@@ -64,7 +87,7 @@ export function buildSite3dDispatchPayload({
   regionId = 'weidu',
 } = {}) {
   const coords = resolveTargetCoordinates(candidate, cameraState)
-  const { plannedDc, plannedAc, gunCount, gunPowerKw } = resolvePlannedGuns(stationConfig)
+  const { plannedDc, plannedAc, gunCount, gunPowerKw, tier, tierLabel } = resolvePlannedGuns(stationConfig)
   const code = String(candidate?.code || 'P1').trim()
   const rawName = String(candidate?.shortName || candidate?.name || '拟建充电站').trim()
   const stationName = rawName.startsWith(code) ? rawName : `${code} · ${rawName}`
@@ -78,7 +101,14 @@ export function buildSite3dDispatchPayload({
     : ['场地尺寸与车位实测', '配电箱变与接入容量']
   const safeDueMin = Math.max(15, Math.min(240, Math.round(Number(dueMin) || 60)))
 
-  const noteParts = [`要求 ${safeDueMin} 分钟内到场`, `拟建 ${gunCount}枪×${gunPowerKw}kW`]
+  const budgetCap = toFiniteNumber(maxBudgetWan)
+  const transformerCap = toFiniteNumber(maxTransformerKva)
+  const queueCap = toFiniteNumber(maxQueueMinutes)
+
+  const noteParts = [`要求 ${safeDueMin} 分钟内到场`, `拟建 ${tierLabel ? `${tierLabel} ` : ''}${gunCount}枪×${gunPowerKw}kW`]
+  if (budgetCap !== null) noteParts.push(`预算≤${budgetCap}万`)
+  if (transformerCap !== null) noteParts.push(`配变≤${transformerCap}kVA`)
+  if (queueCap !== null) noteParts.push(`排队≤${queueCap}分`)
   const trimmedNote = String(note || '').trim()
   if (trimmedNote) noteParts.push(trimmedNote)
   if (Array.isArray(drawSummaries) && drawSummaries.length > 0) {
@@ -112,6 +142,13 @@ export function buildSite3dDispatchPayload({
       radiusM: Math.round(Number(radiusM) || 1000),
       headingDeg: Math.round(Number(headingDeg) || 0),
       symbologyMode: String(symbologyMode || 'fzone'),
+      stationTier: tier,
+      stationTierLabel: tierLabel,
+      gunPowerKw,
+      landMode: typeof landMode === 'string' && landMode.trim() ? landMode.trim() : null,
+      maxBudgetWan: budgetCap,
+      maxTransformerKva: transformerCap,
+      maxQueueMinutes: queueCap,
       lng: camLng !== null ? Number(camLng.toFixed(6)) : null,
       lat: camLat !== null ? Number(camLat.toFixed(6)) : null,
       zoom: camZoom !== null ? Number(camZoom.toFixed(2)) : null,

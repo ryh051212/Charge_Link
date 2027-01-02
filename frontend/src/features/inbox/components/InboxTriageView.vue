@@ -1,12 +1,18 @@
 <script setup>
 import { canSendDecision } from '../models/arrivalDecision.js'
-import { computed, inject, ref, watch } from 'vue'
+import { computed, inject, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   classifyInboxTriageBucket,
   FALLBACK_PHOTO_SVG,
   INBOX_RECORD_STATUS,
   INBOX_ROLES,
 } from '../models/stationInboxModel.js'
+import {
+  classifyThreeStageStatus,
+  computeOverdueState,
+  summarizeThreeStageCounts,
+  THREE_STAGE_DEFS,
+} from '../models/inboxWorkflowModel.js'
 import InboxPageScopeSelect from './InboxPageScopeSelect.vue'
 import InboxRoleIcon from './InboxRoleIcon.vue'
 
@@ -130,10 +136,47 @@ function handleEmptyPrimary() {
 
 const activeId = ref('')
 const remarkDraft = ref('')
+const stageFilter = ref('all') // 'all' | 'to_dispatch' | 'in_progress' | 'review_or_closed'
+const nowTick = ref(Date.now())
+let triageOverdueTimer = null
+
+onMounted(() => {
+  if (typeof window !== 'undefined') {
+    triageOverdueTimer = window.setInterval(() => { nowTick.value = Date.now() }, 30_000)
+  }
+})
+onUnmounted(() => {
+  if (triageOverdueTimer !== null) {
+    window.clearInterval(triageOverdueTimer)
+    triageOverdueTimer = null
+  }
+})
+
+const stageCounts = computed(() => summarizeThreeStageCounts(props.records))
+const threeStageTabs = computed(() => [
+  { key: 'all', label: '全部', count: stageCounts.value.all, dot: 'accent' },
+  { key: 'to_dispatch', label: THREE_STAGE_DEFS[0].label, count: stageCounts.value.to_dispatch, dot: 'danger' },
+  { key: 'in_progress', label: THREE_STAGE_DEFS[1].label, count: stageCounts.value.in_progress, dot: 'sky' },
+  { key: 'review_or_closed', label: THREE_STAGE_DEFS[2].label, count: stageCounts.value.review_or_closed, dot: 'ok' },
+])
+
+const displayedRecords = computed(() => {
+  const list = Array.isArray(props.records) ? props.records : []
+  if (stageFilter.value === 'all') return list
+  return list.filter(rec => classifyThreeStageStatus(rec).stage === stageFilter.value)
+})
+
+function overdueOf(rec) {
+  return computeOverdueState(rec, { nowMs: nowTick.value })
+}
+
+const overdueCount = computed(() => (
+  displayedRecords.value.filter(r => overdueOf(r).isOverdue).length
+))
 
 // 默认高亮第一条有效单；当外部选中特定单据（如点击手机实时推送提醒）时自动同步
 watch(
-  [() => props.selectedRecordId, () => props.records],
+  [() => props.selectedRecordId, displayedRecords],
   ([extId, list]) => {
     const items = Array.isArray(list) ? list : []
     if (extId && items.some(r => r.id === extId)) {
@@ -148,7 +191,7 @@ watch(
 )
 
 const activeRecord = computed(() => (
-  props.records.find(r => r.id === activeId.value) || props.records[0] || null
+  displayedRecords.value.find(r => r.id === activeId.value) || displayedRecords.value[0] || null
 ))
 
 watch(activeId, () => {
@@ -162,13 +205,13 @@ function selectRecord(rec) {
 }
 
 function statusMeta(r) {
-  if (!r) return { label: '待处理', tone: 'warn' }
-  if (r.status === 'closed') return { label: '已解决', tone: 'ok' }
-  if (r.uploadIssue) return { label: '待纠错', tone: 'danger' }
-  if (r.status === 'unread') return { label: '待处理', tone: 'danger' }
-  if (r.status === 'awaiting') return { label: '已派单', tone: 'sky' }
-  if (r.status === 'needmore') return { label: '待补件', tone: 'warn' }
-  return { label: INBOX_RECORD_STATUS[r.status]?.label || '待处理', tone: 'warn' }
+  if (!r) return { label: '待派单', tone: 'danger' }
+  const stage = classifyThreeStageStatus(r)
+  if (stage.subStage === 'closed') return { label: '已闭环', tone: 'ok' }
+  if (stage.subStage === 'awaiting_verify') return { label: '待核验', tone: 'violet' }
+  if (stage.stage === 'in_progress') return { label: '处理中', tone: 'sky' }
+  if (r.uploadIssue) return { label: '待纠错 · 待派单', tone: 'danger' }
+  return { label: stage.subLabel || INBOX_RECORD_STATUS[r.status]?.label || '待派单', tone: 'danger' }
 }
 
 function primaryTag(r) {
@@ -243,11 +286,32 @@ const openArrival = inject('openArrivalDecision')
       </button>
     </div>
 
+    <!-- 三段式流转筛选条：待派单 → 处理中 → 待核验 / 已闭环 -->
+    <div v-if="props.records.length" class="ib-triage-stage-bar" role="tablist" aria-label="按三段式处置状态筛选">
+      <button
+        v-for="tab in threeStageTabs"
+        :key="tab.key"
+        type="button"
+        role="tab"
+        class="ib-stage-chip"
+        :class="{ on: stageFilter === tab.key }"
+        :aria-selected="stageFilter === tab.key"
+        @click="stageFilter = tab.key"
+      >
+        <i class="ib-dot" :class="tab.dot" aria-hidden="true"></i>
+        <span>{{ tab.label }}</span>
+        <strong class="ib-num">{{ tab.count }}</strong>
+      </button>
+      <span v-if="overdueCount > 0" class="ib-triage-overdue-pill">
+        超时未处理 {{ overdueCount }} 条
+      </span>
+    </div>
+
     <!-- 简洁左右主从处理单：左列清单 + 右列单页详情与快捷处置 -->
-    <div v-if="props.records.length" class="ib-sheet-split">
+    <div v-if="displayedRecords.length" class="ib-sheet-split">
       <div class="ib-sheet-list" role="listbox" aria-label="处理单清单">
         <button
-          v-for="r in props.records"
+          v-for="r in displayedRecords"
           :key="r.id"
           type="button"
           role="option"
@@ -268,6 +332,9 @@ const openArrival = inject('openArrivalDecision')
 
           <div class="ib-si-tags">
             <span class="ib-si-tag" :class="`is-${statusMeta(r).tone}`">{{ primaryTag(r) }}</span>
+            <span v-if="overdueOf(r).isOverdue" class="ib-si-overdue" :title="overdueOf(r).label">
+              {{ overdueOf(r).label }}
+            </span>
             <span v-if="r.shots?.length" class="ib-si-photo-cnt">实拍 {{ r.shots.length }} 张</span>
           </div>
 
@@ -289,6 +356,9 @@ const openArrival = inject('openArrivalDecision')
           <div class="ib-sd-chips">
             <span v-if="activeRecord.bayNo" class="ib-sd-chip is-bay ib-num">枪位 {{ activeRecord.bayNo }}</span>
             <span class="ib-sd-chip" :class="`is-${statusMeta(activeRecord).tone}`">{{ primaryTag(activeRecord) }}</span>
+            <span v-if="overdueOf(activeRecord).isOverdue" class="ib-sd-chip is-danger">
+              {{ overdueOf(activeRecord).label }}
+            </span>
             <span v-if="activeRecord.uploadIssue?.suggestBay" class="ib-sd-chip is-hint ib-num">
               建议改绑 {{ activeRecord.uploadIssue.suggestBay }} 枪
             </span>
@@ -467,6 +537,53 @@ const openArrival = inject('openArrivalDecision')
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.ib-triage-stage-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ib-stage-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 29px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--ib-border-hairline);
+  background: var(--ib-surface-card);
+  color: var(--ib-text-secondary);
+  font-size: 12px;
+  font-weight: 560;
+  cursor: pointer;
+}
+
+.ib-stage-chip.on {
+  border-color: var(--ib-accent, #2563eb);
+  background: color-mix(in srgb, var(--ib-accent, #2563eb) 10%, var(--ib-surface-card));
+  color: var(--ib-accent, #2563eb);
+}
+
+.ib-triage-overdue-pill,
+.ib-si-overdue {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(220, 38, 38, 0.12);
+  color: #b91c1c;
+  font-size: 10.5px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.ib-triage-overdue-pill {
+  margin-left: auto;
+  padding: 3px 9px;
+  font-size: 11.5px;
 }
 
 .ib-head-bar {
