@@ -522,13 +522,13 @@ function handleBayStateQuickControl() {
   --tc-hover: var(--ds-surface-hover, #eef1f6);
   --tc-border: var(--ds-border, rgba(24, 24, 27, 0.09));
   --tc-border-strong: var(--ds-border-strong, rgba(24, 24, 27, 0.18));
-  --tc-text-1: var(--ds-text-1, #18181b);
-  --tc-text-2: var(--ds-text-2, #52525b);
-  --tc-text-3: var(--ds-text-3, #71717a);
-  --tc-accent: var(--ds-accent, #2563eb);
-  --tc-ok: var(--ds-ok, #16a34a);
-  --tc-warn: var(--ds-warn, #d97706);
-  --tc-danger: var(--ds-danger, #dc2626);
+  --tc-text-1: var(--ds-text-1, #094067);
+  --tc-text-2: var(--ds-text-2, #5f6c7b);
+  --tc-text-3: var(--ds-text-3, #66788a);
+  --tc-accent: var(--ds-accent, #3da9fc);
+  --tc-ok: var(--ds-ok, #0e7c61);
+  --tc-warn: var(--ds-warn, #b4690e);
+  --tc-danger: var(--ds-danger, #ef4565);
   --tc-density: var(--ds-density, 1);
   --tc-font-scale: var(--ds-font-scale, 1);
 

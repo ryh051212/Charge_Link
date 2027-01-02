@@ -587,14 +587,14 @@ const rows = computed(() => visibleRecords.value.map(rec => {
 .ds-fd-tab { transition: color 140ms ease-out, background-color 140ms ease-out; }
 .ds-fd-tab:hover { color: var(--ds-text-1, #18181b); }
 .ds-fd-tab.on { background: var(--ds-card-surface); color: var(--ds-text-1, #18181b); font-weight: 600; box-shadow: var(--ds-shadow-card, 0 1px 2px rgba(24,24,27,.06)); }
-.ds-fd-tab.role-owner:hover, .ds-fd-tab.role-all:hover { background: #EFF6FF; color: #1D4ED8; }
-.ds-fd-tab.role-ops:hover { background: #ECFDF5; color: #047857; }
+.ds-fd-tab.role-owner:hover, .ds-fd-tab.role-all:hover { background: #d8eefe; color: #094067; }
+.ds-fd-tab.role-ops:hover { background: #ECFDF5; color: #0e7c61; }
 .ds-fd-tab.role-survey:hover { background: #FFFBEB; color: #B45309; }
-.ds-fd-tab.on.role-owner, .ds-fd-tab.on.role-all { color: #1D4ED8; }
-.ds-fd-tab.on.role-ops { color: #047857; }
+.ds-fd-tab.on.role-owner, .ds-fd-tab.on.role-all { color: #094067; }
+.ds-fd-tab.on.role-ops { color: #0e7c61; }
 .ds-fd-tab.on.role-survey { color: #B45309; }
-.ds-fd-cnt { min-width: 14px; text-align: center; color: var(--ds-text-3, #8e929b); font-size: calc(11px * var(--ds-font-scale, 1)); }
-.ds-fd-tab.on .ds-fd-cnt { color: var(--ds-accent, #2563eb); }
+.ds-fd-cnt { min-width: 14px; text-align: center; color: var(--ds-text-3, #66788a); font-size: calc(11px * var(--ds-font-scale, 1)); }
+.ds-fd-tab.on .ds-fd-cnt { color: var(--ds-accent, #3da9fc); }
 .ds-fd-tab.on.role-ops .ds-fd-cnt { color: #059669; }
 .ds-fd-tab.on.role-survey .ds-fd-cnt { color: #D97706; }
 
@@ -606,9 +606,9 @@ const rows = computed(() => visibleRecords.value.map(rec => {
   transition: border-color 160ms ease-out, box-shadow 160ms ease-out, background-color 160ms ease-out, color 160ms ease-out;
 }
 .ds-fd-search:focus-within, .ds-fd-select-wrap:focus-within {
-  border-color: #60A5FA; color: #2563EB; box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.16);
+  border-color: #3da9fc; color: #094067; box-shadow: 0 0 0 3px rgba(61, 169, 252, 0.2);
 }
-.ds-fd-select-wrap:hover { background: #F8FAFF; border-color: color-mix(in srgb, #60A5FA 55%, transparent); }
+.ds-fd-select-wrap:hover { background: #edf6fe; border-color: color-mix(in srgb, #3da9fc 55%, transparent); }
 .ds-fd-search input { width: 116px; border: 0; outline: none; background: transparent; font-size: calc(12px * var(--ds-font-scale, 1)); }
 .ds-fd-search input::placeholder { color: var(--ds-text-3, #8e929b); }
 .ds-fd-select-wrap select { border: 0; outline: none; background: transparent; font-size: calc(12px * var(--ds-font-scale, 1)); cursor: pointer; }
@@ -619,7 +619,7 @@ const rows = computed(() => visibleRecords.value.map(rec => {
   font-size: calc(11px * var(--ds-font-scale, 1)); cursor: pointer;
   transition: border-color 140ms ease-out, background-color 140ms ease-out, color 140ms ease-out;
 }
-.ds-fd-export:hover { border-color: #60A5FA; background: #EFF6FF; color: #1D4ED8; }
+.ds-fd-export:hover { border-color: #3da9fc; background: #d8eefe; color: #094067; }
 
 .ds-fd-scroll {
   flex: 1 1 auto;
@@ -753,22 +753,22 @@ const rows = computed(() => visibleRecords.value.map(rec => {
 }
 .ds-fd-pill i { width: 6px; height: 6px; border-radius: 9999px; background: currentColor; }
 .ds-fd-pill.tone-unassigned { background: #FEF3C7; border-color: #F59E0B; color: #B45309; }
-.ds-fd-pill.tone-assigned { background: #DBEAFE; border-color: #60A5FA; color: #1D4ED8; }
-.ds-fd-pill.tone-review { background: #EDE9FE; border-color: #A78BFA; color: #6D28D9; }
+.ds-fd-pill.tone-assigned { background: #d8eefe; border-color: #3da9fc; color: #094067; }
+.ds-fd-pill.tone-review { background: #edf6fe; border-color: #90b4ce; color: #5f6c7b; }
 .ds-fd-pill.tone-closed { background: #DCFCE7; border-color: #4ADE80; color: #15803D; }
 .ds-fd-dispatch {
   display: inline-flex; align-items: center; gap: 3px; padding: 3px 8px;
-  border: 1px solid #60A5FA; border-radius: var(--ds-radius-pill, 9999px);
-  background: #EFF6FF; color: #1D4ED8;
+  border: 1px solid #3da9fc; border-radius: var(--ds-radius-pill, 9999px);
+  background: #d8eefe; color: #094067;
   font-size: calc(11px * var(--ds-font-scale, 1)); font-weight: 600; cursor: pointer; white-space: nowrap;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7);
   transition: background-color 150ms ease-out, border-color 150ms ease-out, color 150ms ease-out, box-shadow 150ms ease-out;
 }
 .ds-fd-dispatch:hover {
-  background: #2563EB; border-color: #2563EB; color: #FFFFFF;
-  box-shadow: 0 2px 6px -1px rgba(37, 99, 235, 0.45);
+  background: #3da9fc; border-color: #3da9fc; color: #fffffe;
+  box-shadow: 0 2px 6px -1px rgba(61, 169, 252, 0.45);
 }
-.ds-fd-dispatch:focus-visible { outline: 2px solid #60A5FA; outline-offset: 2px; }
+.ds-fd-dispatch:focus-visible { outline: 2px solid #3da9fc; outline-offset: 2px; }
 
 :root[data-theme="dark"] .ds-fd-avatar {
   background: linear-gradient(135deg, #312E81 0%, #6366F1 100%);
@@ -830,26 +830,26 @@ const rows = computed(() => visibleRecords.value.map(rec => {
 }
 :root[data-theme="dark"] .ds-fd-dispatch,
 .inbox-v13-shell[data-ds-tone="night"] .ds-fd-dispatch {
-  background: rgba(59, 130, 246, 0.16); border-color: rgba(96, 165, 250, 0.65); color: #BFDBFE;
+  background: rgba(61, 169, 252, 0.16); border-color: rgba(61, 169, 252, 0.65); color: #d8eefe;
   box-shadow: none;
 }
 :root[data-theme="dark"] .ds-fd-dispatch:hover,
 .inbox-v13-shell[data-ds-tone="night"] .ds-fd-dispatch:hover {
-  background: #2563EB; border-color: #2563EB; color: #FFFFFF;
+  background: #3da9fc; border-color: #3da9fc; color: #094067;
 }
 :root[data-theme="dark"] .ds-fd-tab.on,
 .inbox-v13-shell[data-ds-tone="night"] .ds-fd-tab.on { background: var(--ds-card-surface); }
 :root[data-theme="dark"] .ds-fd-tab.on.role-owner,
 :root[data-theme="dark"] .ds-fd-tab.on.role-all,
 .inbox-v13-shell[data-ds-tone="night"] .ds-fd-tab.on.role-owner,
-.inbox-v13-shell[data-ds-tone="night"] .ds-fd-tab.on.role-all { color: #93C5FD; }
+.inbox-v13-shell[data-ds-tone="night"] .ds-fd-tab.on.role-all { color: #3da9fc; }
 :root[data-theme="dark"] .ds-fd-tab.on.role-ops,
-.inbox-v13-shell[data-ds-tone="night"] .ds-fd-tab.on.role-ops { color: #6EE7B7; }
+.inbox-v13-shell[data-ds-tone="night"] .ds-fd-tab.on.role-ops { color: #5cd6b8; }
 :root[data-theme="dark"] .ds-fd-tab.on.role-survey,
-.inbox-v13-shell[data-ds-tone="night"] .ds-fd-tab.on.role-survey { color: #FCD34D; }
+.inbox-v13-shell[data-ds-tone="night"] .ds-fd-tab.on.role-survey { color: #f5c36d; }
 :root[data-theme="dark"] .ds-fd-export:hover,
 .inbox-v13-shell[data-ds-tone="night"] .ds-fd-export:hover {
-  background: rgba(59, 130, 246, 0.16); border-color: rgba(96, 165, 250, 0.65); color: #BFDBFE;
+  background: rgba(61, 169, 252, 0.16); border-color: rgba(61, 169, 252, 0.65); color: #d8eefe;
 }
 .ds-feed button:active { transform: scale(.985); transition: transform 160ms ease-out; }
 

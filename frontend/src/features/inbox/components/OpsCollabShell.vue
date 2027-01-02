@@ -350,39 +350,39 @@ defineExpose({
   max-width: min(560px, calc(100vw - 32px));
   padding: 10px 12px 10px 14px;
   border-radius: 12px;
-  background: #ffffff;
-  border: 1px solid rgba(15, 23, 42, 0.14);
-  box-shadow: 0 12px 32px -6px rgba(15, 23, 42, 0.18), 0 2px 6px rgba(15, 23, 42, 0.08);
-  color: #141923;
+  background: #fffffe;
+  border: 1px solid rgba(9, 64, 103, 0.14);
+  box-shadow: 0 12px 32px -6px rgba(9, 64, 103, 0.18), 0 2px 6px rgba(9, 64, 103, 0.08);
+  color: #094067;
   display: flex;
   align-items: center;
   gap: 10px;
 }
 
 .live-mobile-alert.is-dark {
-  background: #1b2029;
-  border-color: rgba(255, 255, 255, 0.14);
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.52);
-  color: #eef1f6;
+  background: #0b2a42;
+  border-color: rgba(144, 180, 206, 0.24);
+  box-shadow: 0 14px 36px rgba(4, 19, 31, 0.56);
+  color: #fffffe;
 }
 
 .lma-dot {
   width: 8px;
   height: 8px;
   border-radius: 999px;
-  background: #2f6b58;
+  background: #3da9fc;
   flex: none;
-  box-shadow: 0 0 0 3px rgba(47, 107, 88, 0.18);
+  box-shadow: 0 0 0 3px rgba(61, 169, 252, 0.22);
 }
 
 .live-mobile-alert.is-danger .lma-dot {
-  background: #b84a5b;
-  box-shadow: 0 0 0 3px rgba(184, 74, 91, 0.18);
+  background: #ef4565;
+  box-shadow: 0 0 0 3px rgba(239, 69, 101, 0.22);
 }
 
 .live-mobile-alert.is-warn .lma-dot {
-  background: #a37b3b;
-  box-shadow: 0 0 0 3px rgba(163, 123, 59, 0.18);
+  background: #90b4ce;
+  box-shadow: 0 0 0 3px rgba(144, 180, 206, 0.24);
 }
 
 .lma-body {
@@ -412,28 +412,28 @@ defineExpose({
 }
 
 .live-mobile-alert.is-danger .lma-badge {
-  background: rgba(184, 74, 91, 0.12);
-  color: #963c4b;
+  background: rgba(239, 69, 101, 0.14);
+  color: #c82346;
 }
 
 .live-mobile-alert.is-warn .lma-badge {
-  background: rgba(163, 123, 59, 0.13);
-  color: #82612b;
+  background: rgba(144, 180, 206, 0.22);
+  color: #094067;
 }
 
 .live-mobile-alert.is-dark .lma-badge {
-  background: rgba(255, 255, 255, 0.10);
-  color: #eef1f6;
+  background: rgba(216, 238, 254, 0.14);
+  color: #fffffe;
 }
 
 .live-mobile-alert.is-dark.is-danger .lma-badge {
-  background: rgba(212, 134, 146, 0.18);
-  color: #ebb7c0;
+  background: rgba(239, 69, 101, 0.22);
+  color: #ffd3dc;
 }
 
 .live-mobile-alert.is-dark.is-warn .lma-badge {
-  background: rgba(212, 180, 131, 0.18);
-  color: #e6cca0;
+  background: rgba(144, 180, 206, 0.24);
+  color: #d8eefe;
 }
 
 .lma-title {
@@ -449,13 +449,13 @@ defineExpose({
   margin-left: auto;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11px;
-  color: #717d91;
+  color: #66788a;
   flex: none;
 }
 
 .lma-detail {
   font-size: 11.5px;
-  color: #5b6678;
+  color: #5f6c7b;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -463,7 +463,7 @@ defineExpose({
 
 .live-mobile-alert.is-dark .lma-detail,
 .live-mobile-alert.is-dark .lma-time {
-  color: #9aa5b6;
+  color: #90b4ce;
 }
 
 .lma-act-btn {
@@ -471,18 +471,18 @@ defineExpose({
   padding: 0 10px;
   border-radius: 7px;
   border: 0;
-  background: #181c23;
-  color: #ffffff;
+  background: #3da9fc;
+  color: #fffffe;
   font-size: 12px;
-  font-weight: 560;
+  font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
   flex: none;
 }
 
 .live-mobile-alert.is-dark .lma-act-btn {
-  background: #e5e9f0;
-  color: #111317;
+  background: #3da9fc;
+  color: #094067;
 }
 
 .lma-close-btn {

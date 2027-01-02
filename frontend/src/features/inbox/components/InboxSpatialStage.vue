@@ -526,9 +526,9 @@ function render2DHeat() {
     added.push(new AMapRef.Circle({
       center: toMapCoordinate([st.lng, st.lat], 'street'),
       radius: radiusM,
-      fillColor: props.darkTheme ? '#f43f5e' : '#dc2626',
-      fillOpacity: props.darkTheme ? 0.13 : 0.09,
-      strokeColor: props.darkTheme ? '#fb7185' : '#dc2626',
+      fillColor: '#ef4565',
+      fillOpacity: props.darkTheme ? 0.15 : 0.1,
+      strokeColor: '#ef4565',
       strokeOpacity: 0.36,
       strokeWeight: 1.2,
       strokeStyle: 'dashed',
@@ -556,9 +556,9 @@ function render2DImpactRings() {
     added.push(new AMapRef.Circle({
       center: toMapCoordinate([st.lng, st.lat], 'street'),
       radius: st.fullStationSealed ? 950 : 680,
-      fillColor: '#ef4444',
-      fillOpacity: props.darkTheme ? 0.11 : 0.08,
-      strokeColor: '#dc2626',
+      fillColor: '#ef4565',
+      fillOpacity: props.darkTheme ? 0.12 : 0.09,
+      strokeColor: '#ef4565',
       strokeOpacity: 0.72,
       strokeWeight: 1.6,
       strokeStyle: 'dashed',
@@ -593,8 +593,8 @@ function render2DStations() {
     const hasDanger = tone === 'danger'
     const hasWarn = tone === 'warn'
     const fillColor = hasDanger
-      ? '#cc3a4b'
-      : (hasWarn ? '#d97706' : (isCur ? '#1d4ed8' : (props.darkTheme ? '#4ea38a' : '#2f7f67')))
+      ? '#ef4565'
+      : (hasWarn ? '#d97706' : (isCur ? '#3da9fc' : (props.darkTheme ? '#90b4ce' : '#094067')))
     const radius = isCur ? 8.5 : (hasDanger || hasWarn ? 6.5 : (isZoomedIn ? 5 : 3.4))
     const fillOpacity = isCur ? 1 : (hasDanger || hasWarn ? 0.94 : (isZoomedIn ? 0.72 : 0.42))
     const strokeWeight = isCur ? 2.6 : (hasDanger || hasWarn ? 1.6 : 0.8)

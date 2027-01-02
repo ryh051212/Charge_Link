@@ -235,6 +235,10 @@ const props = defineProps({
     type: Object,
     default: null,
   },
+  virtualCollabActive: {
+    type: Boolean,
+    default: false,
+  },
 })
 
 const emit = defineEmits([
@@ -265,6 +269,8 @@ const emit = defineEmits([
   'select-inbox-station',
   'select-3d-bay',
   'select-site-suggestion',
+  'trigger-virtual-collab',
+  'clear-virtual-collab',
 ])
 
 const isMonitoringTab = computed(() => props.activeTab === 'monitoring')
@@ -885,6 +891,8 @@ const {
   isUnmounted: () => isUnmounted,
   isMonitoringTab,
   isInboxTab,
+  isSitesTab,
+  isDemandTab,
   is3DMode,
   stationsList: computed(() => serviceStationSummary.value.stations || []),
   collabOverlay: () => props.collabOverlay,
@@ -3006,18 +3014,34 @@ onBeforeUnmount(() => {
           </ul>
         </div>
 
-        <button
-          type="button"
-          class="viewport-stations-pill"
-          :class="{ 'has-selected': Boolean(viewport2DStationsState.selectedStation) }"
-          @click="viewportStationsOpen = !viewportStationsOpen"
-        >
-          <span class="vsp-pill-dot" :class="{ 'is-selected': Boolean(viewport2DStationsState.selectedStation) }"></span>
-          <span class="vsp-pill-count">视野内 {{ viewport2DStationsState.inViewStations.length }} 站</span>
-          <span v-if="viewport2DStationsState.selectedStation" class="vsp-pill-sel">
-            · {{ viewport2DStationsState.selectedStation.name }}
-          </span>
-        </button>
+        <div class="vsp-trigger-row">
+          <button
+            type="button"
+            class="viewport-stations-pill"
+            :class="{ 'has-selected': Boolean(viewport2DStationsState.selectedStation) }"
+            @click="viewportStationsOpen = !viewportStationsOpen"
+          >
+            <span class="vsp-pill-dot" :class="{ 'is-selected': Boolean(viewport2DStationsState.selectedStation) }"></span>
+            <span class="vsp-pill-count">视野内 {{ viewport2DStationsState.inViewStations.length }} 站</span>
+            <span v-if="viewport2DStationsState.selectedStation" class="vsp-pill-sel">
+              · {{ viewport2DStationsState.selectedStation.name }}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            class="virtual-collab-pill"
+            :class="{ 'is-active': props.virtualCollabActive }"
+            :aria-pressed="props.virtualCollabActive"
+            :title="props.virtualCollabActive
+              ? '当前正在主地图预览虚拟上报（含已封枪、待确认、锁桩、勘察、改道飞线），点击清空并恢复纯真实数据'
+              : '在主地图注入一套隔离的虚拟运维上报预览（不写入数据库）'"
+            @click="props.virtualCollabActive ? emit('clear-virtual-collab') : emit('trigger-virtual-collab')"
+          >
+            <span class="vcp-dot" aria-hidden="true"></span>
+            <span>{{ props.virtualCollabActive ? '清空虚拟上报' : '虚拟上报' }}</span>
+          </button>
+        </div>
       </div>
       </div>
 
@@ -4706,6 +4730,63 @@ onBeforeUnmount(() => {
   bottom: 14px;
 }
 
+.vsp-trigger-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.virtual-collab-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px dashed rgba(217, 119, 6, 0.55);
+  background: rgba(255, 251, 235, 0.92);
+  backdrop-filter: blur(12px);
+  color: #b45309;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.1);
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.virtual-collab-pill:hover {
+  background: #fef3c7;
+  border-color: rgba(180, 83, 9, 0.72);
+}
+
+.virtual-collab-pill.is-active {
+  border-style: solid;
+  border-color: rgba(217, 119, 6, 0.78);
+  background: #d97706;
+  color: #ffffff;
+}
+
+.vcp-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+:global(:root[data-theme="dark"]) .virtual-collab-pill {
+  background: rgba(120, 53, 15, 0.72);
+  border-color: rgba(251, 191, 36, 0.55);
+  color: #fde68a;
+}
+
+:global(:root[data-theme="dark"]) .virtual-collab-pill.is-active {
+  background: #d97706;
+  border-color: #fbbf24;
+  color: #ffffff;
+}
+
 .viewport-stations-pill {
   display: inline-flex;
   align-items: center;
@@ -5259,37 +5340,194 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 
-/* 双端实时协同态势标记（封枪告警脉冲 + 动态改道目标与中点回执胶囊） */
-:global(.cl-map-fault-pin) {
+/* 双端实时协同态势标记（紧凑红色 ! 圆标，hover 展示完整状态浮层） */
+:global(.cl-map-alert-pin) {
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 3px 8px;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
   border-radius: 999px;
-  background: rgba(220, 38, 38, 0.94);
+  background: #dc2626;
   color: #ffffff;
-  font-size: 10.5px;
-  font-weight: 700;
-  white-space: nowrap;
-  border: 1.5px solid #ffffff;
-  box-shadow: 0 4px 12px rgba(220, 38, 38, 0.38);
+  border: 2px solid #ffffff;
+  box-shadow: 0 4px 12px rgba(220, 38, 38, 0.42);
   cursor: pointer;
+  transition: transform 0.14s ease, box-shadow 0.14s ease;
 }
 
-:global(.cl-map-fault-pulse) {
-  width: 7px;
-  height: 7px;
+:global(.cl-map-alert-pin.is-virtual) {
+  border-style: dashed;
+}
+
+:global(.cl-map-alert-pin:hover) {
+  transform: scale(1.1);
+  box-shadow: 0 6px 16px rgba(220, 38, 38, 0.52);
+}
+
+:global(.cl-map-alert-bang) {
+  position: relative;
+  z-index: 1;
+  font-size: 14px;
+  font-weight: 800;
+  line-height: 1;
+  font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+}
+
+:global(.cl-map-alert-ring) {
+  position: absolute;
+  inset: -2px;
   border-radius: 999px;
-  background: #fef08a;
-  box-shadow: 0 0 0 0 rgba(254, 240, 138, 0.9);
-  animation: clFaultPulse 1.5s infinite;
+  border: 2px solid rgba(220, 38, 38, 0.55);
+  animation: clAlertRingPulse 1.8s ease-out infinite;
+  pointer-events: none;
 }
 
-@keyframes clFaultPulse {
-  0% { box-shadow: 0 0 0 0 rgba(254, 240, 138, 0.85); }
-  70% { box-shadow: 0 0 0 8px rgba(254, 240, 138, 0); }
-  100% { box-shadow: 0 0 0 0 rgba(254, 240, 138, 0); }
+:global(.cl-map-alert-pin.is-pending .cl-map-alert-ring) {
+  animation-duration: 2.6s;
+  border-color: rgba(220, 38, 38, 0.36);
+}
+
+@keyframes clAlertRingPulse {
+  0% { transform: scale(1); opacity: 0.9; }
+  80% { transform: scale(1.75); opacity: 0; }
+  100% { transform: scale(1.75); opacity: 0; }
+}
+
+:global(.cl-map-alert-tip) {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 9px);
+  transform: translate(-50%, 4px);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  min-width: 196px;
+  max-width: 268px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.97);
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.2);
+  color: #0f172a;
+  font-size: 11px;
+  line-height: 1.4;
+  text-align: left;
+  white-space: normal;
+  transition: opacity 0.14s ease, transform 0.14s ease, visibility 0.14s ease;
+  z-index: 20;
+}
+
+:global(.cl-map-alert-pin:hover .cl-map-alert-tip) {
+  opacity: 1;
+  visibility: visible;
+  transform: translate(-50%, 0);
+}
+
+:global(.cl-map-alert-tip-head) {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 5px;
+}
+
+:global(.cl-map-alert-tip-badge) {
+  flex: none;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  color: #ffffff;
+  background: #dc2626;
+}
+
+:global(.cl-map-alert-tip-badge.is-pending) {
+  background: #d97706;
+}
+
+:global(.cl-map-alert-tip-virt) {
+  flex: none;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px dashed rgba(217, 119, 6, 0.7);
+  color: #b45309;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+:global(.cl-map-alert-tip-title) {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #0f172a;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+:global(.cl-map-alert-tip-row) {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  margin-top: 3px;
+}
+
+:global(.cl-map-alert-tip-state) {
+  flex: none;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.5;
+}
+
+:global(.cl-map-alert-tip-state.is-sealed) {
+  background: rgba(220, 38, 38, 0.12);
+  color: #b91c1c;
+}
+
+:global(.cl-map-alert-tip-state.is-pending) {
+  background: rgba(217, 119, 6, 0.14);
+  color: #b45309;
+}
+
+:global(.cl-map-alert-tip-text) {
+  color: #334155;
+  word-break: break-word;
+}
+
+:global(.cl-map-alert-tip-more),
+:global(.cl-map-alert-tip-foot) {
+  margin-top: 5px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(15, 23, 42, 0.08);
+  font-size: 10px;
+  color: #64748b;
+}
+
+:global(:root[data-theme="dark"] .cl-map-alert-tip) {
+  background: rgba(24, 28, 35, 0.96);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #eef1f6;
+}
+
+:global(:root[data-theme="dark"] .cl-map-alert-tip-title) {
+  color: #f8fafc;
+}
+
+:global(:root[data-theme="dark"] .cl-map-alert-tip-text) {
+  color: #cbd5e1;
+}
+
+:global(:root[data-theme="dark"] .cl-map-alert-tip-virt) {
+  color: #fcd34d;
+  border-color: rgba(252, 211, 77, 0.6);
+}
+
+:global(:root[data-theme="dark"] .cl-map-alert-tip-more),
+:global(:root[data-theme="dark"] .cl-map-alert-tip-foot) {
+  border-top-color: rgba(255, 255, 255, 0.1);
+  color: #94a3b8;
 }
 
 :global(.cl-map-reroute-dest) {

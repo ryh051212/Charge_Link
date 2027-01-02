@@ -1077,9 +1077,9 @@ const visibleMeta = computed(() => CARD_META.filter(meta => !hiddenSet.value.has
   height: 38px;
   flex: none;
   border-radius: 11px;
-  color: #ffffff;
-  background: #2563eb;
-  box-shadow: 0 4px 12px -2px rgba(37, 99, 235, 0.42);
+  color: #fffffe;
+  background: #3da9fc;
+  box-shadow: 0 4px 12px -2px rgba(61, 169, 252, 0.45);
 }
 
 .ds-kpi-heading {
@@ -1333,10 +1333,10 @@ const visibleMeta = computed(() => CARD_META.filter(meta => !hiddenSet.value.has
   flex: none;
 }
 
-.ds-sim-dot.tone-accent { background: #2563eb; }
-.ds-sim-dot.tone-danger { background: #ef4444; }
-.ds-sim-dot.tone-warn { background: #f59e0b; }
-.ds-sim-dot.tone-ok { background: #10b981; }
+.ds-sim-dot.tone-accent { background: #3da9fc; }
+.ds-sim-dot.tone-danger { background: #ef4565; }
+.ds-sim-dot.tone-warn { background: #d97706; }
+.ds-sim-dot.tone-ok { background: #0e7c61; }
 
 .ds-sim-sep {
   height: 1px;
@@ -1377,28 +1377,28 @@ const visibleMeta = computed(() => CARD_META.filter(meta => !hiddenSet.value.has
 }
 
 .ds-kpi-cap.tone-accent {
-  --kpi-tone: #2563eb;
-  --kpi-icon-bg: #2563eb;
-  background: color-mix(in srgb, #2563eb 7%, var(--kpi-surface));
-  border-color: color-mix(in srgb, #2563eb 22%, var(--kpi-border));
+  --kpi-tone: #3da9fc;
+  --kpi-icon-bg: #3da9fc;
+  background: color-mix(in srgb, #3da9fc 9%, var(--kpi-surface));
+  border-color: color-mix(in srgb, #3da9fc 28%, var(--kpi-border));
 }
 .ds-kpi-cap.tone-ok {
-  --kpi-tone: #0d8a64;
-  --kpi-icon-bg: #0d8a64;
-  background: color-mix(in srgb, #0d8a64 8%, var(--kpi-surface));
-  border-color: color-mix(in srgb, #0d8a64 24%, var(--kpi-border));
+  --kpi-tone: #0e7c61;
+  --kpi-icon-bg: #0e7c61;
+  background: color-mix(in srgb, #0e7c61 8%, var(--kpi-surface));
+  border-color: color-mix(in srgb, #0e7c61 24%, var(--kpi-border));
 }
 .ds-kpi-cap.tone-warn {
-  --kpi-tone: #d97706;
-  --kpi-icon-bg: #d97706;
-  background: color-mix(in srgb, #d97706 9%, var(--kpi-surface));
-  border-color: color-mix(in srgb, #d97706 28%, var(--kpi-border));
+  --kpi-tone: #ef4565;
+  --kpi-icon-bg: #ef4565;
+  background: color-mix(in srgb, #ef4565 8%, var(--kpi-surface));
+  border-color: color-mix(in srgb, #ef4565 26%, var(--kpi-border));
 }
 .ds-kpi-cap.tone-violet {
-  --kpi-tone: #7c3aed;
-  --kpi-icon-bg: #7c3aed;
-  background: color-mix(in srgb, #7c3aed 8%, var(--kpi-surface));
-  border-color: color-mix(in srgb, #7c3aed 23%, var(--kpi-border));
+  --kpi-tone: #094067;
+  --kpi-icon-bg: #094067;
+  background: color-mix(in srgb, #90b4ce 18%, var(--kpi-surface));
+  border-color: color-mix(in srgb, #90b4ce 42%, var(--kpi-border));
 }
 
 .ds-kpi-cap:hover {

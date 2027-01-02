@@ -2197,110 +2197,110 @@ onBeforeUnmount(() => {
   --ib-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ib-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 
-  /* 蓝灰点阵绘图台画布（L0），让纯白功能岛（L1）清晰浮现、互不融为一片白 */
-  --ib-surface-page: #dce3ee;
+  /* Happy Hues Palette #3 晴空蓝画布（#d8eefe），衬托纯白功能岛（#fffffe）与深海蓝标题（#094067） */
+  --ib-surface-page: #d8eefe;
   --ib-surface-page-bg:
-    radial-gradient(ellipse 56% 52% at 4% 4%, rgba(59, 130, 246, 0.14) 0%, transparent 72%),
-    radial-gradient(ellipse 54% 50% at 96% 96%, rgba(245, 158, 11, 0.12) 0%, transparent 72%),
-    radial-gradient(rgba(15, 23, 42, 0.058) 1px, transparent 1px) 0 0 / 22px 22px,
-    #dce3ee;
-  --ib-surface-panel: rgba(235, 240, 248, 0.72);
-  --ib-surface-card: var(--surface-card);
-  --ib-popover-bg: rgba(252, 253, 255, 0.98);
-  --ib-surface-subtle: #edf1f7;
-  --ib-surface-raised: var(--surface-raised);
+    radial-gradient(ellipse 56% 52% at 4% 4%, rgba(61, 169, 252, 0.2) 0%, transparent 72%),
+    radial-gradient(ellipse 54% 50% at 96% 96%, rgba(144, 180, 206, 0.22) 0%, transparent 72%),
+    radial-gradient(rgba(9, 64, 103, 0.06) 1px, transparent 1px) 0 0 / 22px 22px,
+    #d8eefe;
+  --ib-surface-panel: rgba(255, 255, 254, 0.86);
+  --ib-surface-card: #fffffe;
+  --ib-popover-bg: rgba(255, 255, 254, 0.98);
+  --ib-surface-subtle: #edf6fe;
+  --ib-surface-raised: #fffffe;
 
-  /* 左侧 64px 雾化导航轨：冷灰蓝半透明底 + 清晰白高光边，明显区别于白色内容区 */
-  --ib-sidebar-glass-bg: rgba(220, 228, 241, 0.76);
-  --ib-sidebar-glass-border: rgba(255, 255, 255, 0.78);
-  --ib-sidebar-chrome-bg: rgba(214, 223, 238, 0.66);
-  --ib-sidebar-card-bg: rgba(248, 250, 253, 0.82);
+  /* 左侧 64px 雾化导航轨：晴空浅蓝半透明底 + 清晰白高光边 */
+  --ib-sidebar-glass-bg: rgba(216, 238, 254, 0.82);
+  --ib-sidebar-glass-border: rgba(255, 255, 254, 0.9);
+  --ib-sidebar-chrome-bg: rgba(216, 238, 254, 0.68);
+  --ib-sidebar-card-bg: rgba(255, 255, 254, 0.9);
 
-  --ib-rail-bg: rgba(213, 222, 237, 0.72);
-  --ib-rail-hover: rgba(37, 99, 235, 0.08);
-  --ib-rail-active-bg: #2563eb;
-  --ib-rail-active-ring: rgba(37, 99, 235, 0.30);
-  --ib-rail-border: rgba(20, 32, 56, 0.08);
-  --ib-rail-ink: #5a6678;
-  --ib-rail-ink-hover: #1d4ed8;
-  --ib-rail-ink-active: #ffffff;
+  --ib-rail-bg: rgba(216, 238, 254, 0.78);
+  --ib-rail-hover: rgba(61, 169, 252, 0.14);
+  --ib-rail-active-bg: #3da9fc;
+  --ib-rail-active-ring: rgba(61, 169, 252, 0.34);
+  --ib-rail-border: rgba(9, 64, 103, 0.1);
+  --ib-rail-ink: #5f6c7b;
+  --ib-rail-ink-hover: #094067;
+  --ib-rail-ink-active: #fffffe;
   --ib-rail-badge-bg: var(--ib-status-danger-fill);
   --ib-rail-badge-text: var(--ib-on-danger);
 
-  /* 品牌字标对齐全站 TopNavBar（Charge 深灰 + 实心蓝闪电 + Link 灰） */
-  --ib-brand-charge: #111827;
-  --ib-brand-bolt: #2563eb;
-  --ib-brand-link: #6b7280;
+  /* 品牌字标对齐 Palette #3（Charge 深海蓝 + 实心晴空蓝闪电 + Link 石板灰） */
+  --ib-brand-charge: #094067;
+  --ib-brand-bolt: #3da9fc;
+  --ib-brand-link: #5f6c7b;
 
-  --ib-border-hairline: rgba(15, 23, 42, 0.13);
-  --ib-border-strong: rgba(15, 23, 42, 0.22);
-  --ib-shadow-sidebar: 0 12px 30px -8px rgba(15, 23, 42, 0.16), 0 3px 10px -3px rgba(15, 23, 42, 0.08);
-  --ib-shadow-card: 0 8px 22px -6px rgba(15, 23, 42, 0.13), 0 2px 6px -1px rgba(15, 23, 42, 0.07);
-  --ib-shadow-wing-item: 0 2px 6px -2px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.05);
-  --ib-shadow-item: 0 2px 8px -2px rgba(15, 23, 42, 0.10), 0 1px 2px rgba(15, 23, 42, 0.05);
-  --ib-shadow-btn: 0 2px 6px -1px rgba(15, 23, 42, 0.12), 0 1px 2px rgba(15, 23, 42, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.72);
-  --ib-shadow-float: 0 12px 28px -4px rgba(20, 32, 56, 0.16), 0 3px 8px rgba(20, 32, 56, 0.07);
-  --ib-shadow-popover: 0 18px 42px rgba(15, 23, 42, 0.18), 0 2px 8px rgba(15, 23, 42, 0.08);
-  --ib-shadow-cta: 0 6px 16px -4px rgba(37, 99, 235, 0.36), 0 2px 4px rgba(37, 99, 235, 0.18);
-  --ib-shadow-badge: 0 2px 8px rgba(15, 23, 42, 0.16);
-  /* 弹窗半透明中性遮罩与不透明实底，隔绝底层页面重影 */
-  --ib-modal-backdrop: rgba(15, 23, 42, 0.45);
-  --ib-modal-surface: #fbfcfe;
+  --ib-border-hairline: rgba(9, 64, 103, 0.13);
+  --ib-border-strong: rgba(9, 64, 103, 0.24);
+  --ib-shadow-sidebar: 0 12px 30px -8px rgba(9, 64, 103, 0.14), 0 3px 10px -3px rgba(9, 64, 103, 0.08);
+  --ib-shadow-card: 0 8px 22px -6px rgba(9, 64, 103, 0.11), 0 2px 6px -1px rgba(9, 64, 103, 0.06);
+  --ib-shadow-wing-item: 0 2px 6px -2px rgba(9, 64, 103, 0.08), 0 1px 2px rgba(9, 64, 103, 0.05);
+  --ib-shadow-item: 0 2px 8px -2px rgba(9, 64, 103, 0.10), 0 1px 2px rgba(9, 64, 103, 0.05);
+  --ib-shadow-btn: 0 2px 6px -1px rgba(9, 64, 103, 0.10), 0 1px 2px rgba(9, 64, 103, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.78);
+  --ib-shadow-float: 0 12px 28px -4px rgba(9, 64, 103, 0.16), 0 3px 8px rgba(9, 64, 103, 0.07);
+  --ib-shadow-popover: 0 18px 42px rgba(9, 64, 103, 0.18), 0 2px 8px rgba(9, 64, 103, 0.08);
+  --ib-shadow-cta: 0 6px 16px -4px rgba(61, 169, 252, 0.42), 0 2px 4px rgba(9, 64, 103, 0.12);
+  --ib-shadow-badge: 0 2px 8px rgba(9, 64, 103, 0.14);
+  /* 弹窗半透明深海蓝遮罩与不透明纯白底 */
+  --ib-modal-backdrop: rgba(9, 64, 103, 0.42);
+  --ib-modal-surface: #fffffe;
 
-  --ib-btn-sec-bg: linear-gradient(180deg, #f8fafe 0%, #e7ecf4 100%);
-  --ib-btn-ghost-bg: linear-gradient(180deg, #eaeff7 0%, #dce3ee 100%);
-  --ib-btn-border: rgba(20, 32, 56, 0.18);
+  --ib-btn-sec-bg: linear-gradient(180deg, #fffffe 0%, #edf6fe 100%);
+  --ib-btn-ghost-bg: linear-gradient(180deg, #edf6fe 0%, #d8eefe 100%);
+  --ib-btn-border: rgba(9, 64, 103, 0.18);
 
-  /* 原黑色背景压舱横幅/站头/双图表改用清晰黑色边框 + 雾化浅底替代，保留原版 v13 层级 */
-  --ib-ink-frame: #141820;
-  --ib-ink-frame-bg: rgba(249, 250, 253, 0.86);
-  --ib-hook-bar-bg: rgba(249, 250, 253, 0.86);
-  --ib-hook-bar-border: #141820;
-  --ib-hook-bar-shadow: 0 6px 18px -6px rgba(15, 23, 42, 0.12), 0 2px 5px -1px rgba(15, 23, 42, 0.06);
-  --ib-hook-chip-bg: rgba(226, 232, 241, 0.62);
-  --ib-hook-chip-bg-hover: rgba(212, 220, 232, 0.85);
-  --ib-hook-chip-border: rgba(20, 32, 56, 0.14);
-  --ib-hook-chip-ink: #141a26;
+  /* 压舱横幅/站头/双图表改用深海蓝描边 + 轻白雾底 */
+  --ib-ink-frame: #094067;
+  --ib-ink-frame-bg: rgba(255, 255, 254, 0.92);
+  --ib-hook-bar-bg: rgba(255, 255, 254, 0.92);
+  --ib-hook-bar-border: #094067;
+  --ib-hook-bar-shadow: 0 6px 18px -6px rgba(9, 64, 103, 0.12), 0 2px 5px -1px rgba(9, 64, 103, 0.06);
+  --ib-hook-chip-bg: rgba(216, 238, 254, 0.65);
+  --ib-hook-chip-bg-hover: rgba(144, 180, 206, 0.35);
+  --ib-hook-chip-border: rgba(9, 64, 103, 0.15);
+  --ib-hook-chip-ink: #094067;
   --ib-hook-chip-danger-bg: var(--ib-status-danger-fill);
   --ib-hook-chip-danger-ink: var(--ib-on-danger);
   --ib-hook-chip-warn-bg: var(--ib-status-warn-fill);
   --ib-hook-chip-warn-ink: var(--ib-on-warn);
   --ib-hook-chip-ok-bg: var(--ib-status-ok-soft);
   --ib-hook-chip-ok-ink: var(--ib-on-ok);
-  --ib-hook-sim-bg: rgba(226, 232, 241, 0.56);
-  --ib-hook-sim-ink: #3c475a;
+  --ib-hook-sim-bg: rgba(216, 238, 254, 0.6);
+  --ib-hook-sim-ink: #5f6c7b;
 
-  /* 雾化玻璃分段控件（通透磨砂轨 + 钴蓝高光滑块） */
-  --ib-glass-seg-bg: linear-gradient(155deg, rgba(255, 255, 255, 0.60) 0%, rgba(244, 247, 252, 0.32) 55%, rgba(255, 255, 255, 0.52) 100%);
-  --ib-glass-seg-border: rgba(255, 255, 255, 0.88);
-  --ib-glass-seg-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), inset 0 -1px 0 rgba(17, 20, 26, 0.06), 0 8px 22px -8px rgba(15, 23, 42, 0.14), 0 1px 2px rgba(15, 23, 42, 0.05), 0 0 0 1px rgba(17, 20, 26, 0.07);
-  --ib-glass-seg-hover: rgba(255, 255, 255, 0.56);
-  --ib-glass-thumb-bg: linear-gradient(180deg, #3b82f6 0%, #2563eb 100%);
-  --ib-glass-thumb-ink: #ffffff;
-  --ib-glass-thumb-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), inset 0 -1px 0 rgba(29, 78, 216, 0.35), 0 5px 14px -3px rgba(37, 99, 235, 0.38);
+  /* 雾化玻璃分段控件（通透浅蓝轨 + 晴空蓝滑块） */
+  --ib-glass-seg-bg: linear-gradient(155deg, rgba(255, 255, 254, 0.72) 0%, rgba(216, 238, 254, 0.42) 55%, rgba(255, 255, 254, 0.64) 100%);
+  --ib-glass-seg-border: rgba(255, 255, 254, 0.92);
+  --ib-glass-seg-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), inset 0 -1px 0 rgba(9, 64, 103, 0.06), 0 8px 22px -8px rgba(9, 64, 103, 0.12), 0 1px 2px rgba(9, 64, 103, 0.05), 0 0 0 1px rgba(9, 64, 103, 0.08);
+  --ib-glass-seg-hover: rgba(216, 238, 254, 0.62);
+  --ib-glass-thumb-bg: linear-gradient(180deg, #52b5ff 0%, #3da9fc 100%);
+  --ib-glass-thumb-ink: #fffffe;
+  --ib-glass-thumb-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34), inset 0 -1px 0 rgba(9, 64, 103, 0.2), 0 5px 14px -3px rgba(61, 169, 252, 0.42);
 
-  /* 单色黑/白站点微缩枪位条（黑块空闲、白框非空闲、柔粉斜纹报错）与右栏白底胶囊 */
-  --ib-mono-idle-fill: #141820;
-  --ib-mono-busy-fill: #fcfdff;
-  --ib-mono-busy-border: rgba(20, 24, 32, 0.24);
-  --ib-mono-err-fill: #f6e2e5;
-  --ib-mono-err-stripe: #d48d98;
-  --ib-mono-err-border: #ad6672;
+  /* 单色微缩枪位条（深海蓝空闲、纯白非空闲、珊瑚粉斜纹报错） */
+  --ib-mono-idle-fill: #094067;
+  --ib-mono-busy-fill: #fffffe;
+  --ib-mono-busy-border: rgba(9, 64, 103, 0.26);
+  --ib-mono-err-fill: rgba(239, 69, 101, 0.14);
+  --ib-mono-err-stripe: rgba(239, 69, 101, 0.55);
+  --ib-mono-err-border: #ef4565;
 
-  --ib-text-primary: var(--text-primary);
-  --ib-text-secondary: var(--text-secondary);
-  --ib-text-muted: var(--text-muted);
+  --ib-text-primary: #094067;
+  --ib-text-secondary: #5f6c7b;
+  --ib-text-muted: #66788a;
 
-  --ib-accent: #2563eb;
-  --ib-accent-hover: #1d4ed8;
-  --ib-accent-soft: rgba(37, 99, 235, 0.10);
-  --ib-accent-border: rgba(37, 99, 235, 0.28);
-  --ib-on-accent: #ffffff;
-  --ib-ink-pill: #2563eb;
-  --ib-ink-pill-hover: #1d4ed8;
-  --ib-ink-pill-text: #ffffff;
-  --ib-bay-sel-border: #2563eb;
-  --ib-bay-sel-ring: rgba(37, 99, 235, 0.16);
+  --ib-accent: #3da9fc;
+  --ib-accent-hover: #094067;
+  --ib-accent-soft: rgba(61, 169, 252, 0.14);
+  --ib-accent-border: rgba(61, 169, 252, 0.38);
+  --ib-on-accent: #fffffe;
+  --ib-ink-pill: #3da9fc;
+  --ib-ink-pill-hover: #094067;
+  --ib-ink-pill-text: #fffffe;
+  --ib-bay-sel-border: #3da9fc;
+  --ib-bay-sel-ring: rgba(61, 169, 252, 0.2);
 
   /* 状态色统一映射全站 --status-ok / --status-warn / --status-danger，浅底、描边与圆点均由主色派生（浅/暗自动联动） */
   --ib-status-ok: var(--status-ok);
@@ -2354,87 +2354,87 @@ onBeforeUnmount(() => {
 /* 表面、文字、边框主 token 已在根规则映射至全站 var(--*)，暗夜下自动跟随 style.css :root[data-theme="dark"] */
 :global(:root[data-theme="dark"] .inbox-v13-shell) {
   --ib-surface-page-bg:
-    radial-gradient(ellipse 62% 58% at 4% 4%, rgba(62, 126, 224, 0.24) 0%, transparent 68%),
-    radial-gradient(ellipse 62% 58% at 96% 96%, rgba(226, 174, 72, 0.18) 0%, transparent 68%),
-    var(--ib-surface-page);
-  --ib-surface-panel: rgba(22, 22, 25, 0.62);
-  --ib-popover-bg: var(--surface-card);
+    radial-gradient(ellipse 62% 58% at 4% 4%, rgba(61, 169, 252, 0.22) 0%, transparent 68%),
+    radial-gradient(ellipse 62% 58% at 96% 96%, rgba(239, 69, 101, 0.14) 0%, transparent 68%),
+    #071e30;
+  --ib-surface-panel: rgba(11, 42, 66, 0.82);
+  --ib-popover-bg: #0b2a42;
 
-  --ib-sidebar-glass-bg: rgba(22, 22, 25, 0.58);
-  --ib-sidebar-glass-border: rgba(255, 255, 255, 0.12);
-  --ib-sidebar-chrome-bg: rgba(31, 31, 35, 0.44);
-  --ib-sidebar-card-bg: rgba(28, 28, 33, 0.68);
+  --ib-sidebar-glass-bg: rgba(11, 42, 66, 0.78);
+  --ib-sidebar-glass-border: rgba(144, 180, 206, 0.22);
+  --ib-sidebar-chrome-bg: rgba(16, 53, 82, 0.62);
+  --ib-sidebar-card-bg: rgba(11, 42, 66, 0.88);
 
-  --ib-rail-bg: rgba(22, 22, 25, 0.56);
-  --ib-rail-hover: rgba(59, 130, 246, 0.16);
-  --ib-rail-active-bg: #2563eb;
-  --ib-rail-active-ring: rgba(37, 99, 235, 0.45);
-  --ib-rail-border: rgba(255, 255, 255, 0.10);
-  --ib-rail-ink: #a1a1aa;
-  --ib-rail-ink-hover: #f4f4f5;
-  --ib-rail-ink-active: #ffffff;
-  --ib-brand-charge: #f4f4f5;
-  --ib-brand-bolt: #10e8a0;
-  --ib-brand-link: #a1a1aa;
+  --ib-rail-bg: rgba(11, 42, 66, 0.76);
+  --ib-rail-hover: rgba(61, 169, 252, 0.2);
+  --ib-rail-active-bg: #3da9fc;
+  --ib-rail-active-ring: rgba(61, 169, 252, 0.42);
+  --ib-rail-border: rgba(144, 180, 206, 0.18);
+  --ib-rail-ink: #90b4ce;
+  --ib-rail-ink-hover: #fffffe;
+  --ib-rail-ink-active: #094067;
+  --ib-brand-charge: #fffffe;
+  --ib-brand-bolt: #3da9fc;
+  --ib-brand-link: #90b4ce;
 
-  --ib-shadow-sidebar: 0 14px 32px -8px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.07);
-  --ib-shadow-card: 0 6px 18px -3px rgba(0, 0, 0, 0.52), 0 2px 5px rgba(0, 0, 0, 0.34);
-  --ib-shadow-wing-item: 0 2px 7px -2px rgba(0, 0, 0, 0.34), 0 1px 2px rgba(0, 0, 0, 0.22);
-  --ib-shadow-item: 0 3px 10px -2px rgba(0, 0, 0, 0.42), 0 1px 2px rgba(0, 0, 0, 0.28);
-  --ib-shadow-btn: 0 3px 8px -1px rgba(0, 0, 0, 0.46), inset 0 1px 0 rgba(255, 255, 255, 0.09);
-  --ib-shadow-float: 0 14px 32px rgba(0, 0, 0, 0.56), 0 3px 8px rgba(0, 0, 0, 0.36);
-  --ib-shadow-popover: 0 18px 44px rgba(0, 0, 0, 0.68), 0 2px 8px rgba(0, 0, 0, 0.44);
-  --ib-shadow-cta: 0 6px 18px -4px rgba(0, 0, 0, 0.48);
-  --ib-shadow-badge: 0 2px 10px rgba(0, 0, 0, 0.44);
-  --ib-modal-backdrop: rgba(2, 6, 18, 0.62);
-  --ib-modal-surface: var(--surface-card);
+  --ib-shadow-sidebar: 0 14px 32px -8px rgba(4, 19, 31, 0.6), inset 0 1px 0 rgba(216, 238, 254, 0.08);
+  --ib-shadow-card: 0 6px 18px -3px rgba(4, 19, 31, 0.56), 0 2px 5px rgba(4, 19, 31, 0.36);
+  --ib-shadow-wing-item: 0 2px 7px -2px rgba(4, 19, 31, 0.38), 0 1px 2px rgba(4, 19, 31, 0.24);
+  --ib-shadow-item: 0 3px 10px -2px rgba(4, 19, 31, 0.46), 0 1px 2px rgba(4, 19, 31, 0.3);
+  --ib-shadow-btn: 0 3px 8px -1px rgba(4, 19, 31, 0.48), inset 0 1px 0 rgba(216, 238, 254, 0.1);
+  --ib-shadow-float: 0 14px 32px rgba(4, 19, 31, 0.58), 0 3px 8px rgba(4, 19, 31, 0.38);
+  --ib-shadow-popover: 0 18px 44px rgba(4, 19, 31, 0.72), 0 2px 8px rgba(4, 19, 31, 0.46);
+  --ib-shadow-cta: 0 6px 18px -4px rgba(61, 169, 252, 0.38);
+  --ib-shadow-badge: 0 2px 10px rgba(4, 19, 31, 0.46);
+  --ib-modal-backdrop: rgba(4, 19, 31, 0.66);
+  --ib-modal-surface: #0b2a42;
 
-  --ib-btn-sec-bg: linear-gradient(180deg, #27272c 0%, #1f1f23 100%);
-  --ib-btn-ghost-bg: linear-gradient(180deg, #1f1f23 0%, #161619 100%);
-  --ib-btn-border: var(--border-strong);
+  --ib-btn-sec-bg: linear-gradient(180deg, #103552 0%, #0b2a42 100%);
+  --ib-btn-ghost-bg: linear-gradient(180deg, #103552 0%, #092236 100%);
+  --ib-btn-border: rgba(144, 180, 206, 0.32);
 
-  --ib-ink-frame: rgba(244, 244, 245, 0.32);
-  --ib-ink-frame-bg: rgba(22, 22, 25, 0.88);
-  --ib-hook-bar-bg: rgba(22, 22, 25, 0.88);
-  --ib-hook-bar-border: rgba(244, 244, 245, 0.32);
-  --ib-hook-bar-shadow: 0 10px 26px -6px rgba(2, 6, 18, 0.52), 0 2px 6px rgba(2, 6, 18, 0.34);
-  --ib-hook-chip-bg: rgba(255, 255, 255, 0.08);
-  --ib-hook-chip-bg-hover: rgba(255, 255, 255, 0.15);
-  --ib-hook-chip-border: rgba(255, 255, 255, 0.14);
-  --ib-hook-chip-ink: #eef2f8;
-  --ib-hook-sim-bg: rgba(255, 255, 255, 0.07);
-  --ib-hook-sim-ink: #a6b4cb;
+  --ib-ink-frame: rgba(216, 238, 254, 0.34);
+  --ib-ink-frame-bg: rgba(11, 42, 66, 0.9);
+  --ib-hook-bar-bg: rgba(11, 42, 66, 0.9);
+  --ib-hook-bar-border: rgba(216, 238, 254, 0.34);
+  --ib-hook-bar-shadow: 0 10px 26px -6px rgba(4, 19, 31, 0.56), 0 2px 6px rgba(4, 19, 31, 0.36);
+  --ib-hook-chip-bg: rgba(216, 238, 254, 0.1);
+  --ib-hook-chip-bg-hover: rgba(216, 238, 254, 0.18);
+  --ib-hook-chip-border: rgba(144, 180, 206, 0.24);
+  --ib-hook-chip-ink: #fffffe;
+  --ib-hook-sim-bg: rgba(216, 238, 254, 0.08);
+  --ib-hook-sim-ink: #90b4ce;
 
-  --ib-glass-seg-bg: linear-gradient(155deg, rgba(40, 52, 78, 0.54) 0%, rgba(19, 25, 39, 0.38) 55%, rgba(32, 43, 64, 0.48) 100%);
-  --ib-glass-seg-border: rgba(255, 255, 255, 0.16);
-  --ib-glass-seg-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), inset 0 -1px 0 rgba(0, 0, 0, 0.34), 0 8px 22px -6px rgba(2, 6, 18, 0.56), 0 0 0 1px rgba(148, 163, 184, 0.12);
-  --ib-glass-seg-hover: rgba(255, 255, 255, 0.09);
-  --ib-glass-thumb-bg: linear-gradient(180deg, #3b82f6 0%, #2563eb 100%);
-  --ib-glass-thumb-ink: #ffffff;
-  --ib-glass-thumb-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 0 0 1px rgba(96, 165, 250, 0.35), 0 5px 16px -3px rgba(37, 99, 235, 0.48);
+  --ib-glass-seg-bg: linear-gradient(155deg, rgba(24, 68, 102, 0.62) 0%, rgba(11, 42, 66, 0.46) 55%, rgba(16, 53, 82, 0.54) 100%);
+  --ib-glass-seg-border: rgba(144, 180, 206, 0.26);
+  --ib-glass-seg-shadow: inset 0 1px 0 rgba(216, 238, 254, 0.14), inset 0 -1px 0 rgba(0, 0, 0, 0.34), 0 8px 22px -6px rgba(4, 19, 31, 0.56), 0 0 0 1px rgba(144, 180, 206, 0.16);
+  --ib-glass-seg-hover: rgba(216, 238, 254, 0.12);
+  --ib-glass-thumb-bg: linear-gradient(180deg, #56b7ff 0%, #3da9fc 100%);
+  --ib-glass-thumb-ink: #094067;
+  --ib-glass-thumb-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32), 0 0 0 1px rgba(61, 169, 252, 0.42), 0 5px 16px -3px rgba(61, 169, 252, 0.42);
 
-  --ib-mono-idle-fill: #f1f5f9;
-  --ib-mono-busy-fill: #121722;
-  --ib-mono-busy-border: rgba(241, 245, 249, 0.24);
-  --ib-mono-err-fill: #472830;
-  --ib-mono-err-stripe: #d48996;
-  --ib-mono-err-border: #dfa0ab;
+  --ib-mono-idle-fill: #d8eefe;
+  --ib-mono-busy-fill: #071e30;
+  --ib-mono-busy-border: rgba(144, 180, 206, 0.32);
+  --ib-mono-err-fill: rgba(239, 69, 101, 0.22);
+  --ib-mono-err-stripe: rgba(239, 69, 101, 0.65);
+  --ib-mono-err-border: #ef4565;
 
-  --ib-accent: #3b82f6;
-  --ib-accent-hover: #2563eb;
-  --ib-accent-soft: rgba(59, 130, 246, 0.16);
-  --ib-accent-border: rgba(96, 165, 250, 0.34);
-  --ib-on-accent: #ffffff;
-  --ib-ink-pill: #2563eb;
-  --ib-ink-pill-hover: #1d4ed8;
-  --ib-ink-pill-text: #ffffff;
-  --ib-bay-sel-border: #60a5fa;
-  --ib-bay-sel-ring: rgba(96, 165, 250, 0.24);
+  --ib-accent: #3da9fc;
+  --ib-accent-hover: #5cb9ff;
+  --ib-accent-soft: rgba(61, 169, 252, 0.18);
+  --ib-accent-border: rgba(61, 169, 252, 0.42);
+  --ib-on-accent: #094067;
+  --ib-ink-pill: #3da9fc;
+  --ib-ink-pill-hover: #5cb9ff;
+  --ib-ink-pill-text: #094067;
+  --ib-bay-sel-border: #3da9fc;
+  --ib-bay-sel-ring: rgba(61, 169, 252, 0.26);
 
-  --ib-status-sky: #83acc7;
-  --ib-status-sky-soft: rgba(131, 172, 199, 0.12);
-  --ib-status-violet: #aba0c9;
-  --ib-status-violet-soft: rgba(171, 160, 201, 0.12);
+  --ib-status-sky: #90b4ce;
+  --ib-status-sky-soft: rgba(144, 180, 206, 0.16);
+  --ib-status-violet: #d8eefe;
+  --ib-status-violet-soft: rgba(216, 238, 254, 0.12);
 
 
 

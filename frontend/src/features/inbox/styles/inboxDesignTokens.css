@@ -1,27 +1,27 @@
-/* 视觉基元只定义在协同台。局部暗夜不修改全站主题；暖纸在全站暗夜下保留暖色基底。 */
+/* 视觉基元只定义在协同台（Happy Hues Palette #3：#fffffe / #d8eefe / #094067 / #5f6c7b / #3da9fc / #90b4ce / #ef4565）。 */
 .inbox-v13-shell {
-  --ds-p-canvas: #dce3ee;
-  --ds-p-surface: #ffffff;
-  --ds-p-subtle: #edf1f7;
-  --ds-p-hover: #e1e8f2;
-  --ds-p-text-1: #111827;
-  --ds-p-text-2: #3b495e;
-  --ds-p-text-3: #55647a;
-  --ds-p-blue: #2359ce;
-  --ds-p-cyan: #006579;
-  --ds-p-pine: #17634d;
-  --ds-p-graphite: #434b5b;
-  --ds-p-on-accent: #ffffff;
-  --ds-p-ok: #12704e;
-  --ds-p-warn: #8c5408;
-  --ds-p-danger: #b4233b;
-  --ds-p-info: #1d5d8c;
-  --ds-p-violet: #6143a0;
-  --ds-p-shadow: #0f172a;
-  --ds-p-scrim: #111c2e;
-  --ds-p-soft-weight: 11%;
-  --ds-p-mid-weight: 22%;
-  --ds-p-border-weight: 15%;
+  --ds-p-canvas: #d8eefe;
+  --ds-p-surface: #fffffe;
+  --ds-p-subtle: #edf6fe;
+  --ds-p-hover: #c5e4fc;
+  --ds-p-text-1: #094067;
+  --ds-p-text-2: #5f6c7b;
+  --ds-p-text-3: #66788a;
+  --ds-p-blue: #3da9fc;
+  --ds-p-cyan: #90b4ce;
+  --ds-p-pine: #094067;
+  --ds-p-graphite: #5f6c7b;
+  --ds-p-on-accent: #fffffe;
+  --ds-p-ok: #0e7c61;
+  --ds-p-warn: #b4690e;
+  --ds-p-danger: #ef4565;
+  --ds-p-info: #3da9fc;
+  --ds-p-violet: #5f6c7b;
+  --ds-p-shadow: #094067;
+  --ds-p-scrim: #094067;
+  --ds-p-soft-weight: 14%;
+  --ds-p-mid-weight: 26%;
+  --ds-p-border-weight: 14%;
   --ds-surface-tone: cool;
   --ds-surface-style: flat;
   --ds-shadow-level: subtle;
@@ -38,28 +38,28 @@
 }
 
 :is([data-theme="dark"] .inbox-v13-shell, .inbox-v13-shell[data-theme="dark"], .inbox-v13-shell[data-ds-tone="night"]) {
-  --ds-p-canvas: #15191f;
-  --ds-p-surface: #1d232c;
-  --ds-p-subtle: #252d38;
-  --ds-p-hover: #313d4b;
-  --ds-p-text-1: #f3f6fb;
-  --ds-p-text-2: #c0cddd;
-  --ds-p-text-3: #a6b6ca;
-  --ds-p-blue: #93b6ff;
-  --ds-p-cyan: #74d9e5;
-  --ds-p-pine: #76d4b3;
-  --ds-p-graphite: #becad9;
-  --ds-p-on-accent: #152032;
-  --ds-p-ok: #7bd5ad;
-  --ds-p-warn: #efc37c;
-  --ds-p-danger: #ffabb9;
-  --ds-p-info: #9bcaf5;
-  --ds-p-violet: #cbb8f4;
-  --ds-p-shadow: #080b12;
-  --ds-p-scrim: #080b12;
-  --ds-p-soft-weight: 13%;
-  --ds-p-mid-weight: 27%;
-  --ds-p-border-weight: 14%;
+  --ds-p-canvas: #071e30;
+  --ds-p-surface: #0b2a42;
+  --ds-p-subtle: #103552;
+  --ds-p-hover: #184466;
+  --ds-p-text-1: #fffffe;
+  --ds-p-text-2: #d8eefe;
+  --ds-p-text-3: #90b4ce;
+  --ds-p-blue: #3da9fc;
+  --ds-p-cyan: #90b4ce;
+  --ds-p-pine: #d8eefe;
+  --ds-p-graphite: #90b4ce;
+  --ds-p-on-accent: #094067;
+  --ds-p-ok: #5cd6b8;
+  --ds-p-warn: #f5c36d;
+  --ds-p-danger: #ef4565;
+  --ds-p-info: #3da9fc;
+  --ds-p-violet: #90b4ce;
+  --ds-p-shadow: #04131f;
+  --ds-p-scrim: #04131f;
+  --ds-p-soft-weight: 16%;
+  --ds-p-mid-weight: 30%;
+  --ds-p-border-weight: 16%;
   color-scheme: dark;
 }
 

@@ -3,6 +3,7 @@ import { computed, defineAsyncComponent, onBeforeUnmount, provide, proxyRefs, re
 import { createAsyncPanel, createAsyncPanelOptions } from './shared/layout/asyncPanel.js'
 import { useAppAuthSession } from './features/auth/composables/useAppAuthSession.js'
 import { createServiceMapContext, useMap3DAndView } from './features/map/composables/useMap3DAndView.js'
+import { useMainMapCollabSync } from './features/map/composables/useMainMapCollabSync.js'
 import { useLiveTraffic } from './features/service/composables/useLiveTraffic.js'
 import { useSiteWorkspace } from './features/sites/composables/useSiteWorkspace.js'
 import { useAllPeriodBaseline } from './features/sites/composables/useAllPeriodBaseline.js'
@@ -223,10 +224,7 @@ const collabSyncedAt = ref('')
 const pendingTicket = ref('')
 const arrivalReport = shallowRef(null)
 const opsActive = computed(() => activeTab.value === 'inbox' && Boolean(authUser.value))
-const emptyOverlay = { openFaultReports: [], activeDispatch: null, bayLocks: [], fieldSurveys: [] }
 const mapBridge = computed(() => opsActive.value ? opsShell.value : null)
-const collabMapOverlayPayload = computed(() => mapBridge.value?.collabMapOverlayPayload ?? emptyOverlay)
-const operationalImpact = computed(() => mapBridge.value?.operationalImpact ?? null)
 
 // 弹窗和协同壳共享同一名单。失效后不允许迟到的模块加载再发起请求。
 const profileRoster = shallowRef(null)
@@ -259,14 +257,14 @@ const roster = {
 }
 provide('collabStaff', roster)
 
-const {
-  liveTrafficVisible, liveTrafficFactorInfo, liveTrafficFactor, liveTrafficSummary,
-  currentRoadScenario, effectiveStationRoadAnnotations, toggleLiveTraffic,
-} = useLiveTraffic({ authState, activeRegionId, regionRevision, serviceMapContext, dayType, timePeriod })
+const { liveTrafficVisible, liveTrafficFactorInfo, liveTrafficFactor, liveTrafficSummary, currentRoadScenario, effectiveStationRoadAnnotations, toggleLiveTraffic } = useLiveTraffic({ authState, activeRegionId, regionRevision, serviceMapContext, dayType, timePeriod })
 
 const networkStations = computed(() => serviceMapContext.value.stations || [])
 const reliability = useStationReliability(networkStations, authUser, regionEpoch, collabSyncedAt)
 provide('stationReliability', reliability)
+const mainCollab = useMainMapCollabSync({ authUser, opsActive, regionEpoch, serviceMapContext, reliability, onOpenStaffReview: roster.openStaffReview })
+const collabMapOverlayPayload = computed(() => mapBridge.value?.collabMapOverlayPayload ?? mainCollab.collabMapOverlayPayload.value)
+const operationalImpact = computed(() => mapBridge.value?.operationalImpact ?? mainCollab.operationalImpact.value)
 const allPeriodBaseline = useAllPeriodBaseline({ authState, activeRegionId, regionEpoch })
 provide('allPeriodBaseline', allPeriodBaseline)
 const stationLoads = useServiceStationLoads({
@@ -456,6 +454,8 @@ onBeforeUnmount(() => {
           :site-suggestions="site.siteSuggestionsPayload" :show-site-suggestions="site.siteSuggestionsVisible"
           :demand-curtain-open="wb.demandCurtainOpen" :demand-map-metric="wb.demandMapMetric" :demand-active-gap-tier="wb.demandActiveGapTier" :demand-gap-summary="wb.demandGapSummary" :demand-what-if-degraded-ids="wb.demandWhatIfDegradedIds"
           :demand-two-step-access="demandTwoStepAccess.twoStepAccess" :all-period-meta="allPeriodBaseline.twoStepAccess.value?.allPeriodMeta || null"
+          :virtual-collab-active="mainCollab.virtualCollabActive.value"
+          @trigger-virtual-collab="mainCollab.triggerVirtualCollabScenario" @clear-virtual-collab="mainCollab.clearVirtualCollabScenario"
           @select-site-suggestion="site.handleSelectSiteSuggestion" @toggle-live-traffic="toggleLiveTraffic"
           @exit-demand-curtain="wb.handleToggleDemandCurtain(false)" @select-gap-tier="wb.handleSelectGapTier"
           @change-hour="changeAnalysisHour" @select-grid="selectGrid"
@@ -535,7 +535,7 @@ onBeforeUnmount(() => {
             v-bind="{ dayType, timePeriod, activeHour: analysisHour }"
             :service-map-mode="serviceMapContext.serviceMapMode" :voronoi-analysis="serviceMapContext.stationVoronoiAnalysis"
             :station-road-annotations="effectiveStationRoadAnnotations" :station-survey="serviceMapContext.selectedStation.stationSurvey ?? selectedStationSurvey"
-            :locked-bays="serviceMapContext.selectedStation.lockedBays ?? []" :operational-impact="operationalImpact"
+            :locked-bays="serviceMapContext.selectedStation.lockedBays ?? mainCollab.getLockedBays(serviceMapContext.selectedStation)" :operational-impact="operationalImpact"
             :live-traffic-factor="liveTrafficFactor" :active-region-id="activeRegionId"
             @close="clearServiceStation" @change-hour="changeAnalysisHour" @open-full-24h="handleOpenFull24hStationView"
             @open-report="openInboxReport" @select-stage-ring="payload => demandMapRef?.setServiceStageRing?.(payload)"
